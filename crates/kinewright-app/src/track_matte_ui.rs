@@ -86,9 +86,19 @@ pub(crate) fn paint_clip_badge(
     clip: &Clip,
     rect: egui::Rect,
 ) {
-    let Some(matte) = clip.track_matte else {
-        return;
-    };
+    if let Some(matte) = clip.track_matte {
+        let text = format!("Matte: {}", track_name(document, matte.track));
+        paint_badge(painter, rect, text, ("clip_matte_badge", clip.id.0));
+    }
+}
+
+/// Paint a few words at the top right of a clip.
+pub(crate) fn paint_badge(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    text: String,
+    (name, id): (&'static str, u64),
+) {
     // On the right of what is in view, where the clip's own name leaves room.
     let right = rect.right().min(painter.clip_rect().right()) - 2.0 * space::ONE;
     let width = rect.width() / 2.0 - 2.0 * space::ONE;
@@ -96,7 +106,7 @@ pub(crate) fn paint_clip_badge(
         return;
     }
     let mut job = egui::text::LayoutJob::simple(
-        format!("Matte: {}", track_name(document, matte.track)),
+        text,
         egui::FontId::new(type_size::MICRO, egui::FontFamily::Proportional),
         color::TEXT_PRIMARY,
         width,
@@ -108,7 +118,7 @@ pub(crate) fn paint_clip_badge(
     let pill = egui::Rect::from_min_size(at, galley.size()).expand(2.0);
     painter.rect_filled(pill, radius::SM, color::SURFACE_RAISED);
     painter.galley(at, galley, color::TEXT_PRIMARY);
-    record_keyed_rect("clip_matte_badge", clip.id.0, pill);
+    record_keyed_rect(name, id, pill);
 }
 
 /// Mark a track that shapes a clip, beside the icon in its header: a square

@@ -166,7 +166,7 @@ fn resolved_layer_transform(clip: &Clip, local_at: TimeCode) -> LayerTransform {
 /// the enabled effects (master, per-axis and fine scale; coarse and fine
 /// offsets; rotation; last anchor wins) and `compositor.wgsl`'s vertex stage.
 #[allow(clippy::cast_possible_truncation)]
-fn transform_geometry(
+pub(crate) fn transform_geometry(
     clip: &Clip,
     at: TimeCode,
     image: egui::Rect,
@@ -874,7 +874,13 @@ fn matte_overlay_context_for(
         target,
         matte,
         aspect: f64::from(width.max(1)) / f64::from(height.max(1)),
-        transform: resolved_layer_transform(clip, local_at),
+        transform: LayerTransform {
+            carrier: (document.timeline().carrier(clip, position))
+                .map_or(LayerTransform::IDENTITY.carrier, |parents| {
+                    parents.shares(document.resolution)
+                }),
+            ..resolved_layer_transform(clip, local_at)
+        },
         key: MatteViewKey {
             session_id,
             revision,
@@ -1080,7 +1086,7 @@ impl KinewrightApp {
 
     /// MO2 R26: the selected video clip's first enabled `transform`, when the
     /// clip is active at the playhead.
-    fn transform_drag_target(&self) -> Option<(Clip, EffectId, TimeCode)> {
+    pub(crate) fn transform_drag_target(&self) -> Option<(Clip, EffectId, TimeCode)> {
         let session = self.focused();
         let document = session.view();
         let clip = session.selected_clip.and_then(|id| document.clip(id))?;
@@ -1096,7 +1102,7 @@ impl KinewrightApp {
 
     /// MO2 R26 (CC5 precedent): drag the layer body to move, a corner to
     /// scale — one undo step per drag via the MO1 R22 gesture pattern.
-    fn handle_transform_drag(
+    pub(crate) fn handle_transform_drag(
         &mut self,
         ui: &egui::Ui,
         response: &egui::Response,
@@ -1104,15 +1110,23 @@ impl KinewrightApp {
         (clip, effect, local): &(Clip, EffectId, TimeCode),
     ) {
         let (corners, center) = transform_geometry(clip, *local, image_rect);
+        let at = TimeCode(clip.timeline_start.0.saturating_add(local.0));
+        let carrying = crate::parent_ui::Carrying::of(self.focused().view(), clip, at, image_rect);
+        let corners = corners.map(|corner| carrying.seen(corner));
+        let controller = crate::parent_ui::is_controller(clip);
         let painter = ui.painter_at(response.rect);
         let stroke = egui::Stroke::new(1.0, color::ACCENT);
-        painter.add(egui::Shape::closed_line(corners.to_vec(), stroke));
-        for corner in corners {
-            painter.rect_filled(
-                egui::Rect::from_center_size(corner, egui::vec2(7.0, 7.0)),
-                0.0,
-                color::ACCENT,
-            );
+        if controller {
+            crate::parent_ui::paint_cross(&painter, carrying.seen(center));
+        } else {
+            painter.add(egui::Shape::closed_line(corners.to_vec(), stroke));
+            for corner in corners {
+                painter.rect_filled(
+                    egui::Rect::from_center_size(corner, egui::vec2(7.0, 7.0)),
+                    0.0,
+                    color::ACCENT,
+                );
+            }
         }
         let memory = egui::Id::new(("mo2-transform-drag", clip.id.0));
         let mut pending = InspectorEdits::default();
@@ -1128,7 +1142,8 @@ impl KinewrightApp {
                 value("y_percent", 0),
                 value("scale_percent", 100),
             ];
-            let scaling = corners.iter().any(|corner| corner.distance(origin) <= 10.0);
+            let scaling =
+                !controller && corners.iter().any(|corner| corner.distance(origin) <= 10.0);
             ui.data_mut(|data| data.insert_temp(memory, (origin, start, scaling)));
             pending.begin_gesture();
         }
@@ -1136,6 +1151,8 @@ impl KinewrightApp {
             && crate::inspector_ui::gesture_value_changed(response)
             && let Some(pointer) = response.interact_pointer_pos()
             && let Some((origin, start, scaling)) = ui.data(|data| data.get_temp(memory))
+            // The transform writes in the clip's own space, under its parents.
+            && let (Some(origin), Some(pointer)) = (carrying.own(origin), carrying.own(pointer))
         {
             let drag = TransformDrag {
                 origin,
@@ -1351,6 +1368,7 @@ impl KinewrightApp {
         if let Some(drag) = self.matte_overlay.drag()
             && (drag.session_id != context.key.session_id
                 || drag.window >= context.matte.window_count
+                || !context.transform.has_area()
                 || context.locked)
         {
             self.matte_overlay.end_drag();
@@ -2076,6 +2094,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         }];
         document.duration = TimeCode(timeline_start.0 + 30);
         document.validate().expect("the fixture is a legal project");
@@ -2795,6 +2814,7 @@ pub(crate) mod mo2_tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 }],
             }],
             fps: Rational::new(30, 1).expect("valid fps"),

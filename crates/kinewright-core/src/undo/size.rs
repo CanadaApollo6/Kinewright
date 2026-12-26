@@ -152,6 +152,15 @@ fn break_fan_out(
     Ok((live, encoded))
 }
 
+/// Taking away or cutting a clip can point every layer that follows it at
+/// another part, whose number is longer.
+fn relink_fan_out(timeline: crate::Timeline<'_>) -> u64 {
+    const LONGEST_ID: u64 = 20;
+    let clips = timeline.tracks.iter().flat_map(|track| &track.clips);
+    let links = clips.filter(|clip| clip.parent_clip().is_some()).count();
+    LONGEST_ID.saturating_mul(links as u64)
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "exhaustive growth classification for all operation kinds"
@@ -198,6 +207,17 @@ pub(super) fn reservation(
         } => crop_fan_out(document, *resolution)?,
         _ => (0, 0),
     };
+    let relinked = match operation {
+        O::DeleteClip { .. }
+        | O::RippleDeleteClip { .. }
+        | O::SplitClip { .. }
+        | O::OverwriteMove { .. }
+        | O::PasteClips { .. }
+        | O::ThreePointEdit { .. }
+        | O::PatchedThreePointEdit { .. } => relink_fan_out(timeline),
+        _ => 0,
+    };
+    let fan_encoded = fan_encoded.saturating_add(relinked);
     let copied = copied.saturating_add(fan_live);
     let copied_encoded = copied_encoded.saturating_add(fan_encoded);
     let growth = match operation {
@@ -208,8 +228,10 @@ pub(super) fn reservation(
         | O::SetClipGainEnvelope { .. }
         | O::SetTitleParam { .. }
         | O::SetTitleRevealCurve { .. }
+        | O::SetTitleAnimation { .. }
         | O::SetMarkerParam { .. }
         | O::SetTemplateFields { .. }
+        | O::SetClipParent { .. }
         | O::SetAudioMaster { .. } => DocumentBound {
             encoded: encoded.saturating_mul(4).saturating_add(256),
             // Replacements own their complete new payload. BTreeMap insertion
@@ -554,5 +576,37 @@ mod tests {
             assert!(live <= RoleBounds::ORDINARY.document_live_bytes);
             assert_eq!(*history.document() == before, !fits);
         }
+    }
+
+    /// Deleting one part of a clip points its layers at the other, whose number
+    /// can be nineteen digits longer.
+    #[test]
+    fn a_deletion_reserves_for_every_layer_that_follows_another_part() {
+        let mut document = footage(2_000, &[]);
+        let part = ClipId(u64::MAX - 1);
+        document.tracks[0].clips[1].id = part;
+        // The second clip goes on where the first ends, as after a cut.
+        document.tracks[0].clips[1].source_range = TimeCode(1)..TimeCode(2);
+        for clip in document
+            .tracks
+            .iter_mut()
+            .flat_map(|track| &mut track.clips)
+        {
+            if clip.id != ClipId(1) && clip.id != part {
+                clip.parent = Some(Box::new(crate::ParentLink {
+                    clip: Some(ClipId(1)),
+                    ..crate::ParentLink::default()
+                }));
+            }
+        }
+        let size = DocumentBound::charge(&document).unwrap();
+        let delete = O::DeleteClip { clip: ClipId(1) };
+        let mut budget = ReplayBudget::workspace(u64::MAX).unwrap();
+        let reserved = reservation(&document, &delete, size, &mut budget).unwrap();
+        let mut after = capacity::copy_document(&document);
+        delete.apply(&mut after).unwrap();
+        let grown = DocumentBound::charge(&after).unwrap().encoded - size.encoded;
+        assert!(grown > 30_000, "{grown}");
+        assert!(reserved.encoded >= grown, "{} {grown}", reserved.encoded);
     }
 }

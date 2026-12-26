@@ -1,32 +1,35 @@
 use std::sync::Arc;
 
-use ab_glyph::{Font, FontArc, OutlinedGlyph, PxScale, PxScaleFont, ScaleFont, point};
 use kinewright_core::{
-    FrameTexture, MediaError, Title, TitleAlignment, title_color, title_font, title_font_size,
-    title_layout,
+    FrameTexture, MediaError, Title, TitlePixelBounds, title_color, title_edge_pixels, title_font,
+    title_layout, title_pieces,
 };
 
-const SCRIM_COLOR: [u8; 4] = [0x05, 0x07, 0x0A, 184];
-const CAPTION_OUTLINE_COLOR: [u8; 4] = [0x05, 0x07, 0x0A, 224];
+mod letters;
+#[cfg(test)]
+mod moving_tests;
+#[cfg(test)]
+mod plain_tests;
 
-pub(crate) struct TitleRasterizer {
-    /// Regular, then bold.
-    fonts: [&'static FontArc; 2],
-}
+use letters::{Canvas, Ink};
+
+const SCRIM_COLOR: [u8; 4] = [0x05, 0x07, 0x0A, 184];
+
+pub(crate) struct TitleRasterizer;
 
 impl TitleRasterizer {
+    /// Load the fonts, so that the first title does not wait for them.
     pub(crate) fn new() -> Self {
-        Self {
-            fonts: [false, true].map(title_font),
+        for bold in [false, true] {
+            let _ = title_font(bold);
         }
+        Self
     }
 
     /// Rasterize a declarative title to a transparent full-frame RGBA layer.
     #[allow(
-        clippy::cast_precision_loss,
-        clippy::cast_possible_truncation,
-        clippy::cast_possible_wrap,
-        clippy::cast_sign_loss
+        clippy::unused_self,
+        reason = "a rasterizer stands for fonts that are loaded"
     )]
     pub(crate) fn rasterize(
         &self,
@@ -43,18 +46,6 @@ impl TitleRasterizer {
             .ok_or_else(|| MediaError::Backend("title color token is invalid".to_owned()))?;
         let layout = title_layout(title, resolution)
             .ok_or_else(|| MediaError::Backend("title cannot fit its safe area".to_owned()))?;
-        let px = layout.font_pixels as f32;
-        let scale = PxScale::from(px);
-        let bold = title_font_size(title.font_size_token).is_some_and(|size| size.bold);
-        let font = self.fonts[usize::from(bold)];
-        let scaled = font.as_scaled(scale);
-        let line_height = layout.line_height_pixels as f32;
-        let line_widths = layout
-            .lines
-            .iter()
-            .map(|line| line_width(&scaled, line.as_str()))
-            .collect::<Vec<_>>();
-        let block_top = layout.text_bounds.top as f32;
         let pixel_count = usize::try_from(width)
             .unwrap_or(usize::MAX)
             .saturating_mul(usize::try_from(height).unwrap_or(usize::MAX));
@@ -74,54 +65,18 @@ impl TitleRasterizer {
             );
         }
 
-        let mut hidden_after = title.revealed_characters().unwrap_or(usize::MAX);
-        'lines: for (line_index, line) in layout.lines.iter().enumerate() {
-            let line_width = line_widths[line_index];
-            let mut cursor_x = match title.alignment {
-                TitleAlignment::Left => layout.text_bounds.left as f32,
-                TitleAlignment::Center => (width as f32 - line_width) * 0.5,
-                TitleAlignment::Right => layout.text_bounds.right as f32 - line_width,
-            };
-            let baseline = block_top + line_index as f32 * line_height + scaled.ascent();
-            let mut previous = None;
-            for character in line.chars() {
-                if !character.is_whitespace() {
-                    let Some(left) = hidden_after.checked_sub(1) else {
-                        break 'lines;
-                    };
-                    hidden_after = left;
-                }
-                let id = font.glyph_id(character);
-                if let Some(previous) = previous {
-                    cursor_x += scaled.kern(previous, id);
-                }
-                let glyph = id.with_scale_and_position(scale, point(cursor_x, baseline));
-                if let Some(outlined) = font.outline_glyph(glyph) {
-                    if title.caption_preset.is_some() && !title.background_scrim {
-                        let radius =
-                            i32::try_from((layout.font_pixels / 32).clamp(2, 4)).unwrap_or(2);
-                        draw_glyph(
-                            &mut rgba,
-                            resolution,
-                            &outlined,
-                            CAPTION_OUTLINE_COLOR,
-                            &[
-                                (-radius, -radius),
-                                (0, -radius),
-                                (radius, -radius),
-                                (-radius, 0),
-                                (radius, 0),
-                                (-radius, radius),
-                                (0, radius),
-                                (radius, radius),
-                            ],
-                        );
-                    }
-                    draw_glyph(&mut rgba, resolution, &outlined, color.rgba, &[(0, 0)]);
-                }
-                cursor_x += scaled.h_advance(id);
-                previous = Some(id);
-            }
+        let mut canvas = Canvas {
+            rgba: &mut rgba,
+            bounds: TitlePixelBounds {
+                left: 0,
+                top: 0,
+                right: i32::try_from(width).unwrap_or(i32::MAX),
+                bottom: i32::try_from(height).unwrap_or(i32::MAX),
+            },
+        };
+        let mut ink = Ink::new(color.rgba, title_edge_pixels(title, &layout));
+        for piece in title_pieces(title, &layout, width) {
+            ink.draw(&mut canvas, piece);
         }
 
         Ok(FrameTexture {
@@ -130,57 +85,6 @@ impl TitleRasterizer {
             rgba: Arc::new(rgba),
         })
     }
-}
-
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss
-)]
-fn draw_glyph(
-    rgba: &mut [u8],
-    resolution: (u32, u32),
-    glyph: &OutlinedGlyph,
-    color: [u8; 4],
-    offsets: &[(i32, i32)],
-) {
-    let bounds = glyph.px_bounds();
-    for &(offset_x, offset_y) in offsets {
-        glyph.draw(|x, y, coverage| {
-            let pixel_x = bounds.min.x.floor() as i32 + x as i32 + offset_x;
-            let pixel_y = bounds.min.y.floor() as i32 + y as i32 + offset_y;
-            if pixel_x >= 0
-                && pixel_y >= 0
-                && pixel_x < resolution.0 as i32
-                && pixel_y < resolution.1 as i32
-            {
-                let offset = (usize::try_from(pixel_y).unwrap()
-                    * usize::try_from(resolution.0).unwrap()
-                    + usize::try_from(pixel_x).unwrap())
-                    * 4;
-                let alpha = (coverage * f32::from(color[3])).round() as u8;
-                blend_pixel(
-                    &mut rgba[offset..offset + 4],
-                    [color[0], color[1], color[2], alpha],
-                );
-            }
-        });
-    }
-}
-
-fn line_width(font: &PxScaleFont<&FontArc>, text: &str) -> f32 {
-    let mut width = 0.0;
-    let mut previous = None;
-    for character in text.chars() {
-        let id = font.glyph_id(character);
-        if let Some(previous) = previous {
-            width += font.kern(previous, id);
-        }
-        width += font.h_advance(id);
-        previous = Some(id);
-    }
-    width
 }
 
 #[allow(clippy::cast_possible_wrap)]
@@ -201,31 +105,10 @@ fn fill_rect(rgba: &mut [u8], resolution: (u32, u32), rect: (i32, i32, i32, i32)
     }
 }
 
-fn blend_pixel(destination: &mut [u8], source: [u8; 4]) {
-    let source_alpha = u32::from(source[3]);
-    let destination_alpha = u32::from(destination[3]);
-    let inverse = 255 - source_alpha;
-    let output_alpha = source_alpha + (destination_alpha * inverse + 127) / 255;
-    if output_alpha == 0 {
-        destination.copy_from_slice(&[0, 0, 0, 0]);
-        return;
-    }
-    for channel in 0..3 {
-        let source_premultiplied = u32::from(source[channel]) * source_alpha;
-        let destination_premultiplied =
-            u32::from(destination[channel]) * destination_alpha * inverse / 255;
-        destination[channel] = u8::try_from(
-            (source_premultiplied + destination_premultiplied + output_alpha / 2) / output_alpha,
-        )
-        .unwrap_or(u8::MAX);
-    }
-    destination[3] = u8::try_from(output_alpha).unwrap_or(u8::MAX);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kinewright_core::CaptionPreset;
+    use kinewright_core::{CaptionPreset, TitleAlignment};
 
     #[test]
     fn same_title_rasterizes_to_identical_pixels() {

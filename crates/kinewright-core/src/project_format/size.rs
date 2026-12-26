@@ -4,6 +4,7 @@
 //! turns and moves it by shares of that frame. So a frame of another shape
 //! stretches footage unless it is cropped, and moves placed layers with it.
 
+mod carried;
 mod mattes;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,9 +12,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::composite::Timeline;
 use crate::{
     Clip, ClipContent, ClipId, CompositeId, Document, Effect, EffectId, MAIN_TIMELINE, ParamValue,
-    TimeCode, Track, TrackKind, is_matte_capable_color_node, mask_window_parameter_names,
+    Parents, TimeCode, Track, TrackKind, is_matte_capable_color_node, mask_window_parameter_names,
     matte_window_parameter_names, title_layout, window_count_parameter,
 };
+use carried::{Carried, carried, first_frame};
 use mattes::{MattePair, matte_groups, matte_pairs};
 
 const SHAPE: &str = "target_aspect_basis_points";
@@ -55,6 +57,9 @@ pub enum FormatCheck {
     /// A title with more text than the frame has room for, which cannot be
     /// drawn.
     TitleFit,
+    /// A layer that follows another one, or has an offset, in a frame of
+    /// another shape.
+    Parent,
 }
 
 /// What a new picture size changes.
@@ -99,6 +104,7 @@ pub fn size_change(document: &Document, to: (u32, u32), keep_shapes: bool) -> Si
         }
     }
     let mut after = Vec::with_capacity(layers.len());
+    let carried = carried(document, to, keep_shapes);
     for layer in &layers {
         let remedy = remedies.get(&layer.key());
         if remedy.is_some() {
@@ -112,7 +118,7 @@ pub fn size_change(document: &Document, to: (u32, u32), keep_shapes: bool) -> Si
             remedy.apply(&mut clip);
         }
         if layer.resized() {
-            change.placed.extend(layer.placed(&clip));
+            (change.placed).extend(layer.placed(&clip, carried.get(&layer.key())));
         }
         let cannot_crop = keep_shapes && matches!(remedy, Some(Err(_)));
         for check in layer.checks(&clip, cannot_crop) {
@@ -143,11 +149,14 @@ pub fn layer_places(
     }
     for timeline in document.timelines() {
         let tracks = (timeline.tracks.iter()).filter(|track| track.kind == TrackKind::Video);
-        for clip in tracks.flat_map(|track| &track.clips) {
-            if clips.contains(&clip.id) {
-                let view = View::of(clip, TimeCode::ZERO);
-                places.insert(clip.id, view.place(timeline.resolution));
-            }
+        let wanted: Vec<_> = (tracks.flat_map(|track| &track.clips))
+            .filter(|clip| clips.contains(&clip.id))
+            .collect();
+        let parents = Parents::of(timeline, wanted.iter().copied());
+        for clip in wanted {
+            let view = View::of(clip, TimeCode::ZERO);
+            let by = first_frame(&parents, clip, timeline.resolution);
+            places.insert(clip.id, view.place(timeline.resolution, by));
         }
     }
     places
@@ -335,21 +344,14 @@ impl Layer<'_> {
         View::of(clip, at).map(shape(self.picture[size]), pixels(self.frame[size]))
     }
 
-    fn placed(&self, after: &Clip) -> Option<PlacedLayer> {
+    fn placed(&self, after: &Clip, carried: Option<&Carried>) -> Option<PlacedLayer> {
         let views = [self.clip, after].map(|clip| View::of(clip, TimeCode::ZERO));
-        let moves = (self.clip.effects.iter())
-            .filter(|effect| effect.name == "transform" && may_apply(effect))
-            .any(|effect| {
-                (effect.keyframes.values().chain(&effect.enabled_curve)).any(|curve| {
-                    let mut keys = curve.keyframes.iter().map(|key| key.value);
-                    keys.next()
-                        .is_some_and(|first| keys.any(|key| key != first))
-                })
-            });
-        if !moves && views.iter().all(View::fills_the_frame) {
+        let moves = moves(self.clip) || carried.is_some_and(|carried| carried.moves);
+        if !moves && carried.is_none() && views.iter().all(View::fills_the_frame) {
             return None;
         }
-        let [old, new] = [0, 1].map(|index| views[index].place(self.frame[index]));
+        let by = carried.map_or([Affine::NOTHING; 2], |carried| carried.by);
+        let [old, new] = [0, 1].map(|index| views[index].place(self.frame[index], by[index]));
         (old != new).then_some(PlacedLayer {
             timeline: self.timeline.id,
             clip: self.clip.id,
@@ -383,6 +385,10 @@ impl Layer<'_> {
         }
         if !self.reshaped() {
             return checks;
+        }
+        // A turned or fitted parent does not take its layers with it as before.
+        if self.clip.parent.is_some() {
+            checks.push(FormatCheck::Parent);
         }
         let crops = |clip: &Clip| View::of(clip, TimeCode::ZERO).crop;
         let shifted = self.redrawn() || crops(self.clip) != crops(after);
@@ -595,6 +601,19 @@ fn track_checks(
     }
 }
 
+/// Whether its own keys move, turn or scale a clip.
+fn moves(clip: &Clip) -> bool {
+    (clip.effects.iter())
+        .filter(|effect| effect.name == "transform" && may_apply(effect))
+        .any(|effect| {
+            (effect.keyframes.values().chain(&effect.enabled_curve)).any(|curve| {
+                let mut keys = curve.keyframes.iter().map(|key| key.value);
+                keys.next()
+                    .is_some_and(|first| keys.any(|key| key != first))
+            })
+        })
+}
+
 fn may_apply(effect: &Effect) -> bool {
     effect.enabled || effect.enabled_curve.is_some()
 }
@@ -725,14 +744,17 @@ impl View {
             && near(self.rotation, 0.0)
     }
 
-    /// The middle of the layer, from the middle of the frame, and its size.
-    fn place(self, frame: (u32, u32)) -> ([i64; 2], [i64; 2]) {
+    /// The middle of the layer, from the middle of the frame, and its size,
+    /// after its parents carried it.
+    fn place(self, frame: (u32, u32), carrier: Affine) -> ([i64; 2], [i64; 2]) {
         let frame = pixels(frame);
         // Without its crop, the picture is the whole layer.
         let view = Self { crop: None, ..self };
-        let middle = view.map(1.0, frame).apply([0.5; 2]);
-        let size = [view.scale[0] * frame[0], view.scale[1] * frame[1]];
-        (middle.map(rounded), size.map(rounded))
+        let whole = carrier.after(view.map(1.0, frame));
+        (
+            whole.apply([0.5; 2]).map(rounded),
+            whole.lengths().map(rounded),
+        )
     }
 
     /// From a picture of this shape, 0 to 1 each way, to pixels from the middle

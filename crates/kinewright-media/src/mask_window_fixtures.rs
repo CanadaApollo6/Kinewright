@@ -366,5 +366,46 @@ fn a_masked_frame_exports_as_it_previews() {
     let blue = solid(3, BLUE, BlendMode::Normal, vec![opacity(1, 30)]);
     let mut document = document(vec![below, masked(vec![mask]), blue]);
     document.fps = kinewright_core::Rational::new(10, 1).expect("a frame rate");
-    exports_as_it_previews(&mut r, &document);
+    exports_as_it_previews(&mut r, &document, 0, 12);
+}
+
+/// The edge of a window cuts an already softened solid. Applying the mask
+/// before the blur would soften the window itself. The padding needed for a
+/// fading blur must not move either window.
+#[test]
+fn windows_cut_the_blurred_picture_in_their_original_positions() {
+    let Some(mut r) = renderer() else {
+        return;
+    };
+    let windows = effect(
+        1,
+        "mask",
+        &[
+            ("window_count", 2),
+            ("window0_center_x_basis_points", 3200),
+            ("window0_half_width_basis_points", 950),
+            ("window0_half_height_basis_points", 1600),
+            ("window0_rotation_centidegrees", 2300),
+            ("window1_center_x_basis_points", 6800),
+            ("window1_half_width_basis_points", 1400),
+            ("window1_half_height_basis_points", 1800),
+            ("window1_shape_token", 2),
+            ("window1_feather_basis_points", 2500),
+        ],
+    );
+    let base = document(vec![plate(), masked(vec![windows.clone()])]);
+    let expected = matched(&mut r, &base, 4, "two windows without blur");
+    for edge in [0, 1] {
+        let blur = effect(
+            2,
+            "gaussian_blur",
+            &[("edge_token", edge), ("radius_basis_points", 800)],
+        );
+        let blurred = document(vec![plate(), masked(vec![windows.clone(), blur])]);
+        let error = difference(&working(&mut r, &blurred, 4), &expected);
+        assert!(
+            error <= 0.003,
+            "edge {edge} moved a window or blurred its edge by {error}"
+        );
+    }
 }

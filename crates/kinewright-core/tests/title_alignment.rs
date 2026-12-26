@@ -121,7 +121,7 @@ fn alignment_is_set_read_saved_and_kept_through_a_split() {
             Some(ParamValue::Text(name.into()))
         );
         assert_eq!(
-            title(&document).evaluated_at(TimeCode(3)),
+            title(&document).evaluated_at(TimeCode(3), TimeCode(40)),
             *title(&document)
         );
 

@@ -184,6 +184,10 @@ impl MattePair {
         if pair.iter().any(|(layer, _)| layer.redrawn_inside()) {
             return false;
         }
+        // With the same parent and offset they are carried alike.
+        if pair[0].1.parent != pair[1].1.parent {
+            return false;
+        }
         let between = |at: TimeCode, size: usize| {
             let [user, matte] = pair.map(|(layer, after)| -> Affine {
                 let clip = if size == 0 { layer.clip } else { after };

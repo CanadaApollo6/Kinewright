@@ -47,7 +47,7 @@ const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 // pre-MO1 word keeps its offset. (The constant used to read 48 with only 46
 // words on either side — two trailing zero words from the CC4 reclaim era;
 // the `as_bytes` length assert below pins the constant to the layout now.)
-const UNIFORM_FLOATS: usize = 62;
+const UNIFORM_FLOATS: usize = 70;
 const UNIFORM_SIZE: u64 = UNIFORM_FLOATS as u64 * 4;
 const UNIFORM_BYTES: usize = UNIFORM_FLOATS * 4;
 /// `vec4<u32>` header of the CC3 grade buffer: active node count, curve
@@ -561,7 +561,8 @@ const fn blend_word(blend: BlendMode) -> f32 {
 /// MO2 R13: the selector of the full-raster Push backdrop draw.
 const PUSH_BACKDROP_WORD: f32 = 7.0;
 
-/// MO2 R10: a `Normal` adjustment, validated against the accumulator.
+/// MO2 R10: a `Normal` layer blended and validated against the accumulator: an
+/// adjustment, or one with light around it that adds to what is below.
 const VALIDATED_NORMAL_WORD: f32 = 8.0;
 
 /// MO3: added to a draw's word when what lies below it may be transparent, as
@@ -581,6 +582,42 @@ const PREMULTIPLIED_INPUT: f32 = 2.0;
 const TRACK_MATTE: f32 = 64.0;
 const TRACK_MATTE_LUMA: f32 = 128.0;
 const TRACK_MATTE_INVERT: f32 = 256.0;
+
+/// The word that tells the shader how a layer meets what lies below it.
+fn draw_word(mode: LayerMode, bindings: &LayerBindings<'_>, lit: bool) -> f32 {
+    let adjustment = mode.role == LayerRole::Adjustment;
+    // MO2 R10: a `Normal` adjustment is validated against its snapshot, and so
+    // is light, which adds to what is below.
+    let mut word = if (adjustment || lit) && mode.blend.is_normal() {
+        VALIDATED_NORMAL_WORD
+    } else {
+        blend_word(mode.blend)
+    };
+    if lit {
+        word += picture_passes::LIT_INPUT;
+    }
+    if bindings.below != Below::Opaque {
+        word += TRANSPARENT_BELOW;
+        if bindings.below == Below::Lit {
+            word += picture_passes::LIT_BELOW;
+        }
+        if adjustment {
+            word += REPLACES_BELOW;
+        }
+    }
+    word
+}
+
+/// The step that draws a layer. Inside a shot one that reads what lies below
+/// blends in the shader and is stored as it is; the frame's own opaque emission
+/// passes through the fixed-function blend unchanged.
+const fn draw_step(index: usize, reads: bool, inside_shot: bool) -> Step {
+    if reads && inside_shot {
+        Step::Replace(index)
+    } else {
+        Step::Draw(index)
+    }
+}
 
 /// Does this layer read what lies below it, so the pass must split for it?
 fn reads_below<F: CompositorInput>(layer: &CompositorLayer<'_, F>) -> bool {
@@ -867,6 +904,7 @@ pub struct Compositor {
     point_sampler: wgpu::Sampler,
     pipeline: wgpu::RenderPipeline,
     replace_pipeline: wgpu::RenderPipeline,
+    picture_pipelines: picture_passes::PicturePipelines,
     lut_cache: Mutex<HashMap<PathBuf, CachedCubeLut>>,
     /// The `S = 2` identity lattice bound in the legacy slot when no layer
     /// effect supplies one.  Held once, not rebuilt per frame, so its `Arc`
@@ -902,6 +940,12 @@ pub struct Compositor {
 mod clip_matte;
 #[path = "upload_ring.rs"]
 mod upload_ring;
+
+#[path = "picture_place.rs"]
+mod picture_place;
+
+#[path = "picture_passes.rs"]
+mod picture_passes;
 
 impl Drop for Compositor {
     fn drop(&mut self) {
@@ -1231,6 +1275,8 @@ struct LayerResources {
 /// submitted, then recycled.
 #[derive(Default)]
 struct FrameResources {
+    /// Some of the frame's light can lie beyond the covered pixels.
+    has_glow: bool,
     upload_batch: Option<upload_ring::UploadLease>,
     layers: Vec<LayerResources>,
     /// MO2 R13: pooled accumulator snapshots A (and B), and MO3 composite
@@ -1244,9 +1290,17 @@ struct FrameResources {
     /// atlas staging, held while their submission may still run.
     output: Option<HeldTexture>,
     buffers: Vec<Ledgered<wgpu::Buffer>>,
+    /// The stages of the layers with a blur, a glow or a shadow.
+    pictures: Vec<picture_passes::PictureJob>,
     /// MO2 R28 (ME16): set when the readback wait ended without completion
     /// (a poll error, device loss); true once the submission completes.
     pending: Option<Arc<AtomicBool>>,
+}
+
+/// Linear colour and coverage. A glow can contribute colour at zero coverage.
+pub(crate) struct LayerImage {
+    pub image: LinearRgbaImage,
+    pub has_glow: bool,
 }
 
 /// One entry of a frame's schedule.
@@ -1258,6 +1312,8 @@ enum Step {
     Replace(usize),
     /// End the pass and copy the accumulator into snapshot `index`.
     Snapshot(usize),
+    /// End the pass and run `FrameResources::pictures[index]`.
+    Picture(usize),
 }
 
 /// MO3: one composite shot's picture, drawn before the layers that show it.
@@ -1276,6 +1332,9 @@ struct Staging<'f> {
     flags: &'f wgpu::Buffer,
     /// Every shot drawn for this frame, each after the shots it shows.
     shots: Vec<ShotPass>,
+    pictures: &'f mut Vec<picture_passes::PictureJob>,
+    buffers: &'f mut Vec<Ledgered<wgpu::Buffer>>,
+    scratch: picture_passes::Scratch,
 }
 
 /// One raster to stage: the frame itself, or a composite shot's picture.
@@ -1288,15 +1347,46 @@ struct Raster {
     shot_slot: Option<u64>,
 }
 
+impl Raster {
+    /// A frame of its own, not inside a shot.
+    const fn frame(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            shot_slot: None,
+        }
+    }
+}
+
+/// What a frame's layers are drawn onto.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ground {
+    Black,
+    /// Nothing, so the frame keeps its transparency.
+    Transparent,
+}
+
+/// MO3: what the layers below a draw have left.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Below {
+    /// The frame, which is black where nothing was drawn.
+    Opaque,
+    /// A shot, which may be transparent.
+    Transparent,
+    /// A shot with light that covers nothing.
+    Lit,
+}
+
 /// What one draw reads besides its own uniforms.
 struct LayerBindings<'a> {
+    /// Mask and original raster for the stage that places the layer.
+    mask: Option<(&'a Effect, (u32, u32))>,
     /// MO2 R18: an adjustment's source, the snapshot of the layers below it;
     /// MO3: a composite shot's finished picture.
     source: Option<&'a wgpu::TextureView>,
     /// MO3: `source` carries transparency, multiplied into its colour.
     premultiplied: bool,
-    /// MO3: what lies below may be transparent.
-    transparent_below: bool,
+    below: Below,
     /// The accumulator snapshot a special blend reads, else the placeholder.
     accumulator: &'a wgpu::TextureView,
     /// The validity slot and its byte offset.
@@ -1304,6 +1394,10 @@ struct LayerBindings<'a> {
     /// MO5: the picture that shapes this draw, at this raster's size, and how
     /// the shader reads it.
     matte: Option<(&'a wgpu::TextureView, f32)>,
+    /// `source` has light that covers nothing.
+    lit: bool,
+    /// This draw is only a stage of the layer.
+    part: Option<picture_passes::Part>,
 }
 
 struct CachedCubeLut {
@@ -1327,7 +1421,7 @@ pub(crate) struct LayerParams {
     crop_right: f32,
     crop_top: f32,
     crop_bottom: f32,
-    reframe_aspect: f32,
+    pub(crate) reframe_aspect: f32,
     reframe_focus_x: f32,
     reframe_focus_y: f32,
     exposure: f32,
@@ -1396,6 +1490,10 @@ pub(crate) struct LayerParams {
     key_screen_softness: f32,
     key_screen_spill: f32,
     key_screen_balance: f32,
+    /// [`Carrier::rows`](crate::carrier::Carrier), applied to the placed quad
+    /// when `carrier_on` is not 0.
+    pub(crate) carrier: [f32; 6],
+    pub(crate) carrier_on: f32,
 }
 
 impl Default for LayerParams {
@@ -1465,8 +1563,48 @@ impl Default for LayerParams {
             key_screen_softness: 0.0,
             key_screen_spill: 0.0,
             key_screen_balance: 0.0,
+            carrier: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            carrier_on: 0.0,
         }
     }
+}
+
+fn layer_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    label: &str,
+    blend: Option<wgpu::BlendState>,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vertex_main"),
+            buffers: &[],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fragment_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: OUTPUT_FORMAT,
+                blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleStrip,
+            strip_index_format: None,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 impl Compositor {
@@ -1573,37 +1711,8 @@ impl Compositor {
             label: Some("Kinewright compositor shader"),
             source: wgpu::ShaderSource::Wgsl(COMPOSITOR_SHADER_SOURCE.into()),
         });
-        let build_pipeline = |label, blend| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vertex_main"),
-                    buffers: &[],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fragment_main"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: OUTPUT_FORMAT,
-                        blend,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleStrip,
-                    strip_index_format: None,
-                    ..Default::default()
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
+        let build_pipeline =
+            |label, blend| layer_pipeline(device, &pipeline_layout, &shader, label, blend);
         let pipeline = build_pipeline(
             "Kinewright compositor pipeline",
             Some(wgpu::BlendState {
@@ -1666,6 +1775,7 @@ impl Compositor {
             point_sampler,
             pipeline,
             replace_pipeline,
+            picture_pipelines: picture_passes::PicturePipelines::default(),
             lut_cache: Mutex::new(HashMap::new()),
             identity_lut: Arc::new(CubeLut::identity()),
             lut_atlas_cache: Mutex::new(Vec::new()),
@@ -2010,6 +2120,19 @@ impl Compositor {
         library: Option<&LutLibrary>,
         matte_debug: Option<MatteDebugSelection>,
     ) -> Result<(HeldTexture, FrameResources, wgpu::CommandEncoder), MediaError> {
+        self.composite_on(Ground::Black, width, height, layers, library, matte_debug)
+    }
+
+    /// [`Self::composite`] on a stated [`Ground`].
+    fn composite_on<F: CompositorInput>(
+        &self,
+        ground: Ground,
+        width: u32,
+        height: u32,
+        layers: &[CompositorLayer<'_, F>],
+        library: Option<&LutLibrary>,
+        matte_debug: Option<MatteDebugSelection>,
+    ) -> Result<(HeldTexture, FrameResources, wgpu::CommandEncoder), MediaError> {
         if width == 0 || height == 0 {
             return Err(MediaError::Backend(
                 "compositor output resolution must be non-zero".to_owned(),
@@ -2034,7 +2157,12 @@ impl Compositor {
         let output = self.gpu.charge_texture(output);
         self.sweep_retired();
         let mut frame = FrameResources::default();
-        let staged = self.stage_frame(width, height, layers, library, matte_debug, &mut frame);
+        // A transparent frame is drawn as a composite shot is.
+        let raster = Raster {
+            shot_slot: (ground == Ground::Transparent).then_some(0),
+            ..Raster::frame(width, height)
+        };
+        let staged = self.stage_frame(raster, layers, library, matte_debug, &mut frame);
         let (steps, shots) = match staged {
             Ok(staged) => staged,
             Err(error) => {
@@ -2070,16 +2198,13 @@ impl Compositor {
         } else {
             steps
         };
+        let clear = match ground {
+            Ground::Black => wgpu::Color::BLACK,
+            Ground::Transparent => wgpu::Color::TRANSPARENT,
+        };
         // A coverage render draws the layer it shows last.
         let alone = matte_debug.is_some();
-        self.encode_raster(
-            &mut encoder,
-            &frame,
-            &output,
-            wgpu::Color::BLACK,
-            steps,
-            alone,
-        );
+        self.encode_raster(&mut encoder, &frame, &output, clear, steps, alone);
         Ok((output, frame, encoder))
     }
 
@@ -2121,7 +2246,7 @@ impl Compositor {
                 });
                 pass.set_pipeline(&self.pipeline);
                 while let Some(step) =
-                    steps.next_if(|step| matches!(step, Step::Draw(_) | Step::Replace(_)))
+                    steps.next_if(|step| !matches!(step, Step::Snapshot(_) | Step::Picture(_)))
                 {
                     match step {
                         Step::Replace(index) => {
@@ -2134,23 +2259,31 @@ impl Compositor {
                             pass.set_bind_group(0, &frame.layers[index].bind_group, &[]);
                             pass.draw(0..4, 0..1);
                         }
-                        Step::Snapshot(_) => {}
+                        Step::Snapshot(_) | Step::Picture(_) => {}
                     }
                 }
             }
             load = wgpu::LoadOp::Load;
-            let Some(Step::Snapshot(snapshot)) = steps.next() else {
+            if steps.peek().is_none() {
                 break;
-            };
-            encoder.copy_texture_to_texture(
-                target.as_image_copy(),
-                frame.snapshots[snapshot].1.as_image_copy(),
-                target.size(),
-            );
-            self.accumulator_copies.fetch_add(1, Ordering::Relaxed);
-            snapshots -= 1;
-            if last_alone && snapshots == 0 {
-                load = wgpu::LoadOp::Clear(clear);
+            }
+            while let Some(step) =
+                steps.next_if(|step| matches!(step, Step::Snapshot(_) | Step::Picture(_)))
+            {
+                if let Step::Picture(job) = step {
+                    self.encode_picture(encoder, frame, job);
+                } else if let Step::Snapshot(snapshot) = step {
+                    encoder.copy_texture_to_texture(
+                        target.as_image_copy(),
+                        frame.snapshots[snapshot].1.as_image_copy(),
+                        target.size(),
+                    );
+                    self.accumulator_copies.fetch_add(1, Ordering::Relaxed);
+                    snapshots -= 1;
+                    if last_alone && snapshots == 0 {
+                        load = wgpu::LoadOp::Clear(clear);
+                    }
+                }
             }
         }
     }
@@ -2166,8 +2299,7 @@ impl Compositor {
     /// an all-`Normal` frame, drawn in order.
     fn stage_frame<F: CompositorInput>(
         &self,
-        width: u32,
-        height: u32,
+        raster: Raster,
         layers: &[CompositorLayer<'_, F>],
         library: Option<&LutLibrary>,
         matte_debug: Option<MatteDebugSelection>,
@@ -2197,19 +2329,20 @@ impl Compositor {
                 .or(frame.pooled_flags.as_ref())
                 .unwrap_or(&self.dummy_validity),
             shots: Vec::new(),
+            pictures: &mut frame.pictures,
+            buffers: &mut frame.buffers,
+            scratch: Vec::new(),
         };
-        let raster = Raster {
-            width,
-            height,
-            shot_slot: None,
-        };
-        let steps = self.stage_layers(raster, layers, library, matte_debug, &mut staging)?;
+        let (steps, has_glow) =
+            self.stage_layers(raster, layers, library, matte_debug, &mut staging)?;
+        frame.has_glow = has_glow;
         let shots = staging.shots;
         frame.validity = validity;
         Ok((steps, shots))
     }
 
-    /// Stage one raster's layers, returning its draw/snapshot schedule.
+    /// Stage one raster's layers, returning its draw/snapshot schedule and
+    /// whether the raster ends up with light that covers nothing.
     ///
     /// MO2 R13: snapshot A holds `D0` before each special layer; a Push draws
     /// the full-raster backdrop from it; a special entering layer then
@@ -2226,7 +2359,7 @@ impl Compositor {
         library: Option<&LutLibrary>,
         matte_debug: Option<MatteDebugSelection>,
         staging: &mut Staging<'_>,
-    ) -> Result<Vec<Step>, MediaError> {
+    ) -> Result<(Vec<Step>, bool), MediaError> {
         let Raster { width, height, .. } = raster;
         let inside_shot = raster.shot_slot.is_some();
         let adjustment =
@@ -2245,12 +2378,9 @@ impl Compositor {
             format: OUTPUT_FORMAT,
             drawn: false,
         };
-        let first_snapshot = staging.snapshots.len();
         let mut views = Vec::with_capacity(snapshots);
         for _ in 0..snapshots {
-            let texture = self.acquire_layer_texture(key);
-            views.push(texture.create_view(&wgpu::TextureViewDescriptor::default()));
-            staging.snapshots.push((key, texture));
+            views.push(self.snapshot(key, staging));
         }
         // MO2 R12: an all-Normal frame stages today's storage only — one
         // exact layer-resource allocation, no schedule, snapshot or flags.
@@ -2266,7 +2396,8 @@ impl Compositor {
         let scheduled = snapshots > 0
             || inside_shot
             || (layers.iter())
-                .any(|layer| shot_of(layer).is_some() || layer.frame.matte().is_some());
+                .any(|layer| shot_of(layer).is_some() || layer.frame.matte().is_some())
+            || (layers.iter()).any(|layer| picture_passes::has_picture_effects(layer.effects));
         let mut mattes = BTreeMap::new();
         let mut steps = Vec::new();
         let mut schedule = |step| {
@@ -2274,16 +2405,7 @@ impl Compositor {
                 steps.push(step);
             }
         };
-        // Inside a shot a layer that reads what lies below blends in the
-        // shader and is stored as it is; the frame's own opaque emission
-        // passes through the fixed-function blend unchanged.
-        let draw = |index, special: bool| {
-            if special && inside_shot {
-                Step::Replace(index)
-            } else {
-                Step::Draw(index)
-            }
-        };
+        let mut lit_below = false;
         for (index, layer) in layers.iter().enumerate() {
             let validity = raster
                 .shot_slot
@@ -2296,34 +2418,53 @@ impl Compositor {
                     self.stage_matte(matte, raster, library, validity, &mut mattes, staging)
                 })
                 .transpose()?;
-            if reads_below(layer) {
-                schedule(Step::Snapshot(first_snapshot));
+            // Light adds to what is below, and the sum has to be checked.
+            let lit = !adjustment(layer)
+                && (shot.as_ref().is_some_and(|(_, lit)| *lit)
+                    || picture_passes::has_glow(layer.effects));
+            let special = layer.mode.is_special() || lit;
+            if lit && views.is_empty() {
+                views.push(self.snapshot(key, staging));
             }
-            let mut accumulator = if layer.mode.is_special() {
-                &views[0]
+            if special || reads_below(layer) {
+                schedule(Step::Snapshot(views[0].0));
+            }
+            let mut accumulator = if special {
+                &views[0].1
             } else {
                 &self.dummy_accumulator.0
             };
             if let Some(shift) = layer.transition.backdrop {
                 staging
                     .layers
-                    .push(self.backdrop_resources(&views[0], shift, raster)?);
-                schedule(draw(staging.layers.len() - 1, true));
+                    .push(self.backdrop_resources(&views[0].1, shift, raster)?);
+                schedule(draw_step(staging.layers.len() - 1, true, inside_shot));
                 // ME10: the opaque emission needs the true target below.
-                if layer.mode.is_special() {
-                    let target = usize::from(adjustment(layer));
-                    schedule(Step::Snapshot(first_snapshot + target));
-                    accumulator = &views[target];
+                if special {
+                    let target = &views[usize::from(adjustment(layer))];
+                    schedule(Step::Snapshot(target.0));
+                    accumulator = &target.1;
                 }
             }
             let bindings = LayerBindings {
+                mask: clip_matte::last(layer.effects, "mask").map(|mask| (mask, (width, height))),
                 source: if adjustment(layer) {
-                    Some(&views[0])
+                    Some(&views[0].1)
                 } else {
-                    shot.as_ref()
+                    shot.as_ref().map(|(view, _)| view)
                 },
+                lit: if adjustment(layer) {
+                    lit_below && inside_shot
+                } else {
+                    shot.as_ref().is_some_and(|(_, lit)| *lit)
+                },
+                part: None,
                 premultiplied: shot.is_some() || (inside_shot && adjustment(layer)),
-                transparent_below: inside_shot,
+                below: match (inside_shot, lit_below) {
+                    (false, _) => Below::Opaque,
+                    (true, false) => Below::Transparent,
+                    (true, true) => Below::Lit,
+                },
                 accumulator,
                 validity: (staging.flags, validity),
                 matte: matte.as_ref().map(|(view, word)| (view, *word)),
@@ -2331,6 +2472,18 @@ impl Compositor {
             let coverage_view = matte_debug
                 .filter(|selection| selection.layer_index == index)
                 .map(|selection| selection.view);
+            let staged = if coverage_view.is_none() {
+                self.stage_picture(layer, (width, height), library, &bindings, staging)?
+            } else {
+                None
+            };
+            if let Some(staged) = staged {
+                lit_below |= staged.lit;
+                schedule(staged.job);
+                schedule(staged.draw);
+                continue;
+            }
+            lit_below |= bindings.lit;
             staging.layers.push(self.layer_resources(
                 layer,
                 width,
@@ -2340,21 +2493,34 @@ impl Compositor {
                 &bindings,
                 staging.upload_batch,
             )?);
-            schedule(draw(staging.layers.len() - 1, layer.mode.is_special()));
+            let reads = layer.mode.is_special() || bindings.lit;
+            schedule(draw_step(staging.layers.len() - 1, reads, inside_shot));
         }
-        Ok(steps)
+        Ok((steps, lit_below))
+    }
+
+    /// A place for a copy of the raster, and its index among the frame's.
+    fn snapshot(
+        &self,
+        key: TexturePoolKey,
+        staging: &mut Staging<'_>,
+    ) -> (usize, wgpu::TextureView) {
+        let texture = self.acquire_layer_texture(key);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        staging.snapshots.push((key, texture));
+        (staging.snapshots.len() - 1, view)
     }
 
     /// MO3: stage a composite shot's layers into a transparent raster of their
     /// own, drawn before the layer that shows it. `validity` is that layer's
-    /// validity slot.
+    /// validity slot. Returned with whether it has light that covers nothing.
     fn stage_shot<F: CompositorInput>(
         &self,
         shot: &CompositeSource<'_, F>,
         library: Option<&LutLibrary>,
         validity: u64,
         staging: &mut Staging<'_>,
-    ) -> Result<wgpu::TextureView, MediaError> {
+    ) -> Result<(wgpu::TextureView, bool), MediaError> {
         let (width, height) = shot.resolution;
         if width == 0 || height == 0 {
             return Err(MediaError::Backend(
@@ -2371,7 +2537,7 @@ impl Compositor {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let raster = staging.snapshots.len();
         staging.snapshots.push((key, texture));
-        let steps = self.stage_layers(
+        let (steps, lit) = self.stage_layers(
             Raster {
                 width,
                 height,
@@ -2383,7 +2549,7 @@ impl Compositor {
             staging,
         )?;
         staging.shots.push(ShotPass { raster, steps });
-        Ok(view)
+        Ok((view, lit))
     }
 
     /// MO5: the picture that shapes a layer, drawn like a shot of one layer at
@@ -2395,7 +2561,7 @@ impl Compositor {
         raster: Raster,
         library: Option<&LutLibrary>,
         validity: u64,
-        staged: &mut BTreeMap<TrackId, wgpu::TextureView>,
+        staged: &mut BTreeMap<TrackId, (wgpu::TextureView, bool)>,
         staging: &mut Staging<'_>,
     ) -> Result<(wgpu::TextureView, f32), MediaError> {
         let mut word = TRACK_MATTE;
@@ -2405,8 +2571,9 @@ impl Compositor {
         if matte.invert {
             word += TRACK_MATTE_INVERT;
         }
-        if let Some(view) = staged.get(&matte.track) {
-            return Ok((view.clone(), word));
+        let read = |lit: bool| word + if lit { picture_passes::LIT_MATTE } else { 0.0 };
+        if let Some((view, lit)) = staged.get(&matte.track) {
+            return Ok((view.clone(), read(*lit)));
         }
         let Some(layer) = matte.layer else {
             // One transparent texel: reading past it gives nothing either.
@@ -2416,9 +2583,9 @@ impl Compositor {
             resolution: (raster.width, raster.height),
             layers: vec![layer],
         };
-        let view = self.stage_shot(&picture, library, validity, staging)?;
-        staged.insert(matte.track, view.clone());
-        Ok((view, word))
+        let (view, lit) = self.stage_shot(&picture, library, validity, staging)?;
+        staged.insert(matte.track, (view.clone(), lit));
+        Ok((view, read(lit)))
     }
 
     fn flags_buffer(&self, size: u64) -> Ledgered<wgpu::Buffer> {
@@ -2462,12 +2629,19 @@ impl Compositor {
         let atlas = self.lut_binding(&[], None)?.atlas;
         let grade = grade_buffer_bytes_for(&[], None, (width, height), None)?;
         let bindings = LayerBindings {
+            mask: None,
             source: Some(snapshot),
             premultiplied: transparent_below,
-            transparent_below,
+            below: if transparent_below {
+                Below::Transparent
+            } else {
+                Below::Opaque
+            },
             accumulator: snapshot,
             validity: (&*self.dummy_validity, 0),
             matte: None,
+            lit: false,
+            part: None,
         };
         Ok(self.bind_layer(
             None,
@@ -2599,6 +2773,7 @@ impl Compositor {
             && params.scale_x == 1.0
             && params.scale_y == 1.0
             && params.rotation == 0.0
+            && params.carrier_on == 0.0
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2634,32 +2809,18 @@ impl Compositor {
             params.frame_aspect = height as f32 / width as f32;
         }
         pixel_coverage_edge(&mut params, width, height);
-        params.blend_mode = blend_word(layer.mode.blend);
-        // MO2 R10: a `Normal` adjustment is validated against its snapshot.
-        if layer.mode.role == LayerRole::Adjustment && layer.mode.blend.is_normal() {
-            params.blend_mode = VALIDATED_NORMAL_WORD;
-        }
-        if bindings.transparent_below {
-            params.blend_mode += TRANSPARENT_BELOW;
-            if layer.mode.role == LayerRole::Adjustment {
-                params.blend_mode += REPLACES_BELOW;
-            }
-        }
-        params.blend_mode += bindings.matte.map_or(0.0, |(_, word)| word);
+        params.blend_mode = draw_word(layer.mode, bindings, bindings.lit)
+            + bindings.matte.map_or(0.0, |(_, word)| word);
+        let target =
+            (bindings.part.as_ref()).map_or((width, height), |part| part.take(&mut params));
         let mut grade_bytes = grade_buffer_bytes_for(
             layer.effects,
             library,
             (width, height),
             coverage_view.and_then(clip_matte::CoverageView::node),
         )?;
-        clip_matte::finish_layer(
-            layer.effects,
-            (width, height),
-            coverage_view,
-            &mut params,
-            &mut grade_bytes,
-        );
-        let sampler = if Self::is_pixel_exact_blit(layer, &params, width, height) {
+        clip_matte::finish_layer(bindings.mask, coverage_view, &mut params, &mut grade_bytes);
+        let sampler = if Self::is_pixel_exact_blit(layer, &params, target.0, target.1) {
             &self.point_sampler
         } else {
             &self.sampler
@@ -3693,8 +3854,31 @@ impl Compositor {
         layers: &[CompositorLayer<'_, F>],
         library: Option<&LutLibrary>,
     ) -> Result<LinearRgbaImage, MediaError> {
+        self.render_linear(Ground::Black, resolution, layers, library)
+            .map(|frame| frame.image)
+    }
+
+    /// [`Self::render_working_with_luts`] on nothing instead of black.
+    /// Colour is multiplied by coverage, with any glow added on top.
+    pub(crate) fn render_transparent<F: CompositorInput>(
+        &self,
+        resolution: (u32, u32),
+        layers: &[CompositorLayer<'_, F>],
+        library: Option<&LutLibrary>,
+    ) -> Result<LayerImage, MediaError> {
+        self.render_linear(Ground::Transparent, resolution, layers, library)
+    }
+
+    fn render_linear<F: CompositorInput>(
+        &self,
+        ground: Ground,
+        resolution: (u32, u32),
+        layers: &[CompositorLayer<'_, F>],
+        library: Option<&LutLibrary>,
+    ) -> Result<LayerImage, MediaError> {
         let (width, height) = resolution;
-        let (output, mut frame, encoder) = self.composite(width, height, layers, library, None)?;
+        let (output, mut frame, encoder) =
+            self.composite_on(ground, width, height, layers, library, None)?;
         let mut values = Vec::with_capacity(
             usize::try_from(width)
                 .unwrap_or_default()
@@ -3706,10 +3890,13 @@ impl Compositor {
                 values.extend(linear);
                 Ok(())
             })
-            .map(|()| LinearRgbaImage {
-                width,
-                height,
-                pixels: values,
+            .map(|()| LayerImage {
+                image: LinearRgbaImage {
+                    width,
+                    height,
+                    pixels: values,
+                },
+                has_glow: frame.has_glow,
             });
         self.finish_frame(output, frame);
         readback
@@ -3791,6 +3978,14 @@ impl LayerParams {
             self.key_screen_softness,
             self.key_screen_spill,
             self.key_screen_balance,
+            self.carrier[0],
+            self.carrier[1],
+            self.carrier[2],
+            self.carrier[3],
+            self.carrier[4],
+            self.carrier[5],
+            self.carrier_on,
+            0.0,
         ];
         // Compile-forced: the word list and the uniform size agree, so a
         // field added to one side cannot silently desync the other.
@@ -4693,7 +4888,8 @@ pub(crate) fn params_for_at(
                 | EffectUniform::DeclickThreshold
                 | EffectUniform::DeclickLookahead
                 | EffectUniform::ColorNode
-                | EffectUniform::MaskWindow => {}
+                | EffectUniform::MaskWindow
+                | EffectUniform::PictureEffect => {}
                 EffectUniform::LutPreset => params.lut_preset = value,
                 EffectUniform::LutIntensity => params.lut_intensity = value / 100.0,
                 EffectUniform::ExternalLutIntensity => {
@@ -4735,8 +4931,14 @@ pub(crate) fn params_for_at(
     params.mask_feather = params.mask_feather.clamp(0.0, 1.0);
     // MO2 R20/R21: the entering offset is a screen fraction (y down), which
     // is two NDC units per raster; coverage keeps one side of the edge.
-    params.offset_x += 2.0 * transition.offset[0];
-    params.offset_y += 2.0 * transition.offset[1];
+    if let Some(carrier) = transition.carrier {
+        // The layer enters across the screen, however its parents turn it.
+        params.carrier = carrier.shifted(transition.offset).rows;
+        params.carrier_on = 1.0;
+    } else {
+        params.offset_x += 2.0 * transition.offset[0];
+        params.offset_y += 2.0 * transition.offset[1];
+    }
     if let Some(coverage) = transition.coverage {
         params.coverage_on = if coverage.below_edge { 1.0 } else { 2.0 };
         params.coverage_edge = coverage.edge;
@@ -4793,6 +4995,10 @@ pub(crate) mod screen_key_twin;
 #[cfg(test)]
 #[path = "mo2_twin.rs"]
 pub(crate) mod twin;
+
+#[cfg(test)]
+#[path = "picture_twin.rs"]
+pub(crate) mod picture_twin;
 
 #[cfg(test)]
 mod tests {
@@ -6193,7 +6399,7 @@ mod tests {
             let layers = stack.map(layer);
             let mut staged = FrameResources::default();
             let (steps, _) = compositor
-                .stage_frame(4, 4, &layers, None, None, &mut staged)
+                .stage_frame(Raster::frame(4, 4), &layers, None, None, &mut staged)
                 .unwrap();
             assert_eq!(steps.capacity() > 0, scheduled, "{stack:?}: schedule");
             assert_eq!(staged.snapshots.capacity() > 0, scheduled);
@@ -6204,7 +6410,7 @@ mod tests {
     }
 
     /// MO2 R14: exactly four words follow MO1's 52, then the mask's window
-    /// block (208 → 224 → 228 → 248 bytes), in this order on both sides of the ABI.
+    /// block (208 → 224 → 228 → 248 → 280 bytes), in this order on both sides of the ABI.
     #[test]
     fn mo2_uniform_appends_blend_and_coverage_words_exactly() {
         let params = LayerParams {
@@ -6218,11 +6424,14 @@ mod tests {
             key_screen_softness: 59.0,
             key_screen_spill: 60.0,
             key_screen_balance: 61.0,
+            carrier: [62.0, 63.0, 64.0, 65.0, 66.0, 67.0],
+            carrier_on: 68.0,
             ..LayerParams::default()
         };
         let bytes = params.as_bytes();
-        assert_eq!((UNIFORM_BYTES, bytes.len()), (248, 248));
-        for (word, value) in bytes.as_chunks::<4>().0.iter().enumerate().skip(52) {
+        assert_eq!((UNIFORM_BYTES, bytes.len()), (280, 280));
+        let words = bytes.as_chunks::<4>().0.iter().enumerate();
+        for (word, value) in words.skip(52).take(17) {
             assert_eq!(
                 f32::from_le_bytes(*value).to_bits(),
                 f32::from(u16::try_from(word).unwrap()).to_bits()
@@ -6234,7 +6443,7 @@ mod tests {
         let fields: Vec<_> = lines
             .filter_map(|line| line.trim().strip_suffix(": f32,"))
             .collect();
-        assert_eq!(fields.len(), 62);
+        assert_eq!(fields.len(), 70);
         let tail = [
             "blend_mode",
             "coverage_edge",
@@ -6246,6 +6455,14 @@ mod tests {
             "key_screen_softness",
             "key_screen_spill",
             "key_screen_balance",
+            "carrier_xx",
+            "carrier_xy",
+            "carrier_x",
+            "carrier_yx",
+            "carrier_yy",
+            "carrier_y",
+            "carrier_on",
+            "carrier_padding",
         ];
         assert_eq!(fields[52..], tail);
     }

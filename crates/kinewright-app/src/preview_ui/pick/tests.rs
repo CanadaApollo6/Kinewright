@@ -112,6 +112,10 @@ impl Bench {
     }
 
     fn click(&mut self, pos: egui::Pos2) {
+        self.click_with(pos, |_| {});
+    }
+
+    fn click_with(&mut self, pos: egui::Pos2, before_release: impl Fn(&mut KinewrightApp)) {
         let context = self.context();
         let button = |pressed| egui::Event::PointerButton {
             pos,
@@ -119,11 +123,17 @@ impl Bench {
             pressed,
             modifiers: egui::Modifiers::NONE,
         };
-        for events in [
+        for (i, events) in [
             vec![egui::Event::PointerMoved(pos)],
             vec![button(true)],
             vec![button(false)],
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if i == 2 {
+                before_release(&mut self.app);
+            }
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -305,5 +315,147 @@ fn the_matte_is_not_a_picture_to_pick_from() {
     assert_ne!(matte, picking);
     assert!(bench.app.matte_overlay.coverage_for(picking).is_none());
     assert!(bench.app.matte_overlay.needs_view(matte));
+    bench.close();
+}
+
+#[test]
+fn screen_picker_sees_the_shifted_solid_before_picture_effects() {
+    let (mut app, engine) = in1_harness(Document::default());
+    let analysis = app.focused().analysis();
+    let mut document = Document::default();
+    let effect = |id, name: &str, parameters: &[(&str, i64)]| Effect {
+        enabled: true,
+        enabled_curve: None,
+        id: EffectId(id),
+        name: name.to_owned(),
+        parameters: (parameters.iter())
+            .map(|(name, value)| ((*name).to_owned(), ParamValue::Integer(*value)))
+            .collect(),
+        keyframes: std::collections::BTreeMap::new(),
+    };
+    for operation in [
+        Operation::AddTrack {
+            track: Track {
+                id: TrackId(1),
+                kind: TrackKind::Video,
+                name: None,
+                sync_lock: true,
+                clips: Vec::new(),
+            },
+        },
+        Operation::AddSolidClip {
+            track: TrackId(1),
+            timeline_start: TimeCode(0),
+            duration: TimeCode(30),
+            color: SolidColor { r: 0, g: 255, b: 0 },
+        },
+        Operation::AddEffect {
+            clip: ClipId(1),
+            effect: effect(1, "transform", &[("scale_percent", 50), ("y_percent", 10)]),
+        },
+        Operation::AddEffect {
+            clip: ClipId(1),
+            effect: effect(
+                7,
+                "chroma_key",
+                &[(KEY_METHOD_PARAMETER, KEY_METHOD_SCREEN)],
+            ),
+        },
+        Operation::AddEffect {
+            clip: ClipId(1),
+            effect: effect(
+                8,
+                "gaussian_blur",
+                &[("radius_basis_points", 500), ("edge_token", 1)],
+            ),
+        },
+        Operation::AddEffect {
+            clip: ClipId(1),
+            effect: effect(
+                9,
+                "glow",
+                &[("threshold_percent", 0), ("tint_percent", 100)],
+            ),
+        },
+        Operation::AddEffect {
+            clip: ClipId(1),
+            effect: effect(
+                10,
+                "drop_shadow",
+                &[
+                    ("angle_centidegrees", 18_000),
+                    ("distance_basis_points", 1200),
+                    ("softness_basis_points", 0),
+                    ("opacity_percent", 100),
+                ],
+            ),
+        },
+        Operation::SetClipEnabled {
+            clip: ClipId(1),
+            enabled: false,
+        },
+    ] {
+        operation.apply(&mut document).expect("a legal edit");
+    }
+    let shown = unkeyed_picture(&document, ClipId(1)).unwrap();
+    let picture = UnkeyedPicture(analysis)
+        .matte_proof(Arc::new(document), TimeCode(5), ClipId(1), KEY)
+        .expect("a picture");
+    in1_shutdown(&mut app);
+    drop(engine);
+
+    // The solid spans 35% to 85% of the frame. Only its shadow reaches 91%.
+    for y in [0.6, 0.8] {
+        assert_eq!(colour_at(&picture, egui::vec2(0.5, y)), Some([0, 255, 0]));
+    }
+    for y in [0.3, 0.91] {
+        assert_eq!(colour_at(&picture, egui::vec2(0.5, y)), None, "y={y}");
+    }
+    // A uniform interior can hide a blur even when it is still running.
+    for effect in &shown.clip(ClipId(1)).unwrap().effects {
+        if effect.name != "transform" {
+            assert!(!effect.is_enabled_at(TimeCode(5)), "{}", effect.name);
+        }
+    }
+}
+
+#[test]
+fn a_pick_cannot_recolour_a_key_restored_on_release() {
+    let mut bench = Bench::new();
+    let before = bench.picked();
+    let mut effect = document().clip(CLIP).unwrap().effects[1].clone();
+    assert_eq!(effect.id, KEY);
+    effect
+        .parameters
+        .insert("key_red".to_owned(), ParamValue::Integer(10));
+    let swap = vec![
+        Operation::RemoveEffect {
+            clip: CLIP,
+            effect: KEY,
+        },
+        Operation::AddEffect { clip: CLIP, effect },
+    ];
+    bench
+        .app
+        .focused_mut()
+        .send_manual_command(kinewright_core::Command::DoBatch(swap))
+        .unwrap();
+    settle(&mut bench.app);
+    let replacement = bench.picked();
+    assert_ne!(replacement, before);
+    bench.app.focused_mut().viewer_tool = Some(TOOL);
+    bench
+        .app
+        .matte_overlay
+        .report_clip_tool(TARGET, ToolKind::Pick);
+    bench.draw();
+    bench.click_with(egui::pos2(390.0, 210.0), |app| {
+        app.undo();
+        assert!(app.focused().history_pending());
+    });
+    assert_eq!(bench.picked(), before);
+    bench.app.redo();
+    settle(&mut bench.app);
+    assert_eq!(bench.picked(), replacement);
     bench.close();
 }

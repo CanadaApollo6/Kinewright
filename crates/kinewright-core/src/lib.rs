@@ -48,6 +48,8 @@ mod motion_track;
 mod multicam;
 mod operation;
 pub mod output_review;
+mod parenting;
+mod picture_effects;
 mod project_format;
 mod qa;
 mod replay_budget;
@@ -55,11 +57,14 @@ mod scopes;
 mod screen_key;
 pub mod script_takes;
 mod sound_match;
+mod text_move;
 mod time;
 mod title;
+mod title_drawing;
 mod track_matte;
 mod transcript_edit;
 mod transition;
+mod transparent_export;
 pub mod undo;
 
 pub use agent::{
@@ -311,6 +316,14 @@ pub use operation::{
     ApplyOp, BatchError, ClipMove, IncidentFamily, OpError, Operation, PastedClip, apply_batch,
     is_hold_only_parameter,
 };
+pub use parenting::{
+    CarriedLayers, PARENT_DEPTH_MAX, ParentLink, ParentOffset, Parents, Placement,
+    parents_taken_away, slipped_layers,
+};
+pub use picture_effects::{
+    Blur, DROP_SHADOW_EFFECT_NAME, GAUSSIAN_BLUR_EFFECT_NAME, GLOW_EFFECT_NAME, Glow,
+    PictureEffect, Shadow, is_picture_effect,
+};
 pub use project_format::{
     FormatCheck, PROJECT_MAX_FPS, PROJECT_SIDE_RANGE, PlacedLayer, SizeChange, check_format,
     frame_rate_use, layer_places, size_change,
@@ -335,6 +348,10 @@ pub use screen_key::{
 pub use sound_match::{
     LONGEST_SOUND_MATCH_HOURS, SoundMatch, SoundOffset, sound_match_reference, sound_match_too_long,
 };
+pub use text_move::{
+    LETTER_SPACING_MAX, LETTER_SPACING_MIN, Lettering, TEXT_MOVE_LIMITS, TextMove, TextMovePreset,
+    TextOffsets, TextOrder, TextPiece, TextPose, TextUnit, TitleAnimation,
+};
 pub use time::{
     FrameRounding, Rational, TimeCode, TimeMappingError,
     covering_source_range_for_project_duration, longest_coverable_project_tile, map_frames,
@@ -344,9 +361,13 @@ pub use time::{
 pub use title::{
     CaptionPreset, TITLE_COLORS, TITLE_FONT_SIZES, TITLE_MAX_WORDS, TITLE_PARAMETER_DESCRIPTORS,
     Title, TitleAlignment, TitleColorDescriptor, TitleFontSizeDescriptor, TitleLayout,
-    TitleParameterDescriptor, TitleParameterKind, TitlePixelBounds, TitlePosition, title_color,
-    title_font, title_font_bytes, title_font_size, title_layout, title_parameter_descriptor,
+    TitleParameterDescriptor, TitleParameterKind, TitlePixelBounds, TitlePosition,
+    letter_spacing_pixels, letter_starts, title_color, title_font, title_font_bytes,
+    title_font_size, title_layout, title_line_width, title_parameter_descriptor,
     title_parameter_value,
+};
+pub use title_drawing::{
+    TitleDrawing, TitleGlyph, TitlePiece, title_drawing, title_edge_pixels, title_pieces,
 };
 pub use track_matte::{MatteChannel, TRACK_MATTE_DEPTH_MAX, TrackMatte};
 pub use transcript_edit::{
@@ -356,4 +377,8 @@ pub use transcript_edit::{
 pub use transition::{
     TRANSITION_DESCRIPTORS, TransitionAxis, TransitionDescriptor, TransitionShading,
     transition_descriptor,
+};
+pub use transparent_export::{
+    IsolatedClip, IsolationError, IsolationNote, TRANSPARENT_EXPORT_BIT_DEPTH,
+    TransparentExportReport, isolate_clip,
 };

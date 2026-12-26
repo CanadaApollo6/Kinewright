@@ -110,6 +110,9 @@ impl KinewrightMcp {
         }
         let parameter =
             |name: &str, neutral: i64| effect.integer_parameter_at(name, start).unwrap_or(neutral);
+        if let Some(refused) = follows_another(clip) {
+            return Ok(refused);
+        }
         let seed_transform = resolve_layer_transform_at(effect_chain(clip), start);
         let stored_center_percent = [
             parameter("center_x_percent", 50).clamp(0, 100),
@@ -680,20 +683,23 @@ impl KinewrightMcp {
         let Some(first_local) = sample_frames.first().copied() else {
             return Ok(error_text("tracking requires at least one sample"));
         };
+        if let Some(refused) = follows_another(clip) {
+            return Ok(refused);
+        }
         let transform = match resolve_static_layer_transform(effect_chain(clip), &sample_frames) {
             Ok(transform) => transform,
             Err(unsupported) => {
                 return Ok(matte_error_result(
                     "matte_track_layer_transform_unsupported",
                     &format!(
-                        "clip {} keyframes its layer {} over the tracked range",
-                        args.clip_id, unsupported.field
+                        "window tracking on clip {} requires {}",
+                        args.clip_id, unsupported.allowed
                     ),
                     &serde_json::json!({
                         "field": unsupported.field,
                         "observed": unsupported.observed,
-                        "allowed": "a layer scale and offset that resolve to one value across the whole tracked range",
-                        "recovery_action": "Clear the transform automation over the tracked range, or track a range across which the layer transform is static; the matte window is matched with one template of one fixed size, and CC5 §5.2 requires a static layer transform over the tracked range so that template — and the window it produces — is reproducible.",
+                        "allowed": unsupported.allowed,
+                        "recovery_action": unsupported.recovery,
                         "clip_id": args.clip_id.0,
                         "range": {"start": start.0, "end": end.0},
                     }),
@@ -1102,6 +1108,9 @@ impl KinewrightMcp {
         let max_width = args.max_width.unwrap_or(DEFAULT_TRACKING_WIDTH);
         if !(64..=512).contains(&max_width) {
             return Ok(error_text("max_width must be in 64..=512"));
+        }
+        if let Some(refused) = follows_another(clip) {
+            return Ok(refused);
         }
         let seed_transform = resolve_layer_transform_at(effect_chain(clip), start);
         let seed_center_percent = match composite_seed_percent(
@@ -1737,11 +1746,11 @@ pub(super) const MATTE_TRACKING_BOUNDARY: &str = "tracks the explicitly supplied
 /// One layer's resolved geometric transform over a tracked range (CC5 §5.2).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct LayerTransform {
-    /// Product of every `scale_percent / 100` on the layer.
+    /// Product of the enabled coarse and fine uniform scales.
     pub(super) scale: f64,
-    /// Sum of every `x_percent / 50`, in the compositor's own units.
+    /// Horizontal shift in compositor units (two per frame width).
     pub(super) offset_x: f64,
-    /// Sum of every `y_percent / 50`, in the compositor's own units.
+    /// Vertical shift in compositor units (two per frame height).
     pub(super) offset_y: f64,
 }
 
@@ -1763,9 +1772,7 @@ impl LayerTransform {
     ///
     /// `u_composite = scale·(u_layer − 0.5) + (offset_x, offset_y)/2 + 0.5`
     ///
-    /// `offset_x`/`offset_y` are the compositor's own accumulated units, i.e.
-    /// `sum(percent) / 50`, exactly as `EffectUniform::OffsetX`/`OffsetY` are
-    /// accumulated by the compositor.
+    /// Each offset includes both the coarse and fine shifts.
     pub(super) fn layer_to_composite(self, layer: [f64; 2]) -> [f64; 2] {
         [
             (layer[0] - 0.5).mul_add(self.scale, self.offset_x / 2.0) + 0.5,
@@ -1817,24 +1824,34 @@ impl LayerTransform {
     }
 }
 
-/// A layer-transform parameter that moves across the tracked range.
+/// Tracking reads a layer's own transform to place what it finds, which is not
+/// where a layer is that follows another clip.
+fn follows_another(clip: &Clip) -> Option<CallToolResult> {
+    clip.parent.as_ref()?;
+    Some(error_text(format!(
+        "clip {} follows another clip or has a parent offset, so a tracked place cannot be stored on it; clear them first with set_clip_parent",
+        clip.id
+    )))
+}
+
+/// A placement that the fixed window template cannot represent.
 pub(super) struct LayerTransformUnsupported {
     pub(super) field: &'static str,
     pub(super) observed: serde_json::Value,
+    allowed: &'static str,
+    recovery: &'static str,
 }
 
 /// Resolve one layer's scale and offset at exactly one frame.
 ///
-/// The accumulation is the compositor's own, restated: `params_for` multiplies
-/// every `EffectUniform::Scale` by `value / 100` and adds every
-/// `EffectUniform::OffsetX` / `OffsetY` as `value / 50`, over the whole effect
-/// chain in order, with a missing parameter taking the descriptor's neutral
-/// value. Resolving per frame is what lets CC5 §5.2's composite → layer
-/// conversion follow a *keyframed* transform: the map is affine at each
-/// instant even when it moves between instants.
+/// As in the compositor, enabled transforms add their coarse and fine
+/// offsets and multiply their uniform scales. Resolve them at each sample
+/// so a keyframed transform also maps back into the layer at that frame.
 pub(super) fn resolve_layer_transform_at(effects: &[Effect], frame: TimeCode) -> LayerTransform {
+    use kinewright_core::EffectUniform as U;
+
     let mut transform = LayerTransform::IDENTITY;
-    for effect in effects {
+    for effect in effects.iter().filter(|effect| effect.is_enabled_at(frame)) {
         let Some(descriptor) = kinewright_core::effect_descriptor(&effect.name) else {
             continue;
         };
@@ -1845,14 +1862,80 @@ pub(super) fn resolve_layer_transform_at(effects: &[Effect], frame: TimeCode) ->
             #[allow(clippy::cast_precision_loss)]
             let value = value as f64;
             match parameter.uniform {
-                kinewright_core::EffectUniform::Scale => transform.scale *= value / 100.0,
-                kinewright_core::EffectUniform::OffsetX => transform.offset_x += value / 50.0,
-                kinewright_core::EffectUniform::OffsetY => transform.offset_y += value / 50.0,
+                U::Scale => transform.scale *= value / 100.0,
+                U::OffsetX => transform.offset_x += value / 50.0,
+                U::OffsetY => transform.offset_y += value / 50.0,
+                U::ScaleFine => transform.scale *= value / 10_000.0,
+                U::OffsetXBasisPoints => transform.offset_x += value / 5_000.0,
+                U::OffsetYBasisPoints => transform.offset_y += value / 5_000.0,
                 _ => {}
             }
         }
     }
     transform
+}
+
+/// Equal products of stacked percentages can round differently.
+fn same_placement_value(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 8.0 * f64::EPSILON * a.abs().max(b.abs()).max(1.0)
+}
+
+/// Reduce the compositor's placement to CC5's single scale and centre offset.
+/// As in `Placement::of`, axis scales multiply, turns add and the last anchor wins.
+fn window_transform_at(
+    effects: &[Effect],
+    frame: TimeCode,
+) -> Result<LayerTransform, LayerTransformUnsupported> {
+    let mut axis = [1.0_f64; 2];
+    let mut rotation = 0_i64;
+    let mut anchor = [0.5; 2];
+    for effect in effects
+        .iter()
+        .filter(|effect| effect.name == "transform" && effect.is_enabled_at(frame))
+    {
+        for (scale, name) in axis.iter_mut().zip(["scale_x_percent", "scale_y_percent"]) {
+            #[allow(clippy::cast_precision_loss)]
+            let percent = effect.integer_parameter_at(name, frame).unwrap_or(100) as f64;
+            *scale *= percent / 100.0;
+        }
+        rotation += effect
+            .integer_parameter_at("rotation_centidegrees", frame)
+            .unwrap_or(0);
+        anchor = ["anchor_x_basis_points", "anchor_y_basis_points"].map(|name| {
+            basis_points_to_unit(effect.integer_parameter_at(name, frame).unwrap_or(5_000))
+        });
+    }
+    if rotation % 36_000 != 0 {
+        return Err(LayerTransformUnsupported {
+            field: "rotation_centidegrees",
+            observed: serde_json::json!({"at_frame": frame.0, "rotation_centidegrees": rotation}),
+            allowed: "an unrotated layer",
+            recovery: "Set the layer rotation to zero over the tracked range.",
+        });
+    }
+    if !same_placement_value(axis[0], axis[1]) {
+        return Err(LayerTransformUnsupported {
+            field: if !same_placement_value(axis[0], 1.0) {
+                "scale_x_percent"
+            } else {
+                "scale_y_percent"
+            },
+            observed: serde_json::json!({
+                "at_frame": frame.0,
+                "scale_x_percent": axis[0] * 100.0,
+                "scale_y_percent": axis[1] * 100.0,
+            }),
+            allowed: "equal horizontal and vertical layer scales",
+            recovery: "Set scale_x_percent and scale_y_percent to the same value over the tracked range.",
+        });
+    }
+    let mut transform = resolve_layer_transform_at(effects, frame);
+    transform.scale *= axis[0];
+    // Scaling about a instead of 0.5 shifts the result by (a - 0.5)(1 - s)
+    // in frame shares. CC5 offsets count two units per frame.
+    transform.offset_x += (2.0 * anchor[0] - 1.0) * (1.0 - transform.scale);
+    transform.offset_y += (2.0 * anchor[1] - 1.0) * (1.0 - transform.scale);
+    Ok(transform)
 }
 
 /// Resolve one layer's static scale and offset across every sampled frame.
@@ -1868,7 +1951,7 @@ pub(super) fn resolve_static_layer_transform(
 ) -> Result<LayerTransform, LayerTransformUnsupported> {
     let mut resolved: Option<LayerTransform> = None;
     for frame in sample_frames {
-        let transform = resolve_layer_transform_at(effects, *frame);
+        let transform = window_transform_at(effects, *frame)?;
         match resolved {
             None => resolved = Some(transform),
             Some(first) => {
@@ -1877,7 +1960,7 @@ pub(super) fn resolve_static_layer_transform(
                     ("offset_x", first.offset_x, transform.offset_x),
                     ("offset_y", first.offset_y, transform.offset_y),
                 ] {
-                    if (first_value - value).abs() > f64::EPSILON {
+                    if !same_placement_value(first_value, value) {
                         return Err(LayerTransformUnsupported {
                             field,
                             observed: serde_json::json!({
@@ -1886,6 +1969,8 @@ pub(super) fn resolve_static_layer_transform(
                                 "at_frame": frame.0,
                                 "value_at_frame": value,
                             }),
+                            allowed: "a layer scale and offset that resolve to one value across the whole tracked range",
+                            recovery: "Clear the transform automation or track a range with a static layer transform. CC5 §5.2 requires one template of one fixed size so the window is reproducible.",
                         });
                     }
                 }

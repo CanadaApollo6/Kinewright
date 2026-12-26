@@ -72,6 +72,14 @@ impl SimulatedAudio {
         self.callback(frames, None)
     }
 
+    /// Frames the worker has filled and no callback has popped yet.
+    #[cfg(test)]
+    pub(crate) fn buffered_frames(&self) -> usize {
+        lock(&self.0.stream)
+            .as_ref()
+            .map_or(0, |stream| stream.consumer.slots() / usize::from(CHANNELS))
+    }
+
     /// One callback, under the stream lock. With a `pacer`, it is stamped as
     /// it executes (R25/D1): immediately before the consume, its misses are
     /// recorded before the clock advances (D2); immediately after it, a

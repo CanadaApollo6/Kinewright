@@ -1530,7 +1530,11 @@ impl KinewrightApp {
             ClipContent::Solid(color) => Some(color),
             _ => None,
         };
-        let kind = solid.map_or("Adjustment", |_| "Solid");
+        let kind = match solid {
+            Some(_) if crate::parent_ui::is_controller(clip) => "Controller",
+            Some(_) => "Solid",
+            None => "Adjustment",
+        };
         ui.label(egui::RichText::new(kind).font(theme::semibold(type_size::BODY)));
         let duration = document.clip_duration(clip).unwrap_or(TimeCode::ZERO);
         data_row(ui, "Duration", &frame_readout(duration, document.fps));
@@ -1733,6 +1737,15 @@ impl KinewrightApp {
             ui,
             clip.id,
             title,
+            playhead_local,
+            clip_duration,
+            &mut pending,
+        );
+        crate::title_moves_ui::section(
+            ui,
+            clip.id,
+            title,
+            title_document.fps,
             playhead_local,
             clip_duration,
             &mut pending,
@@ -4721,7 +4734,7 @@ pub(crate) fn is_motion_effect(name: &str) -> bool {
 /// MO1 R25: the §4 motion operations, defined once — the rebuilt parity test
 /// enumerates this list against the agent's operation registry.
 #[cfg(test)]
-pub(crate) const MOTION_OPERATIONS: [&str; 12] = [
+pub(crate) const MOTION_OPERATIONS: [&str; 13] = [
     "UpsertEffectKeyframe",
     "RemoveEffectKeyframe",
     "SetEffectEnabled",
@@ -4734,6 +4747,7 @@ pub(crate) const MOTION_OPERATIONS: [&str; 12] = [
     "AddEffect",
     "RemoveEffect",
     "SetTitleRevealCurve",
+    "SetTitleAnimation",
 ];
 
 pub(crate) fn motion_gui_senders(operation: &str) -> Option<&'static [&'static str]> {
@@ -4763,6 +4777,10 @@ pub(crate) fn motion_gui_senders(operation: &str) -> Option<&'static [&'static s
             "title inspector (word rows, '+ Key at playhead')",
             "timeline key lane (hover + Delete)",
             "plan 'Apply' confirmation",
+        ]),
+        "SetTitleAnimation" => Some(&[
+            "title inspector (In, Out and Letter spacing)",
+            "timeline key lane (hover + Delete)",
         ]),
         "plan_motion" => Some(&["plan 'Apply' confirmation"]),
         _ => None,
@@ -5621,6 +5639,8 @@ fn clip_enable_header(
         Some(TrackKind::Video) => {
             blend_and_solo_row(ui, clip, pending);
             crate::track_matte_ui::section(ui, document, clip, pending);
+            let playhead = TimeCode(clip.timeline_start.0.saturating_add(playhead_local));
+            crate::parent_ui::section(ui, document, clip, playhead, pending);
         }
         Some(TrackKind::Audio) => hidden_motion_controls(ui, clip, pending),
         None => {}
@@ -5907,6 +5927,9 @@ pub(crate) fn effect_display_name(name: &str) -> &str {
         "audio_declick" => "De-click",
         "mask" => "Mask",
         "chroma_key" => "Chroma key",
+        "gaussian_blur" => "Gaussian blur",
+        "glow" => "Glow",
+        "drop_shadow" => "Drop shadow",
         _ => name,
     }
 }
@@ -6054,7 +6077,7 @@ fn transition_section(
     }
 }
 
-fn title_param_operation(clip: ClipId, name: &str, value: ParamValue) -> Operation {
+pub(crate) fn title_param_operation(clip: ClipId, name: &str, value: ParamValue) -> Operation {
     Operation::SetTitleParam {
         clip,
         name: name.to_owned(),
@@ -6124,6 +6147,75 @@ fn word_count_slider(
     }
 }
 
+/// The keys of one of a title's own curves: a row for each, then the buttons
+/// that add one at the playhead and clear them all.
+pub(crate) struct TitleKeys<'a> {
+    pub(crate) clip: ClipId,
+    pub(crate) curve: Option<&'a AutomationCurve>,
+    pub(crate) range: std::ops::RangeInclusive<i64>,
+    /// The playhead in the clip, and the value a new key there holds.
+    pub(crate) at: TimeCode,
+    pub(crate) value: i64,
+    pub(crate) clip_duration: TimeCode,
+    pub(crate) live_key: &'a str,
+    pub(crate) buttons: [&'static str; 2],
+}
+
+impl TitleKeys<'_> {
+    /// The change the person made, and whether a drag is still making it.
+    pub(crate) fn show(
+        self,
+        ui: &mut egui::Ui,
+        pending: &mut InspectorEdits,
+    ) -> Option<(CurveWrite, bool)> {
+        let mut next = None;
+        if let Some(curve) = self.curve {
+            let focus = ui
+                .data(|data| {
+                    data.get_temp::<(ClipId, TimeCode)>(egui::Id::new(
+                        crate::timeline_ui::KEYFRAME_FOCUS_MEMORY_ID,
+                    ))
+                })
+                .filter(|(focused_clip, _)| *focused_clip == self.clip)
+                .map(|(_, frame)| frame);
+            let first = -MAX_KEY_FRAME_OFFSET;
+            for (index, key) in curve.keyframes.iter().enumerate() {
+                let focused = focus == Some(key.at);
+                let action = keyframe_row(ui, self.live_key, curve, index, first, focused);
+                if action.gesture_started {
+                    pending.begin_gesture();
+                }
+                let range = self.range.clone();
+                if let Some(applied) =
+                    apply_keyframe_row_action(curve, index, &action, range, first)
+                {
+                    next = Some((applied, action.live && !action.removed));
+                }
+            }
+        }
+        ui.horizontal(|ui| {
+            let add = ui.add_enabled(
+                frame_in_clip(self.at, self.clip_duration),
+                egui::Button::new(MOTION_ADD_KEY).small(),
+            );
+            crate::mixer_ui::record_strip_rect(self.buttons[0], add.rect);
+            if add.clicked() {
+                let curve = upsert_keyframe(self.curve, self.at, self.value);
+                next = Some((CurveWrite::Set(curve), false));
+            }
+            let clear = ui.add_enabled(
+                self.curve.is_some(),
+                egui::Button::new(MOTION_CLEAR).small(),
+            );
+            crate::mixer_ui::record_strip_rect(self.buttons[1], clear.rect);
+            if clear.clicked() {
+                next = Some((CurveWrite::Clear, false));
+            }
+        });
+        next
+    }
+}
+
 /// How many words of a title show: a slider, or the rows of its keys.
 fn word_reveal_section(
     ui: &mut egui::Ui,
@@ -6140,66 +6232,27 @@ fn word_reveal_section(
     }
     let every_word = i64::from(TITLE_MAX_WORDS);
     let at = TimeCode(playhead_local.clamp(-MAX_KEY_FRAME_OFFSET, MAX_KEY_FRAME_OFFSET));
-    let shown = i64::from(title.evaluated_at(at).words_revealed).min(total);
+    let shown = i64::from(title.words_shown_at(at)).min(total);
     let live_key = format!("title_reveal:{}", clip.0);
-    let mut next: Option<CurveWrite> = None;
-    let mut live = false;
-    if let Some(curve) = curve {
+    if curve.is_some() {
         ui.horizontal(|ui| {
             ui.label(format!("Words shown: {shown} of {total}"));
             ui.colored_label(color::STATUS_WARNING, "KEYFRAMED");
         });
-        let focus = ui
-            .data(|data| {
-                data.get_temp::<(ClipId, TimeCode)>(egui::Id::new(
-                    crate::timeline_ui::KEYFRAME_FOCUS_MEMORY_ID,
-                ))
-            })
-            .filter(|(focused_clip, _)| *focused_clip == clip)
-            .map(|(_, frame)| frame);
-        for (index, key) in curve.keyframes.iter().enumerate() {
-            let focused = focus == Some(key.at);
-            let action = keyframe_row(ui, &live_key, curve, index, -MAX_KEY_FRAME_OFFSET, focused);
-            if action.gesture_started {
-                pending.begin_gesture();
-            }
-            if let Some(applied) = apply_keyframe_row_action(
-                curve,
-                index,
-                &action,
-                0..=every_word,
-                -MAX_KEY_FRAME_OFFSET,
-            ) {
-                live = action.live && !action.removed;
-                next = Some(applied);
-            }
-        }
     } else {
         word_count_slider(ui, clip, shown, total, pending);
     }
-    ui.horizontal(|ui| {
-        let add = ui
-            .add_enabled(
-                frame_in_clip(at, clip_duration),
-                egui::Button::new(MOTION_ADD_KEY).small(),
-            )
-            .on_hover_text("Add a key at the playhead, holding the words shown there.");
-        crate::mixer_ui::record_strip_rect("title_reveal_add_key", add.rect);
-        if add.clicked() {
-            let value = curve.and_then(|curve| curve.value_at(at)).unwrap_or(shown);
-            next = Some(CurveWrite::Set(upsert_keyframe(curve, at, value)));
-            live = false;
-        }
-        let clear = ui
-            .add_enabled(curve.is_some(), egui::Button::new(MOTION_CLEAR).small())
-            .on_hover_text("Remove the word keys.");
-        crate::mixer_ui::record_strip_rect("title_reveal_clear", clear.rect);
-        if clear.clicked() {
-            next = Some(CurveWrite::Clear);
-            live = false;
-        }
-    });
-    if let Some(applied) = next {
+    let keys = TitleKeys {
+        clip,
+        curve,
+        range: 0..=every_word,
+        at,
+        value: curve.and_then(|curve| curve.value_at(at)).unwrap_or(shown),
+        clip_duration,
+        live_key: &live_key,
+        buttons: ["title_reveal_add_key", "title_reveal_clear"],
+    };
+    if let Some((applied, live)) = keys.show(ui, pending) {
         let next_curve = applied.into_curve();
         let unchanged = next_curve.as_ref() == curve;
         let operation = Operation::SetTitleRevealCurve {
@@ -6709,6 +6762,7 @@ mod tests {
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
             }],
         });
         assert_eq!(
@@ -6765,6 +6819,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         };
         assert_eq!(
             add_effect_operation(&clip, &descriptor),
@@ -6807,6 +6862,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         };
 
         let Operation::InsertEffect { effect, index, .. } = add_effect_operation(&clip, descriptor)
@@ -7129,6 +7185,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         };
         let Operation::AddEffect { effect, .. } = add_effect_operation(&clip, descriptor) else {
             panic!("expected add effect operation");
@@ -7162,6 +7219,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         };
         let mut freeze = media.clone();
         freeze.content = ClipContent::Freeze(kinewright_core::FreezeFrame {
@@ -8667,6 +8725,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         }
     }
 
@@ -10787,6 +10846,7 @@ mod tests {
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
             });
         }
         Document {
@@ -12019,12 +12079,21 @@ mod tests {
         }
     }
 
-    /// MO1 R22: the six motion names are cards; colour, audio and unknown
+    /// MO1 R22: the motion names are cards; colour, audio and unknown
     /// names stay where they are.
     #[test]
-    fn motion_effects_table_names_the_six() {
+    fn motion_effects_table_names_the_motion_cards() {
         for name in MOTION_EFFECT_NAMES {
             assert!(is_motion_effect(name), "{name}");
+            assert!(is_effect_insertable(name), "{name}");
+        }
+        for (name, shown) in [
+            ("gaussian_blur", "Gaussian blur"),
+            ("glow", "Glow"),
+            ("drop_shadow", "Drop shadow"),
+        ] {
+            assert!(is_motion_effect(name), "{name}");
+            assert_eq!(effect_display_name(name), shown);
         }
         for name in [
             "saturation",
@@ -13137,7 +13206,7 @@ mod tests {
             .collect();
         assert_eq!(
             MOTION_OPERATIONS.len(),
-            12,
+            13,
             "the §4 motion set, pinned so a quiet add/remove fails here"
         );
         for operation in MOTION_OPERATIONS {
@@ -13231,6 +13300,15 @@ mod tests {
                         ui,
                         ClipId(2),
                         title,
+                        playhead_local,
+                        TimeCode(30),
+                        &mut pending,
+                    );
+                    crate::title_moves_ui::section(
+                        ui,
+                        ClipId(2),
+                        title,
+                        Rational::new(30, 1).unwrap(),
                         playhead_local,
                         TimeCode(30),
                         &mut pending,
@@ -13511,6 +13589,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 }],
             }],
             fps: Rational::new(30, 1).expect("valid fps"),
@@ -13702,6 +13781,22 @@ mod tests {
                         },
                         9,
                         "title_reveal_add_key",
+                    )
+                    .operations()
+                    .to_vec(),
+                ),
+            ),
+            (
+                "SetTitleAnimation",
+                "title inspector + Key",
+                sender_variants(
+                    press_title_button(
+                        &Title {
+                            text: "One two".to_owned(),
+                            ..Title::default()
+                        },
+                        9,
+                        "title_spacing_add_key",
                     )
                     .operations()
                     .to_vec(),

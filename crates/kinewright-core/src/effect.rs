@@ -168,6 +168,9 @@ pub enum EffectUniform {
     /// Which colour is left where that light was, between the subject's other
     /// two channels.
     KeyScreenBalance,
+    /// Every control of a blur, a glow or a drop shadow. The compositor reads
+    /// them through [`crate::PictureEffect`] and draws passes of their own.
+    PictureEffect,
 }
 
 /// The accepted integer domain and neutral value for one effect parameter.
@@ -1919,6 +1922,18 @@ pub const EFFECT_DESCRIPTORS: &[EffectDescriptor] = &[
                 uniform: EffectUniform::KeySpill,
             },
         ]),
+    },
+    EffectDescriptor {
+        name: crate::GAUSSIAN_BLUR_EFFECT_NAME,
+        parameters: &crate::picture_effects::GAUSSIAN_BLUR_PARAMETERS,
+    },
+    EffectDescriptor {
+        name: crate::GLOW_EFFECT_NAME,
+        parameters: &crate::picture_effects::GLOW_PARAMETERS,
+    },
+    EffectDescriptor {
+        name: crate::DROP_SHADOW_EFFECT_NAME,
+        parameters: &crate::picture_effects::DROP_SHADOW_PARAMETERS,
     },
     EffectDescriptor {
         name: "audio_gain",

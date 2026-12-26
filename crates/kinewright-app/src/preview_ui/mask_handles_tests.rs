@@ -944,3 +944,186 @@ fn a_new_drag_before_undo_settles_keeps_its_release_value_locally() {
     );
     bench.close();
 }
+
+const MASK_PARENT: kinewright_core::ClipId = kinewright_core::ClipId(11);
+
+fn parent_transform(id: u64, values: &[(&str, i64)]) -> Effect {
+    Effect {
+        id: EffectId(id),
+        name: "transform".to_owned(),
+        enabled: true,
+        enabled_curve: None,
+        parameters: values
+            .iter()
+            .map(|&(name, value)| (name.to_owned(), ParamValue::Integer(value)))
+            .collect(),
+        keyframes: std::collections::BTreeMap::new(),
+    }
+}
+
+fn parented_mask() -> Document {
+    let mut doc = document(&[("window_count", 1), ("window0_feather_basis_points", 2_000)]);
+    let child = &mut doc.tracks[0].clips[0];
+    for (name, value) in [
+        ("anchor_x_basis_points", 4_000),
+        ("anchor_y_basis_points", 6_000),
+        ("x_percent", 15),
+        ("y_percent", -10),
+    ] {
+        child.effects[0]
+            .parameters
+            .insert(name.to_owned(), ParamValue::Integer(value));
+    }
+    let parent = Clip {
+        id: MASK_PARENT,
+        timeline_start: TimeCode::ZERO,
+        source_range: TimeCode::ZERO..child.timeline_start,
+        effects: vec![parent_transform(
+            8,
+            &[
+                ("scale_percent", 50),
+                ("scale_y_percent", 150),
+                ("rotation_centidegrees", 9_000),
+                ("x_percent", 10),
+                ("y_percent", 2),
+            ],
+        )],
+        ..child.clone()
+    };
+    child.parent = Some(Box::new(kinewright_core::ParentLink {
+        clip: Some(MASK_PARENT),
+        ..Default::default()
+    }));
+    doc.tracks[0].clips.insert(0, parent);
+    doc.validate().expect("a legal parent and mask");
+    doc
+}
+
+#[test]
+fn parented_mask_handles_follow_the_picture_and_edit_the_window() {
+    use crate::matte_overlay_ui::{MatteHandle, MatteHit, window_centre_point};
+    use eframe::egui::pos2;
+
+    let mut bench = Bench::new(parented_mask());
+    let context = bench.context();
+    let (window, frame) = bench.window(0);
+    let check = |drawn: egui::Pos2, point, hit| {
+        assert!(
+            drawn.distance(point) < 0.05,
+            "{hit:?} at {drawn:?}, expected {point:?}"
+        );
+        assert_eq!(
+            bench.app.matte_hit(point, image(), &context),
+            Some((0, hit))
+        );
+    };
+
+    // In viewer pixels the child moves the centre to (338, 236.5).
+    // Around (300, 212.5) the parent maps (x, y) to (40 - .75y, 4.5 + .5x).
+    // The two quarter turns leave right pointing left and down pointing up.
+    let centre = pos2(322.0, 236.0);
+    let corner = pos2(277.0, 258.5);
+    let feather = pos2(322.0, 191.0);
+    check(window_centre_point(&window, frame), centre, MatteHit::Move);
+    let handles = [
+        (MatteHandle::TopLeft, pos2(367.0, 258.5)),
+        (MatteHandle::Top, pos2(322.0, 258.5)),
+        (MatteHandle::TopRight, corner),
+        (MatteHandle::Right, pos2(277.0, 236.0)),
+        (MatteHandle::BottomRight, pos2(277.0, 213.5)),
+        (MatteHandle::Bottom, pos2(322.0, 213.5)),
+        (MatteHandle::BottomLeft, pos2(367.0, 213.5)),
+        (MatteHandle::Left, pos2(367.0, 236.0)),
+    ];
+    for ((handle, point), drawn) in handles
+        .into_iter()
+        .zip(window_handle_points(&window, frame))
+    {
+        check(drawn, point, MatteHit::Resize(handle));
+    }
+    check(
+        rotation_handle_point(&window, frame),
+        pos2(322.0, 282.5),
+        MatteHit::Rotate,
+    );
+    check(
+        feather_handle_point(&window, frame),
+        feather,
+        MatteHit::Feather,
+    );
+
+    bench.drag(feather, &[pos2(322.0, 188.0), pos2(322.0, 182.0)]);
+    near(bench.window(0).0.feather_bp, 6_000);
+    bench.drag(corner, &[pos2(271.0, 260.0), pos2(259.0, 263.0)]);
+    let resized = bench.window(0).0;
+    near(resized.half_width_bp, 3_500);
+    near(resized.half_height_bp, 3_000);
+
+    // The new half height puts the rotation arm 27 + 24 pixels below the centre.
+    bench.drag(
+        pos2(322.0, 287.0),
+        &[pos2(314.0, 287.0), pos2(262.0, 236.0)],
+    );
+    near(bench.window(0).0.rotation_cd, 9_000);
+    bench.drag(centre, &[pos2(316.0, 239.0), pos2(304.0, 245.0)]);
+    let moved = bench.window(0).0;
+    near(moved.center_x_bp, 6_000);
+    near(moved.center_y_bp, 4_000);
+    bench.close();
+}
+
+fn collapse_mask_parent(bench: &mut Bench) {
+    // Zero is illegal as a parameter. Four legal 0.01% transforms round both
+    // inherited axes to zero, leaving only the parent's translation.
+    bench.edit(
+        (9..13)
+            .map(|id| Operation::AddEffect {
+                clip: MASK_PARENT,
+                effect: parent_transform(
+                    id,
+                    &[("scale_percent", 1), ("scale_fine_hundredths", 100)],
+                ),
+            })
+            .collect(),
+    );
+}
+
+#[test]
+fn parented_mask_handles_cannot_grab_a_collapsed_window() {
+    use eframe::egui::pos2;
+
+    let mut bench = Bench::new(parented_mask());
+    collapse_mask_parent(&mut bench);
+    let before = bench.mask();
+    let context = bench.context();
+    let point = pos2(340.0, 217.0);
+    for pointer in [point, pos2(322.0, 191.0), pos2(322.0, 236.0)] {
+        assert_eq!(bench.app.matte_hit(pointer, image(), &context), None);
+    }
+    bench.grab(point, &[pos2(340.0, 207.0), pos2(340.0, 187.0)]);
+    assert!(bench.app.matte_overlay.drag().is_none());
+    settle(&mut bench.app);
+    assert_eq!(bench.mask(), before);
+    bench.close();
+}
+
+#[test]
+fn parented_mask_handles_end_a_held_drag_when_the_parent_collapses() {
+    use eframe::egui::pos2;
+
+    let mut bench = Bench::new(parented_mask());
+    bench.grab(
+        pos2(322.0, 191.0),
+        &[pos2(322.0, 188.0), pos2(322.0, 182.0)],
+    );
+    settle(&mut bench.app);
+    near(bench.window(0).0.feather_bp, 6_000);
+    assert!(bench.app.matte_overlay.drag().is_some());
+    collapse_mask_parent(&mut bench);
+    let before = bench.mask();
+    bench.frame(vec![egui::Event::PointerMoved(pos2(322.0, 170.0))]);
+    settle(&mut bench.app);
+    assert_eq!(bench.mask(), before, "keep the last accepted feather");
+    assert!(bench.app.matte_overlay.drag().is_none());
+    bench.close();
+}

@@ -8916,6 +8916,107 @@
       }
     }
   },
+  "SetTitleAnimation": {
+    "document": {
+      "color_context": {
+        "delivery": {
+          "bit_depth": 8,
+          "confidence_basis_points": 10000,
+          "matrix": "bt709",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "limited",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "monitoring": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "pipeline_state": "managed_sdr_v1",
+        "working": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "linear",
+          "white_point": "d65"
+        }
+      },
+      "duration": 80,
+      "fps": {
+        "denominator": 1,
+        "numerator": 30
+      },
+      "media_pool": [],
+      "resolution": [
+        1920,
+        1080
+      ],
+      "tracks": [
+        {
+          "clips": [],
+          "id": 1,
+          "kind": "Video"
+        },
+        {
+          "clips": [
+            {
+              "asset": 0,
+              "content": {
+                "title": {
+                  "background_scrim": true,
+                  "color_token": 0,
+                  "fade_in_frames": 0,
+                  "fade_out_frames": 12,
+                  "font_size_token": 1,
+                  "position": "lower_third",
+                  "text": "Lower third"
+                }
+              },
+              "effects": [],
+              "id": 2,
+              "link": 1,
+              "source_range": {
+                "end": 80,
+                "start": 50
+              },
+              "timeline_start": 50,
+              "transition_in": null
+            }
+          ],
+          "id": 2,
+          "kind": "Video"
+        }
+      ]
+    },
+    "operation": {
+      "SetTitleAnimation": {
+        "clip": 2,
+        "animation": {
+          "entrance": {
+            "unit": "letter",
+            "order": "forwards",
+            "delay_hundredths": 100,
+            "length_frames": 18,
+            "offsets": {
+              "y_hundredths": 70,
+              "opacity_percent": 0
+            },
+            "easing": "ease_out"
+          }
+        }
+      }
+    }
+  },
   "SetTitleParam": {
     "document": {
       "color_context": {
@@ -11667,6 +11768,158 @@
           "numerator": 30
         },
         "keep_shapes": true
+      }
+    }
+  },
+  "SetClipParent": {
+    "document": {
+      "color_context": {
+        "delivery": {
+          "bit_depth": 8,
+          "confidence_basis_points": 10000,
+          "matrix": "bt709",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "limited",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "monitoring": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "pipeline_state": "managed_sdr_v1",
+        "working": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "linear",
+          "white_point": "d65"
+        }
+      },
+      "duration": 60,
+      "fps": {
+        "denominator": 1,
+        "numerator": 30
+      },
+      "media_pool": [
+        {
+          "color_description": {
+            "bit_depth": "unknown",
+            "confidence_basis_points": 0,
+            "matrix": "unknown",
+            "primaries": "unknown",
+            "provenance": "unknown",
+            "range": "unknown",
+            "transfer": "unknown",
+            "white_point": "unknown"
+          },
+          "duration": 600,
+          "fps": {
+            "denominator": 1,
+            "numerator": 30
+          },
+          "id": 1,
+          "kind": "AudioVideo",
+          "name": "a1",
+          "path": "a1.mp4",
+          "resolution": [
+            1920,
+            1080
+          ]
+        }
+      ],
+      "resolution": [
+        1920,
+        1080
+      ],
+      "tracks": [
+        {
+          "clips": [
+            {
+              "asset": 1,
+              "effects": [],
+              "id": 1,
+              "source_range": {
+                "end": 60,
+                "start": 0
+              },
+              "timeline_start": 0,
+              "transition_in": null
+            }
+          ],
+          "id": 1,
+          "kind": "Video"
+        },
+        {
+          "clips": [
+            {
+              "asset": 0,
+              "content": "adjustment",
+              "effects": [],
+              "id": 2,
+              "source_range": {
+                "end": 20,
+                "start": 0
+              },
+              "timeline_start": 0,
+              "transition_in": null
+            },
+            {
+              "asset": 0,
+              "content": {
+                "solid": {
+                  "b": 56,
+                  "g": 34,
+                  "r": 12
+                }
+              },
+              "effects": [],
+              "id": 3,
+              "source_range": {
+                "end": 20,
+                "start": 0
+              },
+              "timeline_start": 20,
+              "transition_in": null
+            },
+            {
+              "asset": 0,
+              "content": "adjustment",
+              "effects": [],
+              "id": 4,
+              "source_range": {
+                "end": 20,
+                "start": 0
+              },
+              "timeline_start": 40,
+              "transition_in": null
+            }
+          ],
+          "id": 2,
+          "kind": "Video"
+        },
+        {
+          "clips": [],
+          "id": 3,
+          "kind": "Audio"
+        }
+      ]
+    },
+    "operation": {
+      "SetClipParent": {
+        "clip": 3,
+        "keep_at": 25,
+        "parent": 1
       }
     }
   }

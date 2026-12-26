@@ -157,7 +157,10 @@ pub fn over_white(document: &Document) -> Result<Document, OpError> {
 }
 
 fn hides_picture(effect: &Effect) -> bool {
-    matches!(effect.name.as_str(), "opacity" | "mask" | "chroma_key")
+    matches!(
+        effect.name.as_str(),
+        "opacity" | "mask" | "chroma_key" | "gaussian_blur" | "glow" | "drop_shadow"
+    )
 }
 
 #[cfg(test)]

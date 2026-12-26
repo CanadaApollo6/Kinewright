@@ -1269,7 +1269,8 @@ mod tests {
     /// property is about production loops; a test helper that waits on a
     /// channel with a deadline is not a second owner of the agent event
     /// stream, and the house's `items_after_test_module` rule is what makes
-    /// the truncation exact.
+    /// the truncation exact. A directory named `tests` is all test module, so
+    /// the walk does not enter it.
     ///
     /// Line endings are normalised before matching, because a Windows checkout
     /// reads these files with CRLF (the `IN1b` lesson).
@@ -1293,6 +1294,7 @@ mod tests {
         let mut allowlisted = 0_usize;
         let mut truncated = 0_usize;
         let mut skipped_harness = false;
+        let mut skipped_tests = 0_usize;
         let mut loops = Vec::new();
         let mut pending = vec![source.to_path_buf()];
         while let Some(directory) = pending.pop() {
@@ -1304,6 +1306,14 @@ mod tests {
                     // infrastructure, not a second agent-event loop.
                     if path.file_name().is_some_and(|name| name == "ja_harness") {
                         skipped_harness = true;
+                        continue;
+                    }
+                    // A test module split into files has a `tests` directory,
+                    // where no file holds the marker the truncation looks for.
+                    // Allowing such a file by name would also allow the product
+                    // file it is named after.
+                    if path.file_name().is_some_and(|name| name == "tests") {
+                        skipped_tests += 1;
                         continue;
                     }
                     pending.push(path);
@@ -1347,6 +1357,10 @@ mod tests {
             "the ja_harness exclusion must match a real directory, or it is stale"
         );
         assert!(
+            skipped_tests > 0,
+            "the tests exclusion must match a real directory, or it is stale"
+        );
+        assert!(
             truncated > 0,
             "the test-module truncation must bite, or it proves nothing"
         );
@@ -1363,7 +1377,8 @@ mod tests {
              production channel wait that is not an agent-event loop at all, \
              in which case add it to ALLOWED above with the reason it is not \
              one. A test helper does not need an entry: each file is read only \
-             up to its own `#[cfg(test)] mod tests {{`."
+             up to its own `#[cfg(test)] mod tests {{`, and a `tests` directory \
+             not at all."
         );
     }
 }

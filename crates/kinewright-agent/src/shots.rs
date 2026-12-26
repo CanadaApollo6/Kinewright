@@ -78,6 +78,7 @@ pub(crate) fn inside_shot(
             "get_clip_info"
                 | "plan_graphic_copy"
                 | "plan_paste_clips"
+                | "queue_transparent_export"
                 | "convert_legacy_look"
                 | "apply_edit_plan"
                 | "prepare_edit_plan"

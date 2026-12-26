@@ -13,7 +13,7 @@ use kinewright_core::{
         OverlayText, OverlayUnknown, ReviewCutIdentity, ReviewExpectations, ReviewInventory,
         ReviewOverlay, ReviewRowResult, ReviewSnapshotId,
     },
-    title_layout,
+    title_drawing, title_layout,
 };
 
 use super::*;
@@ -28,6 +28,7 @@ use crate::{
     test_support::{TempDirectory, run_ffmpeg},
 };
 
+mod letter_moves;
 mod shot_tests;
 
 const RESOLUTION: (u32, u32) = (480, 270);
@@ -124,6 +125,7 @@ fn solid_clip(id: u64, duration: i64, color: SolidColor) -> Clip {
         enabled_curve: None,
         blend_mode: BlendMode::Normal,
         track_matte: None,
+        parent: None,
     }
 }
 
@@ -147,6 +149,7 @@ fn title_clip(id: u64, start: i64, duration: i64, title: Title) -> Clip {
         enabled_curve: None,
         blend_mode: BlendMode::Normal,
         track_matte: None,
+        parent: None,
     }
 }
 
@@ -230,6 +233,7 @@ fn derive_overlay_expectations_at_raster(
                 }
                 _ => continue,
             };
+            let parents = kinewright_core::Parents::of(document.timeline(), [clip]);
             let dur = document.clip_duration(clip).unwrap();
             let end = TimeCode(clip.timeline_start.0 + dur.0);
             let mut visible: Vec<OverlayBoundsRun> = Vec::new();
@@ -241,9 +245,19 @@ fn derive_overlay_expectations_at_raster(
                     FrameRounding::Floor,
                 )
                 .unwrap();
+                let drawn = match &clip.content {
+                    ClipContent::Title(title) => {
+                        let local = TimeCode(at.0 - clip.timeline_start.0);
+                        let shown = title.evaluated_at(local, dur);
+                        title_drawing(&shown, output_raster).unwrap().bounds
+                    }
+                    _ => Some(base_bounds),
+                };
+                let Some(drawn) = drawn else {
+                    continue;
+                };
                 let OverlayGeometry::Visible(bounds) =
-                    review_overlay_geometry(document, clip, at, base_bounds, output_raster)
-                        .unwrap()
+                    review_overlay_geometry(&parents, clip, at, drawn, output_raster).unwrap()
                 else {
                     continue;
                 };
@@ -425,6 +439,7 @@ fn s5_c6_clean_captions_and_titles_pass_including_animated_extremes() {
             caption_preset: None,
             words_revealed: kinewright_core::TITLE_MAX_WORDS,
             words_revealed_curve: None,
+            lettering: None,
         },
     );
     animated_title.effects.push(Effect {
@@ -814,6 +829,7 @@ fn s5_c6_unresolved_expectations_block_and_pinned_card_verifies_pixels() {
         enabled_curve: None,
         blend_mode: BlendMode::Normal,
         track_matte: None,
+        parent: None,
     };
 
     let doc_a = document_with(
@@ -970,6 +986,7 @@ fn s5_c6_fix1_bright_busy_backgrounds_grade_ten_bit_and_scaled_raster() {
         enabled_curve: None,
         blend_mode: BlendMode::Normal,
         track_matte: None,
+        parent: None,
     };
     let social = title_clip(2, 1, 5, CaptionPreset::Social.title("Bright white scene"));
     let minimal = title_clip(3, 6, 5, CaptionPreset::Minimal.title("Busy striped shirt"));
@@ -1005,6 +1022,7 @@ fn s5_c6_fix1_bright_busy_backgrounds_grade_ten_bit_and_scaled_raster() {
         enabled_curve: None,
         blend_mode: BlendMode::Normal,
         track_matte: None,
+        parent: None,
     };
     // Keep grade on upper track covering frames 0..12.
     grade_clip.enabled = true;
@@ -1286,6 +1304,7 @@ fn s5_c6_fix1_translucent_partial_opacity_and_tiny_unmeasurable_overlays() {
         enabled_curve: None,
         blend_mode: BlendMode::Normal,
         track_matte: None,
+        parent: None,
     };
     let doc_wm = document_with(
         vec![
@@ -1485,6 +1504,7 @@ fn s5_c6_fix1_translucent_partial_opacity_and_tiny_unmeasurable_overlays() {
             caption_preset: None,
             words_revealed: kinewright_core::TITLE_MAX_WORDS,
             words_revealed_curve: None,
+            lettering: None,
         },
     );
     tiny_title.effects.push(Effect {
@@ -2252,6 +2272,7 @@ fn s5_c6_fix2_outside_cue_slide_fade_early_ghost_and_unmeasurable_probe() {
         caption_preset: None,
         words_revealed: kinewright_core::TITLE_MAX_WORDS,
         words_revealed_curve: None,
+        lettering: None,
     };
     let mut lower_clip = title_clip(2, 36, 28, lower_third);
     lower_clip.effects.push(slide_transform);
@@ -2474,6 +2495,7 @@ fn s5_c6_fix2_outside_cue_slide_fade_early_ghost_and_unmeasurable_probe() {
         caption_preset: None,
         words_revealed: kinewright_core::TITLE_MAX_WORDS,
         words_revealed_curve: None,
+        lettering: None,
     };
     let unmeas_probe_doc = document_with(
         vec![
@@ -2632,6 +2654,7 @@ fn s5_c6_fix2_delivery_bitrate_moving_grain_calibration() {
         enabled_curve: None,
         blend_mode: BlendMode::Normal,
         track_matte: None,
+        parent: None,
     };
 
     let make_lower_third = |start: i64, dur: i64| {
@@ -2651,6 +2674,7 @@ fn s5_c6_fix2_delivery_bitrate_moving_grain_calibration() {
                 caption_preset: None,
                 words_revealed: kinewright_core::TITLE_MAX_WORDS,
                 words_revealed_curve: None,
+                lettering: None,
             },
         );
         c.effects.push(Effect {
@@ -2710,6 +2734,7 @@ fn s5_c6_fix2_delivery_bitrate_moving_grain_calibration() {
         enabled_curve: None,
         blend_mode: BlendMode::Normal,
         track_matte: None,
+        parent: None,
     };
     let yt_doc = document_with_raster(
         (1920, 1080),
@@ -3049,6 +3074,7 @@ fn s5_c6_fix2_delivery_bitrate_moving_grain_calibration() {
         enabled_curve: None,
         blend_mode: BlendMode::Normal,
         track_matte: None,
+        parent: None,
     };
     let vs_doc = document_with_raster(
         (1080, 1920),

@@ -124,6 +124,10 @@ impl KinewrightApp {
         else {
             return;
         };
+        // Undo or Redo may have replaced this key since the last draw.
+        if self.focused().history_pending() {
+            return;
+        }
         // What the click changes shows on the next frame.
         response.ctx.request_repaint();
         let at = (pointer - image_rect.min) / image_rect.size();

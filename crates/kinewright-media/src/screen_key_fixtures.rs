@@ -648,13 +648,16 @@ fn a_key_does_not_hide_a_bad_number() {
         for channel in 0..3 {
             for mut rgb in [[0.5, 0.9, 0.5], linear(SCREEN), [0.4, 0.3, 0.2]] {
                 rgb[channel] = bad;
-                let picture = scene_light(&[rgb]);
-                let behind = plain((1, 1), BACKGROUND);
-                for fade_mix in [0.0, 0.5] {
-                    let mut layers = layers(&behind, &picture, std::slice::from_ref(&key));
-                    layers[1].transition.fade_mix = fade_mix;
-                    let drawn = compositor.render_working((1, 1), &layers);
-                    assert!(drawn.is_err(), "{rgb:?} faded {fade_mix}");
+                let mut picture = scene_light(&[rgb]);
+                for alpha in [f16::ONE, f16::ZERO] {
+                    Arc::make_mut(&mut picture.pixels)[3] = alpha;
+                    let behind = plain((1, 1), BACKGROUND);
+                    for fade_mix in [0.0, 0.5] {
+                        let mut layers = layers(&behind, &picture, std::slice::from_ref(&key));
+                        layers[1].transition.fade_mix = fade_mix;
+                        let drawn = compositor.render_working((1, 1), &layers);
+                        assert!(drawn.is_err(), "{rgb:?} alpha {alpha} faded {fade_mix}");
+                    }
                 }
             }
         }
@@ -760,7 +763,7 @@ fn a_keyed_shot_exports_as_it_previews() {
             }
         }
     }
-    exports_as_it_previews(&mut r, &document);
+    exports_as_it_previews(&mut r, &document, 0, 12);
 }
 
 /// The picture a key's colour is picked from is the clip's own, whatever the
@@ -836,5 +839,109 @@ fn the_key_view_shows_the_matte() {
         let matte = crate::mask_window_fixtures::coverage(&mut r, &document, 7).expect("a matte");
         let seen = f32::from(matte[matte.len() / 2]);
         assert!((seen - wanted).abs() <= 3.0, "{rgb:?}: {seen} for {wanted}");
+    }
+}
+
+#[test]
+fn a_screen_does_not_reappear_under_a_dip_with_picture_effects() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let compositor = Compositor::new(gpu);
+    let picture = scene_light(&screens());
+    let size = (picture.width, picture.height);
+    let behind = plain(size, BACKGROUND);
+    let expected = layers(&behind, &picture, &[]);
+    let expected = compositor.render_working(size, &expected[..1]).unwrap();
+    let effects = [
+        screen_key(1, SCREEN, &[]),
+        effect(2, "gaussian_blur", &[("radius_basis_points", 600)]),
+        effect(3, "glow", &[("threshold_percent", 0)]),
+        effect(4, "drop_shadow", &[]),
+    ];
+    for (fade_mix, fade_white) in [(0.0, 0.0), (0.5, 0.0), (1.0, 1.0)] {
+        let mut stack = layers(&behind, &picture, &effects);
+        stack[1].transition.fade_mix = fade_mix;
+        stack[1].transition.fade_white = fade_white;
+        let image = compositor.render_working(size, &stack).unwrap();
+        for (seen, wanted) in image.pixels.iter().zip(&expected.pixels) {
+            assert!(
+                (seen - wanted).abs() <= 1e-3,
+                "dip {fade_mix} to {fade_white}: {seen} {wanted}"
+            );
+        }
+    }
+}
+
+#[test]
+fn screen_key_white_dip_preserves_source_alpha() {
+    check_screen_key_white_dip(false);
+}
+
+#[test]
+fn screen_key_white_dip_preserves_source_alpha_with_glow() {
+    check_screen_key_white_dip(true);
+}
+
+fn check_screen_key_white_dip(glow: bool) {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let compositor = Compositor::new(gpu);
+    // Straight linear RGBA and expected white over black. The edge mixes
+    // equal parts black and green within a half-opaque source pixel.
+    let cases = [
+        ("half-opaque black", [0.0, 0.0, 0.0, 0.5], 0.5),
+        ("transparent black", [0.0, 0.0, 0.0, 0.0], 0.0),
+        ("opaque black", [0.0, 0.0, 0.0, 1.0], 1.0),
+        ("green screen", [0.0, 1.0, 0.0, 1.0], 0.0),
+        ("half-opaque edge", [0.0, 0.5, 0.0, 0.5], 0.25),
+    ];
+    let picture = WorkingFrame {
+        width: u32::try_from(cases.len()).unwrap(),
+        height: 1,
+        pixels: Arc::new(
+            cases
+                .iter()
+                .flat_map(|(_, rgba, _)| rgba.map(f16::from_f32))
+                .collect(),
+        ),
+    };
+    let size = (picture.width, picture.height);
+    let behind = plain(size, [0; 3]);
+    let mut effects = vec![screen_key(
+        1,
+        [0, 255, 0],
+        &[
+            ("screen_removal_percent", 0),
+            ("screen_softness_percent", 100),
+        ],
+    )];
+    if glow {
+        effects.push(effect(
+            2,
+            "glow",
+            &[("threshold_percent", 100), ("strength_percent", 100)],
+        ));
+    }
+    let mut stack = layers(&behind, &picture, &effects);
+    stack[1].transition.fade_mix = 1.0;
+    stack[1].transition.fade_white = 1.0;
+    let black = compositor.render_working(size, &stack).expect("over black");
+    let shot = compositor
+        .render_transparent(size, &stack[1..], None)
+        .expect("transparent shot");
+    assert_eq!(shot.has_glow, glow);
+    for (i, (name, _, expected)) in cases.into_iter().enumerate() {
+        for (channel, actual) in [
+            ("red over black", black.pixels[4 * i]),
+            ("premultiplied red", shot.image.pixels[4 * i]),
+            ("shot alpha", shot.image.pixels[4 * i + 3]),
+        ] {
+            assert!(
+                (actual - expected).abs() <= 1e-3,
+                "{name}, glow={glow}, {channel} was {actual}, expected {expected}"
+            );
+        }
     }
 }

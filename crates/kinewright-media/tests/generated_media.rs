@@ -540,6 +540,7 @@ fn export_fixture(engine: &dyn Analysis) -> Document {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 }],
             },
             Track {
@@ -579,6 +580,7 @@ fn export_fixture(engine: &dyn Analysis) -> Document {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 }],
             },
         ],
@@ -785,6 +787,42 @@ fn typewriter_title_export_matches_preview_after_h264_redecode() {
     );
 }
 
+#[test]
+fn moving_letters_export_as_previewed_after_h264_redecode() {
+    use kinewright_core::{Lettering, TextMove, TextOffsets, TextOrder, TextUnit};
+    let title = Title {
+        text: "HHHHHH".to_owned(),
+        font_size_token: 5,
+        background_scrim: false,
+        ..Title::default()
+    };
+    let full = title_export_matches_preview(title.clone());
+    // At frame 5 two letters are in, one is halfway and three wait unseen.
+    let part = title_export_matches_preview(Title {
+        lettering: Some(Box::new(Lettering {
+            entrance: Some(TextMove {
+                unit: TextUnit::Letter,
+                order: TextOrder::Forwards,
+                delay_hundredths: 100,
+                length_frames: 3,
+                offsets: TextOffsets {
+                    y_hundredths: -60,
+                    rotation_centidegrees: 4_500,
+                    scale_percent: 0,
+                    ..TextOffsets::REST
+                },
+                easing: kinewright_core::KeyframeInterpolation::Linear,
+            }),
+            ..Lettering::default()
+        })),
+        ..title
+    });
+    assert!(
+        (full / 3..full * 5 / 6).contains(&part),
+        "expected part of six letters, saw {part} of {full} lit pixels"
+    );
+}
+
 /// Compare frame 5 of a title's preview with its export, and count the
 /// preview's lit pixels.
 fn title_export_matches_preview(title: Title) -> usize {
@@ -823,6 +861,7 @@ fn title_export_matches_preview(title: Title) -> usize {
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
             }],
         }],
         media_pool: Vec::new(),
@@ -925,6 +964,7 @@ fn freeze_export_pixels_match_preview_after_h264_redecode() {
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
             }],
         }],
         media_pool: vec![asset],
@@ -1297,6 +1337,7 @@ fn timeline_decode_selects_two_clips_and_renders_the_gap_black() {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 },
                 Clip {
                     enabled: true,
@@ -1317,6 +1358,7 @@ fn timeline_decode_selects_two_clips_and_renders_the_gap_black() {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 },
             ],
         }],
@@ -1448,6 +1490,7 @@ fn multi_track_audio_device_play_pause_and_seek_smoke_test() {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 }],
             },
             Track {
@@ -1474,6 +1517,7 @@ fn multi_track_audio_device_play_pause_and_seek_smoke_test() {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 }],
             },
         ],
@@ -1548,6 +1592,7 @@ fn timeline_audio_crosses_a_clip_boundary_and_gap_smoke_test() {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 },
                 Clip {
                     enabled: true,
@@ -1568,6 +1613,7 @@ fn timeline_audio_crosses_a_clip_boundary_and_gap_smoke_test() {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 },
             ],
         }],
@@ -1632,6 +1678,7 @@ fn full_timeline(asset: MediaAsset) -> Document {
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
             }],
         }],
         media_pool: vec![asset],

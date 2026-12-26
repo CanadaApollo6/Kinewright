@@ -11,6 +11,7 @@ use super::*;
 mod built_in;
 mod mattes;
 mod overlap;
+mod parents;
 mod timing;
 
 const CARD: CompositeId = CompositeId(1);

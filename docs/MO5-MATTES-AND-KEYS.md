@@ -53,6 +53,8 @@ hold for an edit and when a project is opened:
 - The clip's own transform does not move the matte. To move both, group them into a
   [composite shot](MO3-COMPOSITE-SHOTS.md) and transform its clip.
 - A clip that pushes the picture below it still does so where its matte is empty.
+- [Exported with transparency](MO6-TRANSPARENT-EXPORT.md), a clip keeps its matte, and a
+  clip on a matte track is exported as its own picture.
 
 ## Editing around a matte
 
@@ -207,8 +209,11 @@ project takes the focus.
   controls once and says how the other three are named.
 - `track_mask_region` plans the keys that make one window follow a subject. `window_index`
   names the window and is required when the mask shows windows at the frame the tracking
-  starts. It returns the operations at a stated revision, with one key for every sample it
-  trusts, and refuses a track it is not sure of.
+  starts. For named windows, the tracker accounts for the clip's anchor, position and
+  uniform scale. It refuses clips with a parent or parent offset, rotation, unequal
+  axis scales or a placement that changes between samples. It returns the operations
+  at a stated revision, with one key for every sample it trusts, and refuses a track
+  it is not sure of.
 - The `motion_track` actions attach, detach and correct mask windows.
 - `inspect_grade_matte` measures a mask or a key, and shows it.
 
@@ -303,8 +308,8 @@ the frame.
 ### In the editor
 
 The key card has two tools for the Program viewer. "Pick colour" shows the clip alone, without
-its key, mask or opacity and also when the clip is switched off. A click takes the mean of a five
-by five pixel square. Where the clip has no picture a click takes nothing, and it refuses a
+its key, mask, opacity, blur, glow or shadow, even when the clip is switched off.
+A click takes the mean of a five by five pixel square. Where the clip has no picture a click takes nothing, and it refuses a
 colour too grey to key by the screen. "Matte" shows how much of the clip is kept, white for all
 of it. "Reset effect" keeps the way a key works.
 

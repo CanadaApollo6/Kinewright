@@ -65,7 +65,7 @@ pub(super) fn coverage_view(
     }
 }
 
-fn last<'a>(effects: &'a [Effect], name: &str) -> Option<&'a Effect> {
+pub(super) fn last<'a>(effects: &'a [Effect], name: &str) -> Option<&'a Effect> {
     effects
         .iter()
         .rfind(|effect| effect.enabled && effect.name == name)
@@ -75,14 +75,23 @@ fn last<'a>(effects: &'a [Effect], name: &str) -> Option<&'a Effect> {
 /// them, then select the view a matte render asked for.
 #[allow(clippy::cast_precision_loss)]
 pub(super) fn finish_layer(
-    effects: &[Effect],
-    resolution: (u32, u32),
+    mask: Option<(&Effect, (u32, u32))>,
     view: Option<CoverageView>,
     params: &mut LayerParams,
     grade: &mut Vec<u8>,
 ) {
-    if let Some(windows) = last(effects, "mask").and_then(mask_windows) {
+    // The source pass of a blur has no mask. Only the stage that places
+    // the picture may cut it, before the shadow and glow are made.
+    if params.mask_shape > 0.0
+        && let Some((effect, resolution)) = mask
+        && let Some(windows) = mask_windows(effect)
+    {
         params.mask_shape = 0.0;
+        // Canvas::expanded fits this unit rectangle to a padded texture.
+        params.mask_center_x = 0.5;
+        params.mask_center_y = 0.5;
+        params.mask_width = 1.0;
+        params.mask_height = 1.0;
         params.mask_block = ((grade.len() - GRADE_HEADER_BYTES) / 4) as f32;
         for word in matte_block_words(&windows, raster_aspect_of(resolution)) {
             grade.extend_from_slice(&word.to_le_bytes());

@@ -1,3 +1,5 @@
+mod edges;
+pub(crate) use edges::TitleEnds;
 pub(crate) mod overwrite;
 pub use overwrite::ClipMove;
 pub(crate) mod paste;
@@ -22,8 +24,8 @@ use crate::{
     MediaSourceFingerprint, PanLaw, ParamValue, RelinkCandidate, SolidColor, StringOut,
     StringOutId, SyncGroup, SyncGroupId, TRACK_AUTOMATION_PARAMETERS, TRACK_MIX_GAIN_MAX,
     TRACK_MIX_GAIN_MIN, TRACK_MIX_PAN_MAX, TRACK_MIX_PAN_MIN, ThreePointMode, TimeCode,
-    TimeMappingError, Title, TitleAlignment, TitleParameterKind, TitlePosition, Track, TrackId,
-    TrackKind, TrackMix, Transition, is_audio_effect, map_frames_with_rounding,
+    TimeMappingError, Title, TitleAlignment, TitleAnimation, TitleParameterKind, TitlePosition,
+    Track, TrackId, TrackKind, TrackMix, Transition, is_audio_effect, map_frames_with_rounding,
     map_source_range_to_project, title_parameter_descriptor,
 };
 
@@ -428,6 +430,12 @@ pub enum Operation {
         #[schemars(required, with = "RequiredNullableCurve")]
         curve: Option<AutomationCurve>,
     },
+    /// Replace how a title's text arrives or leaves letter by letter, or the
+    /// keys of its letter spacing.
+    SetTitleAnimation {
+        clip: ClipId,
+        animation: TitleAnimation,
+    },
     /// Replace all constant audio shaping values for one media clip.
     SetClipAudio {
         clip: ClipId,
@@ -593,6 +601,22 @@ pub enum Operation {
         #[serde(default)]
         keep_shapes: bool,
     },
+    /// Make a clip move, turn and scale with another clip of its timeline, or
+    /// clear that with `null`. Its own values and keys stay as they are.
+    SetClipParent {
+        clip: ClipId,
+        #[serde(deserialize_with = "deserialize_required")]
+        #[schemars(required, with = "RequiredNullable<ClipId>")]
+        parent: Option<ClipId>,
+        /// The timeline frame at which the clip stays where it is on screen.
+        /// `null` drops the offset that kept it there, so it may jump.
+        #[serde(deserialize_with = "deserialize_required")]
+        #[schemars(required, with = "RequiredNullable<TimeCode>")]
+        keep_at: Option<TimeCode>,
+        /// The offset of another clip's link, to repeat it. Not with `keep_at`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<crate::ParentOffset>,
+    },
 }
 
 /// AU4 §2.5 rule 28: `curve` is required on the wire *and* nullable.
@@ -656,6 +680,30 @@ where
     D: serde::Deserializer<'de>,
 {
     Option::<crate::TrackMatte>::deserialize(deserializer)
+}
+
+/// [`RequiredNullableCurve`] for a value with a schema of its own.
+pub(crate) struct RequiredNullable<T>(std::marker::PhantomData<T>);
+
+impl<T: JsonSchema> JsonSchema for RequiredNullable<T> {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        format!("Nullable{}", T::schema_name()).into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "anyOf": [generator.subschema_for::<T>(), {"type": "null"}]
+        })
+    }
+}
+
+/// The value must be written out: omitting it is an error rather than `null`.
+fn deserialize_required<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer)
 }
 
 pub trait ApplyOp {
@@ -1591,6 +1639,12 @@ pub enum OpError {
     TimeOverflow,
     #[error(transparent)]
     TimeMapping(#[from] TimeMappingError),
+    #[error("clip {clip} cannot follow that clip: {reason}")]
+    InvalidClipParent { clip: ClipId, reason: &'static str },
+    #[error(
+        "clip {clip} follows clip {parent}, which would no longer be on its timeline; clear the parent of clip {clip} first"
+    )]
+    MissingClipParent { clip: ClipId, parent: ClipId },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -1614,7 +1668,7 @@ fn apply_unchecked(operation: &Operation, doc: &mut Document) -> Result<(), OpEr
 }
 
 #[allow(clippy::too_many_lines)]
-fn apply_edit(operation: &Operation, doc: &mut Document) -> Result<(), OpError> {
+pub(crate) fn apply_edit(operation: &Operation, doc: &mut Document) -> Result<(), OpError> {
     match operation {
         Operation::SetMotionTrack { name, track } => {
             crate::motion_track::set(doc, name, track.as_deref())
@@ -1689,7 +1743,7 @@ fn apply_edit(operation: &Operation, doc: &mut Document) -> Result<(), OpError> 
             asset,
             source_frame,
         } => add_freeze_frame(doc, *track, *at, *duration, *asset, *source_frame),
-        Operation::SplitClip { clip, at } => split_clip(doc, *clip, *at),
+        Operation::SplitClip { clip, at } => split_clip(doc, *clip, *at, TitleEnds::Cut),
         Operation::TrimClip { clip, new_source } => trim_clip(doc, *clip, new_source.clone()),
         Operation::OverwriteMove { moves } => overwrite::apply(doc, moves),
         Operation::MoveClip { clip, to_track, to } => move_clip(doc, *clip, *to_track, *to),
@@ -1832,6 +1886,9 @@ fn apply_edit(operation: &Operation, doc: &mut Document) -> Result<(), OpError> 
         Operation::SetTitleRevealCurve { clip, curve } => {
             set_title_reveal_curve(doc, *clip, curve.as_ref())
         }
+        Operation::SetTitleAnimation { clip, animation } => {
+            set_title_animation(doc, *clip, animation)
+        }
         Operation::SetClipAudio {
             clip,
             gain_tenth_db,
@@ -1946,6 +2003,12 @@ fn apply_edit(operation: &Operation, doc: &mut Document) -> Result<(), OpError> 
             fps,
             keep_shapes,
         } => crate::project_format::set(doc, *resolution, *fps, *keep_shapes),
+        Operation::SetClipParent {
+            clip,
+            parent,
+            keep_at,
+            offset,
+        } => crate::parenting::set(doc, *clip, *parent, *keep_at, *offset),
     }
 }
 
@@ -2005,6 +2068,7 @@ fn add_generated_clip(
         audio_gain_curve: None,
         blend_mode: BlendMode::Normal,
         track_matte: None,
+        parent: None,
     });
     doc.tracks[track_index]
         .clips
@@ -2709,6 +2773,7 @@ fn add_clip(
         audio_gain_curve: None,
         blend_mode: BlendMode::Normal,
         track_matte: None,
+        parent: None,
     };
     doc.tracks[track_index].clips.push(clip);
     doc.tracks[track_index]
@@ -2759,6 +2824,7 @@ fn add_title(
         audio_gain_curve: None,
         blend_mode: BlendMode::Normal,
         track_matte: None,
+        parent: None,
     });
     doc.tracks[track_index]
         .clips
@@ -2811,6 +2877,7 @@ fn add_freeze_frame(
         audio_gain_curve: None,
         blend_mode: BlendMode::Normal,
         track_matte: None,
+        parent: None,
     });
     doc.tracks[track_index]
         .clips
@@ -2818,7 +2885,23 @@ fn add_freeze_frame(
     Ok(())
 }
 
-fn split_clip(doc: &mut Document, clip_id: ClipId, at: TimeCode) -> Result<(), OpError> {
+fn split_clip(
+    doc: &mut Document,
+    clip_id: ClipId,
+    at: TimeCode,
+    ends: TitleEnds,
+) -> Result<(), OpError> {
+    split_clip_beside(doc, clip_id, at, &HashSet::new(), ends)
+}
+
+/// The same while the clips in `pasted` are being put on the tracks.
+fn split_clip_beside(
+    doc: &mut Document,
+    clip_id: ClipId,
+    at: TimeCode,
+    pasted: &HashSet<ClipId>,
+    ends: TitleEnds,
+) -> Result<(), OpError> {
     let (track_index, clip_index) = find_clip(doc, clip_id)?;
     let original = doc.tracks[track_index].clips[clip_index].clone();
     let end = doc.clip_end(&original)?;
@@ -2829,6 +2912,7 @@ fn split_clip(doc: &mut Document, clip_id: ClipId, at: TimeCode) -> Result<(), O
     let offset = at
         .checked_sub(original.timeline_start)
         .ok_or(OpError::TimeOverflow)?;
+    let whole = doc.clip_duration(&original)?;
     let source_split = if let Some(source) = doc.clip_source(&original)? {
         let effective =
             crate::clip_effective_fps(source.fps, &original).map_err(OpError::TimeMapping)?;
@@ -2869,13 +2953,17 @@ fn split_clip(doc: &mut Document, clip_id: ClipId, at: TimeCode) -> Result<(), O
     right.timeline_start = at;
     right.transition_in = None;
     if let ClipContent::Title(title) = &mut doc.tracks[track_index].clips[clip_index].content {
-        title.fade_in_frames = title.fade_in_frames.min(offset);
-        title.fade_out_frames = TimeCode::ZERO;
+        let parts = title.divided_by_a_cut();
+        *parts.fade_in_frames = (*parts.fade_in_frames).min(offset);
+        *parts.fade_out_frames = TimeCode::ZERO;
+        ends.apply(title, TimeCode::ZERO, TimeCode(end.0 - at.0), whole);
     }
     if let ClipContent::Title(title) = &mut right.content {
-        title.fade_in_frames = TimeCode::ZERO;
         let right_duration = end.checked_sub(at).ok_or(OpError::TimeOverflow)?;
-        title.fade_out_frames = title.fade_out_frames.min(right_duration);
+        let parts = title.divided_by_a_cut();
+        *parts.fade_in_frames = TimeCode::ZERO;
+        *parts.fade_out_frames = (*parts.fade_out_frames).min(right_duration);
+        ends.apply(title, offset, TimeCode::ZERO, whole);
     }
     doc.tracks[track_index].clips[clip_index].audio_fade_out_frames = TimeCode::ZERO;
     right.audio_fade_in_frames = TimeCode::ZERO;
@@ -2892,6 +2980,7 @@ fn split_clip(doc: &mut Document, clip_id: ClipId, at: TimeCode) -> Result<(), O
         .position(|clip| clip.id == clip_id)
         .ok_or(OpError::MissingClip(clip_id))?;
     survive_clip_edit(doc, track_index, left_index, TimeCode::ZERO)?;
+    crate::parenting::after_split(doc, clip_id, new_id, at, pasted);
     Ok(())
 }
 
@@ -2941,6 +3030,8 @@ fn trim_clip(
         .end
         .checked_sub(new_source.start)
         .ok_or(OpError::TimeOverflow)?;
+    let start_moved = new_source.start != original.source_range.start;
+    let end_moved = new_source.end != original.source_range.end;
     doc.tracks[track_index].clips[clip_index].timeline_start = shifted_start;
     doc.tracks[track_index].clips[clip_index].source_range = new_source;
     if let ClipContent::Title(title) = &mut doc.tracks[track_index].clips[clip_index].content {
@@ -2949,7 +3040,7 @@ fn trim_clip(
     }
     let delta_local = TimeCode(shifted_start.0 - original.timeline_start.0);
     survive_clip_edit(doc, track_index, clip_index, delta_local)?;
-    Ok(())
+    edges::moved(doc, clip_id, start_moved, end_moved)
 }
 
 fn move_clip(
@@ -3003,6 +3094,7 @@ fn move_clip(
     clip.picture_only &= doc.tracks[target_track_index].kind == TrackKind::Video;
     if doc.tracks[target_track_index].kind != TrackKind::Video {
         clip.track_matte = None;
+        clip.parent = None;
     }
     let changed_kind = doc.tracks[source_track_index].kind != doc.tracks[target_track_index].kind;
     let link = clip.link;
@@ -3064,12 +3156,14 @@ fn three_point_edit(
                 })
                 .collect::<Vec<_>>();
             for clip in straddling {
-                split_clip(doc, clip, timeline.start)?;
+                split_clip(doc, clip, timeline.start, TitleEnds::Restart)?;
             }
             ripple_insert_gap(doc, track_id, timeline.start, duration)?;
         }
         ThreePointMode::Overwrite => {
-            clear_track_range(doc, track_id, timeline.clone())?;
+            clear_track_range(doc, track_id, timeline.clone(), TitleEnds::Restart)?;
+            // The new clip may take the id of one that is gone.
+            crate::parenting::validate(doc.timeline())?;
         }
     }
     add_clip(doc, track_id, asset_id, timeline.start, source)
@@ -3222,14 +3316,16 @@ fn patched_three_point_edit(
                 })
                 .collect::<Vec<_>>();
             for clip in straddling {
-                split_clip(doc, clip, timeline.start)?;
+                split_clip(doc, clip, timeline.start, TitleEnds::Restart)?;
             }
             ripple_insert_gap_for_tracks(doc, &target_tracks, timeline.start, duration)?;
         }
         ThreePointMode::Overwrite => {
             for track_id in &target_tracks {
-                clear_track_range(doc, *track_id, timeline.clone())?;
+                clear_track_range(doc, *track_id, timeline.clone(), TitleEnds::Restart)?;
             }
+            // A new clip may take the id of one that is gone.
+            crate::parenting::validate(doc.timeline())?;
         }
     }
 
@@ -3306,6 +3402,7 @@ pub(crate) fn clear_track_range(
     doc: &mut Document,
     track_id: TrackId,
     range: std::ops::Range<TimeCode>,
+    ends: TitleEnds,
 ) -> Result<(), OpError> {
     for boundary in [range.end, range.start] {
         let candidate = doc
@@ -3320,7 +3417,7 @@ pub(crate) fn clear_track_range(
                 (clip.timeline_start < boundary && boundary < end).then_some(clip.id)
             });
         if let Some(clip) = candidate {
-            split_clip(doc, clip, boundary)?;
+            split_clip(doc, clip, boundary, ends)?;
         }
     }
 
@@ -3335,10 +3432,8 @@ pub(crate) fn clear_track_range(
             let end = doc.clip_end(clip).ok()?;
             (clip.timeline_start >= range.start && end <= range.end).then_some(clip.id)
         })
-        .collect::<Vec<_>>();
-    for clip in remove {
-        delete_clip(doc, clip)?;
-    }
+        .collect::<HashSet<_>>();
+    delete_clips(doc, &remove, &HashSet::new());
     crate::motion_track::drop_dangling_links(doc);
     crate::composite::drop_missing_template_fields(doc);
     Ok(())
@@ -3464,6 +3559,10 @@ fn roll_edit(
     survive_clip_edit(doc, track_index, left_index, TimeCode::ZERO)?;
     let right_delta = TimeCode(to.0 - right.timeline_start.0);
     survive_clip_edit(doc, track_index, right_index, right_delta)?;
+    if to != right.timeline_start {
+        edges::moved(doc, left_id, false, true)?;
+        edges::moved(doc, right_id, true, false)?;
+    }
     Ok(())
 }
 
@@ -3536,6 +3635,10 @@ fn slide_clip(doc: &mut Document, clip_id: ClipId, to: TimeCode) -> Result<(), O
     survive_clip_edit(doc, track_index, clip_index - 1, TimeCode::ZERO)?;
     let right_delta = TimeCode(to.0 - middle.timeline_start.0);
     survive_clip_edit(doc, track_index, clip_index + 1, right_delta)?;
+    if to != middle.timeline_start {
+        edges::moved(doc, left.id, false, true)?;
+        edges::moved(doc, right.id, true, false)?;
+    }
     Ok(())
 }
 
@@ -3649,10 +3752,14 @@ fn rebase_clip_automation(clip: &mut Clip, delta_local: TimeCode, new_duration: 
             delta_local,
         )));
     }
-    if let ClipContent::Title(title) = &mut clip.content
-        && let Some(curve) = title.words_revealed_curve.as_deref_mut()
-    {
-        *curve = crate::rebase_clip_curve_keep_outside(curve, delta_local);
+    if let ClipContent::Title(title) = &mut clip.content {
+        let parts = title.divided_by_a_cut();
+        let words = parts.words_revealed_curve.as_deref_mut();
+        let spacing = parts.lettering.as_deref_mut();
+        let spacing = spacing.and_then(|lettering| lettering.spacing_curve.as_mut());
+        for curve in words.into_iter().chain(spacing) {
+            *curve = crate::rebase_clip_curve_keep_outside(curve, delta_local);
+        }
     }
 }
 
@@ -3886,9 +3993,18 @@ fn source_start_for_project_duration(
 }
 
 fn delete_clip(doc: &mut Document, clip_id: ClipId) -> Result<(), OpError> {
-    let (track_index, clip_index) = find_clip(doc, clip_id)?;
-    doc.tracks[track_index].clips.remove(clip_index);
+    find_clip(doc, clip_id)?;
+    delete_clips(doc, &HashSet::from([clip_id]), &HashSet::new());
     Ok(())
+}
+
+/// Take clips off their tracks in one edit. Layers that followed one follow a
+/// part of it that stays, never one of the clips just `pasted`.
+fn delete_clips(doc: &mut Document, gone: &HashSet<ClipId>, pasted: &HashSet<ClipId>) {
+    crate::parenting::hand_over(doc, gone, pasted);
+    for track in &mut doc.tracks {
+        track.clips.retain(|clip| !gone.contains(&clip.id));
+    }
 }
 
 fn ripple_delete_clip(doc: &mut Document, clip_id: ClipId) -> Result<(), OpError> {
@@ -3900,7 +4016,7 @@ fn ripple_delete_clip(doc: &mut Document, clip_id: ClipId) -> Result<(), OpError
         .checked_add(duration)
         .ok_or(OpError::TimeOverflow)?;
     let source_track = doc.tracks[track_index].id;
-    doc.tracks[track_index].clips.remove(clip_index);
+    delete_clip(doc, clip_id)?;
     let mut rippled = HashSet::new();
     for track in &mut doc.tracks {
         if track.id != source_track && !track.sync_lock {
@@ -5023,6 +5139,15 @@ fn set_title_param(
                     actual: value,
                 })?;
         }
+        ("letter_spacing", ParamValue::Integer(value)) => {
+            let spacing = i16::try_from(value).map_err(|_| OpError::TitleParamOutOfRange {
+                name: name.to_owned(),
+                min: crate::LETTER_SPACING_MIN,
+                max: crate::LETTER_SPACING_MAX,
+                actual: value,
+            })?;
+            title.set_lettering(|lettering| lettering.spacing = spacing);
+        }
         _ => {
             return Err(OpError::InvalidTitleParamType {
                 name: name.to_owned(),
@@ -5042,10 +5167,30 @@ fn set_title_reveal_curve(
         return Err(OpError::NotTitleClip(clip_id));
     };
     if let Some(curve) = curve {
-        validate_title_reveal_curve(clip_id, curve)?;
+        validate_title_curve(clip_id, "words_revealed", curve)?;
     }
     title.words_revealed_curve = curve.cloned().map(Box::new);
     Ok(())
+}
+
+fn set_title_animation(
+    doc: &mut Document,
+    clip_id: ClipId,
+    animation: &TitleAnimation,
+) -> Result<(), OpError> {
+    let (track_index, clip_index) = find_clip(doc, clip_id)?;
+    let duration = doc.clip_duration(&doc.tracks[track_index].clips[clip_index])?;
+    let ClipContent::Title(title) = &mut doc.tracks[track_index].clips[clip_index].content else {
+        return Err(OpError::NotTitleClip(clip_id));
+    };
+    match animation {
+        TitleAnimation::Entrance(text_move) => title.set_move(false, *text_move, duration),
+        TitleAnimation::Exit(text_move) => title.set_move(true, *text_move, duration),
+        TitleAnimation::LetterSpacing(curve) => {
+            title.set_lettering(|lettering| lettering.spacing_curve.clone_from(curve));
+        }
+    }
+    validate_title(clip_id, title, duration)
 }
 
 fn add_transition(
@@ -5774,8 +5919,8 @@ fn validate_title_parameter(name: &str, value: &ParamValue) -> Result<(), OpErro
     Ok(())
 }
 
-fn validate_title_reveal_curve(clip: ClipId, curve: &AutomationCurve) -> Result<(), OpError> {
-    const NAME: &str = "words_revealed";
+/// A curve of title values, each held to the range of the parameter `name`.
+fn validate_title_curve(clip: ClipId, name: &str, curve: &AutomationCurve) -> Result<(), OpError> {
     let ordered = if curve.motion.is_some() {
         Err(crate::AutomationCurveError::InvalidMotionOwner)
     } else {
@@ -5783,18 +5928,31 @@ fn validate_title_reveal_curve(clip: ClipId, curve: &AutomationCurve) -> Result<
     };
     ordered.map_err(|error| OpError::InvalidEffectAutomation {
         effect: format!("title clip {clip}"),
-        name: NAME.to_owned(),
+        name: name.to_owned(),
         reason: error.to_string(),
     })?;
     curve
         .keyframes
         .iter()
-        .try_for_each(|key| validate_title_parameter(NAME, &ParamValue::Integer(key.value)))
+        .try_for_each(|key| validate_title_parameter(name, &ParamValue::Integer(key.value)))
 }
 
 fn validate_title(clip: ClipId, title: &Title, duration: TimeCode) -> Result<(), OpError> {
     if let Some(curve) = title.words_revealed_curve.as_deref() {
-        validate_title_reveal_curve(clip, curve)?;
+        validate_title_curve(clip, "words_revealed", curve)?;
+    }
+    if let Some(lettering) = &title.lettering {
+        if let Some(curve) = &lettering.spacing_curve {
+            validate_title_curve(clip, "letter_spacing", curve)?;
+        }
+        lettering
+            .validate()
+            .map_err(|bad| OpError::TitleParamOutOfRange {
+                name: bad.name.to_owned(),
+                min: bad.min,
+                max: bad.max,
+                actual: bad.actual,
+            })?;
     }
     for descriptor in crate::TITLE_PARAMETER_DESCRIPTORS {
         let value = crate::title_parameter_value(title, descriptor.name)
@@ -5946,6 +6104,7 @@ pub(crate) fn validate_document(doc: &Document) -> Result<(), OpError> {
     validate_catalog(doc)?;
     for timeline in doc.timelines() {
         crate::track_matte::validate(timeline)?;
+        crate::parenting::validate(timeline)?;
     }
     validate_composites(doc)?;
 
@@ -6820,6 +6979,8 @@ impl OpError {
             | Self::CompositeNotBreakable { .. }
             | Self::InvalidTrackMatte { .. }
             | Self::TrackMatteInUse { .. }
+            | Self::InvalidClipParent { .. }
+            | Self::MissingClipParent { .. }
             | Self::ProjectRateInUse { .. } => IncidentFamily::Structure,
             Self::SourceFingerprintIncomplete { .. }
             | Self::InvalidSourceFingerprintHash { .. }
@@ -6938,6 +7099,7 @@ impl Operation {
             | Self::ConvertLegacyLook { clip, .. }
             | Self::SetTitleParam { clip, .. }
             | Self::SetTitleRevealCurve { clip, .. }
+            | Self::SetTitleAnimation { clip, .. }
             | Self::SetClipAudio { clip, .. }
             | Self::SetClipGainEnvelope { clip, .. }
             | Self::AddTransition { clip, .. }
@@ -6945,7 +7107,8 @@ impl Operation {
             | Self::SetClipSpeed { clip, .. }
             | Self::SetClipBlendMode { clip, .. }
             | Self::SetSolidColor { clip, .. }
-            | Self::SetClipTrackMatte { clip, .. } => IncidentSubject::Clip(*clip),
+            | Self::SetClipTrackMatte { clip, .. }
+            | Self::SetClipParent { clip, .. } => IncidentSubject::Clip(*clip),
             // A roll edit addresses two adjacent clips; the left one is the
             // edit's own anchor and is the subject both sides dedup on.
             Self::RollEdit { left_clip, .. } => IncidentSubject::Clip(*left_clip),
@@ -7133,7 +7296,7 @@ mod tests {
     /// another fails here instead of cancelling out against another move
     /// (review-2 S4, review-1 N2). It is transcribed from
     /// `docs/IN1B-ERROR-MIGRATION.md`'s Appendix A, not from the accessor.
-    const APPENDIX_A: [(&str, &str); 193] = [
+    const APPENDIX_A: [(&str, &str); 195] = [
         ("InvalidMotionTrack", "Malformed"),
         ("MissingMotionTrack", "Missing"),
         ("MotionTrackInUse", "Structure"),
@@ -7323,6 +7486,8 @@ mod tests {
         ("CompositeNotBreakable", "Structure"),
         ("InvalidTrackMatte", "Structure"),
         ("TrackMatteInUse", "Structure"),
+        ("InvalidClipParent", "Structure"),
+        ("MissingClipParent", "Structure"),
         ("CompositeNotMakeable", "Structure"),
         ("LinkAcrossTimelines", "Structure"),
         ("ProjectRateInUse", "Structure"),
@@ -7336,7 +7501,7 @@ mod tests {
     /// Read off `Operation`'s own declaration — which id fields the variant
     /// carries — rather than off the accessor, so a variant that answers with
     /// the wrong kind fails here (review-2 S4).
-    const OPERATION_SUBJECTS: [(&str, &str); 81] = [
+    const OPERATION_SUBJECTS: [(&str, &str); 83] = [
         ("SetMotionTrack", "Project"),
         ("AddAsset", "Asset"),
         ("RelinkAsset", "Asset"),
@@ -7396,6 +7561,7 @@ mod tests {
         ("RemoveLutAsset", "LutAsset"),
         ("SetTitleParam", "Clip"),
         ("SetTitleRevealCurve", "Clip"),
+        ("SetTitleAnimation", "Clip"),
         ("SetClipAudio", "Clip"),
         ("SetClipGainEnvelope", "Clip"),
         ("AddTransition", "Clip"),
@@ -7418,6 +7584,7 @@ mod tests {
         ("SetClipTrackMatte", "Clip"),
         ("PasteClips", "Project"),
         ("SetProjectFormat", "Project"),
+        ("SetClipParent", "Clip"),
     ];
 
     /// `IN1b` §9 clause 1: the match is exhaustive over all `OpError`
@@ -7446,10 +7613,10 @@ mod tests {
             .collect();
         assert_eq!(
             declared.len(),
-            193,
-            "Appendix A names 193 distinct variants"
+            195,
+            "Appendix A names 195 distinct variants"
         );
-        assert_eq!(implemented.len(), 193, "the accessor names 193 variants");
+        assert_eq!(implemented.len(), 195, "the accessor names 195 variants");
         for (variant, family) in &declared {
             assert_eq!(
                 implemented.get(variant),
@@ -7526,7 +7693,7 @@ mod tests {
                 IncidentFamily::Unrepresentable,
             ),
             (
-                OpError::UnknownEffect("glow".to_owned()),
+                OpError::UnknownEffect("no_such_effect".to_owned()),
                 IncidentFamily::UnknownName,
             ),
             (OpError::TimeOverflow, IncidentFamily::Internal),
@@ -7677,8 +7844,8 @@ mod tests {
             .iter()
             .map(|(variant, kind)| ((*variant).to_owned(), (*kind).to_owned()))
             .collect();
-        assert_eq!(declared.len(), 81, "`Operation` has 81 distinct variants");
-        assert_eq!(implemented.len(), 81, "the accessor covers every variant");
+        assert_eq!(declared.len(), 83, "`Operation` has 83 distinct variants");
+        assert_eq!(implemented.len(), 83, "the accessor covers every variant");
         for (variant, kind) in &declared {
             assert_eq!(
                 implemented.get(variant),

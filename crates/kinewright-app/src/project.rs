@@ -259,6 +259,7 @@ pub(crate) struct ProjectSession {
     pub(crate) investigator: Option<InvestigatorSession>,
     /// The tool a mask or key card holds open in the Program viewer.
     pub(crate) viewer_tool: Option<crate::viewer_tool::ViewerTool>,
+    pub(crate) transparent_export: Option<crate::transparent_export_ui::TransparentExportDialog>,
 }
 
 // AW1 S1: the session derefs to its sidecar half (cutover compatibility).
@@ -546,6 +547,7 @@ impl ProjectSession {
                     .unwrap_or_default(),
             )),
             viewer_tool: None,
+            transparent_export: None,
         };
         let ports = session.media();
         session.threads.push(AgentThread::new(
@@ -1695,6 +1697,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         });
         document.duration = TimeCode(48);
         document.validate().expect("the fixture document is valid");
@@ -2249,6 +2252,7 @@ mod tests {
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
             });
             timeline_start += 30;
         }

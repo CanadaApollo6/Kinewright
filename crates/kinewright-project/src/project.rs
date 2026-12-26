@@ -343,8 +343,10 @@ pub fn required_format_version(
             matches!(
                 clip.content,
                 ClipContent::Adjustment | ClipContent::Solid(_)
-            ) || clip.blend_mode != BlendMode::Normal
+            ) || (clip.content.title()).is_some_and(|title| title.lettering.is_some())
+                || clip.blend_mode != BlendMode::Normal
                 || clip.track_matte.is_some()
+                || clip.parent.is_some()
                 || clip.effects.iter().any(needs_newer_reader)
                 || clip.transition_in.as_ref().is_some_and(|transition| {
                     !matches!(
