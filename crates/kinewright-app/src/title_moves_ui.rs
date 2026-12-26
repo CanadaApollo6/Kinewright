@@ -147,7 +147,10 @@ fn move_rows(
                 .range(0..=10_000)
                 .speed(5.0)
                 .custom_formatter(|value, _| format!("{}", value / 100.0))
-                .custom_parser(|text| text.trim().parse::<f64>().ok().map(|value| value * 100.0))
+                .custom_parser(|text| {
+                    let frames = text.trim().parse::<f64>().ok()?;
+                    Some((frames * 100.0).round())
+                })
                 .suffix(" f")
                 .update_while_editing(false)
         }));
@@ -242,10 +245,6 @@ fn spacing_rows(
         clip_duration,
         live_key: &live_key,
         buttons: ["title_spacing_add_key", "title_spacing_clear"],
-        hints: [
-            "Add a key at the playhead.",
-            "Remove the letter spacing keys.",
-        ],
     };
     if let Some((write, live)) = keys.show(ui, pending) {
         let next = write.into_curve();
@@ -325,6 +324,17 @@ mod tests {
         Rational::new(30, 1).unwrap()
     }
 
+    type Placed = Vec<(String, egui::Rect)>;
+
+    fn button(pressed: bool, pos: egui::Pos2) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
     /// The rows for one title, as a person sees and presses them.
     struct Rows {
         ctx: egui::Context,
@@ -346,10 +356,7 @@ mod tests {
             }
         }
 
-        fn frame(
-            &mut self,
-            events: Vec<egui::Event>,
-        ) -> (Vec<(String, egui::Rect)>, Vec<Operation>) {
+        fn show(&mut self, events: Vec<egui::Event>) -> (egui::FullOutput, InspectorEdits) {
             self.time += 0.1;
             let mut pending = InspectorEdits::default();
             let input = egui::RawInput {
@@ -361,35 +368,49 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let _ = self.ctx.clone().run_ui(input, |ui| {
+            let output = self.ctx.clone().run_ui(input, |ui| {
                 let _ = crate::mixer_ui::take_strip_rects();
                 section(ui, CLIP, &self.title, fps(), 9, TimeCode(60), &mut pending);
             });
-            (
-                crate::mixer_ui::take_strip_rects(),
-                pending.operations().to_vec(),
-            )
+            (output, pending)
+        }
+
+        fn edits(&mut self, events: Vec<egui::Event>) -> (Placed, InspectorEdits) {
+            let (_, pending) = self.show(events);
+            (crate::mixer_ui::take_strip_rects(), pending)
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> (Placed, Vec<Operation>) {
+            let (rects, pending) = self.edits(events);
+            (rects, pending.operations().to_vec())
+        }
+
+        /// Every text on the screen.
+        fn words(&mut self, events: Vec<egui::Event>) -> Vec<String> {
+            let shapes = self.show(events).0.shapes;
+            let text = |shape: egui::epaint::ClippedShape| match shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            };
+            shapes.into_iter().filter_map(text).collect()
+        }
+
+        /// The middle of a control.
+        fn place(&mut self, name: &str) -> egui::Pos2 {
+            self.frame(Vec::new());
+            let (rects, _) = self.frame(Vec::new());
+            let found = rects.iter().find(|(shown, _)| shown == name);
+            let found = found.unwrap_or_else(|| panic!("{name} is not on {rects:?}"));
+            found.1.center()
         }
 
         /// Press a control and return the edits it made, after applying them.
         fn press(&mut self, name: &str) -> Vec<Operation> {
-            self.frame(Vec::new());
-            let (rects, _) = self.frame(Vec::new());
-            let found = rects.iter().find(|(shown, _)| shown == name);
-            let at = found
-                .unwrap_or_else(|| panic!("{name} is not on {rects:?}"))
-                .1
-                .center();
-            let button = |pressed| egui::Event::PointerButton {
-                pos: at,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            };
+            let at = self.place(name);
             let mut edits = self
-                .frame(vec![egui::Event::PointerMoved(at), button(true)])
+                .frame(vec![egui::Event::PointerMoved(at), button(true, at)])
                 .1;
-            edits.extend(self.frame(vec![button(false)]).1);
+            edits.extend(self.frame(vec![button(false, at)]).1);
             for edit in &edits {
                 self.apply(edit);
             }
@@ -402,12 +423,20 @@ mod tests {
                 .lettering
                 .take()
                 .map_or_else(Default::default, |l| *l);
-            if let Operation::SetTitleAnimation { animation, .. } = edit {
-                match animation.clone() {
+            match edit {
+                Operation::SetTitleAnimation { animation, .. } => match animation.clone() {
                     TitleAnimation::Entrance(text_move) => lettering.entrance = text_move,
                     TitleAnimation::Exit(text_move) => lettering.exit = text_move,
                     TitleAnimation::LetterSpacing(curve) => lettering.spacing_curve = curve,
+                },
+                Operation::SetTitleParam {
+                    name,
+                    value: ParamValue::Integer(value),
+                    ..
+                } if name == "letter_spacing" => {
+                    lettering.spacing = i16::try_from(*value).unwrap();
                 }
+                edit => panic!("{edit:?}"),
             }
             self.title.lettering = Some(Box::new(lettering));
         }
@@ -443,6 +472,43 @@ mod tests {
         assert_eq!(rows.title.lettering.as_ref().unwrap().exit, Some(slide));
     }
 
+    /// Drag a control twice and return the values it asked for. Each drag is
+    /// one undo step: it opens a gesture once, and every edit has its key.
+    fn dragged(rows: &mut Rows, name: &str, key: &str) -> Vec<i64> {
+        let mut values = Vec::new();
+        for _ in 0..2 {
+            let at = rows.place(name);
+            let mut frames = vec![vec![egui::Event::PointerMoved(at), button(true, at)]];
+            for step in [20.0, 40.0] {
+                frames.push(vec![egui::Event::PointerMoved(at + egui::vec2(step, 0.0))]);
+            }
+            frames.push(vec![button(false, at + egui::vec2(40.0, 0.0))]);
+            let mut gestures = 0;
+            for events in frames {
+                let (_, pending) = rows.edits(events);
+                gestures += usize::from(pending.gesture_started());
+                for edit in pending.operations() {
+                    assert_eq!(pending.coalesce_key(), Some(key), "{edit:?}");
+                    assert_eq!(gestures, 1, "the gesture opens before the first edit");
+                    values.push(match edit {
+                        Operation::SetTitleAnimation {
+                            animation: TitleAnimation::Entrance(Some(text_move)),
+                            ..
+                        } => text_move.delay_hundredths.into(),
+                        Operation::SetTitleParam {
+                            value: ParamValue::Integer(value),
+                            ..
+                        } => *value,
+                        edit => panic!("{edit:?}"),
+                    });
+                    rows.apply(edit);
+                }
+            }
+            assert_eq!(gestures, 1, "each drag opens one gesture");
+        }
+        values
+    }
+
     #[test]
     fn a_drag_on_the_delay_is_one_live_edit() {
         let mut rows = Rows::new();
@@ -451,38 +517,79 @@ mod tests {
             false,
             Some(TextMovePreset::Rise.entrance(fps())),
         ));
-        rows.frame(Vec::new());
-        let (rects, _) = rows.frame(Vec::new());
-        let at = rects
-            .iter()
-            .find(|(name, _)| name == "title_in_delay")
-            .unwrap()
-            .1
-            .center();
-        let button = |pressed, pos| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        rows.frame(vec![egui::Event::PointerMoved(at), button(true, at)]);
-        let mut delay = 96;
-        for step in [20.0, 40.0] {
-            let to = at + egui::vec2(step, 0.0);
-            for edit in rows.frame(vec![egui::Event::PointerMoved(to)]).1 {
-                let Operation::SetTitleAnimation {
-                    animation: TitleAnimation::Entrance(Some(text_move)),
-                    ..
-                } = &edit
-                else {
-                    panic!("{edit:?}");
-                };
-                assert!(text_move.delay_hundredths > delay, "{text_move:?}");
-                delay = text_move.delay_hundredths;
-                rows.apply(&edit);
+        let mut last = 96;
+        let values = dragged(&mut rows, "title_in_delay", "title_in_delay:2");
+        assert!(values.len() >= 4, "{values:?}");
+        for value in values {
+            assert!(value >= last, "{value} after {last}");
+            last = value;
+        }
+        assert!(last > 96);
+    }
+
+    #[test]
+    fn a_drag_on_the_letter_spacing_is_one_live_edit() {
+        let mut rows = Rows::new();
+        let values = dragged(&mut rows, "title_spacing", "title_spacing:2");
+        assert!(values.len() >= 4, "{values:?}");
+        assert!(values[0] < values[1], "{values:?}");
+        let shown = rows.title.letter_spacing_at(TimeCode::ZERO);
+        assert_eq!(i64::from(shown), *values.last().unwrap());
+    }
+
+    /// Hundredths that no binary fraction holds: 0.29 * 100 is just under 29.
+    #[test]
+    fn a_typed_delay_keeps_its_hundredths() {
+        for (text, hundredths) in [("0.29", 29), ("0.58", 58), ("1.14", 114), ("2.3", 230)] {
+            let mut rows = Rows::new();
+            let rise = TextMovePreset::Rise.entrance(fps());
+            rows.apply(&set_move(CLIP, false, Some(rise)));
+            assert!(rows.press("title_in_delay").is_empty());
+            rows.frame(Vec::new());
+            rows.frame(vec![egui::Event::Text(text.to_owned())]);
+            let enter = |pressed| egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let mut edits = rows.frame(vec![enter(true)]).1;
+            edits.extend(rows.frame(vec![enter(false)]).1);
+            let typed = TextMove {
+                delay_hundredths: hundredths,
+                ..rise
+            };
+            assert_eq!(edits, [set_move(CLIP, false, Some(typed))], "{text}");
+        }
+    }
+
+    /// The buttons say what they do by their labels alone.
+    #[test]
+    fn the_key_buttons_have_no_hover_text() {
+        let mut rows = Rows::new();
+        rows.title.lettering = Some(Box::new(kinewright_core::Lettering {
+            spacing_curve: Some(AutomationCurve {
+                motion: None,
+                keyframes: vec![Keyframe {
+                    at: TimeCode(0),
+                    value: 80,
+                    interpolation: KeyframeInterpolation::Linear,
+                    tangent_in: 0,
+                    tangent_out: 0,
+                }],
+            }),
+            ..Default::default()
+        }));
+        for name in ["title_spacing_add_key", "title_spacing_clear"] {
+            let at = rows.place(name);
+            let before = rows.words(Vec::new());
+            assert!(!before.is_empty());
+            rows.words(vec![egui::Event::PointerMoved(at)]);
+            for _ in 0..30 {
+                assert_eq!(rows.words(Vec::new()), before, "{name}");
             }
         }
-        assert!(delay > 96);
     }
 
     #[test]

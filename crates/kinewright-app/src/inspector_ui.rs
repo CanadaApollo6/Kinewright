@@ -6088,7 +6088,6 @@ pub(crate) struct TitleKeys<'a> {
     pub(crate) clip_duration: TimeCode,
     pub(crate) live_key: &'a str,
     pub(crate) buttons: [&'static str; 2],
-    pub(crate) hints: [&'static str; 2],
 }
 
 impl TitleKeys<'_> {
@@ -6124,23 +6123,19 @@ impl TitleKeys<'_> {
             }
         }
         ui.horizontal(|ui| {
-            let add = ui
-                .add_enabled(
-                    frame_in_clip(self.at, self.clip_duration),
-                    egui::Button::new(MOTION_ADD_KEY).small(),
-                )
-                .on_hover_text(self.hints[0]);
+            let add = ui.add_enabled(
+                frame_in_clip(self.at, self.clip_duration),
+                egui::Button::new(MOTION_ADD_KEY).small(),
+            );
             crate::mixer_ui::record_strip_rect(self.buttons[0], add.rect);
             if add.clicked() {
                 let curve = upsert_keyframe(self.curve, self.at, self.value);
                 next = Some((CurveWrite::Set(curve), false));
             }
-            let clear = ui
-                .add_enabled(
-                    self.curve.is_some(),
-                    egui::Button::new(MOTION_CLEAR).small(),
-                )
-                .on_hover_text(self.hints[1]);
+            let clear = ui.add_enabled(
+                self.curve.is_some(),
+                egui::Button::new(MOTION_CLEAR).small(),
+            );
             crate::mixer_ui::record_strip_rect(self.buttons[1], clear.rect);
             if clear.clicked() {
                 next = Some((CurveWrite::Clear, false));
@@ -6185,10 +6180,6 @@ fn word_reveal_section(
         clip_duration,
         live_key: &live_key,
         buttons: ["title_reveal_add_key", "title_reveal_clear"],
-        hints: [
-            "Add a key at the playhead, holding the words shown there.",
-            "Remove the word keys.",
-        ],
     };
     if let Some((applied, live)) = keys.show(ui, pending) {
         let next_curve = applied.into_curve();
