@@ -222,15 +222,15 @@ impl<'a> Change<'a> {
                     } else {
                         false
                     };
-                    let shift = layer.timeline_start.0 - whole.timeline_start.0;
-                    Some((whole, adjoining, shift.abs_diff(start)))
+                    let cut = whole.timeline_start.checked_add(TimeCode(start))?;
+                    Some((whole, adjoining, cut))
                 }
                 (None, None) => (whole.source_range.start <= shown.start
                     && shown.end <= whole.source_range.end
                     && left.is_none_or(|left| {
                         left.source_range.end <= shown.start || shown.end <= left.source_range.start
                     }))
-                .then_some((whole, false, 0)),
+                .then_some((whole, false, whole.timeline_start)),
                 _ => None,
             }
         });
@@ -241,21 +241,31 @@ impl<'a> Change<'a> {
         let Some(second) = candidates.next() else {
             return Some(first.0);
         };
-        // Two freezes can show exactly the same frame. A split can hand a
-        // child to the next part of its parent, and a moved tail can be
-        // closer to a different freeze. Match the parent and the surviving
-        // side of the cut before using the old timeline position.
+        // Two freezes can show the same frame. A tail can meet either the
+        // surviving prefix or the end of an overwrite at the original cut.
+        // In either case compare it with the closest matching parent piece.
         [first, second]
             .into_iter()
             .chain(candidates)
-            .min_by_key(|(whole, adjoining, distance)| {
+            .min_by_key(|(whole, adjoining, cut)| {
                 let same_parent = match (whole.parent.as_deref(), layer.parent.as_deref()) {
                     (Some(a), Some(b)) => self.same_link(*a, *b),
                     (a, b) => a == b,
                 };
-                (!same_parent, !*adjoining, *distance)
+                let meets_cut = *adjoining || self.cover_ends_at_cut(track, *cut, layer.id);
+                (
+                    !same_parent,
+                    !meets_cut,
+                    cut.0.abs_diff(layer.timeline_start.0),
+                )
             })
             .map(|(whole, _, _)| whole)
+    }
+
+    fn cover_ends_at_cut(&self, track: usize, at: TimeCode, tail: ClipId) -> bool {
+        let clips = &self.new.timeline.tracks[track].clips;
+        let index = clips.partition_point(|clip| clip.timeline_start < at);
+        index > 0 && clips[index - 1].id != tail && self.new.end(&clips[index - 1]) == Some(at)
     }
 
     /// What carried a layer before, with the new values of any parent that was
