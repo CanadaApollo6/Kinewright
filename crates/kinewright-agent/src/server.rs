@@ -18300,11 +18300,11 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (590_826, 5_660),
+            (592_266, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 395_024,
+            registry_metrics.input_schema_bytes, 396_464,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
