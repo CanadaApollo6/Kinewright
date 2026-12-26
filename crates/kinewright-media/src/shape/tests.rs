@@ -20,6 +20,7 @@ use kinewright_core::{
 };
 
 mod counted;
+mod reframe;
 mod shader;
 
 use super::ShapeParams;
