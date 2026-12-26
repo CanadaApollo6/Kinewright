@@ -329,7 +329,7 @@ fn a_replaced_fingerprint_does_not_reuse_the_same_paths_live_words() {
         content_sha256: Some(live.content_sha256.clone()),
         byte_len: Some(std::fs::metadata(file.path()).unwrap().len()),
     };
-    let seek = |doc| {
+    let seek = |doc: &Document| {
         service
             .selected_word(doc, &live, 0, Some(ClipId(9)))
             .unwrap()
