@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeMap,
     ops::Range,
+    os::fd::AsRawFd,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -23,7 +24,7 @@ use crate::{
     decode::VideoDecoder,
     derived_cache::{
         CacheDirectory, CacheStats, ContentHashes, HashedFile, JobStates, JsonCache, cache_root,
-        spawn_worker,
+        spawn_worker, stamped_name,
     },
 };
 
@@ -693,8 +694,26 @@ fn decode_energy_windows(
     }
     let end = crate::clock::frame_to_samples(duration, ANALYSIS_SAMPLE_RATE, fps);
     let expected = usize::try_from(end).map_err(crate::decode::backend)?;
-    let mut decoder =
-        AudioDecoder::open_counting(path, content, ANALYSIS_SAMPLE_RATE, end, Some(cancellation))?;
+    // Open the decoder on the exact file whose generation we checked. A
+    // path can be replaced temporarily while its packets are being read.
+    crate::locator::before_file_open()?;
+    let (file, _) = crate::sha256::open_regular_file(path)?;
+    let pinned = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+    let generation = stamped_name(&pinned);
+    let changed = || MediaError::Backend("Recording changed during sound analysis".into());
+    if generation
+        .as_ref()
+        .is_some_and(|stamp| !content.was_named(stamp))
+    {
+        return Err(changed());
+    }
+    let mut decoder = AudioDecoder::open_counting(
+        &pinned,
+        content,
+        ANALYSIS_SAMPLE_RATE,
+        end,
+        Some(cancellation),
+    )?;
     let mut windows = EnergyWindows::new(ANALYSIS_SAMPLE_RATE, milliseconds);
     windows
         .rms
@@ -707,7 +726,10 @@ fn decode_energy_windows(
     }
     decoder.finish_packets(|| check_cancelled(cancellation))?;
     check_cancelled(cancellation)?;
-    let clock = clock.finish(windows.samples as u64);
+    if generation != stamped_name(&pinned) || generation != stamped_name(path) {
+        return Err(changed());
+    }
+    let clock = generation.and_then(|_| clock.finish(windows.samples as u64));
     Ok((windows.finish(expected), clock))
 }
 
