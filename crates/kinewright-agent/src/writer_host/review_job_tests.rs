@@ -5,7 +5,12 @@ use kinewright_project::review_job::{
 };
 
 fn s5_review_seed(root: &std::path::Path) {
+    seed_review_with_color(root, kinewright_core::ColorContext::default());
+}
+
+fn seed_review_with_color(root: &std::path::Path, color_context: kinewright_core::ColorContext) {
     let mut document = Document {
+        color_context,
         resolution: (64, 64),
         ..Document::default()
     };
@@ -104,6 +109,90 @@ fn s5_review_call(client: &HostClient, control: ReviewControl) -> Option<ReviewS
         "S5_REVIEW_CONTROL",
     )
     .review
+}
+
+#[test]
+fn a_matching_hlg_review_does_not_admit_studio_colour_qc() {
+    use kinewright_core::{
+        ColorContext, ColorDescription, Command, DeliveryEncodeDepth, DeliveryProfile, Event,
+        ExportCancellation, Query, QueryResult,
+    };
+    let temp = kinewright_media::test_support::TempDirectory::new("review-hlg");
+    seed_review_with_color(temp.root(), ColorContext::hdr_rec2020());
+    let (host, editor) = s5_review_host(temp.root());
+    let snapshot = s5_review_version(&host);
+    let shared = host.owner.upgrade().unwrap();
+    let (core, document) = {
+        let owner = shared.lock().unwrap();
+        let inputs = owner
+            .owner()
+            .unwrap()
+            .read_snapshot(&snapshot)
+            .unwrap()
+            .open_review_inputs()
+            .unwrap();
+        (owner.core().clone(), inputs.document)
+    };
+    let mut settings = DeliveryProfile::SourceMaster.export_settings(
+        &document,
+        DeliveryEncodeDepth::Ten,
+        ExportCancellation::default(),
+    );
+    settings.delivery_color = ColorDescription::youtube_hlg();
+    assert_ne!(
+        settings,
+        kinewright_core::output_review_default_settings(&document, ExportCancellation::default())
+    );
+    let queued = s5_review_call(
+        &editor,
+        ReviewControl::Queue {
+            snapshot,
+            settings,
+            byte_limit: 64 << 20,
+        },
+    )
+    .unwrap();
+    let token = s5_review_call(&editor, ReviewControl::Resume(queued.token))
+        .unwrap()
+        .token;
+    let status = s5_review_wait(&editor, |phase| !matches!(phase, ReviewPhase::Encoding));
+    assert!(
+        matches!(status.phase, ReviewPhase::Checking(_)),
+        "{status:?}"
+    );
+    assert_eq!(s5_review_artifact(&host, &token).output.video_frames, 6);
+    let Event::QueryResult(QueryResult::Document(current)) =
+        core.request(Command::Query(Query::Document)).unwrap()
+    else {
+        panic!("missing owner document")
+    };
+    assert_eq!(current.as_ref(), &*document);
+
+    let media = Arc::new(LazyHostMedia::new(Some(temp.path("session"))));
+    let server = crate::McpServer::start_host_isolated(
+        core,
+        media.clone(),
+        media.clone(),
+        &host.endpoint.project,
+        host.roots.clone(),
+    )
+    .unwrap();
+    let mcp = C4Mcp::from_server(server);
+    let state = mcp.raw("get_timeline_state", serde_json::json!({}));
+    assert_ne!(state.is_error, Some(true), "{state:?}");
+    let qc = mcp.raw(
+        "invoke_capability",
+        serde_json::json!({"name": "get_color_qc", "arguments": {"frame": 0, "delivery_lane": "youtube_hlg"}}),
+    );
+    assert_eq!(qc.is_error, Some(true), "{qc:?}");
+    assert!(
+        qc.content.iter().any(|item| item
+            .as_text()
+            .is_some_and(|text| text.text.contains("root_refused"))),
+        "{qc:?}"
+    );
+    assert!(media.engine.get().is_none());
+    s5_review_call(&editor, ReviewControl::Stop(token));
 }
 
 /// Queue `key` with the default review settings at the document's own
