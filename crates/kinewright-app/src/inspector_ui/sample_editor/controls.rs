@@ -285,9 +285,14 @@ impl Panel {
         let offset = shape.map_or(0, |e| e.offset);
         let inherited = shape.is_some_and(|e| e.offset != 0 || e.length != length);
         if inherited {
+            let status = if shape.is_some_and(|e| e.length > audio.decoded_frames) {
+                "Locked"
+            } else {
+                "Restore full clip to reshape"
+            };
             ui.colored_label(
                 color::STATUS_WARNING,
-                format!("Envelope +{offset} · Restore full clip to reshape"),
+                format!("Envelope +{offset} · {status}"),
             );
         }
         ui.add_enabled_ui(!inherited, |ui| {
