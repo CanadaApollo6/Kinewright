@@ -50,20 +50,14 @@ fn paint(app: &mut KinewrightApp, ctx: &egui::Context, width: f32) -> egui::Full
 }
 
 fn labels(output: &egui::FullOutput) -> String {
-    output
-        .shapes
-        .iter()
-        .filter_map(|s| match &s.shape {
-            egui::Shape::Text(t) => Some(t.galley.text()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    theme::painted_text(output).join(" ")
 }
 
 #[test]
 fn program_identifies_the_resolved_sdr_preview_only_for_hdr() {
-    let (_root, mut app, ctx) = viewer(Document::default());
+    let legacy = serde_json::to_value(Document::default()).unwrap();
+    assert!(legacy["color_context"].get("management").is_none());
+    let (_root, mut app, ctx) = viewer(serde_json::from_value(legacy).unwrap());
     bind(&mut app, &ctx);
     let sdr = paint(&mut app, &ctx, 480.0);
     assert!(!labels(&sdr).contains("SDR preview"));
@@ -78,6 +72,11 @@ fn program_identifies_the_resolved_sdr_preview_only_for_hdr() {
     );
     bind(&mut app, &ctx);
     let hdr = labels(&paint(&mut app, &ctx, 480.0));
+    let revision = app.focused().revision;
+    app.undo();
+    in1_drain_until_revision(&mut app, 0, revision);
+    bind(&mut app, &ctx);
+    assert_eq!(labels(&paint(&mut app, &ctx, 480.0)), labels(&sdr));
     in1_shutdown(&mut app);
     assert!(
         hdr.contains("SDR preview · 100 nits · EETF · Compress gamut"),
@@ -189,6 +188,11 @@ fn comparison_identifies_the_side_on_screen() {
         assert!(Instant::now() < until, "{text}");
         std::thread::sleep(Duration::from_millis(5));
     };
+    // The stepped transport hasn't played a sample from B yet. The visible
+    // picture stays on A until playback advances or a paused switch occurs.
+    let pending = labels(&frame(Some(egui::Key::B)));
+    assert!(pending.contains("100 nits") && !pending.contains("350 nits"));
+    frame(Some(egui::Key::Space));
     let b = labels(&frame(Some(egui::Key::B)));
     app.close_comparison();
     in1_shutdown(&mut app);
@@ -257,8 +261,8 @@ fn studio_keeps_status_between_picture_and_controls_and_withholds_stale_settings
     let (_root, mut app, ctx) = viewer(cuts());
     app.focused_mut().studio.mode = crate::studio::Mode::Studio;
     bind(&mut app, &ctx);
-    let draw = |app: &mut KinewrightApp, width| {
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 800.0));
+    let draw = |app: &mut KinewrightApp, width, height| {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
         ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(screen),
@@ -270,17 +274,19 @@ fn studio_keeps_status_between_picture_and_controls_and_withholds_stale_settings
             },
         )
     };
-    for width in [512.0, 1088.0] {
-        let out = draw(&mut app, width);
+    for (width, height) in [(512.0, 800.0), (1088.0, 800.0), (1088.0, 512.0)] {
+        let out = draw(&mut app, width, height);
         let picture = image(&out, app.program_picture().unwrap().0).unwrap();
-        let status=out.shapes.iter().find(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("SDR preview"))).expect("Studio preview label");
+        let status = out.shapes.iter().find(|s| {
+            matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("SDR preview"))
+        }).expect("Studio preview label");
         let bounds = status.shape.visual_bounding_rect();
         assert!(status.clip_rect.contains_rect(bounds), "{status:?}");
         assert!(bounds.top() >= picture.bottom());
         assert!(labels(&out).contains("100 nits"));
     }
     app.presenter.suspend();
-    let stale = labels(&draw(&mut app, 512.0));
+    let stale = labels(&draw(&mut app, 512.0, 800.0));
     in1_shutdown(&mut app);
     assert!(!stale.contains("SDR preview"), "{stale}");
 }
@@ -295,8 +301,8 @@ fn matte_and_qc_textures_replace_the_picture_and_its_transform_together() {
         name: "color_wheels".into(),
         enabled: true,
         enabled_curve: None,
-        parameters: Default::default(),
-        keyframes: Default::default(),
+        parameters: std::collections::BTreeMap::new(),
+        keyframes: std::collections::BTreeMap::new(),
     });
     let (_root, mut app, ctx) = viewer(document);
     bind(&mut app, &ctx);
@@ -325,4 +331,158 @@ fn matte_and_qc_textures_replace_the_picture_and_its_transform_together() {
     let current = paint(&mut app, &ctx, 480.0);
     in1_shutdown(&mut app);
     assert!(image(&current, picture).is_some() && labels(&current).contains("SDR preview"));
+}
+
+#[test]
+fn comparison_stills_keep_their_own_certified_preview_after_switch_and_suspend() {
+    use crate::studio::tests::{publish, wait_frame};
+    use kinewright_project::bundle::{BundleWriteAdmission, ProjectBundle};
+    let (root, mut app, ctx) = viewer(Document::default());
+    app.frames = app.playback.frames();
+    let mut bundles = Vec::new();
+    for (slot, peak) in [125, 725].into_iter().enumerate() {
+        let mut doc = cuts();
+        doc.color_context.management.preview.target_peak_nits = Some(peak);
+        let core = kinewright_project::operation_actor::Core::for_test(doc).unwrap();
+        let mut bundle = ProjectBundle::activate(
+            &root.path(&format!("preview-{slot}.kinewright")),
+            BundleWriteAdmission::new_document(),
+            core.history_pool(),
+        )
+        .unwrap();
+        let inputs = bundle.empty_inputs().unwrap().reference.clone();
+        bundle.save(&core, &inputs).unwrap();
+        let key = publish(&mut bundle);
+        let context = Arc::new(bundle.frozen_context(&key).unwrap());
+        bundles.push(bundle);
+        app.install_studio_context(context).unwrap();
+        wait_frame(&mut app, &ctx, &key, TimeCode::ZERO);
+        let current = labels(&paint(&mut app, &ctx, 480.0));
+        assert!(
+            current.contains(&format!("SDR preview · {peak} nits")),
+            "{current}"
+        );
+        app.capture_studio_still(slot, &ctx);
+    }
+    app.presenter.suspend();
+    app.capture_studio_still(0, &ctx);
+    let output = ctx.run_ui(egui::RawInput::default(), |ui| app.studio_compare(ui));
+    let painted = labels(&output);
+    in1_shutdown(&mut app);
+    assert_eq!(painted.matches("SDR preview").count(), 2, "{painted}");
+    assert_eq!(painted.matches("125 nits").count(), 1, "{painted}");
+    assert_eq!(painted.matches("725 nits").count(), 1, "{painted}");
+}
+
+#[test]
+fn edit_loop_shows_the_preview_only_once_a_picture_arrives() {
+    use std::time::{Duration, Instant};
+    let (_root, mut app, ctx) = viewer(cuts());
+    app.toggle_edit_loop();
+    let draw = |app: &mut KinewrightApp| {
+        ctx.run_ui(egui::RawInput::default(), |ui| app.edit_loop_monitor(ui))
+    };
+    let queued = labels(&draw(&mut app));
+    assert!(
+        queued.contains("Preparing loop") && !queued.contains("SDR preview"),
+        "{queued}"
+    );
+    let until = Instant::now() + Duration::from_secs(30);
+    let ready = loop {
+        app.update_edit_loop(&ctx);
+        assert!(app.edit_loop.is_some(), "{}", app.status);
+        let text = labels(&draw(&mut app));
+        if !text.contains("Preparing loop") {
+            break text;
+        }
+        assert!(Instant::now() < until, "{text}");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    app.toggle_edit_loop();
+    in1_shutdown(&mut app);
+    assert!(
+        ready.contains("SDR preview · 100 nits · EETF · Compress gamut"),
+        "{ready}"
+    );
+}
+
+#[test]
+fn an_open_shot_keeps_the_project_preview_on_a_reduced_frame() {
+    use crate::graphic_copy_ui::tests::{TEMPLATE, project};
+    let mut document = project();
+    document.color_context = ColorContext::hdr_rec2020();
+    document.color_context.management.preview.target_peak_nits = Some(450);
+    let (_root, mut app, ctx) = viewer(document);
+    app.open_shot(TEMPLATE);
+    app.take_timeline_step(&ctx);
+    assert_eq!(app.focused().open_timeline(), TEMPLATE);
+    bind(&mut app, &ctx);
+    let output = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(324.0, 420.0),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            app.preview(ui);
+            app.finalize_preview(ui.ctx());
+        },
+    );
+    let picture = image(&output, app.program_picture().unwrap().0).unwrap();
+    let painted = labels(&output);
+    in1_shutdown(&mut app);
+    assert_eq!(painted.matches("SDR preview").count(), 1, "{painted}");
+    assert!(
+        painted.contains("450 nits") && painted.contains("EETF"),
+        "{painted}"
+    );
+    for s in &output.shapes {
+        if let egui::Shape::Text(t) = &s.shape
+            && (t.galley.text().contains("SDR preview") || t.galley.text().contains("450 nits"))
+        {
+            let bounds = s.shape.visual_bounding_rect();
+            assert!(
+                s.clip_rect.contains_rect(bounds),
+                "{bounds:?} in {:?}",
+                s.clip_rect
+            );
+            assert!(!bounds.intersects(picture), "{bounds:?} over {picture:?}");
+            assert!(bounds.left() > 162.0);
+        }
+    }
+}
+
+#[test]
+fn hover_names_the_resolved_ceiling_and_where_to_change_it() {
+    let mut doc = cuts();
+    doc.color_context.management.working_reference.peak_nits = 4000;
+    let (_root, mut app, ctx) = viewer(doc);
+    bind(&mut app, &ctx);
+    ctx.all_styles_mut(|style| {
+        style.interaction.tooltip_delay = 0.0;
+        style.interaction.show_tooltips_only_when_still = false;
+    });
+    let mut text = String::new();
+    for time in 1..5 {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(480.0, 320.0),
+            )),
+            events: vec![egui::Event::PointerMoved(egui::pos2(240.0, 192.0))],
+            time: Some(f64::from(time)),
+            ..Default::default()
+        };
+        text = labels(&ctx.run_ui(input, |ui| {
+            app.program_viewer(ui, 200.0);
+            app.finalize_preview(ui.ctx());
+        }));
+    }
+    in1_shutdown(&mut app);
+    assert!(
+        text.contains("EETF ceiling · 4000 nits") && text.contains("Project color → SDR preview"),
+        "{text}"
+    );
 }
