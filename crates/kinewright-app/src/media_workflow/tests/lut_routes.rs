@@ -54,16 +54,7 @@ fn choose(app: &mut KinewrightApp, ctx: &egui::Context, name: &str, choice: &str
     click_text(ctx, at, egui::PointerButton::Primary, draw);
 }
 
-fn finish(app: &mut KinewrightApp) -> Arc<Document> {
-    let response = app
-        .lut_import_rx
-        .recv_timeout(Duration::from_secs(10))
-        .unwrap();
-    app.handle_lut_import_response(response);
-    let history = app.focused().core.export_history().unwrap();
-    assert_eq!(app.lut_worker_pending, 0);
-    Arc::clone(&history.history().document)
-}
+use tests::finish;
 
 #[test]
 fn hdr_drop_waits_for_a_choice_before_starting_a_worker() {
@@ -308,54 +299,6 @@ fn a_bad_second_cube_reports_the_failure_and_keeps_the_others() {
     in1_shutdown(&mut app);
 }
 
-#[test]
-fn locate_and_replace_keep_the_declared_space_without_prompting() {
-    let dir = TempDirectory::new("hdr-lut-repair");
-    let (mut app, ctx) = import_app(&dir, true);
-    app.focused_mut().selected_clip = Some(ClipId(10));
-    let path = cube(&dir, "wide.cube");
-    drop_files(&mut app, &ctx, std::slice::from_ref(&path));
-    choose(&mut app, &ctx, "wide.cube", "Authored in Rec.2020");
-    let first = finish(&mut app);
-    in1_drain_core(&mut app, 0);
-    app.poll_lut_workers();
-    let original = &first.lut_assets[0];
-    let empty_store = LutStore::for_project(&dir.path("moved.kinewright")).unwrap();
-    app.focused_mut().lut_store = Some(empty_store.clone());
-    app.start_lut_restore(original, path);
-    let restored = app
-        .lut_restore_rx
-        .recv_timeout(Duration::from_secs(10))
-        .unwrap();
-    assert!(restored.result.is_ok());
-    app.handle_lut_restore_response(restored);
-    assert!(app.lut_import_choice.is_none());
-    assert!(empty_store.path_for(&original.sha256).unwrap().is_file());
-    let before = app.focused().core.export_history().unwrap();
-    assert_eq!(before.history().document, first);
-    let effect = &first.clip(ClipId(10)).unwrap().effects[0];
-    let target = LutReplacement::sample(ClipId(10), effect, TimeCode::ZERO);
-    let replacement = cube(&dir, "replacement.cube");
-    app.start_lut_import(
-        replacement,
-        LutImportIntent::Retarget {
-            target,
-            expected: app.focused().revision,
-        },
-    );
-    assert!(app.lut_import_choice.is_none());
-    let after = finish(&mut app);
-    assert_eq!(after.lut_assets.len(), 2);
-    assert_eq!(&after.lut_assets[0], original);
-    assert_eq!(after.lut_assets[1].authored_space, WorkingSpace::Hdr2020);
-    let effect = &after.clip(ClipId(10)).unwrap().effects[0];
-    assert_eq!(
-        LutNodeParams::from_effect(effect).lut_asset_id,
-        after.lut_assets[1].id
-    );
-    in1_shutdown(&mut app);
-}
-
 fn poll_until(app: &mut KinewrightApp, ctx: &egui::Context, done: impl Fn(&KinewrightApp) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -560,85 +503,150 @@ fn a_finished_worker_requires_the_same_target_across_published_revisions() {
     }
 }
 
-fn drop_while_placing_a_sibling(hdr: bool, placement_committed: bool) {
-    let dir = TempDirectory::new("lut-png-queued");
-    let mut document = import_document(vec![]);
-    if hdr {
-        document.color_context = ColorContext::hdr_rec2020();
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub(super) fn finish(app: &mut KinewrightApp) -> Arc<Document> {
+        let response = app
+            .lut_import_rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        app.handle_lut_import_response(response);
+        let history = app.focused().core.export_history().unwrap();
+        assert_eq!(app.lut_worker_pending, 0);
+        Arc::clone(&history.history().document)
     }
-    document.media_pool[0].id = AssetId(77);
-    document.tracks[0].clips[0].asset = AssetId(77);
-    let (mut app, ctx) = app_with_store(&dir, document);
-    app.focused_mut().selected_clip = Some(ClipId(10));
-    let png = dir.path("sibling.png");
-    image::RgbaImage::new(32, 32).save(&png).unwrap();
-    drop_files(&mut app, &ctx, &[cube(&dir, "one.cube")]);
-    if hdr {
-        choose(&mut app, &ctx, "one.cube", "Authored in Rec.2020");
+
+    #[test]
+    fn locate_and_replace_keep_the_declared_space_without_prompting() {
+        let dir = TempDirectory::new("hdr-lut-repair");
+        let (mut app, ctx) = import_app(&dir, true);
+        app.focused_mut().selected_clip = Some(ClipId(10));
+        let path = cube(&dir, "wide.cube");
+        drop_files(&mut app, &ctx, std::slice::from_ref(&path));
+        choose(&mut app, &ctx, "wide.cube", "Authored in Rec.2020");
+        let first = finish(&mut app);
+        in1_drain_core(&mut app, 0);
+        app.poll_lut_workers();
+        let original = &first.lut_assets[0];
+        let empty_store = LutStore::for_project(&dir.path("moved.kinewright")).unwrap();
+        app.focused_mut().lut_store = Some(empty_store.clone());
+        app.start_lut_restore(original, path);
+        let restored = app
+            .lut_restore_rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        assert!(restored.result.is_ok());
+        app.handle_lut_restore_response(restored);
+        assert!(app.lut_import_choice.is_none());
+        assert!(empty_store.path_for(&original.sha256).unwrap().is_file());
+        let before = app.focused().core.export_history().unwrap();
+        assert_eq!(before.history().document, first);
+        let effect = &first.clip(ClipId(10)).unwrap().effects[0];
+        let target = LutReplacement::sample(ClipId(10), effect, TimeCode::ZERO);
+        let replacement = cube(&dir, "replacement.cube");
+        app.start_lut_import(
+            replacement,
+            LutImportIntent::Retarget {
+                target,
+                expected: app.focused().revision,
+            },
+        );
+        assert!(app.lut_import_choice.is_none());
+        let after = finish(&mut app);
+        assert_eq!(after.lut_assets.len(), 2);
+        assert_eq!(&after.lut_assets[0], original);
+        assert_eq!(after.lut_assets[1].authored_space, WorkingSpace::Hdr2020);
+        let effect = &after.clip(ClipId(10)).unwrap().effects[0];
+        assert_eq!(
+            LutNodeParams::from_effect(effect).lut_asset_id,
+            after.lut_assets[1].id
+        );
+        in1_shutdown(&mut app);
     }
-    let ready = app
-        .lut_import_rx
-        .recv_timeout(Duration::from_secs(10))
-        .unwrap();
-    let still = app.focused().analysis().probe(&png).unwrap();
-    let asset_id = still.id;
-    app.focused_mut().pending_timeline_adds.push(asset_id);
-    app.focused_mut()
-        .send_manual_command(Command::Do(Operation::AddAsset { asset: still }))
-        .unwrap();
 
-    // Hold the look result until the actor has committed the sibling, while the
-    // editor still shows the revision immediately before that publication.
-    let barrier = app.focused().core.export_history().unwrap();
-    assert!(barrier.history().document.asset(asset_id).is_some());
-    assert!(app.focused().document.asset(asset_id).is_none());
-    if placement_committed {
-        app.poll_background(&ctx);
-        let placed = app.focused().core.export_history().unwrap();
-        assert_eq!(placed.history().document.tracks[0].clips.len(), 2);
-        assert_eq!(app.focused().document.tracks[0].clips.len(), 1);
+    fn drop_while_placing_a_sibling(hdr: bool, placement_committed: bool) {
+        let dir = TempDirectory::new("lut-png-queued");
+        let mut document = import_document(vec![]);
+        if hdr {
+            document.color_context = ColorContext::hdr_rec2020();
+        }
+        document.media_pool[0].id = AssetId(77);
+        document.tracks[0].clips[0].asset = AssetId(77);
+        let (mut app, ctx) = app_with_store(&dir, document);
+        app.focused_mut().selected_clip = Some(ClipId(10));
+        let png = dir.path("sibling.png");
+        image::RgbaImage::new(32, 32).save(&png).unwrap();
+        drop_files(&mut app, &ctx, &[cube(&dir, "one.cube")]);
+        if hdr {
+            choose(&mut app, &ctx, "one.cube", "Authored in Rec.2020");
+        }
+        let ready = app
+            .lut_import_rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        let still = app.focused().analysis().probe(&png).unwrap();
+        let asset_id = still.id;
+        app.focused_mut().pending_timeline_adds.push(asset_id);
+        app.focused_mut()
+            .send_manual_command(Command::Do(Operation::AddAsset { asset: still }))
+            .unwrap();
+
+        // Hold the look result until the actor has committed the sibling, while the
+        // editor still shows the revision immediately before that publication.
+        let barrier = app.focused().core.export_history().unwrap();
+        assert!(barrier.history().document.asset(asset_id).is_some());
+        assert!(app.focused().document.asset(asset_id).is_none());
+        if placement_committed {
+            app.poll_background(&ctx);
+            let placed = app.focused().core.export_history().unwrap();
+            assert_eq!(placed.history().document.tracks[0].clips.len(), 2);
+            assert_eq!(app.focused().document.tracks[0].clips.len(), 1);
+        }
+        app.lut_import_tx.send(ready).unwrap();
+        poll_until(&mut app, &ctx, |app| {
+            app.lut_worker_pending == 0
+                && app.lut_import_reservation.is_none()
+                && app.focused().document.tracks[0].clips.len() == 2
+        });
+        let project = app.focused();
+        let after = &project.document;
+        assert_eq!(after.lut_assets.len(), 1, "{}", app.status);
+        let space = if hdr {
+            WorkingSpace::Hdr2020
+        } else {
+            WorkingSpace::Sdr709
+        };
+        assert_eq!(after.lut_assets[0].authored_space, space);
+        let effects = &after.clip(ClipId(10)).unwrap().effects;
+        assert_eq!(effects.len(), 1);
+        assert_eq!(
+            LutNodeParams::from_effect(&effects[0]).lut_asset_id,
+            after.lut_assets[0].id
+        );
+        let Event::DocumentChanged { doc, .. } = project.core.request(Command::Undo).unwrap()
+        else {
+            panic!("Undo failed");
+        };
+        assert!(doc.lut_assets.is_empty());
+        assert!(doc.clip(ClipId(10)).unwrap().effects.is_empty());
+        assert_eq!(doc.tracks[0].clips[1], after.tracks[0].clips[1]);
+        in1_shutdown(&mut app);
     }
-    app.lut_import_tx.send(ready).unwrap();
-    poll_until(&mut app, &ctx, |app| {
-        app.lut_worker_pending == 0
-            && app.lut_import_reservation.is_none()
-            && app.focused().document.tracks[0].clips.len() == 2
-    });
-    let project = app.focused();
-    let after = &project.document;
-    assert_eq!(after.lut_assets.len(), 1, "{}", app.status);
-    let space = if hdr {
-        WorkingSpace::Hdr2020
-    } else {
-        WorkingSpace::Sdr709
-    };
-    assert_eq!(after.lut_assets[0].authored_space, space);
-    let effects = &after.clip(ClipId(10)).unwrap().effects;
-    assert_eq!(effects.len(), 1);
-    assert_eq!(
-        LutNodeParams::from_effect(&effects[0]).lut_asset_id,
-        after.lut_assets[0].id
-    );
-    let Event::DocumentChanged { doc, .. } = project.core.request(Command::Undo).unwrap() else {
-        panic!("Undo failed");
-    };
-    assert!(doc.lut_assets.is_empty());
-    assert!(doc.clip(ClipId(10)).unwrap().effects.is_empty());
-    assert_eq!(doc.tracks[0].clips[1], after.tracks[0].clips[1]);
-    in1_shutdown(&mut app);
-}
 
-#[test]
-fn sdr_drop_survives_an_undrained_sibling_placement() {
-    drop_while_placing_a_sibling(false, true);
-}
+    #[test]
+    fn sdr_drop_survives_an_undrained_sibling_placement() {
+        drop_while_placing_a_sibling(false, true);
+    }
 
-#[test]
-fn hdr_drop_survives_an_undrained_sibling_placement() {
-    drop_while_placing_a_sibling(true, true);
-}
+    #[test]
+    fn hdr_drop_survives_an_undrained_sibling_placement() {
+        drop_while_placing_a_sibling(true, true);
+    }
 
-#[test]
-fn hdr_drop_waits_for_the_automatic_placement_after_adding_a_sibling() {
-    drop_while_placing_a_sibling(true, false);
+    #[test]
+    fn hdr_drop_waits_for_the_automatic_placement_after_adding_a_sibling() {
+        drop_while_placing_a_sibling(true, false);
+    }
 }

@@ -406,48 +406,6 @@ fn hdr_frame_rejects_proxies_wrong_labels_and_incompatible_lanes() {
 }
 
 #[test]
-fn a_new_request_replaces_a_parked_one_even_after_the_worker_returns() {
-    let mut state = ColorQcState::default();
-    let (started, ack) = mpsc::channel();
-    let (release, gate) = mpsc::channel();
-    let key = ColorQcKey {
-        session_id: 1,
-        revision: 0,
-        frame: TimeCode(1),
-        roi: None,
-        matte: None,
-        per_node: false,
-        depth: DeliveryEncodeDepth::Eight,
-        lane: Some(DeliveryLane::SdrFromHdr),
-    };
-    state.enqueue(key, move |_| {
-        started.send(()).unwrap();
-        gate.recv().unwrap();
-        Err(MediaError::Cancelled.into())
-    });
-    ack.recv_timeout(Duration::from_secs(2)).unwrap();
-    state.enqueue(key, |_| panic!("superseded request ran"));
-    release.send(()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !state.active.as_ref().unwrap().is_finished() {
-        assert!(Instant::now() < deadline);
-        thread::yield_now();
-    }
-    state.enqueue(key, |_| Err(MediaError::NotImplemented.into()));
-    while state.is_pending() || state.active.is_some() {
-        assert!(Instant::now() < deadline);
-        state.poll(TimelineRevision::default());
-        thread::yield_now();
-    }
-    assert!(state.queued.is_none());
-    assert_eq!(
-        state.error(),
-        Some(&WorkerError::Media(MediaError::NotImplemented))
-    );
-    assert_eq!(state.spawned_workers(), 2);
-}
-
-#[test]
 fn studio_cache_hits_revalidate_on_the_worker_and_revoke_on_paint() {
     use crate::preview_ui::{QcMaskConditions, QcMaskStatus, QcMaskView};
     use kinewright_core::MediaSourceOrigin;
@@ -660,89 +618,6 @@ fn finish_mask(app: &mut KinewrightApp, ctx: &egui::Context) -> (String, Vec<[u8
 }
 
 #[test]
-fn studio_mask_joins_the_inflight_working_proof_and_rebinds_on_renewal() {
-    use crate::preview_ui::{QC_MASK_UNDER_RANGE_COLOR, QcMaskView};
-    use kinewright_core::MediaSourceOrigin;
-
-    let (_root, mut app, ctx) = dialog(white());
-    let document = Arc::clone(app.focused().view());
-    let origin = MediaSourceOrigin::new_project();
-    let (read, reads) = mpsc::channel();
-    let authority = ReadAuthority::new(
-        origin.legacy_media().unwrap(),
-        "mask".into(),
-        Arc::new(move || {
-            read.send(()).unwrap();
-            Ok(())
-        }),
-    );
-    let inputs = solid_inputs(Arc::clone(&document))
-        .with_read_authority(authority)
-        .unwrap();
-    app.focused_mut().studio.manual_inputs = Some(Arc::new(inputs));
-    let cache = Arc::clone(&app.working_proof_cache);
-    let binding = hdr::Source::for_session(app.focused());
-    let key = mask_key(&app);
-    let frame = WorkingProofKey {
-        session_id: key.session_id,
-        revision: key.revision,
-        frame: key.frame,
-    };
-    let analysis = app.focused().analysis();
-    let (started, running) = mpsc::channel();
-    let (release, resume) = mpsc::channel();
-    let producer = thread::spawn(move || {
-        cache
-            .proof_with(frame, Some(&binding), || {
-                let mut proof = analysis.working_proof_for_document(document, frame.frame)?;
-                proof.image.pixels[0] = -0.5;
-                started.send(()).unwrap();
-                resume.recv_timeout(Duration::from_secs(10)).unwrap();
-                Ok(proof)
-            })
-            .unwrap()
-    });
-    running.recv_timeout(Duration::from_secs(30)).unwrap();
-    // Only the mask can request access while the producer is parked.
-    for () in reads.try_iter() {}
-    app.qc_mask.set_view(QcMaskView::Clipping);
-    program(&mut app, &ctx);
-    assert!(app.qc_mask.is_pending());
-    reads.recv_timeout(Duration::from_secs(5)).unwrap();
-    release.send(()).unwrap();
-    let proof = producer.join().unwrap();
-    let (_, pixels) = finish_mask(&mut app, &ctx);
-    assert_eq!(pixels[0], QC_MASK_UNDER_RANGE_COLOR);
-    assert_ne!(pixels[1], QC_MASK_UNDER_RANGE_COLOR);
-    measure(&mut app, &ctx);
-    assert_eq!(
-        app.color_qc
-            .current_hdr()
-            .unwrap()
-            .report
-            .working_gamut
-            .out_of_gamut_pixel_count,
-        1
-    );
-    assert!(Arc::ptr_eq(
-        &proof,
-        &app.working_proof_cache.cached_proof().unwrap()
-    ));
-
-    let inputs = solid_inputs(Arc::clone(app.focused().view()));
-    app.focused_mut().studio.manual_inputs = Some(Arc::new(inputs));
-    program(&mut app, &ctx);
-    assert!(app.qc_mask.texture_for(key).is_none());
-    let (_, renewed) = finish_mask(&mut app, &ctx);
-    assert_ne!(renewed[0], QC_MASK_UNDER_RANGE_COLOR);
-    assert!(!Arc::ptr_eq(
-        &proof,
-        &app.working_proof_cache.cached_proof().unwrap()
-    ));
-    in1_shutdown(&mut app);
-}
-
-#[test]
 fn hdr_mask_uses_the_working_gamut_and_selected_delivery_clips() {
     use crate::preview_ui::{QC_MASK_OVER_RANGE_COLOR, QC_MASK_UNDER_RANGE_COLOR, QcMaskView};
     let (_root, mut app, ctx) = dialog(white());
@@ -897,39 +772,6 @@ fn hdr_qc_displays_only_a_complete_matching_programme_after_export() {
 }
 
 #[test]
-fn switching_delivery_retires_the_inflight_source_fingerprint() {
-    let mut state = ColorQcState::default();
-    let (started, ack) = mpsc::channel();
-    let (release, gate) = mpsc::channel();
-    let key = ColorQcKey {
-        session_id: 1,
-        revision: 0,
-        frame: TimeCode(1),
-        roi: None,
-        matte: None,
-        per_node: false,
-        depth: DeliveryEncodeDepth::Ten,
-        lane: Some(DeliveryLane::YoutubeHlg),
-    };
-    state.enqueue(key, move |cancelled| {
-        let settings = hdr::programme_settings(&white(), key, cancelled);
-        started.send(settings.cancellation).unwrap();
-        let _ = gate.recv_timeout(Duration::from_secs(5));
-        Err(MediaError::Cancelled.into())
-    });
-    let lookup = ack.recv_timeout(Duration::from_secs(3)).unwrap();
-    assert!(!lookup.is_cancelled());
-    let replacement = ColorQcKey {
-        lane: Some(DeliveryLane::SdrFromHdr),
-        ..key
-    };
-    state.enqueue(replacement, |_| Err(MediaError::NotImplemented.into()));
-    let stopped_before_worker_returned = lookup.is_cancelled();
-    release.send(()).unwrap();
-    assert!(stopped_before_worker_returned);
-}
-
-#[test]
 fn pq_input_clipping_survives_a_cached_mask_and_sdr_attribution() {
     use kinewright_media::test_support::{GeneratedMedia, single_clip_document};
 
@@ -1059,4 +901,167 @@ fn pq_input_clipping_discloses_the_source_limit_in_the_dialog() {
         "{painted}"
     );
     in1_shutdown(&mut app);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_request_replaces_a_parked_one_even_after_the_worker_returns() {
+        let mut state = ColorQcState::default();
+        let (started, ack) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let key = ColorQcKey {
+            session_id: 1,
+            revision: 0,
+            frame: TimeCode(1),
+            roi: None,
+            matte: None,
+            per_node: false,
+            depth: DeliveryEncodeDepth::Eight,
+            lane: Some(DeliveryLane::SdrFromHdr),
+        };
+        state.enqueue(key, move |_| {
+            started.send(()).unwrap();
+            gate.recv().unwrap();
+            Err(MediaError::Cancelled.into())
+        });
+        ack.recv_timeout(Duration::from_secs(2)).unwrap();
+        state.enqueue(key, |_| panic!("superseded request ran"));
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !state.active.as_ref().unwrap().is_finished() {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        state.enqueue(key, |_| Err(MediaError::NotImplemented.into()));
+        while state.is_pending() || state.active.is_some() {
+            assert!(Instant::now() < deadline);
+            state.poll(TimelineRevision::default());
+            thread::yield_now();
+        }
+        assert!(state.queued.is_none());
+        assert_eq!(
+            state.error(),
+            Some(&WorkerError::Media(MediaError::NotImplemented))
+        );
+        assert_eq!(state.spawned_workers(), 2);
+    }
+
+    #[test]
+    fn studio_mask_joins_the_inflight_working_proof_and_rebinds_on_renewal() {
+        use crate::preview_ui::{QC_MASK_UNDER_RANGE_COLOR, QcMaskView};
+        use kinewright_core::MediaSourceOrigin;
+
+        let (_root, mut app, ctx) = dialog(white());
+        let document = Arc::clone(app.focused().view());
+        let origin = MediaSourceOrigin::new_project();
+        let (read, reads) = mpsc::channel();
+        let authority = ReadAuthority::new(
+            origin.legacy_media().unwrap(),
+            "mask".into(),
+            Arc::new(move || {
+                read.send(()).unwrap();
+                Ok(())
+            }),
+        );
+        let inputs = solid_inputs(Arc::clone(&document))
+            .with_read_authority(authority)
+            .unwrap();
+        app.focused_mut().studio.manual_inputs = Some(Arc::new(inputs));
+        let cache = Arc::clone(&app.working_proof_cache);
+        let binding = hdr::Source::for_session(app.focused());
+        let key = mask_key(&app);
+        let frame = WorkingProofKey {
+            session_id: key.session_id,
+            revision: key.revision,
+            frame: key.frame,
+        };
+        let analysis = app.focused().analysis();
+        let (started, running) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let producer = thread::spawn(move || {
+            cache
+                .proof_with(frame, Some(&binding), || {
+                    let mut proof = analysis.working_proof_for_document(document, frame.frame)?;
+                    proof.image.pixels[0] = -0.5;
+                    started.send(()).unwrap();
+                    resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                    Ok(proof)
+                })
+                .unwrap()
+        });
+        running.recv_timeout(Duration::from_secs(30)).unwrap();
+        // Only the mask can request access while the producer is parked.
+        for () in reads.try_iter() {}
+        app.qc_mask.set_view(QcMaskView::Clipping);
+        program(&mut app, &ctx);
+        assert!(app.qc_mask.is_pending());
+        reads.recv_timeout(Duration::from_secs(5)).unwrap();
+        release.send(()).unwrap();
+        let proof = producer.join().unwrap();
+        let (_, pixels) = finish_mask(&mut app, &ctx);
+        assert_eq!(pixels[0], QC_MASK_UNDER_RANGE_COLOR);
+        assert_ne!(pixels[1], QC_MASK_UNDER_RANGE_COLOR);
+        measure(&mut app, &ctx);
+        assert_eq!(
+            app.color_qc
+                .current_hdr()
+                .unwrap()
+                .report
+                .working_gamut
+                .out_of_gamut_pixel_count,
+            1
+        );
+        assert!(Arc::ptr_eq(
+            &proof,
+            &app.working_proof_cache.cached_proof().unwrap()
+        ));
+
+        let inputs = solid_inputs(Arc::clone(app.focused().view()));
+        app.focused_mut().studio.manual_inputs = Some(Arc::new(inputs));
+        program(&mut app, &ctx);
+        assert!(app.qc_mask.texture_for(key).is_none());
+        let (_, renewed) = finish_mask(&mut app, &ctx);
+        assert_ne!(renewed[0], QC_MASK_UNDER_RANGE_COLOR);
+        assert!(!Arc::ptr_eq(
+            &proof,
+            &app.working_proof_cache.cached_proof().unwrap()
+        ));
+        in1_shutdown(&mut app);
+    }
+
+    #[test]
+    fn switching_delivery_retires_the_inflight_source_fingerprint() {
+        let mut state = ColorQcState::default();
+        let (started, ack) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let key = ColorQcKey {
+            session_id: 1,
+            revision: 0,
+            frame: TimeCode(1),
+            roi: None,
+            matte: None,
+            per_node: false,
+            depth: DeliveryEncodeDepth::Ten,
+            lane: Some(DeliveryLane::YoutubeHlg),
+        };
+        state.enqueue(key, move |cancelled| {
+            let settings = hdr::programme_settings(&white(), key, cancelled);
+            started.send(settings.cancellation).unwrap();
+            let _ = gate.recv_timeout(Duration::from_secs(5));
+            Err(MediaError::Cancelled.into())
+        });
+        let lookup = ack.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(!lookup.is_cancelled());
+        let replacement = ColorQcKey {
+            lane: Some(DeliveryLane::SdrFromHdr),
+            ..key
+        };
+        state.enqueue(replacement, |_| Err(MediaError::NotImplemented.into()));
+        let stopped_before_worker_returned = lookup.is_cancelled();
+        release.send(()).unwrap();
+        assert!(stopped_before_worker_returned);
+    }
 }

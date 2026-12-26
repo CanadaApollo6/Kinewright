@@ -6,7 +6,7 @@ use kinewright_media::{
     test_support::{GeneratedMedia, TempDirectory, single_clip_document},
 };
 
-fn select(app: &mut KinewrightApp, ctx: &egui::Context, label: &str) -> ExportSettings {
+fn select_delivery(app: &mut KinewrightApp, ctx: &egui::Context, label: &str) -> ExportSettings {
     let mut draw = |ui: &mut egui::Ui| app.show_export_dialog(ui.ctx());
     let _ = ctx.run_ui(egui::RawInput::default(), &mut draw);
     let painted = ctx.run_ui(egui::RawInput::default(), &mut draw);
@@ -89,7 +89,7 @@ fn export_checks_the_pictures_the_selected_frame_rate_will_deliver() {
     let ctx = egui::Context::default();
     crate::theme::install(&ctx);
     app.open_export_dialog();
-    select(&mut app, &ctx, "YouTube HLG · High 10");
+    select_delivery(&mut app, &ctx, "YouTube HLG · High 10");
     for (rate, blocked) in [(24, true), (12, false), (24, true), (12, false)] {
         app.export_dialog.fps_numerator = rate;
         app.export_dialog.fps_denominator = 1;
@@ -142,7 +142,7 @@ fn hdr_project_can_select_high10_hlg_and_switch_back_to_sdr() {
     let ctx = egui::Context::default();
     crate::theme::install(&ctx);
     app.open_export_dialog();
-    let hlg = select(&mut app, &ctx, "YouTube HLG · High 10");
+    let hlg = select_delivery(&mut app, &ctx, "YouTube HLG · High 10");
     assert_eq!(
         hlg.managed_lane(&document).unwrap(),
         Some(DeliveryLane::YoutubeHlg)
@@ -159,7 +159,7 @@ fn hdr_project_can_select_high10_hlg_and_switch_back_to_sdr() {
         ("SDR · 10-bit", DeliveryEncodeDepth::Ten),
         ("SDR · 8-bit", DeliveryEncodeDepth::Eight),
     ] {
-        let settings = select(&mut app, &ctx, label);
+        let settings = select_delivery(&mut app, &ctx, label);
         assert_eq!(
             settings.managed_lane(&document).unwrap(),
             Some(DeliveryLane::SdrFromHdr)
