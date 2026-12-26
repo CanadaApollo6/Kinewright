@@ -173,24 +173,7 @@ pub(crate) fn count_audio_frames(
     source: Option<&crate::owned_io::CertifiedSource>,
     cancellation: &ExportCancellation,
 ) -> Result<u64, MediaError> {
-    if cancellation.is_cancelled() {
-        return Err(MediaError::Cancelled);
-    }
-    let mut decoder = AudioDecoder::open_cancellable(
-        path,
-        kinewright_core::AUDIO_EDIT_RATE,
-        2,
-        0..i64::MAX as u64,
-        source,
-        cancellation,
-    )?;
-    let mut frames = 0_u64;
-    while let Some(chunk) = decoder.next_chunk()? {
-        frames = frames
-            .checked_add(chunk.len() as u64 / 2)
-            .ok_or_else(|| MediaError::Backend("decoded recording is too long".into()))?;
-    }
-    Ok(frames)
+    positioned::count(path, source, cancellation)
 }
 
 pub(crate) fn decode_audio_samples_with_source(

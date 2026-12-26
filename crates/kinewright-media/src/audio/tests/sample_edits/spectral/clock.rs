@@ -6,6 +6,7 @@ fn count_and_dry_playback_include_the_delay_to_picture() {
     let cancel = ExportCancellation::default();
     assert_eq!(decoded_audio_frames(file.path(), &cancel).unwrap(), 33_600);
     doc.tracks[0].clips.clear();
+    doc.duration = TimeCode::ZERO;
     put_recording(&mut doc, 0, 0..33_600, 33_600);
     let dry = delivered(&doc);
     assert_eq!(dry.len(), 2 * 33_600);

@@ -54,6 +54,30 @@ pub(super) fn picture_offset(
         .ok_or_else(uncertain)
 }
 
+/// Walk once from the start, including picture offset, holes and filter tail.
+/// No output buffer or periodic codec restart is needed to find the end.
+pub(super) fn count(
+    path: &Path,
+    source: Option<&CertifiedSource>,
+    cancellation: &ExportCancellation,
+) -> Result<u64, MediaError> {
+    let options = ReadOptions {
+        source,
+        cancel: Some(cancellation.shared_signal()),
+        positioned: true,
+        ..ReadOptions::default()
+    };
+    packet_index::check_wanted(options.cancel.as_ref())?;
+    let mut decoder = AudioDecoder::open_with(path, AUDIO_RATE, 2, 0..MAX_SEEK_FRAME, &options)?;
+    kinewright_media_input::packet_samples::read_only(&mut decoder.input, decoder.stream.index);
+    let end = decoder.read_positioned(0..MAX_SEEK_FRAME, &mut [], 0, &mut Position::default())?;
+    packet_index::check_wanted(options.cancel.as_ref())?;
+    match end {
+        BlockEnd::Eof(end) => Ok(end),
+        _ => Err(uncertain()),
+    }
+}
+
 /// Read interleaved 48 kHz frames from a pinned source. Allows a 30 second
 /// edit plus up to a second of context. The caller verifies source identity.
 pub(crate) fn read_positioned_stereo(
@@ -464,7 +488,7 @@ impl<'a> Window<'a> {
         // Silence used to prime the resampler belongs before this run.
         let first = start.max(self.run_start).max(self.range.start);
         let last = end.min(self.range.end);
-        if first < last {
+        if !self.output.is_empty() && first < last {
             let skip = usize::try_from(first - start).map_err(backend)?;
             let count = usize::try_from(last - first).map_err(backend)?;
             let at = usize::try_from(first - self.range.start).map_err(backend)?;
