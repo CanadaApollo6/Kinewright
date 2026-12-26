@@ -518,7 +518,7 @@ mod tests {
             easing: KeyframeInterpolation::Linear,
         };
         let title = Title {
-            text: text.to_owned(),
+            text: text.into(),
             background_scrim: false,
             lettering: Some(Box::new(Lettering {
                 entrance: Some(entrance),

@@ -67,7 +67,7 @@ pub(super) fn text_overlaps(
             let after = match edited(clip, changes) {
                 Some(text) => {
                     let replacement = Title {
-                        text: text.to_owned(),
+                        text: text.into(),
                         words_revealed_curve: None,
                         lettering: title.lettering.clone(),
                         ..*title
@@ -108,7 +108,7 @@ fn edited<'a>(clip: &Clip, changes: &Changes<'a>) -> Option<&'a str> {
     let Field::Text { value, .. } = *changes.get(&Part::own(clip.id))? else {
         return None;
     };
-    (clip.content.title()?.text != *value).then_some(value)
+    (clip.content.title()?.text.as_ref() != value).then_some(value)
 }
 
 fn is_shown(clip: &Clip, at: TimeCode) -> bool {

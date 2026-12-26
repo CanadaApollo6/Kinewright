@@ -136,7 +136,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     kinewright_core::Operation::AddTransition {
         clip: ClipId(2),
         transition: Transition {
-            name: "crossfade".to_owned(),
+            name: "crossfade".into(),
             duration: TimeCode(15),
         },
     }

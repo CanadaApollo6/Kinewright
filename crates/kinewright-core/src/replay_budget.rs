@@ -109,7 +109,7 @@ fn content_payload(content: &ClipContent) -> Result<u64, BudgetError> {
                 })
             };
             sum([
-                title.text.capacity() as u64,
+                title.text.len() as u64,
                 curve_bytes(title.words_revealed_curve.as_deref())?,
                 title.lettering.as_deref().map_or(Ok(0), |lettering| {
                     sum([
@@ -130,6 +130,9 @@ fn content_payload(content: &ClipContent) -> Result<u64, BudgetError> {
 fn clip_payload(clip: &Clip) -> Result<u64, BudgetError> {
     sum([
         content_payload(&clip.content)?,
+        clip.transition_in
+            .as_ref()
+            .map_or(0, |entry| entry.name.len() as u64),
         allocation::<crate::Effect>(clip.effects.capacity())?,
         if clip.effects.is_empty() {
             0
@@ -469,4 +472,43 @@ fn replay_array_padding<T>(length: usize, retained_capacity: usize) -> Result<u6
         .ok_or(BudgetError::Capacity)?
         .max(minimum);
     allocation::<T>(capacity.saturating_sub(retained_capacity))
+}
+
+#[test]
+fn a_split_charges_the_entrance_on_the_original_and_the_left_piece() {
+    use crate::{ClipId, TimeCode, Transition};
+    let original = Clip::showing(
+        ClipId(1),
+        ClipContent::Media,
+        TimeCode::ZERO..TimeCode(30),
+        TimeCode::ZERO,
+    );
+    let observations = |clip: &Clip| {
+        let mut left = clip.clone();
+        left.source_range.end = TimeCode(10);
+        let right = Clip::showing(
+            ClipId(2),
+            ClipContent::Media,
+            TimeCode(10)..TimeCode(30),
+            TimeCode(10),
+        );
+        identity_owned_bytes(
+            &vec![ClipId(2)],
+            &Vec::new(),
+            &Vec::new(),
+            &vec![(ClipId(2), ClipContent::Media)],
+            Some(clip),
+            &vec![left, right],
+        )
+        .unwrap()
+    };
+    let plain = observations(&original);
+    let mut fading = original;
+    let name = "crossfade";
+    fading.transition_in = Some(Transition {
+        name: name.into(),
+        duration: TimeCode(4),
+    });
+    let entrance = name.len() as u64;
+    assert_eq!(observations(&fading) - plain, 2 * entrance);
 }

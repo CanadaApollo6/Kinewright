@@ -2450,7 +2450,7 @@ mod tests {
                     asset: AssetId::default(),
                     source_range: TimeCode::ZERO..TimeCode(duration),
                     content: ClipContent::Title(Title {
-                        text: "Export queue fixture".to_owned(),
+                        text: "Export queue fixture".into(),
                         ..Title::default()
                     }),
                     timeline_start: TimeCode::ZERO,

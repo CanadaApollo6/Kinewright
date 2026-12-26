@@ -37,7 +37,7 @@ fn a_chosen_graphic_is_filled_in_placed_and_taken_back_in_one_undo() {
     );
     let words: Vec<_> = contents(shot)
         .iter()
-        .filter_map(|content| content.title().map(|title| title.text.clone()))
+        .filter_map(|content| content.title().map(|title| title.text.to_string()))
         .collect();
     assert_eq!(words, ["Robin Wu", "What they do"]);
     let TemplateFields::Selected(fields) = &shot.template_fields else {
@@ -80,7 +80,7 @@ fn an_open_graphic_does_not_stand_in_for_the_first_shot() {
     let after = bench.document();
     let words: Vec<_> = contents(after.composites.last().unwrap())
         .iter()
-        .filter_map(|content| content.title().map(|title| title.text.clone()))
+        .filter_map(|content| content.title().map(|title| title.text.to_string()))
         .collect();
     assert_eq!(words, ["Jane Doe", "Director"]);
 }

@@ -1055,7 +1055,7 @@ mod tests {
     fn media_crossfade_ramps_alpha_across_integer_frames() {
         let mut document = fixture();
         document.tracks[0].clips[0].transition_in = Some(Transition {
-            name: "crossfade".to_owned(),
+            name: "crossfade".into(),
             duration: TimeCode(3),
         });
 
@@ -1074,7 +1074,7 @@ mod tests {
         for (name, fade_white) in [("fade_from_black", 0.0), ("fade_from_white", 1.0)] {
             let mut document = fixture();
             document.tracks[0].clips[0].transition_in = Some(Transition {
-                name: name.to_owned(),
+                name: name.into(),
                 duration: TimeCode(3),
             });
 
@@ -1091,7 +1091,7 @@ mod tests {
         for name in ["crossfade", "fade_from_black", "fade_from_white"] {
             let mut document = fixture();
             document.tracks[0].clips[0].transition_in = Some(Transition {
-                name: name.to_owned(),
+                name: name.into(),
                 duration: TimeCode(1),
             });
 
@@ -1117,7 +1117,7 @@ mod tests {
                 asset: AssetId::default(),
                 source_range: TimeCode(0)..TimeCode(10),
                 content: ClipContent::Title(Title {
-                    text: "Overlay".to_owned(),
+                    text: "Overlay".into(),
                     fade_in_frames: TimeCode(3),
                     fade_out_frames: TimeCode(3),
                     ..Title::default()
@@ -1174,7 +1174,7 @@ mod tests {
         clip.timeline_start = TimeCode(2);
         clip.source_range = TimeCode(0)..TimeCode(8);
         clip.content = ClipContent::Title(Title {
-            text: "One two".to_owned(),
+            text: "One two".into(),
             background_scrim: false,
             words_revealed_curve: Some(Box::new(AutomationCurve {
                 motion: None,
@@ -1246,7 +1246,7 @@ mod tests {
                     keyframes: std::collections::BTreeMap::new(),
                 }],
                 transition_in: Some(Transition {
-                    name: "crossfade".to_owned(),
+                    name: "crossfade".into(),
                     duration: TimeCode(3),
                 }),
                 link: None,
@@ -1864,7 +1864,7 @@ mod tests {
         for descriptor in &kinewright_core::TRANSITION_DESCRIPTORS[3..] {
             let mut document = fixture();
             document.tracks[0].clips[0].transition_in = Some(Transition {
-                name: descriptor.name.to_owned(),
+                name: descriptor.name.into(),
                 duration: TimeCode(5),
             });
             let (_, direction, below) = directions

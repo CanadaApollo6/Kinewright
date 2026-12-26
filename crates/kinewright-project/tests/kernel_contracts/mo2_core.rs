@@ -784,7 +784,7 @@ fn r18_adjustment_refuses_colour_fades_and_admits_the_rest() {
     let doc = stack();
     for descriptor in TRANSITION_DESCRIPTORS {
         let transition = Transition {
-            name: descriptor.name.to_owned(),
+            name: descriptor.name.into(),
             duration: TimeCode(5),
         };
         let op = Operation::AddTransition {

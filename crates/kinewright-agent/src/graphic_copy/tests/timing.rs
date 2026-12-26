@@ -57,7 +57,7 @@ fn lower_third() -> Document {
             0,
             70,
             Title {
-                text: "GUEST NAME".to_owned(),
+                text: "GUEST NAME".into(),
                 background_scrim: false,
                 fade_in_frames: TimeCode(8),
                 fade_out_frames: TimeCode(12),
@@ -166,7 +166,7 @@ pub(super) fn shown(shot: &CompositeShot, frame: i64) -> Vec<Option<Clip>> {
                     .unwrap()
                     .lines;
                 if let Some(pieces) = title.text_pieces(&lines) {
-                    title.text = format!("{pieces:?}");
+                    title.text = format!("{pieces:?}").into_boxed_str();
                     title.lettering = None;
                 }
                 *title = std::mem::take(title).settled((1_920, 1_080));
@@ -423,7 +423,7 @@ fn early_and_late_layers_keep_their_length() {
         Operation::AddTransition {
             clip: ClipId(5),
             transition: Transition {
-                name: "crossfade".to_owned(),
+                name: "crossfade".into(),
                 duration: TimeCode(12),
             },
         },
@@ -494,7 +494,7 @@ fn a_longer_pause_before_the_last_word_is_not_the_hold() {
         0,
         60,
         Title {
-            text: "Two words".to_owned(),
+            text: "Two words".into(),
             words_revealed_curve: Some(Box::new(reveal)),
             ..Title::default()
         },
@@ -506,7 +506,7 @@ fn a_longer_pause_before_the_last_word_is_not_the_hold() {
     let ClipContent::Title(title) = &mut layer(&mut document, ClipId(1)).content else {
         unreachable!()
     };
-    title.text = "Ada".to_owned();
+    title.text = "Ada".into();
     assert_eq!(found(&document), Ok((0, 40, 21)));
     for duration in [100, 45] {
         let copy = plan(
@@ -591,7 +591,7 @@ fn a_graphic_with_no_hold_only_keeps_its_length() {
         0,
         60,
         Title {
-            text: "Two words".to_owned(),
+            text: "Two words".into(),
             words_revealed: 1,
             ..Title::default()
         },
@@ -693,7 +693,7 @@ fn moving_name(text: &str) -> Document {
         0,
         60,
         Title {
-            text: text.to_owned(),
+            text: text.into(),
             lettering: Some(Box::new(kinewright_core::Lettering {
                 entrance: Some(play(kinewright_core::TextUnit::Letter)),
                 exit: Some(play(kinewright_core::TextUnit::Word)),
@@ -912,7 +912,7 @@ fn a_recoloured_parent_keeps_its_exit_and_its_titles_word_reveal() {
     let mut exit = effect(2, "transform", "x_percent", &[(50, 0), (59, 100)]);
     fit(&mut exit, 0, 9, 60);
     let title = Title {
-        text: "Guest".to_owned(),
+        text: "Guest".into(),
         words_revealed_curve: Some(Box::new(curve(&[(0, 0), (14, 1)]))),
         ..Title::default()
     };

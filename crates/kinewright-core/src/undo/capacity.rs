@@ -164,6 +164,18 @@ impl Heap for String {
         Ok(bytes as u64 + u64::from(bytes > 0) * 16)
     }
 }
+// A boxed string owns exactly its UTF-8 bytes, including after
+// deserialization or cloning. It has no growable buffer to pad.
+impl Heap for Box<str> {
+    fn measured(&self, _layout: Allocation) -> Result<u64, Error> {
+        Ok(self.len() as u64 + u64::from(!self.is_empty()) * 16)
+    }
+}
+impl Preserve for Box<str> {
+    fn copied(&self, _layout: Allocation) -> Self {
+        self.clone()
+    }
+}
 impl Heap for PathBuf {
     fn measured(&self, layout: Allocation) -> Result<u64, Error> {
         let bytes = slots(self.as_os_str().len(), self.capacity(), layout, 8);
@@ -1105,4 +1117,36 @@ pub(super) fn compact_baseline(document: &Document, limit: u64) -> Result<Docume
 pub(super) fn padded_baseline(document: &Document) -> Document {
     super::metrics::document_copy();
     document.copied(Allocation::ReplaySafe)
+}
+
+#[test]
+fn transition_storage_is_charged_only_on_the_clip_that_uses_it() {
+    let mut clip = Clip::showing(
+        ClipId(1),
+        ClipContent::Title(Title::default()),
+        TimeCode::ZERO..TimeCode(30),
+        TimeCode::ZERO,
+    );
+    let transition = Transition {
+        name: "crossfade".into(),
+        duration: TimeCode(4),
+    };
+    let add = Operation::AddTransition {
+        clip: clip.id,
+        transition: transition.clone(),
+    };
+    let plain = clip.clone();
+    clip.transition_in = Some(transition);
+    for layout in [
+        Allocation::Actual,
+        Allocation::Canonical,
+        Allocation::ReplaySafe,
+    ] {
+        let name = "crossfade".len() as u64 + 16;
+        assert_eq!(add.measured(layout).unwrap(), name);
+        assert_eq!(
+            clip.measured(layout).unwrap() - plain.measured(layout).unwrap(),
+            name
+        );
+    }
 }

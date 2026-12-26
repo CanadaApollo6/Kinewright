@@ -100,7 +100,7 @@ pub(crate) fn corpus(media: &Path) -> Vec<(&'static str, Document, i64)> {
         clip.content = content;
         clip.effects = vec![effect(9, "opacity", &[("percent", 85)])];
         clip.transition_in = transition.map(|name| Transition {
-            name: name.to_owned(),
+            name: name.into(),
             duration: TimeCode(5),
         });
         document.tracks.push(Track {
@@ -114,7 +114,7 @@ pub(crate) fn corpus(media: &Path) -> Vec<(&'static str, Document, i64)> {
     };
     let title = || {
         ClipContent::Title(Title {
-            text: "MO2".to_owned(),
+            text: "MO2".into(),
             ..Title::default()
         })
     };

@@ -91,7 +91,7 @@ pub(crate) fn adjustment(id: u64, blend_mode: BlendMode, effects: Vec<Effect>) -
 
 pub(crate) fn title_clip(id: u64, position: TitlePosition, effects: Vec<Effect>) -> Clip {
     let title = Title {
-        text: "MO2".to_owned(),
+        text: "MO2".into(),
         position,
         background_scrim: false,
         ..Title::default()
@@ -149,7 +149,7 @@ pub(crate) fn document(clips: Vec<Clip>) -> Document {
 
 pub(crate) fn with_transition(mut clip: Clip, name: &str, duration: i64) -> Clip {
     clip.transition_in = Some(Transition {
-        name: name.to_owned(),
+        name: name.into(),
         duration: TimeCode(duration),
     });
     clip
@@ -1042,7 +1042,7 @@ fn solid_title_card_renders_on(context: GpuContext) {
     );
     let resolution = (1280, 720);
     let title = Title {
-        text: "MO2".to_owned(),
+        text: "MO2".into(),
         font_size_token: 2,
         color_token: 2,
         position: TitlePosition::Center,

@@ -167,7 +167,7 @@ fn units_hold_letters_words_and_lines_together() {
     let family = "\u{1F469}\u{200D}\u{1F467}";
     let text = format!("e\u{301}a {family}\n\nשלום x");
     let title = |unit, order| Title {
-        text: text.clone(),
+        text: text.as_str().into(),
         lettering: Some(Box::new(Lettering {
             entrance: Some(TextMove {
                 unit,
@@ -555,6 +555,6 @@ fn a_pasted_title_keeps_its_letters_moves() {
         .paste(&other, TimeCode(20), ThreePointMode::Overwrite)
         .unwrap();
     apply_batch(&mut other, &pasted.operations).unwrap();
-    let arrived = titles(&other).find(|(_, title)| title.text == "abcdef");
+    let arrived = titles(&other).find(|(_, title)| title.text.as_ref() == "abcdef");
     assert_eq!(arrived.unwrap().1, title(&document));
 }

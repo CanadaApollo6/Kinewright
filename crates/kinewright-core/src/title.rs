@@ -354,7 +354,7 @@ impl CaptionPreset {
             Self::Minimal => (0, 0, TitlePosition::LowerThird, false),
         };
         Title {
-            text: text.into(),
+            text: text.into().into_boxed_str(),
             font_size_token,
             color_token,
             position,
@@ -399,7 +399,7 @@ impl std::str::FromStr for CaptionPreset {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Title {
-    pub text: String,
+    pub text: Box<str>,
     pub font_size_token: u8,
     pub color_token: u8,
     pub position: TitlePosition,
@@ -555,7 +555,7 @@ impl Title {
     /// show the whole title. The caller validates the text length.
     pub fn set_text(&mut self, text: String) {
         let before = i64::try_from(self.word_count().max(1)).unwrap_or(i64::MAX);
-        self.text = text;
+        self.text = text.into_boxed_str();
         let after = i64::try_from(self.word_count()).unwrap_or(i64::MAX);
         let Some(curve) = &mut self.words_revealed_curve else {
             return;
@@ -575,7 +575,7 @@ impl Title {
 impl Default for Title {
     fn default() -> Self {
         Self {
-            text: "Title".to_owned(),
+            text: "Title".into(),
             font_size_token: 1,
             color_token: 0,
             position: TitlePosition::Center,
@@ -979,7 +979,7 @@ pub fn letter_starts(text: &str) -> impl Iterator<Item = usize> {
 #[must_use]
 pub fn title_parameter_value(title: &Title, name: &str) -> Option<ParamValue> {
     match name {
-        "text" => Some(ParamValue::Text(title.text.clone())),
+        "text" => Some(ParamValue::Text(title.text.to_string())),
         "font_size_token" => Some(ParamValue::Integer(i64::from(title.font_size_token))),
         "color_token" => Some(ParamValue::Integer(i64::from(title.color_token))),
         "position" => Some(ParamValue::Text(title.position.as_str().to_owned())),
@@ -1012,7 +1012,7 @@ mod tests {
         }
         let width = |font_size_token| {
             let title = Title {
-                text: "Statistic".to_owned(),
+                text: "Statistic".into(),
                 font_size_token,
                 ..Title::default()
             };
@@ -1049,7 +1049,7 @@ mod tests {
     #[test]
     fn ordinary_titles_preserve_authored_spacing_and_line_breaks() {
         let title = Title {
-            text: "Keep   spacing\nand lines".to_owned(),
+            text: "Keep   spacing\nand lines".into(),
             ..Title::default()
         };
         let layout = title_layout(&title, (1_920, 1_080)).unwrap();

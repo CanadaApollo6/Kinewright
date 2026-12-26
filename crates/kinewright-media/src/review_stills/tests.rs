@@ -367,7 +367,7 @@ fn s5_c6_decode_stills_page_emits_decoded_and_reference_stills_with_bound_pts() 
                 output: t(2)..t(8),
                 bounds: Ok(layout.visual_bounds),
             }],
-            text: OverlayText::Expected(caption.text),
+            text: OverlayText::Expected(caption.text.into()),
             pixels: OverlayPixels::RenderedText,
             sourced: false,
         },

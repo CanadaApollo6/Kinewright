@@ -5820,7 +5820,7 @@ fn validate_transition(
     transition: &Transition,
 ) -> Result<(), OpError> {
     let Some(descriptor) = crate::transition_descriptor(&transition.name) else {
-        return Err(OpError::UnknownTransition(transition.name.clone()));
+        return Err(OpError::UnknownTransition(transition.name.to_string()));
     };
     // MO2 R18: an opaque colour fade would occlude the below-stack the
     // adjustment's look needs.
@@ -5832,7 +5832,7 @@ fn validate_transition(
     {
         return Err(OpError::TransitionUnsupportedOnAdjustment {
             clip: clip.id,
-            transition: transition.name.clone(),
+            transition: transition.name.to_string(),
         });
     }
     if transition.duration <= TimeCode::ZERO {

@@ -5715,11 +5715,11 @@ mod tests {
     fn linked_transition_operations_replace_each_member_in_one_batch() {
         let mut document = linked_fixture();
         document.tracks[0].clips[0].transition_in = Some(Transition {
-            name: "crossfade".to_owned(),
+            name: "crossfade".into(),
             duration: TimeCode(6),
         });
         let replacement = Transition {
-            name: "fade_from_white".to_owned(),
+            name: "fade_from_white".into(),
             duration: TimeCode(12),
         };
 
@@ -6625,7 +6625,7 @@ mod tests {
     fn title_word_keys_show_on_the_lane_and_delete() {
         let mut document = linked_fixture();
         document.tracks[0].clips[0].content = ClipContent::Title(Title {
-            text: "One two".to_owned(),
+            text: "One two".into(),
             words_revealed_curve: Some(Box::new(AutomationCurve {
                 motion: None,
                 keyframes: vec![lane_key(-5, 0), lane_key(3, 0), lane_key(15, 2)],
@@ -8762,7 +8762,7 @@ pub(crate) mod mo2_tests {
             let mut document = layered((30, 1), &[(V, &[(1, 0, 60), (2, 60, 120)])]);
             document.duration = TimeCode(120);
             document.tracks[0].clips[1].transition_in = Some(Transition {
-                name: name.to_owned(),
+                name: name.into(),
                 duration: TimeCode(30),
             });
             let (mut app, _engine) = in1_harness(document);
@@ -8933,7 +8933,7 @@ pub(crate) mod mo2_tests {
             let output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200.0, 40.0));
                 let transition = Transition {
-                    name: name.to_owned(),
+                    name: name.into(),
                     duration: TimeCode(duration),
                 };
                 paint_transition_glyph(ui.painter(), rect, &transition, 4.0);

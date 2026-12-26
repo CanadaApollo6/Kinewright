@@ -35,7 +35,7 @@ fn moving(title: &Title, entrance: TextMove) -> Title {
 
 fn plain(text: &str) -> Title {
     Title {
-        text: text.to_owned(),
+        text: text.into(),
         background_scrim: false,
         ..Title::default()
     }
@@ -440,7 +440,7 @@ fn letter_spacing_opens_the_line_inside_the_same_block() {
 #[test]
 fn presets_draw_every_frame_of_a_name_and_a_two_line_title() {
     let name = Title {
-        text: "Maya Chen".to_owned(),
+        text: "Maya Chen".into(),
         font_size_token: 4,
         position: kinewright_core::TitlePosition::LowerThird,
         alignment: TitleAlignment::Left,
@@ -448,7 +448,7 @@ fn presets_draw_every_frame_of_a_name_and_a_two_line_title() {
         ..Title::default()
     };
     let two_lines = Title {
-        text: "The long way home\nA film in three parts".to_owned(),
+        text: "The long way home\nA film in three parts".into(),
         font_size_token: 2,
         background_scrim: false,
         ..Title::default()

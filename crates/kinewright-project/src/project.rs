@@ -350,7 +350,7 @@ pub fn required_format_version(
                 || clip.effects.iter().any(needs_newer_reader)
                 || clip.transition_in.as_ref().is_some_and(|transition| {
                     !matches!(
-                        transition.name.as_str(),
+                        transition.name.as_ref(),
                         "crossfade" | "fade_from_black" | "fade_from_white"
                     )
                 })
@@ -957,7 +957,7 @@ mod tests {
             Operation::AddTransition {
                 clip,
                 transition: Transition {
-                    name: name.to_owned(),
+                    name: name.into(),
                     duration: TimeCode(10),
                 },
             }
@@ -1005,7 +1005,7 @@ mod tests {
                 Operation::AddTransition {
                     clip: first,
                     transition: Transition {
-                        name: "push_left".to_owned(),
+                        name: "push_left".into(),
                         duration: TimeCode(10),
                     },
                 },
@@ -1025,7 +1025,7 @@ mod tests {
                             || clip
                                 .transition_in
                                 .as_ref()
-                                .is_some_and(|transition| transition.name == "push_left")
+                                .is_some_and(|transition| transition.name.as_ref() == "push_left")
                     })
                     .expect("one clip carries the feature")
                     .id;

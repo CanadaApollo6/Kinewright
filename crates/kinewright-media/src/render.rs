@@ -3019,7 +3019,7 @@ mod tests {
                     asset: AssetId::default(),
                     source_range: TimeCode(0)..TimeCode(4),
                     content: ClipContent::Title(Title {
-                        text: "CC4".to_owned(),
+                        text: "CC4".into(),
                         ..Title::default()
                     }),
                     timeline_start: TimeCode::ZERO,
@@ -4026,7 +4026,7 @@ mod k1_allocation {
         };
         let solid = ClipContent::Solid(SolidColor { r: 1, g: 2, b: 3 });
         let title = ClipContent::Title(Title {
-            text: "K-1".to_owned(),
+            text: "K-1".into(),
             ..Title::default()
         });
         let clips = [

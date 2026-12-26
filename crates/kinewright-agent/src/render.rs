@@ -1788,7 +1788,7 @@ mod tests {
                             keyframes: BTreeMap::new(),
                         }],
                         transition_in: Some(Transition {
-                            name: "crossfade".to_owned(),
+                            name: "crossfade".into(),
                             duration: TimeCode(15),
                         }),
                         link: Some(LinkId(2)),
@@ -2490,7 +2490,7 @@ assets:
                 asset: AssetId::default(),
                 source_range: TimeCode(0)..TimeCode(60),
                 content: ClipContent::Title(Title {
-                    text: "Lower third".to_owned(),
+                    text: "Lower third".into(),
                     font_size_token: 2,
                     color_token: 2,
                     position: kinewright_core::TitlePosition::LowerThird,
@@ -2711,7 +2711,7 @@ assets:
                 asset: AssetId::default(),
                 source_range: TimeCode(0)..TimeCode(60),
                 content: ClipContent::Title(Title {
-                    text: "Lower third".to_owned(),
+                    text: "Lower third".into(),
                     font_size_token: 2,
                     color_token: 2,
                     position: kinewright_core::TitlePosition::LowerThird,
@@ -2790,7 +2790,7 @@ assets:
     #[test]
     fn a_title_s_letters_are_shown_as_they_are_set() {
         let mut title = Title {
-            text: "Maya Chen".to_owned(),
+            text: "Maya Chen".into(),
             ..Title::default()
         };
         assert!(!render_title(&title).contains("entrance"));
@@ -2917,7 +2917,7 @@ assets:
                     keyframes: BTreeMap::new(),
                 }],
                 transition_in: Some(Transition {
-                    name: "crossfade".to_owned(),
+                    name: "crossfade".into(),
                     duration: TimeCode(6),
                 }),
                 link: None,

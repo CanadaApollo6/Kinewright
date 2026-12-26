@@ -15341,7 +15341,7 @@ mod tests {
                 asset: AssetId::default(),
                 source_range: TimeCode::ZERO..TimeCode(60),
                 content: ClipContent::Title(Title {
-                    text: "CC1 proof overlay".to_owned(),
+                    text: "CC1 proof overlay".into(),
                     font_size_token: 2,
                     color_token: 1,
                     position: TitlePosition::Top,

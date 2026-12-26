@@ -114,7 +114,7 @@ mod tests {
     fn same_title_rasterizes_to_identical_pixels() {
         let rasterizer = TitleRasterizer::new();
         let title = Title {
-            text: "Deterministic\nTitle".to_owned(),
+            text: "Deterministic\nTitle".into(),
             ..Title::default()
         };
         let first = rasterizer.rasterize(&title, (320, 180)).unwrap();
@@ -134,7 +134,7 @@ mod tests {
     fn bold_words_put_down_more_ink() {
         let ink = |font_size_token| -> u64 {
             let title = Title {
-                text: "Weight".to_owned(),
+                text: "Weight".into(),
                 background_scrim: false,
                 font_size_token,
                 ..Title::default()
@@ -223,7 +223,7 @@ mod tests {
                 "HANNAH\nH 27 GOALS IN 61 GAMES H\nHIGH",
             ] {
                 let title = Title {
-                    text: text.to_owned(),
+                    text: text.into(),
                     position: kinewright_core::TitlePosition::LowerThird,
                     alignment,
                     background_scrim: scrim,
@@ -276,7 +276,7 @@ mod tests {
     fn words_appear_in_place_without_moving_the_rest() {
         let rasterizer = TitleRasterizer::new();
         let plain = Title {
-            text: "One two\nthree".to_owned(),
+            text: "One two\nthree".into(),
             background_scrim: false,
             ..Title::default()
         };
@@ -318,7 +318,7 @@ mod tests {
     fn a_title_with_no_words_showing_keeps_only_its_scrim() {
         let rasterizer = TitleRasterizer::new();
         let mut title = Title {
-            text: "One two".to_owned(),
+            text: "One two".into(),
             words_revealed: 0,
             background_scrim: false,
             ..Title::default()

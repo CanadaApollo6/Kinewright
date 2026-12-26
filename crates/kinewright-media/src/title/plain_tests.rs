@@ -15,7 +15,7 @@ fn plain_titles_keep_their_pixels() {
             (TitleAlignment::Right, TitlePosition::Top),
         ] {
             titles.push(Title {
-                text: "AVATAR To We\ne\u{301}te\u{301}, fi 27%".to_owned(),
+                text: "AVATAR To We\ne\u{301}te\u{301}, fi 27%".into(),
                 font_size_token,
                 alignment,
                 position,
@@ -59,7 +59,7 @@ fn edged_and_spaced_titles_keep_their_pixels() {
                 (TitleAlignment::Right, None, 300),
             ] {
                 let title = Title {
-                    text: "AVATAR To We\ne\u{301}te\u{301}, fi 27%".to_owned(),
+                    text: "AVATAR To We\ne\u{301}te\u{301}, fi 27%".into(),
                     font_size_token,
                     alignment,
                     caption_preset,
