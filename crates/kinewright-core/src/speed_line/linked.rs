@@ -330,6 +330,15 @@ impl SpeedLine {
         };
         let end = leader.duration;
         let mut theirs = leader.now.clone();
+        // Only the last frame can overshoot. If the piece starts there,
+        // pin that cut on its own copy so earlier pieces keep the curve.
+        if now.start == end - 1
+            && let Some(limit) = theirs.end
+            && source_position_up(&theirs.keys(), now.start) >= limit
+            && let Some(cut) = theirs.add_point(TimeCode(now.start))
+        {
+            theirs.knots[cut].place = limit - 1;
+        }
         let mut ours = self.clone();
         let mut keys = Vec::new();
         if starts_early {

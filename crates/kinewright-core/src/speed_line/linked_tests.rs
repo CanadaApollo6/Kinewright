@@ -364,6 +364,40 @@ fn split_sound_holds_the_clamped_picture_on_the_right_of_the_cut() {
 }
 
 #[test]
+fn split_sound_keeps_an_eased_cut_between_keys_at_twice_the_picture_rate() {
+    let mut document = curved(
+        &[
+            (0, 0, KeyframeInterpolation::EaseIn),
+            (100, 103_050, LINEAR),
+        ],
+        100,
+    );
+    document.media_pool[0].duration = TimeCode(100);
+    let mut audio = document.media_pool[0].clone();
+    audio.id = AssetId(2);
+    audio.fps = fps(60, 1);
+    audio.duration = TimeCode(200);
+    document.media_pool.push(audio);
+    document.tracks[1].clips[0].asset = AssetId(2);
+    for (track, end) in document.tracks.iter_mut().zip([100, 200]) {
+        track.clips[0].timeline_start = TimeCode::ZERO;
+        track.clips[0].source_range = TimeCode::ZERO..TimeCode(end);
+    }
+    document.recompute_duration().unwrap();
+    document.validate().unwrap();
+    let right = split_sound(&mut document, SOUND, 99);
+    let mut freeze = line(&document);
+    assert!(freeze.freeze(TimeCode::ZERO, 30));
+    let edited = edit_linked(&document, &freeze, &[SOUND, right]);
+    assert_eq!(start(&edited, right.0), 129);
+    assert_eq!(shown(&edited, right), shown(&document, right));
+    let expected = (0..129_i64)
+        .map(|at| 2 * 103_050 * (at - 30).max(0).pow(2) / (100 * 100 * MILLI_FRAMES))
+        .collect::<Vec<_>>();
+    assert_eq!(shown(&edited, SOUND), expected);
+}
+
+#[test]
 fn split_sound_moves_each_cut_once_and_keeps_the_tail() {
     for locks in [[true, true], [false, true], [true, false], [false, false]] {
         let mut document = cut(0..100, 0..120);
