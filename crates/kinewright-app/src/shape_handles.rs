@@ -15,7 +15,7 @@ use crate::{
     },
     parent_ui::Carrying,
     preview_ui::transform_geometry,
-    shapes_ui::{WHOLE, centidegrees, length, position, pressed_at, snapped},
+    shapes_ui::{WHOLE, centidegrees, length, pressed_at, snapped, whole},
     theme::color,
 };
 
@@ -263,10 +263,12 @@ impl ShapeDrag {
     }
 
     fn moved(&self, place: &Effect, by: egui::Vec2) -> [Write; 2] {
-        let [x, y] = position(by, self.layout.placement.image);
-        [(X, x), (Y, y)].map(|(name, by)| {
+        let size = self.layout.placement.image.size();
+        let delta = by / size.max(egui::Vec2::splat(1.0)) * WHOLE;
+        [(X, delta.x), (Y, delta.y)].map(|(name, change)| {
             let from = place.integer_parameter_at(name, self.at).unwrap_or(0);
-            (place.id, name, (from + by).clamp(-10_000, 10_000))
+            let to = from.saturating_add(whole(change));
+            (place.id, name, to.clamp(-10_000, 10_000))
         })
     }
 
@@ -333,10 +335,18 @@ impl ShapeDrag {
             return vec![(look.id, SHAPE_WIDTH, length(width, placement.image))];
         };
         let fixed = placement.place(egui::vec2(-end * half, 0.0));
-        let mut reach = placement.place(egui::vec2(end * half, 0.0)) + step - fixed;
-        if even {
-            reach = snapped(reach);
-        }
+        let target = placement.place(egui::vec2(end * half, 0.0)) + step;
+        let mut reach = if even {
+            let carrying = &self.layout.carrying;
+            let start = carrying.seen(fixed);
+            let direction = snapped(carrying.seen(target) - start);
+            let Some(point) = carrying.own(start + direction) else {
+                return Vec::new();
+            };
+            point - fixed
+        } else {
+            target - fixed
+        };
         let longest = longest(placement.image) * placement.across.length();
         if reach.length() > longest {
             reach *= longest / reach.length();
