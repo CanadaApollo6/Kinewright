@@ -405,6 +405,9 @@ impl CompositorInput for Picture<'_> {
     fn upload_bytes(&self) -> Vec<u8> {
         self.pixels.upload_bytes()
     }
+    fn proof_clip(&self) -> Option<ClipId> {
+        Some(ClipId(7))
+    }
     fn shape(&self) -> Option<ShapeKind> {
         self.shape
     }

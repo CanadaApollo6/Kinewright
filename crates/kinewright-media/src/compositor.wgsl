@@ -140,7 +140,20 @@ var<private> matte_debug_coverage: f32 = 0.0;
 // path) and this layer's sticky R10 validity flag.
 @group(0) @binding(5) var accumulator: texture_2d<f32>;
 @group(0) @binding(6) var accumulator_sampler: sampler;
-@group(0) @binding(7) var<storage, read_write> validity: atomic<u32>;
+// Only HDR proofs specialize this pipeline with counters. Word zero is
+// always the sticky validity flag and is the entire ordinary binding.
+override MEASURE_DOMAINS: bool = false;
+@group(0) @binding(7) var<storage, read_write> validity: array<atomic<u32>>;
+var<private> domain_base: u32;
+
+// Four disjoint bins per stage (inside, low, high, both). Each fragment
+// increments exactly one counter, even when different channels cross both ends.
+fn count_domain(offset: u32, rgb: vec3<f32>, low: f32, high: f32) {
+    let bin = select(0u, 1u, any(rgb < vec3<f32>(low)))
+            + select(0u, 2u, any(rgb > vec3<f32>(high)));
+    atomicAdd(&validity[domain_base + offset + bin], 1u);
+}
+
 // MO5: the picture of the track that shapes this layer, premultiplied and the
 // size of the target (a cached 1x1 dummy without one).
 @group(0) @binding(8) var matte_texture: texture_2d<f32>;
@@ -310,6 +323,9 @@ fn apply_primary_node(linear_rgb: vec3<f32>, values: u32) -> vec3<f32> {
         linear_rgb.g * green_gain * exposure_gain,
         linear_rgb.b * blue_gain * exposure_gain,
     );
+    if MEASURE_DOMAINS {
+        count_domain(4u, corrected, 0.0, 1.0);
+    }
     for (var channel = 0u; channel < 3u; channel++) {
         let value = corrected[channel];
         let bounded = clamp(value, 0.0, 1.0);
@@ -401,12 +417,20 @@ fn curve_eval(base: u32, x: f32) -> f32 {
 // restored afterwards; WGSL `sign(0.0)` is 0, which is exactly `sgn(0) = 0`.
 fn apply_wheels_node(base: u32, rgb: vec3<f32>) -> vec3<f32> {
     var result = rgb;
+    var input: vec3<f32>;
     for (var channel = 0u; channel < 3u; channel++) {
         let slope = grade_buffer.words[base + channel];
         let offset = grade_buffer.words[base + 3u + channel];
         let power = grade_buffer.words[base + 6u + channel];
-        let y = grade709_encode(result[channel]) * slope + offset;
+        let encoded = grade709_encode(result[channel]);
+        if MEASURE_DOMAINS {
+            input[channel] = encoded;
+        }
+        let y = encoded * slope + offset;
         result[channel] = grade709_decode(sign(y) * pow(abs(y), power));
+    }
+    if MEASURE_DOMAINS {
+        count_domain(4u, input, 0.0, 1.0);
     }
     return result;
 }
@@ -422,6 +446,9 @@ fn apply_curves_node(payload_base: u32, rgb: vec3<f32>) -> vec3<f32> {
         grade709_encode(rgb.g),
         grade709_encode(rgb.b),
     );
+    if MEASURE_DOMAINS {
+        count_domain(4u, encoded, -0.2, 1.2);
+    }
     for (var channel = 0u; channel < 3u; channel++) {
         let shaped = curve_eval(payload_base + channel * GRADE_CURVE_SLOT_WORDS, encoded[channel]);
         encoded[channel] = curve_eval(master, shaped);
@@ -675,6 +702,9 @@ fn matte_qualifier_weight(base: u32, rgb_in: vec3<f32>) -> f32 {
         grade709_encode(rgb_in.g),
         grade709_encode(rgb_in.b),
     );
+    if MEASURE_DOMAINS {
+        count_domain(0u, e, 0.0, params.grade_max);
+    }
     var c = clamp(e, vec3<f32>(0.0), vec3<f32>(1.0));
     if params.grade_max > 0.0 {
         c = clamp(e, vec3<f32>(0.0), vec3<f32>(params.grade_max)) / params.grade_max;
@@ -809,6 +839,9 @@ fn apply_color_nodes(input_rgb: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
         let base = index * GRADE_NODE_STRIDE;
         if grade_buffer.words[base + 2u] >= 1.0 {
             continue;
+        }
+        if MEASURE_DOMAINS {
+            domain_base = 1u + index * 8u;
         }
         let kind = u32(round(grade_buffer.words[base]));
         let values = base + GRADE_NODE_VALUES;
@@ -987,7 +1020,7 @@ fn blend_transparent(
     if non_finite(source) || non_finite(backdrop.rgb) || non_finite(blended)
         || non_finite(vec3<f32>(alpha, coverage, backdrop.a)) || non_finite(composite)
         || any(abs(stored) > vec3<f32>(65504.0)) {
-        atomicStore(&validity, 1u);
+        atomicStore(&validity[0], 1u);
     }
     return vec4<f32>(stored, f16_rte(vec3<f32>(coverage)).x);
 }
@@ -1139,7 +1172,7 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     // MO2 R10 (ME11): the sampled alpha's bits, before clamp, fade or mask
     // can erase a NaN/±inf.
     if non_finite(vec3<f32>(sampled.a)) || (params.grade_max > 0.0 && non_finite(sampled.rgb)) {
-        atomicStore(&validity, 1u);
+        atomicStore(&validity[0], 1u);
     }
     // How far the picture is there. Light that covers nothing, as a glow around
     // a layer, is there as far as it is bright, and `light` is its part.
@@ -1180,7 +1213,7 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     if grade_buffer.header.x > 0u {
         linear_rgb = apply_color_nodes(linear_rgb, input.uv);
         if params.grade_max > 0.0 && non_finite(linear_rgb) {
-            atomicStore(&validity, 1u);
+            atomicStore(&validity[0], 1u);
         }
     }
     // CC5 3.3: the matte-debug return happens immediately after the node
@@ -1418,7 +1451,7 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
             let coverage = select(1.0, alpha * (1.0 - light), transparent_below);
             if non_finite(output_linear) || non_finite(stored)
                 || non_finite(vec3<f32>(alpha, coverage, light)) {
-                atomicStore(&validity, 1u);
+                atomicStore(&validity[0], 1u);
             }
             return vec4<f32>(stored, f16_rte(vec3<f32>(coverage)).x);
         }
@@ -1428,7 +1461,7 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
         // source the fixed-function over would blend (ME10).
         if non_finite(output_linear) || non_finite(vec3<f32>(alpha))
             || (alpha > 0.0 && any(abs(output_linear) > vec3<f32>(65504.0))) {
-            atomicStore(&validity, 1u);
+            atomicStore(&validity[0], 1u);
         }
         if lit {
             return vec4<f32>(output_linear * alpha, alpha * (1.0 - light));
@@ -1470,7 +1503,7 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
         || non_finite(blended)
         || non_finite(vec3<f32>(alpha)) || non_finite(composite)
         || any(abs(stored) > vec3<f32>(65504.0)) {
-        atomicStore(&validity, 1u);
+        atomicStore(&validity[0], 1u);
     }
     return vec4<f32>(stored, 1.0);
 }
