@@ -1916,6 +1916,25 @@ fn a_parent_keeps_time_with_a_cut_child_until_the_cut_piece_moves() {
                 offset: None,
             },
         );
+        if keys.len() == 1 {
+            let mut held = start.clone();
+            ramp(&mut held, child, &line(&[(59, 47_000)], 60));
+            assert_eq!(shown(&start), shown(&held));
+            assert!(
+                slipped_layers(&start, &held).is_empty(),
+                "changing where the hold is written did not move it"
+            );
+            assert!(CarriedLayers::between(&start, &held).moved.is_empty());
+            apply(
+                &mut held,
+                &Operation::MoveClip {
+                    clip: child,
+                    to_track: A1,
+                    to: TimeCode(1),
+                },
+            );
+            assert_eq!(slipped_layers(&start, &held), [child]);
+        }
         let mut split = start.clone();
         let right = split.next_clip_id().unwrap();
         apply(
@@ -1954,6 +1973,12 @@ fn a_parent_keeps_time_with_a_cut_child_until_the_cut_piece_moves() {
 
 #[test]
 fn overwriting_two_identical_freezes_keeps_the_second_tail_in_time_with_its_parent() {
+    for both in [true, false] {
+        check_overwritten_tail(both);
+    }
+}
+
+fn check_overwritten_tail(both: bool) {
     let mut before = project();
     before.tracks[1].kind = TrackKind::Video;
     let parent = place(&mut before, V1, 1, 0, 121);
@@ -1977,6 +2002,9 @@ fn overwriting_two_identical_freezes_keeps_the_second_tail_in_time_with_its_pare
     for at in [0, 60] {
         let child = place(&mut before, A1, 2, at, 60);
         ramp(&mut before, child, &line(&[(0, 47_000)], 60));
+        if at == 0 && !both {
+            continue;
+        }
         apply(
             &mut before,
             &Operation::SetClipParent {
