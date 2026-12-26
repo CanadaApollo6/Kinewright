@@ -2675,6 +2675,19 @@ pub trait Analysis: Send + Sync {
     ) -> Result<DeliveryVerification, MediaError> {
         Err(MediaError::NotImplemented)
     }
+    /// Look up rendered light for a complete export of this document and job.
+    /// Run on a worker. A candidate hit can require reading source files.
+    /// A missing or stale measurement yields `None`.
+    ///
+    /// # Errors
+    /// Returns an error on cancellation, lost authority or unreadable inputs.
+    fn programme_light_for_document(
+        &self,
+        _document: Arc<Document>,
+        _settings: &ExportSettings,
+    ) -> Result<Option<crate::ProgrammeLight>, MediaError> {
+        Ok(None)
+    }
     /// Measure the audio of a written delivery file and raise the delivery
     /// exceptions its target asks for (AU3 §5.3).
     ///
