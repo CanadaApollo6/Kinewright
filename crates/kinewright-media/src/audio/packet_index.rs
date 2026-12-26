@@ -5,7 +5,7 @@
 //! the count ([`Counting`]). It stays on disk beside the other derived data,
 //! where other processes and later sessions find it. When it is missing, one
 //! reader counts and the others wait for it, except live playback: that starts
-//! with the file's timestamps and leaves the counting to a thread.
+//! counting on a thread. Only frame clips can seek by timestamp in the meantime.
 use std::{
     collections::VecDeque,
     fs::File,
@@ -69,6 +69,10 @@ pub(super) struct PacketIndex {
 }
 
 impl PacketIndex {
+    pub(super) fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
     pub(super) fn bytes(&self) -> u64 {
         std::mem::size_of_val(self.ends.as_slice()) as u64
     }
@@ -463,13 +467,25 @@ impl Indexes {
         recording: &Recording,
         source: Option<&CertifiedSource>,
     ) -> Arc<PacketIndex> {
-        match self.find(recording) {
-            Found::Ready(index) => return index,
-            Found::Busy => {}
-            Found::Missing => self.count_soon(path, source, recording, true),
+        if let Some(index) = self.start_live(path, recording, source) {
+            return index;
         }
         self.wait(recording, LIVE_WAIT);
         self.kept(recording).unwrap_or_default()
+    }
+
+    pub(super) fn start_live(
+        &'static self,
+        path: &Path,
+        recording: &Recording,
+        source: Option<&CertifiedSource>,
+    ) -> Option<Arc<PacketIndex>> {
+        match self.find(recording) {
+            Found::Ready(index) => return Some(index),
+            Found::Busy => {}
+            Found::Missing => self.count_soon(path, source, recording, true),
+        }
+        None
     }
 
     /// Return once no count of this recording is under way or waiting for a

@@ -171,7 +171,7 @@ impl Stream {
                 cancel: input.cancel.clone(),
                 run_origin: Some(origin),
                 positioned: true,
-                live: None,
+                live: input.live,
             };
             let offset = |at| usize::try_from(2 * (at - frames.start)).expect("bounded read");
             let part = &mut output[offset(start)..offset(end)];

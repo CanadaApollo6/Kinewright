@@ -4098,6 +4098,7 @@ impl AudioMixSource {
                 path,
                 certified,
                 cancel,
+                live,
                 decoder,
                 ..
             } = &mut self.feed
@@ -4105,6 +4106,7 @@ impl AudioMixSource {
             let options = ReadOptions {
                 source: certified.as_ref(),
                 cancel: cancel.clone(),
+                live: live.as_deref(),
                 ..ReadOptions::default()
             };
             if self.output_channels > 2
@@ -5803,8 +5805,8 @@ enum Begun {
 struct ReadOptions<'a> {
     source: Option<&'a crate::owned_io::CertifiedSource>,
     cancel: Option<Arc<AtomicBool>>,
-    /// Playback. It starts with the file's timestamps when the packets are
-    /// not counted yet, and everything else waits for the count.
+    /// Live playback has a limited wait for the packet count. Only frame
+    /// clips can fall back to approximate timestamps on a seek.
     live: Option<&'a LiveRun>,
     /// Where the clip this reads a part of begins, when that is not here.
     run_origin: Option<u64>,
@@ -5943,7 +5945,16 @@ impl OpenedStream {
         recording: &Recording,
     ) -> Result<(Self, Arc<PacketIndex>), MediaError> {
         if let Some(run) = options.live {
-            let index = run.index(path, recording, options.source);
+            // From the beginning we can follow the edit clock directly.
+            // Leave the run free to use the finished index at its next seek.
+            let index = if options.positioned && self.seek == 0 {
+                INDEXES
+                    .start_live(path, recording, options.source)
+                    .unwrap_or_default()
+            } else {
+                run.index(path, recording, options.source)
+            };
+            packet_index::check_wanted(options.cancel.as_ref())?;
             return Ok((self, index));
         }
         let found = match INDEXES.find(recording) {
@@ -6077,6 +6088,9 @@ impl AudioDecoder {
         // overlap frame). Opening at the beginning must decode those packets.
         let mut begun = Begun::AtStart;
         if opened.seek != 0 {
+            if options.positioned && index.as_ref().is_some_and(|i| i.is_empty()) {
+                return Err(positioned::uncertain());
+            }
             let packets = index.map(|index| PacketCursor::new(index, options.source));
             begun = Begun::Sought(packets.transpose()?);
             opened.seek(path, output_rate)?;
