@@ -378,8 +378,16 @@ fn match_never_takes_a_reference_from_another_timeline_with_the_same_low_bits() 
 fn match_uses_whole_frame_evidence_after_the_matte_section_closes() {
     let (document, _files) = two_shots(Cc7Camera::B);
     let mut panel = Panel::new(document);
-    panel.app.color_scopes.set_matte_scope(true, None);
     panel.seek(0, 1);
+    let target = MatteTarget::new(ClipId(1), kinewright_core::EffectId(8));
+    panel.app.matte_overlay.report_expanded(target);
+    panel.press("Matte-scoped");
+    assert!(panel.app.color_scopes.is_matte_scoped());
+    // The Inspector reports an open section on each frame until it closes.
+    panel.app.matte_overlay.expire_unreported();
+    panel.app.matte_overlay.expire_unreported();
+    panel.draw(vec![]);
+    assert_eq!(panel.app.color_scopes.matte_target(), None);
     panel.sample();
     assert!(panel.app.color_scopes.matte_scope_requested());
     assert!(!panel.app.color_scopes.is_matte_scoped());
@@ -420,6 +428,15 @@ fn match_cannot_use_measurements_from_a_temporary_replacement() {
         assert_eq!(*panel.app.focused().document, document);
         assert_eq!(panel.app.focused().revision, revision);
 
+        assert!(
+            matches!(
+                panel.app.color_scopes.error,
+                Some(crate::error_ui::WorkerError::Media(_))
+            ),
+            "replaced pixels reached the match planner: {:?}, {}",
+            panel.app.color_scopes.error,
+            panel.app.status
+        );
         std::fs::write(files[changed].path(), original).unwrap();
         panel.press("Match to reference");
         panel.settle();
