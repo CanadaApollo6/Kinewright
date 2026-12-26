@@ -492,3 +492,162 @@ fn closing_a_gesture_moves_the_history_position_without_changing_the_render_revi
     owner.save_active().unwrap();
     owner.apply_voice_take(&target, &bytes).unwrap();
 }
+
+#[test]
+fn full_receipt_ledger_preserves_the_last_issuer_for_a_take_after_retry() {
+    use crate::storage_budget::StorageLimits;
+
+    let (dir, owner, target) = fixture(MAIN_TIMELINE);
+    let path = dir.path("sound.kinewright");
+    let pool = owner.core().history_pool().clone();
+    drop(owner);
+    let mut owner = Ja1EditingSession::open(&path, &pool).unwrap();
+    let before = owner.current_document().unwrap();
+    let change = owner.core().change_id().unwrap();
+    let inputs = owner.current_inputs_ref().clone();
+    let root = std::fs::read(&path).unwrap();
+    let issuers = owner.active_bundle().unwrap().issuers.clone();
+    assert_eq!(issuers.len(), 1);
+    let mut limits = StorageLimits {
+        issuers: 2,
+        receipts: 1,
+        ..StorageLimits::default()
+    };
+    owner.restrict_manual_limits_probe(limits.clone()).unwrap();
+    let bytes = take();
+    for _ in 0..3 {
+        let result = owner.apply_voice_take(&target, &bytes);
+        assert!(
+            matches!(
+                result,
+                Err(BundleError::Capacity("pending command/receipt entries"))
+            ),
+            "{result:?}"
+        );
+    }
+    assert_eq!(owner.active_bundle().unwrap().issuers, issuers);
+    assert_eq!(owner.core().change_id().unwrap(), change);
+    assert_eq!(owner.current_inputs_ref(), &inputs);
+    assert!(std::fs::read(&path).unwrap() == root);
+    assert!(!owner.dirty().unwrap());
+
+    limits.receipts = 2;
+    owner.restrict_manual_limits_probe(limits).unwrap();
+    owner.apply_voice_take(&target, &bytes).unwrap();
+    let after = owner.current_document().unwrap();
+    assert_ne!(before, after);
+    assert!(!owner.dirty().unwrap());
+    drop(owner);
+    let reopened = Ja1EditingSession::open(&path, &pool).unwrap();
+    assert_eq!(reopened.active_bundle().unwrap().issuers.len(), 2);
+    assert_eq!(reopened.current_document().unwrap(), after);
+    edit(&reopened, Command::Undo);
+    assert_eq!(reopened.current_document().unwrap(), before);
+}
+
+#[test]
+fn rejected_import_keeps_its_issuer_slot_for_an_ordinary_import() {
+    use crate::storage_budget::StorageLimits;
+
+    let dir = TempDirectory::new_in(&workspace_target_dir(), "studio-import-quota");
+    let path = dir.path("sound.kinewright");
+    let core = Core::for_test(Document::default()).unwrap();
+    let mut owner =
+        Ja1EditingSession::activate(&path, BundleWriteAdmission::new_document(), &core, None)
+            .unwrap();
+    owner.save_active().unwrap();
+    let source = dir.path("recording.wav");
+    std::fs::write(&source, take()).unwrap();
+    let root = owner.root_sha256().unwrap();
+    let limits = StorageLimits {
+        issuers: 1,
+        ..StorageLimits::default()
+    };
+    owner
+        .restrict_manual_limits_probe(StorageLimits {
+            command_bytes: 1,
+            ..limits.clone()
+        })
+        .unwrap();
+    let result = owner.import_owned_media(&source);
+    assert!(
+        matches!(result, Err(BundleError::Capacity("command bytes"))),
+        "{result:?}"
+    );
+    assert!(owner.active_bundle().unwrap().issuers.is_empty());
+    assert_eq!(owner.root_sha256().unwrap(), root);
+    owner
+        .restrict_manual_limits_probe(StorageLimits {
+            pending_commands: 0,
+            ..limits.clone()
+        })
+        .unwrap();
+    assert!(matches!(
+        owner.import_owned_media(&source),
+        Err(BundleError::Capacity("pending command/receipt entries"))
+    ));
+    owner.restrict_manual_limits_probe(limits).unwrap();
+    let refused =
+        crate::io_observer::fail_once("root_before_publish", || owner.import_owned_media(&source));
+    assert!(refused.is_err());
+    assert!(owner.active_bundle().unwrap().issuers.is_empty());
+    assert_eq!(owner.root_sha256().unwrap(), root);
+    let (asset, report) = owner.import_owned_media(&source).unwrap();
+    assert!(report.is_some());
+    assert_eq!(
+        owner.current_document().unwrap().asset(asset.id),
+        Some(&asset)
+    );
+    assert_eq!(owner.active_bundle().unwrap().issuers.len(), 1);
+}
+
+#[test]
+fn uncertain_take_keeps_the_pending_command_until_the_root_is_reconciled() {
+    use crate::receipts::ReceiptLookup;
+
+    for (fault, committed) in [("root_rename_io", false), ("root_parent_sync", true)] {
+        let (dir, mut owner, target) = fixture(MAIN_TIMELINE);
+        let before = owner.current_document().unwrap();
+        let original = owner.active_bundle().unwrap().issuers.clone();
+        let bytes = take();
+        let result =
+            crate::io_observer::fail_once(fault, || owner.apply_voice_take(&target, &bytes));
+        assert!(
+            matches!(result, Err(BundleError::DurabilityUnknown)),
+            "{result:?}"
+        );
+        let bundle = owner.active_bundle().unwrap();
+        let envelope = bundle.pending_command.as_deref().unwrap().clone();
+        assert!(bundle.issuers.contains_key(&envelope.id.issuer));
+        assert!(owner.apply_voice_take(&target, &bytes).is_err());
+        owner.reconcile_active().unwrap();
+        if !committed {
+            assert_eq!(owner.active_bundle().unwrap().issuers, original);
+            assert_eq!(owner.current_document().unwrap(), before);
+            owner.apply_voice_take(&target, &bytes).unwrap();
+        }
+        let pool = owner.core().history_pool().clone();
+        drop(owner);
+        let mut reopened = Ja1EditingSession::open(&dir.path("sound.kinewright"), &pool).unwrap();
+        assert_eq!(
+            reopened.active_bundle().unwrap().issuers.len(),
+            original.len() + 1
+        );
+        assert_eq!(reopened.current_document().unwrap().media_pool.len(), 2);
+        if committed {
+            let change = reopened.core().change_id().unwrap();
+            let inputs = reopened.current_inputs_ref().clone();
+            let core = reopened.core().clone();
+            let bundle = reopened.active_bundle_mut().unwrap();
+            let lookup = bundle.receipt_lookup(&envelope).unwrap();
+            assert!(matches!(lookup, ReceiptLookup::Committed(_)));
+            assert_eq!(
+                bundle.command(&envelope, &core, &inputs, &[]).unwrap(),
+                lookup
+            );
+            assert_eq!(core.change_id().unwrap(), change);
+        }
+        edit(&reopened, Command::Undo);
+        assert_eq!(reopened.current_document().unwrap(), before);
+    }
+}
