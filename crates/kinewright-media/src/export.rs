@@ -45,6 +45,8 @@ use crate::{
     timeline::{SoundSegment, SoundSource, sound_segments},
 };
 
+#[cfg(test)]
+mod legacy_light;
 mod output;
 mod owned;
 use output::{Output, Tags};
