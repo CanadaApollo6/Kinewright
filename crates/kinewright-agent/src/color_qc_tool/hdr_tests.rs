@@ -324,3 +324,94 @@ fn graded_matte_intersects_the_roi_and_skin_is_withheld() {
     );
     assert_eq!(inspect(&doc, &media, json!({})).unwrap(), before);
 }
+
+#[test]
+fn hdr_domains_follow_the_full_render_when_frame_measurement_uses_a_crop() {
+    let root = TempDirectory::new("cc8-qc-rendered-domains");
+    let media = engine(&root);
+    let file = white_clip();
+    let mut doc = single_clip_document(media.probe(file.path()).unwrap());
+    doc.color_context = ColorContext::hdr_rec2020();
+    let clip = &mut doc.tracks[0].clips[0];
+    clip.effects.push(Effect {
+        id: EffectId(7),
+        name: "primary_correction".into(),
+        enabled: true,
+        enabled_curve: None,
+        parameters: [("exposure_milli_stops".to_owned(), ParamValue::Integer(1000))]
+            .into_iter()
+            .collect(),
+        keyframes: std::collections::BTreeMap::new(),
+    });
+    let mut doc = Arc::new(doc);
+    let args = json!({"frame":2,"delivery_lane":"youtube_hlg",
+        "roi": NormalizedRoi::new(0,0,5000,5000)});
+    let exposed = inspect(&doc, &media, args.clone()).unwrap();
+    let report = &exposed["report"];
+    assert_eq!(report["light_estimate"]["pixel_count"], 32 * 18);
+    close(&report["light_estimate"]["mean_max_rgb_nits"], 466.37);
+    assert_eq!(
+        report["node_domains"],
+        json!([{
+            "clip":1,"effect":7,"project_frame":2,"stage":"primary_tonal",
+            "evaluated_pixels":64 * 36,"below_pixels":0,"above_pixels":64 * 36,
+            "outside_pixels":64 * 36
+        }])
+    );
+    Arc::make_mut(&mut doc).tracks[0].clips[0].effects[0].enabled = false;
+    let bypass = inspect(&doc, &media, args).unwrap();
+    assert_eq!(bypass["report"]["node_domains"], json!([]));
+    close(
+        &bypass["report"]["light_estimate"]["mean_max_rgb_nits"],
+        203.,
+    );
+}
+
+#[test]
+fn hdr_qc_only_publishes_programme_light_from_a_matching_completed_export() {
+    use kinewright_core::{ColorDescription, DeliveryProfile, Export, ExportCancellation};
+    let root = TempDirectory::new("cc8-qc-programme");
+    let media = engine(&root);
+    let file = white_clip();
+    let mut doc = single_clip_document(media.probe(file.path()).unwrap());
+    doc.color_context = ColorContext::hdr_rec2020();
+    let mut doc = Arc::new(doc);
+    let request = json!({"timecode":3,"delivery_lane":"youtube_hlg",
+        "roi":NormalizedRoi::new(0,0,5000,5000)});
+    let before = inspect(&doc, &media, request.clone()).unwrap();
+    assert!(before["report"].get("programme_light").is_none());
+    let mut job = DeliveryProfile::SourceMaster.export_settings(
+        &doc,
+        DeliveryEncodeDepth::Ten,
+        ExportCancellation::default(),
+    );
+    job.delivery_color = ColorDescription::youtube_hlg();
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let light = media
+        .export_document_reporting(Arc::clone(&doc), &root.path("reference.mp4"), job, tx)
+        .unwrap()
+        .programme_light
+        .unwrap();
+    assert!(light.complete);
+    assert_eq!(light.frames_measured, 6);
+    let after = inspect(&doc, &media, request.clone()).unwrap();
+    assert_eq!(after["report"]["light_estimate"]["pixel_count"], 32 * 18);
+    let measured = &after["report"]["programme_light"];
+    assert_eq!(measured, &json!(light));
+    assert_eq!(measured["active_area"]["width"], 64);
+    close(&measured["max_cll_nits"], 203.);
+    let sdr = inspect(
+        &doc,
+        &media,
+        json!({"timecode":3,"delivery_bit_depth":"ten"}),
+    )
+    .unwrap();
+    assert!(sdr["report"].get("programme_light").is_none());
+    Arc::make_mut(&mut doc)
+        .color_context
+        .management
+        .working_reference
+        .peak_nits = 2000;
+    let changed = inspect(&doc, &media, request).unwrap();
+    assert!(changed["report"].get("programme_light").is_none());
+}
