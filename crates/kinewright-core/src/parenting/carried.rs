@@ -307,7 +307,32 @@ impl<'a> Change<'a> {
             .and_then(|parent| self.origin(parent))
             .is_some_and(|was| {
                 parent.id == was.id
+                    || self.can_inherit(parent, was, at)
                     || (self.old.end(parent) == Some(at) && was.timeline_start == at)
+            })
+    }
+
+    // On deletion a child follows the nearest surviving part on either
+    // side. It may have moved before or after that handover. The only
+    // further step is a cut at that part's end, which takes the right
+    // child to the next part of the parent.
+    fn can_inherit(&self, gone: &Clip, heir: &Clip, at: TimeCode) -> bool {
+        if self.new.clip(gone.id).is_some() {
+            return false;
+        }
+        let Some((track, _)) = self.old.place(gone.id) else {
+            return false;
+        };
+        let first = gone.timeline_start.min(heir.timeline_start);
+        let last = gone.timeline_start.max(heir.timeline_start);
+        let parts = &self.old.timeline.tracks[track].clips;
+        let start = parts.partition_point(|clip| clip.timeline_start <= first);
+        parts[start..]
+            .iter()
+            .take_while(|clip| clip.timeline_start < last)
+            .all(|clip| {
+                self.new.clip(clip.id).is_none()
+                    || (heir.timeline_start == at && self.old.end(clip) == Some(at))
             })
     }
 
