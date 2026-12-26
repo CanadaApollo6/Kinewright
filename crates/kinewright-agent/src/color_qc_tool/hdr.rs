@@ -5,7 +5,7 @@ use super::{
 use kinewright_core::{
     Analysis, ColorDescription, ColorQcCheck, ColorQcError, DeliveryEncodeDepth, DeliveryLane,
     DeliveryTagSource, Document, MATTE_COVERAGE_ENCODING, MATTE_COVERAGE_SCALE, MatteProof,
-    TimeCode, TimelineRevision, WorkingProof, delivery_tag_check, hdr_qc,
+    MediaError, TimeCode, TimelineRevision, WorkingProof, delivery_tag_check, hdr_qc,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
