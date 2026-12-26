@@ -418,28 +418,76 @@ fn settle_voice_owner(ui: &mut Inspector) {
     }
 }
 
+fn prepare_studio_cut(ui: &mut Inspector) {
+    ui.convert();
+    settle_voice_owner(ui);
+    ui.app.sample_editor.voice_model = Some(ui.root.path("deep-filter"));
+    ui.app.sample_editor.voice_render = Some(synthetic);
+    ui.finish_worker();
+    ui.finish_worker();
+    ui.click("Voice isolation");
+    assert!(visible(ui, "Save changes first."));
+    assert!(!visible(ui, "Render"));
+    ui.click("Voice isolation");
+    let converted = ui.doc().clone();
+    ui.app.start_ja1(crate::ja1_attachment::Action::Save);
+    settle_voice_owner(ui);
+    ui.finish_worker();
+    ui.finish_worker();
+    assert_eq!(ui.doc(), &converted);
+}
+
+#[test]
+fn studio_storage_refusal_keeps_the_render_for_another_apply() {
+    let mut fixtures = crate::studio::tests::fixtures();
+    let mut ui = studio_inspector(&mut fixtures);
+    prepare_studio_cut(&mut ui);
+    let before = ui.doc().clone();
+    let revision = ui.app.focused().revision;
+    let frames = &ui.audio(0).source;
+    let samples = vec![0.25; 2 * usize::try_from(frames.end - frames.start).unwrap()];
+    let wav = kinewright_media::voice_take::wav(&samples).unwrap();
+    let object = fixtures
+        .root
+        .path("c2-red.kinewright-assets/studio/objects")
+        .join(kinewright_media::sha256_bytes(&wav));
+    render(&mut ui);
+    // Block only this new WAV, leaving the source and saved project intact.
+    std::fs::create_dir(&object).unwrap();
+    ui.start_click("Apply take");
+    drop(std::mem::take(&mut ui.app.media_workers));
+    ui.frame(vec![]);
+    assert!(ui.app.focused().ja1_job.is_some(), "{}", ui.app.status);
+    // Exercise a paint while the attachment is held by the writer.
+    assert!(!visible(&mut ui, "Apply take"));
+    settle_voice_owner(&mut ui);
+    assert_eq!(ui.doc(), &before);
+    assert_eq!(ui.app.focused().revision, revision);
+    assert!(object.is_dir());
+    std::fs::remove_dir(&object).unwrap();
+    assert!(visible(&mut ui, "Apply take"), "{}", ui.app.status);
+    ui.click("Apply take");
+    settle_voice_owner(&mut ui);
+    assert_eq!(
+        ui.app.focused().revision.0,
+        revision.0 + 1,
+        "{}",
+        ui.app.status
+    );
+    assert_eq!(std::fs::read(object).unwrap(), wav);
+    assert!(!visible(&mut ui, "Apply take"));
+    ui.app.undo();
+    settle_voice_owner(&mut ui);
+    assert_eq!(ui.doc(), &before);
+}
+
 #[test]
 fn studio_isolation_applies_one_owned_take_and_restores_the_recording() {
     use kinewright_core::Analysis as _;
     let mut fixtures = crate::studio::tests::fixtures();
     let mut ui = studio_inspector(&mut fixtures);
     let original = ui.doc().clone();
-    ui.convert();
-    settle_voice_owner(&mut ui);
-    ui.app.sample_editor.voice_model = Some(ui.root.path("deep-filter"));
-    ui.app.sample_editor.voice_render = Some(synthetic);
-    ui.finish_worker();
-    ui.finish_worker();
-    ui.click("Voice isolation");
-    assert!(visible(&mut ui, "Save changes first."));
-    assert!(!visible(&mut ui, "Render"));
-    ui.click("Voice isolation");
-    let converted = ui.doc().clone();
-    ui.app.start_ja1(crate::ja1_attachment::Action::Save);
-    settle_voice_owner(&mut ui);
-    ui.finish_worker();
-    ui.finish_worker();
-    assert_eq!(ui.doc(), &converted);
+    prepare_studio_cut(&mut ui);
     let before = ui.doc().clone();
     let cut = ui.audio(0).clone();
     let revision = ui.app.focused().revision;
