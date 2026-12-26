@@ -1,10 +1,14 @@
-use std::{collections::BTreeSet, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 use crate::{
     AssetId, COMPOSITE_DEPTH_MAX, ClipContent, Document, ExportSettings, FrameRounding, MediaError,
     OpError, TimeCode, TimeMappingError, Timeline, clip_time_map, map_frames_with_rounding,
 };
 
+mod compatibility;
 mod shot;
 mod visibility;
 
@@ -13,18 +17,37 @@ mod tests;
 
 type Span = Range<TimeCode>;
 
+#[derive(Default)]
+pub(super) struct Pictures {
+    pub assets: BTreeSet<AssetId>,
+    pub incompatible: BTreeMap<crate::ClipId, MediaError>,
+}
+
 impl ExportSettings {
     /// Visual sources sampled by the output grid in a half-open project interval.
     /// The first output frame maps to the start of the interval.
     ///
     /// # Errors
-    /// Refuses invalid clip timing, missing shots and cancelled exports.
+    /// Refuses invalid clip timing, missing shots, cancelled exports and
+    /// sampled compatibility effects that cannot render in HDR.
     pub fn delivery_visual_assets(
         &self,
         document: &Document,
         range: Range<TimeCode>,
     ) -> Result<BTreeSet<AssetId>, MediaError> {
-        let mut assets = BTreeSet::new();
+        let pictures = self.delivery_pictures(document, range)?;
+        if let Some(error) = pictures.incompatible.into_values().next() {
+            return Err(error);
+        }
+        Ok(pictures.assets)
+    }
+
+    pub(super) fn delivery_pictures(
+        &self,
+        document: &Document,
+        range: Span,
+    ) -> Result<Pictures, MediaError> {
+        let mut pictures = Pictures::default();
         // The renderer rounds output -> project down. Its inverse on
         // half-open interval boundaries rounds up, even for a one-frame run.
         let output_at = |at: TimeCode| {
@@ -37,11 +60,11 @@ impl ExportSettings {
             document.timeline(),
             &range,
             self,
-            &mut Selection::Footage(&mut assets),
+            &mut Selection::Footage(&mut pictures),
             0,
             &sampled,
         )?;
-        Ok(assets)
+        Ok(pictures)
     }
 }
 
@@ -74,7 +97,7 @@ impl Document {
 }
 
 enum Selection<'a> {
-    Footage(&'a mut BTreeSet<AssetId>),
+    Footage(&'a mut Pictures),
     Looks(&'a mut BTreeSet<crate::LutAssetId>),
 }
 
@@ -84,12 +107,20 @@ impl Selection<'_> {
         timeline: Timeline<'_>,
         clip: &crate::Clip,
         visible: &[Span],
+        settings: &ExportSettings,
         sampled: &dyn Fn(&Span) -> Result<bool, MediaError>,
     ) -> Result<(), MediaError> {
         match self {
-            Self::Footage(assets) => {
+            Self::Footage(pictures) => {
                 if matches!(clip.content, ClipContent::Media | ClipContent::Freeze(_)) {
-                    assets.insert(clip.asset);
+                    pictures.assets.insert(clip.asset);
+                }
+                let working = timeline.project.color_context.management.working_reference;
+                if working.space == crate::WorkingSpace::Hdr2020
+                    && !pictures.incompatible.contains_key(&clip.id)
+                    && let Some(error) = compatibility::refusal(clip, visible, settings, sampled)?
+                {
+                    pictures.incompatible.insert(clip.id, error);
                 }
             }
             Self::Looks(looks) => {
@@ -101,22 +132,32 @@ impl Selection<'_> {
                         continue;
                     }
                     let range = at(local.start)?..at(local.end)?;
-                    let first = visible.partition_point(|run| run.end <= range.start);
-                    for run in visible[first..]
-                        .iter()
-                        .take_while(|run| run.start < range.end)
-                    {
-                        let overlap = range.start.max(run.start)..range.end.min(run.end);
-                        if sampled(&overlap)? {
-                            looks.insert(id);
-                            break;
-                        }
+                    if sampled_overlap(visible, &range, sampled)? {
+                        looks.insert(id);
                     }
                 }
             }
         }
         Ok(())
     }
+}
+
+fn sampled_overlap(
+    visible: &[Span],
+    range: &Span,
+    sampled: &dyn Fn(&Span) -> Result<bool, MediaError>,
+) -> Result<bool, MediaError> {
+    let first = visible.partition_point(|run| run.end <= range.start);
+    for run in visible[first..]
+        .iter()
+        .take_while(|run| run.start < range.end)
+    {
+        let overlap = range.start.max(run.start)..range.end.min(run.end);
+        if overlap == *run || sampled(&overlap)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn invalid(error: impl Into<OpError>) -> MediaError {
@@ -150,7 +191,7 @@ fn collect(
     }
     for (clip, runs) in visibility::visits(timeline, range, settings, sampled)? {
         check_cancelled(settings)?;
-        selection.visit(timeline, clip, &runs, sampled)?;
+        selection.visit(timeline, clip, &runs, settings, sampled)?;
         if let ClipContent::Composite(id) = clip.content {
             let shot = timeline
                 .project

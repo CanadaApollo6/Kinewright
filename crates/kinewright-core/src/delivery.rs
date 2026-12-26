@@ -548,27 +548,53 @@ fn append_managed_pipeline_issues(document: &Document, issues: &mut Vec<QaIssue>
     }
 }
 
+fn replace_compatibility_warnings(
+    issues: &mut Vec<QaIssue>,
+    incompatible: BTreeMap<crate::ClipId, MediaError>,
+) {
+    use crate::EffectCompatibilityStage::{LegacyDisplayCoded, PostPrimaryLut};
+    issues.retain(|issue| {
+        issue.code != LegacyDisplayCoded.issue_code() && issue.code != PostPrimaryLut.issue_code()
+    });
+    for (clip, error) in incompatible {
+        issues.push(QaIssue {
+            severity: QaSeverity::Error,
+            code: "color_context_invalid".into(),
+            message: error.to_string(),
+            asset: None,
+            track: None,
+            clip: Some(clip),
+            range: None,
+        });
+    }
+}
+
 fn append_managed_source_issues(
     document: &Document,
     settings: &ExportSettings,
     issues: &mut Vec<QaIssue>,
 ) {
-    let assets =
-        match settings.delivery_visual_assets(document, crate::TimeCode::ZERO..document.duration) {
-            Ok(assets) => assets,
-            Err(error) => {
-                issues.push(QaIssue {
-                    severity: QaSeverity::Error,
-                    code: "color_context_invalid".into(),
-                    message: error.to_string(),
-                    asset: None,
-                    track: None,
-                    clip: None,
-                    range: None,
-                });
-                return;
-            }
-        };
+    let interval::Pictures {
+        assets,
+        incompatible,
+    } = match settings.delivery_pictures(document, crate::TimeCode::ZERO..document.duration) {
+        Ok(pictures) => pictures,
+        Err(error) => {
+            issues.push(QaIssue {
+                severity: QaSeverity::Error,
+                code: "color_context_invalid".into(),
+                message: error.to_string(),
+                asset: None,
+                track: None,
+                clip: None,
+                range: None,
+            });
+            return;
+        }
+    };
+    if document.color_context.management.working_reference.space == crate::WorkingSpace::Hdr2020 {
+        replace_compatibility_warnings(issues, incompatible);
+    }
     // General QA sees the whole project. Colour conformance only describes
     // sources sampled by this job. Keep missing audio checks independent.
     issues.retain(|issue| {

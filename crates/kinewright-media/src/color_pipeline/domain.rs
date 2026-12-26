@@ -129,24 +129,7 @@ pub(super) fn qualifier_error() -> MediaError {
 
 pub(crate) fn validate_hdr_effects(effects: &[Effect]) -> Result<(), MediaError> {
     for effect in effects.iter().filter(|e| e.enabled) {
-        if kinewright_core::effect_compatibility_stage(&effect.name).is_some() {
-            let value = |name, default| effect.static_integer_parameter(name).unwrap_or(default);
-            let active = match effect.name.as_str() {
-                "brightness" | "contrast" | "saturation" => value("percent", 0) != 0,
-                "look_lut" => value("preset_token", 0) != 0 && value("intensity_percent", 100) != 0,
-                "cube_lut" => value("intensity_percent", 100) != 0,
-                _ => true,
-            };
-            if active {
-                return Err(MediaError::ColorContextInvalid {
-                    field: "compatibility_effect",
-                    observed: effect.name.clone(),
-                    allowed: "managed colour nodes in HDR Rec.2020",
-                    reason: ColorFailureKind::Unavailable,
-                    location: None,
-                });
-            }
-        }
+        effect.validate_hdr_compatibility(None)?;
         if kinewright_core::is_matte_capable_color_node(&effect.name)
             && kinewright_core::color_node_inactive_reason(effect).is_none()
             && sdr_qualifier(&MatteParams::from_effect(effect))
