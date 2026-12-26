@@ -12,7 +12,7 @@ use std::{
 
 use kinewright_core::{
     AUDIO_EDIT_RATE, AssetId, ColorDescription, ExportCancellation, MediaAsset, MediaError,
-    MediaKind, MediaSourceFingerprint, Rational, frames_covering_samples,
+    MediaKind, MediaSourceFingerprint, Rational, TimeCode,
 };
 use rustix::{
     fs::{self, AtFlags, Mode, OFlags},
@@ -161,12 +161,16 @@ pub fn store(
     publish(&directory, OsStr::new(&name), &bytes, cancellation)?;
     verify(&directory, &path, &bytes, cancellation)?;
     let fps = Rational::default();
-    let frames = u64::try_from(samples.len() / 2).map_err(backend)?;
+    // The WAV probe rounds to the nearest microsecond before taking a frame
+    // ceiling. Relinking checks that same picture duration. Cuts stay in samples.
+    let frames = i64::try_from(samples.len() / 2).map_err(backend)?;
+    let rate = i64::from(AUDIO_EDIT_RATE);
+    let micros = (frames * 1_000_000 + rate / 2) / rate;
     Ok(MediaAsset {
         id: AssetId(0),
         path,
         name: format!("Isolated voice · {}", &digest[..10]),
-        duration: frames_covering_samples(&(0..frames), AUDIO_EDIT_RATE, fps).end,
+        duration: TimeCode(crate::decode::duration_us_to_frames(micros, fps)),
         fps,
         kind: MediaKind::Audio,
         resolution: None,
