@@ -16,6 +16,7 @@ mod sound_cues;
 mod storyboards;
 pub mod tracked_graphics;
 mod tracking;
+mod transparent_export;
 
 pub use self::audio_planning::MIX_MEASUREMENT_SAMPLE_RATE;
 #[cfg(test)]
@@ -301,6 +302,7 @@ const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// | `convert_legacy_look` | copies bytes under the project directory | **yes** (also brokered) |
 /// | `capture_room_tone` | writes 48 kHz samples under the project directory | **yes** (also brokered) |
 /// | `queue_export` | writes or overwrites an output file | **yes** (also brokered on `overwrite`) |
+/// | `queue_transparent_export` | writes a new folder of PNG files | **yes** |
 /// | `resolve_incident` | writes the person's live incident log | **yes** |
 /// | `cancel_export` | cancels the person's **running** export job | **yes** |
 /// | `cancel_analysis` | cancels the person's **running** analysis | **yes** |
@@ -309,7 +311,8 @@ const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// | `render_color_proof`, `get_frame_at`, `get_video_scopes*`, `track_*` and about a dozen `get_*` readers | decode work, shared-cache writes, CPU, and the same opportunistic analysis requests | **no** — deliberately allowed, bounded by the session's wall-time budget |
 /// | `apply_edit_plan` and the four generated destructive operation tools | — | **no entry needed**: `is_invocable_capability` already refuses all five |
 ///
-/// The last three of the nine are the ones a shorter list misses: they are
+/// Three of the ten, `cancel_export`, `cancel_analysis` and
+/// `request_analysis`, are the ones a shorter list misses: they are
 /// registry capabilities, they pass `is_invocable_capability`, they are not
 /// `Operation`s so the proposal's destructive check never sees them, they are
 /// not brokered so the broker never sees them, and an investigator server is
@@ -335,19 +338,20 @@ const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// happens rather than claiming a purity the code does not have.
 ///
 /// The rows marked **yes** are parsed straight out of this comment by
-/// `in2_the_denylist_refuses_nine_capabilities_through_invoke_capability`, so
+/// `in2_the_denylist_refuses_ten_capabilities_through_invoke_capability`, so
 /// a capability added to the inventory and forgotten in the list below fails
 /// that test rather than passing silently.
-pub const INVESTIGATOR_CAPABILITY_DENYLIST: [&str; 9] = [
-    "clear_media_cache",   // destructiveHint, not a carrier
-    "import_lut_asset",    // destructiveHint, not a carrier
-    "convert_legacy_look", // destructiveHint, not a carrier
-    "capture_room_tone",   // destructiveHint, not a carrier
-    "queue_export",        // destructiveHint, not a carrier
-    "resolve_incident",    // IN2 §4.5 rule 23: only the app records an outcome
-    "cancel_export",       // acts on the live application's queue, not the branch
-    "cancel_analysis",     // acts on the live application's engine, not the branch
-    "request_analysis",    // starts work on the live application's engine
+pub const INVESTIGATOR_CAPABILITY_DENYLIST: [&str; 10] = [
+    "clear_media_cache",        // destructiveHint, not a carrier
+    "import_lut_asset",         // destructiveHint, not a carrier
+    "convert_legacy_look",      // destructiveHint, not a carrier
+    "capture_room_tone",        // destructiveHint, not a carrier
+    "queue_export",             // destructiveHint, not a carrier
+    "resolve_incident",         // IN2 §4.5 rule 23: only the app records an outcome
+    "cancel_export",            // acts on the live application's queue, not the branch
+    "cancel_analysis",          // acts on the live application's engine, not the branch
+    "request_analysis",         // starts work on the live application's engine
+    "queue_transparent_export", // writes files, as queue_export does
 ];
 
 /// What an investigator server knows about the incident it belongs to.
@@ -2493,6 +2497,10 @@ impl KinewrightMcp {
             "queue_export" => {
                 let args: QueueExportArgs = decode_args("queue_export", arguments)?;
                 self.queue_export(args)
+            }
+            "queue_transparent_export" => {
+                let args = decode_args("queue_transparent_export", arguments)?;
+                self.queue_transparent_export(&args)
             }
             "get_export_jobs" => Ok(self.export_jobs()),
             "cancel_export" => {
@@ -4771,6 +4779,7 @@ fn success_structured(text: impl Into<String>, value: serde_json::Value) -> Call
 fn export_job_lines(jobs: &[ExportJobRecord]) -> String {
     let mut lines = vec![format!("{} retained export job(s)", jobs.len())];
     for job in jobs {
+        lines.extend(transparent_export::job_line(job));
         if let Some(audio) = &job.audio_verification {
             lines.push(format!(
                 "job {} audio lufs={} true_peak={} lra={} target={} ceiling={} \
@@ -12414,7 +12423,7 @@ mod tests {
         }
         // IN1 §6.6: get_incidents and resolve_incident join the registry;
         // IN2 §4.1 rule 2 adds propose_fix beside them.
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 101);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 102);
 
         for name in [
             "plan_primary_correction",
@@ -12447,6 +12456,7 @@ mod tests {
             // MO1 R20: the motion planner joins the same budget.
             "plan_motion",
             "plan_angle_cuts",
+            "queue_transparent_export",
         ] {
             let tool = tools.iter().find(|tool| tool.name == name).unwrap();
             let description = tool.description.as_deref().unwrap_or_default();
@@ -14509,6 +14519,7 @@ mod tests {
             "get_export_jobs",
             "cancel_export",
             "plan_angle_cuts",
+            "queue_transparent_export",
         ] {
             assert!(names.contains(name), "missing M34 tool {name}");
         }
@@ -16592,7 +16603,7 @@ mod tests {
             }
         }
 
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 101);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 102);
         // IN1 §6.1 rule 3: nothing the dispatcher accepted before is now
         // refused, and no generated operation tool became invocable.
         let stranded = crate::schema::INSPECTOR_TOOL_NAMES
@@ -17753,6 +17764,8 @@ mod tests {
     ///   stays **7 / 5 660 / 3 510 / 998**.
     /// - **IX1 stage 2a: +1 832 / +996 / +506.** Two inspectors and the
     ///   estimated-source relink description move the registry only.
+    /// - **Transparent export: +1 906 / +923 / +811.** One registry-only
+    ///   action, `queue_transparent_export`. Served quad unchanged.
     #[test]
     fn served_surface_is_small_and_keeps_the_internal_registry_discoverable() {
         let registry = KinewrightMcp::capability_tools().unwrap();
@@ -17780,15 +17793,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (526_577, 5_660),
+            (528_483, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 351_702,
+            registry_metrics.input_schema_bytes, 352_625,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 145_512,
+            registry_metrics.description_bytes, 146_323,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
@@ -21375,7 +21388,7 @@ mod tests {
         ExportJobRecord {
             id,
             output_path: PathBuf::from("/tmp/kinewright-au3.mp4"),
-            profile: DeliveryProfile::SourceMaster,
+            profile: Some(DeliveryProfile::SourceMaster),
             focus_x_percent: 50,
             focus_y_percent: 50,
             overwrite: false,
@@ -21388,8 +21401,8 @@ mod tests {
                 50,
                 50,
             )
-            .unwrap(),
-            delivery_bit_depth: DeliveryEncodeDepth::Eight,
+            .ok(),
+            delivery_bit_depth: Some(DeliveryEncodeDepth::Eight),
             error: None,
             verification: None,
             verification_unavailable_reason: None,
@@ -21397,6 +21410,7 @@ mod tests {
             audio_report: None,
             audio_verification: None,
             audio_verification_unavailable_reason: None,
+            transparent: None,
         }
     }
 
@@ -23342,7 +23356,7 @@ mod tests {
     }
 
     /// IN2 §9.1 item 27, §6 rule 2 and §9 clause 10: the denylist refuses
-    /// **nine** capabilities through `invoke_capability`, and the same nine
+    /// **ten** capabilities through `invoke_capability`, and the same ten
     /// succeed on a server with an empty denylist.
     ///
     /// The test runs in both directions: every denied name exists in
@@ -23350,12 +23364,12 @@ mod tests {
     /// every capability the §6 rule 2 inventory marks **yes** is on the list,
     /// so a capability added to the inventory cannot be forgotten.
     #[test]
-    // Nine capabilities x two servers x two directions, plus the
-    // source read of the inventory: splitting it would put the nine
+    // Ten capabilities x two servers x two directions, plus the
+    // source read of the inventory: splitting it would put the ten
     // refusals and the list they are taken from in different functions,
     // which is the drift this test exists to catch.
     #[allow(clippy::too_many_lines)]
-    fn in2_the_denylist_refuses_nine_capabilities_through_invoke_capability() {
+    fn in2_the_denylist_refuses_ten_capabilities_through_invoke_capability() {
         let (denied_service, _incidents, _id) = in2_investigator_service();
         let (core, playback, analysis) = fixture();
         let open_service =
@@ -23386,6 +23400,11 @@ mod tests {
             "resolve_incident" => {
                 json!({"incident_id": 1, "expected_revision": 0, "outcome": "explained"})
             }
+            "queue_transparent_export" => json!({
+                "expected_revision": 0,
+                "clip_id": 1,
+                "output_folder": "/nonexistent/card",
+            }),
             "cancel_export" => json!({"job_id": 1}),
             "cancel_analysis" => json!({"asset_id": 1, "kind": "transcript"}),
             "request_analysis" => json!({"asset_id": 1, "kinds": ["transcript"]}),
@@ -23436,7 +23455,7 @@ mod tests {
                 "{name} must not be denied on an ordinary server: {open_text}"
             );
         }
-        assert_eq!(refused, 9, "IN2 §6 rule 2's nine");
+        assert_eq!(refused, 10, "IN2 §6 rule 2's nine and one more");
 
         // **Erratum D-R65**: the denylist is checked at the chokepoint, before
         // the capability's own `decode_args`. A denied name called with
@@ -23516,7 +23535,7 @@ mod tests {
         inventory.sort();
         assert_eq!(
             inventory.len(),
-            9,
+            10,
             "the inventory's **yes** rows, parsed from the doc comment: {inventory:?}"
         );
         let mut declared = INVESTIGATOR_CAPABILITY_DENYLIST
@@ -24041,11 +24060,12 @@ mod tests {
     /// `plan_angle_cuts` adds one inspector planner. MO5
     /// generates `set_clip_track_matte`. M13 generates `set_project_format`.
     /// Layer parenting generates `set_clip_parent`.
+    /// `queue_transparent_export` adds one more.
     #[test]
     fn in2_the_registry_grows_by_one_capability() {
         let registry = KinewrightMcp::capability_tools().unwrap();
-        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 179);
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 101);
+        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 180);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 102);
         assert_eq!(operation_tools().unwrap().len(), 76);
         let generated = operation_tools().unwrap();
         for name in [

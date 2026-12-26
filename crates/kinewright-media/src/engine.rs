@@ -2819,6 +2819,30 @@ impl Export for SessionMedia {
             )
         })
     }
+
+    fn export_transparent(
+        &self,
+        clip: &kinewright_core::IsolatedClip,
+        folder: &Path,
+        cancellation: ExportCancellation,
+        progress: ProgressSink,
+    ) -> Result<kinewright_core::TransparentExportReport, MediaError> {
+        let _access = self.locator_access()?;
+        let library = self.document_lut_library(&clip.document)?;
+        self.decoders.scope(|| {
+            crate::export::export_transparent(
+                clip,
+                folder,
+                &cancellation,
+                &progress,
+                self.gpu.clone(),
+                crate::export::LegacyRenderContext {
+                    library,
+                    grant: self.legacy_grant()?,
+                },
+            )
+        })
+    }
 }
 
 /// AU3 §3.9: the live loudness, written once per publish on the worker

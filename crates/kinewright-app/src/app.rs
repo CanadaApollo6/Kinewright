@@ -4552,6 +4552,8 @@ impl KinewrightApp {
                 ui.close();
                 self.open_export_dialog();
             }
+            let clip = self.focused().selected_clip;
+            self.transparent_export_menu_item(ui, clip);
         });
     }
 
@@ -4774,6 +4776,7 @@ impl eframe::App for KinewrightApp {
         self.show_sound_cue_dialog(ui.ctx());
         self.show_template_dialogs(ui.ctx());
         self.show_project_settings(ui.ctx());
+        self.show_transparent_export(ui.ctx());
         self.show_solo_dialog(ui.ctx());
         self.show_sync_dialog(ui.ctx());
         self.finish_edit_loop_frame(ui.ctx());

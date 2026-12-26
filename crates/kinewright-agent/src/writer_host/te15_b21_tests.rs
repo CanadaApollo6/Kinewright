@@ -575,6 +575,7 @@ mod tests {
             "delete_media",
             "delete_asset",
             "queue_export",
+            "queue_transparent_export",
             "write_file",
             "import_media",
         ] {

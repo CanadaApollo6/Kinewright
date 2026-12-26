@@ -48,6 +48,8 @@ hold for an edit and when a project is opened:
 - The clip's own transform does not move the matte. To move both, group them into a
   [composite shot](MO3-COMPOSITE-SHOTS.md) and transform its clip.
 - A clip that pushes the picture below it still does so where its matte is empty.
+- [Exported with transparency](MO6-TRANSPARENT-EXPORT.md), a clip keeps its matte, and a
+  clip on a matte track is exported as its own picture.
 
 ## Editing around a matte
 

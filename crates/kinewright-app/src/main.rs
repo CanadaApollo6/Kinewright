@@ -68,6 +68,7 @@ mod timeline_ui;
 mod track_matte_ui;
 mod transcript_edit;
 mod transcript_ui;
+mod transparent_export_ui;
 mod transport;
 mod visual_cache;
 

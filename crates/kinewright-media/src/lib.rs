@@ -268,7 +268,7 @@ pub use engine::{
 pub use export::{
     NORMALIZATION_MAXIMUM_GAIN_HUNDREDTHS, NORMALIZATION_MINIMUM_GAIN_HUNDREDTHS, OwnedExport,
     OwnedExportCleanup, OwnedExportCommitGate, OwnedExportError, OwnedExportReceipt,
-    OwnedExportTarget,
+    OwnedExportTarget, check_transparent_export_folder,
 };
 pub use kinewright_core::{
     LutAvailabilityKind, LutAvailabilityStatus, MediaAvailabilityKind, MediaAvailabilityStatus,

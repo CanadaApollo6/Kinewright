@@ -2317,6 +2317,9 @@ impl KinewrightApp {
                                         ui.close();
                                     }
                                 }
+                                if track.kind == TrackKind::Video {
+                                    self.transparent_export_menu_item(ui, Some(clip.id));
+                                }
                                 ui.separator();
                                 self.clipboard_menu(ui);
                                 ui.separator();

@@ -257,6 +257,7 @@ pub(crate) struct ProjectSession {
     /// the mutes starting from the opened document's; session state lives
     /// here, never on the app struct.
     pub(crate) investigator: Option<InvestigatorSession>,
+    pub(crate) transparent_export: Option<crate::transparent_export_ui::TransparentExportDialog>,
 }
 
 // AW1 S1: the session derefs to its sidecar half (cutover compatibility).
@@ -542,6 +543,7 @@ impl ProjectSession {
                     .map(|preferences| preferences.muted_codes.clone())
                     .unwrap_or_default(),
             )),
+            transparent_export: None,
         };
         let ports = session.media();
         session.threads.push(AgentThread::new(
