@@ -104,6 +104,7 @@ impl Witness {
                 fps: [25, 1],
                 kind: Kind::Image,
                 resolution: Some([128, 72]),
+                hdr_source_metadata: Vec::new(),
                 color: Color {
                     primaries: color.primaries,
                     transfer: color.transfer,

@@ -1222,12 +1222,7 @@ fn apply_mode(
             Ok(())
         }
         .and_then(|()| crate::operation::apply_validated_step(document, operation, observe))
-        .map_err(|error| {
-            Error::Batch(BatchError::OperationFailed {
-                op_number: index + 1,
-                error,
-            })
-        })?;
+        .map_err(|error| Error::Batch(BatchError::from_step_error(&operations[..index], error)))?;
         size.grow(growth, document, bounds)?;
         if let Some(effect) = effect {
             budget

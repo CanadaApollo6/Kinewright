@@ -715,6 +715,7 @@ fn cc4_asset() -> kinewright_core::MediaAsset {
         resolution: Some((16, 16)),
         source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
         color_description: kinewright_core::ColorDescription::default(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     }
 }
@@ -4380,6 +4381,7 @@ fn cc4_illegal_lut_edits_are_rejected_atomically_with_field_observed_and_allowed
 
     // A hand-edited domain mirror is the same shape.
     let shifted = LutAsset {
+        authored_space: kinewright_core::WorkingSpace::Sdr709,
         domain_max_millionths: [2_000_000; 3],
         ..asset.clone()
     };

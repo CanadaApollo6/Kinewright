@@ -985,6 +985,7 @@ fn matte_band_inversion(effect: &Effect) -> Option<MatteBandInversion> {
                 | "matte_luma_low_basis_points"
                 | "matte_luma_high_basis_points"
                 | "matte_qualifier_enabled"
+                | "matte_domain_token"
                 | "matte_enabled"
                 | crate::COLOR_NODE_BYPASS_PARAMETER
         ) {
@@ -1059,6 +1060,7 @@ mod tests {
             resolution: Some((1920, 1080)),
             source_fingerprint: crate::MediaSourceFingerprint::default(),
             color_description: crate::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let document = Document {
@@ -1148,6 +1150,7 @@ mod tests {
             resolution: Some((1920, 1080)),
             source_fingerprint: crate::MediaSourceFingerprint::default(),
             color_description: crate::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let media_clip = |id| Clip {
@@ -1220,6 +1223,7 @@ mod tests {
             resolution: Some((1920, 1080)),
             source_fingerprint: crate::MediaSourceFingerprint::default(),
             color_description: crate::ColorDescription::unknown(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let document = Document {
@@ -1264,6 +1268,7 @@ mod tests {
                 confidence_basis_points: 10_000,
                 provenance: ColorProvenance::StreamMetadata,
             },
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let document = Document {
@@ -1298,6 +1303,7 @@ mod tests {
             resolution: Some((1920, 1080)),
             source_fingerprint: crate::MediaSourceFingerprint::default(),
             color_description,
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let document = Document {

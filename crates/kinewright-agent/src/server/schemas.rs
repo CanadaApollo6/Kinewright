@@ -657,10 +657,12 @@ pub(super) struct DeliveryConformanceArgs {
     /// Explicit vertical focal point used when the profile changes aspect ratio.
     #[serde(default = "default_delivery_focus")]
     pub(super) focus_y_percent: u8,
-    /// CC6 §4.1: the delivery encode depth to report conformance for. `eight`
-    /// (default) or `ten`; a report is bound to the lane it was produced for.
+    /// HDR timelines only. Defaults to `sdr_from_hdr`. Preview is invalid.
     #[serde(default)]
-    pub(super) delivery_bit_depth: DeliveryEncodeDepth,
+    pub(super) delivery_lane: Option<kinewright_core::DeliveryLane>,
+    /// Defaults to eight for SDR. `YouTube` HLG requires ten and selects it when omitted.
+    #[serde(default)]
+    pub(super) delivery_bit_depth: Option<DeliveryEncodeDepth>,
 }
 
 // AU6 §13: `deny_unknown_fields` matches the AU5 planners, so a misspelled
@@ -688,11 +690,12 @@ pub(super) struct QueueExportArgs {
     /// renames, or deletes the output, so it needs no confirmation gate.
     #[serde(default = "crate::schema::default_true")]
     pub(super) verify: bool,
-    /// CC6 §4.1: `eight` (default) or `ten`. Selects the encoder pixel format
-    /// and the declared delivery bit depth without editing the project's own
-    /// colour contract.
+    /// HDR timelines only. Defaults to `sdr_from_hdr`. Preview is invalid.
     #[serde(default)]
-    pub(super) delivery_bit_depth: DeliveryEncodeDepth,
+    pub(super) delivery_lane: Option<kinewright_core::DeliveryLane>,
+    /// Defaults to eight for SDR. `YouTube` HLG requires ten and selects it when omitted.
+    #[serde(default)]
+    pub(super) delivery_bit_depth: Option<DeliveryEncodeDepth>,
     /// AU3 §5.6: bring the finished master to the profile's loudness target
     /// (`get_delivery_profiles`) under a true-peak limiter before encoding.
     /// Defaults to false. A job parameter, not a document edit; the source is
@@ -753,6 +756,9 @@ pub(super) struct ImportLutAssetArgs {
     /// parses, hashes, and copies it into the project store before Core sees
     /// the record; the path itself is never opened by the renderer.
     pub(super) path: PathBuf,
+    /// Working primaries the cube was authored for. Defaults to sdr709.
+    #[serde(default)]
+    pub(super) authored_space: kinewright_core::WorkingSpace,
     /// Optional display title. Defaults to the file's `TITLE` keyword, or its
     /// file stem when the file declares none.
     #[serde(default)]
@@ -1414,46 +1420,7 @@ impl<'de> Deserialize<'de> for PlanOperation {
     }
 }
 
-pub(super) fn decode_plan_operation_value(value: serde_json::Value) -> Result<Operation, String> {
-    let value = crate::runtime::normalize_shot_edit(value)?;
-    if let Ok(operation) = serde_json::from_value::<Operation>(value.clone()) {
-        return Ok(operation);
-    }
-    let serde_json::Value::Object(mut object) = value else {
-        return Err("operation must be an object".to_owned());
-    };
-    if let Some(op) = object.remove("op") {
-        let op = op
-            .as_str()
-            .ok_or_else(|| "operation op must be a snake_case string".to_owned())?;
-        let variant = snake_to_pascal(op);
-        let tagged = serde_json::Value::Object(serde_json::Map::from_iter([(
-            variant,
-            serde_json::Value::Object(object),
-        )]));
-        return serde_json::from_value(tagged).map_err(|error| error.to_string());
-    }
-    if object.len() == 1 {
-        let (name, payload) = object.into_iter().next().expect("length checked");
-        let variant = snake_to_pascal(&name);
-        let tagged = serde_json::Value::Object(serde_json::Map::from_iter([(variant, payload)]));
-        return serde_json::from_value(tagged).map_err(|error| error.to_string());
-    }
-    Err("operation must use the generated enum envelope or include an op field".to_owned())
-}
-
-pub(super) fn snake_to_pascal(value: &str) -> String {
-    value
-        .split('_')
-        .filter(|part| !part.is_empty())
-        .map(|part| {
-            let mut characters = part.chars();
-            characters.next().map_or_else(String::new, |first| {
-                first.to_uppercase().chain(characters).collect()
-            })
-        })
-        .collect()
-}
+pub(super) use crate::runtime::decode_plan_operation_object as decode_plan_operation_value;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(super) struct TranscriptRangeArgs {
@@ -1693,13 +1660,13 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         .with_annotations(read_only()),
         Tool::new(
             "list_look_assets",
-            "Return the timeline revision, the built-in generated look catalogue (name, title, size, pinned sha256), and every project LUT asset with its id, title, sha256, kind, size, byte length, provenance, live availability, expected store path, and the clip/effect ids referencing it. Compact: no samples. Availability is runtime state and is never persisted; it reports unknown_no_store until the project is saved.",
+            "Return the timeline revision, the built-in generated look catalogue (name, title, size, pinned sha256), and every project LUT asset with its id, title, sha256, kind, size, byte length, authored space, provenance, live availability, expected store path, and the clip/effect ids referencing it. Compact: no samples. Availability is runtime state and is never persisted; it reports unknown_no_store until the project is saved.",
             schema_object::<EmptyArgs>(),
         )
         .with_annotations(read_only()),
         Tool::new(
             "import_lut_asset",
-            "Parse, hash, and copy one 3D .cube file into this project's LUT store, then register it with one undoable AddLutAsset operation at the expected revision. This is the only path that can create a LUT asset record. It asks for confirmation before reading or writing any byte, so a refusal leaves no store file and no document change. Requires a saved project; otherwise it returns project_not_saved.",
+            "Import a 3D .cube into the saved project's LUT store after confirmation. Register an undoable AddLutAsset at the expected revision. Reuse requires matching bytes and authored_space. Refusal leaves files and document unchanged. Unsaved projects return project_not_saved.",
             schema_object::<ImportLutAssetArgs>(),
         )
         .with_annotations(
@@ -1711,7 +1678,7 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         ),
         Tool::new(
             "convert_legacy_look",
-            "Replace one legacy look_lut or cube_lut with an equivalent managed creative_look at its exact vector position, at the expected revision, as one journaled and undoable batch. A look_lut resolves its preset_token to the built-in generated asset (0 identity, 1 warm, 2 cool, 3 monochrome, 4 bleach_bypass) and registers it, reusing an already registered record with the same content hash; a cube_lut's external path is imported into the project LUT store first, which asks for confirmation before reading or writing any byte and needs a saved project. This is the only path that can submit the [AddLutAsset, ConvertLegacyLook] batch: AddLutAsset is refused on every plan path. The result is deliberately not bit-identical to the legacy stage, which clamped to [0, 1] in display space and mixed intensity in the encoded domain, so conversion is never automatic. Call get_color_context first: legacy_look_conversions lists every convertible node with its status and recovery_action.",
+            "Replace one legacy look_lut or cube_lut with an equivalent managed creative_look at its exact vector position, at the expected revision, as one journaled and undoable batch. A look_lut resolves its preset_token to the built-in generated asset (0 identity, 1 warm, 2 cool, 3 monochrome, 4 bleach_bypass) and registers it, reusing an SDR record with the same content hash; a cube_lut's external path is imported into the project LUT store first, which asks for confirmation before reading or writing any byte and needs a saved project. This is the only path that can submit the [AddLutAsset, ConvertLegacyLook] batch: AddLutAsset is refused on every plan path. The result is deliberately not bit-identical to the legacy stage, which clamped to [0, 1] in display space and mixed intensity in the encoded domain, so conversion is never automatic. Call get_color_context first: legacy_look_conversions lists every convertible node with its status and recovery_action.",
             schema_object::<ConvertLegacyLookArgs>(),
         )
         .with_annotations(
@@ -1993,19 +1960,19 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         .with_annotations(read_only()),
         Tool::new(
             "get_delivery_profiles",
-            "List the stable source-master, YouTube 1080p, vertical-short, and square-social contracts using the current project frame rate, including exact raster, codecs, bitrates, and the loudness target normalization and QC read.",
+            "List the stable source-master, YouTube 1080p, vertical-short, and square-social contracts and available HDR delivery lanes at the project frame rate, including exact raster, codecs, bitrates, and the loudness target normalization and QC read.",
             schema_object::<EmptyArgs>(),
         )
         .with_annotations(read_only()),
         Tool::new(
             "get_delivery_conformance",
-            "Materialize one delivery profile from the current branch snapshot and run structural QA against the exact document and export settings that would render. delivery_bit_depth selects the eight- or ten-bit delivery lane; the report is bound to the lane it was produced for.",
+            "Check the current branch with the chosen delivery profile and export settings. On HDR timelines delivery_lane selects sdr_from_hdr (default) or youtube_hlg (ten bits).",
             schema_object::<DeliveryConformanceArgs>(),
         )
         .with_annotations(read_only()),
         Tool::new(
             "queue_export",
-            "Queue a serial export of an immutable revision-gated branch snapshot using one stable delivery profile at the eight- or ten-bit delivery lane. New files require no confirmation; overwrite=true always enters the human confirmation broker and source media can never be targeted. verify (default true) decodes the finished encode and records its tags, luma and RGB differences, PSNR, and decoded legality on the job record; that measurement never fails the job and never moves, renames, or deletes the output. normalize_loudness (default false) brings the finished master to the profile's loudness target under a true-peak limiter before encoding, as a job parameter rather than a document edit; every finished encode is measured for decoded loudness and true peak either way.",
+            "Queue a serial export of an immutable revision-gated branch snapshot using one delivery profile. On HDR timelines delivery_lane selects sdr_from_hdr (default) or youtube_hlg (ten bits). New files require no confirmation; overwrite=true always enters the human confirmation broker and source media can never be targeted. verify (default true) decodes the finished encode and records its tags, luma and RGB differences, PSNR, and decoded legality on the job record; that measurement never fails the job and never moves, renames, or deletes the output. normalize_loudness (default false) brings the finished master to the profile's loudness target under a true-peak limiter before encoding, as a job parameter rather than a document edit; every finished encode is measured for decoded loudness and true peak either way.",
             schema_object::<QueueExportArgs>(),
         )
         .with_annotations(
@@ -2017,7 +1984,7 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         ),
         Tool::new(
             "get_export_jobs",
-            "Return every retained export job in enqueue order with immutable request, delivery lane, conformance, progress, terminal state, error data, and - for a verified job - the decoded post-export verification or the reason one could not run, the decoded audio loudness verification, and the normalization report.",
+            "Return every retained export job in enqueue order with immutable request, delivery lane, conformance, progress, terminal state, error data, rendered programme light when available, and - for a verified job - the decoded post-export verification or the reason one could not run, the decoded audio loudness verification, and the normalization report.",
             schema_object::<EmptyArgs>(),
         )
         .with_annotations(read_only()),
@@ -2179,7 +2146,7 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         .with_annotations(read_only()),
         Tool::new(
             "get_video_scopes_v2",
-            "Measure bounded CC2 waveform, RGB parade, vectorscope, histogram, clipping, and gamut evidence at an explicit named monitoring stage. Full-resolution managed monitor proofs are the default; proxy sampling requires an explicit opt-in and is labeled in provenance. Requests support a half-open range with a positive step or explicit project frames plus a normalized geometric ROI, and fail closed on unsupported stages, unavailable media, invalid bounds, stale revisions, or excessive samples.",
+            "Measure waveform, RGB parade, histograms and statistics for frames or a half-open range, optionally within an ROI or matte. The default monitoring_post_composite stage includes clipping and vectorscope data. Only monitor scopes allow explicit proxy sampling. On HDR timelines request post_grade_scene_float for full-resolution working light in nits at project white and peak, with 257 histogram bins.",
             schema_object::<VideoScopesV2Args>(),
         )
         .with_annotations(read_only()),
@@ -2209,7 +2176,7 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         .with_annotations(read_only()),
         Tool::new(
             "inspect_grade_matte",
-            "Measure one colour node's matte coverage at one exact project frame: covered/full/partial pixel counts, covered_basis_points, a 16-bucket coverage histogram, the tightest bounding box, the coverage-weighted centroid, the resolved 47 matte integers, active/inactive_reason, full renderer provenance, and a PNG of the coverage itself. A mask or chroma_key effect id measures that layer alpha instead: 255 is kept, 0 is removed. Read-only. A node that is inactive, carries no matte, or that this build cannot proof fails typed rather than returning a blank frame.",
+            "Measure one colour node's matte coverage at one exact project frame: covered/full/partial pixel counts, covered_basis_points, a 16-bucket coverage histogram, the tightest bounding box, the coverage-weighted centroid, the resolved 48 matte integers, active/inactive_reason, full renderer provenance, and a PNG of the coverage itself. A mask or chroma_key effect id measures that layer alpha instead: 255 is kept, 0 is removed. Read-only. A node that is inactive, carries no matte, or that this build cannot proof fails typed rather than returning a blank frame.",
             schema_object::<InspectGradeMatteArgs>(),
         )
         .with_annotations(read_only()),

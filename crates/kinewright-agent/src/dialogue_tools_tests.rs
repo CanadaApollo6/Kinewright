@@ -119,6 +119,7 @@ mod dialogue_tool_tests {
                 byte_len: Some(100),
             },
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         });
         let clip=serde_json::from_value(json!({"id":1,"asset":1,"source_range":{"start":start,"end":end},"timeline_start":0,"effects":[],"transition_in":null})).unwrap();

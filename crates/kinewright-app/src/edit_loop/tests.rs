@@ -170,6 +170,7 @@ fn a_changed_source_blocks_only_the_cut_that_uses_it() {
         fps: doc.fps,
         duration: TimeCode(12),
         color_description: kinewright_core::ColorDescription::default(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
         source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
     };

@@ -1467,6 +1467,7 @@ fn cc7_asset() -> MediaAsset {
         resolution: Some((CC7_SOURCE_WIDTH, CC7_SOURCE_HEIGHT)),
         source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
         color_description: ColorContext::sdr_rec709().delivery,
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     }
 }
@@ -1544,6 +1545,7 @@ fn cc7_placeholder_lut_asset(size: u32) -> LutAsset {
         size,
         byte_len: 7_414_990,
         domain_min_millionths: [0, 0, 0],
+        authored_space: kinewright_core::WorkingSpace::Sdr709,
         domain_max_millionths: [1_000_000, 1_000_000, 1_000_000],
         source: LutAssetSource::Builtin {
             name: "cc7-log-inverse".to_owned(),

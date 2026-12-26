@@ -86,7 +86,7 @@ As of 2026-12-26, in the same order. Each row still needs a real edit by Riel.
 | Automated finishing | [Studio review](MO3-COMPOSITE-SHOTS.md#in-a-studio-version-review) checks captions, titles and image cards inside composite shots | Graphics with a mask, a key or a track matte |
 | Compositing | Composite shots, [track mattes, multi-window masks and screen keying](MO5-MATTES-AND-KEYS.md), [shape layers](MO2-BLEND-ADJUSTMENT-TRANSITIONS-SOLIDS.md#16-shapes), [layer parenting](MO3-COMPOSITE-SHOTS.md#layer-parenting), [blur, glow and drop shadow](BLUR-GLOW-SHADOW.md) | — |
 | Editorial depth | [Synced cameras](AGENT-EDITING-REVIEW.md#cut-between-synced-cameras), [copy and paste](M13-EDITING-ERGONOMICS.md#copy-cut-paste-and-duplicate), [picture size and frame rate](M13-EDITING-ERGONOMICS.md#picture-size-and-frame-rate), [the same sound from any start point](AGENT-EDITING-REVIEW.md#hear-the-same-samples-from-any-start-point) and [speed ramps, freezes and reverse playback](MO4-SPEED-RAMPS.md) | Long-sequence playback |
-| Colour finishing | Managed SDR from import to delivery, scopes against a reference shot, shot matching by an agent, and colour windows that can follow a track | Matching shots with one click in the editor, HDR |
+| Colour finishing | Compare and match SDR shots, track colour windows, [grade HDR and export HLG or SDR](HDR-EDITING.md) | Verify YouTube HDR recognition and finish the precision and hardware checks |
 | Audio post | Mixing, repair and loudness | Dialogue isolation, spectral repair, sample-accurate edits |
 | 3D and visual effects | A [design](BL1-3D-LAYERS.md) | Particles, then models drawn by Kinewright |
 | Agent intelligence | Agents find [every complete take of every script line](JA4-TAKE-CHOICE.md#what-is-built) in transcribed recordings | Story intent, project style and continuity |
@@ -281,7 +281,7 @@ This table says what exists and what each track could do next. The
 | --- | --- | --- |
 | Editorial and long-form | Three-point edits, slip/roll/slide, replace, fit-to-fill, bins, string-outs, sync groups, transcript editing, independent Source and Program viewers with track patching, selecting several clips at once, copy and paste, project size and frame-rate settings, speed ramps | Long-sequence playback |
 | Motion, compositing, and retiming | GPU compositor, keyframe editing, full transform, blend modes, adjustment and solid clips, composite shots, stills, transitions, masks with up to four windows, screen keying, tracked graphics, shared motion tracks, speed controls, reusable title shots, ready-made graphics, track mattes, shape layers, parenting, blur, glow, drop shadow | Particles, then 3D models |
-| Colour | Managed SDR Rec.709 from import to delivery, primaries, wheels, curves, project-owned LUTs, windows and qualifiers, scopes, shot matching, QC, 8- and 10-bit H.264 | HDR (CC8, CC9) in the background lane |
+| Colour | Managed Rec.709 and [HDR Rec.2020](HDR-EDITING.md), source overrides, wheels, curves, LUTs, tracked windows, qualifiers, SDR shot matching, scopes, QC and H.264 delivery | [Open CC8 checks](CC8-FLEXIBLE-COLOUR-AND-YOUTUBE-HDR.md#16-exit-gates) and PQ/HDR10 output (CC9) |
 | Audio | Track, bus and master mixing, parametric EQ, dynamics, loudness metering and delivery, clip envelopes and automation, noise, hum and click repair, room tone | Riel's listening sessions, outdoor audio repair for job A |
 | Media and interchange | Verified source identity, relink, scoped cache clearing, hostile-media policy, sandboxed decoding, OTIO and FCPXML import | Proxies and hardware decoding. More formats are parked |
 | Delivery and performance | Shared preview/export path, H.264/AAC export queue and profiles, decoded checks of the written file, single-clip transparent PNG sequences | Talk-playback holds (PF1-H item H-T), other codecs when a video needs one |
@@ -443,8 +443,8 @@ deliberate limits that define the remaining colour work:
 - CC0 preserves explicit source, working, monitoring, and delivery colour
   descriptions with provenance and confidence. Probe keeps unknown values honest;
   editors and agents can inspect them and apply an undoable metadata override.
-  Delivery conformance accepts only an explicitly supported SDR Rec.709 contract
-  and writes explicit H.264/YUV420P colour tags.
+  SDR projects write explicit Rec.709 colour tags. HDR projects additionally
+  support an HLG delivery target with Rec.2020 primaries and ten-bit samples.
 - CC1 decodes supported integer SDR sources through an explicit managed conversion
   into `Rgba16Float`, applies the canonical primary pipeline without intermediate
   display-range clamping, and performs the monitoring/output transform only at the
@@ -604,10 +604,12 @@ programme table below is complete.
 | CC8 — Flexible colour + YouTube HLG | Per-project colour management (per-source interpretation, Rec.2020 scene-referred working space, configurable reference white/peak, named versioned intents, per-deliverable output targets); SDR insertion at reference white; `youtube_hlg` and `sdr_from_hdr` lanes; measured MaxCLL/MaxFALL; float HDR scopes; labelled SDR preview | EETF/OOTF/gamut vectors with wrong-transform controls; light-level fixtures; SDR byte-identity pre/post; tagged HLG export re-probes exact; YouTube accepts the upload (Riel); Windows + lavapipe + RTX 3090 budgets |
 | CC9 — YouTube PQ/HDR10 | PQ lane with mastering-display provenance, consuming CC8's measurement and intent registry | Second accepted upload; re-measured light levels; mastering metadata declared or explicitly absent |
 
-**CC8 design accepted 2026-09-25** (`CC8-FLEXIBLE-COLOUR-AND-YOUTUBE-HDR.md`;
-it re-implements the archived 2026-08 HDR branch, tag
-`archive/cc8-hdr-2026-08`, on the scene-referred model). S0/S1 may start; the
-persisted model and format stage follow AW1 S1's shared project-IO merge.
+[CC8 editing and delivery](HDR-EDITING.md) supports HLG and PQ sources,
+an SDR viewer and separate SDR and HLG exports. YouTube recognition and
+the remaining hardware and precision checks are tracked in
+[the exit gates](CC8-FLEXIBLE-COLOUR-AND-YOUTUBE-HDR.md#16-exit-gates).
+PQ delivery belongs to CC9.
+
 Camera RAW controls, ACES/OCIO integration, calibrated-monitor output, dynamic
 HDR metadata, and advanced temporal noise reduction remain deliberate later
 programmes.

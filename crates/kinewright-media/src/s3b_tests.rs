@@ -509,6 +509,7 @@ impl ResidentInput {
                 ClipId(id),
                 (17, 3),
                 crate::render::Generated::Title(kinewright_core::Title::default()),
+                kinewright_core::WorkingReference::default(),
             )),
             at: kinewright_core::TimeCode::ZERO,
         }

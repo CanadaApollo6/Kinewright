@@ -116,6 +116,7 @@ pub(super) fn w01_first_save_rescue_is_independent() {
         size: 2,
         byte_len: object.byte_length,
         domain_min_millionths: [0; 3],
+        authored_space: kinewright_core::WorkingSpace::Sdr709,
         domain_max_millionths: [1_000_000; 3],
         source: LutAssetSource::Imported {
             source_path: "/unavailable-original.cube".into(),
@@ -839,6 +840,7 @@ pub(super) fn w13_trim_then_separate_omission_recomputes_closure() {
             size: 2,
             byte_len: object.byte_length,
             domain_min_millionths: [0; 3],
+            authored_space: kinewright_core::WorkingSpace::Sdr709,
             domain_max_millionths: [1_000_000; 3],
             source: LutAssetSource::Imported {
                 source_path: "/unavailable.cube".into(),

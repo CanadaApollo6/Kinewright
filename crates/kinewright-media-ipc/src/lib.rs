@@ -11,7 +11,7 @@ pub use validate::{ProbeSession, ValidatedProbe};
 pub const MAX_FRAME: usize = 65_536;
 pub const HEADER_BYTES: usize = 40;
 // Exact build protocol. Incompatible builds refuse rather than negotiate.
-const BUILD: [u8; 16] = *b"KW-MS2-PROBE-004";
+const BUILD: [u8; 16] = *b"KW-MS2-PROBE-005";
 const MAGIC: [u8; 4] = *b"KWMP";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -83,6 +83,8 @@ pub struct ProbeResult {
     pub kind: Kind,
     pub resolution: Option<[u32; 2]>,
     pub color: Color,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hdr_source_metadata: Vec<kinewright_core::HdrMetadataRecord>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

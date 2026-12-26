@@ -13,8 +13,10 @@ use std::{
 };
 
 use ffmpeg_next as ffmpeg;
-use kinewright_core::{ColorDescription, MediaKind, Rational, TimeCode};
+use kinewright_core::{ColorDescription, HdrMetadataRecord, MediaKind, Rational, TimeCode};
 use kinewright_hash::Sha256;
+
+use crate::decode::hdr_metadata;
 
 #[cfg(test)]
 pub(crate) use bridge::set_decoder_colour_numbers_for_test;
@@ -723,6 +725,7 @@ impl CertifiedSource {
             kind,
             resolution: None,
             color_description: ColorDescription::unknown(),
+            hdr_source_metadata: Vec::new(),
         };
         if let Some(index) = video_index {
             let stream = input.format.stream(index).ok_or_else(|| {
@@ -731,6 +734,7 @@ impl CertifiedSource {
             let time_base = stream.time_base();
             let stream_duration = stream.duration();
             let mut rotation = crate::decode::stream_rotation(&stream).map_err(decoder_error)?;
+            result.hdr_source_metadata = hdr_metadata::stream_records(&stream);
             let rate = [stream.avg_frame_rate(), stream.rate()]
                 .into_iter()
                 .find_map(|rate| {
@@ -762,6 +766,7 @@ impl CertifiedSource {
             let frame = video
                 .next_frame()?
                 .ok_or_else(|| decoder_error("video has no decoded frame"))?;
+            hdr_metadata::append_first_frame(&mut result.hdr_source_metadata, &frame);
             if still {
                 let mut cursor =
                     self.cursor_with_cancellation(video.input.avio.cursor().cancel.clone())?;
@@ -854,6 +859,7 @@ impl CertifiedSource {
                 byte_len: Some(self.0.identity.source_length),
             },
             color_description: probe.color_description,
+            hdr_source_metadata: probe.hdr_source_metadata,
             assumed_from: None,
         })
     }
@@ -1277,6 +1283,7 @@ pub struct CertifiedProbe {
     pub kind: MediaKind,
     pub resolution: Option<(u32, u32)>,
     pub color_description: ColorDescription,
+    pub hdr_source_metadata: Vec<HdrMetadataRecord>,
 }
 
 /// The format context reads through `avio`'s context and cursor, so it must
@@ -2234,6 +2241,9 @@ impl TestHooks {
         }
     }
 }
+
+#[cfg(test)]
+mod hdr_metadata_tests;
 
 #[cfg(test)]
 mod tests {

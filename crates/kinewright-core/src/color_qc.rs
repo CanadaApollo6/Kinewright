@@ -26,6 +26,7 @@
 //! every angle is centidegrees, every `Y'CbCr` excursion is hundredths of a
 //! delivery code, and PSNR is hundredths of a dB. No CC6 API returns a float.
 
+pub mod hdr;
 pub mod nodes;
 
 use schemars::JsonSchema;
@@ -635,6 +636,10 @@ pub struct ColorQcException {
 /// one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "The report serializes independent flags for resolution, completeness, verdict and scope"
+)]
 pub struct ColorQcReport {
     /// Always [`crate::WORKING_PROOF_STAGE`].
     pub stage: String,
@@ -666,6 +671,13 @@ pub struct ColorQcReport {
     pub skin: Option<SkinDiagnostics>,
     pub tags: Option<DeliveryTagCheck>,
     pub nodes: Option<ColorQcNodeContributions>,
+    /// HDR inputs decoded for this SDR baseline, before compositing or cropping.
+    /// Each row counts its entire source raster, independently of the QC region.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_transforms: Vec<crate::InputTransformReport>,
+    /// Additional distinct HDR source frames were read during the proof.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub input_transforms_truncated: bool,
     pub exceptions: Vec<ColorQcException>,
     /// No `Error`-severity exception. Warnings do not clear it: a blown
     /// highlight is frequently a deliberate creative choice, while a mis-tagged
@@ -912,7 +924,8 @@ pub fn measure_color_qc(
     }
 
     let bits = request.delivery_bit_depth.bits();
-    let measure_skin = request.checks.contains(&ColorQcCheck::Skin);
+    let skin_requested = request.checks.contains(&ColorQcCheck::Skin);
+    let measure_skin = skin_requested && proof.metadata.encoding == crate::WORKING_PROOF_ENCODING;
     let skin_capacity = if measure_skin {
         let area = u64::from(pixel_roi.width).saturating_mul(u64::from(pixel_roi.height));
         let bound = request.matte_region.as_ref().map_or(area, |scope| {
@@ -991,12 +1004,26 @@ pub fn measure_color_qc(
         skin,
         tags,
         nodes: None,
+        input_transforms: Vec::new(),
+        input_transforms_truncated: false,
         exceptions: Vec::new(),
         technical_pass: true,
         evidence_only: true,
         provenance: ColorQcProvenance::default(),
     };
     report.exceptions = report_exceptions(&report);
+    if skin_requested && !measure_skin {
+        report.exceptions.push(ColorQcException {
+            code: "skin_sdr_only".to_owned(),
+            severity: QaSeverity::Info,
+            message: "Skin diagnostics require SDR Rec.709 working colour.".to_owned(),
+            field: Some("encoding".to_owned()),
+            observed: Some(proof.metadata.encoding.clone()),
+            allowed: Some(crate::WORKING_PROOF_ENCODING.to_owned()),
+            clip: None,
+            effect: None,
+        });
+    }
     finish(&mut report);
     Ok(report)
 }

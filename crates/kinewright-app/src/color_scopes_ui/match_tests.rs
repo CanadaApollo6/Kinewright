@@ -464,3 +464,5 @@ fn match_cannot_use_measurements_from_a_temporary_replacement() {
         );
     }
 }
+
+mod hdr;

@@ -1253,6 +1253,7 @@ mod tests {
                 byte_len: Some(100),
             },
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         });
         // Final geometry after A backs its end from 190 to 188, then B removes

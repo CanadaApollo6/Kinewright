@@ -172,6 +172,7 @@ fn document_with_one_clip() -> Document {
             resolution: None,
             source_fingerprint: MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         },
     }
@@ -1285,6 +1286,7 @@ fn gap_corpus_assets() -> Vec<MediaAsset> {
         resolution: None,
         source_fingerprint: MediaSourceFingerprint::default(),
         color_description: kinewright_core::ColorDescription::default(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     };
     let video = MediaAsset {
@@ -1298,6 +1300,7 @@ fn gap_corpus_assets() -> Vec<MediaAsset> {
         resolution: Some((1_920, 1_080)),
         source_fingerprint: MediaSourceFingerprint::default(),
         color_description: kinewright_core::ColorDescription::default(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     };
     vec![audio, video]
@@ -1759,6 +1762,7 @@ fn au5_a_fill_built_from_the_inverse_has_the_gaps_exact_duration() {
             resolution: None,
             source_fingerprint: MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         },
     }

@@ -129,11 +129,9 @@ impl BranchError {
         revision: TimelineRevision,
     ) -> IncidentObservation {
         let evidence = match self {
-            Self::InvalidBase(error) => IncidentEvidence::OpError {
-                family: error.incident_family(),
-                op_number: None,
-                message: error.to_string(),
-            },
+            Self::InvalidBase(error) => {
+                return IncidentObservation::from_op_error(error, subject, revision);
+            }
             Self::CoreDisconnected(_)
             | Self::UnexpectedResponse
             | Self::Actor(_)
@@ -721,6 +719,7 @@ mod tests {
             resolution: Some((1920, 1080)),
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         }
     }

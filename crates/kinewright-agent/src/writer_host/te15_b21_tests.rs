@@ -72,6 +72,7 @@ mod tests {
                 size: 2,
                 byte_len: LUT.len() as u64,
                 domain_min_millionths: [0; 3],
+                authored_space: kinewright_core::WorkingSpace::Sdr709,
                 domain_max_millionths: [1_000_000; 3],
                 source: kinewright_core::LutAssetSource::Imported {
                     source_path: "owned-fixture.cube".into(),

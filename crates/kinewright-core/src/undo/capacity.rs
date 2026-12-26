@@ -94,7 +94,14 @@ inline!(
     MediaKind,
     TrackKind,
     ColorDescription,
-    ColorContext,
+    crate::ColorPipelineState,
+    crate::WorkingSpace,
+    crate::WorkingReference,
+    crate::DeliveryLane,
+    crate::SourceInterpretation,
+    crate::OutputTarget,
+    crate::HdrMetadataScope,
+    crate::HdrMetadataKind,
     BlendMode,
     crate::TrackMatte,
     crate::FrameSampling,
@@ -293,6 +300,25 @@ impl Preserve for RemoteLocator {
         Self::new(self.0.copied(layout))
     }
 }
+use crate::{ColorManagement, HdrMetadataRecord};
+fields!(ColorContext {
+    pipeline_state,
+    working,
+    monitoring,
+    delivery,
+    management
+});
+fields!(ColorManagement {
+    working_reference,
+    sources,
+    outputs,
+    preview
+});
+fields!(HdrMetadataRecord {
+    scope,
+    kind,
+    fields
+});
 fields!(MediaAsset {
     id,
     path,
@@ -304,6 +330,7 @@ fields!(MediaAsset {
     resolution,
     source_fingerprint,
     color_description,
+    hdr_source_metadata,
     assumed_from
 });
 fields!(RelinkCandidate {
@@ -419,6 +446,7 @@ fields!(LutAsset {
     byte_len,
     domain_min_millionths,
     domain_max_millionths,
+    authored_space,
     source
 });
 fields!(Document {

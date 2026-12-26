@@ -128,6 +128,369 @@ async fn compact_runtime_applies_a_plan_and_rejects_direct_internal_tools() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn cc8_proof_follows_the_locked_input_and_labels_the_preview() {
+    use kinewright_core::{
+        ColorContext, ColorPrimaries, ColorTransfer, ColorWhitePoint, Insertion, IntentId,
+        SourceInterpretation, VersionedIntent,
+    };
+    let file = proof_hlg_source();
+    let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
+    let asset = media.probe(file.path()).unwrap();
+    assert_eq!(asset.color_description.transfer, ColorTransfer::AribStdB67);
+    let mut doc = single_clip_document(asset);
+    doc.color_context = ColorContext::hdr_rec2020();
+    doc.color_context.management.preview.target_peak_nits = Some(120);
+    let mut hashes = Vec::new();
+    let mut measurements = Vec::new();
+    for (locked, clipped) in [(false, false), (true, false), (false, false), (false, true)] {
+        if clipped {
+            let hard_clip = VersionedIntent::new(IntentId::HardClipInspect);
+            doc.color_context.management.preview.tone_intent = hard_clip;
+            doc.color_context.management.preview.gamut_intent = hard_clip;
+        }
+        if locked {
+            doc.color_context.management.sources.insert(
+                doc.media_pool[0].id,
+                SourceInterpretation::Explicit {
+                    transfer: ColorTransfer::Smpte2084,
+                    primaries: ColorPrimaries::Bt2020,
+                    white: ColorWhitePoint::D65,
+                    ref_white_nits: 203,
+                    ref_peak_nits: 2000,
+                    gamma_rule_version: 1,
+                    insertion: Insertion::default(),
+                    input_intent: VersionedIntent::new(IntentId::DisplayToScene),
+                },
+            );
+        } else {
+            doc.color_context.management.sources.clear();
+        }
+        doc.validate().unwrap();
+        let server = McpServer::start(
+            Core::for_test(doc.clone()).unwrap(),
+            media.clone(),
+            media.clone(),
+        )
+        .unwrap();
+        let client =
+            ().serve(StreamableHttpClientTransport::from_uri(server.endpoint()))
+                .await
+                .unwrap();
+        let proof = invoke_capability(
+            &client,
+            "render_color_proof",
+            json!({
+                "expected_revision":0,"timecode":3,"clip_id":1,
+                "parameters":{"exposure_milli_stops":1000}
+            }),
+        )
+        .await;
+        let manifest = proof.structured_content.as_ref().unwrap();
+        assert_eq!(proof.is_error, Some(false), "{manifest}");
+        let title = &proof.content[0].as_text().unwrap().text;
+        let expected = if clipped {
+            "SDR preview · 120 nits · Hard clip · Clip gamut"
+        } else {
+            "SDR preview · 120 nits · EETF · Compress gamut"
+        };
+        assert!(title.contains(expected), "{title}");
+        let fingerprint = hdr_proof_hashes(manifest, locked);
+        hashes.push(
+            ["before_rgba8_pixels_sha256", "after_rgba8_pixels_sha256"]
+                .map(|name| fingerprint[name].as_str().unwrap().to_owned()),
+        );
+        let qc = invoke_capability(
+            &client,
+            "get_color_qc",
+            json!({"timecode":3,"delivery_lane":"youtube_hlg"}),
+        )
+        .await;
+        assert_eq!(qc.is_error, Some(false), "{qc:?}");
+        let light = qc.structured_content.unwrap()["report"]["light_estimate"].clone();
+        assert_eq!(light["pixel_count"], 128 * 72);
+        measurements.push(light);
+        client.cancel().await.unwrap();
+        server.shutdown();
+    }
+    for (position, image) in ["before", "after"].iter().enumerate() {
+        assert_ne!(hashes[0][position], hashes[1][position], "lock {image}");
+        assert_eq!(hashes[0][position], hashes[2][position], "restored {image}");
+        assert_ne!(hashes[0][position], hashes[3][position], "preview {image}");
+    }
+    assert_ne!(measurements[0], measurements[1]);
+    assert_eq!(measurements[0], measurements[2]);
+    assert_eq!(measurements[0], measurements[3]);
+}
+
+fn proof_hlg_source() -> GeneratedMedia {
+    GeneratedMedia::ffmpeg(
+        "proof-hlg",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=128x72:rate=24",
+            "-frames:v",
+            "8",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p10le",
+            "-profile:v",
+            "high10",
+            "-vf",
+            "setparams=range=limited:color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc",
+            "-x264-params",
+            "colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc",
+            "-color_primaries",
+            "bt2020",
+            "-color_trc",
+            "arib-std-b67",
+            "-colorspace",
+            "bt2020nc",
+            "-color_range",
+            "tv",
+        ],
+        "mp4",
+    )
+}
+
+fn hdr_proof_hashes(manifest: &serde_json::Value, locked: bool) -> &serde_json::Value {
+    let profile = if locked { "pq_rec2020" } else { "hlg_rec2020" };
+    assert_eq!(manifest["source_profile"], profile);
+    assert_eq!(
+        manifest["ordered_stage_names"][3],
+        "primaries_white_point_to_working_bt2020"
+    );
+    assert_eq!(
+        manifest["source"]["raw_description"]["transfer"],
+        "arib_std_b67"
+    );
+    assert_eq!(manifest["source"]["interpretation"]["locked"], locked);
+    assert_eq!(
+        manifest["source"]["interpretation"]["reference_mismatch"],
+        locked
+    );
+    assert_eq!(
+        manifest["active_rendered_layers"][0]["source"]["status"]["supported_profile"],
+        profile
+    );
+    assert_eq!(
+        manifest["active_rendered_sources"][0]["source"]["interpretation"],
+        manifest["source"]["interpretation"]
+    );
+    assert_eq!(
+        manifest["color_context"]["working_reference"]["space"],
+        "hdr2020"
+    );
+    assert_eq!(manifest["color_context"]["preview"]["lane"], "preview_sdr");
+    assert_eq!(
+        manifest["color_context"]["preview"]["target_peak_nits"],
+        120
+    );
+    assert_eq!(manifest["decoded_delivery"], false);
+    assert_eq!(manifest["formats"]["output"]["raster"], json!([128, 72]));
+    let fingerprint = &manifest["hashes"];
+    assert_ne!(
+        fingerprint["before_rgba8_pixels_sha256"],
+        fingerprint["after_rgba8_pixels_sha256"]
+    );
+    assert_eq!(
+        manifest["active_rendered_layers"][0]["source"]["interpretation"],
+        manifest["source"]["interpretation"]
+    );
+    fingerprint
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cc8_invalid_colour_plan_returns_typed_recovery_over_mcp() {
+    let original = Document {
+        color_context: kinewright_core::ColorContext::hdr_rec2020(),
+        ..Document::default()
+    };
+    let core = Core::for_test(original.clone()).unwrap();
+    let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
+    let server = McpServer::start(core.clone(), media.clone(), media).unwrap();
+    let client =
+        ().serve(StreamableHttpClientTransport::from_uri(server.endpoint()))
+            .await
+            .unwrap();
+
+    let mut invalid = original.color_context.clone();
+    invalid.management.working_reference.peak_nits = 399;
+    let invalid = json!(invalid);
+    assert!(serde_json::from_value::<kinewright_core::ColorContext>(invalid.clone()).is_err());
+    let mut saved = json!(original);
+    saved["color_context"] = invalid.clone();
+    assert!(serde_json::from_value::<Document>(saved).is_err());
+    let tagged = json!({"SetColorContext":{"color_context":invalid}});
+    assert!(serde_json::from_value::<Operation>(tagged.clone()).is_err());
+    let mut malformed = tagged.clone();
+    malformed["SetColorContext"]["color_context"]["extra"] = json!(true);
+    let malformed = prepare_plan(&client, 0, json!([malformed])).await;
+    assert_eq!(malformed.is_error, Some(true));
+    assert!(
+        malformed.content[0]
+            .as_text()
+            .unwrap()
+            .text
+            .contains("unknown field")
+    );
+    let rejected = prepare_plan(
+        &client,
+        0,
+        json!([{"op":"set_color_context", "color_context": invalid}]),
+    )
+    .await;
+    assert_eq!(rejected.is_error, Some(true));
+    let body = rejected
+        .structured_content
+        .as_ref()
+        .unwrap_or_else(|| panic!("{rejected:?}"));
+    assert_eq!(body["code"], "color_context_invalid");
+    assert_eq!(body["field"], "peak_nits");
+    assert_eq!(body["observed"], "399");
+    assert_eq!(body["allowed"], "400..=10000");
+    assert_eq!(body["op_number"], 1);
+    assert!(body.get("plan_id").is_none());
+    let tagged = json!([tagged]);
+    let stale = prepare_plan(&client, 1, tagged.clone()).await;
+    assert!(
+        stale.content[0]
+            .as_text()
+            .unwrap()
+            .text
+            .contains("revision conflict")
+    );
+    let tagged = prepare_plan(&client, 0, tagged).await;
+    assert_eq!(tagged.structured_content.as_ref(), Some(body));
+    assert_eq!(query_document(&core), original);
+
+    let reset = &body["recoveries"][0]["kind"]["operation"];
+    let prepared = prepare_plan(&client, 0, json!([reset])).await;
+    assert_eq!(prepared.is_error, Some(false), "{prepared:?}");
+    let committed = client
+        .call_tool(commit_request(0, &prepared))
+        .await
+        .unwrap();
+    assert_eq!(committed.is_error, Some(false));
+    assert_eq!(
+        query_document(&core).color_context,
+        kinewright_core::ColorContext::sdr_rec709()
+    );
+    client.cancel().await.unwrap();
+    server.shutdown();
+}
+
+fn cc8_qualifier(domain: i64) -> Operation {
+    Operation::AddEffect {
+        clip: ClipId(1),
+        effect: Effect {
+            id: EffectId(3),
+            name: "primary_correction".into(),
+            enabled: true,
+            enabled_curve: None,
+            parameters: [
+                ("matte_enabled", 1),
+                ("matte_qualifier_enabled", 1),
+                ("matte_domain_token", domain),
+            ]
+            .map(|(name, value)| (name.to_owned(), ParamValue::Integer(value)))
+            .into(),
+            keyframes: std::collections::BTreeMap::default(),
+        },
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cc8_refused_skin_add_does_not_target_a_rolled_back_effect() {
+    let mut original = edit_plan_document();
+    original.color_context = kinewright_core::ColorContext::hdr_rec2020();
+    let core = Core::for_test(original.clone()).unwrap();
+    let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
+    let server = McpServer::start(core.clone(), media.clone(), media).unwrap();
+    let client =
+        ().serve(StreamableHttpClientTransport::from_uri(server.endpoint()))
+            .await
+            .unwrap();
+
+    let rejected = prepare_plan(&client, 0, json!([cc8_qualifier(1)])).await;
+    assert_eq!(rejected.is_error, Some(true));
+    let body = rejected
+        .structured_content
+        .as_ref()
+        .unwrap_or_else(|| panic!("{rejected:?}"));
+    assert_eq!(body["code"], "color_node_domain_unsupported");
+    assert_eq!(body["clip"], 1);
+    assert_eq!(body["effect"], 3);
+    assert_eq!(query_document(&core), original);
+    assert_eq!(body["recoveries"].as_array().unwrap().len(), 1, "{body}");
+    assert!(body["recoveries"][0]["kind"]["explain"].is_string());
+
+    let corrected = cc8_qualifier(0);
+    mo3_commit(&client, 0, json!([corrected])).await;
+    corrected.apply(&mut original).unwrap();
+    assert_eq!(query_document(&core), original);
+    client.cancel().await.unwrap();
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cc8_disable_targets_the_shot_that_owns_the_qualifier() {
+    let mut original = edit_plan_document();
+    cc8_qualifier(1).apply(&mut original).unwrap();
+    for id in [7, 8] {
+        Operation::MakeComposite {
+            composite: kinewright_core::CompositeId(id),
+            name: format!("Shot {id}"),
+            clips: vec![original.tracks[0].clips[0].id],
+        }
+        .apply(&mut original)
+        .unwrap();
+    }
+    let core = Core::for_test(original.clone()).unwrap();
+    let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
+    let server = McpServer::start(core.clone(), media.clone(), media).unwrap();
+    let client =
+        ().serve(StreamableHttpClientTransport::from_uri(server.endpoint()))
+            .await
+            .unwrap();
+    let hdr = Operation::SetColorContext {
+        color_context: kinewright_core::ColorContext::hdr_rec2020(),
+    };
+    let rejected = prepare_plan(&client, 0, json!([hdr])).await;
+    assert_eq!(rejected.is_error, Some(true));
+    let body = rejected
+        .structured_content
+        .as_ref()
+        .unwrap_or_else(|| panic!("{rejected:?}"));
+    assert_eq!(body["code"], "color_node_domain_unsupported");
+    assert_eq!(query_document(&core), original);
+    let disable = &body["recoveries"][0]["kind"]["operation"];
+    mo3_commit(&client, 0, json!([disable, hdr])).await;
+    let recovered = query_document(&core);
+    assert_eq!(
+        recovered.color_context,
+        kinewright_core::ColorContext::hdr_rec2020()
+    );
+    assert_eq!(
+        recovered
+            .every_clip()
+            .find(|c| c.id == ClipId(1))
+            .unwrap()
+            .effects[0]
+            .static_integer_parameter("matte_qualifier_enabled"),
+        Some(0)
+    );
+    core.request(Command::Undo).unwrap();
+    assert_eq!(query_document(&core), original);
+    core.request(Command::Redo).unwrap();
+    assert_eq!(query_document(&core), recovered);
+    client.cancel().await.unwrap();
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn edit_plans_cross_the_real_mcp_server_atomically_with_one_confirmation() {
     let original = edit_plan_document();
     let core = Core::for_test(original.clone()).unwrap();
@@ -2152,6 +2515,7 @@ fn edit_plan_document() -> Document {
         resolution: Some((320, 180)),
         source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
         color_description: kinewright_core::ColorDescription::default(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     };
     Document {
@@ -2886,7 +3250,7 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
             registry_metrics.input_schema_bytes,
             registry_metrics.description_bytes
         ),
-        (186, 592_208, 396_436, 165_126),
+        (186, 588_081, 405_179, 152_256),
         "registry={registry_metrics:?}"
     );
 
@@ -10845,7 +11209,7 @@ async fn mo2_the_served_quad_does_not_move_for_the_twenty_third_measurement() {
             registry_metrics.input_schema_bytes,
             registry_metrics.description_bytes
         ),
-        (186, 592_208, 396_436, 165_126),
+        (186, 588_081, 405_179, 152_256),
         "registry={registry_metrics:?}"
     );
     let state = registry

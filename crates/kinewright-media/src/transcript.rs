@@ -1494,6 +1494,7 @@ mod tests {
                 resolution: None,
                 source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
                 color_description: kinewright_core::ColorDescription::default(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             },
             model: default_model(),
@@ -2053,6 +2054,7 @@ mod tests {
             resolution: Some((320, 180)),
             source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let clip_duration = kinewright_core::map_source_range_to_project(
@@ -2169,6 +2171,7 @@ mod measurement_tests {
                 byte_len: Some(std::fs::metadata(audio.path()).unwrap().len()),
             },
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         (audio, asset)

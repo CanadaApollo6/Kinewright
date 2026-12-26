@@ -42,6 +42,7 @@ fn with_footage() -> Document {
         resolution: Some((1_920, 1_080)),
         source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
         color_description: kinewright_core::ColorDescription::default(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     }];
     document.validate().expect("the fixture is a legal project");

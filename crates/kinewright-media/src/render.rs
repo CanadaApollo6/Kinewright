@@ -9,11 +9,13 @@ use std::{
 };
 
 use kinewright_core::{
-    AssetId, BlendMode, ClipId, ColorBitDepth, ColorDescription, ColorMatrix, ColorPrimaries,
-    ColorProvenance, ColorRange, ColorSourceProfileAssumption, ColorTransfer, ColorWhitePoint,
-    Document, Effect, EffectId, EffectUniform, FrameTexture, LinearRgbaImage, MatteChannel,
-    MatteProofError, MediaError, MediaSourceFingerprint, Rational, ShapeKind, SourceColorRefusal,
-    TimeCode, Title, TrackId, classify_source_with_assumption, effect_descriptor,
+    AssetId, BlendMode, ClipId, ColorBitDepth, ColorDescription, ColorManagement, ColorMatrix,
+    ColorPrimaries, ColorProvenance, ColorRange, ColorSourceProfileAssumption, ColorTransfer,
+    ColorWhitePoint, DeliveryLane, Document, Effect, EffectId, EffectUniform, FrameTexture,
+    InputTransformReport, LinearRgbaImage, MatteChannel, MatteProofError, MediaError,
+    MediaSourceFingerprint, Rational, ShapeKind, SourceColorRefusal, SourceInterpretation,
+    TimeCode, Title, TrackId, WorkingReference, WorkingSpace, classify_source_with_assumption,
+    effect_descriptor,
 };
 
 use crate::{
@@ -24,7 +26,7 @@ use crate::{
         LayerMode, LayerRole, MatteRenderTarget, MatteSource, MonitorPurpose, ResidencyKey,
         ResidentContent,
     },
-    decode::VideoDecoder,
+    decode::{ResolvedInput, SourceFrame, VideoDecoder},
     derived_cache::CacheStats,
     frame::WorkingFrame,
     lut_store::LutLibrary,
@@ -131,6 +133,9 @@ impl CompositorInput for DecodedLayer {
     const FORMAT: wgpu::TextureFormat = WorkingFrame::FORMAT;
     const BYTES_PER_PIXEL: u32 = WorkingFrame::BYTES_PER_PIXEL;
     const LINEAR: bool = true;
+    fn proof_clip(&self) -> Option<ClipId> {
+        Some(self.clip)
+    }
     fn width(&self) -> u32 {
         self.shot
             .as_ref()
@@ -221,6 +226,7 @@ pub(crate) struct VideoSourceKey {
     /// fields, including confidence/provenance, so a same-id colour override
     /// always opens a decoder with the new interpretation.
     description: ColorDescriptionKey,
+    transform: InputSettings,
     assumption: Option<ColorSourceProfileAssumption>,
     fps: Rational,
     max_width: Option<u32>,
@@ -300,6 +306,7 @@ impl VideoSourceKey {
             path: path.to_path_buf(),
             fingerprint: fingerprint.into(),
             description: description.into(),
+            transform: InputSettings::default(),
             assumption,
             fps,
             max_width,
@@ -308,14 +315,28 @@ impl VideoSourceKey {
 }
 
 /// Generated content cached in working space: titles and (MO2 R3) solids,
-/// both through `WorkingFrame::from_display_frame`.
+/// both through `WorkingFrame::from_display_with_reference`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Generated {
     Title(Title),
     Solid([u8; 3]),
 }
 
-pub(crate) type TitleCacheKey = (ClipId, (u32, u32), Generated);
+pub(crate) type TitleCacheKey = (ClipId, (u32, u32), Generated, WorkingReference);
+
+fn generated_key(
+    document: &Document,
+    clip: ClipId,
+    resolution: (u32, u32),
+    content: Generated,
+) -> TitleCacheKey {
+    (
+        clip,
+        resolution,
+        content,
+        document.color_context.management.working_reference,
+    )
+}
 
 /// PF1 S2b-1: the readers' frames for one render, by (source, time).
 pub(crate) type SuppliedFrames = HashMap<(VideoSourceKey, i64), Result<WorkingFrame, MediaError>>;
@@ -329,7 +350,16 @@ enum Video<'a> {
     Supplied(&'a SuppliedFrames),
 }
 
+/// All project inputs to source resolution. Even an unsupported off-screen
+/// asset needs a stable key so reader retirement never opens a decoder.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+struct InputSettings {
+    working: WorkingReference,
+    interpretation: SourceInterpretation,
+}
+
 fn source_key(
+    management: &ColorManagement,
     asset: &kinewright_core::MediaAsset,
     scale: RenderScale,
     inputs: Option<&crate::owned_io::PlaybackInputs>,
@@ -339,7 +369,7 @@ fn source_key(
     let assumption = d65_assumption(description);
     let (fingerprint, max_width) = (&asset.source_fingerprint, scale.max_width());
     let fps = asset.fps;
-    VideoSourceKey::new(
+    let mut key = VideoSourceKey::new(
         asset.id,
         &asset.path,
         fingerprint,
@@ -348,36 +378,63 @@ fn source_key(
         assumption,
         max_width,
     )
-    .with_authority(inputs, legacy)
+    .with_authority(inputs, legacy);
+    key.transform = InputSettings {
+        working: management.working_reference,
+        interpretation: management
+            .sources
+            .get(&asset.id)
+            .cloned()
+            .unwrap_or_default(),
+    };
+    key
 }
 
 fn no_frame(asset: AssetId, at: TimeCode) -> MediaError {
     MediaError::Backend(format!("no video frame decoded for asset {asset} at {at}"))
 }
 
-/// A managed source decoder with `threads` frame threads, its errors
-/// wrapped with the asset (IN1: the wrap's one production caller).
+fn managed_result<T>(
+    result: Result<T, MediaError>,
+    asset: AssetId,
+    path: &Path,
+    description: &ColorDescription,
+    assumption: Option<ColorSourceProfileAssumption>,
+) -> Result<T, MediaError> {
+    result.map_err(|error| {
+        contextual_managed_decode_error(asset, path, description, assumption, error)
+    })
+}
+
+/// Bind the same asset to failures during resolution and the decoder open.
+pub(crate) fn resolve_input(
+    management: &ColorManagement,
+    asset: &kinewright_core::MediaAsset,
+) -> Result<ResolvedInput, MediaError> {
+    managed_result(
+        ResolvedInput::new(management, asset),
+        asset.id,
+        &asset.path,
+        &asset.color_description,
+        d65_assumption(&asset.color_description),
+    )
+}
+
 fn open_managed(
     asset: AssetId,
     path: &Path,
     fps: Rational,
     max_width: Option<u32>,
-    description: &ColorDescription,
+    input: &ResolvedInput,
     (threads, stop): (usize, Option<&Arc<AtomicBool>>),
 ) -> Result<VideoDecoder, MediaError> {
-    let assumption = d65_assumption(description);
-    let opened = VideoDecoder::open_managed_threads(
+    managed_result(
+        VideoDecoder::open_resolved_threads(path, fps, max_width, input, threads, stop),
+        asset,
         path,
-        fps,
-        max_width,
-        description,
-        assumption,
-        threads,
-        stop,
-    );
-    opened.map_err(|error| {
-        contextual_managed_decode_error(asset, path, description, assumption, error)
-    })
+        &input.description,
+        input.assumption,
+    )
 }
 
 /// PF1 S2b-1: what a reader opens: today's managed decoder for one source.
@@ -388,7 +445,7 @@ pub(crate) struct SourceSpec {
     certified: Option<crate::owned_io::CertifiedSource>,
     legacy_media: Option<kinewright_core::LegacyMediaGrant>,
     fps: Rational,
-    description: ColorDescription,
+    input: ResolvedInput,
     max_width: Option<u32>,
     /// Working bytes of one frame (S1d's f).
     pub(crate) frame_bytes: usize,
@@ -439,14 +496,13 @@ impl SourceSpec {
         threads: usize,
         stop: Option<&Arc<AtomicBool>>,
     ) -> Result<VideoDecoder, MediaError> {
-        let (path, description) = (&self.path, &self.description);
+        let path = &self.path;
         if let Some(source) = &self.certified {
-            return VideoDecoder::open_certified(
+            return VideoDecoder::open_resolved_certified(
                 path,
                 self.fps,
                 self.max_width,
-                description,
-                d65_assumption(description),
+                &self.input,
                 source,
                 stop,
             );
@@ -461,7 +517,7 @@ impl SourceSpec {
             path,
             self.fps,
             self.max_width,
-            description,
+            &self.input,
             (threads, stop),
         )
     }
@@ -578,7 +634,15 @@ pub(crate) fn document_source_keys(
     legacy: Option<&kinewright_core::LegacyMediaGrant>,
 ) -> HashSet<VideoSourceKey> {
     (document.media_pool.iter())
-        .map(|asset| source_key(asset, scale, inputs, legacy))
+        .map(|asset| {
+            source_key(
+                &document.color_context.management,
+                asset,
+                scale,
+                inputs,
+                legacy,
+            )
+        })
         .collect()
 }
 
@@ -659,7 +723,7 @@ pub(crate) fn reader_demand_with_inputs(
                     let content = Generated::Title(layer.title.clone().settled(resolution));
                     demand
                         .generated_keys
-                        .push((layer.clip, resolution, content));
+                        .push(generated_key(document, layer.clip, resolution, content));
                     generated = generated.saturating_add(working_bytes(resolution));
                     continue;
                 }
@@ -667,7 +731,7 @@ pub(crate) fn reader_demand_with_inputs(
                     let content = Generated::Solid([layer.color.r, layer.color.g, layer.color.b]);
                     demand
                         .generated_keys
-                        .push((layer.clip, resolution, content));
+                        .push(generated_key(document, layer.clip, resolution, content));
                     generated = generated.saturating_add(working_bytes(resolution));
                     continue;
                 }
@@ -676,19 +740,33 @@ pub(crate) fn reader_demand_with_inputs(
             let Some(asset) = document.asset(video.source.asset) else {
                 continue;
             };
-            let key = source_key(asset, scale, inputs, legacy_media);
+            let key = source_key(
+                &document.color_context.management,
+                asset,
+                scale,
+                inputs,
+                legacy_media,
+            );
             let max_width = key.max_width;
             if unmeasured.contains(&key) {
                 continue;
             }
             if !demand.sources.contains_key(&key) {
+                let input = match resolve_input(&document.color_context.management, asset) {
+                    Ok(input) => input,
+                    Err(_) if frame != at.0 => {
+                        unmeasured.push(key);
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
                 let mut spec = SourceSpec {
                     asset: asset.id,
                     path: asset.path.clone(),
                     certified: inputs.map(|inputs| inputs.source(asset.id)).transpose()?,
                     legacy_media: legacy_media.cloned(),
                     fps: asset.fps,
-                    description: asset.color_description.clone(),
+                    input,
                     max_width,
                     frame_bytes: 0,
                     decoded_bytes: 0,
@@ -754,9 +832,13 @@ fn source_times(source: &TimelineSource) -> impl Iterator<Item = i64> + use<> {
     std::iter::once(source.source_at.0).chain(next)
 }
 
+/// One proof's actual reads, in stable source order. A frame requested by
+/// several layers counts once. A layer mixing two frames requests both.
+pub(crate) type InputReports = kinewright_core::InputTransformEvidence;
+
 struct VideoSource {
     decoder: VideoDecoder,
-    cache: FrameCache<WorkingFrame>,
+    cache: FrameCache<SourceFrame>,
     travel: backwards::Travel,
     /// Counts this open decoder in its engine's gauge while it lives.
     _counted: Option<DecoderHold>,
@@ -973,11 +1055,15 @@ impl FrameRenderer {
         self.legacy_media = grant;
     }
     pub(crate) fn new(gpu: GpuContext) -> Self {
+        Self::for_proof(gpu, None)
+    }
+
+    pub(crate) fn for_proof(gpu: GpuContext, domain_frame: Option<i64>) -> Self {
         Self {
             decoders: DECODER_GAUGE.with(|gauge| gauge.borrow().clone()),
             video_sources: HashMap::new(),
             source_order: VecDeque::new(),
-            compositor: Compositor::new(gpu),
+            compositor: Compositor::for_proof(gpu, domain_frame),
             title_rasterizer: crate::title::TitleRasterizer::new(),
             title_cache: HashMap::new(),
             title_order: VecDeque::new(),
@@ -1284,6 +1370,21 @@ impl FrameRenderer {
         let decoded_layers = self.decoded_layers(document, project_at, resolution, scale, video)?;
         let started = std::time::Instant::now();
         let layers = compositor_layers(&decoded_layers);
+        let management = &document.color_context.management;
+        let reference = management.working_reference;
+        if reference.space == WorkingSpace::Hdr2020 {
+            let frame = self
+                .compositor
+                .render_working_with_reference(
+                    resolution,
+                    &layers,
+                    Some(&self.lut_library),
+                    reference,
+                )
+                .and_then(|image| crate::managed_output::render_monitor(&image, management))
+                .map_err(attribute_layer(&decoded_layers, project_at))?;
+            return Ok((frame, started.elapsed()));
+        }
         self.compositor
             .render_monitor_for(
                 resolution,
@@ -1371,13 +1472,50 @@ impl FrameRenderer {
         Ok(StagedDeliveryLayers { layers })
     }
 
+    fn composite_delivery(
+        &self,
+        FrameTarget {
+            document,
+            resolution,
+            lane,
+            ..
+        }: FrameTarget<'_>,
+        layers: &[CompositorLayer<'_, DecodedLayer>],
+    ) -> Result<DeliveryFrame, MediaError> {
+        let management = &document.color_context.management;
+        let reference = management.working_reference;
+        if let Some(lane) = lane {
+            let image = self.compositor.render_working_with_reference(
+                resolution,
+                layers,
+                Some(&self.lut_library),
+                reference,
+            )?;
+            return crate::managed_output::render_delivery(&image, management, lane)
+                .map(|(frame, _)| frame);
+        }
+        if reference.space != WorkingSpace::Sdr709 {
+            return Err(MediaError::ColorContextInvalid {
+                field: "delivery",
+                observed: "no output lane".into(),
+                allowed: "SDR from HDR or YouTube HLG",
+                location: None,
+                reason: kinewright_core::ColorFailureKind::Settings,
+            });
+        }
+        self.compositor.render_delivery_with_luts(
+            resolution,
+            layers,
+            &document.color_context.delivery,
+            Some(&self.lut_library),
+        )
+    }
+
     /// Render a previously staged frame through the exact export delivery compositor,
     /// optionally excluding one overlay clip for the L14 without-overlay reference.
     pub(crate) fn render_staged_delivery(
         &mut self,
-        document: &Document,
-        project_at: TimeCode,
-        resolution: (u32, u32),
+        target: FrameTarget<'_>,
         staged: &StagedDeliveryLayers,
         excluded_clip: Option<ClipId>,
     ) -> Result<DeliveryFrame, MediaError> {
@@ -1387,15 +1525,7 @@ impl FrameRenderer {
             .filter(|(_, layer)| excluded_clip.is_none_or(|id| layer.clip != id))
             .map(|(_, layer)| layer)
             .collect();
-        let layers = compositor_layers_from_refs(&filtered);
-        self.compositor
-            .render_delivery_with_luts(
-                resolution,
-                &layers,
-                &document.color_context.delivery,
-                Some(&self.lut_library),
-            )
-            .map_err(|error| attribute_layer_refs(&filtered, project_at, error))
+        self.render_refs(target, &filtered)
     }
 
     /// Stage a single overlay clip from its most visible in-cue frame (`visibility_at`),
@@ -1416,10 +1546,10 @@ impl FrameRenderer {
             inputs.check_read_authority()?;
         }
         let _access = crate::locator::enter_retained(self.legacy_media.as_ref())?;
-        validate_managed_context(document)?;
         document
             .validate()
             .map_err(|error| MediaError::InvalidDocument(Box::new(error)))?;
+        validate_managed_context(document)?;
         let layer_specs = visual_layers_at(document, visibility_at)?;
         let Some(mut spec) = layer_specs
             .into_iter()
@@ -1445,6 +1575,7 @@ impl FrameRenderer {
             Video::Decode(strategy),
             &mut std::iter::repeat(0),
             1,
+            None,
         )?;
         Ok(Some(StagedClipLayer {
             track_order: clip_track_order(document, clip_id),
@@ -1456,9 +1587,7 @@ impl FrameRenderer {
     /// z-order (used for L14 outside-cue early/lingering overlay checks).
     pub(crate) fn render_staged_delivery_with_injected(
         &mut self,
-        document: &Document,
-        project_at: TimeCode,
-        resolution: (u32, u32),
+        target: FrameTarget<'_>,
         staged: &StagedDeliveryLayers,
         injected: &StagedClipLayer,
     ) -> Result<DeliveryFrame, MediaError> {
@@ -1476,15 +1605,7 @@ impl FrameRenderer {
         if !inserted {
             combined.push(&injected.layer);
         }
-        let layers = compositor_layers_from_refs(&combined);
-        self.compositor
-            .render_delivery_with_luts(
-                resolution,
-                &layers,
-                &document.color_context.delivery,
-                Some(&self.lut_library),
-            )
-            .map_err(|error| attribute_layer_refs(&combined, project_at, error))
+        self.render_refs(target, &combined)
     }
 
     /// Composite one project frame for the document's delivery target.
@@ -1513,13 +1634,7 @@ impl FrameRenderer {
             Video::Decode(strategy),
         )?;
         let layers = compositor_layers(&decoded_layers);
-        self.compositor
-            .render_delivery_with_luts(
-                resolution,
-                &layers,
-                &document.color_context.delivery,
-                Some(&self.lut_library),
-            )
+        self.composite_delivery(FrameTarget::sdr(document, project_at, resolution), &layers)
             .map_err(attribute_layer(&decoded_layers, project_at))
     }
 
@@ -1534,6 +1649,27 @@ impl FrameRenderer {
         dst: &mut [u8],
         dst_stride: usize,
     ) -> Result<(), MediaError> {
+        let lane = (document.color_context.management.working_reference.space
+            == WorkingSpace::Hdr2020)
+            .then_some(DeliveryLane::SdrFromHdr);
+        self.render_output_into(
+            document, project_at, resolution, scale, strategy, lane, dst, dst_stride,
+        )
+        .map(|_| ())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_output_into(
+        &mut self,
+        document: &Document,
+        project_at: TimeCode,
+        resolution: (u32, u32),
+        scale: RenderScale,
+        strategy: DecodeStrategy,
+        lane: Option<DeliveryLane>,
+        dst: &mut [u8],
+        dst_stride: usize,
+    ) -> Result<Option<crate::managed_output::FrameLight>, MediaError> {
         let decoded_layers = self.decoded_layers(
             document,
             project_at,
@@ -1542,6 +1678,34 @@ impl FrameRenderer {
             Video::Decode(strategy),
         )?;
         let layers = compositor_layers(&decoded_layers);
+        let management = &document.color_context.management;
+        let reference = management.working_reference;
+        if let Some(lane) = lane {
+            return self
+                .compositor
+                .render_working_with_reference(
+                    resolution,
+                    &layers,
+                    Some(&self.lut_library),
+                    reference,
+                )
+                .and_then(|image| {
+                    crate::managed_output::render_delivery_into(
+                        &image, management, lane, dst, dst_stride,
+                    )
+                })
+                .map(Some)
+                .map_err(attribute_layer(&decoded_layers, project_at));
+        }
+        if reference.space != WorkingSpace::Sdr709 {
+            return Err(MediaError::ColorContextInvalid {
+                field: "delivery",
+                observed: "no output lane".into(),
+                allowed: "SDR from HDR or YouTube HLG",
+                location: None,
+                reason: kinewright_core::ColorFailureKind::Settings,
+            });
+        }
         self.compositor
             .render_delivery_into_with_luts(
                 resolution,
@@ -1551,7 +1715,21 @@ impl FrameRenderer {
                 dst,
                 dst_stride,
             )
+            .map(|()| None)
             .map_err(attribute_layer(&decoded_layers, project_at))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn render_working(
+        &mut self,
+        document: &Document,
+        project_at: TimeCode,
+        resolution: (u32, u32),
+        scale: RenderScale,
+        strategy: DecodeStrategy,
+    ) -> Result<LinearRgbaImage, MediaError> {
+        self.render_working_report(document, project_at, resolution, scale, strategy, None)
+            .map(|(image, _)| image)
     }
 
     /// Composite one project frame's **scene-linear working surface** (CC6
@@ -1567,24 +1745,31 @@ impl FrameRenderer {
     ///
     /// Returns a media error when the colour context, decode, or GPU
     /// readback fails.
-    pub(crate) fn render_working(
+    pub(crate) fn render_working_report(
         &mut self,
         document: &Document,
         project_at: TimeCode,
         resolution: (u32, u32),
         scale: RenderScale,
         strategy: DecodeStrategy,
-    ) -> Result<LinearRgbaImage, MediaError> {
-        let decoded_layers = self.decoded_layers(
+        inputs: Option<&mut InputReports>,
+    ) -> Result<(LinearRgbaImage, Vec<kinewright_core::NodeDomainReport>), MediaError> {
+        let decoded_layers = self.decoded_layers_with_inputs(
             document,
             project_at,
             resolution,
             scale,
             Video::Decode(strategy),
+            inputs,
         )?;
         let layers = compositor_layers(&decoded_layers);
         self.compositor
-            .render_working_with_luts(resolution, &layers, Some(&self.lut_library))
+            .render_working_report(
+                resolution,
+                &layers,
+                Some(&self.lut_library),
+                document.color_context.management.working_reference,
+            )
             .map_err(attribute_layer(&decoded_layers, project_at))
     }
 
@@ -1632,7 +1817,7 @@ impl FrameRenderer {
         let layers = compositor_layers(&decoded_layers);
         let coverage = self
             .compositor
-            .render_matte(
+            .render_matte_with_reference(
                 resolution,
                 &layers,
                 Some(&self.lut_library),
@@ -1641,6 +1826,7 @@ impl FrameRenderer {
                     clip,
                     effect,
                 },
+                document.color_context.management.working_reference,
             )
             .map_err(attribute_layer(&decoded_layers, project_at))?;
         let (width, height) = resolution;
@@ -1653,10 +1839,6 @@ impl FrameRenderer {
 
     /// Decode and stage every visual layer for one project frame, in
     /// production z-order, before any output transform is selected.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "one render boundary checks authority before staging every visual layer"
-    )]
     fn decoded_layers(
         &mut self,
         document: &Document,
@@ -1665,16 +1847,28 @@ impl FrameRenderer {
         scale: RenderScale,
         video: Video<'_>,
     ) -> Result<Vec<DecodedLayer>, MediaError> {
+        self.decoded_layers_with_inputs(document, project_at, resolution, scale, video, None)
+    }
+
+    fn decoded_layers_with_inputs(
+        &mut self,
+        document: &Document,
+        project_at: TimeCode,
+        resolution: (u32, u32),
+        scale: RenderScale,
+        video: Video<'_>,
+        mut reports: Option<&mut InputReports>,
+    ) -> Result<Vec<DecodedLayer>, MediaError> {
         if let Some(inputs) = &self.inputs {
             inputs.check_read_authority()?;
         }
         let _access = crate::locator::enter_retained(self.legacy_media.as_ref())?;
-        validate_managed_context(document)?;
         // MO2 R8 (review-1 B1): every render root refuses an invalid
         // document defensively, disabled clips included, before resolving.
         document
             .validate()
             .map_err(|error| MediaError::InvalidDocument(Box::new(error)))?;
+        validate_managed_context(document)?;
         let layer_specs = visual_layers_at(document, project_at)?;
         if let Video::Decode(_) = video {
             self.set_demand(document, &layer_specs, resolution, scale);
@@ -1693,6 +1887,7 @@ impl FrameRenderer {
                 video,
                 &mut slots,
                 active_streams,
+                reports.as_deref_mut(),
             )?);
         }
         Ok(decoded_layers)
@@ -1727,6 +1922,7 @@ impl FrameRenderer {
                 continue;
             };
             let key = source_key(
+                &document.color_context.management,
                 asset,
                 scale,
                 self.inputs.as_deref(),
@@ -1784,6 +1980,7 @@ impl FrameRenderer {
         video: Video<'_>,
         slots: &mut impl Iterator<Item = u32>,
         active_streams: usize,
+        mut reports: Option<&mut InputReports>,
     ) -> Result<DecodedLayer, MediaError> {
         if let TimelineVisualLayer::Matted(TimelineMattedLayer { layer, matte }) = layer {
             let rasters = (authored, resolution);
@@ -1796,6 +1993,7 @@ impl FrameRenderer {
                     video,
                     slots,
                     active_streams,
+                    reports.as_deref_mut(),
                 )
             };
             let mut staged = stage(*layer)?;
@@ -1827,6 +2025,7 @@ impl FrameRenderer {
                     video,
                     slots,
                     active_streams,
+                    reports.as_deref_mut(),
                 )?);
             }
             return Ok(DecodedLayer {
@@ -1855,11 +2054,13 @@ impl FrameRenderer {
                     ))
                 })?;
                 let key = source_key(
+                    &document.color_context.management,
                     asset,
                     scale,
                     self.inputs.as_deref(),
                     self.legacy_media.as_ref(),
                 );
+                let input = resolve_input(&document.color_context.management, asset)?;
                 let next = (layer.source.next > 0)
                     .then(|| TimeCode(layer.source.source_at.0.saturating_add(1)));
                 if let Video::Decode(DecodeStrategy::Sequential) = video {
@@ -1877,10 +2078,11 @@ impl FrameRenderer {
                         layer.source.source_end,
                         scale,
                         strategy,
-                        &asset.source_fingerprint,
-                        &asset.color_description,
+                        &key,
+                        &input,
                         slot,
                         active_streams,
+                        reports.as_deref_mut(),
                     ),
                     Video::Supplied(frames) => (frames.get(&(key.clone(), at.0)))
                         .cloned()
@@ -1916,13 +2118,11 @@ impl FrameRenderer {
             }
             TimelineVisualLayer::Title(layer) => {
                 let content = Generated::Title(layer.title.settled(resolution));
+                let key = generated_key(document, layer.clip, resolution, content);
                 Ok(DecodedLayer {
-                    identity: Some((
-                        ResidentContent::Generated((layer.clip, resolution, content.clone())),
-                        TimeCode::ZERO,
-                    )),
+                    identity: Some((ResidentContent::Generated(key.clone()), TimeCode::ZERO)),
                     clip: layer.clip,
-                    frame: self.generated_frame(layer.clip, resolution, content)?,
+                    frame: self.generated_frame(key)?,
                     effects: layer.effects,
                     transition: layer.transition,
                     mode: pixels(layer.blend_mode),
@@ -1934,13 +2134,11 @@ impl FrameRenderer {
             }
             TimelineVisualLayer::Solid(layer) => {
                 let content = Generated::Solid([layer.color.r, layer.color.g, layer.color.b]);
+                let key = generated_key(document, layer.clip, resolution, content);
                 Ok(DecodedLayer {
-                    identity: Some((
-                        ResidentContent::Generated((layer.clip, resolution, content.clone())),
-                        TimeCode::ZERO,
-                    )),
+                    identity: Some((ResidentContent::Generated(key.clone()), TimeCode::ZERO)),
                     clip: layer.clip,
-                    frame: self.generated_frame(layer.clip, resolution, content)?,
+                    frame: self.generated_frame(key)?,
                     effects: layer.effects,
                     transition: layer.transition,
                     mode: pixels(layer.blend_mode),
@@ -1987,13 +2185,8 @@ impl FrameRenderer {
 
     /// A title raster or (MO2 R3) an opaque solid fill, converted to working
     /// space by the shared generated-content path and cached.
-    fn generated_frame(
-        &mut self,
-        clip: ClipId,
-        resolution: (u32, u32),
-        content: Generated,
-    ) -> Result<WorkingFrame, MediaError> {
-        let key = (clip, resolution, content);
+    fn generated_frame(&mut self, key: TitleCacheKey) -> Result<WorkingFrame, MediaError> {
+        let resolution = key.1;
         if let Some(used) = &mut self.used_titles {
             used.insert(key.clone());
         }
@@ -2009,7 +2202,7 @@ impl FrameRenderer {
                 rgba: Arc::new([*r, *g, *b, u8::MAX].repeat(rgba_bytes(resolution) / 4)),
             },
         };
-        let frame = WorkingFrame::from_display_frame(&display_frame)?;
+        let frame = WorkingFrame::from_display_with_reference(&display_frame, key.3)?;
         #[cfg(test)]
         {
             self.rasterized += 1;
@@ -2053,10 +2246,11 @@ impl FrameRenderer {
         source_end: TimeCode,
         scale: RenderScale,
         strategy: DecodeStrategy,
-        fingerprint: &MediaSourceFingerprint,
-        description: &ColorDescription,
+        key: &VideoSourceKey,
+        input: &ResolvedInput,
         slot: u32,
         active_streams: usize,
+        reports: Option<&mut InputReports>,
     ) -> Result<WorkingFrame, MediaError> {
         let _access = if self.inputs.is_none() {
             Some(crate::locator::LocatorAccess::enter(
@@ -2067,18 +2261,7 @@ impl FrameRenderer {
         } else {
             None
         };
-        let assumption = d65_assumption(description);
-        let key = VideoSourceKey::new(
-            asset,
-            path,
-            fingerprint,
-            fps,
-            description,
-            assumption,
-            scale.max_width(),
-        )
-        .with_authority(self.inputs.as_deref(), self.legacy_media.as_ref());
-        let effective_slot = if self.single_slot_sources.contains(&key) {
+        let effective_slot = if self.single_slot_sources.contains(key) {
             0
         } else {
             slot
@@ -2106,12 +2289,11 @@ impl FrameRenderer {
                         error
                     }
                 };
-                match VideoDecoder::open_certified(
+                match VideoDecoder::open_resolved_certified(
                     path,
                     fps,
                     scale.max_width(),
-                    description,
-                    d65_assumption(description),
+                    input,
                     &certified,
                     self.export_stop.as_ref(),
                 ) {
@@ -2134,12 +2316,11 @@ impl FrameRenderer {
                             && self.release_optional_slots() =>
                     {
                         Some(
-                            VideoDecoder::open_certified(
+                            VideoDecoder::open_resolved_certified(
                                 path,
                                 fps,
                                 scale.max_width(),
-                                description,
-                                d65_assumption(description),
+                                input,
                                 &certified,
                                 self.export_stop.as_ref(),
                             )
@@ -2158,7 +2339,7 @@ impl FrameRenderer {
                     path,
                     fps,
                     key.max_width,
-                    description,
+                    input,
                     (threads, None),
                 )?)
             };
@@ -2167,7 +2348,7 @@ impl FrameRenderer {
                 let demand = self
                     .preview
                     .as_ref()
-                    .and_then(|demand| demand.sources.get(&key));
+                    .and_then(|demand| demand.sources.get(key));
                 if let Some(points) = demand {
                     cache.set_demand(points);
                 }
@@ -2239,7 +2420,7 @@ impl FrameRenderer {
             }
         }
 
-        let frame = self
+        let SourceFrame { frame, counts } = self
             .video_sources
             .get_mut(&slot_key)
             .and_then(|source| {
@@ -2248,6 +2429,19 @@ impl FrameRenderer {
                     .frame_at_or_before_bounded(source_at, self.cache_budget)
             })
             .ok_or_else(|| no_frame(asset, source_at))?;
+        if let Some(reports) = reports
+            && input.converts_hdr_to_sdr()
+        {
+            reports.record(InputTransformReport {
+                asset,
+                source_frame: source_at,
+                decoded_pixels: u64::from(frame.width) * u64::from(frame.height),
+                below_black_channels: counts.below_black_channels,
+                clipped_channels: counts.clipped_channels,
+                compressed_pixels: counts.compressed_pixels,
+                clamped_luma_pixels: counts.clamped_luma_pixels,
+            });
+        }
         self.touch_source(slot_key);
         self.reserve_for(0, None);
         Ok(frame)
@@ -2273,6 +2467,7 @@ impl FrameRenderer {
                             continue;
                         };
                         let key = source_key(
+                            &document.color_context.management,
                             asset,
                             scale,
                             self.inputs.as_deref(),
@@ -2509,6 +2704,7 @@ pub(crate) fn contextual_managed_decode_error(
                 assumption,
             }))
         }
+        error @ MediaError::ColorContextInvalid { .. } => error,
         error => MediaError::Backend(format!(
             "managed decode for asset {asset} ({}) failed: {error} [{}, assumption={assumption:?}, description={description:?}]. Recovery: apply an explicit supported source-colour override, transcode to a supported integer format, or relink to compatible media.",
             path.display(),
@@ -2517,18 +2713,46 @@ pub(crate) fn contextual_managed_decode_error(
     }
 }
 
-fn validate_managed_context(document: &Document) -> Result<(), MediaError> {
-    if document.color_context.is_managed_sdr_compatible() {
+/// Check whether the renderer can use this project's working and output settings.
+///
+/// # Errors
+/// Returns the same colour refusal as a frame render for unsupported settings.
+pub fn validate_managed_context(document: &Document) -> Result<(), MediaError> {
+    let context = &document.color_context;
+    if context.is_managed_sdr_compatible() {
         return Ok(());
     }
-
-    Err(MediaError::Backend(format!(
-        "managed renderer cannot execute this project colour context: pipeline_state={:?}, working={:?}, monitoring={:?}, delivery={:?}; reset the project to Managed SDR v1 or choose an explicit compatible user override",
-        document.color_context.pipeline_state,
-        document.color_context.working,
-        document.color_context.monitoring,
-        document.color_context.delivery,
-    )))
+    let problem = |field, observed, allowed| MediaError::ColorContextInvalid {
+        field,
+        observed,
+        allowed,
+        location: None,
+        reason: kinewright_core::ColorFailureKind::Settings,
+    };
+    context.validate_management().map_err(|error| match error {
+        kinewright_core::OpError::InvalidColorManagement {
+            field,
+            observed,
+            allowed,
+            ..
+        } => problem(field, observed, allowed),
+        other => MediaError::Backend(other.to_string()),
+    })?;
+    if !context.monitoring_matches_managed_sdr() {
+        return Err(problem(
+            "monitoring",
+            format!("{:?}", context.monitoring),
+            "the Rec.709 monitor target",
+        ));
+    }
+    if !context.delivery_matches_managed_sdr() {
+        return Err(problem(
+            "delivery",
+            format!("{:?}", context.delivery),
+            "the Rec.709 delivery descriptor",
+        ));
+    }
+    Ok(())
 }
 
 /// Staged visual layers for a single frame, tagged with document track order for L14
@@ -2797,12 +3021,7 @@ fn working_bytes(resolution: (u32, u32)) -> usize {
 pub(crate) fn d65_assumption(
     description: &ColorDescription,
 ) -> Option<ColorSourceProfileAssumption> {
-    (matches!(description.primaries, ColorPrimaries::Bt709)
-        && matches!(
-            description.white_point,
-            kinewright_core::ColorWhitePoint::Unknown
-        ))
-    .then_some(ColorSourceProfileAssumption::D65)
+    kinewright_core::normative_d65_assumption(description)
 }
 
 fn prefetch_frames(frame_bytes: usize) -> i64 {
@@ -2840,6 +3059,100 @@ mod tests {
         lut_store::LutStore,
         test_support::{GeneratedMedia, TempDirectory, single_clip_document},
     };
+
+    mod cc8_integration;
+
+    #[test]
+    fn cc8_video_cache_includes_each_interpretation_input() {
+        use kinewright_core::{
+            ColorContext, Insertion, IntentId, SourceInterpretation, VersionedIntent,
+        };
+
+        let asset = MediaAsset {
+            id: AssetId(1),
+            path: "colour.mov".into(),
+            name: "colour".into(),
+            kind: kinewright_core::MediaKind::Video,
+            fps: Rational::new(30, 1).unwrap(),
+            duration: TimeCode(10),
+            color_description: pq_source(),
+            resolution: Some((320, 180)),
+            remote_locator: None,
+            source_fingerprint: MediaSourceFingerprint::unknown(),
+            assumed_from: None,
+            hdr_source_metadata: Vec::new(),
+        };
+        let mut doc = single_clip_document(asset);
+        let key = |doc: &Document| {
+            doc.validate().unwrap();
+            let mut keys = document_source_keys(doc, RenderScale::FullResolution, None, None);
+            assert_eq!(keys.len(), 1);
+            keys.drain().next().unwrap()
+        };
+        let sdr = key(&doc);
+        doc.color_context = ColorContext::hdr_rec2020();
+        let hdr = key(&doc);
+        assert_ne!(sdr, hdr, "project space");
+        doc.color_context
+            .management
+            .working_reference
+            .reference_white_nits = 160;
+        let white = key(&doc);
+        assert_ne!(hdr, white, "reference white");
+        doc.color_context.management.working_reference.peak_nits = 2000;
+        let peak = key(&doc);
+        assert_ne!(white, peak, "reference peak");
+        doc.color_context.management.sources.insert(
+            AssetId(1),
+            SourceInterpretation::Explicit {
+                transfer: ColorTransfer::AribStdB67,
+                primaries: ColorPrimaries::Bt2020,
+                white: ColorWhitePoint::D65,
+                ref_white_nits: 160,
+                ref_peak_nits: 2000,
+                gamma_rule_version: 1,
+                insertion: Insertion::AppearancePreserving,
+                input_intent: VersionedIntent::new(IntentId::None),
+            },
+        );
+        assert_ne!(
+            peak,
+            key(&doc),
+            "locked HLG interpretation of the same bytes"
+        );
+        doc.color_context.management.sources.clear();
+        assert_eq!(key(&doc), peak, "undo lock");
+        doc.color_context = ColorContext::sdr_rec709();
+        assert_eq!(key(&doc), sdr, "undo project space");
+        doc.color_context.management.preview.target_peak_nits = Some(1_000);
+        assert_eq!(key(&doc), sdr, "monitor-only change");
+    }
+
+    #[test]
+    fn cc8_generated_demand_drops_incompatible_rasters_and_reuses_undo() {
+        let mut doc = title_document(vec![]);
+        let keys = |doc: &Document| {
+            let demand = reader_demand(
+                doc,
+                TimeCode::ZERO,
+                doc.resolution,
+                RenderScale::FullResolution,
+                0,
+                &mut FrameSizes::default(),
+            )
+            .unwrap();
+            assert_eq!(demand.generated_keys.len(), 1);
+            demand.generated_keys
+        };
+        let original = keys(&doc);
+        doc.color_context = kinewright_core::ColorContext::hdr_rec2020();
+        let hdr = keys(&doc);
+        assert_ne!(original, hdr);
+        doc.color_context.management.working_reference.peak_nits = 2000;
+        assert_ne!(hdr, keys(&doc));
+        doc.color_context = kinewright_core::ColorContext::sdr_rec709();
+        assert_eq!(original, keys(&doc));
+    }
 
     #[test]
     fn s3b_u2_second_paused_upload_moves_zero_bytes() {
@@ -2943,6 +3256,7 @@ mod tests {
             ClipId(1),
             (1, 1),
             Generated::Title(Title::default()),
+            WorkingReference::default(),
         )));
         let changed = make(ResidentContent::Generated((
             ClipId(1),
@@ -2951,6 +3265,7 @@ mod tests {
                 text: "changed".into(),
                 ..Title::default()
             }),
+            WorkingReference::default(),
         )));
         assert_ne!(
             original, changed,
@@ -3066,7 +3381,12 @@ mod tests {
     }
 
     fn title_key(id: u64) -> TitleCacheKey {
-        (ClipId(id), (1, 1), Generated::Title(Title::default()))
+        (
+            ClipId(id),
+            (1, 1),
+            Generated::Title(Title::default()),
+            WorkingReference::default(),
+        )
     }
 
     /// A one-clip title timeline, so the LUT plumbing can be exercised without
@@ -3311,6 +3631,52 @@ mod tests {
         assert!(!renderer.cache_title_frame(title_key(1), working_frame_with_bytes(120)));
         assert!(renderer.title_cache.is_empty());
         assert_eq!(renderer.cache_stats().bytes, 0);
+    }
+
+    #[test]
+    fn managed_renderer_resolves_hdr_only_for_visible_layers_in_sdr() {
+        let asset = MediaAsset {
+            id: AssetId(1),
+            path: "hdr.mov".into(),
+            name: "hdr".into(),
+            kind: kinewright_core::MediaKind::Video,
+            fps: Rational::new(30, 1).unwrap(),
+            duration: TimeCode(10),
+            color_description: pq_source(),
+            resolution: Some((320, 180)),
+            remote_locator: None,
+            source_fingerprint: MediaSourceFingerprint::unknown(),
+            assumed_from: None,
+            hdr_source_metadata: Vec::new(),
+        };
+        let mut doc = single_clip_document(asset);
+        doc.validate().unwrap();
+        validate_managed_context(&doc).unwrap();
+        let layers = visual_layers_at(&doc, TimeCode(3)).unwrap();
+        let TimelineVisualLayer::Video(layer) = &layers[0] else {
+            panic!("the recording must be visible")
+        };
+        let asset = doc.asset(layer.source.asset).unwrap();
+        let management = &doc.color_context.management;
+        assert_eq!(
+            management.resolve_source(asset).unwrap().input_intent.id,
+            kinewright_core::IntentId::EetfToTarget
+        );
+        let input = resolve_input(management, asset).unwrap();
+        assert_eq!(input.description, pq_source());
+        assert!(visual_layers_at(&doc, TimeCode(10)).unwrap().is_empty());
+        doc.tracks[0].clips[0].enabled = false;
+        assert!(visual_layers_at(&doc, TimeCode(3)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn managed_renderer_accepts_a_valid_hdr_working_reference() {
+        let doc = Document {
+            color_context: kinewright_core::ColorContext::hdr_rec2020(),
+            ..Document::default()
+        };
+        doc.validate().unwrap();
+        validate_managed_context(&doc).unwrap();
     }
 
     #[test]
@@ -3576,6 +3942,13 @@ mod tests {
 
     fn unsupported_source() -> ColorDescription {
         ColorDescription {
+            transfer: ColorTransfer::Bt709,
+            ..pq_source()
+        }
+    }
+
+    fn pq_source() -> ColorDescription {
+        ColorDescription {
             primaries: ColorPrimaries::Bt2020,
             transfer: ColorTransfer::Smpte2084,
             matrix: ColorMatrix::Bt2020Ncl,
@@ -3652,7 +4025,7 @@ mod tests {
 
     #[test]
     fn managed_decode_error_reports_a_supported_source_profile_when_metadata_is_fine() {
-        let mut description = unsupported_source();
+        let mut description = pq_source();
         description.primaries = ColorPrimaries::Bt709;
         description.transfer = ColorTransfer::Bt709;
         description.matrix = ColorMatrix::Bt709;

@@ -53,6 +53,7 @@ fn film(source: Rational, timeline: Rational) -> Document {
             resolution: Some((1_920, 1_080)),
             source_fingerprint: MediaSourceFingerprint::unknown(),
             color_description: ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         }],
         tracks: vec![

@@ -320,6 +320,7 @@ fn a_file_that_plays_past_its_stated_end_is_heard_up_to_it() {
         resolution: None,
         source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
         color_description: kinewright_core::ColorDescription::default(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     };
     let cancellation = ExportCancellation::default();
@@ -388,6 +389,7 @@ fn a_cancelled_match_opens_no_recording() {
         resolution: None,
         source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
         color_description: kinewright_core::ColorDescription::default(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     }];
     let cancellation = ExportCancellation::default();

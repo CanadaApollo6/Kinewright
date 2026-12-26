@@ -1,3 +1,8 @@
+mod interval;
+mod light;
+
+pub use light::{ProgrammeLight, ProgrammeLightBinding};
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use schemars::JsonSchema;
@@ -6,10 +11,9 @@ use thiserror::Error;
 
 use crate::{
     Clip, ClipContent, ColorBitDepth, ColorDescription, ColorMatrix, ColorPrimaries,
-    ColorProvenance, ColorRange, ColorSourceError, ColorSourceProfileAssumption, ColorTransfer,
-    ColorWhitePoint, CompositeId, Document, Effect, EffectId, ExportCancellation, ExportSettings,
-    MediaKind, OpError, ParamValue, QaIssue, QaSeverity, TrackKind, classify_source,
-    classify_source_with_assumption, qa_document,
+    ColorProvenance, ColorRange, ColorTransfer, ColorWhitePoint, CompositeId, DeliveryLane,
+    Document, Effect, EffectId, ExportCancellation, ExportSettings, MediaError, OpError,
+    ParamValue, QaIssue, QaSeverity, classify_source_with_assumption, qa_document,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -98,6 +102,7 @@ impl DeliveryEncodeDepth {
 #[serde(deny_unknown_fields)]
 pub enum DeliveryProfile {
     SourceMaster,
+    #[serde(alias = "youtube_1080p")]
     Youtube1080p,
     VerticalShort,
     SquareSocial,
@@ -270,8 +275,8 @@ pub const LOSSY_CODEC_TRUE_PEAK_HEADROOM_HUNDREDTHS: i32 = 200;
 #[serde(deny_unknown_fields)]
 pub struct DeliveryConformanceReport {
     pub profile: DeliveryProfile,
-    /// The delivery lane this report was produced for.
-    ///
+    /// Reports written before selectable precision always used eight bits.
+    #[serde(default)]
     pub delivery_bit_depth: DeliveryEncodeDepth,
     pub container: String,
     pub resolution: (u32, u32),
@@ -419,9 +424,23 @@ pub fn delivery_conformance(
         vertical_focus_percent,
     )?;
     let settings = profile.export_settings(&delivery, depth, ExportCancellation::default());
-    let mut issues = qa_document(&delivery).issues;
-    append_managed_pipeline_issues(&delivery, &mut issues);
-    append_managed_source_issues(&delivery, &mut issues);
+    Ok(delivery_conformance_for_settings(
+        &delivery, profile, &settings,
+    ))
+}
+
+/// Check a materialized delivery document against the settings the encoder will use.
+/// The caller has already applied the profile's crop and chosen the output raster,
+/// frame rate and colour target.
+#[must_use]
+pub fn delivery_conformance_for_settings(
+    delivery: &Document,
+    profile: DeliveryProfile,
+    settings: &ExportSettings,
+) -> DeliveryConformanceReport {
+    let mut issues = qa_document(delivery).issues;
+    append_managed_pipeline_issues(delivery, &mut issues);
+    append_managed_source_issues(delivery, settings, &mut issues);
     if settings.resolution.0 == 0
         || settings.resolution.1 == 0
         || !settings.resolution.0.is_multiple_of(2)
@@ -440,12 +459,40 @@ pub fn delivery_conformance(
             range: None,
         });
     }
-    if let Some(mismatch) = delivery_color_mismatch(&settings.delivery_color) {
+    let mismatch = match settings.managed_lane(delivery) {
+        Err(MediaError::DeliveryColor(DeliveryColorError::UnsupportedField(mismatch))) => {
+            Some(mismatch)
+        }
+        Err(MediaError::ColorContextInvalid {
+            field: "delivery",
+            observed,
+            allowed,
+            ..
+        }) => Some(DeliveryColorMismatch {
+            field: "delivery".into(),
+            observed,
+            allowed: allowed.into(),
+        }),
+        Err(MediaError::DeliveryColor(error)) => {
+            issues.push(QaIssue {
+                severity: QaSeverity::Error,
+                code: error.code().to_owned(),
+                message: error.to_string(),
+                asset: None,
+                track: None,
+                clip: None,
+                range: None,
+            });
+            None
+        }
+        _ => None,
+    };
+    if let Some(mismatch) = mismatch {
         issues.push(QaIssue {
             severity: QaSeverity::Error,
             code: "unsupported_delivery_color".to_owned(),
             message: format!(
-                "Current libx264 export requires explicit 8-bit or 10-bit SDR Rec.709 delivery colour metadata: field={}, observed={}, allowed={}. Reset the delivery colour target explicitly.",
+                "Choose 8-bit or 10-bit SDR Rec.709, or 10-bit YouTube HLG on an HDR timeline. Unsupported field={}, observed={}, allowed={}. Reset the delivery colour target explicitly.",
                 mismatch.field, mismatch.observed, mismatch.allowed,
             ),
             asset: None,
@@ -455,29 +502,30 @@ pub fn delivery_conformance(
         });
     }
     let delivery_color = settings.delivery_color.clone();
-    Ok(DeliveryConformanceReport {
+    DeliveryConformanceReport {
         profile,
-        delivery_bit_depth: depth,
+        delivery_bit_depth: if delivery_color.bit_depth == ColorBitDepth::Ten {
+            DeliveryEncodeDepth::Ten
+        } else {
+            DeliveryEncodeDepth::Eight
+        },
         container: profile.container_extension().to_owned(),
         resolution: settings.resolution,
         delivery_color,
-        video_codec: settings.video_codec,
-        audio_codec: settings.audio_codec,
+        video_codec: settings.video_codec.clone(),
+        audio_codec: settings.audio_codec.clone(),
         video_bitrate: settings.video_bitrate,
         audio_bitrate: settings.audio_bitrate,
         issues,
-    })
+    }
 }
 
 fn append_managed_pipeline_issues(document: &Document, issues: &mut Vec<QaIssue>) {
-    if !document.color_context.working_matches_managed_sdr() {
+    if let Err(error) = document.color_context.validate_management() {
         issues.push(QaIssue {
             severity: QaSeverity::Error,
             code: "unsupported_working_color_context".to_owned(),
-            message: format!(
-                "Managed SDR delivery requires the exact linear BT.709/D65 Float16 working description; observed {:?}. Reset the working colour target explicitly.",
-                document.color_context.working
-            ),
+            message: format!("{error}. Reset the working colour target explicitly."),
             asset: None,
             track: None,
             clip: None,
@@ -489,7 +537,7 @@ fn append_managed_pipeline_issues(document: &Document, issues: &mut Vec<QaIssue>
             severity: QaSeverity::Error,
             code: "unsupported_monitoring_color_context".to_owned(),
             message: format!(
-                "Managed SDR delivery requires the exact BT.709/D65 Float16 monitoring description; observed {:?}. Reset the monitoring colour target explicitly.",
+                "Delivery requires the BT.709/D65 Float16 monitoring description; observed {:?}. Reset the monitoring colour target explicitly.",
                 document.color_context.monitoring
             ),
             asset: None,
@@ -500,61 +548,116 @@ fn append_managed_pipeline_issues(document: &Document, issues: &mut Vec<QaIssue>
     }
 }
 
-fn append_managed_source_issues(document: &Document, issues: &mut Vec<QaIssue>) {
-    let referenced_visual_assets = document
-        .tracks
-        .iter()
-        .filter(|track| track.kind == TrackKind::Video)
-        .flat_map(|track| &track.clips)
-        .filter(|clip| matches!(clip.content, ClipContent::Media | ClipContent::Freeze(_)))
-        .filter_map(|clip| document.asset(clip.asset))
-        .filter(|asset| matches!(asset.kind, MediaKind::Video | MediaKind::AudioVideo));
-
-    let mut seen = std::collections::HashSet::new();
-    for asset in referenced_visual_assets {
-        if !seen.insert(asset.id) {
-            continue;
-        }
-        let error = match classify_source(&asset.color_description) {
-            Ok(_) => continue,
-            Err(ColorSourceError::UnknownWhitePoint) => {
-                match classify_source_with_assumption(
-                    &asset.color_description,
-                    Some(ColorSourceProfileAssumption::D65),
-                ) {
-                    Ok(_) => {
-                        issues.push(QaIssue {
-                            severity: QaSeverity::Warning,
-                            code: "source_color_profile_assumption".to_owned(),
-                            message: format!(
-                                "Asset {} ({}) has raw source white_point=unknown; managed SDR is using the explicit profile assumption D65. The raw metadata remains unchanged.",
-                                asset.id, asset.name
-                            ),
-                            asset: Some(asset.id),
-                            track: None,
-                            clip: None,
-                            range: None,
-                        });
-                        continue;
-                    }
-                    Err(error) => error,
-                }
-            }
-            Err(error) => error,
-        };
+fn replace_compatibility_warnings(
+    issues: &mut Vec<QaIssue>,
+    incompatible: BTreeMap<crate::ClipId, MediaError>,
+) {
+    use crate::EffectCompatibilityStage::{LegacyDisplayCoded, PostPrimaryLut};
+    issues.retain(|issue| {
+        issue.code != LegacyDisplayCoded.issue_code() && issue.code != PostPrimaryLut.issue_code()
+    });
+    for (clip, error) in incompatible {
         issues.push(QaIssue {
             severity: QaSeverity::Error,
-            code: "unsupported_source_color".to_owned(),
-            message: format!(
-                "Asset {} ({}) cannot enter the managed SDR path: code={}, field={}, observed={}, allowed={}. {}",
-                asset.id,
-                asset.name,
-                error.code(),
-                error.field(),
-                error.observed(),
-                error.allowed_values(),
-                error.recovery_action(),
-            ),
+            code: "color_context_invalid".into(),
+            message: error.to_string(),
+            asset: None,
+            track: None,
+            clip: Some(clip),
+            range: None,
+        });
+    }
+}
+
+fn append_managed_source_issues(
+    document: &Document,
+    settings: &ExportSettings,
+    issues: &mut Vec<QaIssue>,
+) {
+    let interval::Pictures {
+        assets,
+        incompatible,
+    } = match settings.delivery_pictures(document, crate::TimeCode::ZERO..document.duration) {
+        Ok(pictures) => pictures,
+        Err(error) => {
+            issues.push(QaIssue {
+                severity: QaSeverity::Error,
+                code: "color_context_invalid".into(),
+                message: error.to_string(),
+                asset: None,
+                track: None,
+                clip: None,
+                range: None,
+            });
+            return;
+        }
+    };
+    if document.color_context.management.working_reference.space == crate::WorkingSpace::Hdr2020 {
+        replace_compatibility_warnings(issues, incompatible);
+    }
+    // General QA sees the whole project. Colour conformance only describes
+    // sources sampled by this job. Keep missing audio checks independent.
+    issues.retain(|issue| {
+        let Some(id) = issue.asset else { return true };
+        if assets.contains(&id) {
+            return true;
+        }
+        match issue.code.as_str() {
+            "source_color_metadata_uncertain" => false,
+            "missing_media" => !document.asset(id).is_some_and(|asset| {
+                matches!(
+                    asset.kind,
+                    crate::MediaKind::Image | crate::MediaKind::Video
+                )
+            }),
+            _ => true,
+        }
+    });
+    for asset in document
+        .media_pool
+        .iter()
+        .filter(|asset| assets.contains(&asset.id))
+    {
+        let (severity, code, message) =
+            match document.color_context.management.resolve_source(asset) {
+                Ok(resolved) if resolved.profile_assumption.is_some() => (
+                    QaSeverity::Warning,
+                    "source_color_profile_assumption",
+                    "The source white point is unknown. Delivery assumes D65.".to_owned(),
+                ),
+                Ok(_) => continue,
+                Err(error) => {
+                    let description = &asset.color_description;
+                    let cause = classify_source_with_assumption(
+                        description,
+                        crate::normative_d65_assumption(description),
+                    );
+                    if let Err(cause) = cause {
+                        (
+                            QaSeverity::Error,
+                            "unsupported_source_color",
+                            format!(
+                                "code={}, field={}, observed={}, allowed={}. {}",
+                                cause.code(),
+                                cause.field(),
+                                cause.observed(),
+                                cause.allowed_values(),
+                                cause.recovery_action(),
+                            ),
+                        )
+                    } else {
+                        (
+                            QaSeverity::Error,
+                            "color_context_invalid",
+                            error.to_string(),
+                        )
+                    }
+                }
+            };
+        issues.push(QaIssue {
+            severity,
+            code: code.into(),
+            message: format!("Asset {} ({}): {message}", asset.id, asset.name),
             asset: Some(asset.id),
             track: None,
             clip: None,
@@ -565,7 +668,7 @@ fn append_managed_source_issues(document: &Document, issues: &mut Vec<QaIssue>) 
 
 /// One delivery-colour field that the current export contract rejects.
 ///
-/// This carries the same three facts as [`ColorSourceError`] — the field, the
+/// This carries the same three facts as [`crate::ColorSourceError`] — the field, the
 /// observed value, and the allowed values — so a rejection is diagnosable
 /// rather than one opaque sentence.
 ///
@@ -589,6 +692,101 @@ pub struct DeliveryColorMismatch {
     pub allowed: String,
 }
 
+impl ColorDescription {
+    /// The complete `YouTube` HLG job description, including 10-bit precision.
+    #[must_use]
+    pub fn youtube_hlg() -> Self {
+        Self {
+            primaries: ColorPrimaries::Bt2020,
+            transfer: ColorTransfer::AribStdB67,
+            matrix: ColorMatrix::Bt2020Ncl,
+            bit_depth: ColorBitDepth::Ten,
+            ..crate::ColorContext::sdr_rec709().delivery
+        }
+    }
+
+    fn requests_hlg(&self) -> bool {
+        self.transfer == ColorTransfer::AribStdB67
+            || (self.primaries == ColorPrimaries::Bt2020 && self.matrix == ColorMatrix::Bt2020Ncl)
+    }
+}
+
+impl ExportSettings {
+    /// Select the output transform from the job and the working space.
+    /// Legacy SDR uses no transform. HDR timelines can deliver either HLG
+    /// or Rec.709 without changing the project or its preview.
+    ///
+    /// # Errors
+    /// Rejects unsupported codecs, mismatched colour fields and invalid targets.
+    pub fn managed_lane(&self, document: &Document) -> Result<Option<DeliveryLane>, MediaError> {
+        if self.video_codec != "libx264" {
+            return Err(DeliveryColorError::UnsupportedCodec {
+                observed: self.video_codec.clone(),
+                allowed: "libx264",
+            }
+            .into());
+        }
+        let context = &document.color_context;
+        let hdr = context.management.working_reference.space == crate::WorkingSpace::Hdr2020;
+        let lane = if hdr && self.delivery_color.requests_hlg() {
+            DeliveryLane::YoutubeHlg
+        } else {
+            DeliveryLane::SdrFromHdr
+        };
+        if let Some(mismatch) = lane
+            .delivery_color_mismatches(&self.delivery_color)
+            .into_iter()
+            .next()
+        {
+            return Err(DeliveryColorError::UnsupportedField(mismatch).into());
+        }
+        context.validate_management().map_err(output_error)?;
+        if !context.monitoring_matches_managed_sdr() {
+            return Err(MediaError::ColorContextInvalid {
+                field: "monitoring",
+                observed: format!("{:?}", context.monitoring),
+                allowed: "the Rec.709 monitor target",
+                location: None,
+                reason: crate::ColorFailureKind::Settings,
+            });
+        }
+        if !context.delivery_matches_managed_sdr() {
+            return Err(MediaError::ColorContextInvalid {
+                field: "delivery",
+                observed: format!("{:?}", context.delivery),
+                allowed: "the Rec.709 project delivery descriptor",
+                location: None,
+                reason: crate::ColorFailureKind::Settings,
+            });
+        }
+        if hdr {
+            context
+                .management
+                .resolve_output(lane)
+                .map_err(output_error)?;
+        }
+        Ok(hdr.then_some(lane))
+    }
+}
+
+fn output_error(error: OpError) -> MediaError {
+    match error {
+        OpError::InvalidColorManagement {
+            field,
+            observed,
+            allowed,
+            ..
+        } => MediaError::ColorContextInvalid {
+            field,
+            observed,
+            allowed,
+            location: None,
+            reason: crate::ColorFailureKind::Settings,
+        },
+        other => MediaError::InvalidDocument(Box::new(other)),
+    }
+}
+
 /// Every delivery-colour field the current export contract rejects, in the
 /// fixed check order.
 ///
@@ -597,58 +795,114 @@ pub struct DeliveryColorMismatch {
 /// description conforms.
 #[must_use]
 pub fn delivery_color_mismatches(color: &ColorDescription) -> Vec<DeliveryColorMismatch> {
-    let mut mismatches = Vec::new();
-    let mut push = |field: &str, observed: String, allowed: &str| {
-        mismatches.push(DeliveryColorMismatch {
-            field: field.to_owned(),
-            observed,
-            allowed: allowed.to_owned(),
-        });
+    let lane = if color.requests_hlg() {
+        DeliveryLane::YoutubeHlg
+    } else {
+        DeliveryLane::SdrFromHdr
     };
+    lane.delivery_color_mismatches(color)
+}
 
-    if !matches!(&color.primaries, ColorPrimaries::Bt709) {
-        push("primaries", format!("{:?}", color.primaries), "bt709");
+impl DeliveryLane {
+    /// Stable wire identifier used by agent and application surfaces.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PreviewSdr => "preview_sdr",
+            Self::SdrFromHdr => "sdr_from_hdr",
+            Self::YoutubeHlg => "youtube_hlg",
+        }
     }
-    if !matches!(&color.transfer, ColorTransfer::Bt709) {
-        push("transfer", format!("{:?}", color.transfer), "bt709");
+
+    /// Check a requested description against an explicitly selected output.
+    /// Preview cannot be used as an export target.
+    #[must_use]
+    pub fn delivery_color_mismatches(self, color: &ColorDescription) -> Vec<DeliveryColorMismatch> {
+        let mut mismatches = Vec::new();
+        let mut push = |field: &str, observed: String, allowed: &str| {
+            mismatches.push(DeliveryColorMismatch {
+                field: field.to_owned(),
+                observed,
+                allowed: allowed.to_owned(),
+            });
+        };
+
+        let hlg = match self {
+            Self::YoutubeHlg => true,
+            Self::SdrFromHdr => false,
+            Self::PreviewSdr => {
+                push("lane", "preview_sdr".into(), "youtube_hlg or sdr_from_hdr");
+                return mismatches;
+            }
+        };
+        let expected = if hlg {
+            ColorDescription::youtube_hlg()
+        } else {
+            crate::ColorContext::sdr_rec709().delivery
+        };
+        if color.primaries != expected.primaries {
+            push(
+                "primaries",
+                format!("{:?}", color.primaries),
+                if hlg { "bt2020" } else { "bt709" },
+            );
+        }
+        if color.transfer != expected.transfer {
+            let allowed = match (hlg, &color.transfer) {
+                (true, ColorTransfer::Smpte2084) => "arib_std_b67 (PQ delivery requires CC9)",
+                (true, _) => "arib_std_b67",
+                _ => "bt709",
+            };
+            push("transfer", format!("{:?}", color.transfer), allowed);
+        }
+        if color.matrix != expected.matrix {
+            push(
+                "matrix",
+                format!("{:?}", color.matrix),
+                if hlg { "bt2020_ncl" } else { "bt709" },
+            );
+        }
+        if !matches!(&color.range, ColorRange::Limited) {
+            push("range", format!("{:?}", color.range), "limited");
+        }
+        if !matches!(&color.white_point, ColorWhitePoint::D65) {
+            push("white_point", format!("{:?}", color.white_point), "d65");
+        }
+        if hlg && color.bit_depth != ColorBitDepth::Ten {
+            push(
+                "bit_depth",
+                format!("{:?}", color.bit_depth),
+                "10 (named ten or integer 10)",
+            );
+        } else if !DeliveryEncodeDepth::ALL
+            .iter()
+            .any(|depth| color.bit_depth == depth.color_bit_depth())
+        {
+            push(
+                "bit_depth",
+                format!("{:?}", color.bit_depth),
+                DELIVERY_BIT_DEPTH_ALLOWED,
+            );
+        }
+        if !matches!(
+            &color.provenance,
+            ColorProvenance::ApplicationDefault | ColorProvenance::UserOverride
+        ) {
+            push(
+                "provenance",
+                format!("{:?}", color.provenance),
+                "application_default or user_override",
+            );
+        }
+        if !color.confidence_is_valid() || color.confidence_basis_points == 0 {
+            push(
+                "confidence_basis_points",
+                color.confidence_basis_points.to_string(),
+                "1..=10000",
+            );
+        }
+        mismatches
     }
-    if !matches!(&color.matrix, ColorMatrix::Bt709) {
-        push("matrix", format!("{:?}", color.matrix), "bt709");
-    }
-    if !matches!(&color.range, ColorRange::Limited) {
-        push("range", format!("{:?}", color.range), "limited");
-    }
-    if !matches!(&color.white_point, ColorWhitePoint::D65) {
-        push("white_point", format!("{:?}", color.white_point), "d65");
-    }
-    if !DeliveryEncodeDepth::ALL
-        .iter()
-        .any(|depth| color.bit_depth == depth.color_bit_depth())
-    {
-        push(
-            "bit_depth",
-            format!("{:?}", color.bit_depth),
-            DELIVERY_BIT_DEPTH_ALLOWED,
-        );
-    }
-    if !matches!(
-        &color.provenance,
-        ColorProvenance::ApplicationDefault | ColorProvenance::UserOverride
-    ) {
-        push(
-            "provenance",
-            format!("{:?}", color.provenance),
-            "application_default or user_override",
-        );
-    }
-    if !color.confidence_is_valid() || color.confidence_basis_points == 0 {
-        push(
-            "confidence_basis_points",
-            color.confidence_basis_points.to_string(),
-            "1..=10000",
-        );
-    }
-    mismatches
 }
 
 /// The allowed delivery depths, as one stable phrase.
@@ -873,7 +1127,7 @@ impl DeliveryReframes {
 
 /// A managed delivery encode refused for a typed colour reason.
 ///
-/// Modelled on [`ColorSourceError`]: every variant carries the observed value
+/// Modelled on [`crate::ColorSourceError`]: every variant carries the observed value
 /// and the allowed set, and exposes `code`, `field`, `observed`,
 /// `allowed_values`, and `recovery_action` so a rejection is data rather than
 /// one opaque sentence (CC6 §4.2).
@@ -1244,7 +1498,11 @@ pub fn delivery_tag_check(
             let not_representable = vec![DeliveryTagNotRepresentable {
                 field: "white_point".to_owned(),
                 expected: format!("{:?}", expected.white_point).to_lowercase(),
-                reason: H264_WHITE_POINT_NOT_REPRESENTABLE_REASON.to_owned(),
+                reason: if expected.primaries == ColorPrimaries::Bt2020 {
+                    "H.264/AVC carries colour_primaries, transfer_characteristics, and matrix_coefficients but no white-point field. bt2020 primaries imply D65".to_owned()
+                } else {
+                    H264_WHITE_POINT_NOT_REPRESENTABLE_REASON.to_owned()
+                },
             }];
             (mismatches, not_representable)
         }
@@ -1597,6 +1855,7 @@ mod tests {
             resolution: Some((1920, 1080)),
             source_fingerprint: crate::MediaSourceFingerprint::default(),
             color_description: ColorContext::sdr_rec709().delivery,
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         Document {
@@ -1631,6 +1890,165 @@ mod tests {
             media_pool: vec![asset],
             duration: TimeCode(30),
             ..Document::default()
+        }
+    }
+
+    #[test]
+    fn cc8_s4_preflight_observes_animated_enable_on_the_export_grid() {
+        let mut document = fixture();
+        document.fps = Rational::new(30, 1).unwrap();
+        let clip = &mut document.tracks[0].clips[0];
+        clip.enabled = false;
+        let key = |frame, value| crate::Keyframe {
+            at: TimeCode(frame),
+            value,
+            interpolation: crate::KeyframeInterpolation::Hold,
+            tangent_in: 0,
+            tangent_out: 0,
+        };
+        clip.enabled_curve = Some(Box::new(crate::AutomationCurve {
+            keyframes: vec![key(0, 0), key(1, 1), key(2, 0)],
+            motion: None,
+        }));
+        let mut settings = DeliveryProfile::SourceMaster.export_settings(
+            &document,
+            DeliveryEncodeDepth::Ten,
+            crate::ExportCancellation::default(),
+        );
+        let range = TimeCode::ZERO..document.duration;
+        assert_eq!(
+            settings
+                .delivery_visual_assets(&document, range.clone())
+                .unwrap(),
+            [AssetId(1)].into()
+        );
+        settings.fps = Rational::new(15, 1).unwrap();
+        assert!(
+            settings
+                .delivery_visual_assets(&document, range)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            settings
+                .delivery_visual_assets(&document, TimeCode(1)..TimeCode(2))
+                .unwrap(),
+            [AssetId(1)].into()
+        );
+        settings.cancellation.cancel();
+        assert!(matches!(
+            settings.delivery_visual_assets(&document, TimeCode(1)..TimeCode(2)),
+            Err(MediaError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn job_conformance_uses_the_output_grid_and_hlg_raster() {
+        let mut document = fixture();
+        document.fps = Rational::new(30, 1).unwrap();
+        document.color_context = ColorContext::hdr_rec2020();
+        document.media_pool[0].color_description = ColorDescription::unknown();
+        let clip = &mut document.tracks[0].clips[0];
+        clip.timeline_start = TimeCode(1);
+        clip.source_range = TimeCode(0)..TimeCode(1);
+        document.duration = TimeCode(2);
+        let profile = DeliveryProfile::SourceMaster;
+        let default =
+            delivery_conformance(&document, profile, DeliveryEncodeDepth::Ten, 50, 50).unwrap();
+        assert!(!default.export_ready());
+        assert_eq!(default.delivery_color.transfer, ColorTransfer::Bt709);
+        let mut settings = profile.export_settings(
+            &document,
+            DeliveryEncodeDepth::Ten,
+            ExportCancellation::default(),
+        );
+        settings.delivery_color = ColorDescription::youtube_hlg();
+        settings.video_bitrate = 9_000_000;
+        settings.resolution = (640, 360);
+        let full = delivery_conformance_for_settings(&document, profile, &settings);
+        assert!(
+            full.issues
+                .iter()
+                .any(|issue| issue.code == "unsupported_source_color")
+        );
+        settings.fps = Rational::new(15, 1).unwrap();
+        let half = delivery_conformance_for_settings(&document, profile, &settings);
+        assert!(half.export_ready(), "{:?}", half.issues);
+        assert_eq!(half.delivery_color.transfer, ColorTransfer::AribStdB67);
+        assert_eq!(half.delivery_bit_depth, DeliveryEncodeDepth::Ten);
+        assert_eq!(half.resolution, (640, 360));
+        assert_eq!(half.video_bitrate, 9_000_000);
+        settings.resolution = (641, 360);
+        settings.delivery_color.bit_depth = ColorBitDepth::Eight;
+        let refused = delivery_conformance_for_settings(&document, profile, &settings);
+        assert!(!refused.export_ready());
+        for code in ["invalid_delivery_raster", "unsupported_delivery_color"] {
+            assert!(refused.issues.iter().any(|issue| issue.code == code));
+        }
+        settings.video_codec = "unknown".into();
+        let refused = delivery_conformance_for_settings(&document, profile, &settings);
+        assert!(
+            refused
+                .issues
+                .iter()
+                .any(|issue| issue.code == "unsupported_delivery_codec")
+        );
+    }
+
+    #[test]
+    fn cc8_s4_conformance_ignores_a_disabled_missing_picture() {
+        let mut document = fixture();
+        document.media_pool[0].color_description = ColorDescription::unknown();
+        document.tracks[0].clips[0].enabled = false;
+        let report = delivery_conformance(
+            &document,
+            DeliveryProfile::SourceMaster,
+            DeliveryEncodeDepth::Eight,
+            50,
+            50,
+        )
+        .unwrap();
+        assert!(
+            !report
+                .issues
+                .iter()
+                .any(|issue| issue.asset == Some(AssetId(1))),
+            "{:?}",
+            report.issues
+        );
+    }
+
+    #[test]
+    fn cc8_s4_trimmed_composite_uses_its_source_time() {
+        let mut document = fixture();
+        let mut tracks = document.tracks.clone();
+        tracks[0].clips[0].source_range = TimeCode::ZERO..TimeCode(1);
+        tracks[0].clips[0].timeline_start = TimeCode(9);
+        let shot = crate::CompositeShot {
+            id: CompositeId(1),
+            name: "one-frame insert".into(),
+            tracks,
+            markers: Vec::new(),
+            audio_mix: crate::AudioMix::default(),
+            fps: document.fps,
+            resolution: document.resolution,
+            duration: TimeCode(30),
+            template_fields: crate::TemplateFields::default(),
+        };
+        let clip = &mut document.tracks[0].clips[0];
+        clip.content = ClipContent::Composite(shot.id);
+        clip.source_range = TimeCode(8)..TimeCode(11);
+        document.composites.push(shot);
+        let settings = DeliveryProfile::SourceMaster.export_settings(
+            &document,
+            DeliveryEncodeDepth::Ten,
+            crate::ExportCancellation::default(),
+        );
+        for (frame, active) in [(0, false), (1, true), (2, false)] {
+            let assets = settings
+                .delivery_visual_assets(&document, TimeCode(frame)..TimeCode(frame + 1))
+                .unwrap();
+            assert_eq!(assets.contains(&AssetId(1)), active);
         }
     }
 
@@ -1890,6 +2308,7 @@ mod tests {
             resolution: Some((1920, 1080)),
             source_fingerprint: crate::MediaSourceFingerprint::default(),
             color_description: ColorContext::sdr_rec709().delivery,
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         });
 
@@ -2104,11 +2523,33 @@ mod tests {
     }
 
     #[test]
-    fn incompatible_pipeline_state_and_targets_block_with_actionable_codes() {
+    fn cc8_s4_hlg_is_a_job_setting_and_cannot_replace_the_project_descriptor() {
+        let mut document = fixture();
+        document.color_context = crate::ColorContext::hdr_rec2020();
+        document.color_context.delivery = ColorDescription::youtube_hlg();
+        let report = delivery_conformance(
+            &document,
+            DeliveryProfile::SourceMaster,
+            DeliveryEncodeDepth::Ten,
+            50,
+            50,
+        )
+        .unwrap();
+        assert!(!report.export_ready());
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.code == "unsupported_delivery_color")
+        );
+    }
+
+    #[test]
+    fn hdr_working_space_still_requires_a_valid_monitor_target() {
         let mut document = fixture();
         document.media_pool[0].path =
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-        document.color_context.working.bit_depth = crate::ColorBitDepth::Eight;
+        document.color_context = crate::ColorContext::hdr_rec2020();
         document.color_context.monitoring.transfer = ColorTransfer::Bt1886;
 
         let report = delivery_conformance(
@@ -2121,17 +2562,36 @@ mod tests {
         .expect("incompatible colour context should still produce a report");
 
         assert!(!report.export_ready());
-        for code in [
-            "unsupported_working_color_context",
-            "unsupported_monitoring_color_context",
-        ] {
-            let issue = report
+        assert!(
+            !report
                 .issues
                 .iter()
-                .find(|issue| issue.code == code)
-                .unwrap_or_else(|| panic!("expected issue code {code}"));
-            assert!(issue.message.contains("Reset"));
-        }
+                .any(|issue| issue.code == "unsupported_working_color_context")
+        );
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.code == "unsupported_monitoring_color_context"
+                    && issue.message.contains("Reset"))
+        );
+
+        document.color_context.working.primaries = ColorPrimaries::Bt709;
+        assert!(matches!(
+            delivery_conformance(
+                &document,
+                DeliveryProfile::SourceMaster,
+                DeliveryEncodeDepth::Eight,
+                50,
+                50
+            ),
+            Err(DeliveryVariantError::InvalidDocument(
+                OpError::InvalidColorManagement {
+                    field: "working",
+                    ..
+                }
+            ))
+        ));
     }
 
     #[test]
@@ -2150,6 +2610,7 @@ mod tests {
             resolution: Some((1920, 1080)),
             source_fingerprint: crate::MediaSourceFingerprint::default(),
             color_description: crate::ColorDescription::unknown(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         });
         document.media_pool[0].color_description = crate::ColorDescription::unknown();
@@ -2189,6 +2650,7 @@ mod tests {
             resolution: Some((1920, 1080)),
             source_fingerprint: crate::MediaSourceFingerprint::default(),
             color_description: crate::ColorDescription::unknown(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         });
         document.tracks.push(Track {
@@ -2251,6 +2713,16 @@ mod tests {
             provenance: crate::ColorProvenance::StreamMetadata,
         };
 
+        let hdr = delivery_conformance(
+            &document,
+            DeliveryProfile::SourceMaster,
+            DeliveryEncodeDepth::Eight,
+            50,
+            50,
+        )
+        .unwrap();
+        assert!(hdr.export_ready(), "a valid PQ source can now feed SDR");
+        document.media_pool[0].color_description.primaries = crate::ColorPrimaries::DisplayP3;
         let report = delivery_conformance(
             &document,
             DeliveryProfile::SourceMaster,

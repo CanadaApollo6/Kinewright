@@ -992,7 +992,11 @@ impl KinewrightApp {
                 at(ui, "studio-picture", layout.picture, |ui| {
                     self.studio_picture(ui);
                 });
-                at(ui, "studio-plate", layout.plate, |ui| {
+                let mut plate = layout.plate;
+                if layout.narrow && self.stale_caption.is_some() {
+                    plate = plate.translate(egui::vec2(0.0, space::ONE_HALF));
+                }
+                at(ui, "studio-plate", plate, |ui| {
                     self.studio_plate(ui, layout.narrow);
                 });
                 at(ui, "studio-composer", layout.composer, |ui| {
@@ -1010,7 +1014,13 @@ impl KinewrightApp {
                                 ui.allocate_rect(rect, egui::Sense::hover());
                                 self.studio_timeline(ui, rect);
                             }
-                            Tab::Compare => self.studio_compare(ui),
+                            Tab::Compare => {
+                                let still_height = ui.available_height() * 0.5;
+                                egui::ScrollArea::vertical()
+                                    .id_salt("studio-compare")
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| self.compare_stills(ui, still_height));
+                            }
                             _ => self.studio_rail_content(ui),
                         }
                     });
@@ -1341,6 +1351,10 @@ impl KinewrightApp {
             self.presenter
                 .marker(epoch, self.paint_clock())
                 .add_to(ui.painter(), image);
+            if crate::preview_ui::hdr::Preview::resolve(self.program_document()).is_some() {
+                self.stale_caption =
+                    Some(crate::preview_ui::hdr::Caption::studio(ui, texture, rect));
+            }
             self.feedback_overlay(ui, rect, size);
         } else {
             ui.painter().text(
@@ -2081,6 +2095,9 @@ impl KinewrightApp {
         self.focused_mut().studio.compare_diff = None;
     }
     pub(crate) fn studio_compare(&mut self, ui: &mut egui::Ui) {
+        self.compare_stills(ui, f32::INFINITY);
+    }
+    fn compare_stills(&mut self, ui: &mut egui::Ui, still_height: f32) {
         ui.columns(2, |columns| {
             for (slot, column) in columns.iter_mut().enumerate() {
                 column.label(if slot == 0 {
@@ -2090,8 +2107,16 @@ impl KinewrightApp {
                 });
                 if let Some(still) = &self.focused().studio.stills[slot] {
                     column.add(
-                        egui::Image::new(still.image.image()).max_width(column.available_width()),
+                        egui::Image::new(still.image.image())
+                            .max_size(egui::vec2(column.available_width(), still_height)),
                     );
+                    if let Some(context) = &still.cell.context
+                        && !still.cell.stale
+                        && let Some(preview) =
+                            crate::preview_ui::hdr::Preview::resolve(context.inputs.document())
+                    {
+                        preview.show(column);
+                    }
                     let version = still
                         .cell
                         .context

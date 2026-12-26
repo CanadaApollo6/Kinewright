@@ -234,6 +234,7 @@ async fn an_agent_is_told_what_a_new_size_crops_moves_and_leaves_to_check() {
                 resolution: Some((160, 90)),
                 source_fingerprint: MediaSourceFingerprint::unknown(),
                 color_description: kinewright_core::ColorDescription::default(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             }],
             ..Document::default()
