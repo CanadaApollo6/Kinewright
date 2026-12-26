@@ -1027,6 +1027,8 @@ impl KinewrightApp {
             self.stale_caption = Some((caption, slot, image_rect));
         }
         if let Some(image_rect) = frame.image_rect {
+            crate::mixer_ui::record_strip_rect("program_picture", image_rect);
+            self.shapes_have_a_picture();
             if let Some(shape) = &shape {
                 self.handle_shape_drag(ui, &frame.response, image_rect, shape);
             }

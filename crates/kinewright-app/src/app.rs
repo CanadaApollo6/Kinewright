@@ -4692,6 +4692,7 @@ impl eframe::App for KinewrightApp {
             return;
         }
         self.take_timeline_step(ui.ctx());
+        self.end_shape_gestures(ui.ctx());
         self.update_edit_loop(ui.ctx());
         if self.interchange_dialog.is_none()
             && !self.import_report_open

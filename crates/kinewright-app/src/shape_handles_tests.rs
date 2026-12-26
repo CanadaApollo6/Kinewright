@@ -5,17 +5,17 @@ use kinewright_core::{
 
 use super::*;
 use crate::{
-    graphic_copy_ui::tests::Bench,
+    graphic_copy_ui::tests::{Bench, button},
     shapes_ui::tests::{PICTURE, drawn_shape, image, project, stored},
     timeline_ui::empty_track,
 };
 
-const SHAPE: kinewright_core::ClipId = kinewright_core::ClipId(2);
-const LOOK: EffectId = EffectId(1);
+pub(crate) const SHAPE: kinewright_core::ClipId = kinewright_core::ClipId(2);
+pub(crate) const LOOK: EffectId = EffectId(1);
 const PLACE: EffectId = EffectId(2);
 
 /// A shape over the plate, selected, with the playhead ten frames into it.
-fn bench(kind: ShapeKind, look: &[(&str, i64)], place: &[(&str, i64)]) -> Bench {
+pub(crate) fn bench(kind: ShapeKind, look: &[(&str, i64)], place: &[(&str, i64)]) -> Bench {
     let mut document = project();
     let effect = |id, name: &str, values: &[(&str, i64)]| kinewright_core::Effect {
         id,
@@ -202,4 +202,196 @@ fn a_shape_off_the_playhead_has_no_handles() {
     session.position = TimeCode(30);
     session.selected_clip = Some(crate::shapes_ui::tests::PLATE);
     assert!(bench.app.shape_on_picture().is_none());
+}
+
+/// Press on a side of a box and pull it half way.
+fn half_pulled() -> (Bench, egui::Pos2) {
+    let mut bench = bench(ShapeKind::Rectangle, &BOX, &[]);
+    let from = spot(&bench, Grip::Side([1.0, 0.0]));
+    bench.frame(vec![egui::Event::PointerMoved(from)], PICTURE);
+    bench.frame(vec![button(from, true)], PICTURE);
+    let to = from + egui::vec2(18.0, 0.0);
+    bench.frame(vec![egui::Event::PointerMoved(to)], PICTURE);
+    bench.settle();
+    assert!(bench.app.focused().shapes.drag.is_some());
+    (bench, from)
+}
+
+/// Every way to let go of a handle before the button is up.
+#[test]
+fn a_handle_is_let_go() {
+    type End = fn(&mut Bench);
+    let escape = |modifiers| egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    let gone = |bench: &mut Bench| {
+        bench
+            .app
+            .send_operation(Operation::DeleteClip { clip: SHAPE });
+        bench.settle();
+    };
+    let tick: crate::graphic_copy_ui::tests::Draw = |app, ui| app.end_shape_gestures(ui.ctx());
+    let another: End = |bench| {
+        bench.app.new_project();
+        assert_eq!(bench.app.focused_project, 1, "{}", bench.app.status);
+    };
+    for what in [
+        "escape",
+        "shift escape",
+        "window",
+        "picture",
+        "clip",
+        "project",
+    ] {
+        let (mut bench, from) = half_pulled();
+        let width = |bench: &Bench| {
+            let clip = bench.app.projects[0].document.clip(SHAPE).cloned();
+            clip.map(|clip| stored(&clip, SHAPE_EFFECT)[SHAPE_WIDTH])
+        };
+        match what {
+            "escape" => bench.frame(vec![escape(egui::Modifiers::NONE)], PICTURE),
+            "shift escape" => bench.frame(vec![escape(egui::Modifiers::SHIFT)], PICTURE),
+            "window" => bench.frame(vec![egui::Event::WindowFocused(false)], PICTURE),
+            "picture" => {
+                bench.frame(Vec::new(), tick);
+                bench.frame(Vec::new(), tick);
+            }
+            "clip" => gone(&mut bench),
+            _ => another(&mut bench),
+        }
+        bench.frame(Vec::new(), PICTURE);
+        assert!(bench.app.projects[0].shapes.drag.is_none(), "{what}");
+        let held = width(&bench);
+        assert_eq!(held.is_some(), what != "clip");
+        let to = from + egui::vec2(90.0, 0.0);
+        bench.frame(vec![egui::Event::PointerMoved(to)], PICTURE);
+        bench.frame(vec![button(to, false)], PICTURE);
+        bench.settle();
+        assert_eq!(width(&bench), held, "{what}");
+    }
+}
+
+/// The key goes on the frame that was on screen when the button went down.
+#[test]
+fn a_handle_holds_the_picture_at_the_frame_of_the_press() {
+    let mut bench = bench(ShapeKind::Rectangle, &BOX, &[]);
+    let key = |at, value| Keyframe {
+        at: TimeCode(at),
+        value,
+        interpolation: KeyframeInterpolation::Linear,
+        tangent_in: 0,
+        tangent_out: 0,
+    };
+    bench.app.send_operation(Operation::SetEffectKeyframes {
+        clip: SHAPE,
+        effect: LOOK,
+        name: SHAPE_WIDTH.to_owned(),
+        curve: AutomationCurve {
+            keyframes: vec![key(0, 4_000), key(40, 6_000)],
+            motion: None,
+        },
+    });
+    bench.settle();
+    bench.app.playing = true;
+    let from = spot(&bench, Grip::Side([1.0, 0.0]));
+    bench.frame(vec![egui::Event::PointerMoved(from)], PICTURE);
+    bench.frame(vec![button(from, true)], PICTURE);
+    assert!(!bench.app.playing);
+    bench.app.focused_mut().position = TimeCode(33);
+    let to = from + egui::vec2(36.0, 0.0);
+    bench.frame(vec![egui::Event::PointerMoved(to)], PICTURE);
+    bench.frame(vec![button(to, false)], PICTURE);
+    bench.settle();
+    let clip = drawn_shape(&bench);
+    let keys: Vec<_> = (shape_effect(&clip).unwrap().keyframes[SHAPE_WIDTH]
+        .keyframes
+        .iter())
+    .map(|key| (key.at.0, key.value))
+    .collect();
+    assert_eq!(keys, [(0, 4_000), (10, 6_500), (40, 6_000)]);
+}
+
+/// A side or an end stops where the shape can grow no longer, and the other one
+/// stays even then.
+#[test]
+fn the_other_side_stays_at_the_longest_length() {
+    let look = [(SHAPE_WIDTH, 99_000), (SHAPE_HEIGHT, 3_000)];
+    let small = [("scale_percent", 5)];
+    for (kind, grip, across) in [
+        (
+            ShapeKind::Rectangle,
+            Grip::Side([1.0, 0.0]),
+            Grip::Side([-1.0, 0.0]),
+        ),
+        (ShapeKind::ARROW, Grip::End(1.0), Grip::End(-1.0)),
+    ] {
+        let mut bench = bench(kind, &look, &small);
+        let fixed = spot(&bench, across);
+        pull(&mut bench, grip, egui::vec2(60.0, 0.0));
+        assert_eq!(
+            stored(&drawn_shape(&bench), SHAPE_EFFECT)[SHAPE_WIDTH],
+            100_000
+        );
+        near(spot(&bench, across), fixed);
+    }
+}
+
+#[test]
+fn the_round_handle_keeps_off_the_corner_of_a_squeezed_shape() {
+    let look = [(SHAPE_WIDTH, 9_000), (SHAPE_HEIGHT, 9_000)];
+    let bench = bench(ShapeKind::Rectangle, &look, &[("scale_y_percent", 20)]);
+    let corner = spot(&bench, Grip::Side([-1.0, -1.0]));
+    near(
+        spot(&bench, Grip::Radius),
+        corner + egui::Vec2::splat(RADIUS_INSET),
+    );
+}
+
+/// The handle stops at the largest radius that is drawn: for a triangle this is
+/// the circle that touches all three sides.
+#[test]
+fn the_round_handle_of_a_triangle_stops_at_the_largest_circle() {
+    let triangle = ShapeKind::Polygon { sides: 3 };
+    let look = [(SHAPE_WIDTH, 6_000), (SHAPE_HEIGHT, 6_000)];
+    let mut bench = bench(triangle, &look, &[]);
+    pull(&mut bench, Grip::Radius, egui::vec2(0.0, 150.0));
+    let radius = stored(&drawn_shape(&bench), SHAPE_EFFECT)[SHAPE_CORNER_RADIUS];
+    // Twice the area over the way around.
+    let side = 6_000.0_f64;
+    let slanted = (side / 2.0).hypot(side);
+    let largest = side * side / (side + 2.0 * slanted);
+    assert!(
+        (f64_from(radius) - largest).abs() <= 1.0,
+        "{radius} {largest}"
+    );
+    near(
+        spot(&bench, Grip::Radius),
+        layout(&bench).placement.place(egui::vec2(
+            0.0,
+            layout(&bench).radius - layout(&bench).half.y,
+        )),
+    );
+}
+
+fn f64_from(value: i64) -> f64 {
+    f64::from(i32::try_from(value).unwrap())
+}
+
+/// How near a line has to be is counted on screen, however it is scaled.
+#[test]
+fn a_line_is_held_as_near_at_every_scale() {
+    for scale in [20, 100, 400] {
+        let look = [(SHAPE_WIDTH, 200_000 / scale)];
+        let bench = bench(ShapeKind::ARROW, &look, &[("scale_percent", scale)]);
+        let layout = layout(&bench);
+        for (away, held) in [(0.0, true), (9.0, true), (12.0, false), (30.0, false)] {
+            let spot = layout.placement.middle + egui::vec2(0.0, away);
+            let grip = held.then_some(Grip::Body);
+            assert_eq!(layout.grip_at(spot), grip, "{scale} {away}");
+        }
+    }
 }

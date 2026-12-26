@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use eframe::egui;
 use kinewright_core::{
-    Document, Effect, EffectId, LineEnd, OpError, Operation, ParamValue, PastePlan,
+    CompositeId, Document, Effect, EffectId, LineEnd, OpError, Operation, ParamValue, PastePlan,
     SHAPE_CORNER_RADIUS, SHAPE_EFFECT, SHAPE_HEIGHT, SHAPE_WIDTH, ShapeKind, TimeCode, TrackKind,
 };
 
@@ -19,6 +19,8 @@ const PLACED: i64 = 4_000;
 /// The least a drawn side can be, so that a flat drag still shows something.
 const LEAST: i64 = 50;
 const ROUNDING: i64 = 600;
+/// A drag shorter than this many points is a click that slipped.
+const SLIP: f32 = 6.0;
 
 /// A shape the menu offers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,11 +72,57 @@ impl ShapeTool {
 #[derive(Default)]
 pub(crate) struct Shapes {
     /// The shape the next drag on the picture draws.
-    tool: Option<ShapeTool>,
-    /// Where that drag began.
-    from: Option<egui::Pos2>,
+    drawing: Option<Drawing>,
     /// The handle being dragged on a shape that is already there.
     pub(crate) drag: Option<ShapeDrag>,
+    /// Whether there was a picture to work on since the last look.
+    pictured: bool,
+}
+
+/// A shape being drawn, and the timeline it is for.
+struct Drawing {
+    tool: ShapeTool,
+    timeline: CompositeId,
+    press: Option<Press>,
+}
+
+/// Where the button went down, and the frame on screen then.
+#[derive(Debug, Clone, Copy)]
+struct Press {
+    from: egui::Pos2,
+    at: TimeCode,
+}
+
+impl Shapes {
+    pub(crate) fn stop(&mut self) {
+        self.drawing = None;
+        self.drag = None;
+    }
+
+    const fn busy(&self) -> bool {
+        self.drawing.is_some() || self.drag.is_some()
+    }
+
+    fn tool(&self) -> Option<ShapeTool> {
+        self.drawing.as_ref().map(|drawing| drawing.tool)
+    }
+
+    /// Draw this shape next.
+    fn take_up(&mut self, tool: ShapeTool, timeline: CompositeId) {
+        self.stop();
+        self.pictured = true;
+        self.drawing = Some(Drawing {
+            tool,
+            timeline,
+            press: None,
+        });
+    }
+
+    const fn press(&mut self, press: Option<Press>) {
+        if let Some(drawing) = &mut self.drawing {
+            drawing.press = press;
+        }
+    }
 }
 
 /// Where a shape goes and how big it is, as its clip stores it.
@@ -282,7 +330,7 @@ impl KinewrightApp {
     /// The toolbar's menu of shapes. Choosing one draws it with the next drag
     /// on the picture.
     pub(crate) fn shape_menu(&mut self, ui: &mut egui::Ui) {
-        let chosen = self.focused().shapes.tool;
+        let chosen = self.focused().shapes.tool();
         let button = egui::Button::new("+ Shape").selected(chosen.is_some());
         let (response, _) = egui::containers::menu::MenuButton::from_button(button).ui(ui, |ui| {
             for tool in ShapeTool::ALL {
@@ -298,29 +346,78 @@ impl KinewrightApp {
     }
 
     fn choose_shape(&mut self, tool: ShapeTool) {
+        let session = self.focused_mut();
+        if session.shapes.tool() == Some(tool) {
+            session.shapes.stop();
+            return;
+        }
+        let at = session.position;
         if self.program_picture().is_none() {
             // Nothing to draw on, as in a project with no clips yet.
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(1.0));
-            self.add_drawn_shape(tool, Drawn::placed(screen.center(), screen));
+            self.add_drawn_shape(tool, Drawn::placed(screen.center(), screen), at);
             return;
         }
-        let shapes = &mut self.focused_mut().shapes;
-        shapes.tool = (shapes.tool != Some(tool)).then_some(tool);
-        shapes.from = None;
+        let timeline = self.focused().open_timeline();
+        self.focused_mut().shapes.take_up(tool, timeline);
     }
 
-    fn add_drawn_shape(&mut self, tool: ShapeTool, drawn: Drawn) {
+    fn add_drawn_shape(&mut self, tool: ShapeTool, drawn: Drawn, at: TimeCode) {
         let document = Arc::clone(self.focused().view());
-        let plan = add_shape(&document, tool, drawn, self.focused().position);
+        let plan = add_shape(&document, tool, drawn, at);
         if self.send_paste(plan.map_err(Into::into), None) {
             self.status = format!("Adding {}…", tool.label().to_lowercase());
-            self.focused_mut().shapes.tool = None;
+            self.focused_mut().shapes.stop();
         }
     }
 
     /// Whether the next drag on the picture draws a shape.
     pub(crate) fn drawing_a_shape(&self) -> bool {
-        self.focused().shapes.tool.is_some()
+        self.focused().shapes.drawing.is_some()
+    }
+
+    /// The one place that gives up drawing a shape or dragging a handle before
+    /// the button is released.
+    pub(crate) fn end_shape_gestures(&mut self, ctx: &egui::Context) {
+        let focused = self.focused_project;
+        for (index, project) in self.projects.iter_mut().enumerate() {
+            if index != focused {
+                project.shapes.stop();
+            }
+        }
+        let pictured = std::mem::take(&mut self.focused_mut().shapes.pictured);
+        let session = self.focused();
+        let shapes = &session.shapes;
+        if !shapes.busy() {
+            return;
+        }
+        let open = session.open_timeline();
+        let elsewhere = (shapes.drawing.as_ref()).is_some_and(|drawing| drawing.timeline != open)
+            || (shapes.drag.as_ref()).is_some_and(|drag| {
+                drag.timeline != open
+                    || session.selected_clip != Some(drag.clip.id)
+                    || session.view().clip(drag.clip.id).is_none()
+            });
+        if escaped_or_left(ctx) || elsewhere || !pictured {
+            self.focused_mut().shapes.stop();
+        }
+    }
+
+    /// Note that the picture is there to draw on.
+    pub(crate) fn shapes_have_a_picture(&mut self) {
+        self.focused_mut().shapes.pictured = true;
+    }
+
+    /// Stop playback on the frame on screen, which is what the pointer is about
+    /// to work on.
+    pub(crate) fn hold_the_picture(&mut self) -> TimeCode {
+        let at = self.focused().position;
+        if self.playing {
+            self.playback.pause();
+            self.playing = false;
+            self.seek_to(at);
+        }
+        at
     }
 
     /// Draw the chosen shape where the pointer drags on the picture, or at a
@@ -331,37 +428,66 @@ impl KinewrightApp {
         response: &egui::Response,
         image: egui::Rect,
     ) {
-        let Some(tool) = self.focused().shapes.tool else {
+        let Some(tool) = self.focused().shapes.tool() else {
             return;
         };
-        if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            let shapes = &mut self.focused_mut().shapes;
-            (shapes.tool, shapes.from) = (None, None);
-            return;
-        }
         if response.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
-        if response.drag_started() {
-            self.focused_mut().shapes.from = ui.input(|input| input.pointer.press_origin());
+        if let Some(from) = pressed_at(ui, response) {
+            let at = self.hold_the_picture();
+            self.focused_mut().shapes.press(Some(Press { from, at }));
         }
-        let pointer = response.interact_pointer_pos();
-        if response.clicked()
-            && let Some(at) = pointer
-        {
-            self.add_drawn_shape(tool, Drawn::placed(at, image));
-            return;
-        }
-        let (Some(from), Some(to)) = (self.focused().shapes.from, pointer) else {
+        let press = (self.focused().shapes.drawing.as_ref()).and_then(|drawing| drawing.press);
+        let Some(Press { from, at }) = press else {
             return;
         };
+        let released = response.clicked() || response.drag_stopped();
+        if released || !response.is_pointer_button_down_on() {
+            self.focused_mut().shapes.press(None);
+        }
+        let to = response.interact_pointer_pos().unwrap_or(from);
+        let slipped = from.distance(to) < SLIP;
+        if released && slipped {
+            self.add_drawn_shape(tool, Drawn::placed(from, image), at);
+            return;
+        }
         let even = ui.input(|input| input.modifiers.shift);
-        paint_sketch(&ui.painter_at(response.rect), tool.kind(), from, to, even);
-        if response.drag_stopped() {
-            self.focused_mut().shapes.from = None;
-            self.add_drawn_shape(tool, Drawn::dragged(tool.kind(), from, to, even, image));
+        if !slipped {
+            paint_sketch(&ui.painter_at(response.rect), tool.kind(), from, to, even);
+        }
+        if released {
+            let drawn = Drawn::dragged(tool.kind(), from, to, even, image);
+            self.add_drawn_shape(tool, drawn, at);
         }
     }
+}
+
+/// Where the button went down on this widget, in the frame it did.
+pub(crate) fn pressed_at(ui: &egui::Ui, response: &egui::Response) -> Option<egui::Pos2> {
+    let from = ui.input(|input| {
+        let pressed = input.pointer.primary_pressed();
+        pressed.then(|| input.pointer.press_origin()).flatten()
+    });
+    from.filter(|_| response.is_pointer_button_down_on() || response.clicked())
+}
+
+/// Whether Escape was pressed, with any other key held, or the window left.
+fn escaped_or_left(ctx: &egui::Context) -> bool {
+    ctx.input_mut(|input| {
+        let before = input.events.len();
+        input.events.retain(|event| {
+            !matches!(
+                event,
+                egui::Event::Key {
+                    key: egui::Key::Escape,
+                    pressed: true,
+                    ..
+                }
+            )
+        });
+        input.events.len() != before || input.events.contains(&egui::Event::WindowFocused(false))
+    })
 }
 
 #[cfg(test)]

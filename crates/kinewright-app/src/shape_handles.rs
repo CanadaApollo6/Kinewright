@@ -14,7 +14,7 @@ use crate::{
         motion_static_operation,
     },
     preview_ui::transform_geometry,
-    shapes_ui::{WHOLE, centidegrees, length, position, snapped},
+    shapes_ui::{WHOLE, centidegrees, length, position, pressed_at, snapped},
     theme::color,
 };
 
@@ -104,7 +104,7 @@ impl Layout {
         Self {
             kind,
             half,
-            radius: (look.corner_radius as f32 * unit).min(half.min_elem()),
+            radius: (look.corner_radius as f32 * unit).min(largest_radius(kind, half)),
             placement: Placement::of(clip, at, image),
         }
     }
@@ -119,14 +119,17 @@ impl Layout {
                 .to_vec();
         }
         let mut grips = Vec::new();
-        let inset = RADIUS_INSET / self.placement.across.length().max(0.01);
-        if self.kind.has_corners() && half.min_elem() > 2.0 * inset {
-            let inside = self.radius.max(inset);
+        let inset = egui::vec2(
+            RADIUS_INSET / self.placement.across.length().max(0.01),
+            RADIUS_INSET / self.placement.down.length().max(0.01),
+        );
+        if self.kind.has_corners() && half.x > 2.0 * inset.x && half.y > 2.0 * inset.y {
+            let inside = inset.max(egui::Vec2::splat(self.radius)) - half;
             let x = match self.kind {
-                ShapeKind::Rectangle => inside - half.x,
+                ShapeKind::Rectangle => inside.x,
                 _ => 0.0,
             };
-            grips.push((Grip::Radius, at(x, inside - half.y)));
+            grips.push((Grip::Radius, at(x, inside.y)));
         }
         let sides = [
             [-1.0, -1.0],
@@ -149,10 +152,16 @@ impl Layout {
         if let Some((grip, _)) = near {
             return Some(grip);
         }
-        let inside = (self.placement).undone(pointer - self.placement.middle);
-        let reach = if self.kind.is_line() { REACH } else { 0.0 };
-        (inside.x.abs() <= self.half.x && inside.y.abs() <= self.half.y + reach)
-            .then_some(Grip::Body)
+        let on_it = if self.kind.is_line() {
+            let half = self.placement.turned(egui::vec2(self.half.x, 0.0));
+            let from = pointer - self.placement.middle;
+            let along = (from.dot(half) / half.length_sq().max(1e-6)).clamp(-1.0, 1.0);
+            (from - half * along).length() <= REACH
+        } else {
+            let inside = (self.placement).undone(pointer - self.placement.middle);
+            inside.x.abs() <= self.half.x && inside.y.abs() <= self.half.y
+        };
+        on_it.then_some(Grip::Body)
     }
 
     fn paint(&self, painter: &egui::Painter) {
@@ -173,10 +182,33 @@ impl Layout {
     }
 }
 
-/// One handle being dragged, and the shape as it was when the drag began.
+/// The largest radius that is drawn on a shape with these half sides.
+#[allow(clippy::cast_possible_truncation, reason = "points on screen")]
+fn largest_radius(kind: ShapeKind, half: egui::Vec2) -> f32 {
+    let size = [half.x, half.y].map(|half| f64::from(half) * 2.0);
+    if half.min_elem() > 0.0 {
+        kind.largest_corner_radius(size) as f32
+    } else {
+        0.0
+    }
+}
+
+/// The longest side a shape can store, in points on a picture this big.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "stored lengths stop at a hundred thousand"
+)]
+fn longest(image: egui::Rect) -> f32 {
+    let most = kinewright_core::effect_descriptor(kinewright_core::SHAPE_EFFECT)
+        .and_then(|look| look.parameter(SHAPE_WIDTH))
+        .map_or(0, |width| width.max);
+    most as f32 * image.width().min(image.height()) / WHOLE
+}
+
+/// One handle being dragged, and the shape as it was when the button went down.
 pub(crate) struct ShapeDrag {
-    timeline: CompositeId,
-    clip: Clip,
+    pub(crate) timeline: CompositeId,
+    pub(crate) clip: Clip,
     at: TimeCode,
     grip: Grip,
     origin: egui::Pos2,
@@ -231,7 +263,8 @@ impl ShapeDrag {
                     ShapeKind::Rectangle => f32::midpoint(inside.x, inside.y),
                     _ => inside.y,
                 };
-                let radius = (self.layout.radius + by).clamp(0.0, self.layout.half.min_elem());
+                let largest = largest_radius(self.layout.kind, self.layout.half);
+                let radius = (self.layout.radius + by).clamp(0.0, largest);
                 let radius = length(radius, self.layout.placement.image);
                 vec![(look.id, SHAPE_CORNER_RADIUS, radius)]
             }
@@ -251,9 +284,11 @@ impl ShapeDrag {
         let share = if held.is_some() { 1.0 } else { 2.0 };
         let old = self.layout.half * 2.0;
         let pulled = placement.undone(step) * egui::vec2(x, y) * share;
-        let mut new = (old + pulled).max(egui::Vec2::ZERO);
+        let longest = longest(placement.image);
+        let mut new = (old + pulled).clamp(egui::Vec2::ZERO, egui::Vec2::splat(longest));
         if even && x != 0.0 && y != 0.0 && old.min_elem() > 0.0 {
-            new = old * (new / old).max_elem();
+            let grown = (new / old).max_elem();
+            new = old * grown.min(longest / old.max_elem());
         }
         let size = [new.x, new.y].map(|side| length(side, placement.image));
         let mut writes: Vec<_> = (names.iter())
@@ -277,6 +312,10 @@ impl ShapeDrag {
         let mut reach = placement.place(egui::vec2(end * half, 0.0)) + step - fixed;
         if even {
             reach = snapped(reach);
+        }
+        let longest = longest(placement.image) * placement.across.length();
+        if reach.length() > longest {
+            reach *= longest / reach.length();
         }
         // The line runs from its start to its end, whichever is dragged.
         let along = reach * end;
@@ -345,31 +384,33 @@ impl KinewrightApp {
         {
             ui.ctx().set_cursor_icon(icon);
         }
+        if let Some(origin) = pressed_at(ui, response)
+            && let Some(grip) = layout.grip_at(origin)
+        {
+            self.hold_the_picture();
+            self.focused_mut().shapes.drag = Some(ShapeDrag {
+                timeline,
+                clip: clip.clone(),
+                at: *at,
+                grip,
+                origin,
+                layout,
+            });
+        }
         let mut pending = InspectorEdits::default();
         if response.drag_started() {
-            let origin = ui.input(|input| input.pointer.press_origin());
-            self.focused_mut().shapes.drag = origin.and_then(|origin| {
-                Some(ShapeDrag {
-                    timeline,
-                    clip: clip.clone(),
-                    at: *at,
-                    grip: layout.grip_at(origin)?,
-                    origin,
-                    layout,
-                })
-            });
             pending.begin_gesture();
         }
         if is_live_drag(response)
             && gesture_value_changed(response)
             && let Some(pointer) = response.interact_pointer_pos()
             && let Some(drag) = &self.focused().shapes.drag
-            && (drag.timeline, drag.clip.id, drag.at) == (timeline, clip.id, *at)
+            && (drag.timeline, drag.clip.id) == (timeline, clip.id)
         {
             let even = ui.input(|input| input.modifiers.shift);
             drag.follow(clip, drag.writes(pointer, even), &mut pending);
         }
-        if response.drag_stopped() {
+        if !response.is_pointer_button_down_on() {
             self.focused_mut().shapes.drag = None;
         }
         self.submit_inspector_edits(pending);
@@ -404,4 +445,4 @@ impl ShapeDrag {
 
 #[cfg(test)]
 #[path = "shape_handles_tests.rs"]
-mod tests;
+pub(crate) mod tests;

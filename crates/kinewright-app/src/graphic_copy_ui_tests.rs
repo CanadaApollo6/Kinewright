@@ -256,6 +256,20 @@ impl Bench {
             .map(|(_, rect)| *rect)
     }
 
+    /// Everything drawn under this name, in order.
+    pub(crate) fn rects(&self, name: &str) -> Vec<egui::Rect> {
+        (self.rects.iter().filter(|(held, _)| held == name))
+            .map(|(_, rect)| *rect)
+            .collect()
+    }
+
+    /// Give the Program viewer a picture this many pixels big.
+    pub(crate) fn show_picture(&mut self, size: [usize; 2]) {
+        let picture = egui::ColorImage::filled(size, egui::Color32::GRAY);
+        let options = egui::TextureOptions::LINEAR;
+        self.app.texture = Some(self.ctx.load_texture("picture", picture, options));
+    }
+
     pub(crate) fn press(&mut self, name: &str, draw: Draw) {
         // A window's first frames only measure and place it.
         for _ in 0..3 {
@@ -273,12 +287,6 @@ impl Bench {
     }
 
     pub(crate) fn drag(&mut self, from: egui::Pos2, to: egui::Pos2, draw: Draw) {
-        let button = |pos, pressed| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
         self.frame(vec![egui::Event::PointerMoved(from)], draw);
         self.frame(vec![button(from, true)], draw);
         if from != to {
@@ -415,6 +423,16 @@ impl Bench {
                 color_token: 0,
             },
         });
+    }
+}
+
+/// The first mouse button going down or up here.
+pub(crate) fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
     }
 }
 

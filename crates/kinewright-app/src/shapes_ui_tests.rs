@@ -5,7 +5,7 @@ use kinewright_core::{
 
 use super::*;
 use crate::{
-    graphic_copy_ui::tests::{Bench, Draw},
+    graphic_copy_ui::tests::{Bench, Draw, button},
     timeline_ui::empty_track,
 };
 
@@ -44,8 +44,11 @@ pub(crate) fn image() -> egui::Rect {
     egui::Rect::from_min_size(egui::pos2(50.0, 50.0), egui::vec2(640.0, 360.0))
 }
 
-/// What the Program viewer does with a shape.
+/// What the Program viewer does with a shape, on a picture that is always in
+/// the same place.
 pub(crate) const PICTURE: Draw = |app, ui| {
+    app.end_shape_gestures(ui.ctx());
+    app.shapes_have_a_picture();
     let response = ui.allocate_rect(ui.max_rect(), egui::Sense::click_and_drag());
     if let Some(shape) = app.shape_on_picture().filter(|_| !app.drawing_a_shape()) {
         app.handle_shape_drag(ui, &response, image(), &shape);
@@ -53,6 +56,44 @@ pub(crate) const PICTURE: Draw = |app, ui| {
     app.draw_shape_on_picture(ui, &response, image());
 };
 const MENU: Draw = |app, ui| app.shape_menu(ui);
+/// The viewer itself, after what every frame of the app does first.
+const VIEWER: Draw = |app, ui| {
+    app.end_shape_gestures(ui.ctx());
+    app.program_viewer(ui, 460.0);
+};
+
+fn choose(bench: &mut Bench, tool: ShapeTool) {
+    let session = bench.app.focused_mut();
+    let timeline = session.open_timeline();
+    session.shapes.take_up(tool, timeline);
+}
+
+/// A Program viewer with a picture, and where the picture is.
+fn viewer() -> (Bench, egui::Rect) {
+    let mut bench = bench();
+    bench.show_picture([640, 360]);
+    bench.frame(Vec::new(), VIEWER);
+    let image = bench.rect("program_picture").expect("a picture");
+    (bench, image)
+}
+
+fn escape(modifiers: egui::Modifiers) -> egui::Event {
+    egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    }
+}
+
+fn shapes_in(document: &Document) -> usize {
+    let shots = document.composites.iter().map(|shot| &shot.tracks);
+    (shots.chain([&document.tracks]).flatten())
+        .flat_map(|track| &track.clips)
+        .filter(|clip| matches!(clip.content, ClipContent::Shape(_)))
+        .count()
+}
 
 fn bench() -> Bench {
     let mut bench = Bench::on(project());
@@ -88,7 +129,7 @@ fn values(pairs: &[(&str, i64)]) -> BTreeMap<String, i64> {
 fn a_shape_is_drawn_where_the_pointer_drags_and_is_one_step_to_undo() {
     let mut bench = bench();
     let before = bench.document();
-    bench.app.focused_mut().shapes.tool = Some(ShapeTool::Ellipse);
+    choose(&mut bench, ShapeTool::Ellipse);
     let middle = image().center();
     bench.drag(
         middle + egui::vec2(-36.0, 18.0),
@@ -121,7 +162,7 @@ fn a_shape_is_drawn_where_the_pointer_drags_and_is_one_step_to_undo() {
 #[test]
 fn an_arrow_points_the_way_it_was_drawn() {
     let mut bench = bench();
-    bench.app.focused_mut().shapes.tool = Some(ShapeTool::Arrow);
+    choose(&mut bench, ShapeTool::Arrow);
     let middle = image().center();
     bench.drag(
         middle,
@@ -142,25 +183,17 @@ fn an_arrow_points_the_way_it_was_drawn() {
 #[test]
 fn a_click_places_a_shape_and_escape_puts_the_tool_away() {
     let mut bench = bench();
-    let shapes = |bench: &Bench| bench.document().tracks.len() - 1;
-    bench.app.focused_mut().shapes.tool = Some(ShapeTool::Polygon);
-    let escape = egui::Event::Key {
-        key: egui::Key::Escape,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers: egui::Modifiers::NONE,
-    };
-    bench.frame(vec![escape], PICTURE);
+    choose(&mut bench, ShapeTool::Polygon);
+    bench.frame(vec![escape(egui::Modifiers::NONE)], PICTURE);
     let at = image().center() + egui::vec2(64.0, 0.0);
     bench.drag(at, at, PICTURE);
     bench.settle();
-    assert_eq!(shapes(&bench), 0);
+    assert_eq!(shapes_in(&bench.document()), 0);
 
-    bench.app.focused_mut().shapes.tool = Some(ShapeTool::Polygon);
+    choose(&mut bench, ShapeTool::Polygon);
     bench.drag(at, at, PICTURE);
     bench.settle();
-    assert_eq!(shapes(&bench), 1);
+    assert_eq!(shapes_in(&bench.document()), 1);
     let shape = drawn_shape(&bench);
     assert_eq!(stored(&shape, "transform")["x_basis_points"], 1_000);
     assert_eq!(stored(&shape, SHAPE_EFFECT)["width_basis_points"], PLACED);
@@ -236,7 +269,7 @@ fn a_shape_is_drawn_in_the_open_shot() {
     bench.app.open_shot(CompositeId(1));
     bench.settle();
     bench.app.focused_mut().position = TimeCode(10);
-    bench.app.focused_mut().shapes.tool = Some(ShapeTool::Rectangle);
+    choose(&mut bench, ShapeTool::Rectangle);
     let middle = image().center();
     bench.drag(middle, middle + egui::vec2(90.0, 90.0), PICTURE);
     bench.settle();
@@ -270,4 +303,106 @@ fn shift_draws_even_sides_and_eighths_of_a_circle() {
         image(),
     );
     assert_eq!(flat.size, [2_500, LEAST]);
+}
+
+/// Every way to give up a shape that is being drawn, half way through the drag.
+#[test]
+fn a_shape_half_drawn_is_dropped() {
+    type End = fn(&mut Bench);
+    let ends: [(&str, End); 6] = [
+        ("Escape", |bench| {
+            bench.frame(vec![escape(egui::Modifiers::NONE)], VIEWER);
+        }),
+        ("Escape with Shift", |bench| {
+            bench.frame(vec![escape(egui::Modifiers::SHIFT)], VIEWER);
+        }),
+        ("another window", |bench| {
+            bench.frame(vec![egui::Event::WindowFocused(false)], VIEWER);
+        }),
+        ("no picture", |bench| {
+            let picture = bench.app.texture.take();
+            bench.frame(Vec::new(), VIEWER);
+            bench.frame(Vec::new(), VIEWER);
+            bench.app.texture = picture;
+        }),
+        ("another project", |bench| {
+            bench.app.new_project();
+            assert_eq!(bench.app.focused_project, 1, "{}", bench.app.status);
+            bench.show_picture([640, 360]);
+            bench.frame(Vec::new(), VIEWER);
+            assert!(!bench.app.drawing_a_shape());
+            bench.app.focus_project(0);
+            bench.show_picture([640, 360]);
+        }),
+        ("another shot", |bench| {
+            bench.app.open_shot(CompositeId(1));
+            bench.settle();
+            bench.show_picture([640, 360]);
+        }),
+    ];
+    for (what, end) in ends {
+        let (mut bench, image) = viewer();
+        let shot = Operation::AddComposite {
+            composite: CompositeId(1),
+            name: "Empty".to_owned(),
+        };
+        bench.app.send_operation(shot);
+        bench.settle();
+        choose(&mut bench, ShapeTool::Rectangle);
+        let (from, to) = (image.center(), image.center() + egui::vec2(80.0, 60.0));
+        bench.frame(vec![egui::Event::PointerMoved(from)], VIEWER);
+        bench.frame(vec![button(from, true)], VIEWER);
+        bench.frame(vec![egui::Event::PointerMoved(to)], VIEWER);
+        assert!(bench.app.drawing_a_shape(), "{what}");
+        end(&mut bench);
+        bench.frame(vec![button(to, false)], VIEWER);
+        assert!(!bench.app.drawing_a_shape(), "{what}");
+        bench.drag(from, to, VIEWER);
+        bench.settle();
+        for project in &bench.app.projects {
+            assert_eq!(shapes_in(&project.document), 0, "{what}");
+        }
+    }
+}
+
+#[test]
+fn a_drag_that_ends_where_it_began_is_a_click() {
+    for tool in [ShapeTool::Rectangle, ShapeTool::Arrow] {
+        let (mut bench, image) = viewer();
+        choose(&mut bench, tool);
+        let from = image.center();
+        bench.frame(vec![egui::Event::PointerMoved(from)], VIEWER);
+        bench.frame(vec![button(from, true)], VIEWER);
+        for by in [30.0, 3.0] {
+            let to = from + egui::vec2(by, 1.0);
+            bench.frame(vec![egui::Event::PointerMoved(to)], VIEWER);
+        }
+        bench.frame(vec![button(from + egui::vec2(3.0, 1.0), false)], VIEWER);
+        bench.settle();
+        let shape = drawn_shape(&bench);
+        assert_eq!(stored(&shape, SHAPE_EFFECT)[SHAPE_WIDTH], PLACED);
+        let place = stored(&shape, "transform");
+        assert_eq!(
+            place,
+            values(&[("x_basis_points", 0), ("y_basis_points", 0)])
+        );
+    }
+}
+
+#[test]
+fn drawing_holds_the_picture_at_the_frame_of_the_press() {
+    let (mut bench, image) = viewer();
+    choose(&mut bench, ShapeTool::Ellipse);
+    bench.app.playing = true;
+    let (from, to) = (image.center(), image.center() + egui::vec2(80.0, 60.0));
+    bench.frame(vec![egui::Event::PointerMoved(from)], VIEWER);
+    assert!(bench.app.playing);
+    bench.frame(vec![button(from, true)], VIEWER);
+    assert!(!bench.app.playing);
+    // A frame that was already on its way.
+    bench.app.focused_mut().position = TimeCode(13);
+    bench.frame(vec![egui::Event::PointerMoved(to)], VIEWER);
+    bench.frame(vec![button(to, false)], VIEWER);
+    bench.settle();
+    assert_eq!(drawn_shape(&bench).timeline_start, TimeCode(10));
 }
