@@ -491,6 +491,16 @@ fn studio_cache_hits_revalidate_on_the_worker_and_revoke_on_paint() {
     assert!(measured.contains("88.24 nits"), "{measured}");
     let proof = app.working_proof_cache.cached_proof().unwrap();
     allowed.store(false, Ordering::Release);
+    use crate::preview_ui::{QcMaskConditions, QcMaskStatus, QcMaskView};
+    let key = mask_key(&app);
+    app.qc_mask.set_view(QcMaskView::Clipping);
+    program(&mut app, &ctx);
+    drain_mask(&mut app);
+    assert_eq!(
+        app.qc_mask.status(key, QcMaskConditions::default()),
+        QcMaskStatus::Unavailable(WorkerError::Media(MediaError::MediaAdmissionRequired))
+    );
+    app.qc_mask.set_view(QcMaskView::Off);
     let refused = measure(&mut app, &ctx);
     assert!(!refused.contains("Frame estimate"), "{refused}");
     assert_eq!(
@@ -504,7 +514,14 @@ fn studio_cache_hits_revalidate_on_the_worker_and_revoke_on_paint() {
         &proof,
         &app.working_proof_cache.cached_proof().unwrap()
     ));
+    app.qc_mask.set_view(QcMaskView::Clipping);
+    program(&mut app, &ctx);
+    finish_mask(&mut app, &ctx);
+    assert!(app.qc_mask.texture_for(key).is_some());
     origin.revoke_legacy_media();
+    program(&mut app, &ctx);
+    assert!(app.qc_mask.texture_for(key).is_none());
+    assert!(!app.qc_mask.is_pending());
     let blocked = draw(&mut app, &ctx);
     assert!(
         !blocked.contains("Frame estimate") && blocked.contains("Media unavailable"),
@@ -621,13 +638,17 @@ fn mask_key(app: &KinewrightApp) -> crate::preview_ui::QcMaskKey {
     }
 }
 
-fn finish_mask(app: &mut KinewrightApp, ctx: &egui::Context) -> (String, Vec<[u8; 4]>) {
+fn drain_mask(app: &mut KinewrightApp) {
     let deadline = Instant::now() + Duration::from_secs(30);
     while app.qc_mask.is_pending() {
         assert!(Instant::now() < deadline);
         app.qc_mask.poll(app.focused().revision);
         thread::sleep(Duration::from_millis(2));
     }
+}
+
+fn finish_mask(app: &mut KinewrightApp, ctx: &egui::Context) -> (String, Vec<[u8; 4]>) {
+    drain_mask(app);
     let output = ctx.run_ui(egui::RawInput::default(), |ui| app.program_viewer(ui, 200.));
     let text = theme::painted_text(&output).join(" ");
     let texture = app
