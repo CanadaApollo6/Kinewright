@@ -780,3 +780,49 @@ fn a_followed_single_shape_gets_no_windows() {
         .unwrap();
     assert!(follow(MotionTarget::Mask).apply(&mut other).is_err());
 }
+
+#[test]
+fn copied_values_cannot_uncover_a_rotation_hidden_in_the_source() {
+    let mut doc = document(mask(&[("width_percent", 40)]));
+    let destination = ClipId(2);
+    let count = keys(&[(0, 0), (10, 1)], KeyframeInterpolation::Hold);
+    let mut target = mask(&[]);
+    target
+        .keyframes
+        .insert("window_count".into(), count.clone());
+    Operation::AddSolidClip {
+        track: TrackId(1),
+        timeline_start: LENGTH,
+        duration: LENGTH,
+        color: SolidColor { r: 9, g: 9, b: 9 },
+    }
+    .apply(&mut doc)
+    .unwrap();
+    Operation::AddEffect {
+        clip: destination,
+        effect: target,
+    }
+    .apply(&mut doc)
+    .unwrap();
+
+    // A single shape can still have dormant values in a saved file.
+    let name = "window0_rotation_centidegrees";
+    doc.tracks[0].clips[0].effects[0]
+        .parameters
+        .insert(name.into(), ParamValue::Integer(4500));
+    doc.validate().unwrap();
+    let source = effect(&doc).clone();
+    Operation::CopyClipAttributes {
+        from_clip: CLIP,
+        to_clip: destination,
+        names: None,
+        include_keyframes: false,
+    }
+    .apply(&mut doc)
+    .unwrap();
+    assert_eq!(effect(&doc), &source);
+    let copied = &doc.clip(destination).unwrap().effects[0];
+    assert_eq!(copied.static_integer_parameter("width_percent"), Some(40));
+    assert_eq!(copied.keyframes["window_count"], count);
+    assert_eq!(copied.static_integer_parameter(name), None);
+}

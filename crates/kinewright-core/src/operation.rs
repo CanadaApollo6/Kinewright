@@ -4870,7 +4870,12 @@ fn copy_clip_attributes(
     }
     let in_scope =
         |effect_name: &str| names.is_none_or(|list| list.iter().any(|name| name == effect_name));
-    let source = doc.tracks[from_track].clips[from_index].effects.clone();
+    // Destination count keys could otherwise reveal dormant values in a
+    // single shape copied from an older project.
+    let mut source = doc.tracks[from_track].clips[from_index].effects.clone();
+    for effect in &mut source {
+        crate::drop_unused_mask_windows(effect);
+    }
     let mut result = doc.tracks[to_track].clips[to_index].effects.clone();
     let mut slots: std::collections::BTreeMap<String, Vec<usize>> =
         std::collections::BTreeMap::new();
