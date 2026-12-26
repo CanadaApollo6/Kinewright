@@ -2097,6 +2097,9 @@ impl TestHooks {
 }
 
 #[cfg(test)]
+mod hdr_metadata_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::{TempDirectory, run_ffmpeg};
