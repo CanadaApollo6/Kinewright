@@ -288,7 +288,7 @@ impl KinewrightApp {
             grant.check().err().map(|error| error.to_string())
         } else if let Some(inputs) = &self.focused().studio.manual_inputs {
             inputs
-                .check_read_authority()
+                .check_local_grant()
                 .err()
                 .map(|error| error.to_string())
         } else {

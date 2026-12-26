@@ -199,7 +199,7 @@ impl KinewrightApp {
         if dialog.settings.exact
             && blocked.is_none()
             && let Some(inputs) = &session.studio.manual_inputs
-            && let Err(error) = inputs.check_read_authority()
+            && let Err(error) = inputs.check_local_grant()
         {
             blocked = Some(error.to_string());
         }
