@@ -280,3 +280,35 @@ impl Builder {
         Some(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_audio_only_timing_is_independent_of_the_first_picture_fix() {
+        for video in [None, Some((0, (1, 1000), 0))] {
+            let mut clock = RecordingClock {
+                audio: (1, (1, 48_000), 0),
+                video,
+                runs: vec![Run {
+                    stream: 0..480,
+                    start: 0,
+                }],
+                checksum: [0; 32],
+            };
+            let mut old = kinewright_hash::Sha256::new();
+            let header =
+                serde_json::to_vec(&("recording-v1", "recording", clock.audio, video)).unwrap();
+            old.update(&header);
+            for n in [0_u64, 480, 0] {
+                old.update(&n.to_le_bytes());
+            }
+            clock.checksum = old.finalize();
+            assert_eq!(clock.valid("recording", 480), video.is_none());
+            assert!(!clock.valid("another recording", 480));
+            clock.runs[0].start = 1;
+            assert!(!clock.valid("recording", 480));
+        }
+    }
+}
