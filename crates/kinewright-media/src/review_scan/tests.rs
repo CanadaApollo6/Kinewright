@@ -13,6 +13,7 @@
     reason = "synthetic test signals of a few seconds; a look is a set of switches"
 )]
 mod sample_audio;
+mod sample_speech;
 
 use std::collections::BTreeMap;
 use std::fs::File;

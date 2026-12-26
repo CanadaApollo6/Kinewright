@@ -504,7 +504,10 @@ impl TranscriptService {
         let Some(live) = self.requests.timeline_words(&asset.path) else {
             return Ok(None);
         };
-        if !Arc::ptr_eq(transcript, &live.frames) || index >= live.frames.words.len() {
+        if !Arc::ptr_eq(transcript, &live.frames)
+            || !live.matches_source(asset)
+            || index >= live.frames.words.len()
+        {
             return Ok(None);
         }
         let requested = TimeCode::ZERO..document.duration;
@@ -515,6 +518,12 @@ impl TranscriptService {
             .flat_map(|track| &track.clips)
             .filter(|clip| clip.asset == transcript.asset)
         {
+            // Navigation can use a different placement of this exact word.
+            // Caption generation must still account for every audible cut.
+            if clip.sample_audio().is_some() && matches!(live.timing, WordTiming::Recognized(None))
+            {
+                continue;
+            }
             let Some(projection) = AudioProjection::new(document, clip)? else {
                 continue;
             };
@@ -670,7 +679,7 @@ impl TranscriptWorker {
             cancellation.clone(),
             identity.clone(),
             language.map(str::to_owned),
-            profile_target,
+            profile_target.is_some(),
             // Model work retains the certified descriptor until decoding finishes.
             job.source.clone(),
             move |processed| {
@@ -686,25 +695,41 @@ impl TranscriptWorker {
             },
         )
         .map_err(MediaError::from);
-        input.verify(job)?;
-        let completed = recognized.map(|recognized| StoredTranscript {
-            content_sha256: content_sha256.clone(),
-            identity: recognized.identity,
-            source_fps: asset.fps,
-            source_frames: asset.duration,
-            audio_stream,
-            language: language.map(str::to_owned),
-            recognition: recognized.recognition,
-            recording_v1: recognized
-                .recording
-                .filter(|clock| input.supports_timing() && clock.audio.0 == audio_stream)
-                .map(|clock| clock.bound(content_sha256)),
-        });
-        let stored = self.store.save_completed(completed, cancellation)?;
-        input.verify(job)?;
-        self.publish(job, stored)?;
-        Ok(())
+        self.finish_recognition(job, &input, audio_stream, profile_target, recognized)
     }
+
+    fn finish_recognition(
+        &self,
+        job: &TranscriptJob,
+        input: &Input,
+        audio_stream: u32,
+        profile_target: Option<crate::sound_profile::ProfileTarget>,
+        recognized: Result<recognizer::queue::Recognized, MediaError>,
+    ) -> Result<(), MediaError> {
+        input.verify(job)?;
+        let completed = recognized.and_then(|recognized| {
+            if let (Some(target), Some(profile)) = (profile_target, recognized.profile) {
+                target.save(profile, &job.cancellation)?;
+            }
+            Ok(StoredTranscript {
+                content_sha256: input.content.clone(),
+                identity: recognized.identity,
+                source_fps: job.asset.fps,
+                source_frames: job.asset.duration,
+                audio_stream,
+                language: job.recipe.language.clone(),
+                recognition: recognized.recognition,
+                recording_v1: recognized
+                    .recording
+                    .filter(|clock| input.supports_timing() && clock.audio.0 == audio_stream)
+                    .map(|clock| clock.bound(&input.content)),
+            })
+        });
+        let stored = self.store.save_completed(completed, &job.cancellation)?;
+        input.verify(job)?;
+        self.publish(job, stored)
+    }
+
     /// The job's verified weights, or `None` once it waits for the person to approve a download.
     fn model_root(&self, job: &TranscriptJob) -> Result<Option<PathBuf>, MediaError> {
         let model = job.model;
@@ -954,6 +979,15 @@ fn source_frame(
 }
 
 impl TimelineWords {
+    fn matches_source(&self, asset: &MediaAsset) -> bool {
+        self.frames.source_fps == asset.fps
+            && asset
+                .source_fingerprint
+                .content_sha256
+                .as_ref()
+                .is_none_or(|digest| *digest == self.frames.content_sha256)
+    }
+
     fn project(
         &self,
         index: usize,
@@ -965,8 +999,9 @@ impl TimelineWords {
             (WordTiming::Recognized(Some(timing)), true) => {
                 Ok(projection.recorded(&timing.clock, timing.spans[index].clone(), requested))
             }
-            // A bounded recognition can end entirely before the first picture.
-            (WordTiming::Recognized(None), true) => Ok(None),
+            (WordTiming::Recognized(None), true) => Err(MediaError::Backend(
+                "The recording timing is unavailable for this transcript".into(),
+            )),
             _ => {
                 let word = &self.frames.words[index];
                 projection.span(&(word.source_start..word.source_end), requested)
@@ -1006,6 +1041,12 @@ where
             };
             if !projection.overlaps(&requested) {
                 continue;
+            }
+            if !transcript.matches_source(asset) {
+                return Err(MediaError::Backend(format!(
+                    "The transcript no longer matches {}",
+                    asset.name
+                )));
             }
             for (index, word) in transcript.frames.words.iter().enumerate() {
                 let span = transcript.project(

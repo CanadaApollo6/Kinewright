@@ -609,4 +609,4 @@ fn tenth_db(decibels: f64) -> i32 {
 
 #[cfg(test)]
 #[path = "sound_cue_ui_tests.rs"]
-mod tests;
+mod cue_checks;

@@ -1045,3 +1045,104 @@ fn stalled_picture_and_video_tails_bound_the_cold_read() {
         assert_eq!(first, Err(positioned::uncertain()));
     }
 }
+
+fn numbered_movie() -> GeneratedMedia {
+    crate::initialize_ffmpeg().unwrap();
+    GeneratedMedia::ffmpeg(
+        "selected-picture",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=32x32:r=30:d=32",
+            "-itsoffset",
+            "0.2",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:s=32x32:r=30:d=32",
+            "-f",
+            "lavfi",
+            "-i",
+            r"aevalsrc=(mod(n\,239)+1)/512|-(mod(n\,241)+1)/512:s=48000:n=960:d=32",
+            "-map",
+            "0:v",
+            "-map",
+            "1:v",
+            "-map",
+            "2:a",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "30",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        "mkv",
+    )
+}
+
+#[test]
+fn certified_matroska_positions_pairs_on_the_selected_picture_even_after_a_seek() {
+    let file = numbered_movie();
+    let path = file.path();
+    let source = interruption_tests::Lease::default().source(path);
+    let _deny = crate::locator::DenyLocatorOpens::enter();
+    let cancel = ExportCancellation::default();
+    let pairs = |start| {
+        (start..start + 1024)
+            .flat_map(|n: u64| {
+                let level = |period: u64| f32::from(u8::try_from(n % period + 1).unwrap()) / 512.;
+                [level(239), -level(241)]
+            })
+            .collect::<Vec<_>>()
+    };
+    for (video, skip) in [(Some(1), 9_600), (Some(0), 0), (None, 0)] {
+        let selected = source
+            .clone()
+            .with_selected_streams(video, Some(2))
+            .unwrap();
+        let bound = Some(&selected);
+        let frame_clip =
+            decode_audio_samples_with_source(path, 0..1024, true, 48_000, 2, &cancel, bound)
+                .unwrap();
+        check_pcm(&frame_clip, &pairs(0));
+        for start in [0, 31 * 48_000 + 17] {
+            let read = read_positioned_stereo(path, bound, start..start + 1024, &cancel).unwrap();
+            check_pcm(&read.samples, &pairs(start + skip));
+        }
+    }
+}
+
+#[test]
+fn certified_matroska_keeps_admission_stamps_and_places_analysis_on_picture() {
+    let file = numbered_movie();
+    let source = interruption_tests::Lease::default()
+        .source(file.path())
+        .with_selected_streams(Some(1), Some(2))
+        .unwrap();
+    let _deny = crate::locator::DenyLocatorOpens::enter();
+    let cancel = ExportCancellation::default();
+    let probe = source.probe(cancel.shared_signal()).unwrap();
+    let mut decoder =
+        AudioDecoder::open_cancellable(file.path(), 16_000, 1, 0..16_000, Some(&source), &cancel)
+            .unwrap();
+    let mut clock = analysis_clock::AnalysisClock::new(&decoder, Some(&source));
+    let mut fed = 0;
+    while let Some(chunk) = clock.next_chunk(&mut decoder, None).unwrap() {
+        fed += chunk.len() as u64;
+    }
+    let timing = clock.finish(fed).unwrap();
+    assert_eq!(
+        timing.video,
+        Some((1, (1, 1000), probe.streams[1].timestamp_origin))
+    );
+    assert_eq!(
+        timing.audio,
+        (2, (1, 1000), probe.streams[2].timestamp_origin)
+    );
+    assert_eq!(timing.project(0..9_600, 0..48_000), None);
+    assert_eq!(timing.project(9_600..9_601, 0..48_000), Some(0..1));
+}

@@ -239,12 +239,10 @@ fn sound_before_picture_does_not_shift_the_trim() {
 
 #[test]
 fn early_matroska_audio_matches_the_admitted_mix() {
-    // In this container the first picture can fall beyond the certified
-    // probe. Compare against the recording clock the admitted mixer used.
     let (sources, _) = review(&movie("movie.mkv", -200, None));
     assert_eq!(sounding_hops(&sources, 0), (40..70).collect::<Vec<_>>());
     let nested = sounding_hops(&sources, 1);
-    assert_eq!(nested.len(), 30);
+    assert_eq!(nested, (20..50).collect::<Vec<_>>());
     assert_eq!(sounding_hops(&sources, 2), nested);
 }
 
@@ -314,5 +312,62 @@ fn a_review_read_refuses_unselected_short_or_overlapping_sound() {
         assert!(read(&video, 200).is_err());
         assert!(read(&pinned, 1750).is_err());
         assert!(read(&disputed, 650).is_err());
+    }
+}
+
+#[test]
+fn certified_matroska_has_a_picture_at_frame_zero() {
+    use crate::{cache::FrameCache, decode::VideoDecoder, frame::WorkingFrame};
+
+    for offset in [-200, 0, 200] {
+        let sources = movie("movie.mkv", offset, None);
+        let pinned = sources.pinned.source(SPEECH).unwrap();
+        let _deny = crate::locator::DenyLocatorOpens::enter();
+        let asset = &sources.speech;
+        let Operation::SetAssetColorDescription {
+            color_description, ..
+        } = kinewright_core::assume_rec709_operation(SPEECH, &asset.color_description)
+        else {
+            unreachable!()
+        };
+        let mut video = VideoDecoder::open_certified(
+            &asset.path,
+            asset.fps,
+            None,
+            &color_description,
+            None,
+            &pinned,
+            None,
+        )
+        .unwrap();
+        let mut frames = FrameCache::<WorkingFrame>::new(2);
+        video
+            .decode_window(TimeCode::ZERO, TimeCode::ZERO, &mut frames)
+            .unwrap();
+        assert!(frames.contains(TimeCode::ZERO), "offset {offset}");
+        video
+            .decode_window_sequential(TimeCode(1), TimeCode(1), &mut frames)
+            .unwrap();
+        assert!(frames.contains(TimeCode(1)), "offset {offset}");
+    }
+}
+
+#[test]
+fn certified_matroska_counts_sound_from_the_first_picture() {
+    for (offset, expected) in [(0, 76_800), (200, 86_400), (-200, 67_200)] {
+        let sources = movie("movie.mkv", offset, None);
+        let path = &sources.speech.path;
+        let cancel = ExportCancellation::default();
+        assert_eq!(
+            crate::audio::decoded_audio_frames(path, &cancel).unwrap(),
+            expected
+        );
+        let pinned = sources.pinned.source(SPEECH).unwrap();
+        let _deny = crate::locator::DenyLocatorOpens::enter();
+        assert_eq!(
+            crate::audio::count_audio_frames(path, Some(&pinned), &cancel).unwrap(),
+            expected,
+            "offset {offset}"
+        );
     }
 }
