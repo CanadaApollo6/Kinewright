@@ -429,6 +429,9 @@ fn media_refusal(error: &MediaError, field: &str) -> ScopeError {
 }
 
 #[cfg(test)]
+mod hdr_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

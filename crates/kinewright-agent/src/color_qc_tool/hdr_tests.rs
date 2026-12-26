@@ -1,0 +1,301 @@
+use super::*;
+use kinewright_core::{
+    ColorContext, Command, Effect, Event, ParamValue, Query, QueryResult, RefusedMedia,
+};
+use kinewright_media::{
+    FfmpegMediaEngine,
+    test_support::{GeneratedMedia, TempDirectory, single_clip_document},
+};
+use kinewright_project::operation_actor::Core;
+use rmcp::{
+    RoleClient, ServiceExt as _, model::CallToolRequestParams,
+    transport::StreamableHttpClientTransport,
+};
+
+fn inspect(doc: &Arc<Document>, analysis: &dyn Analysis, args: Value) -> Result<Value, ScopeError> {
+    get_color_qc(
+        doc,
+        TimelineRevision(7),
+        analysis,
+        &serde_json::from_value(args).unwrap(),
+    )
+}
+
+#[test]
+fn delivery_rejections_precede_rendering_and_preserve_the_field() {
+    let mut doc = Arc::new(Document {
+        duration: TimeCode(2),
+        ..Document::default()
+    });
+    for lane in ["preview_sdr", "sdr_from_hdr", "youtube_hlg"] {
+        let err = inspect(&doc, &RefusedMedia, json!({"delivery_lane":lane})).unwrap_err();
+        assert_eq!(err.code(), "color_qc_invalid_request");
+        assert_eq!(err.details()["field"], "delivery_lane");
+        assert_eq!(err.details()["observed"], lane);
+    }
+    Arc::make_mut(&mut doc).color_context = ColorContext::hdr_rec2020();
+    for (args, field, code) in [
+        (
+            json!({"delivery_lane":"preview_sdr"}),
+            "delivery_lane",
+            "color_qc_invalid_request",
+        ),
+        (
+            json!({"delivery_lane":"youtube_hlg","delivery_bit_depth":"eight"}),
+            "delivery_bit_depth",
+            "color_qc_invalid_request",
+        ),
+        (
+            json!({"checks":["per_node"]}),
+            "checks",
+            "color_qc_hdr_per_node_unavailable",
+        ),
+        (
+            json!({"checks":["skin"]}),
+            "checks",
+            COLOR_QC_REGION_REQUIRED,
+        ),
+        (
+            json!({"max_nodes":17}),
+            "max_nodes",
+            "color_qc_node_budget_exceeded",
+        ),
+        (
+            json!({"frame":0,"timecode":0}),
+            "timecode",
+            COLOR_QC_FRAME_SELECTOR_CONFLICT,
+        ),
+        (json!({"frame":2}), "frame", COLOR_QC_FRAME_OUT_OF_RANGE),
+    ] {
+        let err = inspect(&doc, &RefusedMedia, args).unwrap_err();
+        assert_eq!(err.code(), code);
+        let details = err.details();
+        assert_eq!(details["field"], field);
+        for key in ["observed", "allowed", "recovery_action"] {
+            assert!(!details[key].is_null(), "{details}");
+        }
+    }
+    let stale = inspect(
+        &doc,
+        &RefusedMedia,
+        json!({"expected_revision":6,"delivery_lane":"preview_sdr"}),
+    )
+    .unwrap_err();
+    assert_eq!(stale.code(), "stale_revision");
+}
+
+fn white_clip() -> GeneratedMedia {
+    GeneratedMedia::ffmpeg(
+        "hdr-qc-white",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=white:size=64x36:rate=24",
+            "-frames:v",
+            "6",
+            "-c:v",
+            "libx264",
+            "-vf",
+            "setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+            "-pix_fmt",
+            "yuv420p",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-colorspace",
+            "bt709",
+            "-color_range",
+            "tv",
+        ],
+        "mp4",
+    )
+}
+
+fn engine(root: &TempDirectory) -> kinewright_media::SessionMedia {
+    FfmpegMediaEngine::new_with_paced_test_audio(
+        FfmpegMediaEngine::test_gpu_context().unwrap(),
+        root.path("data"),
+    )
+    .unwrap()
+    .into_legacy_fixture()
+}
+
+fn close(value: &Value, nits: f64) {
+    assert!(
+        (value.as_f64().unwrap() - nits).abs() < 0.5,
+        "{value} vs {nits} nits"
+    );
+}
+
+async fn call(client: &rmcp::Peer<RoleClient>, args: Value) -> Value {
+    let result = client
+        .call_tool(
+            CallToolRequestParams::new("invoke_capability").with_arguments(
+                json!({"name":"get_color_qc","arguments":args})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(false), "{result:?}");
+    result.structured_content.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_measures_delivery_white_without_publishing_programme_or_decoded_evidence() {
+    let root = TempDirectory::new("hdr-qc-mcp");
+    let media = Arc::new(engine(&root));
+    let clip = white_clip();
+    let mut doc = single_clip_document(media.probe(clip.path()).unwrap());
+    doc.color_context = ColorContext::hdr_rec2020();
+    doc.color_context.management.preview.target_peak_nits = Some(500);
+    let core = Core::for_test(doc.clone()).unwrap();
+    let server = crate::McpServer::start(core.clone(), media.clone(), media).unwrap();
+    let client =
+        ().serve(StreamableHttpClientTransport::from_uri(server.endpoint()))
+            .await
+            .unwrap();
+    let body = call(&client, json!({"clip_id":1})).await;
+    assert_eq!(body["evidence_only"], true);
+    assert_eq!(body["applied"], false);
+    assert_eq!(body["full_resolution"], true);
+    assert_eq!(body["stage"], WORKING_PROOF_STAGE);
+    let sdr = &body["report"];
+    assert_eq!(sdr["project_frame"], 3);
+    assert_eq!(sdr["target"]["lane"], "sdr_from_hdr");
+    assert_eq!(sdr["target"]["target_peak_nits"], 100);
+    assert_eq!(sdr["delivery_bit_depth"], 8);
+    assert_eq!(sdr["matrix"], "bt709");
+    assert!(
+        sdr["working_gamut"]["definition"]
+            .as_str()
+            .unwrap()
+            .contains("Rec.2020")
+    );
+    assert!(
+        sdr["output_gamut"]["definition"]
+            .as_str()
+            .unwrap()
+            .contains("Rec.709")
+    );
+    close(&sdr["light_estimate"]["max_rgb_nits"], 88.243_641);
+    let ten = call(
+        &client,
+        json!({"delivery_lane":"sdr_from_hdr","delivery_bit_depth":"ten","checks":[]}),
+    )
+    .await;
+    assert_eq!(ten["report"]["predicted_ycbcr"]["bit_depth"], 10);
+    assert!(ten["report"]["tags"].is_null());
+    assert_eq!(ten["report"]["light_estimate"], sdr["light_estimate"]);
+    let hlg = call(&client, json!({"frame":3,"delivery_lane":"youtube_hlg","expected_revision":body["timeline_revision"]})).await;
+    assert_eq!(hlg["timeline_revision"], body["timeline_revision"]);
+    let report = &hlg["report"];
+    assert_eq!(report["raster"], json!([64, 36]));
+    assert_eq!(report["target"]["lane"], "youtube_hlg");
+    assert_eq!(report["target"]["target_peak_nits"], 1000);
+    assert_eq!(report["delivery_bit_depth"], 10);
+    assert_eq!(report["matrix"], "bt2020_ncl");
+    assert!(
+        report["output_gamut"]["definition"]
+            .as_str()
+            .unwrap()
+            .contains("Rec.2020")
+    );
+    assert_eq!(report["tags"]["tag_source"], "materialised_export_settings");
+    assert_eq!(report["tags"]["expected"]["transfer"], "arib_std_b67");
+    let signal = &report["predicted_ycbcr"];
+    assert_eq!(signal["source"], "predicted");
+    assert_eq!(signal["bit_depth"], 10);
+    assert!(
+        (72_069..=72_109).contains(&signal["luma"]["minimum_code_hundredths"].as_i64().unwrap())
+    );
+    for field in [
+        "eetf_clipped_pixels",
+        "gamut_compressed_pixels",
+        "y_clamped_pixels",
+    ] {
+        assert_eq!(report[field], 0);
+    }
+    let light = &report["light_estimate"];
+    assert_eq!(light["pixel_count"], 64 * 36);
+    assert_eq!(light["stage"], "rendered_display_before_signal_encoding");
+    for field in ["max_rgb_nits", "mean_max_rgb_nits", "mean_luminance_nits"] {
+        close(&light[field], 203.);
+    }
+    for key in [
+        "programme_light",
+        "max_cll_nits",
+        "max_fall_nits",
+        "decoded_native_planes",
+        "technical_pass",
+    ] {
+        assert!(!hlg.to_string().contains(key));
+    }
+    let Event::QueryResult(QueryResult::Document(after)) =
+        core.request(Command::Query(Query::Document)).unwrap()
+    else {
+        panic!("missing snapshot")
+    };
+    assert_eq!(*after, doc);
+    client.cancel().await.unwrap();
+}
+
+#[test]
+fn graded_matte_intersects_the_roi_and_skin_is_withheld() {
+    let root = TempDirectory::new("hdr-qc-grade");
+    let media = engine(&root);
+    let clip = white_clip();
+    let doc = Arc::new(single_clip_document(media.probe(clip.path()).unwrap()));
+    let before = inspect(&doc, &media, json!({})).unwrap();
+    assert_eq!(before["report"]["delivery_bit_depth"], 8);
+    assert_eq!(before["assumptions"].as_array().unwrap().len(), 6);
+    assert!(before["report"].get("light_estimate").is_none());
+    let mut graded = (*doc).clone();
+    graded.color_context = ColorContext::hdr_rec2020();
+    graded.tracks[0].clips[0].effects.push(Effect {
+        id: EffectId(7),
+        enabled: true,
+        enabled_curve: None,
+        name: "primary_correction".into(),
+        parameters: [
+            ("exposure_milli_stops", 1000),
+            ("matte_enabled", 1),
+            ("matte_window_count", 1),
+            ("matte_window0_shape_token", 1),
+            ("matte_window0_center_x_basis_points", 5000),
+            ("matte_window0_center_y_basis_points", 5000),
+            ("matte_window0_half_width_basis_points", 2500),
+            ("matte_window0_half_height_basis_points", 2500),
+            ("matte_window0_feather_basis_points", 0),
+        ]
+        .into_iter()
+        .map(|(key, v)| (key.to_owned(), ParamValue::Integer(v)))
+        .collect(),
+        keyframes: std::collections::BTreeMap::new(),
+    });
+    let graded = Arc::new(graded);
+    let args = json!({"timecode":2,"delivery_lane":"youtube_hlg","checks":["skin"],
+        "roi":NormalizedRoi::new(0,0,5000,10000),"matte_region":{"clip_id":1,"effect_id":7}});
+    let body = inspect(&graded, &media, args.clone()).unwrap();
+    let report = &body["report"];
+    assert_eq!(
+        report["region"]["matte_region"]["covered_pixel_count"],
+        32 * 18
+    );
+    assert_eq!(report["region"]["region_pixel_count"], 16 * 18);
+    assert_eq!(report["light_estimate"]["pixel_count"], 16 * 18);
+    close(&report["light_estimate"]["mean_max_rgb_nits"], 466.37);
+    assert_eq!(report["skin_withheld_reason"], "skin_sdr_only");
+    assert!(report["skin"].is_null());
+    let mut disjoint = args;
+    disjoint["roi"] = json!(NormalizedRoi::new(0, 0, 2500, 10000));
+    assert_eq!(
+        inspect(&graded, &media, disjoint).unwrap_err().code(),
+        "color_qc_region_empty"
+    );
+    assert_eq!(inspect(&doc, &media, json!({})).unwrap(), before);
+}
