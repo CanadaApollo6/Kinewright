@@ -2202,7 +2202,28 @@ fn overwriting_the_middle_of_two_freezes_leaves_the_last_tail_on_its_parent_cloc
 
 #[test]
 fn two_moved_tails_cannot_both_use_the_same_frames_of_a_freeze() {
-    let (mut before, _, [first, _]) = two_frozen_children(true, 90);
+    check_two_moved_tails(None);
+}
+
+#[test]
+fn two_moved_tails_still_have_separate_origins_when_the_parent_was_already_split() {
+    check_two_moved_tails(Some(true));
+}
+
+#[test]
+fn two_moved_tails_still_have_separate_origins_when_the_parent_is_split_later() {
+    check_two_moved_tails(Some(false));
+}
+
+fn check_two_moved_tails(split_before: Option<bool>) {
+    let (mut before, parent, [first, _]) = two_frozen_children(true, 90);
+    let split = Operation::SplitClip {
+        clip: parent,
+        at: TimeCode(90),
+    };
+    if split_before == Some(true) {
+        apply(&mut before, &split);
+    }
     apply(
         &mut before,
         &Operation::TrimRemappedClip {
@@ -2231,6 +2252,12 @@ fn two_moved_tails_cannot_both_use_the_same_frames_of_a_freeze() {
             })
             .to_vec();
         apply(&mut after, &Operation::OverwriteMove { moves });
+        if split_before == Some(false) {
+            apply(&mut after, &split);
+        }
+        if split_before.is_some() {
+            assert_ne!(after.clip(long).unwrap().parent_clip().unwrap(), parent);
+        }
         // The 30-frame tail can only be from the second freeze. The
         // shorter tail shows some of those very same source positions.
         for (id, duration) in [(short, 20), (long, 30)] {
@@ -2270,7 +2297,7 @@ fn copying_a_frozen_tail_does_not_move_the_original_away_from_its_parent() {
             end: TimeCode(50),
         },
     );
-    for (start, linked) in [(30, false), (155, false), (155, true)] {
+    for (start, linked) in [(30, false), (30, true), (155, false), (155, true)] {
         let mut after = before.clone();
         apply(
             &mut after,
@@ -2321,6 +2348,8 @@ fn copying_a_frozen_tail_does_not_move_the_original_away_from_its_parent() {
             );
         }
         assert_eq!(after.clip(tail).unwrap().timeline_start, TimeCode(90));
+        let parent = before.clip(second).unwrap().parent_clip().unwrap();
+        assert_eq!(after.clip(tail).unwrap().parent_clip(), Some(parent));
         assert!(
             !slipped_layers(&before, &after).contains(&tail),
             "copy at {start}, linked {linked}"
