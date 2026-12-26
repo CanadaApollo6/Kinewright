@@ -52,11 +52,11 @@ fn master_eq_and_transparent_limiter_split_at_96000() {
 
 // Both recordings read the same constant stereo bed. The shorter one feeds a
 // separate bus. The frame clip supplies the sidechain or digital silence.
-fn tail_mix(rate: u32, short: u32, nested: bool) -> (GeneratedMedia, Document) {
+fn tail_mix(rate: u32, duration: u32, nested: bool) -> (GeneratedMedia, Document) {
     let loud = if nested {
         0
     } else {
-        usize::try_from(short * rate / 48_000).unwrap()
+        usize::try_from(duration * rate / 48_000).unwrap()
     };
     let (media, mut doc) = unwrapped_bed(rate, false, 0..loud);
     doc.tracks.push(Track {
@@ -68,7 +68,7 @@ fn tail_mix(rate: u32, short: u32, nested: bool) -> (GeneratedMedia, Document) {
         track: TrackId(3),
         asset: AssetId(1),
         at: 0,
-        source: 24_000..24_000 + u64::from(short),
+        source: 24_000..24_000 + u64::from(duration),
         decoded_frames: 48_000,
     }
     .apply(&mut doc)
@@ -107,10 +107,10 @@ fn duck() -> Effect {
 }
 
 fn check_tail_mix(rate: u32, edge: usize, nested: bool) {
-    let short = if nested { 1601 } else { 1599 };
-    let (_media, mut doc) = tail_mix(rate, short, nested);
+    let duration = if nested { 1601 } else { 1599 };
+    let (_media, mut doc) = tail_mix(rate, duration, nested);
     let whole = playback(&doc, 0, rate);
-    let stop = usize::try_from(short * rate / 48_000).unwrap();
+    let stop = usize::try_from(duration * rate / 48_000).unwrap();
     let mut input = vec![0.0; whole.len()];
     input[..2 * stop]
         .as_chunks_mut::<2>()
@@ -232,4 +232,81 @@ fn shared_limiter_controls_the_recording_eq_in_either_order() {
             check_seeks(&cut, rate, &expected, &[0, 1]);
         }
     }
+}
+
+// The two clocks add to an independently known detector signal. At the
+// disputed sample the frame input is zero, so only the recording can play.
+fn check_restoration(effect: &Effect, click: bool) {
+    for (rate, edge, frame) in [CUT_44100, CUT_96000] {
+        let (_media, mut doc) = mixed_bed(rate, false, 0..0);
+        let half = usize::try_from(rate).unwrap();
+        let mut pcm = vec![0.0; 2 * half];
+        let (frames, recording) = pcm.split_at_mut(half);
+        for (i, (picture, bed)) in frames
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(recording.as_chunks_mut::<2>().0)
+            .enumerate()
+        {
+            let (signal, full) = if click {
+                // An isolated spike in the recording is a steady note in the mix.
+                let quiet = if i % 2 == 0 {
+                    1.0 / 1024.0
+                } else {
+                    -1.0 / 1024.0
+                };
+                (if i == edge { 0.25 } else { quiet }, 0.25)
+            } else if i < edge {
+                // With shared bin gains, the tail stays a quarter of the mix.
+                (0.25, 1.0)
+            } else {
+                (0.0, 0.0)
+            };
+            *bed = [signal, -0.5 * signal];
+            *picture = [full - signal, -0.5 * (full - signal)];
+        }
+        let fixture = GeneratedMedia::from_bytes("shared-detector", "wav", &wav_f32(&pcm, rate, 2));
+        doc.media_pool[0].path = fixture.path().to_owned();
+        let dry = playback(&doc, 0, rate);
+        let mut expected = process_buffer_static(effect, rate, 2, &dry).unwrap();
+        doc.composites[0].audio_mix.master.effects = vec![effect.clone()];
+        doc.validate().unwrap();
+        check_pcm(&playback(&doc, 0, rate), &expected);
+        expected[..2 * edge].fill(0.0);
+        let interval = 2 * edge..2 * frame;
+        if click {
+            check_pcm(&expected[interval.clone()], &[0.25, -0.125]);
+        } else {
+            for sample in &mut expected[interval.clone()] {
+                *sample *= 0.25;
+            }
+            assert!(expected[2 * edge].abs() > 0.0001);
+        }
+        let alone = process_buffer_static(effect, rate, 2, &pcm[half..half + dry.len()]).unwrap();
+        assert!((alone[2 * edge] - expected[2 * edge]).abs() > 0.0001);
+        trim(&mut doc, 1, 2);
+        check_seeks(&doc, rate, &expected, &[0, 1]);
+    }
+}
+
+#[test]
+fn denoise_uses_shared_bin_gains_on_the_recording_tail() {
+    check_restoration(&denoise_effect(1, 240, Some(-300)), false);
+}
+
+#[test]
+fn click_repair_listens_to_the_whole_mix() {
+    check_restoration(
+        &audio_effect(
+            1,
+            "audio_declick",
+            &[
+                ("max_click_milliseconds", 1),
+                ("detector_threshold_tenth_db", 240),
+                ("lookahead_milliseconds", 3),
+            ],
+        ),
+        true,
+    );
 }
