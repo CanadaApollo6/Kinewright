@@ -514,3 +514,45 @@ fn sample_placement_refuses_unverified_audio_and_discards_a_stale_result() {
         &bench.planned().document
     ));
 }
+
+#[test]
+fn place_sound_rechecks_the_wav_and_accepts_the_original_again() {
+    use kinewright_media::test_support::wav_f32;
+
+    let (mut bench, file) = measured_bench();
+    let original = std::fs::read(file.path()).unwrap();
+    let before = bench.app.focused().document.clone();
+    let revision = bench.app.focused().revision;
+    bench.app.focused_mut().position = TimeCode(65);
+    bench.settings().impact_sample = 2_304;
+    bench.click("sound_cue_exact", |app, ui| {
+        app.show_sound_cue_dialog(ui.ctx());
+    });
+    bench.await_plan();
+    assert_eq!(
+        bench.planned().plan.as_ref().unwrap().at_sample,
+        Some(101_696)
+    );
+
+    for length in [128, 48_013] {
+        std::fs::write(file.path(), wav_f32(&vec![0.5; length], 48_000, 1)).unwrap();
+        bench.place();
+        assert_eq!(
+            bench.app.focused().revision,
+            revision,
+            "placed replacement of {length} samples"
+        );
+        assert_eq!(bench.app.focused().document, before);
+        assert!(bench.app.sound_cue_dialog.is_some());
+    }
+    std::fs::write(file.path(), original).unwrap();
+    bench.place();
+    let clips = sounds(bench.app.focused().view());
+    assert_eq!(clips.len(), 1);
+    let audio = clips[0].sample_audio().unwrap();
+    assert_eq!(audio.at + 2_304, 104_000);
+    assert_eq!(audio.source, 0..48_013);
+    bench.app.undo();
+    bench.settle();
+    assert_eq!(bench.app.focused().document, before);
+}

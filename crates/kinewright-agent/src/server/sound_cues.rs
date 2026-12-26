@@ -240,15 +240,19 @@ mod tests {
             .unwrap()
     }
 
-    fn hit(service: &KinewrightMcp, plan: &Value, revision: u64) -> usize {
-        let review = call(
+    fn review_plan(service: &KinewrightMcp, plan: &Value, revision: u64) -> CallToolResult {
+        call(
             service,
             "get_review_range",
             json!({
                 "expected_revision":revision, "plan_id":plan,
                 "range":{"start":64,"end":67}, "format":"frames_and_audio"
             }),
-        );
+        )
+    }
+
+    fn hit(service: &KinewrightMcp, plan: &Value, revision: u64) -> usize {
+        let review = review_plan(service, plan, revision);
         let data = &review
             .content
             .iter()
@@ -383,6 +387,114 @@ mod tests {
         );
         assert_eq!(call(&service, "plan_sound_cue", args).is_error, Some(true));
         service.core.request(Command::Undo).unwrap();
+        assert_eq!(*service.snapshot().unwrap().1, document);
+    }
+
+    fn exact_plan(service: &KinewrightMcp) -> Value {
+        let result = call(
+            service,
+            "plan_sound_cue",
+            json!({"expected_revision":0,"asset_id":2,"target":{"frame":65},
+                "impact_sample":2304,"exact":true}),
+        );
+        let body = result.structured_content.unwrap();
+        assert_eq!(body["target_sample"], 104_000);
+        body["prepared_edit_plan"]["plan_id"].clone()
+    }
+
+    #[test]
+    fn sound_cue_rechecks_the_recording_at_review_and_commit_and_can_retry() {
+        let (file, document, service, _) = fixture();
+        let original = std::fs::read(file.path()).unwrap();
+        let id = exact_plan(&service);
+        let commit = json!({"expected_revision":0,"plan_id":id});
+        for length in [128, 16_013] {
+            std::fs::write(file.path(), wav_f32(&vec![0.25; length], 48_000, 1)).unwrap();
+            let review = review_plan(&service, &id, 0);
+            let submit = call(&service, "commit_edit_plan", commit.clone());
+            assert_eq!(
+                review.is_error,
+                Some(true),
+                "review accepted {length} samples"
+            );
+            assert_eq!(
+                submit.is_error,
+                Some(true),
+                "commit accepted {length} samples"
+            );
+            assert_eq!(service.snapshot().unwrap().0, TimelineRevision(0));
+            assert_eq!(*service.snapshot().unwrap().1, document);
+        }
+        std::fs::write(file.path(), original).unwrap();
+        assert_eq!(hit(&service, &id, 0), 104_000);
+        assert_eq!(
+            call(&service, "commit_edit_plan", commit).is_error,
+            Some(false)
+        );
+        service.core.request(Command::Undo).unwrap();
+        assert_eq!(*service.snapshot().unwrap().1, document);
+    }
+
+    #[test]
+    fn sound_cue_cannot_commit_a_cancelled_source_check() {
+        let (_file, document, service, _) = fixture();
+        let id = exact_plan(&service);
+        let cancel = kinewright_core::AgentCancel::default();
+        cancel.cancel();
+        let submit = cancel.scope(|| {
+            call(
+                &service,
+                "commit_edit_plan",
+                json!({"expected_revision":0,"plan_id":id}),
+            )
+        });
+        assert_eq!(submit.is_error, Some(true));
+        assert_eq!(*service.snapshot().unwrap().1, document);
+    }
+
+    #[test]
+    fn sound_cue_checks_sample_sources_even_in_an_unshown_composite() {
+        let (file, document, service, _) = fixture();
+        let shot = document.next_composite_id().unwrap();
+        let track = TrackId(2);
+        let operations = vec![
+            Operation::AddComposite {
+                composite: shot,
+                name: "Hit".into(),
+            },
+            Operation::AddTrack {
+                track: Track {
+                    id: track,
+                    kind: TrackKind::Audio,
+                    name: None,
+                    sync_lock: true,
+                    clips: Vec::new(),
+                },
+            }
+            .inside(shot),
+            Operation::AddSampleAudio {
+                track,
+                asset: AssetId(2),
+                at: 101_696,
+                source: 0..16_013,
+                decoded_frames: 16_013,
+            }
+            .inside(shot),
+        ];
+        let plan = service
+            .prepare_operations(TimelineRevision(0), &document, operations)
+            .unwrap();
+        let id = json!(plan.id);
+        assert_eq!(review_plan(&service, &id, 0).is_error, Some(false));
+        std::fs::write(file.path(), wav_f32(&vec![0.0; 16_013], 48_000, 1)).unwrap();
+        let review = review_plan(&service, &id, 0);
+        let submit = call(
+            &service,
+            "commit_edit_plan",
+            json!({"expected_revision":0,"plan_id":id}),
+        );
+        assert_eq!(review.is_error, Some(true), "review skipped the shot");
+        assert_eq!(submit.is_error, Some(true), "commit skipped the shot");
         assert_eq!(*service.snapshot().unwrap().1, document);
     }
 
