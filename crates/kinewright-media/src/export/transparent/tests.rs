@@ -1050,7 +1050,7 @@ fn glow_outside_the_letters_survives_export_over_black() {
     let title = |effects| {
         document(vec![
             solid(1, [0; 3], BlendMode::Normal, vec![]),
-            title_clip(2, TitlePosition::Center, effects),
+            moving_title(effects),
         ])
     };
     let bare = working(&mut renderer, &title(vec![]), 4);
@@ -1108,5 +1108,59 @@ fn glow_outside_the_letters_survives_export_over_black() {
     assert!(
         halo > 10,
         "expected a halo around the letters, got {halo} bright pixels"
+    );
+}
+
+fn moving_title(effects: Vec<kinewright_core::Effect>) -> kinewright_core::Clip {
+    use kinewright_core::{Lettering, TextMove, TextOffsets, TextOrder, TextUnit};
+    let mut layer = title_clip(2, TitlePosition::Center, effects);
+    let ClipContent::Title(title) = &mut layer.content else {
+        unreachable!()
+    };
+    title.lettering = Some(Box::new(Lettering {
+        entrance: Some(TextMove {
+            unit: TextUnit::Letter,
+            order: TextOrder::Forwards,
+            delay_hundredths: 200,
+            length_frames: 4,
+            offsets: TextOffsets {
+                opacity_percent: 0,
+                y_hundredths: 50,
+                ..TextOffsets::REST
+            },
+            easing: KeyframeInterpolation::Linear,
+        }),
+        ..Lettering::default()
+    }));
+    layer
+}
+
+#[test]
+fn a_moving_title_keeps_its_frame_numbers_and_alpha() {
+    if fixture_gpu_or_skip().is_none() {
+        return;
+    }
+    let layer = moving_title(vec![]);
+    let project = document(vec![solid(1, GREY, BlendMode::Normal, vec![]), layer]);
+    let directory = TempDirectory::new("transparent-letters");
+    let folder = directory.path("name");
+    let report = export(&project, 2, &folder, LutLibrary::default()).unwrap();
+    assert_eq!(report.frames, 9);
+    assert_eq!(report.empty_frames, 1);
+    let coverage = |frame: u32| {
+        read(&folder.join(format!("name_{frame:05}.png")))
+            .pixels()
+            .map(|pixel| u64::from(pixel[3]))
+            .sum::<u64>()
+    };
+    assert_eq!(coverage(1), 0);
+    let middle = coverage(4);
+    assert!(middle > 0 && middle < coverage(9));
+    compare(
+        "moving name",
+        &project,
+        2,
+        &[0, 3, 8],
+        &Arc::new(LutLibrary::default()),
     );
 }

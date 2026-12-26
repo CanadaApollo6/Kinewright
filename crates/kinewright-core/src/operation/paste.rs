@@ -1,6 +1,6 @@
 //! Whole clips landing in one edit.
 use super::{
-    ClipId, Document, LinkId, OpError, TimeCode, Timeline, TrackId, find_clip,
+    ClipId, Document, LinkId, OpError, TimeCode, Timeline, TitleEnds, TrackId, find_clip,
     overwrite::{Covered, clear, covered_by},
     ripple_insert_for_tracks, split_clip_beside, validate_clip_selection,
 };
@@ -153,7 +153,7 @@ fn cut_at(
     let mut pieces = BTreeMap::<LinkId, Vec<ClipId>>::new();
     for (clip, link) in straddling {
         let piece = doc.next_clip_id()?;
-        split_clip_beside(doc, clip, at, pasted)?;
+        split_clip_beside(doc, clip, at, pasted, TitleEnds::Restart)?;
         if let Some(link) = link {
             pieces.entry(link).or_default().push(piece);
         }

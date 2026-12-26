@@ -169,15 +169,9 @@ impl FrameRenderer {
         }
         let _access = crate::locator::enter_retained(self.legacy_media.as_ref())?;
         validate_managed_context(document)?;
-        let Some(mut layer) = only(visual_layers_at(document, visibility_at)?, path) else {
+        let Some(mut layer) = boundary_layer(document, path, (visibility_at, placement_at))? else {
             return Ok(None);
         };
-        if placement_at != visibility_at {
-            let Some(placement) = only(visual_layers_at(document, placement_at)?, path) else {
-                return Ok(None);
-            };
-            place_like(&mut layer, &placement);
-        }
         without_fade_colour(&mut layer);
         let layer = self.stage_one_layer(
             document,
@@ -250,6 +244,25 @@ impl FrameRenderer {
 fn not_drawn(path: &[ClipId]) -> MediaError {
     let clip = path.last().map_or(0, |clip| clip.0);
     MediaError::Backend(format!("clip {clip} is not drawn on this frame"))
+}
+
+/// The same visible letters and spatial placement for measuring a boundary
+/// probe and for drawing it, including the shots that contain the title.
+pub(crate) fn boundary_layer(
+    document: &Document,
+    path: &[ClipId],
+    (visibility_at, placement_at): (TimeCode, TimeCode),
+) -> Result<Option<TimelineVisualLayer>, MediaError> {
+    let Some(mut layer) = only(visual_layers_at(document, visibility_at)?, path) else {
+        return Ok(None);
+    };
+    if placement_at != visibility_at {
+        let Some(placement) = only(visual_layers_at(document, placement_at)?, path) else {
+            return Ok(None);
+        };
+        place_like(&mut layer, &placement);
+    }
+    Ok(Some(layer))
 }
 
 /// The first clip of `path` with nothing in it but the rest of the path. No

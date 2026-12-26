@@ -121,7 +121,7 @@ fn alignment_is_set_read_saved_and_kept_through_a_split() {
             Some(ParamValue::Text(name.into()))
         );
         assert_eq!(
-            title(&document).evaluated_at(TimeCode(3)),
+            title(&document).evaluated_at(TimeCode(3), TimeCode(40)),
             *title(&document)
         );
 
@@ -204,4 +204,45 @@ fn a_caption_preset_is_centered_and_a_new_alignment_leaves_it() {
 #[test]
 fn alignment_does_not_grow_a_clip() {
     assert!(size_of::<Clip>() <= 240, "{}", size_of::<Clip>());
+}
+
+#[test]
+fn dense_captions_and_transitions_fit_the_original_history_budget() {
+    use kinewright_core::undo::{History, RetentionPolicy, RoleBounds};
+    const COUNT: i64 = 16_384;
+    // Both tracks approach the same limit. Longer captions straddle
+    // a power of two when the document is decoded.
+    for (long, fade) in [(14_336, false), (10_752, true)] {
+        let mut document = fixture(Title::default());
+        let sample = document.tracks[0].clips[0].clone();
+        document.tracks[0].clips = (0..COUNT)
+            .map(|at| {
+                let mut clip = sample.clone();
+                clip.id = ClipId(u64::try_from(at + 1).unwrap());
+                clip.timeline_start = TimeCode(at * 40);
+                let ClipContent::Title(title) = &mut clip.content else {
+                    unreachable!()
+                };
+                title.set_text("x".repeat(if at < long { 129 } else { 65 }));
+                clip.transition_in = fade.then(|| Transition {
+                    name: "crossfade".into(),
+                    duration: TimeCode(8),
+                });
+                clip
+            })
+            .collect();
+        document.duration = TimeCode(COUNT * 40);
+        document.validate().unwrap();
+        let saved = serde_json::to_vec(&document).unwrap();
+        let reopened: Document = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(reopened, document);
+        let mut history =
+            History::new(reopened, RetentionPolicy::NeverFold, RoleBounds::ORDINARY).unwrap();
+        history
+            .execute(Command::Do(set("text", "Interview")))
+            .unwrap();
+        assert_eq!(title(history.document()).text.as_ref(), "Interview");
+        history.execute(Command::Undo).unwrap();
+        assert_eq!(history.document().as_ref(), &document);
+    }
 }

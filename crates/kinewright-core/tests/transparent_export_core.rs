@@ -157,7 +157,7 @@ fn what_needs_the_picture_below_is_refused_or_noted() {
     let clip = clip_mut(&mut document, 2);
     clip.blend_mode = BlendMode::Multiply;
     clip.transition_in = Some(Transition {
-        name: "push_left".to_owned(),
+        name: "push_left".into(),
         duration: TimeCode(10),
     });
     let notes = isolate(&document, 2).notes;

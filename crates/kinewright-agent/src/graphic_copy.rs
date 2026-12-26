@@ -110,7 +110,7 @@ fn layer_field(clip: &Clip) -> Option<Field> {
     match &clip.content {
         ClipContent::Title(title) => Some(Field::Text {
             clip: clip.id,
-            value: title.text.clone(),
+            value: title.text.to_string(),
         }),
         ClipContent::Solid(color) => Some(Field::Color {
             clip: clip.id,
@@ -457,7 +457,7 @@ fn copy_layer(
             });
             // Core refits a word reveal when text changes on an existing title.
             if let Some(Field::Text { value, .. }) = change
-                && *value != title.text
+                && value.as_str() != title.text.as_ref()
             {
                 operations.push(Operation::SetTitleParam {
                     clip: id,

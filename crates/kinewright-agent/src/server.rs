@@ -14849,7 +14849,7 @@ mod tests {
                 asset: AssetId::default(),
                 source_range: TimeCode::ZERO..TimeCode(60),
                 content: ClipContent::Title(Title {
-                    text: "CC1 proof overlay".to_owned(),
+                    text: "CC1 proof overlay".into(),
                     font_size_token: 2,
                     color_token: 1,
                     position: TitlePosition::Top,
@@ -14860,6 +14860,7 @@ mod tests {
                     words_revealed: kinewright_core::TITLE_MAX_WORDS,
                     alignment: kinewright_core::TitleAlignment::Right,
                     words_revealed_curve: None,
+                    lettering: None,
                 }),
                 timeline_start: TimeCode::ZERO,
                 effects: Vec::new(),
@@ -17793,15 +17794,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (533_008, 5_660),
+            (554_516, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 352_625,
+            registry_metrics.input_schema_bytes, 371_907,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 150_848,
+            registry_metrics.description_bytes, 152_804,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
@@ -24055,8 +24056,8 @@ mod tests {
     /// `set_solid_color`), registry-only the same way: counts `152 / 64 / 88`.
     /// MO2 Part B added `preview_solo`. IX1 adds two more inspectors for `155 / 64 / 91`.
     /// MO3 adds the seven composite shot operations and `get_composite_shot`,
-    /// registry-only. MO6 generates `set_title_reveal_curve` and
-    /// `set_template_fields`, and adds `list_graphics` and `plan_graphic`.
+    /// registry-only. MO6 generates `set_title_reveal_curve`,
+    /// `set_title_animation` and `set_template_fields`, and adds `list_graphics` and `plan_graphic`.
     /// `plan_angle_cuts` adds one inspector planner. MO5
     /// generates `set_clip_track_matte`. M13 generates `set_project_format`.
     /// Layer parenting generates `set_clip_parent`.
@@ -24064,9 +24065,9 @@ mod tests {
     #[test]
     fn in2_the_registry_grows_by_one_capability() {
         let registry = KinewrightMcp::capability_tools().unwrap();
-        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 180);
+        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 181);
         assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 102);
-        assert_eq!(operation_tools().unwrap().len(), 76);
+        assert_eq!(operation_tools().unwrap().len(), 77);
         let generated = operation_tools().unwrap();
         for name in [
             "upsert_effect_keyframe",
@@ -24090,6 +24091,7 @@ mod tests {
             "set_template_fields",
             "set_clip_track_matte",
             "set_clip_parent",
+            "set_title_animation",
         ] {
             assert!(
                 generated.iter().any(|tool| tool.tool.name == name),

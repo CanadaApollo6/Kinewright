@@ -16,7 +16,7 @@ use std::ops::Range;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::operation::{clear_track_range, validate_clip_selection};
+use crate::operation::{TitleEnds, clear_track_range, validate_clip_selection};
 use crate::{
     AudioMix, Clip, ClipContent, ClipId, Document, LinkId, Marker, OpError, PanLaw, Rational,
     TimeCode, Track, TrackId, TrackKind, TrackMix, model::CompositeId, rebase_clip_curve,
@@ -1388,8 +1388,9 @@ pub(crate) fn break_composite(doc: &mut Document, clips: &[ClipId]) -> Result<()
     for track in 0..inside.tracks.len() {
         let track = inside.tracks[track].id;
         let past = inside.duration.max(window.end).0.saturating_add(1);
-        clear_track_range(&mut inside, track, TimeCode::ZERO..window.start)?;
-        clear_track_range(&mut inside, track, window.end..TimeCode(past))?;
+        for range in [TimeCode::ZERO..window.start, window.end..TimeCode(past)] {
+            clear_track_range(&mut inside, track, range, TitleEnds::Cut)?;
+        }
     }
 
     let mut links = BTreeMap::new();

@@ -55,8 +55,10 @@ mod replay_budget;
 mod scopes;
 pub mod script_takes;
 mod sound_match;
+mod text_move;
 mod time;
 mod title;
+mod title_drawing;
 mod track_matte;
 mod transcript_edit;
 mod transition;
@@ -336,6 +338,10 @@ pub use scopes::{
 pub use sound_match::{
     LONGEST_SOUND_MATCH_HOURS, SoundMatch, SoundOffset, sound_match_reference, sound_match_too_long,
 };
+pub use text_move::{
+    LETTER_SPACING_MAX, LETTER_SPACING_MIN, Lettering, TEXT_MOVE_LIMITS, TextMove, TextMovePreset,
+    TextOffsets, TextOrder, TextPiece, TextPose, TextUnit, TitleAnimation,
+};
 pub use time::{
     FrameRounding, Rational, TimeCode, TimeMappingError,
     covering_source_range_for_project_duration, longest_coverable_project_tile, map_frames,
@@ -345,9 +351,13 @@ pub use time::{
 pub use title::{
     CaptionPreset, TITLE_COLORS, TITLE_FONT_SIZES, TITLE_MAX_WORDS, TITLE_PARAMETER_DESCRIPTORS,
     Title, TitleAlignment, TitleColorDescriptor, TitleFontSizeDescriptor, TitleLayout,
-    TitleParameterDescriptor, TitleParameterKind, TitlePixelBounds, TitlePosition, title_color,
-    title_font, title_font_bytes, title_font_size, title_layout, title_parameter_descriptor,
+    TitleParameterDescriptor, TitleParameterKind, TitlePixelBounds, TitlePosition,
+    letter_spacing_pixels, letter_starts, title_color, title_font, title_font_bytes,
+    title_font_size, title_layout, title_line_width, title_parameter_descriptor,
     title_parameter_value,
+};
+pub use title_drawing::{
+    TitleDrawing, TitleGlyph, TitlePiece, title_drawing, title_edge_pixels, title_pieces,
 };
 pub use track_matte::{MatteChannel, TRACK_MATTE_DEPTH_MAX, TrackMatte};
 pub use transcript_edit::{

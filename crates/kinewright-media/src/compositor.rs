@@ -7948,7 +7948,7 @@ mod tests {
         let title = crate::title::TitleRasterizer::new()
             .rasterize(
                 &Title {
-                    text: "Kinewright".to_owned(),
+                    text: "Kinewright".into(),
                     ..Title::default()
                 },
                 (320, 180),

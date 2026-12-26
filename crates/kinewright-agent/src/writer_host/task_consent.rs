@@ -202,6 +202,7 @@ fn class_name(name: &str) -> Option<&'static str> {
         | "copy_clip_attributes"
         | "set_title_param"
         | "set_title_reveal_curve"
+        | "set_title_animation"
         | "set_clip_audio"
         | "set_clip_gain_envelope"
         | "add_transition"

@@ -238,7 +238,7 @@ fn text_too_long_for_its_place_is_named_and_kept_whole() {
     let built = build(BuiltInGraphic::LowerThird, (1_920, 1_080), &fields);
     assert_eq!(built.tight_text, ["Name"]);
     let title = built.shot.tracks[2].clips[0].content.title().unwrap();
-    assert_eq!(title.text, long);
+    assert_eq!(title.text.as_ref(), long);
 }
 
 #[test]
@@ -283,7 +283,7 @@ fn long_words_break_after_a_hyphen_before_they_shrink() {
         .find(|track| track.name.as_deref() == Some("Left name"))
         .unwrap();
     assert_eq!(
-        name.clips[0].content.title().unwrap().text,
+        name.clips[0].content.title().unwrap().text.as_ref(),
         "Featherstonehaugh-\nAdeyemi"
     );
     assert_eq!(built.tight_text, Vec::<String>::new());

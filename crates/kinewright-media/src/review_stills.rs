@@ -996,11 +996,15 @@ fn composite_expected_overlay(
                 ));
             };
             let expected_title = Title {
-                text: text.clone(),
+                text: text.as_str().into(),
                 ..clip_title.clone()
             };
             transition.alpha *= title_alpha(timeline, clip, &expected_title, project_at)?;
-            let rendered = rasterizer.rasterize(&expected_title.evaluated_at(local), resolution)?;
+            let duration = frozen_document
+                .clip_duration(clip)
+                .map_err(|error| MediaError::Backend(error.to_string()))?;
+            let shown = expected_title.evaluated_at(local, duration);
+            let rendered = rasterizer.rasterize(&shown, resolution)?;
             (rendered.width, rendered.height, rendered.rgba)
         }
         OverlayPixels::PinnedImage {

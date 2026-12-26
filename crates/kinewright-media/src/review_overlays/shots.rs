@@ -10,8 +10,9 @@ use kinewright_core::{
     output_review::{ReviewExpectations, ReviewOverlay},
 };
 
+use super::Shown;
 use crate::{
-    render::{FrameRenderer, FrameTarget, StagedDeliveryLayers},
+    render::{FrameRenderer, FrameTarget, StagedDeliveryLayers, shot_raster},
     review_shot_bounds::drawn_params,
     timeline::{TimelineVisualLayer, visual_layers_at},
 };
@@ -41,29 +42,45 @@ pub(super) fn clip_on_path<'a>(document: &'a Document, path: &[ClipId]) -> Optio
 /// How much of itself the graphic shows on one project frame, through every
 /// clip around it. Nothing when it is not on screen. A track matte anywhere on
 /// the way stops the check before this is asked.
-pub(super) fn visibility_score(
+pub(super) fn shown(
     document: &Document,
     through: &[ClipId],
     element: ClipId,
     at: TimeCode,
-) -> Result<f32, String> {
+    raster: (u32, u32),
+) -> Result<Shown, String> {
     let layers = visual_layers_at(document, at)
         .map_err(|error| format!("overlay visibility evaluation failed: {error}"))?;
     let mut siblings = layers.as_slice();
-    let mut score = 1.0;
+    let (mut authored, mut drawn) = (document.resolution, raster);
+    let mut whole = Shown {
+        score: 1.0,
+        moving: false,
+    };
     for clip in through.iter().chain([&element]) {
         let Some(layer) = siblings.iter().find(|layer| layer.clip() == *clip) else {
-            return Ok(0.0);
+            whole.score = 0.0;
+            return Ok(whole);
         };
         // A fade from a colour hides what the layer shows behind that colour.
         let shown = 1.0 - layer.transition().fade_mix.clamp(0.0, 1.0);
-        score *= shown * super::params_visibility(&drawn_params(layer));
+        whole.score *= shown * super::params_visibility(&drawn_params(layer));
         siblings = match layer.unmatted() {
-            TimelineVisualLayer::Composite(shot) => &shot.layers,
+            TimelineVisualLayer::Composite(shot) => {
+                drawn = shot_raster(shot.resolution, authored, drawn);
+                authored = shot.resolution;
+                &shot.layers
+            }
+            TimelineVisualLayer::Title(title) => {
+                let letters = Shown::of(&title.title, drawn);
+                whole.score *= letters.score;
+                whole.moving = letters.moving;
+                &[]
+            }
             _ => &[],
         };
     }
-    Ok(score)
+    Ok(whole)
 }
 
 /// The output frames an overlay is expected on, from the first to past the

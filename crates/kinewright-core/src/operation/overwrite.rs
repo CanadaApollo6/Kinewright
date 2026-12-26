@@ -1,8 +1,8 @@
 //! One timeline drop. All destinations are read from the original timeline,
 //! and project automation is clamped only after the whole selection has landed.
 use super::{
-    ClipId, Document, LinkId, OpError, TimeCode, Timeline, TrackId, delete_clips, find_clip,
-    move_clip, split_clip_beside,
+    ClipId, Document, LinkId, OpError, TimeCode, Timeline, TitleEnds, TrackId, delete_clips,
+    find_clip, move_clip, split_clip_beside,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -119,7 +119,7 @@ pub(super) fn clear(
         let start = original.timeline_start;
         let mut end = doc.clip_end(original)?;
         let link = original.link;
-        let mut keep = |piece, left, right| {
+        let mut keep = |piece, left: Option<TimeCode>, right: Option<TimeCode>| {
             if let Some(link) = link {
                 survivors
                     .entry((link, left, right))
@@ -133,7 +133,7 @@ pub(super) fn clear(
         for range in ranges.iter().rev() {
             if range.end < end {
                 let right = doc.next_clip_id()?;
-                split_clip_beside(doc, id, range.end, pasted)?;
+                split_clip_beside(doc, id, range.end, pasted, TitleEnds::Restart)?;
                 keep(right, Some(range.end), next);
             }
             if range.start <= start {
@@ -141,7 +141,7 @@ pub(super) fn clear(
                 break;
             }
             removed.insert(doc.next_clip_id()?);
-            split_clip_beside(doc, id, range.start, pasted)?;
+            split_clip_beside(doc, id, range.start, pasted, TitleEnds::Restart)?;
             end = range.start;
             next = Some(end);
         }

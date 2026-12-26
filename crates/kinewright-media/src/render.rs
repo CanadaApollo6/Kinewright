@@ -639,7 +639,7 @@ pub(crate) fn reader_demand_with_inputs(
             let video = match layer {
                 TimelineVisualLayer::Video(video) => video,
                 TimelineVisualLayer::Title(layer) if frame == at.0 => {
-                    let content = Generated::Title(layer.title.clone());
+                    let content = Generated::Title(layer.title.clone().settled(resolution));
                     demand
                         .generated_keys
                         .push((layer.clip, resolution, content));
@@ -1851,7 +1851,7 @@ impl FrameRenderer {
                 })
             }
             TimelineVisualLayer::Title(layer) => {
-                let content = Generated::Title(layer.title);
+                let content = Generated::Title(layer.title.settled(resolution));
                 Ok(DecodedLayer {
                     identity: Some((
                         ResidentContent::Generated((layer.clip, resolution, content.clone())),
@@ -2259,6 +2259,18 @@ impl FrameRenderer {
         if self.title_cache.remove(&key).is_some() {
             self.title_order.retain(|entry| *entry != key);
         }
+        // An animated title has a raster for each frame. Keep the latest one,
+        // so that they never push decoded footage out.
+        let animated = |generated: &Generated| match generated {
+            Generated::Title(title) => title.lettering.is_some(),
+            Generated::Solid(_) => false,
+        };
+        if self.used_titles.is_none() && animated(&key.2) {
+            let replaced =
+                |entry: &TitleCacheKey| (entry.0, entry.1) == (key.0, key.1) && animated(&entry.2);
+            self.title_cache.retain(|entry, _| !replaced(entry));
+            self.title_order.retain(|entry| !replaced(entry));
+        }
         self.reserve_cache_bytes(incoming);
         if self.total_cache_bytes().saturating_add(incoming) > self.cache_budget {
             return false;
@@ -2437,7 +2449,9 @@ pub(crate) struct StagedDeliveryLayers {
 
 mod isolated;
 mod staged_shots;
-pub(crate) use staged_shots::FrameTarget;
+#[cfg(test)]
+mod still_titles;
+pub(crate) use staged_shots::{FrameTarget, boundary_layer};
 
 /// One staged overlay clip layer with its document track order for outside-cue timing probes.
 pub(crate) struct StagedClipLayer {
@@ -2979,7 +2993,7 @@ mod tests {
                     asset: AssetId::default(),
                     source_range: TimeCode(0)..TimeCode(4),
                     content: ClipContent::Title(Title {
-                        text: "CC4".to_owned(),
+                        text: "CC4".into(),
                         ..Title::default()
                     }),
                     timeline_start: TimeCode::ZERO,
@@ -3986,7 +4000,7 @@ mod k1_allocation {
         };
         let solid = ClipContent::Solid(SolidColor { r: 1, g: 2, b: 3 });
         let title = ClipContent::Title(Title {
-            text: "K-1".to_owned(),
+            text: "K-1".into(),
             ..Title::default()
         });
         let clips = [

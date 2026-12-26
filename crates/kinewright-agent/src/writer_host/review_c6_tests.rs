@@ -127,6 +127,7 @@ fn s5_c6_clean_overlay_doc() -> Document {
         words_revealed: kinewright_core::TITLE_MAX_WORDS,
         alignment: kinewright_core::TitleAlignment::Center,
         words_revealed_curve: None,
+        lettering: None,
     };
     let transform = Effect {
         id: EffectId(1),
@@ -888,6 +889,7 @@ fn s5_c6_scripted_reviewer_stills_mcp_and_judgment_gates() {
         words_revealed: kinewright_core::TITLE_MAX_WORDS,
         alignment: kinewright_core::TitleAlignment::Center,
         words_revealed_curve: None,
+        lettering: None,
     };
     let doc = Document {
         fps: Rational::new(24, 1).unwrap(),

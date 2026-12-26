@@ -3161,7 +3161,7 @@ fn ordered_caption_words(document: &Document) -> Vec<String> {
     let mut captions = timeline_clips(document)
         .filter_map(|clip| match &clip.content {
             ClipContent::Title(title) if title.caption_preset.is_some() => {
-                Some((clip.timeline_start, clip.id, title.text.as_str()))
+                Some((clip.timeline_start, clip.id, title.text.as_ref()))
             }
             _ => None,
         })
@@ -8070,7 +8070,7 @@ fn evaluate_program_audio_continuous(
             media_clips
                 .first()
                 .and_then(|clip| clip.transition_in.as_ref())
-                .map(|transition| transition.name.as_str()),
+                .map(|transition| transition.name.as_ref()),
         ),
     )
 }
@@ -8301,7 +8301,7 @@ fn evaluate_caption_words(word_set: &str, outcome: &EvalOutcome) -> AssertionRes
     let mut captions = timeline_clips(&outcome.final_document)
         .filter_map(|clip| match &clip.content {
             ClipContent::Title(title) if title.caption_preset.is_some() => {
-                Some((clip.timeline_start, clip.id, title.text.as_str()))
+                Some((clip.timeline_start, clip.id, title.text.as_ref()))
             }
             _ => None,
         })
@@ -8323,7 +8323,7 @@ fn evaluate_caption_sentences(outcome: &EvalOutcome) -> AssertionResult {
     let mut captions = timeline_clips(&outcome.final_document)
         .filter_map(|clip| match &clip.content {
             ClipContent::Title(title) if title.caption_preset.is_some() => {
-                Some((clip.timeline_start, clip.id, title.text.as_str()))
+                Some((clip.timeline_start, clip.id, title.text.as_ref()))
             }
             _ => None,
         })
@@ -8665,7 +8665,7 @@ fn evaluate_transition(
         .any(|clip| {
             clip.transition_in
                 .as_ref()
-                .is_some_and(|transition| transition.name == transition_name)
+                .is_some_and(|transition| transition.name.as_ref() == transition_name)
         });
     assertion_result(
         "transition on asset",
@@ -8805,7 +8805,7 @@ fn evaluate_title_card(
 
     let (clip, title) = title_clips[0];
     let observed_duration = outcome.final_document.clip_duration(clip);
-    let presentation_matches = title.text == text
+    let presentation_matches = title.text.as_ref() == text
         && title.font_size_token == font_size_token
         && title.color_token == color_token
         && title.position == position
@@ -9855,7 +9855,7 @@ mod tests {
             0,
             62,
             ClipContent::Title(kinewright_core::Title {
-                text: "TEARS OF STEEL".to_owned(),
+                text: "TEARS OF STEEL".into(),
                 font_size_token: 2,
                 color_token: 0,
                 position: TitlePosition::Center,
@@ -9866,6 +9866,7 @@ mod tests {
                 words_revealed: kinewright_core::TITLE_MAX_WORDS,
                 alignment: kinewright_core::TitleAlignment::Center,
                 words_revealed_curve: None,
+                lettering: None,
             }),
         ));
         final_document.duration = TimeCode(122);
@@ -10329,7 +10330,7 @@ mod tests {
         let mut treated_document = document();
         let clip = &mut treated_document.tracks[0].clips[0];
         clip.transition_in = Some(kinewright_core::Transition {
-            name: "crossfade".to_owned(),
+            name: "crossfade".into(),
             duration: TimeCode(6),
         });
         clip.effects.push(kinewright_core::Effect {
@@ -11697,7 +11698,7 @@ mod tests {
             keyframes: BTreeMap::new(),
         });
         clip.transition_in = Some(kinewright_core::Transition {
-            name: "crossfade".to_owned(),
+            name: "crossfade".into(),
             duration: TimeCode(2),
         });
         let mut context = FixtureContext::default();
@@ -12122,7 +12123,7 @@ mod tests {
         else {
             panic!("caption fixture should be a title");
         };
-        title.text = "River map steadies the expedition".to_owned();
+        title.text = "River map steadies the expedition".into();
         assert!(evaluate_caption_words("authored", &outcome).passed);
     }
 

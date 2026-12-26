@@ -764,6 +764,50 @@ fn output_review_bounds_follow_animated_title_at_export_raster() {
     assert!(record.overlays.is_resolved());
 }
 
+/// The review looks for moving letters where they are drawn at each frame, and
+/// does not look for them on a frame that draws none.
+#[test]
+fn output_review_bounds_follow_letters_on_their_way() {
+    let mut clip = title(1, 0, "Ada", false);
+    let ClipContent::Title(text) = &mut clip.content else {
+        unreachable!()
+    };
+    text.background_scrim = false;
+    text.lettering = Some(Box::new(kinewright_core::Lettering {
+        entrance: Some(kinewright_core::TextMove {
+            unit: kinewright_core::TextUnit::Letter,
+            order: kinewright_core::TextOrder::Forwards,
+            delay_hundredths: 200,
+            length_frames: 8,
+            offsets: kinewright_core::TextOffsets {
+                y_hundredths: 200,
+                opacity_percent: 0,
+                ..kinewright_core::TextOffsets::REST
+            },
+            easing: KeyframeInterpolation::Linear,
+        }),
+        ..kinewright_core::Lettering::default()
+    }));
+    let text = text.clone();
+    let document = doc(Vec::new(), vec![track(1, vec![clip])]);
+    let raster = settings(&document).resolution;
+    let record = derive(&document, &manifest(&document), &[], &annotations()).unwrap();
+    let found = record.overlays.titles.known().next().unwrap();
+    let mut empty = 0;
+    for frame in 0..30 {
+        let output = times(TimeCode(frame)..TimeCode(frame + 1), document.fps).unwrap();
+        let place = (found.visible.iter())
+            .find(|run| run.output.start <= output.start && output.end <= run.output.end)
+            .map(|run| run.bounds.unwrap());
+        let still = text.evaluated_at(TimeCode(frame), TimeCode(30));
+        let drawn = kinewright_core::title_drawing(&still, raster).unwrap();
+        assert_eq!(place, drawn.bounds, "frame {frame}");
+        empty += i32::from(place.is_none());
+    }
+    assert_eq!(empty, 1, "every letter is clear on the first frame only");
+    assert!(record.overlays.is_resolved());
+}
+
 #[test]
 fn output_review_landmarks_keep_independent_measurement_and_clock_uncertainty() {
     let document = doc(

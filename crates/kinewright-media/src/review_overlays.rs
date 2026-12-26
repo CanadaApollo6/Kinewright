@@ -37,10 +37,12 @@ use crate::{
     timeline::{title_alpha, transition_render_params},
 };
 
+mod moves;
 mod probe_frames;
 mod ranges;
 mod shots;
 
+use moves::Shown;
 use probe_frames::most_visible;
 
 /// Cap on findings retained in one [`OverlayVerificationReport`].
@@ -1246,6 +1248,9 @@ fn compare_overlays(
 
                 let state = &mut states[probe.schedule_index];
                 match outcome {
+                    OutsideCueOutcome::NotMeasurable { .. } if probe.faint_edge => {
+                        state.faint_edges_skipped = state.faint_edges_skipped.saturating_add(1);
+                    }
                     OutsideCueOutcome::NotMeasurable { reason } => {
                         state.boundary_unmeasured_frames =
                             state.boundary_unmeasured_frames.saturating_add(1);
@@ -1355,7 +1360,8 @@ fn compare_overlays(
     for (schedule, state) in schedules.iter().zip(states.iter()) {
         let expected_extremes = schedule.extreme_buckets.len() as u64;
         let measured_extremes = state.measured_extreme_buckets.len() as u64;
-        let expected_boundary_probes = schedule.boundary_probes.len() as u64;
+        let expected_boundary_probes =
+            (schedule.boundary_probes.len() as u64).saturating_sub(state.faint_edges_skipped);
         let boundary_complete = state.boundary_unmeasured_frames == 0
             && state.boundary_checked_frames >= expected_boundary_probes;
         #[allow(clippy::cast_precision_loss)]
@@ -1545,7 +1551,9 @@ struct FrameBoundsRun {
 struct BoundaryProbe {
     schedule_index: usize,
     outside_frame: u64,
-    /// Most visible (maximum-opacity) in-cue frame used for content, opacity, and coverage.
+    /// Also check faint moving letters when they produce a measurable reference.
+    faint_edge: bool,
+    /// The in-cue frame used for content, opacity and coverage.
     visibility_in_cue_frame: u64,
     /// In-cue frame whose spatial transform/offset places the injected reference at the probe.
     placement_in_cue_frame: u64,
@@ -1589,6 +1597,7 @@ struct OverlayRunState {
     unmeasurable_frames: u64,
     boundary_checked_frames: u64,
     boundary_unmeasured_frames: u64,
+    faint_edges_skipped: u64,
     failed_frames: u64,
     seen_measurable: bool,
     worst_with_rms: f32,
@@ -1608,6 +1617,7 @@ impl OverlayRunState {
             unmeasurable_frames: 0,
             boundary_checked_frames: 0,
             boundary_unmeasured_frames: 0,
+            faint_edges_skipped: 0,
             failed_frames: 0,
             seen_measurable: false,
             worst_with_rms: 0.0,
@@ -1619,7 +1629,11 @@ impl OverlayRunState {
     }
 
     fn record_failure(&mut self, frame: u64) {
-        self.failed_frames = self.failed_frames.saturating_add(1);
+        // Frames arrive in order. Several boundary probes can find the same
+        // leaked frame at different stages of a title's animation.
+        if self.problem_frames.end != frame + 1 {
+            self.failed_frames = self.failed_frames.saturating_add(1);
+        }
         if self.problem_frames.is_empty() {
             self.problem_frames = frame..frame + 1;
         } else {
@@ -1680,6 +1694,41 @@ impl From<&str> for Unscheduled {
     }
 }
 
+fn check_overlay_source(overlay: &ReviewOverlay, clip: &Clip) -> Result<(), Unscheduled> {
+    match &overlay.pixels {
+        OverlayPixels::RenderedText => {
+            let OverlayText::Expected(expected_text) = &overlay.text else {
+                return Err("text overlay lacks resolved expected text".into());
+            };
+            if expected_text.trim().is_empty() {
+                return Err("text overlay expected text is empty".into());
+            }
+            let ClipContent::Title(title) = &clip.content else {
+                return Err("text overlay does not map to a Title clip in frozen document".into());
+            };
+            if title.text.as_ref() != expected_text {
+                return Err(format!(
+                    "frozen document title text disagrees with expectation record on clip {}",
+                    overlay.element
+                )
+                .into());
+            }
+        }
+        OverlayPixels::PinnedImage { .. } => {
+            if !matches!(clip.content, ClipContent::Media | ClipContent::Freeze(_)) {
+                return Err(
+                    "pinned card overlay does not map to a Media/Freeze clip in frozen document"
+                        .into(),
+                );
+            }
+        }
+        OverlayPixels::Unknown(reason) => {
+            return Err(format!("overlay pixels unresolved: {reason:?}").into());
+        }
+    }
+    Ok(())
+}
+
 fn build_overlay_schedule(
     overlay: &ReviewOverlay,
     expectations: &ReviewExpectations,
@@ -1708,37 +1757,7 @@ fn build_overlay_schedule(
         .into());
     };
 
-    match &overlay.pixels {
-        OverlayPixels::RenderedText => {
-            let OverlayText::Expected(expected_text) = &overlay.text else {
-                return Err("text overlay lacks resolved expected text".into());
-            };
-            if expected_text.trim().is_empty() {
-                return Err("text overlay expected text is empty".into());
-            }
-            let ClipContent::Title(title) = &clip.content else {
-                return Err("text overlay does not map to a Title clip in frozen document".into());
-            };
-            if &title.text != expected_text {
-                return Err(format!(
-                    "frozen document title text disagrees with expectation record on clip {}",
-                    overlay.element
-                )
-                .into());
-            }
-        }
-        OverlayPixels::PinnedImage { .. } => {
-            if !matches!(clip.content, ClipContent::Media | ClipContent::Freeze(_)) {
-                return Err(
-                    "pinned card overlay does not map to a Media/Freeze clip in frozen document"
-                        .into(),
-                );
-            }
-        }
-        OverlayPixels::Unknown(reason) => {
-            return Err(format!("overlay pixels unresolved: {reason:?}").into());
-        }
-    }
+    check_overlay_source(overlay, clip)?;
 
     let mut runs = Vec::with_capacity(overlay.visible.len());
     let mut visible_frame_set = BTreeSet::new();
@@ -1772,15 +1791,22 @@ fn build_overlay_schedule(
     }
 
     let expected_frames = visible_frame_set.len() as u64;
-    let extreme_buckets = compute_extreme_buckets(&runs);
+    let path = (clip, overlay.through.as_slice());
+    let shown = |at| shown_on_output(at, path, expectations, frozen_document, cancellation);
+    let moving = moves::moving_frames(clip, &visible_frame_set, shown)?;
+    let extreme_buckets = moves::extreme_buckets(&runs, &moving);
     let boundary_probes = compute_boundary_probes(
-        (clip, &overlay.through),
-        expectations,
-        frozen_document,
         (&runs, &visible_frame_set),
+        |frame| match moving.get(&frame) {
+            Some(&score) => Ok(Shown {
+                score,
+                moving: true,
+            }),
+            None => shown(frame),
+        },
+        |best, edge| moves::placed_at_edge(frozen_document, expectations, path, best, edge),
         total_output_frames,
         min_support_pixels,
-        cancellation,
     )?;
 
     Ok(OverlaySchedule {
@@ -1794,24 +1820,48 @@ fn build_overlay_schedule(
     })
 }
 
-/// How much of an overlay's own picture shows. Its parents move it and hide
-/// nothing.
-fn overlay_visibility_score(
+/// What an overlay shows on an output frame, in a shot or on the timeline.
+fn shown_on_output(
+    frame: u64,
+    (clip, through): (&Clip, &[ClipId]),
+    expectations: &ReviewExpectations,
+    document: &Document,
+    cancellation: &ExportCancellation,
+) -> Result<Shown, Unscheduled> {
+    // A graphic in a shot takes the whole document to look at.
+    if cancellation.is_cancelled() {
+        return Err(Unscheduled::Cancelled);
+    }
+    let project_at = output_frame_to_project_at(frame, expectations, document)?;
+    let raster = expectations.raster;
+    Ok(if through.is_empty() {
+        overlay_shown(document, clip, project_at, raster)?
+    } else {
+        shots::shown(document, through, clip.id, project_at, raster)?
+    })
+}
+
+fn overlay_shown(
     document: &Document,
     clip: &Clip,
     project_at: TimeCode,
-) -> Result<f32, String> {
+    raster: (u32, u32),
+) -> Result<Shown, String> {
     let mut transition = transition_render_params(clip, project_at);
+    let local = TimeCode(project_at.0.saturating_sub(clip.timeline_start.0));
+    let mut shown = Shown {
+        score: 1.0,
+        moving: false,
+    };
     if let ClipContent::Title(title) = &clip.content {
         transition.alpha *= title_alpha(document.timeline(), clip, title, project_at)
             .map_err(|error| format!("overlay title alpha evaluation failed: {error}"))?;
+        let duration = (document.clip_duration(clip))
+            .map_err(|error| format!("overlay title length evaluation failed: {error}"))?;
+        shown = Shown::of(&title.evaluated_at(local, duration), raster);
     }
-    let local = TimeCode(project_at.0.saturating_sub(clip.timeline_start.0));
-    Ok(params_visibility(&params_for_at(
-        &clip.effects,
-        transition,
-        Some(local),
-    )))
+    shown.score *= params_visibility(&params_for_at(&clip.effects, transition, Some(local)));
+    Ok(shown)
 }
 
 fn params_visibility(params: &LayerParams) -> f32 {
@@ -1886,45 +1936,29 @@ fn push_boundary_edge_probes(
     edge_bounds: TitlePixelBounds,
     min_support_pixels: usize,
 ) {
-    if edge_bounds == vis_bounds {
+    // Check the same readable content at both the edge and the settled position.
+    let mut push = |placement_in_cue_frame, bounds| {
         probes.push(BoundaryProbe {
             schedule_index: 0,
+            faint_edge: false,
             outside_frame,
             visibility_in_cue_frame: vis_frame,
-            placement_in_cue_frame: vis_frame,
-            bounds: vis_bounds,
+            placement_in_cue_frame,
+            bounds,
         });
-    } else {
-        // Moving overlay: probe the document's edge placement (with max-opacity content,
-        // catching 1-frame-early/late leaks) AND the settled max-opacity placement (catching
-        // overlays shifted far enough to sit at their settled position on the boundary frame).
-        if bounds_area(edge_bounds) >= min_support_pixels {
-            probes.push(BoundaryProbe {
-                schedule_index: 0,
-                outside_frame,
-                visibility_in_cue_frame: vis_frame,
-                placement_in_cue_frame: edge_frame,
-                bounds: edge_bounds,
-            });
-        }
-        probes.push(BoundaryProbe {
-            schedule_index: 0,
-            outside_frame,
-            visibility_in_cue_frame: vis_frame,
-            placement_in_cue_frame: vis_frame,
-            bounds: vis_bounds,
-        });
+    };
+    if edge_bounds != vis_bounds && bounds_area(edge_bounds) >= min_support_pixels {
+        push(edge_frame, edge_bounds);
     }
+    push(vis_frame, vis_bounds);
 }
 
 fn compute_boundary_probes(
-    (clip, through): (&Clip, &[ClipId]),
-    expectations: &ReviewExpectations,
-    frozen_document: &Document,
     (runs, visible_frames): (&[FrameBoundsRun], &BTreeSet<u64>),
+    shown: impl Fn(u64) -> Result<Shown, Unscheduled>,
+    placed_at_edge: impl Fn(u64, u64) -> Result<Option<TitlePixelBounds>, Unscheduled>,
     total_output_frames: u64,
     min_support_pixels: usize,
-    cancellation: &ExportCancellation,
 ) -> Result<Vec<BoundaryProbe>, Unscheduled> {
     // Merge contiguous visible runs into cue spans so we probe just before each cue's start
     // and just after each cue's end.
@@ -1956,44 +1990,57 @@ fn compute_boundary_probes(
     for (start, end, start_bounds, end_bounds) in spans {
         // Select the overlay's maximum-opacity (most visible) in-cue frame so fading or sliding
         // cues are still fully measurable at their boundaries.
-        let (best_start_vis, best_end_vis) = most_visible(start..end, |frame| {
-            // A graphic in a shot takes the whole document to look at.
-            if cancellation.is_cancelled() {
-                return Err(Unscheduled::Cancelled);
-            }
-            let project_at = output_frame_to_project_at(frame, expectations, frozen_document)?;
-            Ok(if through.is_empty() {
-                overlay_visibility_score(frozen_document, clip, project_at)?
-            } else {
-                shots::visibility_score(frozen_document, through, clip.id, project_at)?
-            })
-        })?;
+        let (best_start_vis, best_end_vis) = most_visible(start..end, &shown)?;
         let best_start_bounds = bounds_at(best_start_vis).unwrap_or(start_bounds);
         let best_end_bounds = bounds_at(best_end_vis).unwrap_or(end_bounds);
 
+        let mut probe = |outside, best: (u64, _), edge: (u64, _)| {
+            let at_edge = shown(edge.0)?;
+            let moving = at_edge.moving || shown(best.0)?.moving;
+            if moving && at_edge.score >= moves::ENOUGH {
+                moves::push_probes(&mut probes, outside, best, edge, min_support_pixels);
+            } else {
+                // A fixed scrim can enclose different letters at both positions.
+                if at_edge.moving
+                    && at_edge.score > 0.0
+                    && best.0 != edge.0
+                    && bounds_area(edge.1) >= min_support_pixels
+                {
+                    probes.push(BoundaryProbe {
+                        schedule_index: 0,
+                        faint_edge: true,
+                        outside_frame: outside,
+                        visibility_in_cue_frame: edge.0,
+                        placement_in_cue_frame: edge.0,
+                        bounds: edge.1,
+                    });
+                }
+                let bounds = if moving && best.0 != edge.0 {
+                    placed_at_edge(best.0, edge.0)?.unwrap_or(best.1)
+                } else {
+                    edge.1
+                };
+                push_boundary_edge_probes(
+                    &mut probes,
+                    outside,
+                    best.0,
+                    edge.0,
+                    best.1,
+                    bounds,
+                    min_support_pixels,
+                );
+            }
+            Ok::<_, Unscheduled>(())
+        };
         if let Some(before) = start.checked_sub(1)
             && !visible_frames.contains(&before)
         {
-            push_boundary_edge_probes(
-                &mut probes,
-                before,
-                best_start_vis,
-                start,
-                best_start_bounds,
-                start_bounds,
-                min_support_pixels,
-            );
+            let best = (best_start_vis, best_start_bounds);
+            probe(before, best, (start, start_bounds))?;
         }
         if end < total_output_frames && !visible_frames.contains(&end) {
-            push_boundary_edge_probes(
-                &mut probes,
-                end,
-                best_end_vis,
-                end.saturating_sub(1),
-                best_end_bounds,
-                end_bounds,
-                min_support_pixels,
-            );
+            let best = (best_end_vis, best_end_bounds);
+            probe(end, best, (end.saturating_sub(1), end_bounds))?;
         }
     }
     Ok(probes)

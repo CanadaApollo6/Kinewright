@@ -123,7 +123,7 @@ fn expected(document: &Document, pins: &BTreeMap<AssetId, ([u8; 32], u64)>) -> R
         let (kind, text, pixels) = match (&clip.content, &run.picture) {
             (ClipContent::Title(title), _) => (
                 OverlayKind::Title,
-                OverlayText::Expected(title.text.clone()),
+                OverlayText::Expected(title.text.to_string()),
                 OverlayPixels::RenderedText,
             ),
             (_, ShotPicture::Media { asset, .. }) => (
@@ -176,8 +176,21 @@ fn expected(document: &Document, pins: &BTreeMap<AssetId, ([u8; 32], u64)>) -> R
     expectations
 }
 
+pub(super) fn place_lower_title_in_shot(document: &mut Document) {
+    let length = document.duration.0;
+    let lower = document.tracks.last_mut().unwrap();
+    let mut plate = solid_clip(11, length, PLATE);
+    plate.enabled = false;
+    let mut inner = shot(1, "Lower third", length, vec![plate]);
+    let mut track = lower.clone();
+    track.id = TrackId(101);
+    inner.tracks.push(track);
+    lower.clips = vec![showing(10, 1, 0, length)];
+    document.composites = vec![inner];
+}
+
 /// Export `encoded` and check it against what `reviewed` should look like.
-fn check(reviewed: &Document, encoded: &Document) -> OverlayVerificationReport {
+pub(super) fn check(reviewed: &Document, encoded: &Document) -> OverlayVerificationReport {
     encoded.validate().expect("a valid export");
     let dir = TempDirectory::new("review-shots");
     let (file, timing) = encode_doc(encoded, BTreeMap::new(), &dir.path("cut.mp4"));
@@ -228,6 +241,49 @@ fn a_right_lower_third_passes_at_each_place_it_is_used() {
         assert_eq!(use_of_it.boundary_checked_frames, 2, "{use_of_it:?}");
         assert_eq!(use_of_it.checked_frames, 10);
     }
+}
+
+/// A name that arrives letter by letter inside a shot is found on its way.
+#[test]
+fn a_moving_name_in_a_shot_is_looked_for_where_it_is() {
+    let swing = |x_hundredths| {
+        let mut document = document_with(
+            tracks(1, vec![solid_clip(1, 40, PLATE), showing(10, 1, 4, 30)]),
+            Vec::new(),
+            40,
+        );
+        let mut name = name_title(22, "Jane Doe");
+        name.source_range.end = TimeCode(30);
+        let ClipContent::Title(title) = &mut name.content else {
+            unreachable!()
+        };
+        title.lettering = Some(Box::new(kinewright_core::Lettering {
+            entrance: Some(kinewright_core::TextMove {
+                unit: kinewright_core::TextUnit::Letter,
+                order: kinewright_core::TextOrder::Forwards,
+                delay_hundredths: 100,
+                length_frames: 12,
+                offsets: kinewright_core::TextOffsets {
+                    x_hundredths,
+                    opacity_percent: 0,
+                    ..kinewright_core::TextOffsets::REST
+                },
+                easing: KeyframeInterpolation::Linear,
+            }),
+            ..kinewright_core::Lettering::default()
+        }));
+        document.composites = vec![shot(1, "Lower third", 30, vec![name])];
+        document.validate().expect("a valid fixture");
+        document
+    };
+    let reviewed = swing(200);
+    let report = check(&reviewed, &reviewed);
+    assert_eq!(report.row_result, ReviewRowResult::Pass, "{report:#?}");
+    // Before the cue review checks both the faint moving name and its settled
+    // position. At the end the letters are already at rest.
+    assert_eq!(report.overlays[0].boundary_checked_frames, 3);
+    let report = check(&reviewed, &swing(-200));
+    assert_eq!(report.row_result, ReviewRowResult::Failed, "{report:#?}");
 }
 
 /// Each defect is made in the export only: the reviewed version is right.

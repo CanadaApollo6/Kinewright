@@ -185,7 +185,7 @@ mod tests {
             let title = clip.content.title().unwrap();
             assert_eq!(clip.timeline_start, expected.start);
             assert_eq!(clip.source_range, TimeCode::ZERO..TimeCode(15));
-            assert_eq!(title.text, expected.text);
+            assert_eq!(title.text.as_ref(), expected.text);
             assert_eq!(title.font_size_token, 0);
             assert_eq!(title.color_token, 0);
             assert_eq!(title.position, TitlePosition::LowerThird);

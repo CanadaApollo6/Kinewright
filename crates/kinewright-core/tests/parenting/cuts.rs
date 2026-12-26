@@ -197,13 +197,19 @@ fn a_clip_being_pasted_never_takes_over() {
 
 /// Fades and a word reveal are divided over the parts and move nothing.
 #[test]
-fn the_parts_of_a_title_that_fades_stay_one_clip() {
+fn the_parts_of_a_title_that_fades_and_moves_stay_one_clip() {
     let mut start = project(&[&[], &[(0, 60)]]);
     let title = Title {
-        text: "one two three".to_owned(),
+        text: "one two three".into(),
         fade_in_frames: TimeCode(10),
         fade_out_frames: TimeCode(10),
         words_revealed_curve: Some(Box::new(curve(&[(0, 0), (50, 3)]))),
+        lettering: Some(Box::new(Lettering {
+            entrance: Some(TextMovePreset::Rise.entrance(start.fps)),
+            spacing: 25,
+            spacing_curve: Some(curve(&[(0, 25), (50, 75)])),
+            ..Lettering::default()
+        })),
         ..Title::default()
     };
     let add = Operation::AddTitle {
@@ -223,6 +229,15 @@ fn the_parts_of_a_title_that_fades_stay_one_clip() {
         ],
     );
     with_take(&mut start);
+
+    // A split can remove a move. It cannot turn a rise into a fade.
+    let mut changed = start.clone();
+    let change = Operation::SetTitleAnimation {
+        clip: ClipId(3),
+        animation: TitleAnimation::Entrance(Some(TextMovePreset::Fade.entrance(start.fps))),
+    };
+    all(&mut changed, &[split(2, 2), change]);
+    refused(&changed, &delete(2), 2);
 
     let mut document = start.clone();
     edit(

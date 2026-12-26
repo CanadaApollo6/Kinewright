@@ -44,7 +44,7 @@ fn project() -> (Document, ClipId) {
             at: start,
             duration,
             title: Title {
-                text: "Ada".to_owned(),
+                text: "Ada".into(),
                 position: TitlePosition::Center,
                 ..Title::default()
             },
