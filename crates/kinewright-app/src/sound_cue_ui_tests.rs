@@ -662,60 +662,6 @@ fn placement_in_a_shot_rechecks_the_recording_and_playhead_after_the_click() {
     assert_eq!(bench.app.focused().document, before);
 }
 
-fn suspended_measurement(compared: bool) {
-    let (mut bench, file) = measured_bench();
-    bench.settle();
-    ready_sample(&mut bench);
-    bench.press_place();
-    let plan = bench.planned();
-    assert_eq!(plan.target, bench.app.focused().position);
-    assert!(Arc::ptr_eq(&plan.document, bench.app.focused().view()));
-    // A/B advances the generation and suspends the dialog until review ends.
-    if compared {
-        bench.app.branch_review_generation += 1;
-    }
-    let dialog = bench.app.sound_cue_dialog.as_mut().unwrap();
-    let check = dialog
-        .planned
-        .as_mut()
-        .unwrap()
-        .verification
-        .as_mut()
-        .unwrap();
-    let reply = check.reply.recv_timeout(Duration::from_secs(10)).unwrap();
-    assert!(reply.is_ok());
-    check.result = Some(reply);
-    let signal = check.cancel.clone();
-    let original = std::fs::read(file.path()).unwrap();
-    if compared {
-        std::fs::write(file.path(), vec![0_u8; original.len()]).unwrap();
-    }
-    bench.dialog_frame();
-    bench.settle();
-    if compared {
-        assert!(signal.is_cancelled());
-        assert!(sounds(bench.app.focused().view()).is_empty());
-        assert!(bench.app.sound_cue_dialog.is_some());
-        bench.await_plan();
-        assert!(bench.planned().plan.is_err());
-        std::fs::write(file.path(), original).unwrap();
-        bench.click("sound_cue_retry", |app, ui| {
-            app.show_sound_cue_dialog(ui.ctx());
-        });
-        bench.await_plan();
-        assert!(bench.planned().plan.is_ok());
-        assert!(sounds(bench.app.focused().view()).is_empty());
-        bench.place();
-    }
-    assert_eq!(sounds(bench.app.focused().view()).len(), 1);
-}
-
-#[test]
-fn a_verified_placement_cannot_resume_after_comparison() {
-    suspended_measurement(false);
-    suspended_measurement(true);
-}
-
 #[test]
 fn exact_cue_paint_never_contacts_the_snapshot_owner_and_observes_local_revocation() {
     use kinewright_media::owned_io::{ManifestFonts, PlaybackInputs, ReadAuthority};
@@ -776,4 +722,63 @@ fn exact_cue_paint_never_contacts_the_snapshot_owner_and_observes_local_revocati
             .is_none()
     );
     assert!(sounds(bench.app.focused().view()).is_empty());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn suspended_measurement(compared: bool) {
+        let (mut bench, file) = measured_bench();
+        bench.settle();
+        ready_sample(&mut bench);
+        bench.press_place();
+        let plan = bench.planned();
+        assert_eq!(plan.target, bench.app.focused().position);
+        assert!(Arc::ptr_eq(&plan.document, bench.app.focused().view()));
+        // A/B advances the generation and suspends the dialog until review ends.
+        if compared {
+            bench.app.branch_review_generation += 1;
+        }
+        let dialog = bench.app.sound_cue_dialog.as_mut().unwrap();
+        let check = dialog
+            .planned
+            .as_mut()
+            .unwrap()
+            .verification
+            .as_mut()
+            .unwrap();
+        let reply = check.reply.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(reply.is_ok());
+        check.result = Some(reply);
+        let signal = check.cancel.clone();
+        let original = std::fs::read(file.path()).unwrap();
+        if compared {
+            std::fs::write(file.path(), vec![0_u8; original.len()]).unwrap();
+        }
+        bench.dialog_frame();
+        bench.settle();
+        if compared {
+            assert!(signal.is_cancelled());
+            assert!(sounds(bench.app.focused().view()).is_empty());
+            assert!(bench.app.sound_cue_dialog.is_some());
+            bench.await_plan();
+            assert!(bench.planned().plan.is_err());
+            std::fs::write(file.path(), original).unwrap();
+            bench.click("sound_cue_retry", |app, ui| {
+                app.show_sound_cue_dialog(ui.ctx());
+            });
+            bench.await_plan();
+            assert!(bench.planned().plan.is_ok());
+            assert!(sounds(bench.app.focused().view()).is_empty());
+            bench.place();
+        }
+        assert_eq!(sounds(bench.app.focused().view()).len(), 1);
+    }
+
+    #[test]
+    fn a_verified_placement_cannot_resume_after_comparison() {
+        suspended_measurement(false);
+        suspended_measurement(true);
+    }
 }

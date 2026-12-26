@@ -50,43 +50,53 @@ fn a_gap_across_a_repair_edge_keeps_every_stereo_pair_in_place() {
         ],
         "mkv",
     );
-    let file = GeneratedMedia::ffmpeg(
-        "numbered-gap",
-        &[
-            "-i",
-            source.path().to_str().unwrap(),
-            "-c",
-            "copy",
-            "-bsf:a",
-            "setts=ts=TS+gte(TS\\,200)*30",
-        ],
-        "mkv",
-    );
-    let mut dry = (0_i16..24_000)
+    let pcm = (0_i16..24_000)
         .flat_map(|n| [f32::from(n + 1) / 32768., f32::from(n - 24_000) / 32768.])
         .collect::<Vec<_>>();
-    dry.splice(2 * 9600..2 * 9600, [0.; 2 * 1440]);
-    let mut doc = fixture(file.path(), false);
-    doc.media_pool[0].duration = TimeCode(14);
-    put_recording(&mut doc, 0, 0..25_440, 25_440);
-    let cancel = ExportCancellation::default();
-    let read = read_positioned_stereo(file.path(), None, 0..26_000, &cancel).unwrap();
-    check_pcm(&read.samples, &dry);
-    assert_eq!(decoded_audio_frames(file.path(), &cancel).unwrap(), 25_440);
-    check_pcm(&delivered(&doc), &dry);
-    check_seeks(&doc, 48_000, &dry);
-    for frames in [4001..10_321, 10_321..19_003, 9177..11_352] {
-        let repair = correction(frames);
-        let expected = reference(&dry, &repair);
-        set(&mut doc, 1, repair);
-        check_pcm(&delivered(&doc), &expected);
-        check_seeks(&doc, 48_000, &expected);
-        let mut review =
-            AudioMixer::for_range(&doc, TimeCode(6)..TimeCode(8), 48_000, 2, None).unwrap();
-        check_pcm(
-            &review.render_remaining().unwrap(),
-            &expected[2 * 9609..2 * 12_812],
+    // This file has 1 ms timestamp ticks. Small deviations don't insert silence.
+    for (jump_ms, silence) in [(10, 0), (21, 0), (22, 1056), (30, 1440)] {
+        let file = GeneratedMedia::ffmpeg(
+            "numbered-gap",
+            &[
+                "-i",
+                source.path().to_str().unwrap(),
+                "-c",
+                "copy",
+                "-bsf:a",
+                &format!(r"setts=ts=TS+gte(TS\,200)*{jump_ms}"),
+            ],
+            "mkv",
         );
+        let mut dry = pcm.clone();
+        dry.splice(2 * 9600..2 * 9600, std::iter::repeat_n(0., 2 * silence));
+        let count = 24_000 + u64::try_from(silence).unwrap();
+        let mut doc = fixture(file.path(), false);
+        doc.media_pool[0].duration = TimeCode(14);
+        put_recording(&mut doc, 0, 0..count, count);
+        let cancel = ExportCancellation::default();
+        assert_eq!(
+            decoded_audio_frames(file.path(), &cancel).unwrap(),
+            count,
+            "{jump_ms} ms"
+        );
+        check_pcm(&delivered(&doc), &dry);
+        check_seeks(&doc, 48_000, &dry);
+
+        let read = read_positioned_stereo(file.path(), None, 0..26_000, &cancel).unwrap();
+        check_pcm(&read.samples, &dry);
+        for frames in [4001..10_321, 10_321..19_003, 9177..11_352] {
+            let repair = correction(frames);
+            let expected = reference(&dry, &repair);
+            set(&mut doc, 1, repair);
+            check_pcm(&delivered(&doc), &expected);
+            check_seeks(&doc, 48_000, &expected);
+            let mut review =
+                AudioMixer::for_range(&doc, TimeCode(6)..TimeCode(8), 48_000, 2, None).unwrap();
+            check_pcm(
+                &review.render_remaining().unwrap(),
+                &expected[2 * 9609..2 * 12_812],
+            );
+        }
     }
 }
 

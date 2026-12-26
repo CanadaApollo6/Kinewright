@@ -326,7 +326,8 @@ pub use carrier::Carrier;
 mod data_dir;
 pub use data_dir::{data_subdirectory, default_data_dir};
 pub use transcript::{
-    SpeechModelState, SpeechModels, StoredSourceTranscript, stored_source_transcript,
+    RecordingTiming, SpeechModelState, SpeechModels, StoredSourceTranscript,
+    stored_source_transcript,
 };
 #[cfg(any(test, feature = "test-util"))]
 pub use transcript::{

@@ -41,6 +41,8 @@ pub struct ReviewTranscript<'a> {
     /// Revision of the source-clock evidence selected by the host.
     pub identity: TranscriptIdentity,
     pub words: &'a [Word],
+    // Only a decoder measurement matching the frozen streams can supply these.
+    recording: &'a [transcripts::RecordingRun],
     /// Independently established processed range on this revision's source clock.
     /// Word timestamps alone do not establish recognition coverage.
     pub recognized_source: Option<kinewright_core::output_review::ReviewSpan>,
@@ -206,6 +208,9 @@ fn validate_limits(
                     MAX_REVIEW_ELEMENT_TEXT_BYTES,
                 )?;
             }
+            if clip.sample_audio().is_some() {
+                work.recordings.insert(clip.id);
+            }
             if index < main_tracks {
                 work.register(input.document, clip)?;
             } else {
@@ -227,6 +232,7 @@ fn bound(field: &'static str, actual: usize, maximum: usize) -> Result<(), Revie
 struct DerivationWork {
     used: usize,
     frame_costs: BTreeMap<ClipId, usize>,
+    recordings: std::collections::BTreeSet<ClipId>,
 }
 
 impl DerivationWork {

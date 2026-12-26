@@ -12,6 +12,8 @@
     clippy::struct_excessive_bools,
     reason = "synthetic test signals of a few seconds; a look is a set of switches"
 )]
+mod sample_audio;
+
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::ops::Range;

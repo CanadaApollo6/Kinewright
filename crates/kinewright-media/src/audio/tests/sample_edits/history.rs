@@ -56,6 +56,53 @@ fn check_release(rate: u32, cut: usize) {
 }
 
 #[test]
+fn a_fade_before_project_zero_reaches_the_shot_detector() {
+    let (_file, mut reference) = limited_recording(48_000, 0..3000);
+    let dry = reference.clone();
+    Operation::EditSampleAudio {
+        clip: reference.composites[0].tracks[0].clips[0].id,
+        edit: AudioEdit::Shape {
+            fade_in: 8050,
+            fade_out: 0,
+            gain: Vec::new(),
+        },
+    }
+    .inside(CompositeId(1))
+    .apply(&mut reference)
+    .unwrap();
+    let mut cut = reference.clone();
+    Operation::DeleteClip {
+        clip: cut.tracks[0].clips[0].id,
+    }
+    .apply(&mut cut)
+    .unwrap();
+    Operation::AddCompositeClip {
+        track: TrackId(1),
+        composite: CompositeId(1),
+        at: TimeCode::ZERO,
+        source: TimeCode(5)..TimeCode(10),
+    }
+    .apply(&mut cut)
+    .unwrap();
+    cut.validate().unwrap();
+    for rate in [48_000, 96_000, 44_100] {
+        // This edit moves the child origin to -8008 on the 48 kHz timeline.
+        // Project zero is -floor(-8008 * rate / 48000) device pairs later.
+        let from = usize::try_from((8008 * u64::from(rate)).div_ceil(48_000)).unwrap() * 2;
+        let whole = playback(&reference, 0, rate);
+        let plain = playback(&dry, 0, rate);
+        let actual = playback(&cut, 0, rate);
+        eprintln!(
+            "{rate} Hz, faded {}, dry {}, trimmed {}",
+            whole[from], plain[from], actual[0]
+        );
+        assert!(whole[from] > plain[from] + 0.01);
+        check_pcm(&actual[..2048], &whole[from..from + 2048]);
+        check_seeks(&cut, rate, &actual, &[1, 3]);
+    }
+}
+
+#[test]
 fn split_keeps_the_limiter_release_at_44100() {
     check_release(44_100, 2942);
 }

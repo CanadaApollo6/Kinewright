@@ -59,6 +59,7 @@ use crate::{
     timeline::{SoundSegment, SoundSource, sound_segments},
 };
 
+pub(crate) mod analysis_clock;
 mod edge_mix;
 mod edit_clock;
 pub(crate) mod packet_index;

@@ -15,12 +15,13 @@ use kinewright_core::{
 };
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
+use crate::sha256::sha256_file;
 use crate::{
     derived::projection::{AudioProjection, ProjectedSpan},
     derived_cache::{
         CacheDirectory, CancellationRegistry, JsonCache, StatusReporter, cache_root, spawn_worker,
     },
-    sha256::sha256_file,
 };
 
 // Version 8 records Cohere Transcribe 2 compute backend and 10 ms word-boundary timing.
@@ -47,10 +48,16 @@ impl TranscriptInferenceHold {
     }
 }
 
+mod input;
+use input::Input;
 mod requests;
 mod speech_models;
+mod timing;
+use crate::audio::analysis_clock::RecordingClock;
 use requests::{Recipe, Requests};
 pub use speech_models::{SpeechModelState, SpeechModels};
+pub use timing::RecordingTiming;
+use timing::{TimelineWords, WordSamples, WordTiming};
 
 // A status key, never a locator. Owned jobs always carry their certified descriptor.
 pub(crate) fn owned_dialogue_asset(
@@ -93,21 +100,6 @@ struct TranscriptJob {
     model: &'static recognizer::ModelSpec,
     recipe: Recipe,
     cancellation: ExportCancellation,
-}
-impl TranscriptJob {
-    fn content_sha256(&self) -> Result<String, MediaError> {
-        if let Some(source) = &self.source {
-            source.check_read_authority()?;
-            self.asset
-                .source_fingerprint
-                .content_sha256
-                .as_ref()
-                .ok_or(MediaError::MediaAdmissionRequired)
-                .map(ToOwned::to_owned)
-        } else {
-            sha256_file(&self.asset.path)
-        }
-    }
 }
 impl Drop for TranscriptService {
     fn drop(&mut self) {
@@ -497,14 +489,55 @@ impl TranscriptService {
     pub(crate) fn clear_cache(&self) -> Result<crate::derived_cache::CacheStats, MediaError> {
         self.root.clear()
     }
+    /// Project this exact row from the currently displayed transcript. The
+    /// same text or source frame can identify a different word after a trim.
+    pub(crate) fn selected_word(
+        &self,
+        document: &Document,
+        transcript: &Arc<AssetTranscript>,
+        index: usize,
+        selected: Option<kinewright_core::ClipId>,
+    ) -> Result<Option<TimeCode>, MediaError> {
+        let Some(asset) = document.asset(transcript.asset) else {
+            return Ok(None);
+        };
+        let Some(live) = self.requests.timeline_words(&asset.path) else {
+            return Ok(None);
+        };
+        if !Arc::ptr_eq(transcript, &live.frames) || index >= live.frames.words.len() {
+            return Ok(None);
+        }
+        let requested = TimeCode::ZERO..document.duration;
+        let mut best = None;
+        for clip in document
+            .tracks
+            .iter()
+            .flat_map(|track| &track.clips)
+            .filter(|clip| clip.asset == transcript.asset)
+        {
+            let Some(projection) = AudioProjection::new(document, clip)? else {
+                continue;
+            };
+            if let Some(span) = live.project(
+                index,
+                &projection,
+                clip.sample_audio().is_some(),
+                &requested,
+            )? {
+                let choice = (Some(clip.id) != selected, span.project.start);
+                best = Some(best.map_or(choice, |old| std::cmp::min(old, choice)));
+            }
+        }
+        Ok(best.map(|(_, at)| at))
+    }
+
     pub(crate) fn timeline_words(
         &self,
         document: &Document,
         range: Option<Range<TimeCode>>,
     ) -> Result<Vec<TimelineTranscriptWord>, MediaError> {
-        map_timeline_words(document, range, |asset| match self.status(&asset.path) {
-            TranscriptStatus::Ready(transcript) => Some(transcript),
-            _ => None,
+        map_timeline_words(document, range, |asset| {
+            self.requests.timeline_words(&asset.path)
         })
     }
 }
@@ -587,25 +620,23 @@ impl TranscriptWorker {
         let identity = &job.recipe.identity;
         cancelled(cancellation)?;
         self.update(job, TranscriptStatus::Hashing);
-        let content_sha256 = job.content_sha256()?;
-        cancelled(cancellation)?;
-        let profile_target = self.profile_target(asset, &content_sha256, job.source.as_ref())?;
+        let input = Input::open(job)?;
+        let content_sha256 = &input.content;
+        let profile_target =
+            self.profile_target(asset, content_sha256, &input.path, job.source.as_ref())?;
         if job.profile_only {
-            self.fill_profile(job, profile_target)?;
+            self.fill_profile(job, &input, profile_target)?;
             self.update(job, TranscriptStatus::NoSpeech);
             return Ok(());
         }
         if let Some(cached) = self.store.load_or_cpu_fallback(
-            &content_sha256,
+            content_sha256,
             identity,
             asset.fps,
             asset.duration,
             language,
         )? {
-            self.fill_profile(job, profile_target)?;
-            cancelled(cancellation)?;
-            self.finish(job, cached.into_asset(asset.id)?);
-            return Ok(());
+            return self.restore(job, &input, cached, profile_target);
         }
         #[cfg(any(test, feature = "test-util"))]
         self.hold_before_inference(asset, cancellation, job.source.as_ref())?;
@@ -613,7 +644,7 @@ impl TranscriptWorker {
         let audio_stream = if let Some(source) = job.source.as_ref() {
             source.audio_stream()?
         } else {
-            crate::sound_profile::audio_stream(&asset.path)?
+            crate::sound_profile::audio_stream(&input.path)?
         };
         let Some(model_root) = self.model_root(job)? else {
             return Ok(());
@@ -633,7 +664,7 @@ impl TranscriptWorker {
         let recognized = recognizer::queue::file(
             &self.data_dir,
             &model_root,
-            asset.path.clone(),
+            input.path.clone(),
             asset.duration,
             asset.fps,
             cancellation.clone(),
@@ -655,18 +686,23 @@ impl TranscriptWorker {
             },
         )
         .map_err(MediaError::from);
+        input.verify(job)?;
         let completed = recognized.map(|recognized| StoredTranscript {
-            content_sha256,
+            content_sha256: content_sha256.clone(),
             identity: recognized.identity,
             source_fps: asset.fps,
             source_frames: asset.duration,
             audio_stream,
             language: language.map(str::to_owned),
             recognition: recognized.recognition,
+            recording_v1: recognized
+                .recording
+                .filter(|clock| input.supports_timing() && clock.audio.0 == audio_stream)
+                .map(|clock| clock.bound(content_sha256)),
         });
         let stored = self.store.save_completed(completed, cancellation)?;
-        cancelled(cancellation)?;
-        self.finish(job, stored.into_asset(asset.id)?);
+        input.verify(job)?;
+        self.publish(job, stored)?;
         Ok(())
     }
     /// The job's verified weights, or `None` once it waits for the person to approve a download.
@@ -708,9 +744,56 @@ impl TranscriptWorker {
         );
         Ok(None)
     }
+    fn restore(
+        &self,
+        job: &TranscriptJob,
+        input: &Input,
+        mut cached: StoredTranscript,
+        profile_target: Option<crate::sound_profile::ProfileTarget>,
+    ) -> Result<(), MediaError> {
+        let cancellation = &job.cancellation;
+        if cached.content_sha256 != input.content {
+            return Err(MediaError::MediaAdmissionRequired);
+        }
+        if !input.supports_timing() {
+            cached.recording_v1 = None;
+        }
+        if cached.recording_v1.is_some() || !input.supports_timing() {
+            self.fill_profile(job, input, profile_target)?;
+        } else {
+            let needs_profile = profile_target.is_some();
+            let replay = timing::replay(job, input, profile_target);
+            input.verify(job)?;
+            // A missing measurement alone must not invalidate old frame words.
+            let clock = match replay {
+                Ok(clock) => clock,
+                Err(
+                    error @ (MediaError::Cancelled
+                    | MediaError::MediaAdmissionRequired
+                    | MediaError::MediaReadTemporarilyUnavailable
+                    | MediaError::OwnedMediaOperationUnavailable),
+                ) => return Err(error),
+                Err(error) if needs_profile => return Err(error),
+                Err(_) => None,
+            };
+            if let Some(clock) = clock.filter(|clock| clock.audio.0 == cached.audio_stream) {
+                cached.recording_v1 = Some(clock.bound(&cached.content_sha256));
+                // A timing backfill is optional. Keep the verified words and
+                // in-memory timing even if the cache cannot be replaced.
+                match self.store.save(&cached, cancellation) {
+                    Ok(()) | Err(MediaError::Backend(_) | MediaError::DataDirectory(_)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        input.verify(job)?;
+        self.publish(job, cached)
+    }
+
     fn fill_profile(
         &self,
         job: &TranscriptJob,
+        input: &Input,
         target: Option<crate::sound_profile::ProfileTarget>,
     ) -> Result<(), MediaError> {
         if let Some(target) = target {
@@ -721,10 +804,11 @@ impl TranscriptWorker {
                 },
             );
             let measured = crate::sound_profile::measure_file(
-                &job.asset.path,
+                &input.path,
                 &job.cancellation,
                 job.source.as_ref(),
             )?;
+            input.verify(job)?;
             target.save(measured, &job.cancellation)?;
         }
         Ok(())
@@ -733,6 +817,7 @@ impl TranscriptWorker {
         &self,
         asset: &MediaAsset,
         content: &str,
+        path: &Path,
         source: Option<&crate::owned_io::CertifiedSource>,
     ) -> Result<Option<crate::sound_profile::ProfileTarget>, MediaError> {
         use crate::sound_profile::{ProfileIdentity, ProfileTarget, SoundProfileCache};
@@ -744,7 +829,7 @@ impl TranscriptWorker {
                 != Some(if let Some(source) = source {
                     source.identity().source_length
                 } else {
-                    std::fs::metadata(&asset.path)
+                    std::fs::metadata(path)
                         .map_err(|e| MediaError::Backend(e.to_string()))?
                         .len()
                 })
@@ -757,7 +842,7 @@ impl TranscriptWorker {
         let stream = if let Some(source) = source {
             source.audio_stream()?
         } else {
-            crate::sound_profile::audio_stream(&asset.path)?
+            crate::sound_profile::audio_stream(path)?
         };
         let Some(identity) = ProfileIdentity::new(&asset.source_fingerprint, stream) else {
             return Ok(None);
@@ -805,14 +890,29 @@ impl TranscriptWorker {
         }
         Ok(())
     }
-    fn finish(&self, job: &TranscriptJob, transcript: AssetTranscript) {
-        self.update(
-            job,
+    fn publish(&self, job: &TranscriptJob, mut stored: StoredTranscript) -> Result<(), MediaError> {
+        let timing = stored
+            .recording_v1
+            .take()
+            .map(|clock| Arc::new(WordSamples::new(clock, &stored.recognition.words)));
+        self.finish(job, stored.into_asset(job.asset.id)?, timing);
+        Ok(())
+    }
+    fn finish(
+        &self,
+        job: &TranscriptJob,
+        transcript: AssetTranscript,
+        timing: Option<Arc<WordSamples>>,
+    ) {
+        self.job_requests(job).publish(
+            &job.asset.path,
+            &job.cancellation,
             if transcript.words.is_empty() {
                 TranscriptStatus::NoSpeech
             } else {
                 TranscriptStatus::Ready(Arc::new(transcript))
             },
+            timing,
         );
     }
     fn update(&self, job: &TranscriptJob, status: TranscriptStatus) {
@@ -853,13 +953,35 @@ fn source_frame(
     .map_err(|e| MediaError::Backend(e.to_string()))
 }
 
-pub(crate) fn map_timeline_words<F>(
+impl TimelineWords {
+    fn project(
+        &self,
+        index: usize,
+        projection: &AudioProjection<'_>,
+        sampled: bool,
+        requested: &Range<TimeCode>,
+    ) -> Result<Option<ProjectedSpan>, MediaError> {
+        match (&self.timing, sampled) {
+            (WordTiming::Recognized(Some(timing)), true) => {
+                Ok(projection.recorded(&timing.clock, timing.spans[index].clone(), requested))
+            }
+            // A bounded recognition can end entirely before the first picture.
+            (WordTiming::Recognized(None), true) => Ok(None),
+            _ => {
+                let word = &self.frames.words[index];
+                projection.span(&(word.source_start..word.source_end), requested)
+            }
+        }
+    }
+}
+
+pub(crate) fn map_timeline_words<F, T: Into<TimelineWords>>(
     document: &Document,
     range: Option<Range<TimeCode>>,
     mut transcript_for: F,
 ) -> Result<Vec<TimelineTranscriptWord>, MediaError>
 where
-    F: FnMut(&MediaAsset) -> Option<Arc<AssetTranscript>>,
+    F: FnMut(&MediaAsset) -> Option<T>,
 {
     let requested = range.unwrap_or(TimeCode::ZERO..document.duration);
     if requested.start < TimeCode::ZERO || requested.end <= requested.start {
@@ -878,17 +1000,21 @@ where
             let asset = projection.asset;
             let transcript = transcripts
                 .entry(asset.id)
-                .or_insert_with(|| transcript_for(asset));
+                .or_insert_with(|| transcript_for(asset).map(Into::into));
             let Some(transcript) = transcript else {
                 continue;
             };
             if !projection.overlaps(&requested) {
                 continue;
             }
-            for word in &transcript.words {
-                let Some(ProjectedSpan { source, project }) =
-                    projection.span(&(word.source_start..word.source_end), &requested)?
-                else {
+            for (index, word) in transcript.frames.words.iter().enumerate() {
+                let span = transcript.project(
+                    index,
+                    &projection,
+                    clip.sample_audio().is_some(),
+                    &requested,
+                )?;
+                let Some(ProjectedSpan { source, project }) = span else {
                     continue;
                 };
                 words.push(TimelineTranscriptWord {
@@ -920,6 +1046,12 @@ struct StoredTranscript {
     audio_stream: u32,
     language: Option<String>,
     recognition: Recognition,
+    #[serde(
+        default,
+        deserialize_with = "RecordingClock::cached",
+        skip_serializing_if = "Option::is_none"
+    )]
+    recording_v1: Option<RecordingClock>,
 }
 impl StoredTranscript {
     fn into_asset(self, asset: AssetId) -> Result<AssetTranscript, MediaError> {
@@ -987,7 +1119,13 @@ impl TranscriptStore {
     ) -> Result<Option<StoredTranscript>, MediaError> {
         self.cache.load(
             &self.path_for(content, identity, fps, frames, language),
-            |stored: StoredTranscript| {
+            |mut stored: StoredTranscript| {
+                let limit = timing::feed_limit(fps, frames).saturating_mul(u64::from(
+                    kinewright_core::AUDIO_EDIT_RATE / recognizer::SAMPLE_RATE,
+                ));
+                stored.recording_v1 = stored.recording_v1.filter(|clock| {
+                    clock.audio.0 == stored.audio_stream && clock.valid(content, limit)
+                });
                 (stored.content_sha256 == content
                     && stored.identity == *identity
                     && stored.source_fps == fps
@@ -1048,7 +1186,9 @@ pub struct StoredSourceTranscript {
     /// Index of the audio stream the words were recognised from.
     pub audio_stream: u32,
     pub recogniser_key: String,
-    /// Words in source microseconds, covering the whole source.
+    /// Missing for a legacy entry or an ambiguous recording clock.
+    pub recording: Option<RecordingTiming>,
+    /// Words in analysis microseconds.
     pub words: Vec<kinewright_core::dialogue::Word>,
 }
 
@@ -1068,6 +1208,9 @@ pub fn stored_source_transcript(
         .load_or_cpu_fallback(content_sha256, &identity, fps, frames, None)?
         .map(|stored| StoredSourceTranscript {
             audio_stream: stored.audio_stream,
+            recording: stored
+                .recording_v1
+                .map(|clock| RecordingTiming::new(stored.content_sha256, fps, frames, clock)),
             recogniser_key: stored.identity.cache_key(),
             words: stored
                 .recognition
@@ -1103,6 +1246,7 @@ pub fn test_store_source_transcript(
             source_frames: frames,
             audio_stream,
             language: None,
+            recording_v1: None,
             recognition: Recognition {
                 timing_source: recognizer::TimingSource::WordBoundaryAlignment,
                 words: words
@@ -1180,6 +1324,7 @@ pub(crate) fn transcribe_voice_wav(
             // A voice note is a single-stream WAV.
             audio_stream: 0,
             language: None,
+            recording_v1: None,
             recognition: result.recognition,
         }
     };
@@ -1225,6 +1370,8 @@ pub(crate) fn transcribe_voice_wav(
 
 #[cfg(test)]
 mod tests {
+    mod backfill;
+    mod recording;
     use kinewright_core::{Clip, ClipContent, ClipId, Track, TrackId, TrackKind};
 
     use super::*;
@@ -1251,6 +1398,7 @@ mod tests {
             source_frames: job.asset.duration,
             audio_stream: 0,
             language: None,
+            recording_v1: None,
             recognition: Recognition {
                 timing_source: recognizer::TimingSource::WordBoundaryAlignment,
                 words: vec![recognizer::Word {
@@ -1330,7 +1478,7 @@ mod tests {
             cache_root(root.root(), "transcripts", CACHE_VERSION).unwrap(),
             requests.clone(),
         );
-        worker.finish(&job, empty_transcript(&job));
+        worker.finish(&job, empty_transcript(&job), None);
         assert!(
             matches!(requests.status(&job.asset.path), TranscriptStatus::NoSpeech),
             "DQ1_EMPTY_WORDS_ARE_NO_SPEECH"
@@ -1363,7 +1511,7 @@ mod tests {
                     released.recv().unwrap();
                     std::panic::resume_unwind(Box::new("injected transcript panic"));
                 }
-                worker.finish(job, empty_transcript(job));
+                worker.finish(job, empty_transcript(job), None);
                 Ok(())
             });
             done.send(()).unwrap();
@@ -1465,6 +1613,7 @@ mod tests {
             source_frames: TimeCode(240),
             audio_stream: 0,
             language: Some("en".into()),
+            recording_v1: None,
             recognition: Recognition {
                 timing_source: recognizer::TimingSource::DecoderTokenEstimates,
                 words: vec![recognizer::Word {
@@ -1597,6 +1746,18 @@ mod tests {
             source_frames: TimeCode(48),
             audio_stream: 0,
             language: None,
+            recording_v1: Some(
+                RecordingClock {
+                    checksum: [0; 32],
+                    audio: (0, (1, 48_000), 0),
+                    video: None,
+                    runs: vec![crate::audio::analysis_clock::Run {
+                        stream: 0..48_000,
+                        start: 0,
+                    }],
+                }
+                .bound(&content),
+            ),
             recognition: Recognition {
                 timing_source: recognizer::TimingSource::WordBoundaryAlignment,
                 words: vec![recognizer::Word {
@@ -1609,34 +1770,26 @@ mod tests {
         store
             .save(&cpu_entry, &ExportCancellation::default())
             .unwrap();
-        let hit = store
-            .load_or_cpu_fallback(
-                &content,
-                &vulkan_id,
-                cpu_entry.source_fps,
-                cpu_entry.source_frames,
-                None,
-            )
-            .unwrap()
-            .expect("Vulkan lookup should reuse CPU-fallback entry");
-        assert_eq!(hit.identity, cpu_id);
-        assert_eq!(hit.recognition, cpu_entry.recognition);
-
-        // Changing another recipe field must still miss.
-        let mut altered = vulkan_id.clone();
-        altered.verbatim = false;
-        assert!(
+        let lookup = |identity| {
             store
                 .load_or_cpu_fallback(
                     &content,
-                    &altered,
+                    identity,
                     cpu_entry.source_fps,
                     cpu_entry.source_frames,
                     None,
                 )
                 .unwrap()
-                .is_none()
-        );
+        };
+        let hit = lookup(&vulkan_id).expect("Vulkan lookup should reuse CPU-fallback entry");
+        assert_eq!(hit.identity, cpu_id);
+        assert_eq!(hit.recognition, cpu_entry.recognition);
+        assert_eq!(hit.recording_v1, cpu_entry.recording_v1);
+
+        // Changing another recipe field must still miss.
+        let mut altered = vulkan_id.clone();
+        altered.verbatim = false;
+        assert!(lookup(&altered).is_none());
 
         // When a Vulkan entry exists, it takes precedence over the CPU fallback.
         let vk_entry = StoredTranscript {
@@ -1646,6 +1799,7 @@ mod tests {
             source_frames: cpu_entry.source_frames,
             audio_stream: 0,
             language: None,
+            recording_v1: None,
             recognition: Recognition {
                 timing_source: recognizer::TimingSource::WordBoundaryAlignment,
                 words: vec![recognizer::Word {
@@ -1658,16 +1812,8 @@ mod tests {
         store
             .save(&vk_entry, &ExportCancellation::default())
             .unwrap();
-        let preferred = store
-            .load_or_cpu_fallback(
-                &content,
-                &vulkan_id,
-                cpu_entry.source_fps,
-                cpu_entry.source_frames,
-                None,
-            )
-            .unwrap()
-            .unwrap();
+        let preferred = lookup(&vulkan_id).unwrap();
+        assert!(preferred.recording_v1.is_none());
         assert_eq!(preferred.identity, vulkan_id);
         assert_eq!(preferred.recognition.words[0].text, "vulkan");
     }
@@ -2074,6 +2220,7 @@ mod measurement_tests {
                     source_frames: job.asset.duration,
                     audio_stream: 0,
                     language: None,
+                    recording_v1: None,
                     recognition: Recognition {
                         timing_source: recognizer::TimingSource::WordBoundaryAlignment,
                         words: Vec::new(),
@@ -2107,7 +2254,12 @@ mod measurement_tests {
         );
         assert!(
             worker
-                .profile_target(&job.asset, &sha256_file(audio.path()).unwrap(), None)
+                .profile_target(
+                    &job.asset,
+                    &sha256_file(audio.path()).unwrap(),
+                    audio.path(),
+                    None
+                )
                 .unwrap()
                 .is_none(),
             "a model change cannot request level remeasurement"
