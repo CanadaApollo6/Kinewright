@@ -705,6 +705,7 @@ struct Packet {
 enum PacketClock {
     Playback(SampleClock),
     Edit(Run),
+    Ambiguous,
 }
 
 /// Numbers packets while a read from the start of the file passes them.
@@ -834,6 +835,24 @@ impl PacketCount {
         let (Some((clock, decoded)), Some(ends)) = (&mut self.clock, &mut self.ends) else {
             return Ok(());
         };
+        // Packets that cannot say how long they are all match the first frame.
+        let samples = packet.samples.map_or(*decoded, i64::from);
+        let end = match clock {
+            PacketClock::Playback(clock) => {
+                let start = clock.place(packet.stamp, usize::try_from(samples).unwrap_or(0));
+                start.saturating_add(samples)
+            }
+            PacketClock::Edit(run) => {
+                // A later overlap cannot move the samples we already placed.
+                // Leave the suffix unnumbered so reads reaching it refuse.
+                let Ok(end) = run.advance(packet.stamp, samples) else {
+                    *clock = PacketClock::Ambiguous;
+                    return Ok(());
+                };
+                end
+            }
+            PacketClock::Ambiguous => return Ok(()),
+        };
         let ordered = ends.last().is_none_or(|(last, _)| *last <= packet.position);
         if packet.position == u64::MAX || !ordered || ends.len() == MAX_PACKETS {
             self.ends = None;
@@ -847,15 +866,6 @@ impl PacketCount {
             }
             ends.reserve_exact(GROWTH);
         }
-        // Packets that cannot say how long they are all match the first frame.
-        let samples = packet.samples.map_or(*decoded, i64::from);
-        let end = match clock {
-            PacketClock::Playback(clock) => {
-                let start = clock.place(packet.stamp, usize::try_from(samples).unwrap_or(0));
-                start.saturating_add(samples)
-            }
-            PacketClock::Edit(run) => run.advance(packet.stamp, samples)?,
-        };
         ends.push((packet.position, end));
         Ok(())
     }

@@ -640,7 +640,8 @@ fn check_later_overlap(codec: &str, filter: &str) {
     );
     // A refusal at the overlap cannot invalidate the earlier read.
     assert!(
-        read(damaged.path(), 31).unwrap().samples == read(reference.path(), 31).unwrap().samples
+        read(damaged.path(), 31).unwrap().samples == read(reference.path(), 31).unwrap().samples,
+        "{codec} at 31 seconds after an ambiguous read"
     );
 }
 
