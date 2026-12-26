@@ -2126,6 +2126,80 @@ fn a_frozen_tail_can_follow_the_next_piece_of_an_already_cut_parent() {
     assert!(slipped_layers(&before, &after).is_empty());
 }
 
+#[test]
+fn overwriting_both_freezes_leaves_each_tail_on_its_own_parent_clock() {
+    for (a, b, tails) in [
+        (20..30, 90..120, vec![30]),
+        (30..40, 80..90, vec![40, 90]),
+        (20..30, 80..90, vec![30, 90]),
+    ] {
+        let (mut before, _, _) = two_frozen_children(true, 120);
+        let first = place(&mut before, A1, 3, 120, a.end - a.start);
+        let second = place(&mut before, A1, 3, 160, b.end - b.start);
+        let mut after = before.clone();
+        let moves = [(first, a.start), (second, b.start)]
+            .map(|(clip, at)| ClipMove {
+                clip,
+                to_track: A1,
+                to: TimeCode(at),
+            })
+            .to_vec();
+        apply(&mut after, &Operation::OverwriteMove { moves });
+        // Each of these pieces is new. None has moved against the parent.
+        let starts = after.tracks[1]
+            .clips
+            .iter()
+            .filter(|clip| before.clip(clip.id).is_none())
+            .map(|clip| clip.timeline_start.0)
+            .collect::<Vec<_>>();
+        assert_eq!(starts, tails);
+        assert_eq!(slipped_layers(&before, &after), [], "at {a:?} and {b:?}");
+    }
+}
+
+#[test]
+fn overwriting_the_middle_of_two_freezes_leaves_the_last_tail_on_its_parent_clock() {
+    let (mut before, parent, _) = two_frozen_children(true, 120);
+    let right = before.next_clip_id().unwrap();
+    apply(
+        &mut before,
+        &Operation::SplitClip {
+            clip: parent,
+            at: TimeCode(60),
+        },
+    );
+    let cover = place(&mut before, A1, 3, 120, 60);
+    let mut after = before.clone();
+    apply(
+        &mut after,
+        &Operation::OverwriteMove {
+            moves: vec![ClipMove {
+                clip: cover,
+                to_track: A1,
+                to: TimeCode(30),
+            }],
+        },
+    );
+    let tail = after.tracks[1]
+        .clips
+        .iter()
+        .find(|clip| before.clip(clip.id).is_none())
+        .unwrap()
+        .id;
+    assert_eq!(after.clip(tail).unwrap().timeline_start, TimeCode(90));
+    assert_eq!(after.clip(tail).unwrap().parent_clip(), Some(right));
+    assert!(slipped_layers(&before, &after).is_empty());
+    apply(
+        &mut after,
+        &Operation::MoveClip {
+            clip: tail,
+            to_track: A1,
+            to: TimeCode(91),
+        },
+    );
+    assert_eq!(slipped_layers(&before, &after), [tail]);
+}
+
 fn check_overwritten_tail(both: bool, last_motion: i64, moved_to: i64) {
     let (mut before, parent, _) = two_frozen_children(both, last_motion);
     let cover = place(&mut before, A1, 3, 120, 70);
