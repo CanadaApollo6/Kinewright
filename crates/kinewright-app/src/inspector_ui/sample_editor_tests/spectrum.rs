@@ -27,16 +27,19 @@ fn draw(ui: &mut Inspector) {
             rect.bottom() - f32::from_f64((1. + hz / 500.).ln() / 49_f64.ln()) * rect.height(),
         )
     };
+    drag(ui, at(0.25, 2930.), at(0.75, 3070.));
+}
+
+fn drag(ui: &mut Inspector, start: egui::Pos2, end: egui::Pos2) {
     let button = |pos, pressed| Event::PointerButton {
         pos,
         button: PointerButton::Primary,
         pressed,
         modifiers: Modifiers::NONE,
     };
-    let start = at(0.25, 2930.);
     ui.frame(vec![Event::PointerMoved(start), button(start, true)]);
-    ui.frame(vec![Event::PointerMoved(at(0.5, 3000.))]);
-    ui.frame(vec![button(at(0.75, 3070.), false)]);
+    ui.frame(vec![Event::PointerMoved(end)]);
+    ui.frame(vec![button(end, false)]);
 }
 
 #[test]
@@ -269,4 +272,182 @@ fn studio_repairs_the_admitted_recording_even_after_its_locator_changes() {
     draw(&mut ui);
     ui.click("Apply");
     assert_eq!(ui.audio(0).spectral_repair().unwrap().band_hz, 2930..3070);
+}
+
+fn press_space(ui: &mut Inspector, playing: bool) {
+    ui.frame(
+        [true, false]
+            .map(|pressed| Event::Key {
+                key: egui::Key::Space,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            })
+            .into(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while ui.app.playing != playing {
+        ui.settle();
+        assert!(Instant::now() < deadline, "{}", ui.app.status);
+        std::thread::yield_now();
+    }
+}
+
+fn draft() -> Inspector {
+    let mut ui = Inspector::new(|doc| {
+        whistle(doc);
+        doc.tracks[0].clips.clear();
+        doc.tracks[1].clips[0].link = None;
+        doc.media_pool[0].kind = MediaKind::Audio;
+        doc.media_pool[0].resolution = None;
+    });
+    ui.click("Spectral repair");
+    draw(&mut ui);
+    ui.enter("spectral_db", "21.5");
+    let pos = ui.rect("spectral_in").center();
+    ui.click_at(pos);
+    ui.finish_worker();
+    assert!(plot_visible(&mut ui));
+    ui
+}
+
+fn resume_draft(ui: &mut Inspector) {
+    assert!(!plot_visible(ui));
+    ui.finish_worker();
+    assert!(plot_visible(ui));
+    assert!(texts(&ui.frame(vec![])).iter().any(|(s, _)| s == "561 ms"));
+    ui.click("Apply");
+    let repair = ui.audio(0).spectral_repair().unwrap();
+    assert_eq!(repair.frames, 16_658..43_568);
+    assert_eq!(repair.band_hz, 2930..3070);
+    assert_eq!(repair.attenuation_tenth_db, 215);
+}
+
+#[test]
+fn spectral_draft_survives_space_play_pause() {
+    let mut ui = draft();
+    ui.app.media_events = ui.app.playback.events();
+    ui.app
+        .focused()
+        .media()
+        .playback
+        .set_document(Arc::clone(ui.app.focused().view()));
+    press_space(&mut ui, true);
+    assert!(!plot_visible(&mut ui));
+    assert!(!texts(&ui.frame(vec![])).iter().any(|(s, _)| s == "Apply"));
+    press_space(&mut ui, false);
+    resume_draft(&mut ui);
+}
+
+#[test]
+fn spectral_draft_survives_forced_source_check() {
+    let mut ui = draft();
+    let asset = ui.doc().media_pool[0].clone();
+    ui.app.force_source_edit_media_revalidation(&asset).unwrap();
+    assert!(!texts(&ui.frame(vec![])).iter().any(|(s, _)| s == "Apply"));
+    assert!(!plot_visible(&mut ui));
+    drop(std::mem::take(&mut ui.app.media_workers));
+    ui.settle();
+    resume_draft(&mut ui);
+}
+
+#[test]
+fn blocked_spectral_read_retires_before_the_next_plot() {
+    let mut ui = draft();
+    let grant = ui.app.focused().legacy_media().unwrap();
+    let hold = grant.hold_work();
+    let pos = ui.rect("spectral_next").center();
+    ui.click_at(pos);
+    hold.wait(1);
+    ui.app.playing = true;
+    assert!(!plot_visible(&mut ui));
+    drop(hold);
+    ui.finish_worker();
+    assert!(grant.is_quiescent());
+    ui.app.playing = false;
+    resume_draft(&mut ui);
+}
+
+#[test]
+fn failed_spectrum_waits_for_retry_after_source_check() {
+    let mut ui = Inspector::new(|doc| {
+        paged_recording(doc);
+        let asset = &mut doc.media_pool[0];
+        std::fs::write(&asset.path, wav_f32(&vec![0.; 57_022 * 2], 48_000, 2)).unwrap();
+        asset.source_fingerprint = kinewright_media::source_fingerprint(&asset.path).unwrap();
+    });
+    ui.start_click("Spectral repair");
+    drop(std::mem::take(&mut ui.app.media_workers));
+    let rows = texts(&ui.frame(vec![]));
+    assert!(
+        rows.iter().any(|(s, _)| s == "Recording length changed."),
+        "{rows:?}"
+    );
+    assert!(!plot_visible(&mut ui));
+    drop(std::mem::take(&mut ui.app.media_workers));
+    ui.settle();
+    for _ in 0..4 {
+        let rows = texts(&ui.finish_worker());
+        assert!(rows.iter().any(|(s, _)| s == "Retry spectrum"), "{rows:?}");
+    }
+    assert!(ui.app.media_workers.is_empty());
+    let hold = ui.app.focused().legacy_media().unwrap().hold_work();
+    ui.start_click("Retry spectrum");
+    let rows = texts(&ui.frame(vec![]));
+    hold.wait(1);
+    assert!(!rows.iter().any(|(s, _)| s == "Retry spectrum"));
+    drop(hold);
+    let rows = texts(&ui.finish_worker());
+    assert!(
+        rows.iter().any(|(s, _)| s == "Recording length changed."),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn resizing_a_partly_visible_repair_respects_both_time_limits() {
+    let mut ui = Inspector::new(|doc| {
+        let asset = &mut doc.media_pool[0];
+        std::fs::write(&asset.path, wav_f32(&vec![0.; 2_880_000 * 2], 48_000, 2)).unwrap();
+        asset.source_fingerprint = kinewright_media::source_fingerprint(&asset.path).unwrap();
+        asset.duration = TimeCode(1799);
+        for track in &mut doc.tracks {
+            track.clips[0].source_range = TimeCode(0)..TimeCode(1799);
+            track.clips[0].timeline_start = TimeCode::ZERO;
+        }
+        doc.duration = TimeCode(1799);
+        kinewright_core::Operation::EditSampleAudio {
+            clip: AUDIO,
+            edit: kinewright_core::AudioEdit::Convert {
+                decoded_frames: 2_880_000,
+            },
+        }
+        .apply(doc)
+        .unwrap();
+    });
+    assert_eq!(ui.audio(0).source, 0..2_880_000);
+    ui.enter("sample_cursor", "1440000");
+    ui.click("Spectral repair");
+    ui.enter("spectral_low", "500");
+    ui.enter("spectral_high", "10000");
+    for (start, end, direction) in [("0", "1440000", 1.), ("1440000", "2880000", -1.)] {
+        ui.enter("spectral_start", start);
+        ui.enter("spectral_end", end);
+        let rect = ui.rect("spectral_plot");
+        let edge = rect.center();
+        let offset = egui::vec2(rect.width() * 0.25 * direction, 0.);
+        drag(&mut ui, edge, edge - offset);
+        if direction > 0. {
+            assert_field(&mut ui, "spectral_end", "1392000");
+        } else {
+            assert_field(&mut ui, "spectral_start", "1488000");
+        }
+        drag(&mut ui, edge - offset, edge + offset);
+        assert_field(&mut ui, "spectral_start", start);
+        assert_field(&mut ui, "spectral_end", end);
+    }
+    ui.enter("spectral_start", "1439999");
+    ui.click("Apply");
+    assert!(ui.audio(0).spectral_repair().is_none());
 }
