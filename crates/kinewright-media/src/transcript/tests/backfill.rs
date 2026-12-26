@@ -181,7 +181,8 @@ fn pre_picture_only_recognition_does_not_hide_other_placements() {
     hit.worker
         .restore(&hit.job, &hit.input, hit.load(), None)
         .unwrap();
-    assert!(hit.load().recording_v1.is_none());
+    let clock = hit.load().recording_v1.expect("the prefix was measured");
+    assert!(clock.runs.is_empty());
     let words = map_timeline_words(&doc, None, |_| {
         hit.worker.requests.timeline_words(&hit.job.asset.path)
     })
@@ -244,4 +245,25 @@ fn cancellation_and_revoked_authority_block_backfill_publication() {
             .timeline_words(&hit.job.asset.path)
             .is_none()
     );
+}
+
+#[test]
+fn an_unavailable_recording_clock_cannot_authorize_partial_captions() {
+    let file = recording::movie(false);
+    let hit = Hit::new(&file);
+    let doc = recording::mixed(&file, 9_600..17_280);
+    let mut cached = hit.load();
+    cached.audio_stream += 1;
+    hit.worker
+        .restore(&hit.job, &hit.input, cached, None)
+        .unwrap();
+    let query = |range| {
+        map_timeline_words(&doc, range, |_| {
+            hit.worker.requests.timeline_words(&hit.job.asset.path)
+        })
+    };
+    let frames = query(Some(TimeCode(25)..TimeCode(50))).unwrap();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].clip, ClipId(10));
+    assert!(matches!(query(None), Err(MediaError::Backend(_))));
 }

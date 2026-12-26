@@ -315,3 +315,28 @@ fn selected_word_projects_only_the_live_ordinal_even_for_repeated_text() {
     service.register(file.path(), live.as_ref().clone());
     assert_eq!(seek(1, Some(ClipId(9))), None);
 }
+
+#[test]
+fn a_replaced_fingerprint_does_not_reuse_the_same_paths_live_words() {
+    let file = movie(false);
+    let mut doc = mixed(&file, 9_600..26_880);
+    let (_data, service) = cached_service(&doc, &[spoken(0, 160_000)]);
+    let TranscriptStatus::Ready(live) = service.status(file.path()) else {
+        panic!("missing fixture transcript");
+    };
+    let _deny = crate::locator::DenyLocatorOpens::enter();
+    doc.media_pool[0].source_fingerprint = kinewright_core::MediaSourceFingerprint {
+        content_sha256: Some(live.content_sha256.clone()),
+        byte_len: Some(std::fs::metadata(file.path()).unwrap().len()),
+    };
+    let seek = |doc| {
+        service
+            .selected_word(doc, &live, 0, Some(ClipId(9)))
+            .unwrap()
+    };
+    assert_eq!(seek(&doc), Some(TimeCode(5)));
+    assert_eq!(service.timeline_words(&doc, None).unwrap().len(), 2);
+    doc.media_pool[0].source_fingerprint.content_sha256 = Some("f".repeat(64));
+    assert_eq!(seek(&doc), None);
+    assert!(service.timeline_words(&doc, None).is_err());
+}
