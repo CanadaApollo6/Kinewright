@@ -144,7 +144,7 @@ fn a_saved_take_probes_consistently_at_picture_boundaries_and_the_limit() {
             crate::audio::read_positioned_stereo(&asset.path, None, end - 1..end + 1, &cancel)
                 .unwrap();
         assert_eq!(read.source_frames, Some(end));
-        assert_eq!(read.samples, [-0.75, 0.5, 0.0, 0.0]);
+        assert_eq!(read.samples, [-0.75, 0.5]);
     }
 }
 
