@@ -5,7 +5,7 @@ use super::{
 use kinewright_core::{
     Analysis, ColorDescription, ColorQcCheck, ColorQcError, DeliveryEncodeDepth, DeliveryLane,
     DeliveryTagSource, Document, MATTE_COVERAGE_ENCODING, MATTE_COVERAGE_SCALE, MatteProof,
-    TimeCode, TimelineRevision, WorkingProof, delivery_color_for_depth, delivery_tag_check, hdr_qc,
+    TimeCode, TimelineRevision, WorkingProof, delivery_tag_check, hdr_qc,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -121,6 +121,22 @@ fn measure(
     hdr_qc::measure(proof, &document.color_context, request).map_err(refusal)
 }
 
+fn delivery_settings(
+    document: &Document,
+    lane: DeliveryLane,
+    depth: DeliveryEncodeDepth,
+) -> kinewright_core::ExportSettings {
+    let mut settings = kinewright_core::DeliveryProfile::SourceMaster.export_settings(
+        document,
+        depth,
+        kinewright_core::ExportCancellation::default(),
+    );
+    if lane == DeliveryLane::YoutubeHlg {
+        settings.delivery_color = ColorDescription::youtube_hlg();
+    }
+    settings
+}
+
 pub(super) fn inspect(
     document: &Arc<Document>,
     revision: TimelineRevision,
@@ -140,8 +156,8 @@ pub(super) fn inspect(
                 "recovery_action": "Omit per_node to measure the composited HDR frame.",
             })));
     }
-    let proof = analysis
-        .working_proof_for_document(Arc::clone(document), at)
+    let (proof, domains) = analysis
+        .working_proof_with_domains_for_document(Arc::clone(document), at)
         .map_err(|error| media_refusal(&error, "working_proof"))?;
     let matte = args
         .matte_region
@@ -155,20 +171,19 @@ pub(super) fn inspect(
     request.roi = args.roi;
     request.matte_region = matte.as_ref();
     let measured = measure(document, &proof, &request)?;
+    let settings = delivery_settings(document, lane, depth);
     let mut assumptions = vec![
         "Full-resolution post-grade HDR working proof. Rates and means use every pixel in the ROI with positive matte coverage when scoped.",
         "Frame light is an estimate in nits after tone and gamut mapping. Programme maxima require a bound export.",
         "Predicted limited-range codes precede quantization, subsampling and encoding. Transform counts can overlap.",
         "Skin diagnostics require an SDR working space.",
+        "Node input counts cover the full proof across placements, before compositing. Below and above can overlap. Outside counts their union.",
+        "Curves use grade709 [-0.2, 1.2], wheels nominal grade709 [0, 1], qualifiers [0, Gmax], and primary tonal weights working RGB [0, 1] after exposure and white balance.",
     ];
     let tags = checks.contains(&ColorQcCheck::Tags).then(|| {
         assumptions.push("Pre-export tags compare the selected settings with the delivery contract. Both tag descriptions come from settings. No exported file was probed.");
-        let expected = if lane == DeliveryLane::YoutubeHlg {
-            ColorDescription::youtube_hlg()
-        } else {
-            delivery_color_for_depth(document, depth)
-        };
-        delivery_tag_check(&expected, &expected, DeliveryTagSource::MaterialisedExportSettings)
+        let expected = &settings.delivery_color;
+        delivery_tag_check(expected, expected, DeliveryTagSource::MaterialisedExportSettings)
     });
     let mut report = json!(measured);
     report["delivery_bit_depth"] = json!(depth.bits());
@@ -177,6 +192,14 @@ pub(super) fn inspect(
     report["transparent_pixel_count"] = json!(measured.region.transparent_pixel_count);
     report["non_finite_pixel_count"] = json!(measured.region.non_finite_pixel_count);
     report["tags"] = json!(tags);
+    report["node_domains"] = json!(domains);
+    if let Some(light) = analysis
+        .programme_light_for_document(Arc::clone(document), &settings)
+        .map_err(|error| media_refusal(&error, "programme_light"))?
+    {
+        assumptions.push("Programme peaks cover the complete source-master export at project rate and size before signal encoding. The frame ROI and matte do not restrict them.");
+        report["programme_light"] = json!(light);
+    }
     report["provenance"] = json!(proof.metadata);
     Ok(json!({
         "timeline_revision": revision.0, "evidence_only": true, "applied": false,

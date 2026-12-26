@@ -30,8 +30,8 @@ pub(crate) const COLOR_QC_DESCRIPTION: &str = "Measure colour QC on one full-res
 Select timecode, frame, or clip_id (clip midpoint). Default frame 0. Intersect roi and matte_region if supplied. \
 Checks default to range, gamut, tags. Tags describe pre-export settings. Skin requires a region. \
 On SDR timelines omit delivery_lane. SDR reports channel excursions, gamut and optional skin or per_node clipping attribution by removal (up to 17 renders). \
-On HDR timelines choose sdr_from_hdr (default) or youtube_hlg (10-bit). HDR reports both gamut triangles, transform counts, predicted signal legality and frame light estimates in nits. Skin is withheld and per_node unavailable. \
-Read-only evidence. No programme maxima or decoded file checks.";
+On HDR timelines choose sdr_from_hdr (default) or youtube_hlg (10-bit). HDR reports both gamuts, predicted codes, transform counts, node input ranges and frame light estimates in nits. Skin and per_node clipping are unavailable. \
+Programme peaks require a matching source-master export. Read-only. No decoded file checks.";
 
 /// The default `checks` set: the two measurements the report is *for*, plus the
 /// pre-export tag check, which costs no extra pixel work.
