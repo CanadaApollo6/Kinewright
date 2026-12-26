@@ -192,11 +192,17 @@ impl SpeedLine {
                     line.following(&leader, later, now)
                 };
                 let remap = line.playable(span.clip, following)?;
-                let speed = constant.filter(|speed| {
-                    let speed = i64::from(*speed) * (REAL_TIME / 100);
-                    line.plays_at(0..later, speed)
-                        && line.plays_at(later + was.duration..line.duration, speed)
-                });
+                let speed = if same_clock {
+                    // Either clip can have its own points hidden by a trim.
+                    // Restore plain playback when this one has only its ends.
+                    (remap.curve.keyframes.len() == 2).then_some(span.clip.speed_percent)
+                } else {
+                    constant.filter(|speed| {
+                        let speed = i64::from(*speed) * (REAL_TIME / 100);
+                        line.plays_at(0..later, speed)
+                            && line.plays_at(later + was.duration..line.duration, speed)
+                    })
+                };
                 // Drawing a straight line can round its start up a thousandth.
                 let first = if same_clock || (plain && later == 0) {
                     span.clip.source_range.start.0.saturating_mul(MILLI_FRAMES)

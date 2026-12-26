@@ -146,9 +146,13 @@ impl SpeedLine {
         if line.duration > TIME_REMAP_FRAMES_MAX {
             return Err(refused(clip, "a clip with a speed curve is too long"));
         }
+        let speed = i64::from(clip.speed_percent) * (REAL_TIME / 100);
         if let Some(remap) = &clip.time_remap {
             line.sampling = remap.sampling;
-            line.read(&remap.curve.keyframes);
+            // A short stretch between rounded positions can suggest another
+            // speed even though every point lies on the clip's original line.
+            let constant = clip.has_constant_clock(from, to).then_some(speed);
+            line.read(&remap.curve.keyframes, constant);
             line.opened = Some(Box::new(Opened {
                 knots: line.knots.clone(),
                 stretches: line.stretches.clone(),
@@ -156,7 +160,6 @@ impl SpeedLine {
                 curve: remap.curve.clone(),
             }));
         } else {
-            let speed = i64::from(clip.speed_percent) * (REAL_TIME / 100);
             let start = place(clip.source_range.start);
             let knot = |at| Knot {
                 at,
@@ -204,7 +207,7 @@ impl SpeedLine {
     /// average speed is not, so one good neighbour makes a ramp exact.
     /// Where the curve starts after the clip does or stops before it, the line
     /// goes on: it holds the frame there, as the clip does.
-    fn read(&mut self, keys: &[Keyframe]) {
+    fn read(&mut self, keys: &[Keyframe], constant: Option<i64>) {
         let mut speeds = Vec::new();
         for pair in keys.windows(2) {
             let frames = i128::from(pair[1].at.0 - pair[0].at.0);
@@ -218,7 +221,10 @@ impl SpeedLine {
                 i128::from(REAL_TIME) * self.rate.1 * 3,
                 frames * self.rate.0,
             ) + 1;
-            let mut ends = ends(pair[0].interpolation, neat(average, slack));
+            let mut ends = ends(
+                pair[0].interpolation,
+                constant.unwrap_or_else(|| neat(average, slack)),
+            );
             if !ends.straight
                 && matches!(pair[0].interpolation, KeyframeInterpolation::Bezier { .. })
             {
@@ -631,7 +637,7 @@ impl SpeedLine {
     pub fn reverse(&mut self) -> Result<(), &'static str> {
         let mirrored = self.whole().mirrored()?;
         self.stretches.clear();
-        self.read(&mirrored.curve.keyframes);
+        self.read(&mirrored.curve.keyframes, None);
         Ok(())
     }
 
