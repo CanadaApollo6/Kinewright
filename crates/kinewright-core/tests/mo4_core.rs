@@ -762,3 +762,102 @@ fn many_points_and_many_cuts_stay_quick() {
     let took = started.elapsed();
     assert!(took.as_secs() < 20, "127 cuts took {took:?}");
 }
+
+fn mixed_rate_cut(source_fps: Rational, end: i64, linked: bool) -> Document {
+    let mut document = project();
+    document.fps = Rational::new(24, 1).unwrap();
+    document.media_pool[0].fps = source_fps;
+    let place = |track| Operation::AddClip {
+        track,
+        asset: AssetId(1),
+        at: TimeCode::ZERO,
+        source: TimeCode(20)..TimeCode(end),
+    };
+    apply(&mut document, &place(V1));
+    if linked {
+        apply(&mut document, &place(A1));
+        apply(
+            &mut document,
+            &Operation::LinkClips {
+                clips: vec![ClipId(1), ClipId(2)],
+            },
+        );
+    }
+    document
+}
+
+fn edit_speed_line(document: &mut Document, edit: impl FnOnce(&mut SpeedLine)) {
+    let picture = document.clip(ClipId(1)).unwrap();
+    let mut line = SpeedLine::of(document, picture).unwrap();
+    edit(&mut line);
+    let mut members = vec![picture.id];
+    if picture.link.is_some() {
+        members.push(ClipId(2));
+    }
+    let edits = line.operations(document, picture.id, &members).unwrap();
+    apply_batch(document, &edits).unwrap();
+    document.validate().unwrap();
+}
+
+fn remove_speed_point(document: &mut Document, at: i64) {
+    edit_speed_line(document, |line| {
+        let point = line
+            .points()
+            .find(|point| point.at == TimeCode(at))
+            .unwrap();
+        assert!(line.remove_point(point.index));
+    });
+}
+
+#[test]
+fn removing_an_unchanged_speed_point_restores_the_last_picture_and_sound() {
+    for linked in [false, true] {
+        let mut document = mixed_rate_cut(Rational::new(30, 1).unwrap(), 220, linked);
+        let original = document.clone();
+        let frames = shown(&original);
+        assert_eq!(frames[&(V1, 159)].1.frame, TimeCode(218));
+        for _ in 0..5 {
+            edit_speed_line(&mut document, |line| {
+                line.add_point(TimeCode(79)).unwrap();
+            });
+            assert_eq!(shown(&document), frames);
+            let audible = if linked { ClipId(2) } else { ClipId(1) };
+            assert!(!document.clip(audible).unwrap().plays_in_real_time());
+            remove_speed_point(&mut document, 79);
+            assert_eq!(document.duration, TimeCode(160));
+            assert_eq!(
+                document.clip(audible).unwrap().source_range,
+                TimeCode(20)..TimeCode(220)
+            );
+            assert!(document.clip(audible).unwrap().plays_in_real_time());
+            assert_eq!(shown(&document), frames);
+            assert_eq!(document, original);
+        }
+    }
+}
+
+#[test]
+fn removing_an_unchanged_speed_point_preserves_distinct_cuts_at_the_same_frame() {
+    for end in [219, 220, 221] {
+        let mut document = mixed_rate_cut(Rational::new(60, 1).unwrap(), end, true);
+        assert_eq!(document.duration, TimeCode(80));
+        for track in [V1, A1] {
+            place(&mut document, track, 2, 80, 12);
+        }
+        let original = document.clone();
+        edit_speed_line(&mut document, |line| {
+            line.add_point(TimeCode(40)).unwrap();
+        });
+        let bytes = serde_json::to_vec(&document).unwrap();
+        document = serde_json::from_slice(&bytes).unwrap();
+        document.validate().unwrap();
+        remove_speed_point(&mut document, 40);
+        for id in [ClipId(1), ClipId(2)] {
+            assert_eq!(
+                document.clip(id).unwrap().source_range,
+                TimeCode(20)..TimeCode(end)
+            );
+        }
+        assert_eq!(document, original);
+    }
+}
