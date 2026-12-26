@@ -3481,7 +3481,18 @@ fn paint_clip(
                     / (f64::from(project_fps.numerator()) * f64::from(pixels_per_frame));
                 let start = frame_to_samples(clip.timeline_start, AUDIO_EDIT_RATE, project_fps);
                 let lead = audio.at.saturating_sub(start);
+                let visible = rect.intersect(clip_bounds);
+                let mut columns = waveform_rect;
+                columns.min.x = columns.left().max(visible.left());
+                columns.max.x = columns.right().min(visible.right());
+                if columns.width() < 1.0 {
+                    columns.min.x = (visible.center().x - 0.5).max(visible.left());
+                    columns.max.x = (visible.center().x + 0.5).min(visible.right());
+                }
                 let source_at = |x: f32| {
+                    if x >= rect.right() {
+                        return audio.source.end;
+                    }
                     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                     let samples = (f64::from(x - rect.left()) * per_pixel).floor() as u64;
                     audio
@@ -3490,8 +3501,17 @@ fn paint_clip(
                         .saturating_add(samples.saturating_sub(lead))
                         .min(audio.source.end)
                 };
-                paint_waveform(painter, clip_bounds, waveform_rect, selected, |x| {
-                    peaks.peak(audio, source_at(x)..source_at(x + 1.0))
+                // Edge columns cover the visible margins so interior peaks stay on the ruler clock.
+                let mut next = source_at(visible.left());
+                paint_waveform(painter, clip_bounds, columns, selected, |x| {
+                    let first = next;
+                    let right = if x + 1.0 >= columns.right() {
+                        visible.right()
+                    } else {
+                        x + 1.0
+                    };
+                    next = source_at(right);
+                    peaks.peak(audio, first..next)
                 });
             }
         } else if let Some(waveform) = app.visual_cache.waveform(media, asset)
@@ -4146,7 +4166,7 @@ fn paint_waveform(
     clip_bounds: egui::Rect,
     rect: egui::Rect,
     selected: bool,
-    peak_at: impl Fn(f32) -> Option<WaveformPeak>,
+    mut peak_at: impl FnMut(f32) -> Option<WaveformPeak>,
 ) {
     let visible = rect.intersect(clip_bounds);
     if !visible.is_positive() {

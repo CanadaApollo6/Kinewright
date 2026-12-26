@@ -403,8 +403,14 @@ fn first_and_last_click_paint_at_both_zooms_after_subframe_cuts_and_slip() {
             );
         }
     }
-    assert_eq!(painted_clicks(&mut app, &ctx, &cut, 20., 0.0..0.75).len(), 1);
-    assert_eq!(painted_clicks(&mut app, &ctx, &cut, 20., 199.5..200.).len(), 1);
+    assert_eq!(
+        painted_clicks(&mut app, &ctx, &cut, 20., 0.0..0.75).len(),
+        1
+    );
+    assert_eq!(
+        painted_clicks(&mut app, &ctx, &cut, 20., 199.5..200.).len(),
+        1
+    );
     assert!(painted_clicks(&mut app, &ctx, &cut, 20., 0.75..199.5).is_empty());
     assert!(painted_clicks(&mut app, &ctx, &cut, 20., 3.25..196.5).is_empty());
     in1_shutdown(&mut app);
@@ -448,14 +454,18 @@ fn thirty_three_visible_recordings_paint_and_stay_cached_across_passes() {
                 .filter_map(|(_, rect)| envelope_band_rect(rect, MediaKind::Audio))
                 .collect::<Vec<_>>();
             assert_eq!(bands.len(), files.len());
-            let painted = bands.iter().filter(|band| {
-                out.shapes.iter().any(|shape| matches!(&shape.shape,
+            let painted =
+                bands
+                    .iter()
+                    .filter(|band| {
+                        out.shapes.iter().any(|shape| matches!(&shape.shape,
                     egui::Shape::LineSegment { points: [a,b], stroke }
                     if [color::TEXT_PRIMARY, color::TEXT_PRIMARY_64].contains(&stroke.color)
                         && band.contains(*a) && band.contains(*b)
                         && b.y - a.y > band.height() * 0.25
                 ))
-            }).count();
+                    })
+                    .count();
             assert_eq!(painted, files.len(), "paint pass {pass}");
             assert!(!app.visual_cache.has_pending(), "recordings read again");
         }
@@ -595,9 +605,13 @@ fn studio_renewal_waits_for_the_owner_off_paint_and_discards_a_refusal() {
             Err(MediaError::MediaAdmissionRequired)
         }),
     );
-    let replacement = context.playback_inputs().unwrap()
-        .with_document(Arc::clone(&app.focused().document)).unwrap()
-        .with_read_authority(authority).unwrap();
+    let replacement = context
+        .playback_inputs()
+        .unwrap()
+        .with_document(Arc::clone(&app.focused().document))
+        .unwrap()
+        .with_read_authority(authority)
+        .unwrap();
     app.focused_mut().studio.manual_inputs = Some(Arc::new(replacement));
     assert!(weak.upgrade().is_none());
     calls.store(0, Ordering::Relaxed);
