@@ -44,18 +44,24 @@ impl ColorKeys<'_> {
         }
         self.names.map(|name| {
             let stored = self.effect.keyframes.get(name);
-            let held = |at| {
-                stored.and_then(|curve| curve.keyframes.iter().find(|key| key.at == at).copied())
-            };
+            let keys = stored.map_or(&[][..], |curve| curve.keyframes.as_slice());
             AutomationCurve {
                 keyframes: (frames.iter())
                     .map(|(at, other)| {
-                        held(*at).unwrap_or(Keyframe {
+                        let i = keys.partition_point(|key| key.at <= *at);
+                        let previous = i.checked_sub(1).map(|index| keys[index]);
+                        if let Some(key) = previous
+                            && key.at == *at
+                        {
+                            return key;
+                        }
+                        Keyframe {
+                            at: *at,
                             value: self.channel(name, *at),
+                            interpolation: previous.unwrap_or(*other).interpolation,
                             tangent_in: 0,
                             tangent_out: 0,
-                            ..*other
-                        })
+                        }
                     })
                     .collect(),
                 motion: stored.and_then(|curve| curve.motion.clone()),
@@ -96,12 +102,27 @@ impl ColorKeys<'_> {
         (operations, unchanged)
     }
 
-    /// Give the colour a key with this value at `at`.
-    pub(super) fn with_key(&self, at: TimeCode, rgb: [u8; 3]) -> (Vec<Operation>, bool) {
-        let mut values = rgb.into_iter();
-        self.stored(self.curves().map(|curve| {
-            let value = values.next().map_or(0, i64::from);
-            upsert_keyframe(Some(&curve), at, value)
+    /// Add a key for the whole colour, or change the channels the picker edited.
+    pub(super) fn with_key(&self, at: TimeCode, rgb: Option<[u8; 3]>) -> (Vec<Operation>, bool) {
+        let curves = self.curves();
+        self.stored(std::array::from_fn(|index| {
+            let name = self.names[index];
+            let current = self.channel(name, at);
+            let value = rgb.map_or(current, |color| i64::from(color[index]));
+            // Splitting an untouched eased segment would change its motion.
+            if rgb.is_some()
+                && value == current
+                && let Some(kept) = self.effect.keyframes.get(name)
+            {
+                return kept.clone();
+            }
+            let curve = &curves[index];
+            let mut next = upsert_keyframe(Some(curve), at, value);
+            let before = curve.keyframes.partition_point(|key| key.at < at);
+            if before > 0 && curve.keyframes.get(before).is_none_or(|key| key.at != at) {
+                next.keyframes[before].interpolation = curve.keyframes[before - 1].interpolation;
+            }
+            next
         }))
     }
 
@@ -130,30 +151,34 @@ impl ColorKeys<'_> {
                     at: key.at,
                 }));
             } else if let Some((at, rgb, easing)) = action.edited {
-                let mut values = rgb.into_iter();
-                let next = curves.clone().map(|curve| {
-                    let value = values.next().map_or(0, i64::from);
-                    let held = curve.keyframes[index];
-                    let action = KeyframeRowAction {
-                        edited: Some(Keyframe {
-                            at,
-                            value,
-                            interpolation: easing.unwrap_or(held.interpolation),
-                            ..held
-                        }),
-                        ..KeyframeRowAction::default()
-                    };
-                    apply_keyframe_row_action(
-                        &curve,
-                        index,
-                        &action,
-                        0..=255,
-                        -MAX_KEY_FRAME_OFFSET,
-                    )
-                    .and_then(super::CurveWrite::into_curve)
-                    .unwrap_or(curve)
-                });
-                let (operations, unchanged) = self.stored(next);
+                let (operations, unchanged) = if at == key.at && easing.is_none() {
+                    self.with_key(at, Some(rgb))
+                } else {
+                    let mut values = rgb.into_iter();
+                    let next = curves.clone().map(|curve| {
+                        let value = values.next().map_or(0, i64::from);
+                        let held = curve.keyframes[index];
+                        let action = KeyframeRowAction {
+                            edited: Some(Keyframe {
+                                at,
+                                value,
+                                interpolation: easing.unwrap_or(held.interpolation),
+                                ..held
+                            }),
+                            ..KeyframeRowAction::default()
+                        };
+                        apply_keyframe_row_action(
+                            &curve,
+                            index,
+                            &action,
+                            0..=255,
+                            -MAX_KEY_FRAME_OFFSET,
+                        )
+                        .and_then(super::CurveWrite::into_curve)
+                        .unwrap_or(curve)
+                    });
+                    self.stored(next)
+                };
                 if action.live {
                     let key = motion_coalesce_key(self.clip.id, self.effect.id, self.names[0]);
                     pending.extend_live_value(operations, key, unchanged);
@@ -162,6 +187,16 @@ impl ColorKeys<'_> {
                 }
             }
         }
+    }
+
+    fn easing(&self, at: TimeCode) -> Option<KeyframeInterpolation> {
+        let mut actual = self.names.iter().filter_map(|name| {
+            let keys = &self.effect.keyframes.get(*name)?.keyframes;
+            let index = keys.binary_search_by_key(&at, |key| key.at).ok()?;
+            Some(keys[index].interpolation)
+        });
+        let first = actual.next()?;
+        actual.all(|other| other == first).then_some(first)
     }
 
     fn row(
@@ -173,6 +208,7 @@ impl ColorKeys<'_> {
     ) -> RowAction {
         let mut action = RowAction::default();
         let mut key = curves[0].keyframes[index];
+        let current = self.easing(key.at);
         let stored = curves
             .each_ref()
             .map(|curve| u8::try_from(curve.keyframes[index].value).unwrap_or(u8::MAX));
@@ -198,14 +234,14 @@ impl ColorKeys<'_> {
                 record_strip_rect("color_key_frame", frame.rect);
                 let picker = ui.color_edit_button_srgb(&mut rgb);
                 record_strip_rect("color_key_value", picker.rect);
-                let eased = interpolation_choice(ui, &mut key.interpolation);
+                let easing = interpolation_choice(ui, current);
                 let remove = ui.small_button("×");
                 record_strip_rect("color_key_remove", remove.rect);
                 action.removed = remove.clicked();
                 action.gesture_started = frame.drag_started() || picker.clicked();
                 action.live = is_live_drag(&frame) || picker.changed();
-                if eased || relative_value_changed(&frame) || picker.changed() {
-                    action.edited = Some((key.at, rgb, eased.then_some(key.interpolation)));
+                if easing.is_some() || relative_value_changed(&frame) || picker.changed() {
+                    action.edited = Some((key.at, rgb, easing));
                 }
             });
         });

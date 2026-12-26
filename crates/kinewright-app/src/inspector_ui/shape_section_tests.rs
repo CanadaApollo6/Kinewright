@@ -317,3 +317,77 @@ fn a_colour_without_keys_stays_without() {
         assert_eq!(look.keyframes[name].keyframes[0].at, TimeCode(10));
     }
 }
+
+#[test]
+fn picking_a_row_colour_keeps_the_hold_across_another_channels_key() {
+    let mut bench = bench(ShapeKind::Rectangle, &[("fill_blue", 30)]);
+    key_channel(&mut bench, SHAPE_FILL[0], &[(0, 250), (20, 120), (40, 0)]);
+    key_channel_with_easing(
+        &mut bench,
+        SHAPE_FILL[1],
+        &[(0, 10), (40, 250)],
+        KeyframeInterpolation::Hold,
+    );
+    let before = bench.document();
+    pick(&mut bench, "color_key_value");
+    let document = bench.document();
+    let clip = document.clip(SHAPE).unwrap();
+    let fill = |at| ShapeLook::at(clip, TimeCode(at)).fill;
+    assert_ne!(
+        fill(0),
+        ShapeLook::at(before.clip(SHAPE).unwrap(), TimeCode(0)).fill
+    );
+    assert_ne!(fill(0).g, 10);
+    assert_eq!(fill(20).g, 10, "keep the colour of the existing row");
+    assert_eq!(fill(30).g, 10, "hold green up to its own next key");
+    assert_eq!(fill(40).g, 250);
+    bench.app.undo();
+    bench.settle();
+    assert_eq!(*bench.document(), *before);
+}
+
+#[test]
+fn changing_only_red_keeps_the_green_ease_intact() {
+    let mut bench = bench(ShapeKind::Rectangle, &[("fill_blue", 30)]);
+    key_channel(&mut bench, SHAPE_FILL[0], &[(0, 10), (20, 50), (40, 250)]);
+    key_channel_with_easing(
+        &mut bench,
+        SHAPE_FILL[1],
+        &[(0, 0), (40, 160)],
+        KeyframeInterpolation::EaseIn,
+    );
+    let before = bench.document();
+    let keys = ColorKeys {
+        clip: before.clip(SHAPE).unwrap(),
+        effect: look(&before),
+        names: SHAPE_FILL,
+        duration: TimeCode(60),
+    };
+    let green = u8::try_from(fills(&bench, &[20])[0][1]).unwrap();
+    let (operations, _) = keys.with_key(TimeCode(20), Some([100, green, 30]));
+    bench.app.send_operations(operations);
+    bench.settle();
+    assert_eq!(fills(&bench, &[20, 30]), [[100, 40, 30], [175, 90, 30]]);
+    assert_eq!(
+        look(&bench.document()).keyframes[SHAPE_FILL[1]],
+        look(&before).keyframes[SHAPE_FILL[1]]
+    );
+}
+
+#[test]
+fn an_easing_change_belongs_to_the_key_on_that_row() {
+    let mut bench = bench(ShapeKind::Rectangle, &[]);
+    key_channel_with_easing(
+        &mut bench,
+        SHAPE_FILL[0],
+        &[(0, 10), (40, 160)],
+        KeyframeInterpolation::Hold,
+    );
+    key_channel(&mut bench, SHAPE_FILL[1], &[(0, 10), (20, 50), (40, 250)]);
+    bench.frame(Vec::new(), SECTION);
+    let easing = nth(&bench, "keyframe_row_easing", 1);
+    click(&mut bench, easing);
+    let hold = nth(&bench, "Hold", 0);
+    click(&mut bench, hold);
+    assert_eq!(fills(&bench, &[30])[0][1], 50);
+}

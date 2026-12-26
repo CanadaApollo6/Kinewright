@@ -4472,22 +4472,25 @@ pub(crate) const fn interpolation_label(interpolation: KeyframeInterpolation) ->
     }
 }
 
-/// The easing of one key; whether it was changed.
-fn interpolation_choice(ui: &mut egui::Ui, interpolation: &mut KeyframeInterpolation) -> bool {
-    let mut changed = false;
+/// Return a selection only when the user changes the easing. A colour row
+/// can combine keys whose easing differs.
+fn interpolation_choice(
+    ui: &mut egui::Ui,
+    current: Option<KeyframeInterpolation>,
+) -> Option<KeyframeInterpolation> {
+    let mut chosen = current;
     let combo = egui::ComboBox::from_id_salt("interpolation")
-        .selected_text(interpolation_label(*interpolation))
+        .selected_text(current.map_or("Mixed", interpolation_label))
         .width(76.0)
         .show_ui(ui, |ui| {
             for option in KEYFRAME_INTERPOLATIONS {
-                let choice =
-                    ui.selectable_value(interpolation, option, interpolation_label(option));
-                crate::mixer_ui::record_strip_rect(interpolation_label(option), choice.rect);
-                changed |= choice.changed();
+                let label = interpolation_label(option);
+                let choice = ui.selectable_value(&mut chosen, Some(option), label);
+                crate::mixer_ui::record_strip_rect(label, choice.rect);
             }
         });
     crate::mixer_ui::record_strip_rect("keyframe_row_easing", combo.response.rect);
-    changed
+    chosen.filter(|_| chosen != current)
 }
 
 /// N5 K4: the frame of the key a lane diamond click chose on this clip.
@@ -4555,7 +4558,10 @@ pub(crate) fn keyframe_row(
                 },
             ));
             crate::mixer_ui::record_strip_rect("keyframe_row_value", level.rect);
-            changed |= interpolation_choice(ui, &mut interpolation);
+            if let Some(easing) = interpolation_choice(ui, Some(interpolation)) {
+                interpolation = easing;
+                changed = true;
+            }
             let remove = ui.small_button("×").on_hover_text("Remove this key.");
             crate::mixer_ui::record_strip_rect("keyframe_row_remove", remove.rect);
             action.removed = remove.clicked();

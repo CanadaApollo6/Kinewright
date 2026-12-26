@@ -422,3 +422,41 @@ fn drawing_holds_the_picture_at_the_frame_of_the_press() {
     bench.settle();
     assert_eq!(drawn_shape(&bench).timeline_start, TimeCode(10));
 }
+
+#[test]
+fn a_whole_drag_in_one_frame_keeps_both_corners_unless_cancelled() {
+    for (cancel, leave) in [(false, false), (false, true), (true, false)] {
+        let mut bench = bench();
+        choose(&mut bench, ShapeTool::Rectangle);
+        let from = image().center();
+        let to = from + egui::vec2(80.0, 60.0);
+        bench.frame(vec![egui::Event::PointerMoved(from)], PICTURE);
+        let mut events = vec![
+            button(from, true),
+            egui::Event::PointerMoved(to),
+            button(to, false),
+        ];
+        if leave {
+            events.push(egui::Event::PointerMoved(egui::pos2(-10.0, -10.0)));
+        }
+        if cancel {
+            events.push(escape(egui::Modifiers::NONE));
+        }
+        bench.frame(events, PICTURE);
+        bench.frame(Vec::new(), PICTURE);
+        bench.settle();
+        assert_eq!(shapes_in(&bench.document()), usize::from(!cancel));
+        assert!(!bench.app.drawing_a_shape());
+        if !cancel {
+            let shape = drawn_shape(&bench);
+            assert_eq!(
+                stored(&shape, SHAPE_EFFECT),
+                values(&[("width_basis_points", 2222), ("height_basis_points", 1667)])
+            );
+            assert_eq!(
+                stored(&shape, "transform"),
+                values(&[("x_basis_points", 625), ("y_basis_points", 833)])
+            );
+        }
+    }
+}

@@ -288,7 +288,7 @@ impl Row<'_> {
             }
             if picker.changed() {
                 let (operations, unchanged) = if keyed {
-                    keys.with_key(self.at, rgb)
+                    keys.with_key(self.at, Some(rgb))
                 } else {
                     self.plain_color(names, rgb)
                 };
@@ -302,7 +302,7 @@ impl Row<'_> {
             let add = ui.add_enabled(self.on_clip(), add);
             record_strip_rect(names[0], add.rect);
             if add.clicked() {
-                pending.extend_operations(keys.with_key(self.at, rgb).0);
+                pending.extend_operations(keys.with_key(self.at, None).0);
             }
             let clear = ui.add_enabled(keyed, egui::Button::new(MOTION_CLEAR).small());
             record_strip_rect(names[1], clear.rect);
