@@ -61,15 +61,17 @@ fn identical_concurrent_takes_share_one_file_and_cannot_replace_different_bytes(
         first
     });
     let meta = fs::metadata(&a.path).unwrap();
-    let same = save();
-    assert_eq!(meta.ino(), fs::metadata(&same.path).unwrap().ino());
-    let mut bytes = fs::read(&same.path).unwrap();
+    let reopened = save();
+    assert_eq!(meta.ino(), fs::metadata(&reopened.path).unwrap().ino());
+    let mut bytes = fs::read(&reopened.path).unwrap();
     bytes[50] ^= 1;
-    fs::write(&same.path, &bytes).unwrap();
+    fs::write(&reopened.path, &bytes).unwrap();
     assert!(store(&project, &pcm, &ExportCancellation::default()).is_err());
-    assert_eq!(fs::read(&same.path).unwrap(), bytes);
+    assert_eq!(fs::read(&reopened.path).unwrap(), bytes);
     assert_eq!(
-        fs::read_dir(same.path.parent().unwrap()).unwrap().count(),
+        fs::read_dir(reopened.path.parent().unwrap())
+            .unwrap()
+            .count(),
         1
     );
 }
