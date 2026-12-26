@@ -3,10 +3,13 @@
 use super::{
     Arc, BASE64, CallToolRequestParams, CallToolResult, Core, Document, FfmpegMediaEngine,
     McpServer, Rational, StreamableHttpClientTransport, TimeCode, invoke_capability, json,
-    mo2_solo_solid, mo2_solo_stack, mo3_commit, prepare_plan, query_document,
+    mo2_solo_png, mo2_solo_solid, mo2_solo_stack, mo2_solo_start, mo3_commit, prepare_plan,
+    query_document,
 };
 use base64::Engine as _;
-use kinewright_core::{ClipContent, LineEnd, ShapeKind};
+use kinewright_core::{
+    ClipContent, ClipId, EffectId, LineEnd, Operation, ParamValue, ShapeKind, TrackId, apply_batch,
+};
 use rmcp::{RoleClient, ServiceExt as _, service::RunningService};
 
 /// A dark plate under an empty track.
@@ -118,6 +121,87 @@ async fn an_agent_draws_an_arrow_that_draws_itself() {
     let removed = prepare_plan(&client, 3, removed).await;
     assert!(text(&removed).contains("cannot be removed"), "{removed:?}");
 
+    client.cancel().await.unwrap();
+    server.shutdown();
+}
+
+/// A red ellipse, half as wide and high as the frame is high, over the plate.
+fn ellipse() -> Document {
+    let mut document = project();
+    let mut operations = vec![Operation::AddShapeClip {
+        track: TrackId(2),
+        timeline_start: TimeCode::ZERO,
+        duration: TimeCode(12),
+        shape: ShapeKind::Ellipse,
+        effects: Vec::new(),
+    }];
+    let look = [
+        ("width_basis_points", 5_000),
+        ("height_basis_points", 5_000),
+        ("outline_width_basis_points", 0),
+        ("fill_red", 220),
+        ("fill_green", 20),
+        ("fill_blue", 20),
+    ];
+    operations.extend(look.map(|(name, value)| Operation::SetEffectParam {
+        clip: ClipId(2),
+        effect: EffectId(1),
+        name: name.to_owned(),
+        value: ParamValue::Integer(value),
+    }));
+    apply_batch(&mut document, &operations).unwrap();
+    document
+}
+
+/// Red pixels in this part of a picture, and the ones a full ellipse has.
+fn red_part(picture: &image::RgbaImage, [left, width, height]: [u32; 3]) -> (f64, f64) {
+    let red = (0..height)
+        .flat_map(|y| (left..left + width).map(move |x| (x, y)))
+        .filter(|(x, y)| {
+            let [r, g, ..] = picture.get_pixel(*x, *y).0;
+            r > 120 && g < 60
+        })
+        .count();
+    let half = f64::from(height) / 4.0;
+    (
+        f64::from(u32::try_from(red).unwrap()),
+        std::f64::consts::PI * half * half,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shape_is_shown_alone_and_in_a_storyboard() {
+    let (server, client) = mo2_solo_start(ellipse()).await;
+    let alone = json!({"expected_revision": 0, "clip_id": 2, "samples": 2});
+    let alone = invoke_capability(&client, "preview_solo", alone).await;
+    assert_eq!(alone.is_error, Some(false), "{alone:?}");
+    let report = alone.structured_content.clone().unwrap();
+    assert_eq!(
+        (report["context"].clone(), report["emitted"].clone()),
+        (json!("isolated"), json!(2))
+    );
+    let strip = mo2_solo_png(&alone);
+    assert_eq!(strip.dimensions(), (320, 90));
+    for left in [0, 160] {
+        let (red, whole) = red_part(&strip, [left, 160, 90]);
+        assert!((red - whole).abs() < 0.1 * whole, "{red} of {whole}");
+        // The plate under it is not there.
+        assert_eq!(strip.get_pixel(left + 2, 2).0[..3], [0, 0, 0]);
+    }
+
+    let board = json!({"frame_count": 2, "max_width": 160});
+    let board = invoke_capability(&client, "get_timeline_storyboard", board).await;
+    assert_eq!(board.is_error, Some(false), "{board:?}");
+    let png = (board.content.iter()).find_map(|block| block.as_image());
+    let png = BASE64.decode(&png.unwrap().data).unwrap();
+    let board = image::load_from_memory(&png).unwrap().to_rgba8();
+    assert_eq!(board.height(), 90);
+    for left in [0, board.width() - 160] {
+        let (red, whole) = red_part(&board, [left, 160, 90]);
+        assert!((red - whole).abs() < 0.1 * whole, "{red} of {whole}");
+        let [r, g, b, _] = board.get_pixel(left + 2, 20).0;
+        assert!(r == g && g == b && r > 0, "the plate: {r} {g} {b}");
+    }
     client.cancel().await.unwrap();
     server.shutdown();
 }

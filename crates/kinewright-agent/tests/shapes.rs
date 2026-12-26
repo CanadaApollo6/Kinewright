@@ -195,14 +195,15 @@ impl Folder {
     }
 }
 
-/// Save the project, load it, export it, and hold the file to the preview.
+/// Save the project, load it, export it, and hold the file to the preview. The
+/// file comes back as a project that plays it.
 fn exported(
     media: &SessionMedia,
     document: &Arc<Document>,
     folder: &Folder,
     name: &str,
     frames: &[i64],
-) {
+) -> Arc<Document> {
     let path = folder.path(&format!("{name}.kinewright"));
     write_project_document(document, &path, None).unwrap();
     let loaded = Arc::new(load_document(&path).unwrap().0);
@@ -228,6 +229,7 @@ fn exported(
                 .unwrap();
         }
     }
+    file
 }
 
 const ROUND_LINE: ShapeKind = ShapeKind::Line {
@@ -344,7 +346,7 @@ fn an_arrow_draws_itself_to_a_player_in_footage() {
     let operations: Vec<_> = [ring.on(2, 42, 48), arrow.on(3, 52, 38)].concat();
     apply_batch(&mut document, &operations).unwrap();
     let document = Arc::new(document);
-    exported(
+    let file = exported(
         &media,
         &document,
         &folder,
@@ -352,9 +354,9 @@ fn an_arrow_draws_itself_to_a_player_in_footage() {
         &[30, 48, 56, 60, 64, 80],
     );
 
-    // The tip moves along the line and stops at the player.
+    // In the file, the tip moves along the line and stops at the player.
     let red_reach = |at| {
-        let pixels = frame(&media, &document, at);
+        let pixels = frame(&media, &file, at);
         let red = |pixel: &&[u8]| pixel[0] > 180 && pixel[1] < 90 && pixel[2] < 90;
         (0..SIZE.0 as usize)
             .rfind(|x| {
