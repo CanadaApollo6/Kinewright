@@ -220,7 +220,7 @@ fn changing_mix_discards_the_result_and_the_next_render_uses_the_new_mix() {
         pressed,
         modifiers: Modifiers::NONE,
     };
-    let end = start + egui::vec2(120., 0.);
+    let end = start + egui::vec2(90., -150.);
     ui.frame(vec![Event::PointerMoved(start), button(start, true)]);
     ui.frame(vec![Event::PointerMoved(end)]);
     ui.frame(vec![button(end, false)]);
