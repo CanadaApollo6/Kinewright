@@ -55,9 +55,8 @@ impl Selection {
         }
         let edge = |source: u64| {
             let offset = source.clamp(audio.source.start, audio.source.end) - audio.source.start;
-            let (at, _) = clock.envelope(audio.at + offset, 0, rate);
-            u64::try_from(at)
-                .unwrap_or(0)
+            clock
+                .recording_at(audio.at + offset, rate)
                 .clamp(samples.project_start, samples.project_end)
         };
         let project = edge(repair.frames.start)..edge(repair.frames.end);
