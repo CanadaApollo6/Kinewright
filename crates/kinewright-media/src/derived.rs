@@ -1291,7 +1291,7 @@ impl SilenceStore {
                 .then_some((
                     silences,
                     stored.recording.filter(|clock| {
-                        clock.valid(crate::clock::frame_to_samples(
+                        clock.valid(hash, crate::clock::frame_to_samples(
                             frames,
                             ANALYSIS_SAMPLE_RATE,
                             fps,
@@ -1310,7 +1310,7 @@ impl SilenceStore {
             &self.path_for(&silences.content_sha256),
             &StoredSilences {
                 silences: silences.clone(),
-                recording: clock.cloned(),
+                recording: clock.cloned().map(|clock| clock.bound(&silences.content_sha256)),
             },
         )
     }
@@ -1418,7 +1418,7 @@ impl BeatStore {
                 .then_some((
                     beats,
                     stored.recording.filter(|clock| {
-                        clock.valid(crate::clock::frame_to_samples(
+                        clock.valid(hash, crate::clock::frame_to_samples(
                             frames,
                             ANALYSIS_SAMPLE_RATE,
                             fps,
@@ -1433,7 +1433,7 @@ impl BeatStore {
             &self.path_for(&beats.content_sha256),
             &StoredBeats {
                 beats: beats.clone(),
-                recording: clock.cloned(),
+                recording: clock.cloned().map(|clock| clock.bound(&beats.content_sha256)),
             },
         )
     }

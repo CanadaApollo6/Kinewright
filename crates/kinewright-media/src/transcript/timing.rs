@@ -172,10 +172,10 @@ impl super::StoredSourceTranscript {
             audio_stream: clock.audio.0,
             recogniser_key: "fixture".into(),
             recording: Some(RecordingTiming::new(
-                content,
+                content.clone(),
                 asset.fps,
                 asset.duration,
-                clock,
+                clock.bound(&content),
             )),
             words,
         })

@@ -689,7 +689,7 @@ impl TranscriptWorker {
         )
         .map_err(MediaError::from);
         let completed = recognized.map(|recognized| StoredTranscript {
-            content_sha256,
+            content_sha256: content_sha256.clone(),
             identity: recognized.identity,
             source_fps: asset.fps,
             source_frames: asset.duration,
@@ -698,7 +698,7 @@ impl TranscriptWorker {
             recognition: recognized.recognition,
             recording_v1: recognized
                 .recording
-                .filter(|clock| clock.audio.0 == audio_stream),
+                .filter(|clock| clock.audio.0 == audio_stream).map(|clock| clock.bound(&content_sha256)),
         });
         let stored = self.store.save_completed(completed, cancellation)?;
         cancelled(cancellation)?;
@@ -767,7 +767,7 @@ impl TranscriptWorker {
                 replay.unwrap_or(None)
             };
             if let Some(clock) = clock.filter(|clock| clock.audio.0 == cached.audio_stream) {
-                cached.recording_v1 = Some(clock);
+                cached.recording_v1 = Some(clock.bound(&cached.content_sha256));
                 // A timing backfill is optional. Keep the verified words and
                 // in-memory timing even if the cache cannot be replaced.
                 let _ = self.store.save(&cached, cancellation);
@@ -1100,7 +1100,7 @@ impl TranscriptStore {
                 ));
                 stored.recording_v1 = stored
                     .recording_v1
-                    .filter(|clock| clock.audio.0 == stored.audio_stream && clock.valid(limit));
+                    .filter(|clock| clock.audio.0 == stored.audio_stream && clock.valid(content, limit));
                 (stored.content_sha256 == content
                     && stored.identity == *identity
                     && stored.source_fps == fps
@@ -1722,13 +1722,14 @@ mod tests {
             audio_stream: 0,
             language: None,
             recording_v1: Some(RecordingClock {
+                checksum: [0; 32],
                 audio: (0, (1, 48_000), 0),
                 video: None,
                 runs: vec![crate::audio::analysis_clock::Run {
                     stream: 0..48_000,
                     start: 0,
                 }],
-            }),
+            }.bound(&content)),
             recognition: Recognition {
                 timing_source: recognizer::TimingSource::WordBoundaryAlignment,
                 words: vec![recognizer::Word {

@@ -13,6 +13,7 @@ fn edit(document: &mut Document, edit: AudioEdit) {
 
 fn zero_offset() -> Arc<RecordingClock> {
     Arc::new(RecordingClock {
+        checksum: [0; 32],
         audio: (0, (1, 48_000), 0),
         video: None,
         runs: vec![crate::audio::analysis_clock::Run {

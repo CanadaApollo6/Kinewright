@@ -41,6 +41,8 @@ pub(crate) struct RecordingClock {
     pub video: Option<Stamp>,
     #[serde(deserialize_with = "bounded_runs")]
     pub runs: Vec<Run>,
+    #[serde(default)]
+    pub checksum: [u8; 32],
 }
 
 // Preserve legacy frame words when a clock exceeds the worker's limit.
@@ -73,7 +75,31 @@ fn bounded_runs<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Vec<Run>
 }
 
 impl RecordingClock {
-    pub fn valid(&self, limit: u64) -> bool {
+    // A suffix of a valid map can look exactly like a late first run. Check
+    // all coordinates and both origins before using holes as silence evidence.
+    fn checksum(&self, content: &str) -> [u8; 32] {
+        let mut hash = kinewright_hash::Sha256::new();
+        let header = serde_json::to_vec(&("recording-v1", content, self.audio, self.video))
+            .expect("recording clock header");
+        hash.update(&header);
+        for run in &self.runs {
+            for value in [run.stream.start, run.stream.end, run.start] {
+                hash.update(&value.to_le_bytes());
+            }
+        }
+        hash.finalize()
+    }
+
+    pub fn bound(mut self, content: &str) -> Self {
+        self.checksum = self.checksum(content);
+        self
+    }
+
+    pub fn valid(&self, content: &str, limit: u64) -> bool {
+        self.well_formed(limit) && self.checksum == self.checksum(content)
+    }
+
+    fn well_formed(&self, limit: u64) -> bool {
         !self.runs.is_empty()
             && self.runs.len() <= MAX_RUNS
             && self.runs.iter().all(|run| {
@@ -158,7 +184,7 @@ impl AnalysisClock {
         clock.runs.retain(|run| run.stream.start < end);
         let last = clock.runs.last_mut()?;
         last.stream.end = last.stream.end.min(end);
-        clock.valid(end).then_some(builder.clock)
+        clock.well_formed(end).then_some(builder.clock)
     }
 }
 
@@ -184,6 +210,7 @@ impl Builder {
                 audio: stamp(&audio)?,
                 video,
                 runs: Vec::new(),
+                checksum: [0; 32],
             },
         })
     }

@@ -264,7 +264,8 @@ fn invalid_recording_tables_do_not_certify_sample_speech_or_discard_frame_words(
             audio: (entry.audio_stream, (1, 48_000), 0),
             video: None,
             runs,
-        });
+            checksum: [0; 32],
+        }.bound(&entry.content_sha256));
         store.save(&entry, &ExportCancellation::default()).unwrap();
         let hit = store
             .load(
