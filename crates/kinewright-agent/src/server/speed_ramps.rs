@@ -1,8 +1,8 @@
 //! MO4: slow motion around one moment, planned for an agent, and the words
 //! that describe a clip's changing speed.
 use kinewright_core::{
-    Clip, ClipId, Document, FrameSampling, Operation, RampRefusal, SpeedLine, SpeedPoint, TimeCode,
-    TimelineRevision,
+    Clip, ClipContent, ClipId, Document, FrameSampling, Operation, RampRefusal, SpeedLine,
+    SpeedPoint, TimeCode, TimelineRevision,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -68,15 +68,26 @@ fn in_step(document: &Document, clip: &Clip) -> Result<Vec<ClipId>, String> {
     let Some(link) = clip.link else {
         return Ok(Vec::new());
     };
+    // SpeedLine follows recordings and shots. A linked graphic neither
+    // changes speed nor introduces an ambiguous cut on the same track.
+    let follows = |other: &&Clip| {
+        other.link == Some(link)
+            && other.id != clip.id
+            && matches!(
+                other.content,
+                ClipContent::Media | ClipContent::Composite(_)
+            )
+    };
     let clips = || document.tracks.iter().flat_map(|track| &track.clips);
     let linked = clips()
-        .filter(|other| other.link == Some(link) && other.id != clip.id && meets(clip, other))
+        .filter(follows)
+        .filter(|other| meets(clip, other))
         .collect::<Vec<_>>();
     let beside = (document.tracks.iter())
         .find(|track| track.clips.iter().any(|other| other.id == clip.id))
         .into_iter()
         .flat_map(|track| &track.clips)
-        .filter(|other| other.link == Some(link) && other.id != clip.id)
+        .filter(follows)
         .collect::<Vec<_>>();
     for member in &linked {
         if let Some(other) = beside.iter().find(|other| meets(member, other)) {
