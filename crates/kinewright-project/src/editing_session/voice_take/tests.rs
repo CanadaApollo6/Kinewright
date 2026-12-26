@@ -601,6 +601,18 @@ fn rejected_import_keeps_its_issuer_slot_for_an_ordinary_import() {
     assert_eq!(owner.active_bundle().unwrap().issuers.len(), 1);
 }
 
+fn assert_saved_media(owner: &Ja1EditingSession) {
+    let (_, checkpoint) = owner.manual_checkpoint().unwrap();
+    let association = owner.association().unwrap();
+    assert!(!owner.dirty().unwrap());
+    assert_eq!(association.saved_position(), Some(checkpoint.position));
+    assert_eq!(
+        association.saved_digest(),
+        Some(checkpoint.identity.to_string().as_str())
+    );
+    assert_eq!(owner.current_inputs_ref(), &checkpoint.input_manifest_ref);
+}
+
 #[test]
 fn uncertain_take_keeps_the_pending_command_until_the_root_is_reconciled() {
     use crate::receipts::ReceiptLookup;
@@ -609,6 +621,7 @@ fn uncertain_take_keeps_the_pending_command_until_the_root_is_reconciled() {
         let (dir, mut owner, target) = fixture(MAIN_TIMELINE);
         let before = owner.current_document().unwrap();
         let original = owner.active_bundle().unwrap().issuers.clone();
+        let inputs = owner.current_inputs_ref().clone();
         let bytes = take();
         let result =
             crate::io_observer::fail_once(fault, || owner.apply_voice_take(&target, &bytes));
@@ -620,12 +633,40 @@ fn uncertain_take_keeps_the_pending_command_until_the_root_is_reconciled() {
         let envelope = bundle.pending_command.as_deref().unwrap().clone();
         assert!(bundle.issuers.contains_key(&envelope.id.issuer));
         assert!(owner.apply_voice_take(&target, &bytes).is_err());
-        owner.reconcile_active().unwrap();
+        assert_eq!(owner.current_inputs_ref(), &inputs);
+        assert!(owner.reconcile_active().unwrap().is_none());
+        assert!(!owner.pending_agent_command());
         if !committed {
+            assert_saved_media(&owner);
+            assert_eq!(owner.current_inputs_ref(), &inputs);
             assert_eq!(owner.active_bundle().unwrap().issuers, original);
             assert_eq!(owner.current_document().unwrap(), before);
             owner.apply_voice_take(&target, &bytes).unwrap();
         }
+        let after = owner.current_document().unwrap();
+        assert_eq!(after.media_pool.len(), 2);
+        assert_ne!(after.clip(target.clip).unwrap().asset, target.source);
+        let samples = owner
+            .store()
+            .unwrap()
+            .manual_playback_inputs(after.clone(), owner.current_inputs_ref())
+            .unwrap()
+            .test_audio_samples()
+            .unwrap();
+        assert!(samples.iter().any(|sample| *sample < -0.3));
+        assert_saved_media(&owner);
+        assert_ne!(owner.current_inputs_ref(), &inputs);
+        let change = owner.core().change_id().unwrap();
+        assert!(matches!(
+            owner.apply_voice_take(&target, &bytes),
+            Err(BundleError::HistoryChanged)
+        ));
+        owner.reconcile_active().unwrap();
+        assert_eq!(owner.core().change_id().unwrap(), change);
+        assert_saved_media(&owner);
+        edit(&owner, Command::Undo);
+        assert_eq!(owner.current_document().unwrap(), before);
+        assert!(owner.dirty().unwrap());
         let pool = owner.core().history_pool().clone();
         drop(owner);
         let mut reopened = Ja1EditingSession::open(&dir.path("sound.kinewright"), &pool).unwrap();
@@ -633,7 +674,7 @@ fn uncertain_take_keeps_the_pending_command_until_the_root_is_reconciled() {
             reopened.active_bundle().unwrap().issuers.len(),
             original.len() + 1
         );
-        assert_eq!(reopened.current_document().unwrap().media_pool.len(), 2);
+        assert_eq!(reopened.current_document().unwrap(), after);
         if committed {
             let change = reopened.core().change_id().unwrap();
             let inputs = reopened.current_inputs_ref().clone();
@@ -650,4 +691,71 @@ fn uncertain_take_keeps_the_pending_command_until_the_root_is_reconciled() {
         edit(&reopened, Command::Undo);
         assert_eq!(reopened.current_document().unwrap(), before);
     }
+}
+
+#[test]
+fn uncertain_local_import_is_playable_after_a_foreground_probe() {
+    let (dir, mut owner, _) = recording();
+    let source = dir.path("another.wav");
+    std::fs::write(&source, take()).unwrap();
+    let before = owner.current_document().unwrap();
+    let result =
+        crate::io_observer::fail_once("root_parent_sync", || owner.import_owned_media(&source));
+    assert!(matches!(result, Err(BundleError::DurabilityUnknown)));
+    std::fs::remove_file(source).unwrap();
+    let retry = crate::io_observer::fail_once("directory_sync_native", || owner.reconcile_active());
+    assert!(retry.is_err());
+    assert!(owner.pending_agent_command());
+    assert_eq!(owner.current_document().unwrap(), before);
+    assert!(owner.probe_active().unwrap().is_none());
+    assert!(!owner.pending_agent_command());
+    let after = owner.current_document().unwrap();
+    assert_eq!(after.media_pool.len(), 2);
+    assert_saved_media(&owner);
+    owner
+        .store()
+        .unwrap()
+        .manual_playback_inputs(after.clone(), owner.current_inputs_ref())
+        .unwrap();
+
+    edit(&owner, Command::Do(add_audio_track()));
+    owner.reconcile_active().unwrap();
+    assert!(owner.dirty().unwrap());
+    edit(&owner, Command::Undo);
+    assert_eq!(owner.current_document().unwrap(), after);
+    edit(&owner, Command::Undo);
+    assert_eq!(owner.current_document().unwrap(), before);
+}
+
+#[test]
+fn uncertain_import_after_recovering_the_first_save_can_be_saved_again() {
+    use crate::{bundle_copy::CopyStatus, storage_budget::StorageLimits};
+
+    let dir = TempDirectory::new_in(&workspace_target_dir(), "studio-import-first-save");
+    let path = dir.path("sound.kinewright");
+    let core = Core::for_test(Document::default()).unwrap();
+    let mut owner = Ja1EditingSession::new(dir.root(), &core, StorageLimits::default()).unwrap();
+    let status = crate::io_observer::fail_once("root_parent_sync", || {
+        owner.first_save(&path, StorageLimits::default())
+    })
+    .unwrap();
+    assert!(matches!(status, CopyStatus::DurabilityUnknown));
+    owner.reconcile_active().unwrap();
+    assert_saved_media(&owner);
+
+    let source = dir.path("recording.wav");
+    std::fs::write(&source, take()).unwrap();
+    let result =
+        crate::io_observer::fail_once("root_parent_sync", || owner.import_owned_media(&source));
+    assert!(matches!(result, Err(BundleError::DurabilityUnknown)));
+    owner.reconcile_active().unwrap();
+    assert!(!owner.pending_agent_command());
+    assert_saved_media(&owner);
+    edit(&owner, Command::Do(add_audio_track()));
+    owner.save_active().unwrap();
+    let after = owner.current_document().unwrap();
+    assert_eq!(after.media_pool.len(), 1);
+    drop(owner);
+    let reopened = Ja1EditingSession::open(&path, core.history_pool()).unwrap();
+    assert_eq!(reopened.current_document().unwrap(), after);
 }
