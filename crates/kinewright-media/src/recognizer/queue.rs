@@ -4,6 +4,7 @@ use super::{
     BuiltinRecognizer, Error, FEED_SAMPLES, Identity, Recognition, Recognizer, SAMPLE_RATE,
     Session, Update, cancelled, pause, samples_us,
 };
+use crate::audio::analysis_clock::{AnalysisClock, RecordingClock};
 use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use kinewright_core::ExportCancellation;
 use std::{
@@ -51,18 +52,19 @@ impl<C> Models<C> {
         cancel: &ExportCancellation,
         valid: impl FnOnce(&C) -> bool,
         mut load: impl FnMut(&Identity) -> Result<C, Error>,
-        mut work: impl FnMut(&mut dyn Recognizer) -> Result<Recognition, Error>,
+        mut work: impl FnMut(&mut dyn Recognizer) -> Result<DecodedRecognition, Error>,
     ) -> Result<Recognized, Error>
     where
         C: Recognizer,
     {
         let loaded = self.resolve(key, identity, valid, || load(identity))?;
         match work(loaded) {
-            Ok(recognition) => {
+            Ok((recognition, recording)) => {
                 cancelled(cancel)?;
                 Ok(Recognized {
                     identity: loaded.identity().clone(),
                     recognition,
+                    recording,
                 })
             }
             Err(error)
@@ -77,11 +79,12 @@ impl<C> Models<C> {
                 cpu_identity.compute_backend = super::ComputeBackend::Cpu;
                 let fallback = load(&cpu_identity)?;
                 let loaded = &mut self.value.insert((key, identity.clone(), fallback)).2;
-                let recognition = work(loaded)?;
+                let (recognition, recording) = work(loaded)?;
                 cancelled(cancel)?;
                 Ok(Recognized {
                     identity: loaded.identity().clone(),
                     recognition,
+                    recording,
                 })
             }
             Err(error) => Err(error),
@@ -144,9 +147,12 @@ fn sender() -> Result<&'static Sender<ModelWork>, Error> {
         .map_err(|_| Error::QueueClosed)
 }
 
+type DecodedRecognition = (Recognition, Option<RecordingClock>);
+
 pub(crate) struct Recognized {
     pub identity: Identity,
     pub recognition: Recognition,
+    pub recording: Option<RecordingClock>,
 }
 pub(crate) fn queued(
     data_root: PathBuf,
@@ -154,7 +160,7 @@ pub(crate) fn queued(
     receipts: PathBuf,
     cancel: ExportCancellation,
     identity: Identity,
-    mut work: impl FnMut(&mut dyn Recognizer) -> Result<Recognition, Error> + Send + 'static,
+    mut work: impl FnMut(&mut dyn Recognizer) -> Result<DecodedRecognition, Error> + Send + 'static,
 ) -> Result<Recognized, Error> {
     cancelled(&cancel)?;
     let grant = crate::locator::capture();
@@ -331,15 +337,16 @@ fn drive_file(
     profile: &mut Option<crate::sound_profile::ProfileTarget>,
     source: Option<&crate::owned_io::CertifiedSource>,
     progress: &mut dyn FnMut(u64),
-) -> Result<Recognition, Error> {
-    let mut decoder = crate::audio::AudioDecoder::open_with_source(
+) -> Result<DecodedRecognition, Error> {
+    let mut decoder = crate::audio::AudioDecoder::open_cancellable(
         path,
         SAMPLE_RATE,
         1,
-        0,
-        if profile.is_some() { u64::MAX } else { end },
+        0..if profile.is_some() { u64::MAX } else { end },
         source,
+        cancel,
     )?;
+    let mut clock = AnalysisClock::new(&decoder, source);
     let mut measurement = profile
         .as_ref()
         .map(|_| crate::sound_profile::Measurement::new());
@@ -349,11 +356,7 @@ fn drive_file(
         cancel,
         language,
         |window| {
-            let chunk = if let Some(measurement) = &mut measurement {
-                decoder.next_measured_chunk(measurement)?
-            } else {
-                decoder.next_chunk()?
-            };
+            let chunk = clock.next_chunk(&mut decoder, measurement.as_mut())?;
             if let Some(chunk) = chunk {
                 // The profile covers the real stream; recognition keeps its
                 // existing frame-bounded input contract.
@@ -373,7 +376,7 @@ fn drive_file(
     if let (Some(target), Some(measurement)) = (profile.take(), measurement) {
         target.save(measurement.finish()?, cancel)?;
     }
-    Ok(recognition)
+    Ok((recognition, clock.finish(end - remaining)))
 }
 
 pub(crate) fn samples(
@@ -409,6 +412,7 @@ pub(crate) fn samples(
                 |_| {},
                 true,
             )
+            .map(|recognition| (recognition, None))
         },
     )
 }
@@ -714,6 +718,16 @@ mod tests {
             .unwrap();
         assert!(reloaded, "changed recipe field must still reload");
     }
+    fn empty_recognition() -> DecodedRecognition {
+        (
+            Recognition {
+                timing_source: super::super::TimingSource::WordBoundaryAlignment,
+                words: Vec::new(),
+            },
+            None,
+        )
+    }
+
     #[test]
     fn cohere_v2_gpu_oom_during_inference_restarts_once_on_cpu() {
         let live = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -746,10 +760,7 @@ mod tests {
                             },
                         )))
                     } else {
-                        Ok(Recognition {
-                            timing_source: super::super::TimingSource::WordBoundaryAlignment,
-                            words: Vec::new(),
-                        })
+                        Ok(empty_recognition())
                     }
                 },
             )
@@ -781,10 +792,7 @@ mod tests {
                         recognizer.identity().compute_backend,
                         super::super::ComputeBackend::Cpu
                     );
-                    Ok(Recognition {
-                        timing_source: super::super::TimingSource::WordBoundaryAlignment,
-                        words: Vec::new(),
-                    })
+                    Ok(empty_recognition())
                 },
             )
             .unwrap();
@@ -976,7 +984,7 @@ mod measurement_tests {
         };
         let mut target = Some(target);
         let mut progress = |_| {};
-        drive_file(
+        let (_, clock) = drive_file(
             &mut backend,
             source.path(),
             1600,
@@ -987,6 +995,10 @@ mod measurement_tests {
             &mut progress,
         )
         .unwrap();
+        let clock = clock.unwrap();
+        assert_eq!(clock.runs.len(), 1);
+        assert_eq!(clock.runs[0].stream, 0..4_800);
+        assert_eq!(clock.runs[0].start, 0);
         assert_eq!(backend.fed, samples[..1600], "DQ_MEDIA_ASR_PCM_AND_BOUND");
         assert!(
             backend.finished,
