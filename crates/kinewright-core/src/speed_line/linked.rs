@@ -7,7 +7,10 @@ use crate::{
     OpError, Operation, REAL_TIME, TIME_REMAP_KEYS_MAX, TimeCode, TimeRemap, Track, TrackId,
     time_remap::{range_at_one_speed, refused, source_position_up, straight_clock},
 };
-use std::{collections::BTreeMap, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 /// A changed clip, for the clips linked to it.
 struct Leader<'a> {
@@ -187,7 +190,7 @@ impl SpeedLine {
                     && primary.clip.speed_percent == span.clip.speed_percent
                     && now == (-later..line.duration - later);
                 let following = if same_clock {
-                    line.with_points_of(span.clip, self, later)
+                    line.with_point_edits(span.clip, &leader, later)
                 } else {
                     line.following(&leader, later, now)
                 };
@@ -336,21 +339,24 @@ impl SpeedLine {
 
     /// Copy the times of unchanged points. Scaling their rounded source
     /// positions would round twice when the recordings have different rates.
-    fn with_points_of(&self, clip: &Clip, leader: &Self, later: i64) -> TimeRemap {
+    fn with_point_edits(&self, clip: &Clip, leader: &Leader<'_>, later: i64) -> TimeRemap {
         let mut remap = self.whole();
         let keys = &mut remap.curve.keyframes;
         let [first, saved @ .., last] = keys.as_slice() else {
             return remap;
         };
-        // Keep points hidden by a trim and those outside the shared stretch.
-        let from = saved.partition_point(|key| key.at.0 < later);
-        let to = saved.partition_point(|key| key.at.0 < later + leader.duration);
-        let old = saved.iter().map(|key| key.at.0);
-        let times = old
-            .clone()
-            .take(from)
-            .chain(leader.points().map(|point| point.at.0 + later))
-            .chain(old.skip(to));
+        // The recordings can have independent points, including ones hidden
+        // by a shorter trim. Only apply the changes made to the leader.
+        let mut times: BTreeSet<_> = saved.iter().map(|key| key.at.0).collect();
+        let mut removed: BTreeSet<_> = leader.was.points().map(|point| point.at.0).collect();
+        for point in leader.now.points() {
+            if !removed.remove(&point.at.0) {
+                times.insert(point.at.0 + later);
+            }
+        }
+        for at in removed {
+            times.remove(&(at + later));
+        }
 
         // The leader can have points beyond either end of this recording.
         let speed = i64::from(clip.speed_percent) * (REAL_TIME / 100);
@@ -361,10 +367,12 @@ impl SpeedLine {
             ..*first
         };
         let ends = [
-            end(first.at.0.min(later - 1)),
-            end(last.at.0.max(later + leader.duration)),
+            end(times
+                .first()
+                .map_or(first.at.0, |at| first.at.0.min(at - 1))),
+            end(times.last().map_or(last.at.0, |at| last.at.0.max(at + 1))),
         ];
-        let points = times.map(|at| Keyframe {
+        let points = times.into_iter().map(|at| Keyframe {
             at: TimeCode(at),
             value: source_position_up(&ends, at),
             ..*first
