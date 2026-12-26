@@ -16,21 +16,20 @@ mod hdr_ui;
 pub(crate) use hdr::Source as ProofSource;
 
 use std::{
-    sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    sync::{Arc, Mutex, PoisonError, mpsc},
     thread,
 };
+
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use eframe::egui;
 use kinewright_core::{
     Analysis, ClipId, ColorQcCheck, ColorQcReport, ColorQcRequest, DeliveryEncodeDepth,
-    DeliveryLane, Document, EffectId, IncidentObservation, IncidentSubject, MatteRegionDescription,
-    MatteRegionScope, MediaError, QaSeverity, TimeCode, TimelineRevision, WorkingProof,
-    WorkingProofMetadata, WorkingSpace, delivery_color_for_depth, matte_coverage_statistics,
-    measure_color_qc,
+    DeliveryLane, Document, EffectId, ExportCancellation, IncidentObservation, IncidentSubject,
+    MatteRegionDescription, MatteRegionScope, MediaError, QaSeverity, TimeCode, TimelineRevision,
+    WorkingProof, WorkingProofMetadata, WorkingSpace, delivery_color_for_depth,
+    matte_coverage_statistics, measure_color_qc,
 };
 
 use crate::{
@@ -757,17 +756,17 @@ pub(crate) fn qc_panel_observation(
 struct QueuedMeasurement {
     generation: u64,
     key: ColorQcKey,
-    run: Box<dyn FnOnce(&AtomicBool) -> MeasurementResult + Send>,
+    run: Box<dyn FnOnce(&ExportCancellation) -> MeasurementResult + Send>,
 }
 
 struct ActiveWorker {
-    cancelled: Arc<AtomicBool>,
+    cancelled: ExportCancellation,
     handle: crate::joined_thread::JoinedThread<()>,
 }
 
 impl ActiveWorker {
     fn retire(&self) {
-        self.cancelled.store(true, Ordering::Release);
+        self.cancelled.cancel();
     }
 
     fn is_finished(&self) -> bool {
@@ -781,13 +780,13 @@ struct WorkerCompletion {
     generation: u64,
     key: ColorQcKey,
     response_tx: mpsc::Sender<ColorQcResponse>,
-    cancelled: Arc<AtomicBool>,
+    cancelled: ExportCancellation,
     delivered: bool,
 }
 
 impl WorkerCompletion {
     fn is_retired(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
+        self.cancelled.is_cancelled()
     }
 
     fn deliver(&mut self, result: MeasurementResult) {
@@ -1038,7 +1037,7 @@ impl ColorQcState {
     fn enqueue(
         &mut self,
         key: ColorQcKey,
-        run: impl FnOnce(&AtomicBool) -> MeasurementResult + Send + 'static,
+        run: impl FnOnce(&ExportCancellation) -> MeasurementResult + Send + 'static,
     ) {
         self.current_context = Some(Self::context_of(key));
         self.generation = self.generation.wrapping_add(1);
@@ -1073,8 +1072,8 @@ impl ColorQcState {
             key,
             run,
         } = measurement;
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let worker_cancelled = Arc::clone(&cancelled);
+        let cancelled = ExportCancellation::default();
+        let worker_cancelled = cancelled.clone();
         let response_tx = self.response_tx.clone();
         let spawn_result = thread::Builder::new()
             .name("kinewright-color-qc".to_owned())

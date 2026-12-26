@@ -129,7 +129,7 @@ fn delivery_settings(
     let mut settings = kinewright_core::DeliveryProfile::SourceMaster.export_settings(
         document,
         depth,
-        kinewright_core::ExportCancellation::default(),
+        kinewright_core::ExportCancellation::for_agent_request(),
     );
     if lane == DeliveryLane::YoutubeHlg {
         settings.delivery_color = ColorDescription::youtube_hlg();
@@ -314,25 +314,25 @@ mod tests {
             "matte_region.coverage_scale"
         );
     }
-}
 
-#[test]
-fn abandoning_qc_interrupts_the_matching_programme_lookup() {
-    let request = kinewright_core::AgentCancel::default();
-    let settings = request.scope(|| {
-        delivery_settings(
+    #[test]
+    fn abandoning_qc_interrupts_the_matching_programme_lookup() {
+        let request = kinewright_core::AgentCancel::default();
+        let settings = request.scope(|| {
+            delivery_settings(
+                &Document::default(),
+                DeliveryLane::YoutubeHlg,
+                DeliveryEncodeDepth::Ten,
+            )
+        });
+        let unrelated = delivery_settings(
             &Document::default(),
-            DeliveryLane::YoutubeHlg,
+            DeliveryLane::SdrFromHdr,
             DeliveryEncodeDepth::Ten,
-        )
-    });
-    let unrelated = delivery_settings(
-        &Document::default(),
-        DeliveryLane::SdrFromHdr,
-        DeliveryEncodeDepth::Ten,
-    );
-    assert!(!settings.cancellation.is_cancelled());
-    request.cancel();
-    assert!(settings.cancellation.is_cancelled());
-    assert!(!unrelated.cancellation.is_cancelled());
+        );
+        assert!(!settings.cancellation.is_cancelled());
+        request.cancel();
+        assert!(settings.cancellation.is_cancelled());
+        assert!(!unrelated.cancellation.is_cancelled());
+    }
 }

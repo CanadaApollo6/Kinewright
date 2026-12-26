@@ -1,10 +1,7 @@
-use std::sync::{
-    Arc, Weak,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Weak};
 
 use kinewright_core::{
-    Analysis, DeliveryEncodeDepth, DeliveryLane, Document, LegacyMediaIdentity,
+    Analysis, DeliveryEncodeDepth, DeliveryLane, Document, ExportCancellation, LegacyMediaIdentity,
     MATTE_COVERAGE_ENCODING, MATTE_COVERAGE_SCALE, MatteProof, MatteRegionDescription,
     MatteRegionScope, MediaError, WorkingProof, WorkingProofMetadata, hdr_qc,
     matte_coverage_statistics,
@@ -94,14 +91,14 @@ pub(super) fn measure(
     document: &Arc<Document>,
     source: &Source,
     key: ColorQcKey,
-    cancelled: &AtomicBool,
+    cancelled: &ExportCancellation,
 ) -> Result<Box<Measurement>, WorkerError> {
     source.check(analysis)?;
     let super::SharedProof { proof, domains } =
         cache.read_with(key.proof_key(), Some(source), || {
             analysis.working_proof_with_domains_for_document(Arc::clone(document), key.frame)
         })?;
-    if cancelled.load(Ordering::Acquire) {
+    if cancelled.is_cancelled() {
         return Err(MediaError::Cancelled.into());
     }
     let matte = key
@@ -115,12 +112,12 @@ pub(super) fn measure(
             )
         })
         .transpose()?;
-    if cancelled.load(Ordering::Acquire) {
+    if cancelled.is_cancelled() {
         return Err(MediaError::Cancelled.into());
     }
     let report = estimate(document, key, &proof, matte)?;
     let programme = programme(analysis, document, key, cancelled)?;
-    if cancelled.load(Ordering::Acquire) {
+    if cancelled.is_cancelled() {
         return Err(MediaError::Cancelled.into());
     }
     source.check(analysis)?;
@@ -135,14 +132,11 @@ pub(super) fn measure(
 pub(super) fn programme_settings(
     document: &Document,
     key: ColorQcKey,
-    _cancelled: &AtomicBool,
+    cancelled: &ExportCancellation,
 ) -> kinewright_core::ExportSettings {
-    use kinewright_core::{ColorDescription, DeliveryProfile, ExportCancellation};
-    let mut settings = DeliveryProfile::SourceMaster.export_settings(
-        document,
-        key.depth,
-        ExportCancellation::default(),
-    );
+    use kinewright_core::{ColorDescription, DeliveryProfile};
+    let mut settings =
+        DeliveryProfile::SourceMaster.export_settings(document, key.depth, cancelled.clone());
     if key.lane == Some(DeliveryLane::YoutubeHlg) {
         settings.delivery_color = ColorDescription::youtube_hlg();
     }
@@ -153,7 +147,7 @@ fn programme(
     analysis: &dyn Analysis,
     document: &Arc<Document>,
     key: ColorQcKey,
-    cancelled: &AtomicBool,
+    cancelled: &ExportCancellation,
 ) -> Result<Option<kinewright_core::ProgrammeLight>, MediaError> {
     let settings = programme_settings(document, key, cancelled);
     match analysis.programme_light_for_document(Arc::clone(document), &settings) {
