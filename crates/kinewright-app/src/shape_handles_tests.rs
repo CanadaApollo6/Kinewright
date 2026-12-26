@@ -128,6 +128,69 @@ fn carried(kind: ShapeKind) -> Bench {
     bench
 }
 
+fn reframed(kind: ShapeKind, width: i64, place: &[(&str, i64)]) -> Bench {
+    let mut bench = bench(kind, &[(SHAPE_WIDTH, width), (SHAPE_HEIGHT, 3_000)], place);
+    bench.app.send_operation(Operation::AddEffect {
+        clip: SHAPE,
+        effect: effect(
+            EffectId(3),
+            "reframe",
+            &[
+                ("target_aspect_basis_points", 10_000),
+                ("focus_x_basis_points", 4_000),
+            ],
+        ),
+    });
+    bench.settle();
+    assert_eq!(stored(&drawn_shape(&bench), "reframe").len(), 2);
+    bench
+}
+
+#[test]
+fn a_reframed_side_resizes_from_the_visible_edge() {
+    let mut bench = reframed(ShapeKind::Rectangle, 4_000, &[]);
+    let (clip, kind, at) = bench.app.shape_on_picture().unwrap();
+    let frame = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+    let full = Layout::of(bench.app.focused().view(), &clip, kind, at, frame).unwrap();
+    let middle = egui::pos2(1_301.33, 540.0);
+    let half = egui::vec2(384.0, 0.0);
+    near(full.seen(egui::Vec2::ZERO), middle);
+    assert_eq!(full.grip_at(middle), Some(Grip::Body));
+    assert_eq!(full.grip_at(egui::pos2(800.0, 540.0)), None);
+    let left = Grip::Side([-1.0, 0.0]);
+    let right = Grip::Side([1.0, 0.0]);
+    assert_eq!(full.grip_at(middle - half), Some(left));
+    assert_eq!(full.grip_at(middle + half), Some(right));
+
+    // The viewer is one third of the frame. A 32-point pull adds 54 source pixels.
+    let viewer = |point: egui::Pos2| image().min + point.to_vec2() / 3.0;
+    let from = viewer(middle + half);
+    let to = from + egui::vec2(32.0, 0.0);
+    bench.drag(from, to, PICTURE);
+    bench.settle();
+    assert_eq!(
+        stored(&drawn_shape(&bench), SHAPE_EFFECT)[SHAPE_WIDTH],
+        4_500
+    );
+    near(spot(&bench, left), viewer(middle - half));
+    near(spot(&bench, right), to);
+}
+
+#[test]
+fn a_reframed_arrow_turns_about_its_fixed_end() {
+    let mut bench = reframed(ShapeKind::ARROW, 2_000, &[(TURN, 9_000)]);
+    let middle = image().center() + egui::vec2(0.0, 113.78);
+    let start = middle - egui::vec2(0.0, 64.0);
+    let end = middle + egui::vec2(0.0, 64.0);
+    near(spot(&bench, Grip::End(-1.0)), start);
+    near(spot(&bench, Grip::End(1.0)), end);
+    let to = start + egui::vec2(128.0, 0.0);
+    bench.drag(end, to, PICTURE);
+    bench.settle();
+    near(spot(&bench, Grip::End(-1.0)), start);
+    near(spot(&bench, Grip::End(1.0)), to);
+}
+
 #[test]
 fn a_parented_shape_moves_by_its_body_on_screen() {
     let mut bench = carried(ShapeKind::Ellipse);
