@@ -1,8 +1,9 @@
+mod settings;
+
 use kinewright_core::{
-    ColorBitDepth, ColorContext, ColorDescription, ColorMatrix, ColorPipelineState, ColorPrimaries,
-    ColorProvenance, ColorRange, ColorSourceError, ColorSourceProfileAssumption, ColorTransfer,
-    ColorWhitePoint, MediaAsset, MediaKind, Operation, classify_source,
-    classify_source_with_assumption,
+    ColorBitDepth, ColorContext, ColorDescription, ColorManagement, ColorMatrix,
+    ColorPipelineState, ColorPrimaries, ColorProvenance, ColorRange, ColorTransfer,
+    ColorWhitePoint, DeliveryLane, MediaAsset, MediaKind, Operation, WorkingSpace, classify_source,
 };
 
 pub(crate) const ASSUME_SDR_REC709_TOOLTIP: &str = "This changes metadata only; it does not apply a pixel transform. Ctrl+Z restores the prior probed description.";
@@ -15,55 +16,55 @@ pub(crate) struct SourceColorDisplay {
 }
 
 #[must_use]
-pub(crate) fn source_color_display(asset: &MediaAsset) -> Option<SourceColorDisplay> {
+pub(crate) fn source_color_display(
+    asset: &MediaAsset,
+    management: &ColorManagement,
+) -> Option<SourceColorDisplay> {
     if asset.kind == MediaKind::Audio {
         return None;
     }
-    let base = format!(
-        "SOURCE COLOR · {}",
-        color_description_summary(&asset.color_description)
-    );
-    let (summary, warning, blocking) = match classify_source(&asset.color_description) {
-        Ok(_) => (
-            base,
-            matches!(
+    let source = match management.resolve_source(asset) {
+        Ok(source) => source,
+        Err(error) => {
+            let reason = classify_source(&asset.color_description).err().map_or_else(
+                || error.to_string(),
+                |error| format!("code={} {}", error.code(), error.actionable_message()),
+            );
+            return Some(SourceColorDisplay {
+                summary: format!(
+                    "SOURCE COLOR · {} · BLOCKED {reason}",
+                    color_description_summary(&asset.color_description)
+                ),
+                warning: true,
+                blocking: true,
+            });
+        }
+    };
+    let mismatch = if source.reference_mismatch {
+        " · Reference mismatch"
+    } else {
+        ""
+    };
+    Some(SourceColorDisplay {
+        summary: format!(
+            "{}{} · Raw · {}",
+            settings::effective_summary(&source),
+            mismatch,
+            color_description_summary(
+                asset
+                    .assumed_from
+                    .as_ref()
+                    .unwrap_or(&asset.color_description)
+            )
+        ),
+        warning: source.reference_mismatch
+            || source.profile_assumption.is_some()
+            || matches!(
                 asset.color_description.provenance,
                 ColorProvenance::Unknown | ColorProvenance::Inferred
             ),
-            false,
-        ),
-        Err(ColorSourceError::UnknownWhitePoint) => match classify_source_with_assumption(
-            &asset.color_description,
-            Some(ColorSourceProfileAssumption::D65),
-        ) {
-            Ok(_) => (
-                format!(
-                    "{base} · ASSUMPTION source_color_profile_assumption: raw white_point=unknown → D65"
-                ),
-                true,
-                false,
-            ),
-            Err(error) => blocked_source_display(&base, &error),
-        },
-        Err(error) => blocked_source_display(&base, &error),
-    };
-    Some(SourceColorDisplay {
-        summary,
-        warning,
-        blocking,
+        blocking: false,
     })
-}
-
-fn blocked_source_display(base: &str, error: &ColorSourceError) -> (String, bool, bool) {
-    (
-        format!(
-            "{base} · BLOCKED code={} {}",
-            error.code(),
-            error.actionable_message()
-        ),
-        true,
-        true,
-    )
 }
 
 #[must_use]
@@ -83,8 +84,26 @@ pub(crate) fn color_description_summary(description: &ColorDescription) -> Strin
 
 #[must_use]
 pub(crate) fn color_pipeline_summary(context: &ColorContext) -> [String; 4] {
+    let reference = context.management.working_reference;
+    let working = format!("WORKING · {}", color_description_summary(&context.working));
+    if reference.space == WorkingSpace::Hdr2020 {
+        let target = |lane| settings::target_summary(&context.management, lane);
+        return [
+            working,
+            format!("SDR PREVIEW · {}", target(DeliveryLane::PreviewSdr)),
+            format!(
+                "SDR DELIVERY · {} · YouTube HLG · {}",
+                target(DeliveryLane::SdrFromHdr),
+                target(DeliveryLane::YoutubeHlg)
+            ),
+            format!(
+                "PIPELINE · HDR Rec.2020 · White {} nits · Peak {} nits",
+                reference.reference_white_nits, reference.peak_nits
+            ),
+        ];
+    }
     [
-        format!("WORKING · {}", color_description_summary(&context.working)),
+        working,
         format!(
             "MONITORING · {}",
             color_description_summary(&context.monitoring)
@@ -102,7 +121,9 @@ pub(crate) fn color_pipeline_summary(context: &ColorContext) -> [String; 4] {
 
 #[must_use]
 pub(crate) fn managed_sdr_reset_needed(context: &ColorContext) -> bool {
-    !context.is_managed_sdr_compatible()
+    context.validate_management().is_err()
+        || !context.monitoring_matches_managed_sdr()
+        || !context.delivery_matches_managed_sdr()
 }
 
 fn color_pipeline_state_label(state: &ColorPipelineState) -> String {
@@ -256,7 +277,11 @@ mod tests {
 
     use super::*;
 
-    fn asset(kind: MediaKind, color_description: ColorDescription) -> MediaAsset {
+    fn source_color_display(asset: &MediaAsset) -> Option<SourceColorDisplay> {
+        super::source_color_display(asset, &ColorManagement::default())
+    }
+
+    pub(super) fn asset(kind: MediaKind, color_description: ColorDescription) -> MediaAsset {
         MediaAsset {
             remote_locator: None,
             id: AssetId(7),
@@ -331,16 +356,12 @@ mod tests {
         let display = source_color_display(&asset(MediaKind::Video, description)).unwrap();
         assert!(display.warning);
         assert!(!display.blocking);
-        assert!(
-            display
-                .summary
-                .contains("ASSUMPTION source_color_profile_assumption")
-        );
+        assert!(display.summary.contains("D65 assumed"));
         assert!(display.summary.contains("W:unknown"));
     }
 
     #[test]
-    fn fully_known_unsupported_source_is_blocking() {
+    fn pq_is_supported_at_ten_bits_but_blocked_at_eight() {
         let description = ColorDescription {
             primaries: ColorPrimaries::Bt2020,
             transfer: ColorTransfer::Smpte2084,
@@ -351,14 +372,19 @@ mod tests {
             confidence_basis_points: COLOR_CONFIDENCE_MAX_BASIS_POINTS,
             provenance: ColorProvenance::StreamMetadata,
         };
-        let display = source_color_display(&asset(MediaKind::Video, description)).unwrap();
+        let mut asset = asset(MediaKind::Video, description);
+        let display = source_color_display(&asset).unwrap();
+        assert!(!display.blocking);
+        assert!(display.summary.contains("PQ Rec.2020 · EETF"));
+        asset.color_description.bit_depth = ColorBitDepth::Eight;
+        let display = source_color_display(&asset).unwrap();
         assert!(display.warning);
         assert!(display.blocking);
         assert!(display.summary.contains("BLOCKED"));
         assert!(
             display
                 .summary
-                .contains("code=unsupported_source_primaries")
+                .contains("code=unsupported_source_bit_depth")
         );
     }
 

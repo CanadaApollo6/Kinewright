@@ -282,6 +282,7 @@ impl KinewrightApp {
         ui.add_space(space::ONE);
         ui.separator();
         ui.add_space(space::ONE);
+        self.color_settings(ui, None);
         self.source_monitor_controls(ui);
         self.shot_list(ui);
         if self.focused().document.media_pool.is_empty() {
@@ -393,7 +394,10 @@ impl KinewrightApp {
                                         source_state.description(),
                                     );
                                 }
-                                if let Some(display) = source_color_display(&asset) {
+                                if let Some(display) = source_color_display(
+                                    &asset,
+                                    &self.focused().document.color_context.management,
+                                ) {
                                     source_color_label(ui, display);
                                 }
                                 if let Some(bin) = self
@@ -480,7 +484,10 @@ impl KinewrightApp {
             if crate::sound_cue_ui::sound_cue_button(ui, &asset) {
                 self.open_sound_cue_dialog(asset.id);
             }
-            if let Some(display) = source_color_display(&asset) {
+            if let Some(display) =
+                source_color_display(&asset, &self.focused().document.color_context.management)
+            {
+                self.color_settings(ui, Some(&asset));
                 source_color_label(ui, display);
                 if ui
                     .button("Assume SDR Rec.709 metadata")
