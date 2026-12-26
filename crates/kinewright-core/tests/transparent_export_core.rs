@@ -104,6 +104,44 @@ fn a_clip_comes_with_its_matte_and_what_shapes_that_and_nothing_else() {
 }
 
 #[test]
+fn a_matte_can_carry_the_picture_and_follow_an_offline_parent() {
+    let mut document = project(&[&[(0, 30)], &[(0, 30)], &[(4, 30)]]);
+    let parent = clip_mut(&mut document, 3);
+    parent.asset = AssetId(7);
+    parent.content = ClipContent::Media;
+    document.media_pool.push(
+        serde_json::from_value(serde_json::json!({
+            "id": 7, "path": "missing.mp4", "name": "missing.mp4", "duration": 100,
+            "fps": document.fps, "kind": "Video", "resolution": [64, 36],
+            "color_description": ColorDescription::default(),
+        }))
+        .unwrap(),
+    );
+    for (id, follows) in [(1, 2), (2, 3)] {
+        clip_mut(&mut document, id).parent = Some(Box::new(ParentLink {
+            clip: Some(ClipId(follows)),
+            ..ParentLink::default()
+        }));
+    }
+    matte(&mut document, 1, 2);
+    let isolated = isolate(&document, 1);
+    let mut layers = isolated.document.timeline().video_clips();
+    let picture = layers.find(|c| c.id == ClipId(2)).unwrap();
+    assert_eq!(picture, clip_mut(&mut document, 2));
+    let carrier = isolated
+        .document
+        .timeline()
+        .video_clips()
+        .find(|c| c.id == ClipId(3))
+        .unwrap();
+    assert!(!carrier.enabled);
+    assert_eq!(carrier.timeline_start, TimeCode(4));
+    assert_eq!(carrier.source_range.end, TimeCode(26));
+    assert!(matches!(carrier.content, ClipContent::Solid(_)));
+    assert_eq!(carrier.asset, AssetId::default());
+}
+
+#[test]
 fn what_needs_the_picture_below_is_refused_or_noted() {
     let mut document = project(&[&[(0, 30)], &[(0, 30)], &[(0, 30)]]);
     add_track(&mut document, TrackId(4), TrackKind::Video);

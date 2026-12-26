@@ -912,6 +912,81 @@ fn media_without_a_grant_refuses_an_export_with_transparency() {
     );
 }
 
+fn parent_slide(end: i64) -> kinewright_core::Effect {
+    let mut slide = effect(1, "transform", &[("x_percent", 0)]);
+    let key = |at, value| Keyframe {
+        at: TimeCode(at),
+        value,
+        interpolation: KeyframeInterpolation::Linear,
+        tangent_in: 0,
+        tangent_out: 0,
+    };
+    slide.keyframes.insert(
+        "x_percent".to_owned(),
+        AutomationCurve {
+            keyframes: vec![key(0, -12), key(end, 12)],
+            motion: None,
+        },
+    );
+    slide
+}
+
+#[test]
+fn a_matte_follows_its_parent_on_the_parents_own_clock() {
+    let mut parent = solid(
+        4,
+        BLUE,
+        BlendMode::Normal,
+        vec![parent_slide(6), opacity(2, 0)],
+    );
+    parent.timeline_start = TimeCode(2);
+    parent.source_range.end = TimeCode(7);
+    let mut matte = ellipse(3, BLUE, BlendMode::Normal);
+    matte.parent = Some(Box::new(kinewright_core::ParentLink {
+        clip: Some(parent.id),
+        ..Default::default()
+    }));
+    let project = document(vec![
+        solid(1, GREY, BlendMode::Normal, vec![]),
+        shaped(
+            solid(2, ORANGE, BlendMode::Normal, vec![]),
+            3,
+            MatteChannel::Alpha,
+            false,
+        ),
+        matte,
+        parent,
+    ]);
+    if fixture_gpu_or_skip().is_some() {
+        compare(
+            "carried matte",
+            &project,
+            2,
+            &[0, 2, 5, 8],
+            &Arc::new(LutLibrary::default()),
+        );
+    }
+}
+
+#[test]
+fn a_replacement_for_the_staging_directory_is_never_published() {
+    let directory = TempDirectory::new("transparent-publish");
+    let folder = directory.path("card");
+    let staging = Staging::create(&folder, 1).unwrap();
+    staging.write(0, b"original").unwrap();
+    let hidden = staging.path.clone();
+    let moved = directory.path("moved");
+    fs::rename(&hidden, &moved).unwrap();
+    fs::create_dir(&hidden).unwrap();
+    let mine = hidden.join("card_00001.png");
+    fs::write(&mine, b"replacement").unwrap();
+    let project = document(vec![solid(1, GREY, BlendMode::Normal, vec![])]);
+    assert!(staging.publish(&folder, &project).is_err());
+    assert!(!folder.exists());
+    assert_eq!(fs::read(&mine).unwrap(), b"replacement");
+    assert!(entries(&moved).is_empty());
+}
+
 #[test]
 fn a_title_keeps_its_parents_motion_without_their_pictures() {
     use kinewright_core::ParentLink;
@@ -924,21 +999,7 @@ fn a_title_keeps_its_parents_motion_without_their_pictures() {
             ..ParentLink::default()
         }))
     };
-    let mut slide = effect(1, "transform", &[("x_percent", 0)]);
-    let key = |at, value| Keyframe {
-        at: TimeCode(at),
-        value,
-        interpolation: KeyframeInterpolation::Linear,
-        tangent_in: 0,
-        tangent_out: 0,
-    };
-    slide.keyframes.insert(
-        "x_percent".to_owned(),
-        AutomationCurve {
-            keyframes: vec![key(0, -12), key(8, 12)],
-            motion: None,
-        },
-    );
+    let slide = parent_slide(8);
     let root = solid(2, BLUE, BlendMode::Normal, vec![slide, opacity(2, 0)]);
     let mut parent = solid(
         3,

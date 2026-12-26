@@ -124,8 +124,8 @@ struct Staging {
     path: PathBuf,
     /// The folder that was made, whatever its path leads to later.
     directory: OwnedFd,
-    /// Frame number and inode recorded after an exclusive create.
-    created: Mutex<Vec<(u64, u64)>>,
+    /// Frame number, device and inode recorded after an exclusive create.
+    created: Mutex<Vec<(u64, u64, u64)>>,
     name: String,
     frames: u64,
     published: bool,
@@ -172,11 +172,11 @@ impl Staging {
         let mode = Mode::from_raw_mode(0o666);
         let file = rustix::fs::openat(&self.directory, self.file_name(index), new, mode)
             .map_err(backend)?;
-        let inode = rustix::fs::fstat(&file).map_err(backend)?.st_ino;
+        let identity = rustix::fs::fstat(&file).map_err(backend)?;
         self.created
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push((index, inode));
+            .push((index, identity.st_dev, identity.st_ino));
         fs::File::from(file).write_all(bytes).map_err(backend)
     }
 
@@ -187,13 +187,18 @@ impl Staging {
         )
     }
 
-    /// Give the folder its name. A folder that has files in it stays as it is.
-    fn publish(mut self, folder: &Path, project: &Document) -> Result<(), MediaError> {
+    fn check_location(&self) -> Result<(), MediaError> {
         if !self.still_at_path() {
             return Err(MediaError::Backend(
                 "The temporary export folder moved.".to_owned(),
             ));
         }
+        Ok(())
+    }
+
+    /// Give the folder its name. A folder that has files in it stays as it is.
+    fn publish(mut self, folder: &Path, project: &Document) -> Result<(), MediaError> {
+        self.check_location()?;
         match fs::rename(&self.path, folder) {
             Ok(()) => {
                 self.published = true;
@@ -218,10 +223,10 @@ impl Drop for Staging {
                 .get_mut()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        for (index, inode) in created {
+        for (index, device, inode) in created {
             let name = self.file_name(index);
             if rustix::fs::statat(&self.directory, &name, AtFlags::SYMLINK_NOFOLLOW)
-                .is_ok_and(|found| found.st_ino == inode)
+                .is_ok_and(|found| found.st_dev == device && found.st_ino == inode)
             {
                 let _ = rustix::fs::unlinkat(&self.directory, &name, AtFlags::empty());
             }
@@ -301,7 +306,7 @@ impl Job<'_> {
 
     fn write(&self, index: u64, frame: Option<LinearRgbaImage>) -> Result<Written, MediaError> {
         let encoded = file::encode(frame, self.size)?;
-        if self.cancellation.is_cancelled() {
+        if self.stopped() {
             return Err(MediaError::Cancelled);
         }
         self.check_space()?;
@@ -378,6 +383,7 @@ fn export_frames(
     send_progress(progress, 0, frames);
     let mut written = write_frames(&job, clip, progress, pace, render)?;
     written.sort_unstable_by_key(|frame| frame.index);
+    staging.check_location()?;
     let report = check_files(&staging, clip, &written, cancellation)?;
     if cancellation.is_cancelled() {
         return Err(MediaError::Cancelled);
@@ -408,10 +414,12 @@ fn write_frames(
                         return;
                     }
                     let result = job.write(index, frame);
-                    if result.is_err() {
-                        job.failed.store(true, Ordering::Release);
-                    }
+                    let failed = result.is_err();
                     let _ = done_tx.send(result);
+                    if failed {
+                        job.failed.store(true, Ordering::Release);
+                        return;
+                    }
                 }
             });
         }
