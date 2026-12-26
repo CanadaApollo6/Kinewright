@@ -1,4 +1,5 @@
 mod spectrum;
+mod voice;
 
 use std::{
     sync::Arc,
