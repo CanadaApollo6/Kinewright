@@ -165,6 +165,7 @@ async fn mcp_measures_delivery_white_without_publishing_programme_or_decoded_evi
     assert_eq!(body["full_resolution"], true);
     assert_eq!(body["stage"], WORKING_PROOF_STAGE);
     let sdr = &body["report"];
+    eprintln!("SDR from HDR at frame 3: {}", sdr["light_estimate"]);
     assert_eq!(sdr["project_frame"], 3);
     assert_eq!(sdr["target"]["lane"], "sdr_from_hdr");
     assert_eq!(sdr["target"]["target_peak_nits"], 100);
@@ -191,8 +192,27 @@ async fn mcp_measures_delivery_white_without_publishing_programme_or_decoded_evi
     assert_eq!(ten["report"]["predicted_ycbcr"]["bit_depth"], 10);
     assert!(ten["report"]["tags"].is_null());
     assert_eq!(ten["report"]["light_estimate"], sdr["light_estimate"]);
-    let hlg = call(&client, json!({"frame":3,"delivery_lane":"youtube_hlg","expected_revision":body["timeline_revision"]})).await;
+    let hlg = call(
+        &client,
+        json!({
+            "frame": 3,
+            "delivery_lane": "youtube_hlg",
+            "expected_revision": body["timeline_revision"],
+        }),
+    )
+    .await;
     assert_eq!(hlg["timeline_revision"], body["timeline_revision"]);
+    assert_hlg_report(&hlg);
+    let Event::QueryResult(QueryResult::Document(after)) =
+        core.request(Command::Query(Query::Document)).unwrap()
+    else {
+        panic!("missing snapshot")
+    };
+    assert_eq!(*after, doc);
+    client.cancel().await.unwrap();
+}
+
+fn assert_hlg_report(hlg: &Value) {
     let report = &hlg["report"];
     assert_eq!(report["raster"], json!([64, 36]));
     assert_eq!(report["target"]["lane"], "youtube_hlg");
@@ -208,6 +228,7 @@ async fn mcp_measures_delivery_white_without_publishing_programme_or_decoded_evi
     assert_eq!(report["tags"]["tag_source"], "materialised_export_settings");
     assert_eq!(report["tags"]["expected"]["transfer"], "arib_std_b67");
     let signal = &report["predicted_ycbcr"];
+    eprintln!("HLG at frame 3: {} {signal}", report["light_estimate"]);
     assert_eq!(signal["source"], "predicted");
     assert_eq!(signal["bit_depth"], 10);
     assert!(
@@ -226,6 +247,7 @@ async fn mcp_measures_delivery_white_without_publishing_programme_or_decoded_evi
     for field in ["max_rgb_nits", "mean_max_rgb_nits", "mean_luminance_nits"] {
         close(&light[field], 203.);
     }
+    let encoded = hlg.to_string();
     for key in [
         "programme_light",
         "max_cll_nits",
@@ -233,15 +255,8 @@ async fn mcp_measures_delivery_white_without_publishing_programme_or_decoded_evi
         "decoded_native_planes",
         "technical_pass",
     ] {
-        assert!(!hlg.to_string().contains(key));
+        assert!(!encoded.contains(key));
     }
-    let Event::QueryResult(QueryResult::Document(after)) =
-        core.request(Command::Query(Query::Document)).unwrap()
-    else {
-        panic!("missing snapshot")
-    };
-    assert_eq!(*after, doc);
-    client.cancel().await.unwrap();
 }
 
 #[test]
@@ -277,7 +292,7 @@ fn graded_matte_intersects_the_roi_and_skin_is_withheld() {
         .collect(),
         keyframes: std::collections::BTreeMap::new(),
     });
-    let graded = Arc::new(graded);
+    let mut graded = Arc::new(graded);
     let args = json!({"timecode":2,"delivery_lane":"youtube_hlg","checks":["skin"],
         "roi":NormalizedRoi::new(0,0,5000,10000),"matte_region":{"clip_id":1,"effect_id":7}});
     let body = inspect(&graded, &media, args.clone()).unwrap();
@@ -291,6 +306,16 @@ fn graded_matte_intersects_the_roi_and_skin_is_withheld() {
     close(&report["light_estimate"]["mean_max_rgb_nits"], 466.37);
     assert_eq!(report["skin_withheld_reason"], "skin_sdr_only");
     assert!(report["skin"].is_null());
+    eprintln!("HLG graded region: {}", report["light_estimate"]);
+    Arc::make_mut(&mut graded).tracks[0].clips[0].effects[0]
+        .parameters
+        .insert("exposure_milli_stops".into(), ParamValue::Integer(2000));
+    let clipped = inspect(&graded, &media, json!({"frame":2})).unwrap();
+    assert_eq!(clipped["report"]["eetf_clipped_pixels"], 32 * 18);
+    assert_eq!(
+        clipped["report"]["predicted_ycbcr"]["luma"]["maximum_code_hundredths"],
+        23500
+    );
     let mut disjoint = args;
     disjoint["roi"] = json!(NormalizedRoi::new(0, 0, 2500, 10000));
     assert_eq!(

@@ -1672,7 +1672,7 @@ impl KinewrightMcp {
         }
     }
 
-    /// CC6 §7: measure the working stage and publish evidence, nothing else.
+    /// Measure a single working frame for SDR or HDR delivery.
     ///
     /// The revision is read once and republished; nothing on this path can
     /// advance it, and the response says so at the top level.
@@ -1681,7 +1681,14 @@ impl KinewrightMcp {
         match get_color_qc(&document, revision, self.analysis.as_ref(), args) {
             Ok(value) => Ok(success_structured(
                 format!(
-                    "evidence-only CC6 colour QC at timeline revision {revision}, stage={}, project frame {}; no operation was applied",
+                    "evidence-only {} colour QC at timeline revision {revision}, stage={}, project frame {}; no operation was applied",
+                    if document.color_context.management.working_reference.space
+                        == kinewright_core::WorkingSpace::Hdr2020
+                    {
+                        "HDR frame"
+                    } else {
+                        "CC6"
+                    },
                     value["stage"]
                         .as_str()
                         .unwrap_or(kinewright_core::WORKING_PROOF_STAGE),
