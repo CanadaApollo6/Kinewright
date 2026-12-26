@@ -109,7 +109,7 @@ pub(crate) fn read_positioned_stereo(
 enum BlockEnd {
     Filled,
     Eof(u64),
-    Rewind,
+    RetryAt(u64),
 }
 
 fn read_block(
@@ -119,19 +119,20 @@ fn read_block(
     mut options: ReadOptions<'_>,
 ) -> Result<Option<u64>, MediaError> {
     let mut from = range.start;
+    let mut origin = None;
     loop {
         let mut decoder = AudioDecoder::open_with(path, AUDIO_RATE, 2, from..range.end, &options)?;
         kinewright_media_input::packet_samples::read_only(&mut decoder.input, decoder.stream.index);
-        match decoder.read_positioned(range.clone(), output)? {
+        let target = *origin.get_or_insert(decoder.target_sample);
+        match decoder.read_positioned(range.clone(), output, target)? {
             BlockEnd::Filled => return Ok(None),
             BlockEnd::Eof(end) => return Ok(Some(end)),
-            // A packet count disagreed with the decoded frame sizes.
-            BlockEnd::Rewind if from != 0 => {
+            BlockEnd::RetryAt(earlier) if earlier < from => {
                 output.fill(0.0);
-                from = 0;
-                options.run_origin = Some(0);
+                from = earlier;
+                options.run_origin = Some(earlier);
             }
-            BlockEnd::Rewind => return Err(uncertain()),
+            BlockEnd::RetryAt(_) => return Err(uncertain()),
         }
     }
 }
@@ -141,6 +142,7 @@ impl AudioDecoder {
         &mut self,
         range: Range<u64>,
         output: &mut [f32],
+        target: u64,
     ) -> Result<BlockEnd, MediaError> {
         let offset = self.edit_offset.expect("positioned read");
         let range = i64::try_from(range.start).map_err(backend)?
@@ -172,23 +174,7 @@ impl AudioDecoder {
                 self.send_next_packet()?;
                 continue;
             };
-            let rate = decoded.rate();
-            if rate == 0
-                || rate != self.stream.rate
-                || decoded.is_corrupt()
-                || decoded.has_decode_errors()
-            {
-                return Err(uncertain());
-            }
-            let pts = decoded.timestamp().ok_or_else(uncertain)?;
-            let stamp = nearest_sample(
-                pts.checked_sub(self.stream.start).ok_or_else(uncertain)?,
-                self.stream.time_base,
-                rate,
-            );
-            if stamp == i64::MAX {
-                return Err(uncertain());
-            }
+            let stamp = self.edit_timestamp(&decoded)?;
             let size = i64::try_from(decoded.samples()).map_err(backend)?;
             // The index has already followed drift from the first packet.
             // Use every resulting position so a seek never resets that prediction.
@@ -204,16 +190,30 @@ impl AudioDecoder {
             let first = end.checked_sub(size).ok_or_else(uncertain)?;
             if previous_end != Some(first) {
                 if previous_end.is_some_and(|previous| first < previous || first != stamp) {
-                    return Ok(BlockEnd::Rewind);
+                    // The packet lengths disagree with the decoded frames.
+                    return Ok(BlockEnd::RetryAt(0));
                 }
                 self.finish_run(&mut window)?;
-                window.run_start = nearest_sample(
-                    first,
-                    ffmpeg::Rational(1, i32::try_from(rate).map_err(backend)?),
-                    AUDIO_RATE,
-                )
-                .checked_add(offset)
-                .ok_or_else(uncertain)?;
+                let base = ffmpeg::Rational(1, i32::try_from(decoded.rate()).map_err(backend)?);
+                window.run_start = nearest_sample(first, base, AUDIO_RATE)
+                    .checked_add(offset)
+                    .ok_or_else(uncertain)?;
+                if previous_end.is_none()
+                    && first > stamp
+                    && matches!(self.begun, Begun::Sought(Some(_)))
+                {
+                    // A slow timestamp clock can consume all the preroll.
+                    // Correct once against the fixed decoder origin.
+                    let delay = nearest_sample(first.saturating_sub(stamp), base, AUDIO_RATE);
+                    if self.target_sample == target
+                        && delay.unsigned_abs() > super::preroll_samples(AUDIO_RATE) / 2
+                    {
+                        return Ok(BlockEnd::RetryAt(target.saturating_sub_signed(delay)));
+                    }
+                    if window.run_start > i64::try_from(target).map_err(backend)? {
+                        return Ok(BlockEnd::RetryAt(0));
+                    }
+                }
                 if self.resampler.is_none()
                     && unindexed_seek
                     && window.run_start > window.range.start
@@ -233,6 +233,27 @@ impl AudioDecoder {
                 return Ok(BlockEnd::Filled);
             }
         }
+    }
+
+    fn edit_timestamp(&self, decoded: &ffmpeg::frame::Audio) -> Result<i64, MediaError> {
+        let rate = decoded.rate();
+        if rate == 0
+            || rate != self.stream.rate
+            || decoded.is_corrupt()
+            || decoded.has_decode_errors()
+        {
+            return Err(uncertain());
+        }
+        let pts = decoded.timestamp().ok_or_else(uncertain)?;
+        let stamp = nearest_sample(
+            pts.checked_sub(self.stream.start).ok_or_else(uncertain)?,
+            self.stream.time_base,
+            rate,
+        );
+        if stamp == i64::MAX {
+            return Err(uncertain());
+        }
+        Ok(stamp)
     }
 
     fn finish_run(&mut self, window: &mut Window<'_>) -> Result<(), MediaError> {
