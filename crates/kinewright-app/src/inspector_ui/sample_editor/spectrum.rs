@@ -125,8 +125,14 @@ impl Section {
                 }
             }
         });
-        if !self.open || unavailable {
+        if !self.open {
             self.editor = None;
+        } else if unavailable {
+            if let Some(editor) = &mut self.editor
+                && !matches!(editor.analysis, Analysis::Failed(_))
+            {
+                editor.analysis = Analysis::Idle;
+            }
         } else {
             let cursor = panel.source_position(audio);
             let editor = self
