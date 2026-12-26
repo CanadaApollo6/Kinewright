@@ -579,3 +579,20 @@ fn measured_light_requires_the_original_white_peak_and_working_space() {
         );
     }
 }
+
+#[test]
+fn a_flat_field_can_be_compared_after_accumulating_many_frames() {
+    let req = request();
+    let flat = proof(257, &vec![[0.33, 0.37, 0.23, 1.0]; 257 * 7]);
+    let mut accumulator = Accumulator::new(&req).unwrap();
+    for frame in 0..24 {
+        accumulator.push(frame, &flat, None).unwrap();
+    }
+    let evidence = accumulator.finish().unwrap();
+    let stats = &evidence.statistics;
+    for channel in [stats.red, stats.green, stats.blue, stats.luma] {
+        assert_eq!(channel.min_nits.to_bits(), channel.max_nits.to_bits());
+        assert_eq!(channel.min_nits.to_bits(), channel.mean_nits.to_bits());
+    }
+    scope_comparable(&evidence, &evidence).unwrap();
+}

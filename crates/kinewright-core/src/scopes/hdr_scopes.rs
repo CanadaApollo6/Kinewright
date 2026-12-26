@@ -123,6 +123,29 @@ impl Error {
     }
 }
 
+// A project may omit defaults. A measurement has to identify the reference
+// it actually used, even if that reference happened to be the default.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct MeasuredReference {
+    space: WorkingSpace,
+    reference_white_nits: u32,
+    peak_nits: u32,
+}
+
+fn read_reference<'de, D: serde::Deserializer<'de>>(data: D) -> Result<WorkingReference, D::Error> {
+    let MeasuredReference {
+        space,
+        reference_white_nits,
+        peak_nits,
+    } = MeasuredReference::deserialize(data)?;
+    Ok(WorkingReference {
+        space,
+        reference_white_nits,
+        peak_nits,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Metadata {
@@ -130,6 +153,8 @@ pub struct Metadata {
     pub stage: String,
     #[schemars(extend("const" = UNITS))]
     pub units: String,
+    #[serde(deserialize_with = "read_reference")]
+    #[schemars(with = "MeasuredReference")]
     pub working_reference: WorkingReference,
     pub rendering_version: u16,
     pub gamma_rule_version: u16,
@@ -222,7 +247,8 @@ impl Channel {
     fn statistics(&self, mean_nits: f64) -> ChannelStatistics {
         ChannelStatistics {
             min_nits: self.min,
-            mean_nits,
+            // Summing identical samples can round beyond that same value.
+            mean_nits: mean_nits.clamp(self.min, self.max),
             max_nits: self.max,
             negative_count: self.negative_count,
         }

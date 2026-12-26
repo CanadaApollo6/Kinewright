@@ -165,7 +165,8 @@ fn validate(e: &Evidence) -> Result<(), Error> {
             [min_nits, mean_nits, max_nits]
                 .iter()
                 .all(|v| v.is_finite() && v.abs() <= f64::from(f32::MAX))
-                && min_nits <= max_nits
+                && min_nits <= mean_nits
+                && mean_nits <= max_nits
                 && negative_count <= visible,
             name,
         )?;
