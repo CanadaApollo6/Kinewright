@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use eframe::egui;
 use kinewright_core::{
-    Clip, Effect, EffectId, EffectUniform, IncidentObservation, IncidentSubject, LabelIncident,
-    MatteParams, MatteWindowParams, MediaKind, Operation, ThreePointMode, TimeCode,
+    Clip, DeliveryLane, Effect, EffectId, EffectUniform, IncidentObservation, IncidentSubject,
+    LabelIncident, MatteParams, MatteWindowParams, MediaKind, Operation, ThreePointMode, TimeCode,
     TimelineRevision, TrackId, TrackKind, mask_window_reach,
 };
 
@@ -438,6 +438,7 @@ pub(crate) fn mask_panel_observation(
 }
 
 struct QcMaskRequest {
+    hdr_lane: Option<DeliveryLane>,
     generation: u64,
     key: QcMaskKey,
     source: Arc<dyn ColorQcSource>,
@@ -501,7 +502,7 @@ impl Drop for QcMaskCompletion {
 /// so a `NotImplemented` backend is asked once rather than every repaint.
 pub(crate) struct QcMaskState {
     view: QcMaskView,
-    source: Option<ProofSource>,
+    source: Option<(ProofSource, Option<DeliveryLane>)>,
     mask: Option<(QcMaskKey, kinewright_core::RgbaImage)>,
     texture: Option<(QcMaskKey, egui::TextureHandle)>,
     error: Option<WorkerError>,
@@ -697,6 +698,7 @@ impl QcMaskState {
         self.last_key = Some(key);
         self.error = None;
         let request = QcMaskRequest {
+            hdr_lane: self.source.as_ref().and_then(|(_, lane)| *lane),
             generation,
             key,
             source,
@@ -724,6 +726,7 @@ impl QcMaskState {
         use std::sync::atomic::AtomicBool;
 
         let QcMaskRequest {
+            hdr_lane,
             generation,
             key,
             source,
@@ -747,12 +750,15 @@ impl QcMaskState {
                     completion.delivered = true;
                     return;
                 }
-                completion.deliver(
-                    cache
-                        .proof(source.as_ref(), document, key.proof_key())
-                        .map(|proof| qc_mask_image(&proof.image))
-                        .map_err(WorkerError::from),
-                );
+                let mask = cache
+                    .proof(source.as_ref(), Arc::clone(&document), key.proof_key())
+                    .map_err(WorkerError::from)
+                    .and_then(|proof| match hdr_lane {
+                        Some(lane) => hdr_mask::image(&proof, &document, lane)
+                            .map_err(|error| WorkerError::Untyped(error.to_string())),
+                        None => Ok(qc_mask_image(&proof.image)),
+                    });
+                completion.deliver(mask);
             });
         let Ok(handle) = spawn_result else {
             self.pending = None;
@@ -1210,6 +1216,17 @@ impl KinewrightApp {
         self.submit_inspector_edits(pending);
     }
 
+    fn mask_hdr_lane(&self) -> Option<DeliveryLane> {
+        let reference = self
+            .focused()
+            .view()
+            .color_context
+            .management
+            .working_reference;
+        (reference.space == kinewright_core::WorkingSpace::Hdr2020)
+            .then(|| self.color_qc.hdr_settings().0)
+    }
+
     fn observe_mask_source(&mut self) -> bool {
         if !self.qc_mask.is_on() {
             return false;
@@ -1219,6 +1236,7 @@ impl KinewrightApp {
             self.qc_mask.invalidate();
             return true;
         }
+        let source = (source, self.mask_hdr_lane());
         if self
             .qc_mask
             .source
@@ -1237,15 +1255,17 @@ impl KinewrightApp {
         let mut on = self.qc_mask.is_on();
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("QC MASK").font(theme::semibold(type_size::CAPTION)));
-            if ui
-                .checkbox(&mut on, "Clipping")
-                .on_hover_text(
+            let toggle = ui.checkbox(&mut on, "Clipping");
+            let toggle = if self.mask_hdr_lane().is_none() {
+                toggle.on_hover_text(
                     "Replace the picture with the delivery clipping mask measured at \
                      working_linear_post_composite (CC6 §8.2). Evidence only: nothing about \
                      the grade or the export changes.",
                 )
-                .changed()
-            {
+            } else {
+                toggle
+            };
+            if toggle.changed() {
                 self.qc_mask.set_view(if on {
                     QcMaskView::Clipping
                 } else {
@@ -1287,10 +1307,14 @@ impl KinewrightApp {
             }
         });
         if self.qc_mask.is_on() {
-            ui.add(
-                egui::Label::new(egui::RichText::new(QC_MASK_LEGEND).color(color::TEXT_MUTED))
-                    .wrap(),
-            );
+            let legend = match self.mask_hdr_lane() {
+                Some(DeliveryLane::YoutubeHlg) => {
+                    "Blue · Outside Rec.2020     Red · HLG EETF clips"
+                }
+                Some(_) => "Blue · Outside Rec.2020     Red · SDR EETF clips",
+                None => QC_MASK_LEGEND,
+            };
+            ui.add(egui::Label::new(egui::RichText::new(legend).color(color::TEXT_MUTED)).wrap());
         }
     }
 
@@ -3534,5 +3558,6 @@ mod mask_handles_tests;
 mod pick;
 
 pub(crate) mod hdr;
+mod hdr_mask;
 #[cfg(test)]
 mod hdr_tests;
