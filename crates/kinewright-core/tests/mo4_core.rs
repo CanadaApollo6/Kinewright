@@ -2025,3 +2025,80 @@ fn overwriting_two_identical_freezes_keeps_the_second_tail_in_time_with_its_pare
     );
     assert_eq!(slipped_layers(&before, &after), [tail]);
 }
+
+#[test]
+fn speed_prefix_exact_clock_keeps_the_unseen_end_of_linked_sound() {
+    let mut doc = project();
+    doc.media_pool[0].fps = doc.fps;
+    doc.media_pool[1].fps = Rational::new(50, 1).unwrap();
+    let picture = place(&mut doc, V1, 1, 0, 3);
+    let sound = place(&mut doc, A1, 2, 0, 5);
+    let mut master = line(&[(-1, -1000), (6, 6000)], 6);
+    master.fractions = Some(Box::new(TimeRemapFractions {
+        divisor: 50,
+        remainders: vec![1, 1],
+    }));
+    ramp(&mut doc, picture, &master);
+    apply(
+        &mut doc,
+        &Operation::LinkClips {
+            clips: vec![picture, sound],
+        },
+    );
+    let before = shown(&doc);
+    for point in [2, 4] {
+        edit_speed_line(&mut doc, |line| {
+            line.add_point(TimeCode(point)).unwrap();
+        });
+        assert_eq!(shown(&doc), before);
+        assert_eq!(
+            doc.clip(sound).unwrap().source_range,
+            TimeCode(0)..TimeCode(10)
+        );
+    }
+}
+
+#[test]
+fn speed_prefix_equal_fractional_origins_cancel_before_storing_sound_positions() {
+    let mut doc = project();
+    doc.media_pool[0].fps = doc.fps;
+    doc.media_pool[1].fps = doc.fps;
+    let picture = place(&mut doc, V1, 1, 0, 5);
+    let sound = place(&mut doc, A1, 2, 1, 5);
+    for (clip, start, len) in [(picture, 0, 5), (sound, -1, 4)] {
+        let mut remap = line(&[(start, 0), (start + 4, 2002)], len);
+        remap.fractions = Some(Box::new(TimeRemapFractions {
+            divisor: u64::MAX,
+            remainders: vec![1; 2],
+        }));
+        ramp(&mut doc, clip, &remap);
+    }
+    apply(
+        &mut doc,
+        &Operation::LinkClips {
+            clips: vec![picture, sound],
+        },
+    );
+    let before = shown(&doc);
+    edit_speed_line(&mut doc, |line| {
+        line.add_point(TimeCode(2)).unwrap();
+    });
+    assert_eq!(shown(&doc), before);
+    let curve = doc.clip(sound).unwrap().time_remap.as_ref().unwrap();
+    assert_eq!(
+        curve
+            .curve
+            .keyframes
+            .iter()
+            .map(|key| (key.at.0, key.value))
+            .collect::<Vec<_>>(),
+        [(-1, 0), (1, 1001), (3, 2002)]
+    );
+    assert_eq!(
+        curve.fractions.as_deref(),
+        Some(&TimeRemapFractions {
+            divisor: u64::MAX,
+            remainders: vec![1; 3]
+        })
+    );
+}
