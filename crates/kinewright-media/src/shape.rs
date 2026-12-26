@@ -157,18 +157,18 @@ fn share(basis_points: i64) -> f64 {
 /// two rows, each with its shift. Any turn, stretch or slant will do.
 struct Inverse([[f64; 3]; 2]);
 
-/// On each axis where the shape exceeds the picture, the fraction beyond
-/// the edge visible in the frame or its halo. A blur can sample past that.
+/// How far beyond the picture the frame or its halo can see, as a fraction
+/// of each side. Even at zero overhang, blur samples beyond the picture.
+/// A Reframe crop gives the shape a fixed boundary instead.
 pub(crate) fn overhang(
     kind: ShapeKind,
     effects: &[Effect],
     layer: &LayerParams,
     frame: (u32, u32),
     halo: [u32; 4],
-) -> [Option<f64>; 2] {
+) -> Option<[f64; 2]> {
     if layer.reframe(frame).is_some() {
-        // Blur sees the cropped layer edge, just as it would on a title.
-        return [None; 2];
+        return None;
     }
     let drawn = ShapeLook::of(effects).size_in(kind, frame);
     let size = [frame.0, frame.1].map(f64::from);
@@ -182,10 +182,7 @@ pub(crate) fn overhang(
             }
         }
     }
-    [0, 1].map(|axis| {
-        (drawn[axis] > size[axis])
-            .then(|| (far[axis].min(drawn[axis] * 0.5) / size[axis] - 0.5).max(0.0))
-    })
+    Some([0, 1].map(|axis| (far[axis].min(drawn[axis] * 0.5) / size[axis] - 0.5).max(0.0)))
 }
 
 impl Inverse {

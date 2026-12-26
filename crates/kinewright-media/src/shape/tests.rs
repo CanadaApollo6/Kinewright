@@ -564,8 +564,7 @@ fn a_carried_shape_draws_where_its_handles_are() {
     }
 }
 
-/// Thin padding and wide padding describe exactly the same shape. Only the
-/// treatment of the distant canvas edge changes between these two blurs.
+/// Repeating or fading the distant canvas edge leaves the same ellipse.
 #[test]
 fn room_for_faded_edges_preserves_the_shape_inside_the_picture() {
     let Some(mut r) = renderer() else {

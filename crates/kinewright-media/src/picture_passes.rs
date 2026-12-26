@@ -796,7 +796,7 @@ impl Stages<'_, '_, '_> {
             let extra = crate::shape::overhang(kind, layer.effects, whole, self.raster, halo);
             (self.raster, extra)
         } else {
-            ((layer.frame.width(), layer.frame.height()), [None; 2])
+            ((layer.frame.width(), layer.frame.height()), None)
         };
         let shape = if whole.reframe_aspect > 0.0 {
             f64::from(whole.reframe_aspect)
@@ -804,15 +804,24 @@ impl Stages<'_, '_, '_> {
             ratio(source)
         };
         let size = self.picture_size(source, whole, blur, shape, overhang);
-        let reach = deviations(blur, size, shape).map(reach);
-        let [x, y] = [0, 1].map(|axis| {
-            if let Some(extra) = overhang[axis].or(blur.fades.then_some(0.0)) {
-                let length = [size.0, size.1][axis];
-                self.margin(extra * f64::from(length) + reach[axis], length)
+        let [x, y] = if let Some(extra) = overhang.or(blur.fades.then_some([0.0; 2])) {
+            let reach = deviations(blur, size, shape).map(reach);
+            // Moving a shape samples neighbouring texels even on an unblurred axis.
+            let border = if overhang.is_some() && !whole.sits_still() {
+                1.0
             } else {
-                0
-            }
-        });
+                0.0
+            };
+            [0, 1].map(|axis| {
+                let length = [size.0, size.1][axis];
+                self.margin(
+                    extra[axis] * f64::from(length) + reach[axis].max(border),
+                    length,
+                )
+            })
+        } else {
+            [0; 2]
+        };
         let canvas = self.canvas(Place::Picture, size, [x, x, y, y]);
         self.draw_source(layer, &canvas, &whole.picture_only(blur.fades), false)?;
         let part = canvas.part(whole.crop_insets());
@@ -829,7 +838,7 @@ impl Stages<'_, '_, '_> {
         whole: &LayerParams,
         blur: &Blur,
         shape: f64,
-        overhang: [Option<f64>; 2],
+        overhang: Option<[f64; 2]>,
     ) -> (u32, u32) {
         let scale = whole.picture_scale(self.raster);
         // Converting a parent's rotation to GPU floats can turn a unit
@@ -846,11 +855,12 @@ impl Stages<'_, '_, '_> {
         let limit = self.largest_side();
         // Fit the picture and its visible margins together. Clamping only
         // the margins would cut a large shape short.
-        let room = blur.fades && !whole.sits_still();
+        let room = (blur.fades || overhang.is_some()) && !whole.sits_still();
+        let extra = overhang.unwrap_or_default();
         let deviations = deviations(blur, (1, 1), shape);
         let side = |frame: u32, source: u32, axis: usize| {
-            let reaches = 1.0 + 2.0 * overhang[axis].unwrap_or_default() + 8.0 * deviations[axis];
-            let most = if room || (overhang[axis].is_some() && reaches > 1.0) {
+            let reaches = 1.0 + 2.0 * extra[axis] + 8.0 * deviations[axis];
+            let most = if room || (overhang.is_some() && reaches > 1.0) {
                 (f64::from(limit - 2 * MARGIN_STEP - 4) / reaches) as u32
             } else {
                 limit
