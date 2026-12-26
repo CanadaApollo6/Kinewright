@@ -77,7 +77,26 @@ fn with_verified_recording<T>(
         return Err(changed());
     }
     let pinned = format!("/proc/self/fd/{}", file.as_raw_fd());
-    let result = render(Path::new(&pinned))?;
+    let result = render(Path::new(&pinned)).map_err(|mut error| {
+        // Keep the incident type and name the file an editor can actually relink.
+        let restore = |text: &mut String| {
+            *text = text.replace(&pinned, &path.to_string_lossy());
+        };
+        match &mut error {
+            MediaError::SourceColorForAsset(refusal) => path.clone_into(&mut refusal.path),
+            MediaError::UnsupportedDecoderFormat {
+                path: source,
+                reason,
+                ..
+            } => {
+                *source = path.into();
+                restore(reason);
+            }
+            MediaError::Backend(message) => restore(message),
+            _ => {}
+        }
+        error
+    })?;
     let (current, _) = open_regular_file(path)?;
     if FileStamp::read(&file).map_err(backend)? != stamp
         || FileStamp::read(&current).map_err(backend)? != stamp
