@@ -434,14 +434,15 @@ impl KinewrightApp {
         if response.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         }
-        let release = primary_release(ui);
+        let held = self
+            .focused()
+            .shapes
+            .drawing
+            .as_ref()
+            .is_some_and(|drawing| drawing.press.is_some());
+        let release = primary_release(ui, response, held);
         let start = match release {
-            Some(end) => end.from.filter(|&from| {
-                [from, end.to].into_iter().all(|pos| {
-                    response.interact_rect.contains(pos)
-                        && ui.ctx().layer_id_at(pos) == Some(response.layer_id)
-                })
-            }),
+            Some(end) => end.from,
             None => pressed_at(ui, response),
         };
         if let Some(from) = start {
@@ -487,12 +488,13 @@ struct Release {
 }
 
 /// The pointer and Shift may have changed again by the end of the frame.
-fn primary_release(ui: &egui::Ui) -> Option<Release> {
-    ui.input(|input| {
+fn primary_release(ui: &egui::Ui, response: &egui::Response, held: bool) -> Option<Release> {
+    let events = ui.input(|input| {
         if !input.pointer.primary_released() {
-            return None;
+            return Vec::new();
         }
         let mut from = None;
+        let mut releases = Vec::new();
         for event in &input.events {
             if let egui::Event::PointerButton {
                 button: egui::PointerButton::Primary,
@@ -504,15 +506,22 @@ fn primary_release(ui: &egui::Ui) -> Option<Release> {
                 if *pressed {
                     from = Some(*pos);
                 } else {
-                    return Some(Release {
-                        from,
+                    releases.push(Release {
+                        from: from.take(),
                         to: *pos,
                         shift: modifiers.shift,
                     });
                 }
             }
         }
-        None
+        releases
+    });
+    let on_picture = |pos| {
+        response.interact_rect.contains(pos) && ui.ctx().layer_id_at(pos) == Some(response.layer_id)
+    };
+    events.into_iter().find(|end| {
+        end.from
+            .map_or(held, |from| on_picture(from) && on_picture(end.to))
     })
 }
 

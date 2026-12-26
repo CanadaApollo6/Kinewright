@@ -262,29 +262,52 @@ impl ColorKeys<'_> {
                     at: key.at,
                 }));
             } else if let Some((at, easing)) = action.edited {
-                let next = std::array::from_fn(|channel| {
-                    let curve = &curves[channel];
-                    let held = curve.keyframes[index];
-                    let action = KeyframeRowAction {
-                        edited: Some(Keyframe {
-                            at,
-                            interpolation: easing.unwrap_or(held.interpolation),
-                            ..held
-                        }),
-                        ..KeyframeRowAction::default()
-                    };
-                    let edited = apply_keyframe_row_action(
-                        curve,
-                        index,
-                        &action,
-                        0..=255,
-                        -MAX_KEY_FRAME_OFFSET,
-                    )
-                    .and_then(super::CurveWrite::into_curve)
-                    .unwrap_or_else(|| curve.clone());
-                    self.edited_segment(self.names[channel], key.at, edited)
-                });
-                let (operations, unchanged) = self.stored(next);
+                let (operations, unchanged) = if at == key.at && easing.is_none() {
+                    // A typed return can cancel a queued edit. Replay only
+                    // stored keys, never the interpolated rows on display.
+                    let clip = self.clip.id;
+                    let effect = self.effect.id;
+                    let operations = self
+                        .names
+                        .map(|name| match self.effect.keyframes.get(name) {
+                            Some(curve) => Operation::SetEffectKeyframes {
+                                clip,
+                                effect,
+                                name: name.to_owned(),
+                                curve: curve.clone(),
+                            },
+                            None => Operation::ClearEffectKeyframes {
+                                clip,
+                                effect,
+                                name: name.to_owned(),
+                            },
+                        });
+                    (Vec::from(operations), true)
+                } else {
+                    let next = std::array::from_fn(|channel| {
+                        let curve = &curves[channel];
+                        let held = curve.keyframes[index];
+                        let action = KeyframeRowAction {
+                            edited: Some(Keyframe {
+                                at,
+                                interpolation: easing.unwrap_or(held.interpolation),
+                                ..held
+                            }),
+                            ..KeyframeRowAction::default()
+                        };
+                        let edited = apply_keyframe_row_action(
+                            curve,
+                            index,
+                            &action,
+                            0..=255,
+                            -MAX_KEY_FRAME_OFFSET,
+                        )
+                        .and_then(super::CurveWrite::into_curve)
+                        .unwrap_or_else(|| curve.clone());
+                        self.edited_segment(self.names[channel], key.at, edited)
+                    });
+                    self.stored(next)
+                };
                 if action.live {
                     let key = motion_coalesce_key(self.clip.id, self.effect.id, self.names[0]);
                     pending.extend_live_value(operations, key, unchanged);

@@ -523,3 +523,39 @@ fn releasing_on_the_displayed_colour_supersedes_a_queued_picker_change() {
     bench.settle();
     assert_eq!(*bench.document(), *before);
 }
+
+#[test]
+fn typing_the_same_colour_frame_does_not_split_an_ease() {
+    for text in ["21", "020"] {
+        let mut bench = sparse_fill(&[(0, 0), (40, 160)]);
+        key_channel(&mut bench, SHAPE_FILL[2], &[(20, 10)]);
+        let before = bench.document();
+        let frame = nth(&bench, "color_key_frame", 1);
+        click(&mut bench, frame);
+        let press = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        bench.frame(
+            vec![
+                press(egui::Key::A, egui::Modifiers::COMMAND),
+                egui::Event::Text(text.into()),
+            ],
+            SECTION,
+        );
+        bench.frame(
+            vec![press(egui::Key::Enter, egui::Modifiers::NONE)],
+            SECTION,
+        );
+        bench.settle();
+        if text == "21" {
+            assert!(key_frames(&bench)[0].contains(&21));
+        } else {
+            assert_eq!(fills(&bench, &[30])[0][1], 90);
+            assert_eq!(*before, *bench.document());
+        }
+    }
+}

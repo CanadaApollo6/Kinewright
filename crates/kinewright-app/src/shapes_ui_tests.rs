@@ -549,3 +549,32 @@ fn a_one_frame_stroke_must_start_and_end_on_the_viewer_layer() {
         assert!(bench.app.drawing_a_shape());
     }
 }
+
+#[test]
+fn a_release_from_outside_does_not_swallow_the_next_shape() {
+    let mut bench = bench();
+    choose(&mut bench, ShapeTool::Rectangle);
+    let outside = egui::pos2(-10.0, -10.0);
+    let from = image().center();
+    let to = from + egui::vec2(80.0, 60.0);
+    bench.frame(
+        vec![egui::Event::PointerMoved(outside), button(outside, true)],
+        PICTURE,
+    );
+    bench.frame(
+        vec![
+            button(outside, false),
+            egui::Event::PointerMoved(from),
+            button(from, true),
+            egui::Event::PointerMoved(to),
+            button(to, false),
+        ],
+        PICTURE,
+    );
+    bench.settle();
+    assert_eq!(shapes_in(&bench.document()), 1);
+    assert_eq!(
+        stored(&drawn_shape(&bench), SHAPE_EFFECT),
+        values(&[("width_basis_points", 2222), ("height_basis_points", 1667)])
+    );
+}
