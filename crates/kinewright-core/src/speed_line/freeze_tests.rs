@@ -109,3 +109,65 @@ fn freezing_the_last_frame_keeps_the_blends_on_a_ramp() {
         FrameSampling::Blend,
     );
 }
+
+#[test]
+fn rounding_down_the_new_point_alone_would_lose_an_earlier_picture() {
+    check_freeze(
+        &[(0, 95_001, Shape::Linear), (4, 100_999, Shape::Linear)],
+        4,
+        FrameSampling::Nearest,
+    );
+}
+
+#[test]
+fn freezing_a_trimmed_curve_keeps_every_blend() {
+    for shape in [
+        Shape::Linear,
+        Shape::EaseIn,
+        Shape::EaseOut,
+        Shape::EaseInOut,
+        Shape::Bezier {
+            x1: 24,
+            y1: 12,
+            x2: 215,
+            y2: 186,
+        },
+    ] {
+        check_freeze(
+            &[(-2, 321, shape), (7, 100_999, Shape::Linear)],
+            7,
+            FrameSampling::Blend,
+        );
+    }
+    check_freeze(
+        &[(0, 1_044, Shape::Linear), (60, 120_990, Shape::Linear)],
+        50,
+        FrameSampling::Blend,
+    );
+}
+
+#[test]
+fn a_long_fractional_stretch_fits_within_the_point_limit() {
+    check_freeze(
+        &[(0, 321, Shape::Linear), (65_537, 100_000, Shape::Linear)],
+        65_537,
+        FrameSampling::Blend,
+    );
+}
+
+#[test]
+fn a_freeze_that_needs_too_many_points_names_the_clip_and_the_limit() {
+    let count = i64::try_from(TIME_REMAP_KEYS_MAX).unwrap();
+    let mut keys = (0..count - 1)
+        .map(|at| (at, at % 2 * 10_000, Shape::Linear))
+        .collect::<Vec<_>>();
+    keys.push((count + 2, 100_999, Shape::Linear));
+    let document = film(&keys, count + 2, FrameSampling::Blend);
+    let mut line = SpeedLine::of(&document, document.clip(PICTURE).unwrap()).unwrap();
+    assert!(line.freeze(TimeCode(count + 2), 30));
+    assert!(matches!(
+        line.operations(&document, PICTURE, &[]),
+        Err(OpError::InvalidTimeRemap { clip: PICTURE, reason })
+            if reason.contains("4096")
+    ));
+}

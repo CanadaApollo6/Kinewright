@@ -8,7 +8,7 @@
 
 use crate::{
     AutomationCurve, Clip, Document, FrameSampling, Keyframe, KeyframeInterpolation, MILLI_FRAMES,
-    OpError, Rational, TIME_REMAP_FRAMES_MAX, TimeCode, TimeRemap,
+    OpError, Rational, TIME_REMAP_FRAMES_MAX, TIME_REMAP_KEYS_MAX, TimeCode, TimeRemap,
     time_remap::{
         EVEN_TIME, TIME_REMAP_POSITION_MAX, refused, source_position, source_position_up,
     },
@@ -517,16 +517,11 @@ impl SpeedLine {
         if frames < 1 || !(0..self.duration).contains(&at.0) {
             return false;
         }
-        // Only the last frame may round past the source. Pin its neighbour
-        // before replacing that position with the picture it actually shows.
         let clamped = self.end.filter(|&end| {
             at.0 == self.duration - 1 && source_position_up(&self.keys(), at.0) >= end
         });
-        if let Some(end) = clamped
-            && at.0 > 0
-            && let Some(previous) = self.add_point(TimeCode(at.0 - 1))
-        {
-            self.knots[previous].place = self.knots[previous].place.min(end - 1);
+        if clamped.is_some() && at.0 > 0 {
+            self.pin_before_freeze(at.0 - 1);
         }
         let Some(index) = self.add_point(at) else {
             return false;
@@ -544,6 +539,36 @@ impl SpeedLine {
         }
         self.duration += frames;
         true
+    }
+
+    /// Only the last frame may overshoot the source. Moving it back changes
+    /// the incoming curve, even when a point is put one frame before it.
+    fn pin_before_freeze(&mut self, at: i64) {
+        let Some(index) = self.stretch_at(at) else {
+            return;
+        };
+        let keys = self.keys();
+        let (from, to) = (keys[index], keys[index + 1]);
+        if from.at.0 == at || from.interpolation == KeyframeInterpolation::Hold {
+            return;
+        }
+        let prefix = freeze_prefix([from, to], at);
+        let pins = prefix[1..]
+            .iter()
+            .map(|key| {
+                let speed = self.speed_at(key.at);
+                Knot {
+                    at: key.at.0,
+                    place: key.value,
+                    before: speed,
+                    after: speed,
+                }
+            })
+            .collect::<Vec<_>>();
+        let shapes = prefix.iter().map(|key| Stretch::Kept(key.interpolation));
+        let next = index + 1;
+        self.stretches.splice(index..=index, shapes);
+        self.knots.splice(next..next, pins);
     }
 
     /// Play the whole clip backwards: the same frames in the opposite order.
@@ -933,6 +958,79 @@ impl SpeedLine {
     pub fn remap(&self) -> TimeRemap {
         fitted(self.whole(), self.end)
     }
+}
+
+/// End a stretch at its sampled position on `at`, keeping the positions
+/// playback rounds down to, including the thousandths used for blending.
+fn freeze_prefix(original: [Keyframe; 2], at: i64) -> Vec<Keyframe> {
+    let [from, to] = original;
+    let sample = |frame| Keyframe {
+        at: TimeCode(frame),
+        value: source_position(&original, frame),
+        ..from
+    };
+    let span = to.at.0 - from.at.0;
+    let head = at - from.at.0;
+    if from.interpolation == KeyframeInterpolation::Linear {
+        return linear_corners(to.value - from.value, span, 0, head)
+            .into_iter()
+            .map(|offset| sample(from.at.0 + offset))
+            .collect();
+    }
+
+    // A cut rounds the handles of a cubic. Keep each part only if its
+    // samples still match, splitting long parts before scanning them.
+    let (mut first, mut last) = (from, sample(at));
+    (first.interpolation, last.interpolation) = cut(from.interpolation, head, span);
+    let mut pending = vec![[first, last]];
+    let mut prefix = Vec::new();
+    while let Some([mut start, end]) = pending.pop() {
+        let span = end.at.0 - start.at.0;
+        if start.value == end.value
+            || (span <= i64::try_from(TIME_REMAP_KEYS_MAX).unwrap()
+                && (start.at.0 + 1..end.at.0).all(|frame| {
+                    source_position(&original, frame) == source_position(&[start, end], frame)
+                }))
+        {
+            prefix.push(start);
+            // Leave the excess point for TimeRemap::check to report.
+            if prefix.len() > TIME_REMAP_KEYS_MAX {
+                break;
+            }
+        } else {
+            let mut middle = sample(start.at.0 + span / 2);
+            (start.interpolation, middle.interpolation) = cut(start.interpolation, span / 2, span);
+            pending.push([middle, end]);
+            pending.push([start, middle]);
+        }
+    }
+    prefix.push(last);
+    prefix
+}
+
+/// Corners of the upper hull of floor((rise * x + bias) / span) through
+/// `last`. Each chord stays above the sampled points and below the real line,
+/// so rounding it down reproduces every sample.
+fn linear_corners(rise: i64, span: i64, bias: i64, last: i64) -> Vec<i64> {
+    // Remove the integer slope. Only the first frame of each level can be
+    // a corner. Read those frames backwards with the axes swapped to reduce
+    // the denominator by one step of Euclid's algorithm.
+    let rise = rise.rem_euclid(span);
+    let top = (rise * last + bias) / span;
+    let mut corners = vec![0];
+    if top > 0 {
+        let offset = (bias - top * span).rem_euclid(rise);
+        for down in linear_corners(span, rise, offset, top - 1)
+            .into_iter()
+            .rev()
+        {
+            corners.push(((top - down) * span - bias + rise - 1) / rise);
+        }
+    }
+    if corners.last() != Some(&last) {
+        corners.push(last);
+    }
+    corners
 }
 
 fn without_held_ends(mut keyframes: Vec<Keyframe>) -> AutomationCurve {
