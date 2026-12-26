@@ -112,6 +112,12 @@ fn cc8_colour_task_omits_reset_when_consent_refuses_context_changes() {
     assert_eq!(body["op_number"], 1);
     assert_eq!(body["recoveries"].as_array().unwrap().len(), 1, "{body}");
     assert!(body["recoveries"][0]["kind"]["explain"].is_string());
+    assert!(
+        body["recovery_action"]
+            .as_str()
+            .unwrap()
+            .contains("This task cannot")
+    );
     assert_eq!(core.export_history().unwrap(), before);
 }
 

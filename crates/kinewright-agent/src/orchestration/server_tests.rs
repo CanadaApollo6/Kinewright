@@ -130,11 +130,7 @@ fn cc8_task_scope() -> crate::orchestration::orchestration_records::TaskScope {
     })
 }
 
-#[test]
-fn cc8_colour_task_only_offers_disables_within_its_scope() {
-    use crate::orchestration::{
-        orchestration_records::Role, policy::TaskPolicy, tasks::TaskEndpoint,
-    };
+fn cc8_qualifier_pair() -> Core {
     let (core, _, _) = fixture();
     for id in [3, 4] {
         let effect = Effect {
@@ -159,6 +155,15 @@ fn cc8_colour_task_only_offers_disables_within_its_scope() {
             Ok(Event::DocumentChanged { .. })
         ));
     }
+    core
+}
+
+#[test]
+fn cc8_colour_task_only_offers_disables_within_its_scope() {
+    use crate::orchestration::{
+        orchestration_records::Role, policy::TaskPolicy, tasks::TaskEndpoint,
+    };
+    let core = cc8_qualifier_pair();
     let before = core.export_history().unwrap();
     let handler = |scope| {
         let policy = TaskPolicy {
@@ -175,7 +180,7 @@ fn cc8_colour_task_only_offers_disables_within_its_scope() {
     scope.operations = ["set_color_context".into(), "set_effect_param".into()].into();
     scope
         .objects
-        .extend(["effect:1:3".into(), "effect:1:4".into()]);
+        .extend(["asset:1".into(), "effect:1:3".into(), "effect:1:4".into()]);
     let field = "effect.parameters.matte_qualifier_enabled";
     scope.fields.insert(field.into());
     let mut context_only = scope.clone();
@@ -184,7 +189,9 @@ fn cc8_colour_task_only_offers_disables_within_its_scope() {
     missing_effect.objects.remove("effect:1:3");
     let mut missing_field = scope.clone();
     missing_field.fields.remove(field);
-    for narrow in [context_only, missing_effect, missing_field] {
+    let mut missing_asset = scope.clone();
+    missing_asset.objects.remove("asset:1");
+    for narrow in [context_only, missing_effect, missing_field, missing_asset] {
         let refused = s4_prepare(&handler(narrow), json!([hdr]));
         assert_eq!(refused.is_error, Some(true));
         let body = refused.structured_content.unwrap();
@@ -212,6 +219,7 @@ fn cc8_colour_task_only_offers_disables_within_its_scope() {
         .structured_content
         .unwrap();
     let disable_first = &first["recoveries"][0]["kind"]["operation"];
+    assert!(disable_first.is_object(), "{first}");
     let second = s4_prepare(&colour, json!([disable_first, hdr]));
     assert_eq!(second.is_error, Some(true));
     let body = second
@@ -221,6 +229,7 @@ fn cc8_colour_task_only_offers_disables_within_its_scope() {
     assert_eq!(body["op_number"], 2);
     assert_eq!(body["effect"], 4);
     let disable_next = &body["recoveries"][0]["kind"]["operation"];
+    assert!(disable_next.is_object(), "{body}");
     let prepared = s4_prepare(&colour, json!([disable_first, disable_next, hdr]));
     assert_eq!(prepared.is_error, Some(false), "{prepared:?}");
     assert_eq!(core.export_history().unwrap(), before);

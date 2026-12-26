@@ -2072,7 +2072,7 @@ impl KinewrightMcp {
                     ),
                     Err(error) => match &error {
                         crate::runtime::PreparePlanError::InvalidPlan(batch) => {
-                            batch_refusal(batch, actual_revision, error.to_string())
+                            self.batch_refusal(batch, actual_revision, &document, error.to_string())
                         }
                         _ => error_text(error.to_string()),
                     },
@@ -3214,12 +3214,13 @@ impl KinewrightMcp {
                     kinewright_core::IncidentSubject::Project,
                     expected_revision,
                 );
-                color_edit_refusal(&observation).unwrap_or_else(|| {
-                    error_text(match hint {
-                        Some(hint) => format!("{error}. {hint}"),
-                        None => error.to_string(),
+                self.color_edit_refusal(&observation, before.as_ref().map(|(_, doc)| doc.as_ref()))
+                    .unwrap_or_else(|| {
+                        error_text(match hint {
+                            Some(hint) => format!("{error}. {hint}"),
+                            None => error.to_string(),
+                        })
                     })
-                })
             }
             Ok(Event::BatchRejected { error, .. }) => error_text(error.to_string()),
             Ok(Event::RevisionConflict {
@@ -3387,9 +3388,10 @@ impl KinewrightMcp {
                     serde_json::json!({"revision":revision,"affected_scope":committed_scope(&before,&doc,operations)}),
                 )
             }
-            Event::BatchRejected { error, .. } => batch_refusal(
+            Event::BatchRejected { error, .. } => self.batch_refusal(
                 &error,
                 expected_revision,
+                &before,
                 render_plan_outcomes(operations, Some(&error), None),
             ),
             Event::RevisionConflict {
@@ -4854,43 +4856,67 @@ fn error_structured(text: impl Into<String>, value: serde_json::Value) -> CallTo
     result
 }
 
-fn batch_refusal(
-    error: &kinewright_core::BatchError,
-    revision: TimelineRevision,
-    text: String,
-) -> CallToolResult {
-    let observation = kinewright_core::IncidentObservation::from_batch_error(
-        error,
-        kinewright_core::IncidentSubject::Project,
-        revision,
-    );
-    color_edit_refusal(&observation).unwrap_or_else(|| error_text(text))
-}
+impl KinewrightMcp {
+    fn batch_refusal(
+        &self,
+        error: &kinewright_core::BatchError,
+        revision: TimelineRevision,
+        document: &Document,
+        text: String,
+    ) -> CallToolResult {
+        let observation = kinewright_core::IncidentObservation::from_batch_error(
+            error,
+            kinewright_core::IncidentSubject::Project,
+            revision,
+        );
+        self.color_edit_refusal(&observation, Some(document))
+            .unwrap_or_else(|| error_text(text))
+    }
 
-fn color_edit_refusal(event: &kinewright_core::IncidentObservation) -> Option<CallToolResult> {
-    let kinewright_core::IncidentEvidence::ColorManagement {
-        field,
-        observed,
-        allowed,
-        op_number,
-        asset,
-        clip,
-        effect,
-        ..
-    } = &event.evidence
-    else {
-        return None;
-    };
-    let recoveries = kinewright_core::policy_recovery(event.code, event.subject, &event.evidence);
-    let recovery = kinewright_core::explain_body(event.code);
-    Some(error_structured(
-        format!("{}: {}. {recovery}", event.code.code(), event.observed),
-        serde_json::json!({
-            "code": event.code.code(), "field": field, "observed": observed, "allowed": allowed,
-            "op_number": op_number, "asset": asset, "clip": clip, "effect": effect,
-            "recovery_action": recovery, "recoveries": recoveries,
-        }),
-    ))
+    fn color_edit_refusal(
+        &self,
+        event: &kinewright_core::IncidentObservation,
+        document: Option<&Document>,
+    ) -> Option<CallToolResult> {
+        use kinewright_core::RecoveryKind;
+        let kinewright_core::IncidentEvidence::ColorManagement {
+            field,
+            observed,
+            allowed,
+            op_number,
+            asset,
+            clip,
+            effect,
+            ..
+        } = &event.evidence
+        else {
+            return None;
+        };
+        let mut recoveries =
+            kinewright_core::policy_recovery(event.code, event.subject, &event.evidence);
+        let mut recovery = kinewright_core::explain_body(event.code).to_owned();
+        if self.task_endpoint.is_some() {
+            let count = recoveries.len();
+            recoveries.retain(|action| match &action.kind {
+                RecoveryKind::Explain(_) => true,
+                RecoveryKind::Operation(op) => document.is_some_and(|doc| {
+                    self.validate_task_edit(event.revision, doc, std::slice::from_ref(op))
+                        .is_ok()
+                }),
+            });
+            if recoveries.len() < count {
+                recovery.push_str(" This task cannot apply the recovery edit.");
+            }
+        }
+        Some(error_structured(
+            format!("{}: {}. {recovery}", event.code.code(), event.observed),
+            serde_json::json!({
+                "code": event.code.code(), "field": field, "observed": observed, "allowed": allowed,
+                "op_number": op_number, "asset": asset, "clip": clip, "effect": effect,
+                "recovery_action": recovery, "recoveries": recoveries,
+            }),
+        ))
+    }
 }
 
 /// Turn one export-queue refusal into the structured result the agent reads.

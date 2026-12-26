@@ -1066,13 +1066,27 @@ impl KinewrightMcp {
         document: &Document,
         operations: Vec<Operation>,
     ) -> Result<PreparedEditPlan, crate::runtime::PreparePlanError> {
+        self.validate_task_edit(revision, document, &operations)?;
+        self.ensure_verified_patched_sources(document, &operations)?;
+        self.prepared_plans
+            .lock()
+            .map_err(|_| "prepared plan store stopped".to_owned())?
+            .prepare_operations(revision, revision, document, operations)
+    }
+
+    pub(super) fn validate_task_edit(
+        &self,
+        revision: TimelineRevision,
+        document: &Document,
+        operations: &[Operation],
+    ) -> Result<(), crate::runtime::PreparePlanError> {
         if let Some(endpoint) = &self.task_endpoint {
             use crate::orchestration::policy::TaskBatchError;
             use crate::runtime::PreparePlanError;
             use kinewright_core::{BatchError, OpError};
 
             endpoint
-                .validate_batch_typed(document, &operations)
+                .validate_batch_typed(document, operations)
                 .map_err(|refusal| {
                     let e = match refusal {
                         TaskBatchError::Core {
@@ -1112,18 +1126,14 @@ impl KinewrightMcp {
                     &self.core,
                     revision,
                     document,
-                    &operations,
-                    plan_confirmation_description(document, &operations)
+                    operations,
+                    plan_confirmation_description(document, operations)
                         .as_deref()
                         .unwrap_or("Reversible private-branch edit"),
                 )
                 .map_err(|e| e.to_string())?;
         }
-        self.ensure_verified_patched_sources(document, &operations)?;
-        self.prepared_plans
-            .lock()
-            .map_err(|_| "prepared plan store stopped".to_owned())?
-            .prepare_operations(revision, revision, document, operations)
+        Ok(())
     }
 
     pub(super) fn ready_dialogue_analysis(
