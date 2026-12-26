@@ -275,4 +275,41 @@ mod speed_ramps {
         assert!(shot.tracks[0].clips[0].time_remap.is_some());
         assert_eq!(committed.tracks[0].clips, before.tracks[0].clips);
     }
+
+    #[test]
+    fn a_ramp_lists_the_linked_recording_but_leaves_the_title_alone() {
+        use kinewright_core::{Clip, ClipContent, Title};
+        let mut document = filmed();
+        let mut title = Clip::showing(
+            ClipId(3),
+            ClipContent::Title(Title {
+                text: "Goal".into(),
+                ..Title::default()
+            }),
+            TimeCode(0)..TimeCode(60),
+            TimeCode(0),
+        );
+        title.link = Some(LinkId(1));
+        document.tracks.push(Track {
+            id: TrackId(3),
+            kind: TrackKind::Video,
+            name: None,
+            sync_lock: true,
+            clips: vec![title.clone()],
+        });
+        let core = super::Core::for_test(document.clone()).unwrap();
+        let (_, playback, analysis) = fixture();
+        let service = KinewrightMcp::new(core, playback, analysis, ConfirmationBroker::default());
+        let reply = service.call_blocking(CallToolRequestParams::new("plan_speed_ramp").with_arguments(
+            json!({"expected_revision": 0, "clip_id": 1, "moment": 30, "slow_percent": 25, "slow_frames": 40, "ramp_in_frames": 8, "ramp_out_frames": 8})
+            .as_object().unwrap().clone()
+        )).unwrap();
+        assert_eq!(reply.is_error, Some(false), "{reply:?}");
+        let body = reply.structured_content.unwrap();
+        let ops: Vec<Operation> = serde_json::from_value(body["operations"].clone()).unwrap();
+        apply_batch(&mut document, &ops).unwrap();
+        assert_eq!(document.clip(title.id), Some(&title));
+        assert!(document.clip(ClipId(2)).unwrap().time_remap.is_some());
+        assert_eq!(body["linked_clip_ids"], json!([2]));
+    }
 }
