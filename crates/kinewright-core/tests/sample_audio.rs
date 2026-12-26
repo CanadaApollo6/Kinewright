@@ -403,3 +403,225 @@ fn source_projection_must_fit_the_assets_frame_clock() {
     ));
     assert_eq!(doc, before);
 }
+
+fn round_trip(doc: &mut Document, operation: Operation) {
+    use undo::{History, Record, RetentionPolicy, RoleBounds};
+    let before = doc.clone();
+    operation.apply(doc).unwrap();
+    let mut history =
+        History::new(before.clone(), RetentionPolicy::NeverFold, RoleBounds::TASK).unwrap();
+    history.execute(Command::Do(operation)).unwrap();
+    let mut reopened = Record::decode(&history.record().encode().unwrap(), RoleBounds::TASK)
+        .unwrap()
+        .into_history()
+        .unwrap();
+    assert_eq!(reopened.document().as_ref(), doc);
+    reopened.execute(Command::Undo).unwrap();
+    assert_eq!(reopened.document().as_ref(), &before);
+    reopened.execute(Command::Redo).unwrap();
+    assert_eq!(reopened.document().as_ref(), doc);
+}
+
+#[test]
+fn adding_a_later_shot_keeps_adjacent_samples_in_playback_order() {
+    let mut doc = project();
+    for at in [3204, 3203] {
+        add(at, 0..1).apply(&mut doc).unwrap();
+    }
+    Operation::AddComposite {
+        composite: CompositeId(1),
+        name: "Later".into(),
+    }
+    .apply(&mut doc)
+    .unwrap();
+    let before = doc.tracks[0].clips.clone();
+    round_trip(
+        &mut doc,
+        Operation::AddCompositeClip {
+            track: TrackId(1),
+            composite: CompositeId(1),
+            at: TimeCode(4),
+            source: TimeCode(0)..TimeCode(2),
+        },
+    );
+    assert_eq!(&doc.tracks[0].clips[..2], &before);
+}
+
+fn make_and_break(fps: Rational, at: u64, local: u64) {
+    let mut doc = project();
+    doc.fps = fps;
+    add(at, 96..156).apply(&mut doc).unwrap();
+    shape().apply(&mut doc).unwrap();
+    let original = doc.tracks[0].clips[0].clone();
+    let span = doc.timeline().audio_samples(&original).unwrap();
+    round_trip(
+        &mut doc,
+        Operation::MakeComposite {
+            composite: CompositeId(1),
+            name: "Sound".into(),
+            clips: vec![original.id],
+        },
+    );
+    let shot = doc.composite_timeline(CompositeId(1)).unwrap();
+    let inner = &shot.tracks[0].clips[0];
+    let inside = shot.audio_samples(inner).unwrap();
+    assert_eq!(inside.project_start, local);
+    assert_eq!(inside.project_end, local + 60);
+    assert_eq!((inside.source_start, inside.source_end), (96, 156));
+    let shown = &doc.tracks[0].clips[0];
+    let origin = frame_to_samples(shown.timeline_start, AUDIO_EDIT_RATE, fps);
+    assert_eq!(origin + inside.project_start, span.project_start);
+    assert_eq!(origin + inside.project_end, span.project_end);
+    let apart = Operation::BreakComposite {
+        clips: vec![shown.id],
+    };
+    round_trip(&mut doc, apart);
+    let restored = &doc.tracks[0].clips[0];
+    assert_eq!(doc.timeline().audio_samples(restored).unwrap(), span);
+    assert_eq!(restored.sample_audio(), original.sample_audio());
+}
+
+#[test]
+fn shot_at_25_fps_preserves_sample_timing_and_shape() {
+    make_and_break(Rational::new(25, 1).unwrap(), 1920, 0);
+}
+
+#[test]
+fn fractional_shot_preserves_sample_timing_and_shape() {
+    make_and_break(Rational::new(30_000, 1_001).unwrap(), 3204, 1);
+}
+
+#[test]
+fn fractional_insert_plan_matches_the_ripple_on_locked_picture() {
+    let mut doc = project();
+    add(1601, 0..1602).apply(&mut doc).unwrap();
+    Operation::AddTrack {
+        track: Track {
+            id: TrackId(2),
+            kind: TrackKind::Video,
+            name: None,
+            sync_lock: true,
+            clips: vec![],
+        },
+    }
+    .apply(&mut doc)
+    .unwrap();
+    Operation::AddClip {
+        track: TrackId(2),
+        asset: AssetId(1),
+        at: TimeCode(5),
+        source: TimeCode(0)..TimeCode(2),
+    }
+    .apply(&mut doc)
+    .unwrap();
+    let copied = CopiedClips::copy(&doc, &[ClipId(1)].into()).unwrap();
+    assert_eq!(copied.duration(), TimeCode(1));
+    let plan = copied
+        .paste(&doc, TimeCode(5), ThreePointMode::Insert)
+        .unwrap();
+    for operation in plan.operations {
+        round_trip(&mut doc, operation);
+    }
+    let pasted = doc.tracks[0].clips[1].sample_audio().unwrap();
+    assert_eq!(pasted.project().unwrap(), 8008..9610);
+    let picture = doc.tracks[1].clips[0].timeline_start;
+    assert_eq!(picture, TimeCode(7));
+    assert_eq!(plan.duration, picture.checked_sub(TimeCode(5)).unwrap());
+}
+
+#[test]
+fn a_fractional_shot_keeps_the_last_sample_of_a_long_frame() {
+    let mut doc = project();
+    // Frame 6 has 1602 samples. A shot playing only frame 0 has room for 1601.
+    add(9609, 0..1602).apply(&mut doc).unwrap();
+    let original = doc.tracks[0].clips[0].clone();
+    round_trip(
+        &mut doc,
+        Operation::MakeComposite {
+            composite: CompositeId(1),
+            name: "Long frame".into(),
+            clips: vec![original.id],
+        },
+    );
+    let shown = &doc.tracks[0].clips[0];
+    assert_eq!(shown.timeline_start, TimeCode(6));
+    assert_eq!(doc.duration, TimeCode(7));
+    let shot = doc.composite_timeline(CompositeId(1)).unwrap();
+    let inner = shot.audio_samples(&shot.tracks[0].clips[0]).unwrap();
+    let sample = |frame| frame_to_samples(frame, AUDIO_EDIT_RATE, doc.fps);
+    assert_eq!(inner.project_start, sample(shown.source_range.start));
+    assert_eq!(inner.project_end, sample(shown.source_range.end));
+    assert_eq!(inner.project_end - inner.project_start, 1602);
+    let apart = Operation::BreakComposite {
+        clips: vec![shown.id],
+    };
+    round_trip(&mut doc, apart);
+    assert_eq!(
+        doc.tracks[0].clips[0].sample_audio(),
+        original.sample_audio()
+    );
+}
+
+#[test]
+fn a_fractional_overwrite_plan_can_shrink_at_its_destination() {
+    let mut doc = project();
+    add(8008, 0..1602).apply(&mut doc).unwrap();
+    let copied = CopiedClips::copy(&doc, &[ClipId(1)].into()).unwrap();
+    assert_eq!(copied.duration(), TimeCode(2));
+    let plan = copied
+        .paste(&doc, TimeCode(1), ThreePointMode::Overwrite)
+        .unwrap();
+    for operation in plan.operations {
+        round_trip(&mut doc, operation);
+    }
+    let pasted = doc.tracks[0].clips[0].sample_audio().unwrap();
+    assert_eq!(pasted.project().unwrap(), 1601..3203);
+    assert_eq!(plan.duration, TimeCode(1));
+}
+
+fn trimmed_shot(at: u64, source: std::ops::Range<u64>, end: i64) -> Document {
+    let mut doc = project();
+    add(0, 0..1).apply(&mut doc).unwrap();
+    add(at, source).apply(&mut doc).unwrap();
+    Operation::MakeComposite {
+        composite: CompositeId(1),
+        name: "Window".into(),
+        clips: vec![ClipId(1), ClipId(2)],
+    }
+    .apply(&mut doc)
+    .unwrap();
+    Operation::AddCompositeClip {
+        track: TrackId(1),
+        composite: CompositeId(1),
+        at: TimeCode(5),
+        source: TimeCode(1)..TimeCode(end),
+    }
+    .apply(&mut doc)
+    .unwrap();
+    doc
+}
+
+#[test]
+fn breaking_a_trimmed_shot_uses_both_absolute_sample_boundaries() {
+    let mut doc = trimmed_shot(3204, 20..40, 3);
+    let shown = doc.tracks[0].clips[1].id;
+    round_trip(&mut doc, Operation::BreakComposite { clips: vec![shown] });
+    let restored = doc.tracks[0].clips[1].sample_audio().unwrap();
+    // Source window starts at 1601. Frame 5 starts at 8008.
+    assert_eq!(restored.project().unwrap(), 9611..9631);
+    assert_eq!(restored.source, 20..40);
+}
+
+#[test]
+fn breaking_a_shorter_shot_cannot_expose_an_extra_sample() {
+    let mut doc = trimmed_shot(1601, 0..1602, 2);
+    let before = doc.clone();
+    let apart = Operation::BreakComposite {
+        clips: vec![doc.tracks[0].clips[1].id],
+    };
+    assert!(matches!(
+        apart.apply(&mut doc),
+        Err(OpError::CompositeNotBreakable { .. })
+    ));
+    assert_eq!(doc, before);
+}
