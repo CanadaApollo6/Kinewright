@@ -1597,6 +1597,7 @@ fn sample_review_budget_reserves_gain_anchors_for_each_sound_in_a_shot() {
 #[test]
 fn spectral_review_budget_reserves_synthesis_only_for_active_repairs() {
     use kinewright_core::{AudioEdit, SpectralCorrection};
+    const REPAIR_BYTES: u64 = 1024 * 1024;
     let correction = |enabled, reduction| AudioEdit::SpectralRepair {
         repair: Some(SpectralCorrection {
             frames: 0..9000,
@@ -1605,7 +1606,6 @@ fn spectral_review_budget_reserves_synthesis_only_for_active_repairs() {
             enabled,
         }),
     };
-    const REPAIR_BYTES: u64 = 1024 * 1024;
     let active = correction(true, 300);
     check_sample_reservation(std::slice::from_ref(&active), REPAIR_BYTES);
     check_sample_reservation(&[budget_gain(), active.clone()], REPAIR_BYTES + GAIN_BYTES);
