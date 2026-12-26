@@ -553,7 +553,17 @@ fn plan_slip(document: &Document, gesture: &Gesture, clips: &[ClipId], delta: i6
                 refusal: None,
             });
         }
-        let refusal = if source.start.0 < 0 {
+        let refusal = if let Some(remap) = &clip.time_remap {
+            let room = speed_ramps::slip_room(remap, clock.media_end.map(TimeCode), shift);
+            (room < shift.saturating_abs()).then(|| {
+                let side = if shift < 0 {
+                    "before its in point"
+                } else {
+                    "after its out point"
+                };
+                format!("Clip {id} has only {room} frames of source {side}.")
+            })
+        } else if source.start.0 < 0 {
             Some(format!(
                 "Clip {id} has only {from} frames of source before its in point."
             ))

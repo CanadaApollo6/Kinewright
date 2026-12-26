@@ -747,7 +747,13 @@ impl KinewrightApp {
                 self.focused_mut().set_selection(Selection::one(clip));
             }
         }
-        let open = (self.focused().id, self.focused().open_timeline());
+        self.end_stale_gestures(ctx);
+    }
+
+    /// Let go of every timeline drag, with nothing edited, when another
+    /// project or shot is open or playback has started since the last frame.
+    pub(crate) fn end_stale_gestures(&mut self, ctx: &egui::Context) {
+        let open = Some((self.focused().id, self.focused().open_timeline()));
         if self.drawn_timeline != open {
             self.drawn_timeline = open;
             crate::timeline_ui::forget_gestures(ctx);

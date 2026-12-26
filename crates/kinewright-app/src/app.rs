@@ -581,8 +581,8 @@ pub(crate) struct KinewrightApp {
     /// previous gesture's entry.
     edit_gesture: u64,
     /// The project and timeline the last frame drew, so a half-finished drag
-    /// never carries over to another one.
-    pub(crate) drawn_timeline: (u64, CompositeId),
+    /// never carries over to another one. Nothing once playback has started.
+    pub(crate) drawn_timeline: Option<(u64, CompositeId)>,
     /// The live press-and-hold A/B comparison, mirrored out of the look card
     /// so a card that stops rendering mid-hold cannot leave `bypass = 1` in
     /// the document (CC4 §7).
@@ -870,7 +870,7 @@ impl KinewrightApp {
             recording_imports: BTreeMap::new(),
             record_dialog: crate::recording::RecordDialog::default(),
             edit_gesture: 0,
-            drawn_timeline: (0, MAIN_TIMELINE),
+            drawn_timeline: None,
             look_ab_hold: None,
             look_ab_hold_seen: false,
             performance: None,
@@ -7668,7 +7668,7 @@ pub(crate) mod in1_tests {
             recording_imports: BTreeMap::new(),
             record_dialog: crate::recording::RecordDialog::default(),
             edit_gesture: 0,
-            drawn_timeline: (0, MAIN_TIMELINE),
+            drawn_timeline: None,
             look_ab_hold: None,
             look_ab_hold_seen: false,
             performance: None,
@@ -13059,7 +13059,7 @@ mod in2b_tests {
             recording_imports: BTreeMap::new(),
             record_dialog: crate::recording::RecordDialog::default(),
             edit_gesture: 0,
-            drawn_timeline: (0, MAIN_TIMELINE),
+            drawn_timeline: None,
             look_ab_hold: None,
             look_ab_hold_seen: false,
             performance: None,

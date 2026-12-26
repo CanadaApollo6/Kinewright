@@ -4,6 +4,8 @@ use super::super::super::speed_ramps::{Scale, SpeedEdit, speed_edit, speed_span}
 use super::*;
 use kinewright_core::{CompositeId, FrameSampling, REAL_TIME, SpeedLine, clip_time_map};
 
+mod edges;
+
 /// The source frame clip `id` shows at each of its own frames.
 fn shown(document: &Document, id: u64) -> Vec<i64> {
     let clip = document.clip(ClipId(id)).unwrap();

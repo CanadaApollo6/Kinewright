@@ -369,6 +369,12 @@ fn primary_coalesce_key(clip: ClipId, effect: EffectId, parameter: &str) -> Stri
     format!("primary:{}:{}:{parameter}", clip.0, effect.0)
 }
 
+fn speed_muted_label(ui: &mut egui::Ui, document: &Document, clip: &Clip) {
+    if crate::timeline_ui::speed_ramps::is_muted_by_speed(document, clip) {
+        ui.colored_label(color::TEXT_MUTED, "Muted");
+    }
+}
+
 /// Stable coalesce key for one live clip-speed drag.
 fn speed_coalesce_key(clip: ClipId) -> String {
     format!("speed:{}", clip.0)
@@ -1177,7 +1183,7 @@ impl KinewrightApp {
             });
     }
 
-    fn inspector(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn inspector(&mut self, ui: &mut egui::Ui) {
         if let Some(clip) = self
             .focused()
             .selected_clip
@@ -1376,10 +1382,7 @@ impl KinewrightApp {
         let document = Arc::clone(self.focused().view());
         if let Some(span) = crate::timeline_ui::speed_ramps::speed_span(&document, clip) {
             ui.label(span);
-            ui.colored_label(
-                color::TEXT_MUTED,
-                "Audio is muted while the speed is not 1.00x",
-            );
+            speed_muted_label(ui, &document, clip);
             return;
         }
         let mut speed_percent = clip.speed_percent;
@@ -1402,12 +1405,7 @@ impl KinewrightApp {
         if speed.drag_started() {
             pending.begin_gesture();
         }
-        if clip.speed_percent != 100 {
-            ui.colored_label(
-                color::TEXT_MUTED,
-                "Audio is muted while the speed is not 1.00x",
-            );
-        }
+        speed_muted_label(ui, &document, clip);
         if speed.changed() {
             match crate::timeline_ui::clip_speed_operations(
                 self.focused().view(),

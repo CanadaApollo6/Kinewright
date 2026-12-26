@@ -1431,6 +1431,8 @@ impl KinewrightApp {
         clippy::cast_possible_truncation
     )]
     pub(crate) fn timeline(&mut self, ui: &mut egui::Ui) {
+        // A shortcut or a tab can have changed it since the frame began.
+        self.end_stale_gestures(ui.ctx());
         let analysis = self.focused().analysis();
         let project_index = self.focused_project;
         let old_zoom_target = self.focused().timeline_zoom_target;
@@ -2431,7 +2433,9 @@ impl KinewrightApp {
                                     pixels_per_frame,
                                 );
                             }
-                            if (clip.content.is_media() || shows_shot) && clip.speed_percent != 100
+                            if (clip.content.is_media() || shows_shot)
+                                && clip.speed_percent != 100
+                                && clip.time_remap.is_none()
                             {
                                 paint_speed_badge(&painter, draw_rect, clip.speed_percent);
                             }
@@ -4551,71 +4555,38 @@ fn paint_clip_badge(painter: &egui::Painter, rect: egui::Rect, text: String) {
     );
 }
 
-/// Build the operations for a speed change. When the clip grows and a later
-/// clip on its track would collide, a ripple gap opens first so the speed
-/// change lands in cleared space; sync-locked tracks and markers shift with
-/// the gap, preserving relative layout. Shrinking leaves a gap by design.
+/// Build the operations for a speed change. Room opens first after every
+/// linked clip that grows into a later one, on its own track; what ripples
+/// together moves together. Shrinking leaves a gap by design.
 pub(super) fn clip_speed_operations(
     document: &Document,
     clip_id: ClipId,
     speed_percent: u32,
 ) -> Result<Vec<Operation>, String> {
-    let (track, clip) = document
-        .tracks
-        .iter()
-        .find_map(|track| {
-            track
-                .clips
-                .iter()
-                .find(|clip| clip.id == clip_id)
-                .map(|clip| (track, clip))
-        })
+    let clip = document
+        .clip(clip_id)
         .ok_or_else(|| format!("Clip {clip_id} no longer exists"))?;
     let has_speed = |clip: &Clip| clip.content.is_media() || clip.content.composite().is_some();
     if !has_speed(clip) {
         return Err("Only media clips have a playback speed".to_owned());
     }
-    let current_duration = document
-        .clip_duration(clip)
-        .map_err(|error| error.to_string())?;
-    let new_duration = document
-        .clip_duration_at_speed(clip, speed_percent)
-        .map_err(|error| error.to_string())?;
-    let current_end = clip
-        .timeline_start
-        .checked_add(current_duration)
-        .ok_or_else(|| "Clip end overflowed".to_owned())?;
-    let new_end = clip
-        .timeline_start
-        .checked_add(new_duration)
-        .ok_or_else(|| "Clip end overflowed".to_owned())?;
-
-    let mut operations = Vec::new();
-    if new_end > current_end {
-        let collides = track.clips.iter().any(|other| {
-            other.id != clip_id
-                && other.timeline_start >= current_end
-                && other.timeline_start < new_end
-        });
-        if collides {
-            let delta = new_end
-                .checked_sub(current_end)
-                .ok_or_else(|| "Speed delta overflowed".to_owned())?;
-            operations.push(Operation::RippleInsertGap {
-                track: track.id,
-                at: current_end,
-                duration: delta,
-            });
-        }
-    }
+    let mut lasting = Vec::new();
+    let mut changes = Vec::new();
     for (_, member) in linked_members(document, clip_id) {
         if has_speed(&member) {
-            operations.push(Operation::SetClipSpeed {
+            let lasts = document
+                .clip_duration_at_speed(&member, speed_percent)
+                .map_err(|error| error.to_string())?;
+            lasting.push((member.id, lasts));
+            changes.push(Operation::SetClipSpeed {
                 clip: member.id,
                 speed_percent,
             });
         }
     }
+    let mut operations =
+        kinewright_core::make_room(document, &lasting).map_err(|error| error.to_string())?;
+    operations.append(&mut changes);
     Ok(operations)
 }
 

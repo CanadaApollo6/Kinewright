@@ -7,8 +7,8 @@
 use eframe::egui;
 use kinewright_core::{
     Analysis, Clip, ClipContent, ClipId, Document, FrameSampling, IncidentSubject, LabelIncident,
-    MILLI_FRAMES, MediaAsset, Operation, PointSide, REAL_TIME, SceneStatus, SilenceStatus,
-    SpeedLine, SpeedPoint, TimeCode, TimeRemap, TimelineRevision, TrackKind,
+    MILLI_FRAMES, MediaAsset, MediaKind, Operation, PointSide, REAL_TIME, SceneStatus,
+    SilenceStatus, SpeedLine, SpeedPoint, TimeCode, TimeRemap, TimelineRevision, Track, TrackKind,
 };
 
 use super::drag::{self, DragTarget, DragView, Plan, Readout};
@@ -24,7 +24,7 @@ const POINT_RADIUS: f32 = 4.0;
 /// A drag shorter than this one way only moves the other way.
 const SLACK: f32 = 3.0;
 /// The height of a clip's name.
-const NAME_STRIP: f32 = 16.0;
+const NAME_STRIP: f32 = 19.0;
 /// The narrowest clip a line is offered on.
 const MINIMUM_WIDTH: f32 = 24.0;
 /// The speed the scale is spread around, and the top of it.
@@ -45,11 +45,7 @@ pub(super) struct Scale {
 impl Scale {
     pub(super) fn new(rect: egui::Rect, line: &SpeedLine) -> Self {
         let band = rect.shrink2(egui::vec2(0.0, POINT_RADIUS + 1.0));
-        let backwards = line.speed_at(TimeCode::ZERO) < 0
-            || line
-                .points()
-                .any(|point| point.before < 0 || point.after < 0);
-        if backwards {
+        if line.speed_range().0 < 0 {
             Self {
                 zero: band.center().y,
                 height: band.height() / 2.0,
@@ -62,11 +58,11 @@ impl Scale {
         }
     }
 
-    // A speed is at most a thousand percent, far inside f32's exact integers.
+    // Faster than the scale reaches is drawn at its end.
     #[allow(clippy::cast_precision_loss)]
     pub(super) fn y(self, speed: i64) -> f32 {
         let size = (speed.unsigned_abs() as f32 / SCALE_KNEE).ln_1p();
-        let part = size / (SCALE_TOP / SCALE_KNEE).ln_1p();
+        let part = (size / (SCALE_TOP / SCALE_KNEE).ln_1p()).min(1.0);
         let up = if speed < 0 { -part } else { part };
         self.zero - up * self.height
     }
@@ -256,21 +252,8 @@ pub(super) fn paint_derived_markers(
 
 /// The slowest and the fastest a clip plays, for its badge.
 pub(super) fn span(line: &SpeedLine) -> String {
-    let ends = [
-        line.speed_at(TimeCode::ZERO),
-        line.speed_at(TimeCode(line.duration().0 - 1)),
-    ];
-    let speeds = line
-        .points()
-        .flat_map(|point| [point.before, point.after])
-        .skip(usize::from(
-            line.points().next().is_some_and(|point| point.at.0 == 0),
-        ))
-        .chain(ends);
-    let (low, high) = speeds.fold((i64::MAX, i64::MIN), |(low, high), speed| {
-        (low.min(speed), high.max(speed))
-    });
-    if low == high {
+    let (low, high) = line.speed_range();
+    if percent(low) == percent(high) {
         percent(low)
     } else {
         format!("{} to {}", percent(low), percent(high))
@@ -533,38 +516,41 @@ fn paint(painter: &egui::Painter, row: &Lane<'_>, line: &SpeedLine, scale: Scale
     if !view.is_positive() {
         return;
     }
+    let painter = painter.with_clip_rect(view);
     let ink = if selected {
         color::TEXT_PRIMARY
     } else {
         color::TEXT_SECONDARY
     };
-    let last = line.duration().0;
-    let mut ends = vec![(0, 0)];
-    ends.extend(line.points().map(|point| (point.at.0, point.before)));
-    ends.push((last, line.speed_at(TimeCode(last - 1))));
+    let mut labels = Vec::new();
     let mut path: Vec<egui::Pos2> = Vec::new();
-    for pair in ends.windows(2) {
-        let ((from, _), (to, before)) = (pair[0], pair[1]);
-        let (left, right) = (row.x(from), row.x(to));
-        if to <= from || right < view.left() || left > view.right() {
+    for part in parts(line) {
+        let (left, right) = (row.x(part.from), row.x(part.to));
+        if right < view.left() || left > view.right() {
             continue;
         }
-        let opens = line.speed_at(TimeCode(from));
-        path.push(egui::pos2(left, scale.y(opens)));
-        // A straight change of speed is a curve on this scale.
-        let mut x = left.max(view.left()) + 4.0;
-        while x < right.min(view.right()) && opens != before {
-            let at = row.frame(x).clamp(from, to - 1);
-            path.push(egui::pos2(x, scale.y(line.speed_at(TimeCode(at)))));
-            x += 4.0;
+        path.push(egui::pos2(left, scale.y(part.opens)));
+        if !part.level {
+            // A straight change of speed is a curve on this scale, and an
+            // eased one has a shape of its own.
+            let step = ((right - left) / 8.0).clamp(1.0, 4.0);
+            let mut x = left.max(view.left()) + step;
+            while x < right.min(view.right()) {
+                let at = row.frame(x).clamp(part.from, part.to - 1);
+                path.push(egui::pos2(x, scale.y(line.speed_at(TimeCode(at)))));
+                x += step;
+            }
         }
-        path.push(egui::pos2(right, scale.y(before)));
-        if right.min(view.right()) - left.max(view.left()) > 40.0 && opens == before {
-            label(painter, row, scale, (left.max(view.left()), right), opens);
+        path.push(egui::pos2(right, scale.y(part.closes)));
+        let shown = (left.max(view.left()), right.min(view.right()));
+        if part.level && shown.1 - shown.0 > 40.0 {
+            labels.push((shown, part.opens));
         }
     }
-    let painter = painter.with_clip_rect(view);
     painter.line(path, egui::Stroke::new(1.5, ink));
+    for (shown, speed) in labels {
+        label(&painter, row, scale, shown, speed);
+    }
     for (dot, ..) in dots(row, line, scale) {
         painter.circle(
             dot,
@@ -575,8 +561,51 @@ fn paint(painter: &egui::Painter, row: &Lane<'_>, line: &SpeedLine, scale: Scale
     }
 }
 
-/// The speed of a level stretch, just above its line, or below it where the
-/// clip's name is.
+/// The line between two points, or a point and an end of the clip.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) struct Part {
+    from: i64,
+    to: i64,
+    opens: i64,
+    closes: i64,
+    /// Whether it is one speed all the way.
+    pub(super) level: bool,
+}
+
+pub(super) fn parts(line: &SpeedLine) -> Vec<Part> {
+    let last = line.duration().0;
+    let mut ends = vec![(0, 0)];
+    ends.extend(line.points().map(|point| (point.at.0, point.before)));
+    ends.push((last, line.speed_at(TimeCode(last - 1))));
+    (ends.windows(2))
+        .filter(|pair| pair[0].0 < pair[1].0)
+        .map(|pair| {
+            let (from, to) = (pair[0].0, pair[1].0);
+            let level = line.is_level_at(TimeCode(from));
+            let opens = line.speed_at(TimeCode(from));
+            Part {
+                from,
+                to,
+                opens,
+                closes: if level { opens } else { pair[1].1 },
+                level,
+            }
+        })
+        .collect()
+}
+
+/// Where the speed of a level stretch is written: just above its line, or
+/// below both the line and the clip's name where they are too near.
+pub(super) fn label_top(rect: egui::Rect, y: f32, height: f32) -> f32 {
+    let free = rect.top() + NAME_STRIP;
+    let above = y - height - space::HALF;
+    if above >= free {
+        above
+    } else {
+        ((y + space::HALF).max(free)).min(rect.bottom() - height)
+    }
+}
+
 fn label(
     painter: &egui::Painter,
     row: &Lane<'_>,
@@ -589,14 +618,7 @@ fn label(
         egui::FontId::new(type_size::MICRO, egui::FontFamily::Monospace),
         color::TEXT_PRIMARY,
     );
-    let y = scale.y(speed);
-    let above = y - text.size().y - space::HALF;
-    let below = y + space::HALF;
-    let top = if above >= row.rect.top() + NAME_STRIP {
-        above
-    } else {
-        below.min(row.rect.bottom() - text.size().y)
-    };
+    let top = label_top(row.rect, scale.y(speed), text.size().y);
     let min = egui::pos2(left + POINT_RADIUS + space::ONE, top);
     let area = egui::Rect::from_min_size(min, text.size());
     if area.right() > right {
@@ -618,6 +640,28 @@ pub(super) fn in_step(document: &Document, a: &Clip, b: &Clip) -> bool {
     a.asset == b.asset
         && a.content == b.content
         && matches!((shown(a), shown(b)), (Some(x), Some(y)) if x.0.abs_diff(y.0) <= 1)
+}
+
+/// How far the source under a ramped clip can be slipped, up to `by` frames.
+pub(super) fn slip_room(remap: &TimeRemap, end: Option<TimeCode>, by: i64) -> i64 {
+    let plays = |frames: i64| {
+        let moved = frames.saturating_mul(by.signum() * MILLI_FRAMES);
+        let mut slipped = remap.clone();
+        for key in &mut slipped.curve.keyframes {
+            key.value = key.value.saturating_add(moved);
+        }
+        slipped.source_range(end).is_ok()
+    };
+    let (mut room, mut most) = (0, by.saturating_abs());
+    while room < most {
+        let middle = most - (most - room) / 2;
+        if plays(middle) {
+            room = middle;
+        } else {
+            most = middle - 1;
+        }
+    }
+    room
 }
 
 /// How many frames an edge of a ramped clip can be pulled out, up to `most`.
@@ -675,7 +719,9 @@ pub(crate) fn speed_edit(
                 return Err(format!("Clip {clip} is not under the playhead"));
             }
         }
-        SpeedEdit::Reverse => line.reverse(),
+        SpeedEdit::Reverse => line
+            .reverse()
+            .map_err(|reason| format!("Clip {clip} cannot play backwards: {reason}"))?,
         SpeedEdit::Blend(blend) => line.set_sampling(if blend {
             FrameSampling::Blend
         } else {
@@ -688,9 +734,23 @@ pub(crate) fn speed_edit(
 /// Whether a clip can mix neighbouring frames: a recording's picture.
 pub(crate) fn can_blend(document: &Document, clip: &Clip) -> bool {
     clip.content == ClipContent::Media
+        && document
+            .asset(clip.asset)
+            .is_some_and(|asset| asset.kind != MediaKind::Image)
         && document.tracks.iter().any(|track| {
             track.kind == TrackKind::Video && track.clips.iter().any(|other| other.id == clip.id)
         })
+}
+
+/// Whether a clip has sound that its speed keeps from playing.
+pub(crate) fn is_muted_by_speed(document: &Document, clip: &Clip) -> bool {
+    let holds = |track: &&Track| track.clips.iter().any(|other| other.id == clip.id);
+    let mut plain = clip.clone();
+    plain.speed_percent = 100;
+    plain.time_remap = None;
+    !clip.plays_in_real_time()
+        && (document.tracks.iter().find(holds))
+            .is_some_and(|track| document.clip_has_sound(&plain, track.kind, true))
 }
 
 /// The slowest and fastest speed of a clip that changes it.

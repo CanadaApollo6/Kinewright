@@ -27,7 +27,7 @@ const MEMORY_ID: &str = "timeline-drag";
 /// How long a released drag keeps its preview while the core answers. Without
 /// it the clip would flash back to its old place for a frame or two.
 const SETTLE_SECONDS: f64 = 0.5;
-const TIMELINE_CHANGED: &str = "The timeline changed during the trim. Drag again to retry.";
+const TIMELINE_CHANGED: &str = "The timeline changed during the drag. Drag again to retry.";
 
 #[derive(Clone, PartialEq, Debug)]
 pub(super) enum DragTarget {
@@ -2060,7 +2060,7 @@ mod tests {
         assert_eq!(bench.layout(), layout(&cuts()), "the roll did not land");
         assert_eq!(bench.revision(), 1, "only the marker did");
         assert!(
-            bench.app.status.contains("changed during the trim"),
+            bench.app.status.contains("changed during the drag"),
             "{}",
             bench.app.status
         );
