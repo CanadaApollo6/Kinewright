@@ -84,3 +84,63 @@ pub(super) fn image(
         pixels,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kinewright_core::{
+        ColorContext, DeliveryEncodeDepth, LinearRgbaImage, MonitorProofMetadata, OutputTarget,
+        WorkingProofMetadata, hdr_qc,
+    };
+
+    #[test]
+    fn a_custom_ceiling_moves_the_mask_and_the_qc_count_together() {
+        let lane = DeliveryLane::SdrFromHdr;
+        let mut document = Document {
+            resolution: (2, 1),
+            color_context: ColorContext::hdr_rec2020(),
+            ..Document::default()
+        };
+        let mut proof = WorkingProof {
+            image: LinearRgbaImage {
+                width: 2,
+                height: 1,
+                pixels: vec![5., 5., 5., 1., -0.1, 10., 10., 1.],
+            },
+            metadata: WorkingProofMetadata {
+                render: MonitorProofMetadata::test_double(),
+                stage: WORKING_PROOF_STAGE.into(),
+                encoding: HDR_WORKING_PROOF_ENCODING.into(),
+                raster_aspect_millionths: 2_000_000,
+            },
+        };
+        let request = hdr_qc::Request::new(lane, DeliveryEncodeDepth::Eight, 0);
+        for (ceiling, clips) in [(1000, 2), (2000, 1)] {
+            let mut output = OutputTarget::new(lane);
+            output.tone_intent.params = IntentParams::Eetf {
+                source_ceiling_nits: Some(ceiling),
+            };
+            document
+                .color_context
+                .management
+                .outputs
+                .insert(lane, output);
+            let report = hdr_qc::measure(&proof, &document.color_context, &request).unwrap();
+            assert_eq!(report.eetf_clipped_pixels, clips);
+            let mask = image(&proof, &document, lane).unwrap();
+            assert_eq!(mask.pixels[..4] == QC_MASK_OVER_RANGE_COLOR, clips == 2);
+            assert_eq!(mask.pixels[4..], QC_MASK_UNDER_RANGE_COLOR);
+        }
+        proof.metadata.render.full_resolution = false;
+        assert!(image(&proof, &document, lane).is_err());
+        proof.metadata.render.full_resolution = true;
+        proof.image.pixels[1] = f32::NAN;
+        assert_eq!(
+            image(&proof, &document, lane).unwrap_err(),
+            Error::NonFinite
+        );
+        proof.image.pixels[1] = 1.;
+        proof.metadata.encoding = kinewright_core::WORKING_PROOF_ENCODING.into();
+        assert!(image(&proof, &document, lane).is_err());
+    }
+}

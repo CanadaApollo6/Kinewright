@@ -10,7 +10,11 @@ use crate::{
     ix1_tests::{click_text, layout_text_position},
 };
 use kinewright_core::{ClipContent, ColorContext, Rational, SolidColor};
-use kinewright_media::{FfmpegMediaEngine, test_support::TempDirectory};
+use kinewright_media::{
+    FfmpegMediaEngine,
+    owned_io::{ManifestFonts, PlaybackInputs, ReadAuthority},
+    test_support::TempDirectory,
+};
 
 fn white() -> Document {
     let solid = ClipContent::Solid(SolidColor {
@@ -445,8 +449,8 @@ fn a_new_request_replaces_a_parked_one_even_after_the_worker_returns() {
 
 #[test]
 fn studio_cache_hits_revalidate_on_the_worker_and_revoke_on_paint() {
+    use crate::preview_ui::{QcMaskConditions, QcMaskStatus, QcMaskView};
     use kinewright_core::MediaSourceOrigin;
-    use kinewright_media::owned_io::{ManifestFonts, PlaybackInputs, ReadAuthority};
 
     let (_root, mut app, ctx) = dialog(white());
     let origin = MediaSourceOrigin::new_project();
@@ -471,16 +475,9 @@ fn studio_cache_hits_revalidate_on_the_worker_and_revoke_on_paint() {
     );
     let document = Arc::clone(&app.focused().document);
     let inputs = thread::spawn(move || {
-        PlaybackInputs::admit(
-            document,
-            BTreeMap::new(),
-            Arc::default(),
-            Arc::new(()),
-            ManifestFonts::bind([]),
-        )
-        .unwrap()
-        .with_read_authority(authority)
-        .unwrap()
+        solid_inputs(document)
+            .with_read_authority(authority)
+            .unwrap()
     })
     .join()
     .unwrap();
@@ -489,7 +486,6 @@ fn studio_cache_hits_revalidate_on_the_worker_and_revoke_on_paint() {
     assert!(measured.contains("88.24 nits"), "{measured}");
     let proof = app.working_proof_cache.cached_proof().unwrap();
     allowed.store(false, Ordering::Release);
-    use crate::preview_ui::{QcMaskConditions, QcMaskStatus, QcMaskView};
     let key = mask_key(&app);
     app.qc_mask.set_view(QcMaskView::Clipping);
     program(&mut app, &ctx);
@@ -532,24 +528,26 @@ fn studio_cache_hits_revalidate_on_the_worker_and_revoke_on_paint() {
     in1_shutdown(&mut app);
 }
 
-fn studio_dialog(document: Document) -> (TempDirectory, KinewrightApp, egui::Context) {
-    use kinewright_media::owned_io::{ManifestFonts, PlaybackInputs};
-    let (root, mut app, ctx) = dialog(document);
-    let inputs = PlaybackInputs::admit(
-        Arc::clone(&app.focused().document),
+fn solid_inputs(document: Arc<Document>) -> PlaybackInputs {
+    PlaybackInputs::admit(
+        document,
         BTreeMap::new(),
         Arc::default(),
         Arc::new(()),
         ManifestFonts::bind([]),
     )
-    .unwrap();
+    .unwrap()
+}
+
+fn studio_dialog(document: Document) -> (TempDirectory, KinewrightApp, egui::Context) {
+    let (root, mut app, ctx) = dialog(document);
+    let inputs = solid_inputs(Arc::clone(&app.focused().document));
     app.focused_mut().studio.manual_inputs = Some(Arc::new(inputs));
     (root, app, ctx)
 }
 
-fn program(app: &mut KinewrightApp, ctx: &egui::Context) -> String {
-    let out = ctx.run_ui(egui::RawInput::default(), |ui| app.program_viewer(ui, 200.));
-    theme::painted_text(&out).join("\n")
+fn program(app: &mut KinewrightApp, ctx: &egui::Context) {
+    let _ = ctx.run_ui(egui::RawInput::default(), |ui| app.program_viewer(ui, 200.));
 }
 
 #[test]
@@ -587,16 +585,11 @@ fn frozen_selection_withholds_manual_qc_in_both_working_spaces() {
 
 #[test]
 fn frozen_selection_retires_undrained_qc_and_mask_even_with_dialog_closed() {
-    use crate::preview_ui::{QcMaskConditions, QcMaskKey, QcMaskStatus, QcMaskView};
+    use crate::preview_ui::{QcMaskConditions, QcMaskStatus, QcMaskView};
 
     let fixtures = crate::studio::tests::fixtures();
     let (_root, mut app, ctx) = studio_dialog(white());
-    let session = app.focused();
-    let key = QcMaskKey {
-        session_id: session.screen_id(),
-        revision: session.revision.0,
-        frame: session.position,
-    };
+    let key = mask_key(&app);
     click(&mut app, &ctx, "Measure current frame");
     app.color_qc.open = false;
     app.qc_mask.set_view(QcMaskView::Clipping);
@@ -662,17 +655,31 @@ fn finish_mask(app: &mut KinewrightApp, ctx: &egui::Context) -> (String, Vec<[u8
     let egui::ImageData::Color(image) = &upload.image;
     (
         text,
-        image.pixels.iter().map(|pixel| pixel.to_array()).collect(),
+        image.pixels.iter().map(egui::Color32::to_array).collect(),
     )
 }
 
 #[test]
 fn studio_mask_joins_the_inflight_working_proof_and_rebinds_on_renewal() {
     use crate::preview_ui::{QC_MASK_UNDER_RANGE_COLOR, QcMaskView};
-    use kinewright_media::owned_io::{ManifestFonts, PlaybackInputs};
+    use kinewright_core::MediaSourceOrigin;
 
-    let (_root, mut app, ctx) = studio_dialog(white());
+    let (_root, mut app, ctx) = dialog(white());
     let document = Arc::clone(app.focused().view());
+    let origin = MediaSourceOrigin::new_project();
+    let (read, reads) = mpsc::channel();
+    let authority = ReadAuthority::new(
+        origin.legacy_media().unwrap(),
+        "mask".into(),
+        Arc::new(move || {
+            read.send(()).unwrap();
+            Ok(())
+        }),
+    );
+    let inputs = solid_inputs(Arc::clone(&document))
+        .with_read_authority(authority)
+        .unwrap();
+    app.focused_mut().studio.manual_inputs = Some(Arc::new(inputs));
     let cache = Arc::clone(&app.working_proof_cache);
     let binding = hdr::Source::for_session(app.focused());
     let key = mask_key(&app);
@@ -696,9 +703,12 @@ fn studio_mask_joins_the_inflight_working_proof_and_rebinds_on_renewal() {
             .unwrap()
     });
     running.recv_timeout(Duration::from_secs(30)).unwrap();
+    // Only the mask can request access while the producer is parked.
+    for _ in reads.try_iter() {}
     app.qc_mask.set_view(QcMaskView::Clipping);
     program(&mut app, &ctx);
     assert!(app.qc_mask.is_pending());
+    reads.recv_timeout(Duration::from_secs(5)).unwrap();
     release.send(()).unwrap();
     let proof = producer.join().unwrap();
     let (_, pixels) = finish_mask(&mut app, &ctx);
@@ -719,14 +729,7 @@ fn studio_mask_joins_the_inflight_working_proof_and_rebinds_on_renewal() {
         &app.working_proof_cache.cached_proof().unwrap()
     ));
 
-    let inputs = PlaybackInputs::admit(
-        Arc::clone(app.focused().view()),
-        BTreeMap::new(),
-        Arc::default(),
-        Arc::new(()),
-        ManifestFonts::bind([]),
-    )
-    .unwrap();
+    let inputs = solid_inputs(Arc::clone(app.focused().view()));
     app.focused_mut().studio.manual_inputs = Some(Arc::new(inputs));
     program(&mut app, &ctx);
     assert!(app.qc_mask.texture_for(key).is_none());
@@ -781,6 +784,14 @@ fn hdr_mask_uses_the_working_gamut_and_selected_delivery_clips() {
         assert_eq!(pixels[2], QC_MASK_UNDER_RANGE_COLOR);
         assert_eq!(pixels[3][0], pixels[3][1]);
         assert_eq!(pixels[1] == QC_MASK_OVER_RANGE_COLOR, clips == 1);
+        assert!(
+            labels.contains(if clips == 1 {
+                "SDR EETF clips"
+            } else {
+                "HLG EETF clips"
+            }),
+            "{labels}"
+        );
         assert!(
             !labels.contains("SDR preview") && !labels.contains("Rec.709 gamut"),
             "{labels}"
