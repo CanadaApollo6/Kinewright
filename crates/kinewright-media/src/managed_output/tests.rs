@@ -85,12 +85,9 @@ fn neutral_sdr_white_does_not_report_gamut_or_luma_loss() {
             },
         );
         let (frame, light) = render_delivery(&white, &settings, SdrFromHdr).unwrap();
-        assert!(
-            frame
-                .rgba64le
-                .chunks_exact(8)
-                .all(|pixel| codes(pixel) == [65_280; 4])
-        );
+        let (pixels, trailing) = frame.rgba64le.as_chunks::<8>();
+        assert!(trailing.is_empty() && !pixels.is_empty());
+        assert!(pixels.iter().all(|pixel| codes(pixel) == [65_280; 4]));
         assert_eq!(light.gamut_compressed_pixels, 0, "{peak} nits");
         assert_eq!(light.y_clamped_pixels, 0, "{peak} nits");
         near(light.max_rgb_nits, f64::from(peak), 0.0001);
