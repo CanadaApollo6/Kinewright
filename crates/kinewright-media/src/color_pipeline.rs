@@ -13,10 +13,10 @@ use std::sync::Arc;
 use kinewright_core::{
     COLOR_CURVE_MIN_POINTS, COLOR_NODE_LIMIT_PER_LAYER, ColorBitDepth, ColorCurveChannel,
     ColorDescription, ColorMatrix, ColorNodeKind, ColorPrimaries, ColorRange, ColorTransfer,
-    ColorWheelsParams, ColorWhitePoint, CurvePoints, Effect, LutAssetId, LutNodeParams,
-    MatteParams, MatteQualifierParams, MatteWindowParams, MediaError, ParamValue, ResolvedCurves,
-    WorkingReference, WorkingSpace, active_color_nodes, effect_descriptor, is_matte_parameter,
-    managed_color_node_count,
+    ColorWheelsParams, ColorWhitePoint, CurvePoints, Effect, LUT_NODE_LIMIT_PER_LAYER, LutAssetId,
+    LutNodeParams, MatteParams, MatteQualifierParams, MatteWindowParams, MediaError, ParamValue,
+    ResolvedCurves, WorkingReference, WorkingSpace, active_color_nodes, effect_descriptor,
+    is_matte_parameter, managed_color_node_count,
 };
 
 mod domain;
@@ -127,6 +127,13 @@ pub enum ColorPipelineError {
         /// The inclusive per-layer limit.
         limit: usize,
     },
+    /// More active LUTs than a layer can bind.
+    TooManyLutNodes {
+        /// The number of LUTs that would execute.
+        count: usize,
+        /// The inclusive per-layer limit.
+        limit: usize,
+    },
     /// An active LUT node references an asset the verified library does not
     /// hold: `missing`, `changed`, `unreadable`, or unbound (CC4 §2.3, §4.4).
     /// The reference never silently renders a look-free frame.
@@ -211,6 +218,10 @@ impl fmt::Display for ColorPipelineError {
             Self::TooManyColorNodes { count, limit } => write!(
                 formatter,
                 "too_many_color_nodes: {count} managed colour nodes exceed the per-layer limit of {limit}"
+            ),
+            Self::TooManyLutNodes { count, limit } => write!(
+                formatter,
+                "too_many_lut_nodes: {count} active LUT nodes exceed the per-layer limit of {limit}"
             ),
             Self::MissingLutAsset(id) => write!(
                 formatter,
@@ -2188,7 +2199,8 @@ fn apply_color_node(node: &ColorNode, linear_rgb: [f32; 3], domain: GradeDomain)
 /// more than [`COLOR_NODE_LIMIT_PER_LAYER`] managed nodes — CC3 §3.1 requires a
 /// typed error, never a silent truncation — any
 /// [`PrimaryCorrection::from_effect`] error for a malformed primary node, and
-/// [`ColorPipelineError::MissingLutAsset`] for **every** active LUT node,
+/// [`ColorPipelineError::TooManyLutNodes`] for too many active LUTs, or
+/// [`ColorPipelineError::MissingLutAsset`] for any other active LUT node
 /// because this wrapper resolves against an empty library.
 pub fn resolve_color_nodes(effects: &[Effect]) -> Result<Vec<ColorNode>, ColorPipelineError> {
     resolve_color_nodes_with(effects, &LutLibrary::default())
@@ -2214,7 +2226,8 @@ pub fn resolve_color_nodes(effects: &[Effect]) -> Result<Vec<ColorNode>, ColorPi
 /// # Errors
 ///
 /// Returns [`ColorPipelineError::TooManyColorNodes`] when the layer carries
-/// more than [`COLOR_NODE_LIMIT_PER_LAYER`] managed nodes, any
+/// more than [`COLOR_NODE_LIMIT_PER_LAYER`] managed nodes,
+/// [`ColorPipelineError::TooManyLutNodes`] above [`LUT_NODE_LIMIT_PER_LAYER`], any
 /// [`PrimaryCorrection::from_effect`] error for a malformed primary node,
 /// [`ColorPipelineError::MissingLutAsset`] when an active LUT node references
 /// an asset the library did not verify, and
@@ -2231,12 +2244,18 @@ pub fn resolve_color_nodes_with(
             limit: COLOR_NODE_LIMIT_PER_LAYER,
         });
     }
-    let mut nodes = Vec::with_capacity(count);
-    for (index, kind) in active_color_nodes(effects) {
+    let mut active = active_color_nodes(effects);
+    active.retain(|(index, _)| effects[*index].enabled);
+    let luts = active.iter().filter(|(_, kind)| kind.is_lut()).count();
+    if luts > LUT_NODE_LIMIT_PER_LAYER {
+        return Err(ColorPipelineError::TooManyLutNodes {
+            count: luts,
+            limit: LUT_NODE_LIMIT_PER_LAYER,
+        });
+    }
+    let mut nodes = Vec::with_capacity(active.len());
+    for (index, kind) in active {
         let effect = &effects[index];
-        if !effect.enabled {
-            continue;
-        }
         let matte = Matte::from_params(&MatteParams::from_effect(effect));
         nodes.push(match kind {
             ColorNodeKind::TechnicalLut => ColorNode::TechnicalLut(LutNode::from_params(
@@ -4228,6 +4247,28 @@ mod tests {
             let node = lut_node(lut_b(), encoding, 0.0);
             assert_eq!(bits(node.apply(sample)), bits(sample));
         }
+    }
+
+    #[test]
+    fn cc8_cpu_enforces_the_same_four_active_lut_limit_as_the_compositor() {
+        let library = builtin_library();
+        let mut effects: Vec<_> = (1..=5)
+            .map(|id| lut_effect(id, "creative_look", 1, &[]))
+            .collect();
+        assert_eq!(
+            resolve_color_nodes_with(&effects, &library),
+            Err(ColorPipelineError::TooManyLutNodes { count: 5, limit: 4 })
+        );
+        effects[4].enabled = false;
+        assert_eq!(
+            resolve_color_nodes_with(&effects, &library).unwrap().len(),
+            4
+        );
+        effects[4] = lut_effect(5, "creative_look", 99, &[("mix_basis_points", 0)]);
+        assert_eq!(
+            resolve_color_nodes_with(&effects, &library).unwrap().len(),
+            4
+        );
     }
 
     #[test]
