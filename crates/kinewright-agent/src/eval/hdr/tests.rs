@@ -82,3 +82,77 @@ fn cc8_hdr_light_requires_all_three_finite_values_in_tolerance() {
     assert!(scored.result.detail.contains("wrong size"));
     assert!(!scored.result.detail.contains("partial"));
 }
+
+#[test]
+fn cc8_hdr_unwritable_delivery_preserves_independent_evidence() {
+    use kinewright_media::{
+        FfmpegMediaEngine,
+        test_support::{GeneratedMedia, TempDirectory, single_clip_document},
+    };
+    let root = TempDirectory::new("hdr-eval-no-scratch");
+    let source = GeneratedMedia::ffmpeg(
+        "hdr-eval-import",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=white:size=64x64:rate=25",
+            "-frames:v",
+            "2",
+            "-c:v",
+            "ffv1",
+            "-vf",
+            "setparams=range=limited:color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc",
+            "-pix_fmt",
+            "yuv444p16le",
+            "-color_primaries",
+            "bt2020",
+            "-color_trc",
+            "arib-std-b67",
+            "-colorspace",
+            "bt2020nc",
+            "-color_range",
+            "tv",
+        ],
+        "mkv",
+    );
+    let engine = FfmpegMediaEngine::new_with_paced_test_audio(
+        FfmpegMediaEngine::test_gpu_context().unwrap(),
+        root.path("data"),
+    )
+    .unwrap()
+    .into_legacy_fixture();
+    let mut doc = single_clip_document(engine.probe(source.path()).unwrap());
+    doc.color_context = kinewright_core::ColorContext::hdr_rec2020();
+    let request = HdrEvalRequest::two_frame_chart();
+    assert_eq!(request.programme_range.end, doc.duration);
+    let blocked = root.path("blocked");
+    std::fs::write(&blocked, b"keep").unwrap();
+    let mut color = ColorEvalEvidence::default();
+    color.hdr = Some(measure(
+        &request,
+        &engine,
+        &Arc::new(doc),
+        Some(&engine),
+        &blocked,
+        &mut color,
+    ));
+    let chart = color.hdr.as_ref().unwrap();
+    assert!(chart.programme_light.is_none() && chart.lane_tags.is_none());
+    assert_eq!(color.errors.len(), 2, "{:?}", color.errors);
+    for quantity in [HdrAssertion::LaneTags, HdrAssertion::ProgrammeLight] {
+        let message = color
+            .unmeasurable_reason(ColorEvidenceQuantity::Hdr(quantity))
+            .unwrap();
+        assert!(message.contains("delivery directory"), "{message}");
+        assert!(!quantity.score(Some(&color)).result.passed);
+    }
+    for quantity in [
+        HdrAssertion::HdrImport,
+        HdrAssertion::Insertion,
+        HdrAssertion::SdrRegression,
+    ] {
+        assert!(quantity.score(Some(&color)).result.passed, "{quantity:?}");
+    }
+    assert_eq!(std::fs::read(blocked).unwrap(), b"keep");
+}

@@ -31,6 +31,7 @@ pub(super) fn measure(
     request: &HdrEvalRequest,
     document: &Arc<Document>,
     exporter: Option<&dyn Export>,
+    scratch: &Path,
 ) -> Result<Delivery, String> {
     if request.lane != DeliveryLane::YoutubeHlg {
         return Err(format!(
@@ -48,7 +49,7 @@ pub(super) fn measure(
     }
     let exporter = exporter.ok_or("HDR measurement requires the fixture exporter")?;
     let job = settings(document);
-    let dir = TempDirectory::new("hdr-delivery");
+    let dir = TempDirectory::new_in(scratch, "hdr-delivery");
     let path = dir.path("chart.mp4");
     let (progress, _) = crossbeam_channel::unbounded();
     let report = exporter

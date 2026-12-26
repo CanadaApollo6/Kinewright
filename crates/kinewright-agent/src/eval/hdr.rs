@@ -182,9 +182,10 @@ pub(super) fn measure(
     analysis: &dyn Analysis,
     document: &Arc<Document>,
     exporter: Option<&dyn Export>,
+    scratch: &std::path::Path,
     color: &mut ColorEvalEvidence,
 ) -> HdrEvalEvidence {
-    let (light, tags) = match delivery::measure(request, document, exporter) {
+    let (light, tags) = match delivery::measure(request, document, exporter, scratch) {
         Ok(output) => (output.light, output.tags),
         Err(error) => (Err(error.clone()), Err(error)),
     };

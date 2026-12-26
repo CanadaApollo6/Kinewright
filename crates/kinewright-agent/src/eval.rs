@@ -2408,6 +2408,7 @@ fn measure_color_evidence_inner(
             analysis,
             final_document,
             exporter,
+            &std::env::temp_dir(),
             &mut evidence,
         ));
     }
