@@ -290,7 +290,7 @@ what the same layers do on paper, and it is not corrected.
 | Split a child | both parts follow the parent; when it was cut there too, each follows its own part |
 | Delete or cover one part of a split parent | its children follow a part that is left, by the rule below |
 | Trim a parent or a child | nothing moves |
-| Move a parent or a child in time | they are carried by other keys than before; the status line, and `preview.out_of_step` in an agent's plan, say which. A child that is still seen in the same place is not named |
+| Move a parent or a child in time | they are carried by other keys than before; the status line, and `preview.out_of_step` in an agent's plan, say which. The check skips spans with constant values and can flag a layer for review when a comparison would take too long |
 | Copy both | the copy of the child follows the copy of the parent |
 | Copy a child alone | the copy follows the same parent; on another timeline or in another project the paste is refused, saying why |
 | Copy a clip's attributes | the parent of the clip pasted onto is left alone |
@@ -332,8 +332,11 @@ export. While it is selected the viewer shows it as a small cross, which can be 
 `set_clip_parent` goes through `prepare_edit_plan` like any other edit. The timeline listing
 shows ` parent=clip:3` after a clip that has one, and ` parent=clip:3,offset` when a fixed
 offset places it. A scoped editor needs permission for the clip and for its parent. It also
-needs permission for every layer that a change to a parent moves. A split or a deletion that
-only gives a layer another part to follow, and moves nothing, does not need it. A solo
+needs permission for every layer that a change to a parent moves. Studio checks between
+keys too, since timing changes can move a layer for a single frame. If a long animation
+takes too much work to compare, Studio requires permission for that layer as well.
+A split or a deletion that only gives a layer another part to follow, and moves nothing,
+does not need it. A solo
 render keeps a clip where its parents carry it. The tools that track something in the
 picture or pin a graphic to it refuse a clip with a parent, because they work out where it
 is from its own values.
