@@ -2724,8 +2724,11 @@ fn hdr_picture_review_excludes_only_translucent_frames_over_a_backdrop() {
     let underlay = &mut document.tracks[1].clips[0];
     underlay.track_matte = None;
     underlay.content = ClipContent::Adjustment;
-    let mut lift = effect(81, "brightness", true);
-    lift.parameters.insert("amount".into(), 20);
+    let mut lift = effect(81, "color_wheels", true);
+    lift.parameters.insert(
+        "lift_master_basis_points".into(),
+        kinewright_core::ParamValue::Integer(1500),
+    );
     underlay.effects.push(lift);
     assert_eq!(
         review(&document).frames[2].state,
