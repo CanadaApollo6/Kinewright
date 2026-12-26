@@ -30,6 +30,7 @@ use crate::{
     timeline_ui::{is_internal_marker, linked_members, linked_transition_operations},
 };
 
+mod color_keys;
 mod motion_graph;
 mod shape_section;
 pub(crate) use motion_graph::graph_has_focus;
@@ -4471,6 +4472,40 @@ pub(crate) const fn interpolation_label(interpolation: KeyframeInterpolation) ->
     }
 }
 
+/// The easing of one key; whether it was changed.
+fn interpolation_choice(ui: &mut egui::Ui, interpolation: &mut KeyframeInterpolation) -> bool {
+    let mut changed = false;
+    let combo = egui::ComboBox::from_id_salt("interpolation")
+        .selected_text(interpolation_label(*interpolation))
+        .width(76.0)
+        .show_ui(ui, |ui| {
+            for option in KEYFRAME_INTERPOLATIONS {
+                let choice =
+                    ui.selectable_value(interpolation, option, interpolation_label(option));
+                crate::mixer_ui::record_strip_rect(interpolation_label(option), choice.rect);
+                changed |= choice.changed();
+            }
+        });
+    crate::mixer_ui::record_strip_rect("keyframe_row_easing", combo.response.rect);
+    changed
+}
+
+/// N5 K4: the frame of the key a lane diamond click chose on this clip.
+fn focused_key_frame(ui: &egui::Ui, clip: ClipId) -> Option<TimeCode> {
+    ui.data(|data| {
+        data.get_temp::<(ClipId, TimeCode)>(egui::Id::new(
+            crate::timeline_ui::KEYFRAME_FOCUS_MEMORY_ID,
+        ))
+    })
+    .filter(|(focused_clip, _)| *focused_clip == clip)
+    .map(|(_, frame)| frame)
+}
+
+fn show_focused_key(ui: &egui::Ui, row: egui::Rect) {
+    ui.scroll_to_rect(row, None);
+    (ui.painter()).rect_filled(row.expand(2.0), theme::radius::SM, color::ACCENT_WASH);
+}
+
 /// AU4 §5.4 rule 114: one editable keyframe — `{frame} {value}
 /// {interpolation}` and a remove button.
 ///
@@ -4520,23 +4555,7 @@ pub(crate) fn keyframe_row(
                 },
             ));
             crate::mixer_ui::record_strip_rect("keyframe_row_value", level.rect);
-            egui::ComboBox::from_id_salt("interpolation")
-                .selected_text(interpolation_label(interpolation))
-                .width(76.0)
-                .show_ui(ui, |ui| {
-                    for option in KEYFRAME_INTERPOLATIONS {
-                        if ui
-                            .selectable_value(
-                                &mut interpolation,
-                                option,
-                                interpolation_label(option),
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                    }
-                });
+            changed |= interpolation_choice(ui, &mut interpolation);
             let remove = ui.small_button("×").on_hover_text("Remove this key.");
             crate::mixer_ui::record_strip_rect("keyframe_row_remove", remove.rect);
             action.removed = remove.clicked();
@@ -4548,12 +4567,7 @@ pub(crate) fn keyframe_row(
         });
     });
     if focused {
-        ui.scroll_to_rect(outer.response.rect, None);
-        ui.painter().rect_filled(
-            outer.response.rect.expand(2.0),
-            theme::radius::SM,
-            color::ACCENT_WASH,
-        );
+        show_focused_key(ui, outer.response.rect);
     }
     if changed {
         let edited = Keyframe {
@@ -5013,14 +5027,7 @@ fn motion_curve_list(
     let mut removed_at: Option<TimeCode> = None;
     let mut live = false;
     // N5 K4: a lane diamond click focuses its key's row here.
-    let focus = ui
-        .data(|data| {
-            data.get_temp::<(ClipId, TimeCode)>(egui::Id::new(
-                crate::timeline_ui::KEYFRAME_FOCUS_MEMORY_ID,
-            ))
-        })
-        .filter(|(focused_clip, _)| *focused_clip == clip)
-        .map(|(_, frame)| frame);
+    let focus = focused_key_frame(ui, clip);
     if let Some(curve) = curve {
         next = motion_timing_control(ui, curve);
         for index in 0..curve.keyframes.len() {

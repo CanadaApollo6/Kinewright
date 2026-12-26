@@ -8,9 +8,9 @@ use kinewright_core::{
 };
 
 use super::{
-    InspectorEdits, MAX_KEY_FRAME_OFFSET, MOTION_ADD_KEY, MOTION_CLEAR, effect_value_matches,
-    frame_in_clip, intent_drag_value, is_live_drag, motion_coalesce_key, motion_curve_list,
-    motion_plus_key, motion_static_operation, relative_value_changed,
+    InspectorEdits, MAX_KEY_FRAME_OFFSET, MOTION_ADD_KEY, MOTION_CLEAR, color_keys::ColorKeys,
+    effect_value_matches, frame_in_clip, intent_drag_value, is_live_drag, motion_coalesce_key,
+    motion_curve_list, motion_static_operation, relative_value_changed,
 };
 use crate::{
     mixer_ui::record_strip_rect,
@@ -108,7 +108,9 @@ fn kind_rows(ui: &mut egui::Ui, clip: &Clip, kind: ShapeKind, pending: &mut Insp
                     field.range(POLYGON_SIDES).speed(0.05)
                 }));
                 record_strip_rect("shape_sides", field.rect);
+                sides_changed(clip, kind, *sides, &field, pending);
             });
+            return;
         }
         ShapeKind::Rectangle | ShapeKind::Ellipse => {}
     }
@@ -117,6 +119,33 @@ fn kind_rows(ui: &mut egui::Ui, clip: &Clip, kind: ShapeKind, pending: &mut Insp
             clip: clip.id,
             shape: chosen,
         });
+    }
+}
+
+/// A drag on the number of sides is one step to undo.
+fn sides_changed(
+    clip: &Clip,
+    kind: ShapeKind,
+    sides: u8,
+    field: &egui::Response,
+    pending: &mut InspectorEdits,
+) {
+    if field.drag_started() {
+        pending.begin_gesture();
+    }
+    if !relative_value_changed(field) {
+        return;
+    }
+    let shape = ShapeKind::Polygon { sides };
+    let operation = Operation::SetShapeKind {
+        clip: clip.id,
+        shape,
+    };
+    if is_live_drag(field) {
+        let key = format!("shape_sides:{}", clip.id.0);
+        pending.push_live_value(operation, key, shape == kind);
+    } else {
+        pending.push_value(operation, shape == kind);
     }
 }
 
@@ -152,15 +181,6 @@ impl Row<'_> {
 
     fn keyed(&self, name: &str) -> bool {
         self.effect.keyframes.contains_key(name)
-    }
-
-    fn badge(&self, ui: &mut egui::Ui, name: &str) {
-        if self.keyed(name) {
-            ui.colored_label(
-                color::STATUS_WARNING,
-                egui::RichText::new("KEYFRAMED").size(type_size::CAPTION),
-            );
-        }
     }
 
     /// What one new value writes: a key at the playhead when it has keys.
@@ -204,7 +224,7 @@ impl Row<'_> {
                         .custom_parser(parsed_percent)
                 }),
             );
-            self.badge(ui, name);
+            badge(ui, self.keyed(name));
             field
         });
         let field = field.inner;
@@ -245,7 +265,13 @@ impl Row<'_> {
         stored: SolidColor,
         pending: &mut InspectorEdits,
     ) {
-        let keyed = names.iter().any(|name| self.keyed(name));
+        let keys = ColorKeys {
+            clip: self.clip,
+            effect: self.effect,
+            names,
+            duration: self.duration,
+        };
+        let keyed = keys.keyed();
         let mut rgb = [stored.r, stored.g, stored.b];
         ui.horizontal(|ui| {
             ui.label(label);
@@ -254,38 +280,27 @@ impl Row<'_> {
             });
             let picker = picker.inner;
             record_strip_rect(label, picker.rect);
-            self.badge(ui, names[0]);
+            badge(ui, keyed);
             if picker.clicked() {
                 pending.begin_gesture();
             }
             if picker.changed() {
-                let operations: Vec<_> = (names.iter().zip(rgb))
-                    .map(|(name, channel)| self.write(name, i64::from(channel)))
-                    .collect();
-                let unchanged = (operations.iter())
-                    .all(|operation| effect_value_matches(self.effect, operation, self.at));
+                let (operations, unchanged) = if keyed {
+                    keys.with_key(self.at, rgb)
+                } else {
+                    self.plain_color(names, rgb)
+                };
                 let key = motion_coalesce_key(self.clip.id, self.effect.id, names[0]);
                 pending.extend_live_value(operations, key, unchanged);
             }
         });
+        keys.rows(ui, pending);
         ui.horizontal(|ui| {
             let add = egui::Button::new(MOTION_ADD_KEY).small();
             let add = ui.add_enabled(self.on_clip(), add);
             record_strip_rect(names[0], add.rect);
             if add.clicked() {
-                pending.extend_operations(names.iter().zip(rgb).map(|(name, channel)| {
-                    Operation::UpsertEffectKeyframe {
-                        clip: self.clip.id,
-                        effect: self.effect.id,
-                        name: (*name).to_owned(),
-                        key: motion_plus_key(
-                            self.effect.keyframes.get(*name),
-                            self.at,
-                            i64::from(channel),
-                            limits(name),
-                        ),
-                    }
-                }));
+                pending.extend_operations(keys.with_key(self.at, rgb).0);
             }
             let clear = ui.add_enabled(keyed, egui::Button::new(MOTION_CLEAR).small());
             record_strip_rect(names[1], clear.rect);
@@ -298,6 +313,25 @@ impl Row<'_> {
                 }));
             }
         });
+    }
+
+    /// What a new colour writes when it has no keys.
+    fn plain_color(&self, names: [&str; 3], rgb: [u8; 3]) -> (Vec<Operation>, bool) {
+        let operations: Vec<_> = (names.iter().zip(rgb))
+            .map(|(name, channel)| self.write(name, i64::from(channel)))
+            .collect();
+        let unchanged = (operations.iter())
+            .all(|operation| effect_value_matches(self.effect, operation, self.at));
+        (operations, unchanged)
+    }
+}
+
+fn badge(ui: &mut egui::Ui, keyed: bool) {
+    if keyed {
+        ui.colored_label(
+            color::STATUS_WARNING,
+            egui::RichText::new("KEYFRAMED").size(type_size::CAPTION),
+        );
     }
 }
 
@@ -323,16 +357,5 @@ fn parsed_percent(text: &str) -> Option<f64> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shares_read_and_parse_as_percentages() {
-        assert_eq!(percent(4_000.0), "40 %");
-        assert_eq!(percent(125.0), "1.25 %");
-        for (text, stored) in [("40 %", 4_000.0), (" 1.25%", 125.0), ("7", 700.0)] {
-            assert_eq!(parsed_percent(text), Some(stored));
-        }
-        assert_eq!(parsed_percent("wide"), None);
-    }
-}
+#[path = "shape_section_tests.rs"]
+mod tests;
