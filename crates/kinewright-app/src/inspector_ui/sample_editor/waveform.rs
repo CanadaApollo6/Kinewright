@@ -152,17 +152,9 @@ impl Waveform {
         }
     }
 
-    fn navigate(
-        &mut self,
-        ui: &mut egui::Ui,
-        audio: &SampleAudio,
-        panel: &mut Panel,
-    ) -> Option<u64> {
+    fn navigate(&mut self, ui: &mut egui::Ui, audio: &SampleAudio, panel: &mut Panel) {
         let length = audio.source.end - audio.source.start;
-        let cursor = panel
-            .position(audio)
-            .ok()
-            .map(|t| audio.source.start + (t - audio.at));
+        let cursor = panel.source_position(audio);
         let at = cursor
             .unwrap_or(audio.source.start)
             .min(audio.source.end - 1);
@@ -198,7 +190,6 @@ impl Waveform {
             }
             ui.label(format!("{size} samples"));
         });
-        cursor
     }
 
     pub(super) fn show(
@@ -210,7 +201,7 @@ impl Waveform {
         panel: &mut Panel,
         unavailable: bool,
     ) {
-        let cursor = self.navigate(ui, audio, panel);
+        self.navigate(ui, audio, panel);
         if ui.is_enabled() {
             self.load(app, ui.ctx(), clip.asset, audio);
         } else {
@@ -253,7 +244,7 @@ impl Waveform {
                 ),
             }
         }
-        if (response.clicked() || response.dragged())
+        if (response.clicked() || response.dragged() || response.drag_stopped())
             && let Some(pos) = response.interact_pointer_pos()
         {
             let fraction = ((pos.x - plot.left()) / plot.width()).clamp(0.0, 1.0);
@@ -277,6 +268,7 @@ impl Waveform {
                 );
             }
         }
+        let cursor = panel.source_position(audio);
         if let Some(current) =
             cursor.filter(|at| self.visible.contains(at) || *at == self.visible.end)
         {

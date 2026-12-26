@@ -90,6 +90,12 @@ impl Panel {
             .ok_or("Choose a sample in this clip.")
     }
 
+    pub(super) fn source_position(&self, audio: &SampleAudio) -> Option<u64> {
+        self.position(audio)
+            .ok()
+            .map(|at| audio.source.start + (at - audio.at))
+    }
+
     fn key_at(&self, audio: &SampleAudio) -> Result<u64, &'static str> {
         let local = self.position(audio)? - audio.at;
         if local >= audio.source.end - audio.source.start {
