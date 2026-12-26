@@ -514,7 +514,25 @@ fn export_rejects_the_first_disputed_pair_even_before_the_conflicting_packet() {
         put_recording(&mut doc, 0, source, 48_000);
         doc
     };
-    let mut disputed = clip(boundary..boundary + 1);
+    let name = packet_index::tests::named(file.path(), None).for_edits();
+    assert!(matches!(INDEXES.find(&name), Found::Missing));
+    let counting = INDEXES.claim(&name).unwrap();
+    let disputed = clip(boundary..boundary + 1);
+    let safe = clip(boundary - 1..boundary);
+    check_pcm(&live_chunk(&safe, 0).unwrap(), &[0.25, -0.25]);
+    let dry = live_chunk(&disputed, 0);
+    let mut wet = disputed.clone();
+    set(&mut wet, 1, correction(boundary..boundary + 1));
+    let repaired = live_chunk(&wet, 0);
+    let mut guarded = safe.clone();
+    set(&mut guarded, 1, correction(boundary - 1..boundary));
+    let guard = live_chunk(&guarded, 0);
+    drop(counting);
+    assert_eq!(
+        [dry, repaired, guard],
+        std::array::from_fn(|_| Err(positioned::uncertain()))
+    );
+
     let reject = |doc: &Document| {
         assert_eq!(
             crate::export::mix_audio(doc, &parity_settings(doc.fps)),
@@ -523,12 +541,147 @@ fn export_rejects_the_first_disputed_pair_even_before_the_conflicting_packet() {
         assert_eq!(live_chunk(doc, 0), Err(positioned::uncertain()));
     };
     reject(&disputed);
-    set(&mut disputed, 1, correction(boundary..boundary + 1));
-    reject(&disputed);
-    let mut safe = clip(boundary - 1..boundary);
+    reject(&wet);
     check_pcm(&delivered(&safe), &[0.25, -0.25]);
-    set(&mut safe, 1, correction(boundary - 1..boundary));
-    reject(&safe);
+    reject(&guarded);
+}
+
+#[test]
+fn a_cold_stream_checks_the_next_stamp_before_releasing_a_late_pair() {
+    use packet_index::tests::{Point, hooked, named};
+    crate::initialize_ffmpeg().unwrap();
+    let clean = GeneratedMedia::ffmpeg(
+        "late-overlap-source",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.25|-0.25:s=48000:n=4800:d=6",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        "mkv",
+    );
+    let shifted = |shift| {
+        GeneratedMedia::ffmpeg(
+            "late-overlap",
+            &[
+                "-i",
+                clean.path().to_str().unwrap(),
+                "-c",
+                "copy",
+                "-bsf:a",
+                &format!(r"setts=ts=TS+({shift})*gte(TS\,5000)"),
+            ],
+            "mkv",
+        )
+    };
+    let overlap = shifted(-90);
+    let gap = shifted(90);
+    let play = |file: &GeneratedMedia, end, repair| {
+        let name = named(file.path(), None).for_edits();
+        assert!(matches!(INDEXES.find(&name), Found::Missing));
+        let _counting = INDEXES.claim(&name).unwrap();
+        let mut doc = fixture(file.path(), false);
+        doc.media_pool[0].duration = TimeCode(160);
+        put_recording(&mut doc, 0, 0..end, 6 * 48_000);
+        if repair {
+            set(&mut doc, 1, correction(end - 1..end));
+        }
+        hooked(
+            |point| assert_ne!(point, Point::Wait),
+            || AudioMixer::open(&doc, TimeCode::ZERO, 48_000, 2, None)?.render_remaining(),
+        )
+    };
+    let boundary = 4910 * 48;
+    let pcm = [0.25, -0.25].repeat(5 * 48_000);
+    check_pcm(&play(&clean, 5 * 48_000, false).unwrap(), &pcm);
+    let mut gapped = pcm.clone();
+    gapped.extend([0.; 2 * 4320]);
+    gapped.extend([0.25, -0.25]);
+    check_pcm(&play(&gap, 5090 * 48 + 1, false).unwrap(), &gapped);
+    check_pcm(
+        &play(&overlap, boundary, false).unwrap(),
+        &pcm[..2 * 4910 * 48],
+    );
+    for (end, repair) in [(boundary + 1, false), (boundary, true)] {
+        assert_eq!(
+            play(&overlap, end, repair).err(),
+            Some(positioned::uncertain()),
+            "end={end} repair={repair}"
+        );
+    }
+}
+
+#[test]
+fn a_cold_clock_checks_past_jitter_and_reuses_the_accepted_pairs() {
+    use packet_index::tests::{Point, hooked, named};
+    crate::initialize_ffmpeg().unwrap();
+    let clean = GeneratedMedia::ffmpeg(
+        "cold-jitter",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=(n+1)/32768|-(24000-n)/32768:s=48000:n=960:d=0.5",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        "mkv",
+    );
+    let shifted = |stamps| {
+        GeneratedMedia::ffmpeg(
+            "jitter-shift",
+            &[
+                "-i",
+                clean.path().to_str().unwrap(),
+                "-c",
+                "copy",
+                "-bsf:a",
+                stamps,
+            ],
+            "mkv",
+        )
+    };
+    let drift = shifted(r"setts=ts=TS-10*gte(TS\,200)");
+    let overlap = shifted(r"setts=ts=TS-10*gte(TS\,200)-19*gte(TS\,220)");
+    let boundary = 191 * 48;
+    let pcm = (0_i16..24_000)
+        .flat_map(|n| [f32::from(n + 1) / 32768., f32::from(n - 24_000) / 32768.])
+        .collect::<Vec<_>>();
+    let play = |file: &GeneratedMedia, end| {
+        let name = named(file.path(), None).for_edits();
+        assert!(matches!(INDEXES.find(&name), Found::Missing));
+        let _counting = INDEXES.claim(&name).unwrap();
+        let mut doc = fixture(file.path(), false);
+        doc.media_pool[0].duration = TimeCode(13);
+        put_recording(&mut doc, 0, 0..end, 24_000);
+        let mut mixer = AudioMixer::open(&doc, TimeCode::ZERO, 48_000, 2, None)?;
+        mixer.render_remaining()
+    };
+    check_pcm(&play(&drift, 24_000).unwrap(), &pcm);
+    check_pcm(&play(&overlap, boundary).unwrap(), &pcm[..2 * 191 * 48]);
+    assert_eq!(
+        play(&overlap, boundary + 1).err(),
+        Some(positioned::uncertain())
+    );
+
+    let cancel = kinewright_core::AgentCancel::default();
+    let stop = cancel.clone();
+    let mut packets = 0;
+    let result = hooked(
+        move |point| {
+            if point == Point::Packet {
+                packets += 1;
+                if packets == 12 {
+                    stop.cancel();
+                }
+            }
+        },
+        || cancel.scope(|| play(&drift, boundary)),
+    );
+    assert_eq!(result, Err(MediaError::Cancelled));
+    check_pcm(&play(&drift, boundary).unwrap(), &pcm[..2 * 191 * 48]);
 }
 
 #[test]
