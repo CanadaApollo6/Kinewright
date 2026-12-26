@@ -2279,6 +2279,88 @@ fn a_frozen_tail_can_change_parents_again_at_a_join_after_a_handover() {
 }
 
 #[test]
+fn a_frozen_tail_does_not_cross_a_gap_when_its_sibling_inherits_the_left_parent() {
+    check_parent_gap(false, false);
+}
+
+#[test]
+fn a_frozen_tail_does_not_cross_a_gap_when_the_link_was_set_before_the_cut() {
+    check_parent_gap(true, false);
+}
+
+#[test]
+fn a_frozen_tail_can_reuse_the_id_of_a_deleted_parent() {
+    check_parent_gap(true, true);
+}
+
+fn check_parent_gap(place_at_start: bool, reuse_id: bool) {
+    let (mut before, parent, [first, second]) = two_frozen_children(true, 90);
+    let move_to = |clip, to| Operation::MoveClip {
+        clip,
+        to_track: A1,
+        to: TimeCode(to),
+    };
+    if place_at_start {
+        apply(&mut before, &move_to(second, 70));
+        apply(&mut before, &move_to(first, 10));
+    }
+    let right = before.next_clip_id().unwrap();
+    for at in [30, 20, 10] {
+        apply(
+            &mut before,
+            &Operation::SplitClip {
+                clip: parent,
+                at: TimeCode(at),
+            },
+        );
+    }
+    let remove = before.tracks[0].clips[1].id;
+    if !reuse_id {
+        place(&mut before, A1, 1, 200, 5);
+    }
+    if !place_at_start {
+        apply(
+            &mut before,
+            &Operation::SetClipParent {
+                clip: first,
+                parent: Some(remove),
+                keep_at: None,
+                offset: None,
+            },
+        );
+    }
+    assert_eq!(before.clip(first).unwrap().parent_clip(), Some(remove));
+    assert_eq!(before.clip(second).unwrap().parent_clip(), Some(right));
+
+    let mut after = before.clone();
+    apply(&mut after, &Operation::DeleteClip { clip: remove });
+    assert_eq!(after.clip(first).unwrap().parent_clip(), Some(parent));
+
+    let trim_to = |clip, end| Operation::TrimRemappedClip {
+        clip,
+        start: TimeCode::ZERO,
+        end: TimeCode(end),
+    };
+    let cut = 30 - before.clip(first).unwrap().timeline_start.0;
+    apply(&mut after, &trim_to(first, cut));
+    let tail = after.next_clip_id().unwrap();
+    assert_eq!(tail == remove, reuse_id);
+    apply(
+        &mut after,
+        &Operation::SplitClip {
+            clip: second,
+            at: TimeCode(90),
+        },
+    );
+    apply(&mut after, &trim_to(second, cut - 10));
+    apply(&mut after, &move_to(tail, 91));
+    assert_eq!(after.clip(tail).unwrap().parent_clip(), Some(right));
+    assert!(slipped_layers(&before, &after).is_empty());
+    apply(&mut after, &move_to(tail, 89));
+    assert_eq!(slipped_layers(&before, &after), [tail]);
+}
+
+#[test]
 fn a_frozen_tail_can_follow_the_next_piece_of_an_already_cut_parent() {
     let (mut before, parent, [first, second]) = two_frozen_children(true, 120);
     let right = before.next_clip_id().unwrap();
@@ -2413,6 +2495,15 @@ fn two_moved_tails_still_have_separate_origins_when_the_parent_is_split_later() 
 
 #[test]
 fn two_moved_tails_keep_their_origins_when_a_child_on_the_same_track_is_cut() {
+    check_nested_freeze(false);
+}
+
+#[test]
+fn a_frozen_tail_can_reuse_an_id_while_its_own_child_is_being_cut() {
+    check_nested_freeze(true);
+}
+
+fn check_nested_freeze(reuse_id: bool) {
     let (mut before, _, [first, _]) = two_frozen_children(true, 90);
     apply(
         &mut before,
@@ -2434,7 +2525,12 @@ fn two_moved_tails_keep_their_origins_when_a_child_on_the_same_track_is_cut() {
             offset: None,
         },
     );
+    let removed = reuse_id.then(|| place(&mut before, V1, 1, 200, 10));
     let mut after = before.clone();
+    if let Some(clip) = removed {
+        apply(&mut after, &Operation::DeleteClip { clip });
+        assert_eq!(after.next_clip_id().unwrap(), clip);
+    }
     let short = after.next_clip_id().unwrap();
     apply(
         &mut after,
