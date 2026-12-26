@@ -3019,6 +3019,7 @@ fn audio_tail_document(
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
                 parent: None,
+                time_remap: None,
             }],
         }],
         media_pool: vec![asset.clone()],
@@ -7187,6 +7188,9 @@ fn evaluate_music_fit(
             clip.speed_percent
         ));
     }
+    if clip.time_remap.is_some() {
+        errors.push("music clip changes speed; expected real-time 100%".to_owned());
+    }
     let source_start = clip.source_range.start;
     let nearest = nearest_frame_distance(source_start, source_beats);
     let tolerance = tolerance_source_frames.0.cast_unsigned();
@@ -8049,7 +8053,7 @@ fn evaluate_program_audio_continuous(
         && media_clips[0].audio_gain_tenth_db == 0
         && media_clips[0].audio_fade_in_frames == TimeCode::ZERO
         && media_clips[0].audio_fade_out_frames == TimeCode::ZERO
-        && media_clips[0].speed_percent == 100
+        && media_clips[0].plays_in_real_time()
         && media_clips[0].effects.is_empty()
         && media_clips[0].transition_in.is_none();
     assertion_result(
@@ -8728,6 +8732,9 @@ fn evaluate_no_visual_transitions_effects_or_retiming(
                 clip.id, clip.speed_percent
             ));
         }
+        if clip.time_remap.is_some() {
+            violations.push(format!("clip {} changes speed", clip.id));
+        }
     }
     assertion_result(
         "hard-cut video track",
@@ -8816,7 +8823,7 @@ fn evaluate_title_card(
         && title.caption_preset.is_none();
     let clip_is_plain = clip.effects.is_empty()
         && clip.transition_in.is_none()
-        && clip.speed_percent == 100
+        && clip.plays_in_real_time()
         && clip.audio_gain_tenth_db == 0
         && clip.audio_fade_in_frames == TimeCode::ZERO
         && clip.audio_fade_out_frames == TimeCode::ZERO;
@@ -9137,7 +9144,7 @@ fn evaluate_audio_present(document: &Document) -> AssertionResult {
         .tracks
         .iter()
         .flat_map(|track| &track.clips)
-        .filter(|clip| clip.speed_percent == 100 && document.clip_plays_media(clip))
+        .filter(|clip| clip.plays_in_real_time() && document.clip_plays_media(clip))
         .count();
     assertion_result(
         "timeline audio present",
@@ -9659,6 +9666,7 @@ mod tests {
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
                     parent: None,
+                    time_remap: None,
                 }],
             }],
             media_pool: vec![asset],
@@ -9740,6 +9748,7 @@ mod tests {
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
             parent: None,
+            time_remap: None,
         }
     }
 
@@ -12094,6 +12103,7 @@ mod tests {
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
                 parent: None,
+                time_remap: None,
             }],
         });
         let mut context = FixtureContext::default();

@@ -218,6 +218,9 @@ impl Timeline<'_> {
     /// Returns an operation error when the clip's source is missing or its
     /// frames cannot be mapped.
     pub fn clip_duration(&self, clip: &Clip) -> Result<TimeCode, OpError> {
+        if let Some(remap) = &clip.time_remap {
+            return Ok(remap.duration);
+        }
         self.project
             .clip_duration_at(clip, clip.speed_percent, self.fps)
     }
@@ -386,7 +389,7 @@ impl Document {
         let mut seen = BTreeSet::new();
         let mut waiting = Vec::new();
         let mut plays = |clip: &Clip, waiting: &mut Vec<CompositeId>| {
-            if clip.speed_percent != 100 {
+            if !clip.plays_in_real_time() {
                 return false;
             }
             if let ClipContent::Composite(shot) = clip.content {
@@ -1551,7 +1554,7 @@ fn check_breakable(doc: &Document, shown: &[(TrackId, Clip)]) -> Result<Composit
         if !kinds.insert(audio) {
             return refuse("it was selected together with another copy of the shot");
         }
-        if clip.speed_percent != 100 {
+        if !clip.plays_in_real_time() {
             return refuse("its speed was changed");
         }
         if !clip.enabled || clip.enabled_curve.is_some() {

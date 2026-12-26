@@ -14,7 +14,7 @@ use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
-pub const INSPECTOR_TOOL_NAMES: [&str; 102] = [
+pub const INSPECTOR_TOOL_NAMES: [&str; 103] = [
     "get_timeline_state",
     // IN1 §6.1 rule 1: two internal capabilities, reached only through
     // `invoke_capability` and never added to `COMPACT_TOOL_NAMES`.
@@ -58,6 +58,8 @@ pub const INSPECTOR_TOOL_NAMES: [&str; 102] = [
     // MO6: registry-only, the graphics that come with the editor.
     "list_graphics",
     "plan_graphic",
+    // MO4: registry-only, slow motion around one moment.
+    "plan_speed_ramp",
     "get_source_info",
     "plan_source_program_edit",
     "get_review_range",
@@ -371,6 +373,8 @@ pub fn operation_tool_name(operation: &Operation) -> &'static str {
         Operation::SetClipTrackMatte { .. } => "set_clip_track_matte",
         Operation::PasteClips { .. } => "paste_clips",
         Operation::SetProjectFormat { .. } => "set_project_format",
+        Operation::SetClipTimeRemap { .. } => "set_clip_time_remap",
+        Operation::TrimRemappedClip { .. } => "trim_remapped_clip",
         Operation::SetClipParent { .. } => "set_clip_parent",
         Operation::AddShapeClip { .. } => "add_shape_clip",
         Operation::SetShapeKind { .. } => "set_shape_kind",
@@ -618,6 +622,8 @@ fn operation_tool(
         "InComposite" => ", editing inside a composite shot with one ordinary operation".to_owned(),
         "SetClipTrackMatte" => ", giving a clip the shape of another video track: a track matte, such as footage showing through title letters. A null matte is the only clear, and an omitted one is an error".to_owned(),
         "SetProjectFormat" => ", setting the project's picture size and frame rate".to_owned(),
+        "SetClipTimeRemap" => ", changing a clip's speed over time: a speed ramp, freeze or reverse inside one clip".to_owned(),
+        "TrimRemappedClip" => ", moving the ends of a clip that has a speed curve".to_owned(),
         "SetClipParent" => ", making a clip follow another one, so that it moves, turns and scales with it: layer parenting. A null parent is the only clear".to_owned(),
         "AddShapeClip" => ", drawing a rectangle, rounded rectangle, ellipse, line, arrow or polygon on a video track".to_owned(),
         "SetShapeKind" => ", changing what a shape clip draws while its size and look stay".to_owned(),
@@ -802,6 +808,13 @@ fn operation_tool(
         ),
         "SetProjectFormat" => description.push_str(
             " get_timeline_state shows the current size and fps. Send both, repeating the one that stays. Sides are even, from 16 to 8192. Composite shots that had the old size follow; others keep theirs. Positions and scales stay the same share of the frame. Footage is stretched over a frame of another shape unless keep_shapes is true, which crops it. preview.size_change of the prepared plan lists the clips this stretches or crops, the layers that move, and what to check afterwards. The rate changes only while the project has no clips, markers, motion tracks or synced cameras. The person is asked before the format of a project with clips changes.",
+        ),
+        // MO4: what the numbers mean, then what else changes.
+        "SetClipTimeRemap" => description.push_str(
+            " plan_speed_ramp writes this for a slow-down around one moment. Each point's at is a frame of the clip, counted from its start, and its value is a place in the source in thousandths of a source frame. A steeper line plays faster, a flat one holds a frame and a falling one plays backwards. The clip lasts duration frames and must fit before the next clip. sampling blend mixes neighbouring frames of a recording. The sound is muted throughout. The curve replaces speed_percent; set_clip_speed takes it away again.",
+        ),
+        "TrimRemappedClip" => description.push_str(
+            " start and end are frames counted from the clip's present start, so a negative start shows more before it. Every frame that stays shows the same picture. trim_clip is for clips without a speed curve.",
         ),
         "SetClipParent" => description.push_str(
             " parent is a clip on a video track of the same timeline. Only its transform is inherited, not its opacity, switch or transition, and it is read at the frame shown, also outside the parent's own range. keep_at is a timeline frame at which the clip stays where it is on screen; a fixed offset is stored and the clip's own values and keys stay as they are. With a null keep_at any offset is dropped, and the clip may jump. Send both fields every time. A clip cannot follow itself, directly or through others, and at most 16 parents follow one another. A clip that others follow cannot be deleted: first clear their parents. preview.out_of_step of a prepared plan names layers that it moves in time against a parent with keys. For a parent without a picture, use a solid clip with an opacity effect at 0.",
@@ -1272,7 +1285,7 @@ mod tests {
     }
 
     #[test]
-    fn every_operation_variant_produces_a_valid_object_tool_schema() {
+    fn operation_tools_keep_their_names_and_order() {
         let tools = operation_tools().unwrap();
         let names = tools
             .iter()
@@ -1361,13 +1374,20 @@ mod tests {
                 // MO5, track mattes.
                 "set_clip_track_matte",
                 "set_project_format",
+                // MO4, speed ramps.
+                "set_clip_time_remap",
+                "trim_remapped_clip",
                 "set_clip_parent",
                 // Shapes.
                 "add_shape_clip",
                 "set_shape_kind",
             ]
         );
-        for definition in tools {
+    }
+
+    #[test]
+    fn every_operation_variant_produces_a_valid_object_tool_schema() {
+        for definition in operation_tools().unwrap() {
             assert!(
                 definition.tool.input_schema.contains_key("type")
                     || definition.tool.input_schema.contains_key("$ref")

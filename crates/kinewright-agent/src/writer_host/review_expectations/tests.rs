@@ -113,6 +113,7 @@ fn clip(id: u64, asset: u64, at: i64, start: i64, end: i64) -> Clip {
         blend_mode: BlendMode::Normal,
         track_matte: None,
         parent: None,
+        time_remap: None,
     }
 }
 

@@ -593,6 +593,7 @@ fn clip(id: u64, asset: AssetId, source: Range<u64>, at: u64) -> Clip {
         blend_mode: BlendMode::Normal,
         track_matte: None,
         parent: None,
+        time_remap: None,
     }
 }
 

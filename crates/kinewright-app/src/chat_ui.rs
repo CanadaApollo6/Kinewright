@@ -3580,6 +3580,7 @@ mod tests {
             blend_mode: BlendMode::Normal,
             track_matte: None,
             parent: None,
+            time_remap: None,
         };
         let document = Document {
             resolution: (64, 36),

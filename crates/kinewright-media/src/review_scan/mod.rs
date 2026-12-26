@@ -524,6 +524,9 @@ pub enum ExclusionReason {
     /// A composite shot draws on the frame. Its layers are not compared
     /// against their sources.
     CompositeShot,
+    /// The clip's speed follows a curve, so its frames may repeat, run
+    /// backwards or mix.
+    SpeedCurve,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

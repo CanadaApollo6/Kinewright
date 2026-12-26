@@ -199,6 +199,9 @@ mod mo2_perf_fixtures;
 mod mo3_fixtures;
 #[cfg(test)]
 mod mo3_sound_fixtures;
+/// MO4: a clip whose speed changes shows the frames its curve names.
+#[cfg(test)]
+mod mo4_fixtures;
 #[cfg(test)]
 mod mo5_fixtures;
 /// Generated cameras at one event, and cutting between them from sync to

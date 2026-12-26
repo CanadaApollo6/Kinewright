@@ -20,6 +20,7 @@ impl KinewrightApp {
     pub(crate) fn play_program_from(&mut self, position: TimeCode) {
         if self.program_playback_ready() {
             self.edit_loop = None;
+            self.drawn_timeline = None;
             self.playback.play(position);
         }
     }

@@ -400,7 +400,6 @@ impl<V> KeptFrames<V> {
     }
 
     /// The kept frames.
-    #[cfg(test)]
     pub(crate) fn values(&self) -> impl Iterator<Item = &V> {
         self.frames.iter().map(|kept| &kept.value)
     }
@@ -2103,6 +2102,18 @@ impl<K: Clone + Eq + Hash, F: Weighed> Readers<K, F> {
         (self.slots.iter().find(|slot| slot.id == id))
             .map(|slot| slot.retained.clone())
             .unwrap_or_default()
+    }
+
+    /// MO4: whether `at` is lookahead of a source that plays backwards: all
+    /// that reader `id` is to decode comes before what is shown now.
+    pub(crate) fn runs_backwards(&self, id: u64, at: i64) -> bool {
+        let Some(slot) = self.slots.iter().find(|slot| slot.id == id) else {
+            return false;
+        };
+        let shown = self.required.times(&slot.key).min();
+        slot.plan.lookahead.contains(&at)
+            && slot.plan.required.is_empty()
+            && (slot.plan.lookahead.iter()).all(|time| shown.is_some_and(|shown| *time < shown))
     }
 
     /// K-2: whether a required frame has no frame, failure, reservation or

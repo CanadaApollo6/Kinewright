@@ -1831,6 +1831,7 @@ pub(super) fn room_tone_fill_clip(
         blend_mode: kinewright_core::BlendMode::Normal,
         track_matte: None,
         parent: None,
+        time_remap: None,
     }
 }
 
@@ -2276,7 +2277,7 @@ pub(super) fn dialogue_spoken_spans(
     {
         for clip in &track.clips {
             if !document.clip_plays_media(clip)
-                || clip.speed_percent != 100
+                || !clip.plays_in_real_time()
                 || no_audio.contains(&clip.asset)
             {
                 continue;

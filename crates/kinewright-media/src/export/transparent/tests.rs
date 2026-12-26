@@ -1199,3 +1199,51 @@ fn two_mask_windows_leave_the_gap_between_them_clear() {
     );
     assert!(image.pixels().any(|p| p[3] > 0 && p[3] < u16::MAX));
 }
+
+#[test]
+fn a_frozen_clip_exports_with_a_reversing_blended_luma_matte() {
+    use crate::mo4_fixtures::{SIZE, counting, running_back};
+
+    if fixture_gpu_or_skip().is_none() {
+        return;
+    }
+    let (_media, asset) = counting(SIZE, 8, 8);
+    let mut project = running_back(&asset, 50, true);
+    let mut picture = project.tracks[0].clone();
+    picture.id = TrackId(2);
+    let mut held = shaped(picture.clips.remove(0), 1, MatteChannel::Luma, false);
+    held.id = ClipId(2);
+    held.timeline_start = TimeCode(9);
+    held.source_range = TimeCode(1)..TimeCode(2);
+    let freeze = held.time_remap.as_mut().unwrap();
+    freeze.duration = TimeCode(6);
+    freeze.curve.keyframes.truncate(1);
+    freeze.curve.keyframes[0].value = 1_000;
+    picture.clips.push(held);
+    project.tracks.push(picture);
+    project.duration = TimeCode(15);
+    project.validate().unwrap();
+
+    let directory = TempDirectory::new("transparent-reverse");
+    let folder = directory.path("card");
+    let report = export(&project, 2, &folder, LutLibrary::default()).unwrap();
+    assert_eq!(report.frames, 6);
+
+    // At 9..15 the matte shows 2, 1.5, 1, 0.5, 0, then nothing. The first
+    // two bars are the low bits. Half linear white has BT.709 luma 0.706.
+    let mix = 0.706_f32;
+    let clear = [0.0, 0.0];
+    let alpha = [[0.0, 1.0], [mix, mix], [1.0, 0.0], [mix, 0.0], clear, clear];
+    for (index, expected) in alpha.into_iter().enumerate() {
+        let image = read(&folder.join(format!("card_{:05}.png", index + 1)));
+        let bars = [SIZE.0 / 20, 3 * SIZE.0 / 20].map(|x| image.get_pixel(x, SIZE.1 / 2).0);
+        for (pixel, want) in bars.into_iter().zip(expected) {
+            let actual = f32::from(pixel[3]) / f32::from(u16::MAX);
+            assert!((actual - want).abs() < 0.02, "{index}: {bars:?}");
+        }
+        if index == 1 {
+            // At equal alpha the frozen picture still reads as frame 1.
+            assert!(bars[0][0] > 63_000 && bars[1][0] < 2_000, "{bars:?}");
+        }
+    }
+}

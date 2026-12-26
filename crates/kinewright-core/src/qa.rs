@@ -248,16 +248,18 @@ pub fn qa_document(document: &Document) -> QaReport {
                 ));
             }
             if matches!(clip.content, ClipContent::Media)
-                && clip.speed_percent != 100
+                && !clip.plays_in_real_time()
                 && !clip.picture_only
             {
+                let speed = if clip.time_remap.is_some() {
+                    "has a changing speed".to_owned()
+                } else {
+                    format!("is retimed to {}%", clip.speed_percent)
+                };
                 issues.push(issue(
                     QaSeverity::Warning,
                     "retimed_audio_muted",
-                    format!(
-                        "Clip {} is retimed to {}%; its audio is muted.",
-                        clip.id, clip.speed_percent
-                    ),
+                    format!("Clip {} {speed}; its audio is muted.", clip.id),
                     Some(track.id),
                     Some(clip.id),
                     Some(clip.timeline_start..end),
@@ -1086,6 +1088,7 @@ mod tests {
                         blend_mode: crate::BlendMode::Normal,
                         track_matte: None,
                         parent: None,
+                        time_remap: None,
                     },
                     Clip {
                         enabled: true,
@@ -1111,6 +1114,7 @@ mod tests {
                         blend_mode: crate::BlendMode::Normal,
                         track_matte: None,
                         parent: None,
+                        time_remap: None,
                     },
                 ],
             }],
@@ -1166,6 +1170,7 @@ mod tests {
             blend_mode: crate::BlendMode::Normal,
             track_matte: None,
             parent: None,
+            time_remap: None,
         };
         let document = Document {
             tracks: vec![
@@ -1358,6 +1363,7 @@ mod tests {
                     blend_mode: crate::BlendMode::Normal,
                     track_matte: None,
                     parent: None,
+                    time_remap: None,
                 }],
             }],
             duration: TimeCode(30),
@@ -1826,6 +1832,7 @@ mod tests {
                     blend_mode: crate::BlendMode::Normal,
                     track_matte: None,
                     parent: None,
+                    time_remap: None,
                 }],
             }],
             duration: TimeCode(30),

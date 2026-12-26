@@ -3243,6 +3243,7 @@ pub(crate) fn simple_document(asset: MediaAsset, resolution: (u32, u32)) -> Docu
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
                 parent: None,
+                time_remap: None,
             }],
         }],
         media_pool: vec![asset],

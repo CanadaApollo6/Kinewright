@@ -1784,6 +1784,7 @@ fn cc6_per_node_contribution_order_matches_production_z_order() {
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
                 parent: None,
+                time_remap: None,
             }],
         })
         .collect();

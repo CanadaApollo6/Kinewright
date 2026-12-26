@@ -42,7 +42,9 @@ structurally desynchronize the pair.
   resped; remapping them through the effective rate is mechanical but
   deferred to keep this change reviewable.
 - **No speed ramping.** Keyframed speed interacts with VFR mapping and is a
-  separate, deliberate milestone.
+  separate, deliberate milestone. It came later: see
+  [MO4 speed ramps](MO4-SPEED-RAMPS.md), where `clip_time_map` also took the
+  place of `clip_effective_fps`.
 - No dedicated H.264 speed parity test: speed adds no render code — preview
   and export share `media_source_for_clip`, whose mapping is unit-tested, and
   the existing parity suite covers the shared path.

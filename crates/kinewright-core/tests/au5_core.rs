@@ -1324,6 +1324,7 @@ fn gap_corpus_tracks() -> Vec<Track> {
         blend_mode: kinewright_core::BlendMode::Normal,
         track_matte: None,
         parent: None,
+        time_remap: None,
     };
     vec![
         Track {
@@ -1378,6 +1379,7 @@ fn gap_corpus_tracks() -> Vec<Track> {
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
                     parent: None,
+                    time_remap: None,
                 },
                 media_clip(7, AssetId(2), 20, 0..10),
             ],

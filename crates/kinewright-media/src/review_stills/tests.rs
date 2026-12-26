@@ -319,6 +319,7 @@ fn s5_c6_decode_stills_page_emits_decoded_and_reference_stills_with_bound_pts() 
                     blend_mode: BlendMode::Normal,
                     track_matte: None,
                     parent: None,
+                    time_remap: None,
                 }],
             },
             Track {
@@ -346,6 +347,7 @@ fn s5_c6_decode_stills_page_emits_decoded_and_reference_stills_with_bound_pts() 
                     blend_mode: BlendMode::Normal,
                     track_matte: None,
                     parent: None,
+                    time_remap: None,
                 }],
             },
         ],
@@ -487,6 +489,7 @@ fn s5_c6_fix1_stills_page_seeks_instead_of_decoding_from_frame_zero() {
                 blend_mode: BlendMode::Normal,
                 track_matte: None,
                 parent: None,
+                time_remap: None,
             }],
         }],
         ..Document::default()

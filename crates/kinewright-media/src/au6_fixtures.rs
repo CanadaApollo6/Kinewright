@@ -460,6 +460,7 @@ fn media_clip(spec: &kinewright_core::Au6ClipSpec) -> Clip {
         blend_mode: kinewright_core::BlendMode::Normal,
         track_matte: None,
         parent: None,
+        time_remap: None,
     }
 }
 

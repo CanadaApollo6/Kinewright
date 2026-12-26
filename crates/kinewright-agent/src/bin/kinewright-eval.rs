@@ -2444,6 +2444,7 @@ fn cc7_timeline_document(assets: Vec<MediaAsset>) -> Result<Document, EvalError>
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
             parent: None,
+            time_remap: None,
         });
         timeline_start = timeline_start
             .checked_add(duration)
@@ -2925,6 +2926,7 @@ fn au6_fixture_from_sources(
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
                     parent: None,
+                    time_remap: None,
                 })
                 .collect(),
         })
@@ -3942,6 +3944,7 @@ fn fixture_real_event_multicam() -> Result<PreparedFixture, EvalError> {
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
                     parent: None,
+                    time_remap: None,
                 }],
             },
             Track {
@@ -3970,6 +3973,7 @@ fn fixture_real_event_multicam() -> Result<PreparedFixture, EvalError> {
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
                     parent: None,
+                    time_remap: None,
                 }],
             },
         ],
@@ -4948,6 +4952,7 @@ fn timeline_document(
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
             parent: None,
+            time_remap: None,
         });
         timeline_start = timeline_start
             .checked_add(duration)
@@ -8545,6 +8550,7 @@ mod tests {
                         blend_mode: kinewright_core::BlendMode::Normal,
                         track_matte: None,
                         parent: None,
+                        time_remap: None,
                     })
                     .collect(),
             })

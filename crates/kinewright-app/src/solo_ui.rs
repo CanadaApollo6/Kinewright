@@ -397,6 +397,7 @@ pub(crate) mod tests {
             blend_mode: BlendMode::Screen,
             track_matte: None,
             parent: None,
+            time_remap: None,
         };
         let document = Document {
             resolution: (3840, 2160),
@@ -495,6 +496,7 @@ pub(crate) mod tests {
                 blend_mode: blend,
                 track_matte: None,
                 parent: None,
+                time_remap: None,
             };
             let document = Document {
                 resolution: (320, 180),
@@ -569,6 +571,7 @@ pub(crate) mod tests {
             blend_mode: BlendMode::Normal,
             track_matte: None,
             parent: None,
+            time_remap: None,
         };
         let track = |id, clip| Track {
             id: TrackId(id),
@@ -703,6 +706,7 @@ pub(crate) mod tests {
             blend_mode: BlendMode::Normal,
             track_matte: None,
             parent: None,
+            time_remap: None,
         };
         let track = |id, clip| Track {
             id: TrackId(id),

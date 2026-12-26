@@ -1,6 +1,6 @@
 use kinewright_core::{
-    ClipContent, Document, ImportRecord, LossCode, MediaKind, TimeCode, TrackKind,
-    clip_effective_fps, map_frames,
+    ClipContent, Document, ImportRecord, LossCode, MediaKind, TimeCode, TrackKind, map_frames,
+    speed_scaled_fps,
 };
 use kinewright_interchange::{
     Time,
@@ -164,7 +164,8 @@ pub fn check(
                 let source_frame = if let ClipContent::Freeze(freeze) = &clip.content {
                     freeze.source_frame
                 } else {
-                    let effective = clip_effective_fps(asset.fps, clip).unwrap();
+                    assert!(clip.time_remap.is_none(), "an import keeps one speed");
+                    let effective = speed_scaled_fps(asset.fps, clip.speed_percent).unwrap();
                     let local = TimeCode(frame - clip.timeline_start.0);
                     clip.source_range
                         .start

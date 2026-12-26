@@ -14,7 +14,8 @@ conventions and our own design.
 > come before templates, and there is no separate After Effects programme: where this
 > document defers something to it, look in the roadmap instead. The designs in §3 to §7
 > still stand, except that compound clips were built without the resolver refactor in §4.
-> [MO3](MO3-COMPOSITE-SHOTS.md) says how.
+> [MO3](MO3-COMPOSITE-SHOTS.md) says how. MO4's speed ramps are built too, and
+> [MO4](MO4-SPEED-RAMPS.md) says what differs from §5.
 
 Conventions: prose cites symbols (`Type`/`fn`/`const`/module names), never
 `file:line`. Exhaustive inventories (descriptor tables, error variants, registry

@@ -55,6 +55,7 @@ fn s5_c6_solid_clip(
         blend_mode: kinewright_core::BlendMode::Normal,
         track_matte: None,
         parent: None,
+        time_remap: None,
     }
 }
 
@@ -85,6 +86,7 @@ fn s5_c6_title_clip(
         blend_mode: kinewright_core::BlendMode::Normal,
         track_matte: None,
         parent: None,
+        time_remap: None,
     }
 }
 

@@ -95,6 +95,7 @@ fn generated(id: u64, content: ClipContent, at: i64, duration: i64) -> Clip {
         blend_mode: BlendMode::Normal,
         track_matte: None,
         parent: None,
+        time_remap: None,
     }
 }
 

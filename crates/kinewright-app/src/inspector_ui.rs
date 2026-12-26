@@ -395,6 +395,12 @@ fn primary_coalesce_key(clip: ClipId, effect: EffectId, parameter: &str) -> Stri
     format!("primary:{}:{}:{parameter}", clip.0, effect.0)
 }
 
+fn speed_muted_label(ui: &mut egui::Ui, document: &Document, clip: &Clip) {
+    if crate::timeline_ui::speed_ramps::is_muted_by_speed(document, clip) {
+        ui.colored_label(color::TEXT_MUTED, "Muted");
+    }
+}
+
 /// Stable coalesce key for one live clip-speed drag.
 fn speed_coalesce_key(clip: ClipId) -> String {
     format!("speed:{}", clip.0)
@@ -1204,7 +1210,7 @@ impl KinewrightApp {
             });
     }
 
-    fn inspector(&mut self, ui: &mut egui::Ui) {
+    pub(crate) fn inspector(&mut self, ui: &mut egui::Ui) {
         if let Some(clip) = self
             .focused()
             .selected_clip
@@ -1339,9 +1345,74 @@ impl KinewrightApp {
         self.submit_inspector_edits(pending);
     }
 
+    /// MO4: one click each for a freeze, a reverse and the way back.
+    fn speed_buttons(&mut self, ui: &mut egui::Ui, clip: &Clip, pending: &mut InspectorEdits) {
+        use crate::timeline_ui::speed_ramps::{self, SpeedEdit};
+        let document = Arc::clone(self.focused().view());
+        let at = TimeCode(self.program_position().0 - clip.timeline_start.0);
+        let duration = document.clip_duration(clip).unwrap_or(TimeCode::ZERO);
+        let here = (TimeCode::ZERO..duration).contains(&at);
+        let mut edits = None;
+        ui.horizontal(|ui| {
+            let freeze = ui.add_enabled(here, egui::Button::new("Freeze"));
+            crate::mixer_ui::record_strip_rect("speed_freeze", freeze.rect);
+            if freeze.clicked() {
+                edits = Some(speed_ramps::speed_edit(
+                    &document,
+                    clip.id,
+                    SpeedEdit::Freeze(at),
+                ));
+            }
+            let reverse = ui.button("Reverse");
+            crate::mixer_ui::record_strip_rect("speed_reverse", reverse.rect);
+            if reverse.clicked() {
+                edits = Some(speed_ramps::speed_edit(
+                    &document,
+                    clip.id,
+                    SpeedEdit::Reverse,
+                ));
+            }
+            let reset = ui.add_enabled(!clip.plays_in_real_time(), egui::Button::new("Reset"));
+            crate::mixer_ui::record_strip_rect("speed_reset", reset.rect);
+            if reset.clicked() {
+                edits = Some(crate::timeline_ui::clip_speed_operations(
+                    &document, clip.id, 100,
+                ));
+            }
+        });
+        if let Some(remap) = &clip.time_remap
+            && speed_ramps::can_blend(&document, clip)
+        {
+            let mut blend = remap.sampling == kinewright_core::FrameSampling::Blend;
+            if ui.checkbox(&mut blend, "Blend frames").changed() {
+                edits = Some(speed_ramps::speed_edit(
+                    &document,
+                    clip.id,
+                    SpeedEdit::Blend(blend),
+                ));
+            }
+        }
+        match edits {
+            Some(Ok(operations)) => pending.extend(operations),
+            Some(Err(error)) => self.note_label(
+                LabelIncident::Operations,
+                IncidentSubject::Clip(clip.id),
+                error,
+            ),
+            None => {}
+        }
+    }
+
     fn speed_section(&mut self, ui: &mut egui::Ui, clip: &Clip, pending: &mut InspectorEdits) {
         ui.add_space(space::TWO);
         ui.strong("Speed");
+        self.speed_buttons(ui, clip, pending);
+        let document = Arc::clone(self.focused().view());
+        if let Some(span) = crate::timeline_ui::speed_ramps::speed_span(&document, clip) {
+            ui.label(span);
+            speed_muted_label(ui, &document, clip);
+            return;
+        }
         let mut speed_percent = clip.speed_percent;
         let speed = ui.add(crate::inspector_ui::intent_slider(
             &mut speed_percent,
@@ -1362,12 +1433,7 @@ impl KinewrightApp {
         if speed.drag_started() {
             pending.begin_gesture();
         }
-        if clip.speed_percent != 100 {
-            ui.colored_label(
-                color::TEXT_MUTED,
-                "Audio is muted while the speed is not 1.00x",
-            );
-        }
+        speed_muted_label(ui, &document, clip);
         if speed.changed() {
             match crate::timeline_ui::clip_speed_operations(
                 self.focused().view(),
@@ -6792,6 +6858,7 @@ mod tests {
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
                 parent: None,
+                time_remap: None,
             }],
         });
         assert_eq!(
@@ -6849,6 +6916,7 @@ mod tests {
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
             parent: None,
+            time_remap: None,
         };
         assert_eq!(
             add_effect_operation(&clip, &descriptor),
@@ -6892,6 +6960,7 @@ mod tests {
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
             parent: None,
+            time_remap: None,
         };
 
         let Operation::InsertEffect { effect, index, .. } = add_effect_operation(&clip, descriptor)
@@ -7215,6 +7284,7 @@ mod tests {
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
             parent: None,
+            time_remap: None,
         };
         let Operation::AddEffect { effect, .. } = add_effect_operation(&clip, descriptor) else {
             panic!("expected add effect operation");
@@ -7249,6 +7319,7 @@ mod tests {
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
             parent: None,
+            time_remap: None,
         };
         let mut freeze = media.clone();
         freeze.content = ClipContent::Freeze(kinewright_core::FreezeFrame {
@@ -8755,6 +8826,7 @@ mod tests {
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
             parent: None,
+            time_remap: None,
         }
     }
 
@@ -10876,6 +10948,7 @@ mod tests {
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
                 parent: None,
+                time_remap: None,
             });
         }
         Document {
@@ -13619,6 +13692,7 @@ mod tests {
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
                     parent: None,
+                    time_remap: None,
                 }],
             }],
             fps: Rational::new(30, 1).expect("valid fps"),

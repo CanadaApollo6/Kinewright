@@ -128,6 +128,7 @@ fn seam_document(fps: Rational, assets: &[MediaAsset], pieces: Vec<Piece>) -> Do
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
             parent: None,
+            time_remap: None,
         })
         .collect();
     let duration = clips

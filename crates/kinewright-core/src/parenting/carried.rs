@@ -6,8 +6,9 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
-use super::cuts::{Index, same_motion, same_transforms, shows_the_same, transforms};
+use super::cuts::{Index, ramp_offset, same_motion, same_transforms, shows_the_same, transforms};
 use super::{PARENT_DEPTH_MAX, ParentLink, ParentOffset, Placement};
 use crate::composite::Timeline;
 use crate::{
@@ -121,6 +122,14 @@ impl CarriedLayers {
     }
 }
 
+/// A piece that fits just one original, though it may also be a copy.
+struct Claim {
+    cut: Range<TimeCode>,
+    moved: u64,
+    /// Farthest end among this claim and all those starting earlier.
+    through: TimeCode,
+}
+
 /// One timeline before and after an edit.
 struct Change<'a> {
     /// Additional work to prove equal placements between keys, shared by
@@ -130,8 +139,50 @@ struct Change<'a> {
     new: Index<'a>,
     /// Clips there were that no longer show all they did, by track.
     cut: OnceCell<HashMap<TrackId, Vec<&'a Clip>>>,
+    /// Several candidates can follow pieces of the same freshly cut parent.
+    origins: RefCell<HashMap<ClipId, Option<&'a Clip>>>,
+    /// Old timeline intervals that can only have gone to one of the new pieces.
+    taken: RefCell<HashMap<usize, Vec<Claim>>>,
     /// Which cut clip each clip of a track was a part of, for tracks asked about.
     runs: RefCell<HashMap<usize, HashMap<ClipId, usize>>>,
+}
+
+// Compare at the original cut, before either piece was moved. Authored
+// keys on the right count from its new local zero, including hidden keys.
+fn keeps_effects(whole: &Clip, piece: &Clip, at: TimeCode) -> bool {
+    let shift = at.0 - whole.timeline_start.0;
+    let same_curve = |a: &AutomationCurve, b: &AutomationCurve| {
+        a.keyframes.len() == b.keyframes.len()
+            && a.keyframes.iter().zip(&b.keyframes).all(|(a, b)| {
+                crate::Keyframe {
+                    at: TimeCode(a.at.0.saturating_sub(shift)),
+                    ..*a
+                } == *b
+            })
+    };
+    let same_enable = |a: Option<&AutomationCurve>, b: Option<&AutomationCurve>| match (a, b) {
+        (Some(a), Some(b)) => same_curve(a, b),
+        _ => a.is_none() && b.is_none(),
+    };
+    whole.blend_mode == piece.blend_mode
+        && whole.enabled == piece.enabled
+        && whole.track_matte == piece.track_matte
+        && same_enable(
+            whole.enabled_curve.as_deref(),
+            piece.enabled_curve.as_deref(),
+        )
+        && whole.effects.len() == piece.effects.len()
+        && whole.effects.iter().zip(&piece.effects).all(|(a, b)| {
+            a.name == b.name
+                && a.parameters == b.parameters
+                && a.enabled == b.enabled
+                && same_enable(a.enabled_curve.as_ref(), b.enabled_curve.as_ref())
+                && a.keyframes.keys().eq(b.keyframes.keys())
+                && a.keyframes
+                    .values()
+                    .zip(b.keyframes.values())
+                    .all(|(a, b)| same_curve(a, b))
+        })
 }
 
 /// The timelines that exist on both sides and hold linked layers.
@@ -144,6 +195,8 @@ fn changes<'a>(before: &'a Document, after: &'a Document) -> impl Iterator<Item 
             old: Index::of(old),
             new: Index::of(new),
             cut: OnceCell::new(),
+            origins: RefCell::default(),
+            taken: RefCell::default(),
             runs: RefCell::default(),
         })
     })
@@ -160,17 +213,43 @@ impl<'a> Change<'a> {
         })
     }
 
+    // A split can reuse the highest ID just removed. A new piece on a
+    // different track from an unrelated recording can have that ID.
+    fn kept_id(&self, layer: &Clip) -> Option<&'a Clip> {
+        let (old_track, old) = self.old.place(layer.id)?;
+        if layer.time_remap.is_some() && old.asset != layer.asset {
+            let (new_track, _) = self.new.place(layer.id)?;
+            if self.old.timeline.tracks[old_track].id != self.new.timeline.tracks[new_track].id {
+                return None;
+            }
+        }
+        Some(old)
+    }
+
     /// The clip as it was before the edit, or the one it was cut from.
     fn origin(&self, layer: &Clip) -> Option<&'a Clip> {
-        if let Some(was) = self.old.clip(layer.id) {
+        if let Some(was) = self.kept_id(layer) {
             return Some(was);
         }
+        if let Some(&found) = self.origins.borrow().get(&layer.id) {
+            return found;
+        }
+        let found = self.cut_from(layer).or_else(|| self.old.clip(layer.id));
+        self.origins.borrow_mut().insert(layer.id, found);
+        found
+    }
+
+    fn cut_from(&self, layer: &Clip) -> Option<&'a Clip> {
         let (track, _) = self.new.place(layer.id)?;
-        let left_of = |whole: &Clip| self.new.clip(whole.id).map(|left| &left.source_range);
+        let left_of = |whole: &Clip| self.new.clip(whole.id);
         let cut = self.cut.get_or_init(|| {
             let shows_less = |whole: &&Clip| {
                 left_of(whole).is_none_or(|left| {
-                    left.start > whole.source_range.start || left.end < whole.source_range.end
+                    if let (Some(a), Some(b)) = (&whole.time_remap, &left.time_remap) {
+                        return b.duration < a.duration;
+                    }
+                    left.source_range.start > whole.source_range.start
+                        || left.source_range.end < whole.source_range.end
                 })
             };
             (self.old.timeline.tracks.iter())
@@ -178,17 +257,217 @@ impl<'a> Change<'a> {
                 .collect()
         });
         // A copy looks the same, but the clip it was made from still shows it.
-        let shown = &layer.source_range;
-        (cut.get(&self.new.timeline.tracks[track].id)?
+        let originals = cut.get(&self.new.timeline.tracks[track].id)?;
+        if layer.time_remap.is_none() {
+            let shown = &layer.source_range;
+            return originals.iter().copied().find(|whole| {
+                whole.time_remap.is_none()
+                    && shows_the_same(whole, layer)
+                    && whole.source_range.start <= shown.start
+                    && shown.end <= whole.source_range.end
+                    && left_of(whole).is_none_or(|left| {
+                        left.source_range.end <= shown.start || shown.end <= left.source_range.start
+                    })
+            });
+        }
+        let mut candidates = originals
             .iter()
-            .copied())
-        .find(|whole| {
-            whole.source_range.start <= shown.start
-                && shown.end <= whole.source_range.end
-                && left_of(whole)
-                    .is_none_or(|left| left.end <= shown.start || shown.end <= left.start)
-                && shows_the_same(whole, layer)
-        })
+            .filter_map(|whole| self.part_of(whole, layer));
+        let first = candidates.next()?;
+        let Some(second) = candidates.next() else {
+            return Some(first.0);
+        };
+        // Two freezes can show the same frame. First account for pieces
+        // whose duration or curve leaves them only one possible origin.
+        // A remaining tail can meet a prefix or the end of an overwrite.
+        [first, second]
+            .into_iter()
+            .chain(candidates)
+            .min_by_key(|(whole, adjoining, cut)| {
+                let same_parent = self.same_parent(whole, layer);
+                let meets_cut = *adjoining || self.cover_ends_at_cut(track, cut.start, layer.id);
+                // A pasted copy can be closer than the moved original.
+                // Prefer the parent and effects inherited at the cut.
+                // Distance breaks ties between otherwise identical pieces.
+                let distance = cut.start.0.abs_diff(layer.timeline_start.0);
+                let claimed = self.claimed_by(track, originals, cut);
+                (
+                    !same_parent,
+                    !(meets_cut && distance == 0),
+                    !self.follows_at_cut(whole, layer, cut.start),
+                    !keeps_effects(whole, layer, cut.start),
+                    claimed.is_some_and(|other| other <= distance),
+                    !meets_cut,
+                    claimed.is_some(),
+                    distance,
+                )
+            })
+            .map(|(whole, _, _)| whole)
+    }
+
+    // A child cut at a join between two parts of its parent follows
+    // the next part. A later cut in the parent can change its ID again.
+    fn follows_at_cut(&self, whole: &Clip, piece: &Clip, at: TimeCode) -> bool {
+        if whole.parent == piece.parent {
+            return true;
+        }
+        let Some(parent) = whole.parent_clip().and_then(|id| self.old.clip(id)) else {
+            return false;
+        };
+        piece
+            .parent_clip()
+            .and_then(|id| self.new.clip(id))
+            .and_then(|parent| self.origin(parent))
+            .is_some_and(|was| {
+                parent.id == was.id
+                    || self.can_inherit(whole, parent, was, at)
+                    || (self.old.end(parent) == Some(at) && was.timeline_start == at)
+            })
+    }
+
+    // On deletion a child follows the nearest surviving part on either
+    // side. It may have moved before or after that handover. The only
+    // further step is a cut at that part's end, which takes the right
+    // child to the next part of the parent. The left child must have
+    // followed the intervening part for that cut to reach the next one.
+    fn can_inherit(&self, whole: &Clip, gone: &Clip, heir: &Clip, at: TimeCode) -> bool {
+        if self
+            .new
+            .clip(gone.id)
+            .is_some_and(|piece| self.kept_id(piece).is_some())
+        {
+            return false;
+        }
+        let Some((track, _)) = self.old.place(gone.id) else {
+            return false;
+        };
+        let first = gone.timeline_start.min(heir.timeline_start);
+        let last = gone.timeline_start.max(heir.timeline_start);
+        let parts = &self.old.timeline.tracks[track].clips;
+        let start = parts.partition_point(|clip| clip.timeline_start <= first);
+        parts[start..]
+            .iter()
+            .take_while(|clip| clip.timeline_start < last)
+            .all(|clip| {
+                self.new.clip(clip.id).is_none()
+                    || (heir.timeline_start == at
+                        && self.old.end(clip) == Some(at)
+                        && self
+                            .new
+                            .clip(whole.id)
+                            .is_none_or(|left| left.parent_clip() == Some(clip.id)))
+            })
+    }
+
+    /// The part of the original curve this piece would consume, measured
+    /// on the old timeline where the originals do not overlap.
+    fn part_of(&self, whole: &'a Clip, layer: &Clip) -> Option<(&'a Clip, bool, Range<TimeCode>)> {
+        if !shows_the_same(whole, layer) {
+            return None;
+        }
+        let a = whole.time_remap.as_ref()?;
+        let b = layer.time_remap.as_ref()?;
+        let start = ramp_offset(a, b)?;
+        let end = start + b.duration.0;
+        if start < 0 || end > a.duration.0 {
+            return None;
+        }
+        let adjoining = if let Some(left) = self.new.clip(whole.id) {
+            let rest = left.time_remap.as_ref()?;
+            let at = ramp_offset(a, rest)?;
+            let until = at + rest.duration.0;
+            if until > start && end > at {
+                return None;
+            }
+            until == start || end == at
+        } else {
+            false
+        };
+        let cut = whole.timeline_start.checked_add(TimeCode(start))?;
+        Some((whole, adjoining, cut..cut.checked_add(b.duration)?))
+    }
+
+    // A new parent can be another cut on this track. Check whether its
+    // source matches here, and resolve its origin only after we know
+    // which intervals the other pieces need.
+    fn possible_parent(&self, whole: &Clip, piece: &Clip) -> bool {
+        let (Some(a), Some(b)) = (whole.parent.as_deref(), piece.parent.as_deref()) else {
+            return whole.parent == piece.parent;
+        };
+        let (Some(old), Some(new)) = (a.clip, b.clip) else {
+            return a == b;
+        };
+        // Replacing a recording and moving it to a different track can
+        // leave the parent link intact. No origin lookup is needed.
+        if old == new {
+            return a == b;
+        }
+        let (Some(left), Some(right)) = (self.old.clip(old), self.new.clip(new)) else {
+            return false;
+        };
+        // An old ID can now belong to a new split. Only a retained
+        // parent can be compared here without resolving another cut.
+        if self.kept_id(right).is_some() {
+            return self.same_link(*a, *b);
+        }
+        a.offset == b.offset
+            && shows_the_same(left, right)
+            && match (&left.time_remap, &right.time_remap) {
+                (Some(old), Some(new)) => ramp_offset(old, new).is_some(),
+                (old, new) => old == new,
+            }
+    }
+
+    fn claimed_by(
+        &self,
+        track: usize,
+        originals: &[&'a Clip],
+        cut: &Range<TimeCode>,
+    ) -> Option<u64> {
+        let mut taken = self.taken.borrow_mut();
+        let ranges = taken.entry(track).or_insert_with(|| {
+            let mut unique = Vec::new();
+            for piece in &self.new.timeline.tracks[track].clips {
+                if piece.time_remap.is_none() || self.kept_id(piece).is_some() {
+                    continue;
+                }
+                let mut fits = originals
+                    .iter()
+                    .filter_map(|whole| self.part_of(whole, piece));
+                if let Some((whole, _, range)) = fits.next()
+                    && fits.next().is_none()
+                    && self.possible_parent(whole, piece)
+                {
+                    unique.push(Claim {
+                        moved: range.start.0.abs_diff(piece.timeline_start.0),
+                        through: range.end,
+                        cut: range,
+                    });
+                }
+            }
+            // Keep the farthest end up to each start, including copies.
+            unique.sort_unstable_by_key(|claim| claim.cut.start);
+            let mut end = TimeCode::ZERO;
+            for claim in &mut unique {
+                end = end.max(claim.cut.end);
+                claim.through = end;
+            }
+            unique
+        });
+        let past = ranges.partition_point(|claim| claim.cut.start < cut.end);
+        ranges[..past]
+            .iter()
+            .rev()
+            .take_while(|claim| claim.through > cut.start)
+            .filter(|claim| claim.cut.end > cut.start)
+            .map(|claim| claim.moved)
+            .min()
+    }
+
+    fn cover_ends_at_cut(&self, track: usize, at: TimeCode, tail: ClipId) -> bool {
+        let clips = &self.new.timeline.tracks[track].clips;
+        let index = clips.partition_point(|clip| clip.timeline_start < at);
+        index > 0 && clips[index - 1].id != tail && self.new.end(&clips[index - 1]) == Some(at)
     }
 
     /// What carried a layer before, with the new values of any parent that was
@@ -234,6 +513,13 @@ impl<'a> Change<'a> {
         Some(found)
     }
 
+    fn same_parent(&self, whole: &Clip, piece: &Clip) -> bool {
+        match (whole.parent.as_deref(), piece.parent.as_deref()) {
+            (Some(a), Some(b)) => self.same_link(*a, *b),
+            (a, b) => a == b,
+        }
+    }
+
     /// Whether two links are the same but for a cut in what they follow.
     fn same_link(&self, old: ParentLink, new: ParentLink) -> bool {
         old.offset == new.offset
@@ -262,6 +548,23 @@ impl<'a> Change<'a> {
     /// or cutting one moves nothing.
     fn moved_by(&self, old: &Clip, new: &Clip) -> i64 {
         let start = new.timeline_start.0 - old.timeline_start.0;
+        match (&old.time_remap, &new.time_remap) {
+            (Some(a), Some(b)) => {
+                let offset = ramp_offset(a, b).unwrap_or(0);
+                // Trimming can rebase a single held key and keep the same
+                // duration. Edits to that key alone cannot move the hold.
+                if offset != start
+                    && a.duration == b.duration
+                    && a.curve.keyframes.len() == 1
+                    && b.curve.keyframes.len() == 1
+                {
+                    return start;
+                }
+                return start - offset;
+            }
+            (None, None) => {}
+            _ => return start,
+        }
         let [from, to] = [old, new].map(|clip| clip.source_range.start);
         if start == 0 && from == to {
             return 0;

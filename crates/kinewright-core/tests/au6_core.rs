@@ -150,6 +150,7 @@ fn media_clip(id: ClipId, asset: AssetId, range: Range<TimeCode>) -> Clip {
         blend_mode: kinewright_core::BlendMode::Normal,
         track_matte: None,
         parent: None,
+        time_remap: None,
     }
 }
 

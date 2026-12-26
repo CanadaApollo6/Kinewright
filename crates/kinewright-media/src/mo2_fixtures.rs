@@ -76,6 +76,7 @@ pub(crate) fn clip(
         blend_mode,
         track_matte: None,
         parent: None,
+        time_remap: None,
     }
 }
 

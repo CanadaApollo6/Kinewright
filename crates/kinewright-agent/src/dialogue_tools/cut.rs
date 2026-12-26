@@ -288,7 +288,7 @@ fn resolve(
     let clip = doc
         .clip(ClipId(first.clip))
         .ok_or(Refusal::Clip { clip: first.clip })?;
-    if clip.speed_percent != 100 {
+    if !clip.plays_in_real_time() {
         return Err(Refusal::Retimed { clip: first.clip });
     }
     let track = doc

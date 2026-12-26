@@ -592,7 +592,7 @@ pub fn covering_source_range_for_project_duration(
 }
 
 /// [`gcd`] on the width the ratio arithmetic uses.
-const fn gcd_i128(mut lhs: i128, mut rhs: i128) -> i128 {
+pub(super) const fn gcd_i128(mut lhs: i128, mut rhs: i128) -> i128 {
     while rhs != 0 {
         let remainder = lhs % rhs;
         lhs = rhs;

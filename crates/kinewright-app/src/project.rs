@@ -240,6 +240,9 @@ pub(crate) struct ProjectSession {
     /// envelope hit-testing. A modifier key was rejected — Alt is already the
     /// snap bypass — and so was a mode toggle that disables clip drags.
     pub(crate) show_envelopes: bool,
+    /// MO4: whether clips show their speed line. Off by default, because the
+    /// line takes the drags that would move the clip.
+    pub(crate) show_speed: bool,
     /// AU4 §5.1 rule 101 (AU4 §0 E49): the envelope key the timeline saw under
     /// the pointer at the end of the last frame.
     ///
@@ -539,6 +542,7 @@ impl ProjectSession {
             timeline_zoom_target: 6.0,
             timeline_scroll_target: 0.0,
             show_envelopes: true,
+            show_speed: false,
             envelope_hover: None,
             key_lane_hover: None,
             investigator: Some(InvestigatorSession::with_muted_codes(
@@ -1700,6 +1704,7 @@ mod tests {
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
             parent: None,
+            time_remap: None,
         });
         document.duration = TimeCode(48);
         document.validate().expect("the fixture document is valid");
@@ -2255,6 +2260,7 @@ mod tests {
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
                 parent: None,
+                time_remap: None,
             });
             timeline_start += 30;
         }

@@ -14,9 +14,9 @@ use std::sync::Arc;
 
 use eframe::egui;
 use kinewright_core::{
-    ClipContent, ClipId, Command, CompositeId, Document, FrameRounding, IncidentSubject,
-    MAIN_TIMELINE, OpError, Operation, TimeCode, Track, TrackId, TrackKind, clip_effective_fps,
-    map_frames_with_rounding,
+    ClipContent, ClipId, Command, CompositeId, Document, FrameSampling, IncidentSubject,
+    MAIN_TIMELINE, OpError, Operation, TimeCode, TimeRemap, Track, TrackId, TrackKind,
+    clip_time_map,
 };
 
 use crate::{
@@ -337,10 +337,9 @@ fn frame_shown(document: &Document, clip: ClipId, at: TimeCode) -> Option<(Compo
         .saturating_sub(1)
         .max(0);
     let into = at.0.saturating_sub(clip.timeline_start.0).clamp(0, last);
-    let rate = clip_effective_fps(document.composite_fps(shot)?, clip).ok()?;
-    let frame =
-        map_frames_with_rounding(TimeCode(into), document.fps, rate, FrameRounding::Floor).ok()?;
-    Some((shot, clip.source_range.start.checked_add(frame)?))
+    let map = clip_time_map(document.composite_fps(shot)?, clip).ok()?;
+    let moment = map.moment(&clip.source_range, TimeCode(into), document.fps);
+    Some((shot, moment.ok()?.frame))
 }
 
 /// The first unused "Composite shot" name.
@@ -548,7 +547,11 @@ fn sound_operations(document: &Document, picture: ClipId) -> Result<Vec<Operatio
         clip.timeline_start,
         clip.source_range.clone(),
     )?;
-    if clip.speed_percent != 100 {
+    if let Some(remap) = &clip.time_remap {
+        let mut remap = TimeRemap::clone(remap);
+        remap.sampling = FrameSampling::Nearest;
+        operations.push(Operation::SetClipTimeRemap { clip: sound, remap });
+    } else if clip.speed_percent != 100 {
         operations.push(Operation::SetClipSpeed {
             clip: sound,
             speed_percent: clip.speed_percent,
@@ -753,7 +756,13 @@ impl KinewrightApp {
                 self.focused_mut().set_selection(Selection::one(clip));
             }
         }
-        let open = (self.focused().id, self.focused().open_timeline());
+        self.end_stale_gestures(ctx);
+    }
+
+    /// Let go of every timeline drag, with nothing edited, when another
+    /// project or shot is open or playback has started since the last frame.
+    pub(crate) fn end_stale_gestures(&mut self, ctx: &egui::Context) {
+        let open = Some((self.focused().id, self.focused().open_timeline()));
         if self.drawn_timeline != open {
             self.drawn_timeline = open;
             crate::timeline_ui::forget_gestures(ctx);

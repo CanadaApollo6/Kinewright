@@ -13,7 +13,6 @@ use kinewright_core::{
     SceneStatus, ShapeKind, SilenceSpan, SilenceStatus, TRACK_AUTOMATION_PARAMETERS,
     TemplateFields, TimeCode, TimelineSceneChange, TimelineSilenceSpan, Title, TrackKind,
     TranscriptStatus, is_noise_profile_parameter, map_frames_with_rounding,
-    map_source_range_to_project,
 };
 
 use crate::shrink_silence_span_for_cutting_with_transcript;
@@ -215,7 +214,7 @@ pub fn render_timeline_state(document: &Document) -> String {
                     render_effects(&clip.effects),
                     render_transition(clip.transition_in.as_ref()),
                     render_clip_audio(clip),
-                    render_clip_speed(clip),
+                    render_clip_speed(document, clip),
                     render_clip_blend(clip),
                 );
                 continue;
@@ -240,13 +239,7 @@ pub fn render_timeline_state(document: &Document) -> String {
                 continue;
             }
             let asset = document.asset(clip.asset);
-            let duration = asset
-                .and_then(|asset| {
-                    let effective = kinewright_core::clip_effective_fps(asset.fps, clip).ok()?;
-                    map_source_range_to_project(clip.source_range.clone(), effective, document.fps)
-                        .ok()
-                })
-                .unwrap_or(TimeCode::ZERO);
+            let duration = document.clip_duration(clip).unwrap_or(TimeCode::ZERO);
             let end = clip
                 .timeline_start
                 .checked_add(duration)
@@ -266,7 +259,7 @@ pub fn render_timeline_state(document: &Document) -> String {
                 render_effects(&clip.effects),
                 render_transition(clip.transition_in.as_ref()),
                 render_clip_audio(clip),
-                render_clip_speed(clip),
+                render_clip_speed(document, clip),
                 render_clip_blend(clip),
             );
         }
@@ -513,7 +506,7 @@ pub fn render_clip_info(document: &Document, clip_id: ClipId) -> Result<String, 
             render_effect_list(&clip.effects, MotionDetail::Full),
             render_transition(clip.transition_in.as_ref()),
             render_clip_audio(clip),
-            render_clip_speed(clip),
+            render_clip_speed(document, clip),
             render_clip_blend(clip),
             render_clip_info_track_mix(document, track),
         ));
@@ -575,11 +568,9 @@ pub fn render_clip_info(document: &Document, clip_id: ClipId) -> Result<String, 
     let asset = document
         .asset(clip.asset)
         .ok_or_else(|| format!("asset {} does not exist", clip.asset))?;
-    let effective_fps =
-        kinewright_core::clip_effective_fps(asset.fps, clip).map_err(|error| error.to_string())?;
-    let duration =
-        map_source_range_to_project(clip.source_range.clone(), effective_fps, document.fps)
-            .map_err(|error| error.to_string())?;
+    let duration = document
+        .clip_duration(clip)
+        .map_err(|error| error.to_string())?;
     let end = clip
         .timeline_start
         .checked_add(duration)
@@ -607,7 +598,7 @@ pub fn render_clip_info(document: &Document, clip_id: ClipId) -> Result<String, 
         ),
         render_effect_list(&clip.effects, MotionDetail::Full),
         render_transition(clip.transition_in.as_ref()),
-        render_clip_speed(clip),
+        render_clip_speed(document, clip),
         render_clip_blend(clip),
         render_clip_info_track_mix(document, track),
     ))
@@ -783,13 +774,18 @@ fn render_clip_info_track_mix(document: &Document, track: &kinewright_core::Trac
         .map_or_else(String::new, |fields| format!("\ntrack_mix={fields}"))
 }
 
-fn render_clip_speed(clip: &kinewright_core::Clip) -> String {
+fn render_clip_speed(document: &Document, clip: &kinewright_core::Clip) -> String {
     let own_sound = if clip.picture_only {
         " picture_only"
     } else {
         ""
     };
-    if clip.speed_percent == 100 {
+    if clip.time_remap.is_some() {
+        format!(
+            "{own_sound}{}",
+            crate::server::describe_speed(document, clip)
+        )
+    } else if clip.speed_percent == 100 {
         own_sound.to_owned()
     } else {
         format!("{own_sound} speed={}% (audio muted)", clip.speed_percent)
@@ -1801,6 +1797,7 @@ mod tests {
                         blend_mode: kinewright_core::BlendMode::Normal,
                         track_matte: None,
                         parent: None,
+                        time_remap: None,
                     },
                     Clip {
                         enabled: true,
@@ -1822,6 +1819,7 @@ mod tests {
                         blend_mode: kinewright_core::BlendMode::Normal,
                         track_matte: None,
                         parent: None,
+                        time_remap: None,
                     },
                 ],
             }],
@@ -2483,13 +2481,9 @@ assets:
             kind: TrackKind::Video,
             name: None,
             sync_lock: false,
-            clips: vec![Clip {
-                enabled: true,
-                enabled_curve: None,
-                id: ClipId(12),
-                asset: AssetId::default(),
-                source_range: TimeCode(0)..TimeCode(60),
-                content: ClipContent::Title(Title {
+            clips: vec![Clip::showing(
+                ClipId(12),
+                ClipContent::Title(Title {
                     text: "Lower third".into(),
                     font_size_token: 2,
                     color_token: 2,
@@ -2499,20 +2493,9 @@ assets:
                     fade_out_frames: TimeCode(9),
                     ..Title::default()
                 }),
-                timeline_start: TimeCode(30),
-                effects: Vec::new(),
-                transition_in: None,
-                link: None,
-                picture_only: false,
-                audio_gain_tenth_db: 0,
-                audio_fade_in_frames: TimeCode::ZERO,
-                audio_fade_out_frames: TimeCode::ZERO,
-                speed_percent: 100,
-                audio_gain_curve: None,
-                blend_mode: kinewright_core::BlendMode::Normal,
-                track_matte: None,
-                parent: None,
-            }],
+                TimeCode(0)..TimeCode(60),
+                TimeCode(30),
+            )],
         });
         document.tracks.push(Track {
             id: TrackId(9),
@@ -2541,6 +2524,7 @@ assets:
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
                 parent: None,
+                time_remap: None,
             }],
         });
         let non_neutral = |track| kinewright_core::TrackMix {
@@ -2733,6 +2717,7 @@ assets:
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
                 parent: None,
+                time_remap: None,
             }],
         });
         let timeline = render_timeline_state(&document);
@@ -2930,6 +2915,7 @@ assets:
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
                 parent: None,
+                time_remap: None,
             }],
         });
 

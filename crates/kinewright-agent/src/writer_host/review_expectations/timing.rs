@@ -8,8 +8,8 @@ use kinewright_core::output_review::{
     ReviewSegmentId, ReviewSpan, SegmentSampling, TranscriptIdentity,
 };
 use kinewright_core::{
-    AssetId, AudibleClockError, ClipContent, ClipId, Document, ExactMicros, OpError, TimeCode,
-    TrackId, TrackKind, clip_effective_fps,
+    AssetId, AudibleClockError, ClipContent, ClipId, ClipTimeMap, Document, ExactMicros, OpError,
+    TimeCode, TrackId, TrackKind, clip_time_map,
 };
 use kinewright_media::{
     ShotPicture, ShotPictureRun, enabled_clip_runs, frame_to_samples, frames_covering_samples,
@@ -265,12 +265,17 @@ fn video_segments(
                     )
                 }
                 _ => (
-                    SegmentSampling::Video {
-                        clip_start: clip.timeline_start,
-                        source_in: clip.source_range.start,
-                        source_end: clip.source_range.end,
-                        source_fps: asset.fps,
-                        effective_fps: clip_effective_fps(asset.fps, clip)?,
+                    match clip_time_map(asset.fps, clip)? {
+                        ClipTimeMap::Constant(effective_fps) => SegmentSampling::Video {
+                            clip_start: clip.timeline_start,
+                            source_in: clip.source_range.start,
+                            source_end: clip.source_range.end,
+                            source_fps: asset.fps,
+                            effective_fps,
+                        },
+                        ClipTimeMap::Remap(_) => SegmentSampling::SpeedCurve {
+                            source_fps: asset.fps,
+                        },
                     },
                     times(clip.source_range.clone(), asset.fps)?,
                 ),
@@ -307,7 +312,11 @@ fn video_segments(
                     track: track.id,
                     inside: Vec::new(),
                     asset: asset.id,
-                    source: if matches!(sampling, SegmentSampling::VideoHold { .. }) {
+                    // A held frame and a changing speed show all of it at once.
+                    source: if matches!(
+                        sampling,
+                        SegmentSampling::VideoHold { .. } | SegmentSampling::SpeedCurve { .. }
+                    ) {
                         trim.clone()
                     } else {
                         source_at(start)?..source_at(end)?

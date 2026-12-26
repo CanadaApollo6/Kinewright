@@ -54,6 +54,7 @@ fn opacity_clip(keys: Vec<Keyframe>) -> Clip {
         blend_mode: kinewright_core::BlendMode::Normal,
         track_matte: None,
         parent: None,
+        time_remap: None,
     }
 }
 

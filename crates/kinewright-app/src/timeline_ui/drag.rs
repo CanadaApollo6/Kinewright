@@ -14,9 +14,10 @@ use std::collections::BTreeSet;
 
 use super::{
     Arc, Clip, ClipBounds, ClipContent, ClipId, ClipMove, Document, KinewrightApp, MarkerId,
-    Operation, TimeCode, TrackId, TrackKind, TrimEdge, collect_clip_bounds, egui, linked_members,
-    linked_minimum_primary_start, linked_moves, linked_trim_operations, marker_snap_candidates,
-    nearest_snap, project_delta_to_source, shot_rate, snap_candidates, snap_move,
+    Operation, TimeCode, TrackId, TrackKind, TrimEdge, collect_clip_bounds, constant_rate, egui,
+    linked_members, linked_minimum_primary_start, linked_moves, linked_trim_operations,
+    linked_trims_by, marker_snap_candidates, nearest_snap, project_delta_to_source, shot_rate,
+    snap_candidates, snap_move, speed_ramps,
 };
 use kinewright_core::{BatchError, OpError, TimelineRevision, apply_batch};
 #[cfg(test)]
@@ -26,15 +27,17 @@ const MEMORY_ID: &str = "timeline-drag";
 /// How long a released drag keeps its preview while the core answers. Without
 /// it the clip would flash back to its old place for a frame or two.
 const SETTLE_SECONDS: f64 = 0.5;
-const TIMELINE_CHANGED: &str = "The timeline changed during the trim. Drag again to retry.";
+const TIMELINE_CHANGED: &str = "The timeline changed during the drag. Drag again to retry.";
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub(super) enum DragTarget {
     Clip(ClipId),
     ClipStart(ClipId),
     ClipEnd(ClipId),
     Marker(MarkerId),
     Trim(trim::Gesture),
+    /// MO4: part of a clip's speed line.
+    Speed(speed_ramps::Grip),
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -80,6 +83,7 @@ enum State {
 pub(super) struct DragView {
     /// Timeline frame under the pointer.
     pub(super) pointer_frame: f64,
+    pub(super) pointer_y: f32,
     /// Track lane under the pointer.
     pub(super) track: Option<TrackId>,
     pub(super) playhead: i64,
@@ -96,12 +100,12 @@ pub(super) struct Ghost {
 }
 
 #[derive(Default, Debug)]
-struct Plan {
-    operations: Vec<Operation>,
-    guide: Option<i64>,
-    ghost: Option<Ghost>,
-    refusal: Option<String>,
-    readout: Option<Readout>,
+pub(super) struct Plan {
+    pub(super) operations: Vec<Operation>,
+    pub(super) guide: Option<i64>,
+    pub(super) ghost: Option<Ghost>,
+    pub(super) refusal: Option<String>,
+    pub(super) readout: Option<Readout>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -144,7 +148,8 @@ impl DragFrame {
                 DragTarget::Clip(held) | DragTarget::ClipStart(held) | DragTarget::ClipEnd(held),
             ) => *held == id,
             Some(DragTarget::Trim(gesture)) => gesture.holds_clip(id),
-            Some(DragTarget::Marker(_)) | None => false,
+            // Its picture stays in view while its line moves.
+            Some(DragTarget::Speed(_) | DragTarget::Marker(_)) | None => false,
         }
     }
 }
@@ -215,9 +220,11 @@ pub(super) fn frame(
         }
         State::Dragging(held, cached) => (held, cached),
     };
-    if let DragTarget::Trim(gesture) = &held.target
-        && gesture.is_stale(revision)
-    {
+    if match &held.target {
+        DragTarget::Trim(gesture) => gesture.is_stale(revision),
+        DragTarget::Speed(grip) => grip.is_stale(revision),
+        _ => false,
+    } {
         forget();
         out.notice = Some(TIMELINE_CHANGED.to_owned());
         return out;
@@ -344,6 +351,7 @@ fn plan(document: &Document, held: &Held, view: &DragView) -> Option<Plan> {
         DragTarget::ClipEnd(id) => plan_trim(document, *id, delta, TrimEdge::Right, view),
         DragTarget::Marker(id) => plan_marker(document, *id, delta, view),
         DragTarget::Trim(gesture) => Some(trim::plan(document, gesture, delta, view)),
+        DragTarget::Speed(grip) => speed_ramps::plan(document, grip, delta, view),
     }
 }
 
@@ -465,18 +473,6 @@ fn plan_trim(
     let (_, clip) = find(document, id)?;
     let start = clip.timeline_start.0;
     let end = start.saturating_add(document.clip_duration(clip).ok()?.0);
-    let (source_fps, source_end) = match &clip.content {
-        ClipContent::Media => {
-            let asset = document.asset(clip.asset)?;
-            (
-                kinewright_core::clip_effective_fps(asset.fps, clip).ok()?,
-                asset.duration.0,
-            )
-        }
-        // A shot can be shown past its end, where it is empty.
-        ClipContent::Composite(shot) => (shot_rate(document, clip, *shot).ok()?, i64::MAX),
-        _ => (document.fps, i64::MAX),
-    };
     let home = match edge {
         TrimEdge::Left => start,
         TrimEdge::Right => end,
@@ -485,6 +481,11 @@ fn plan_trim(
     // A trim stops at its neighbour. Every linked clip moves the same edge, so
     // the nearest neighbour of any of them is the limit.
     let room = trim_room(document, id, &bounds, edge);
+    let room = if clip.time_remap.is_some() {
+        speed_ramps::spare(document, clip, edge, room)
+    } else {
+        room
+    };
     let clamp = |at: i64| match edge {
         TrimEdge::Left => at.max(start.saturating_sub(room)).min(end - 1),
         TrimEdge::Right => at.min(end.saturating_add(room)).max(start + 1),
@@ -498,9 +499,43 @@ fn plan_trim(
         nearest_snap(raw, &candidates, view.pixels_per_frame)
     };
     let to = clamp(snapped);
-    let source_delta = project_delta_to_source(to.saturating_sub(home), document.fps, source_fps);
+    let delta = to.saturating_sub(home);
+    let operations = if clip.time_remap.is_some() {
+        linked_trims_by(document, id, None, delta, edge).ok()?
+    } else {
+        let new_source = trimmed_source(document, clip, edge, delta)?;
+        if new_source == clip.source_range {
+            Vec::new()
+        } else {
+            linked_trim_operations(document, id, new_source, edge).ok()?
+        }
+    };
+    Some(Plan {
+        operations,
+        guide: guide.filter(|guide| *guide == to),
+        ..Plan::default()
+    })
+}
+
+/// The source range of a clip at one speed whose `edge` moves by `delta` frames.
+fn trimmed_source(
+    document: &Document,
+    clip: &Clip,
+    edge: TrimEdge,
+    delta: i64,
+) -> Option<std::ops::Range<TimeCode>> {
+    let (source_fps, source_end) = match &clip.content {
+        ClipContent::Media => {
+            let asset = document.asset(clip.asset)?;
+            (constant_rate(asset.fps, clip).ok()?, asset.duration.0)
+        }
+        // A shot can be shown past its end, where it is empty.
+        ClipContent::Composite(shot) => (shot_rate(document, clip, *shot).ok()?, i64::MAX),
+        _ => (document.fps, i64::MAX),
+    };
+    let source_delta = project_delta_to_source(delta, document.fps, source_fps);
     let (from, until) = (clip.source_range.start.0, clip.source_range.end.0);
-    let new_source = match edge {
+    Some(match edge {
         TrimEdge::Left => {
             TimeCode(from.saturating_add(source_delta).clamp(0, until - 1))..clip.source_range.end
         }
@@ -512,16 +547,6 @@ fn plan_trim(
                         .clamp(from + 1, source_end),
                 )
         }
-    };
-    let operations = if new_source == clip.source_range {
-        Vec::new()
-    } else {
-        linked_trim_operations(document, id, new_source, edge).ok()?
-    };
-    Some(Plan {
-        operations,
-        guide: guide.filter(|guide| *guide == to),
-        ..Plan::default()
     })
 }
 
@@ -618,6 +643,7 @@ mod tests {
     use crate::app::in1_tests::{in1_drain_core, in1_harness, in1_shutdown};
 
     mod parents;
+    mod speed_ramps;
 
     const V1: TrackId = TrackId(1);
     const A1: TrackId = TrackId(2);
@@ -644,6 +670,7 @@ mod tests {
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
             parent: None,
+            time_remap: None,
         }
     }
 
@@ -2057,7 +2084,7 @@ mod tests {
         assert_eq!(bench.layout(), layout(&cuts()), "the roll did not land");
         assert_eq!(bench.revision(), 1, "only the marker did");
         assert!(
-            bench.app.status.contains("changed during the trim"),
+            bench.app.status.contains("changed during the drag"),
             "{}",
             bench.app.status
         );

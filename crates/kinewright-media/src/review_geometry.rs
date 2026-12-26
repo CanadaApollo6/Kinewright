@@ -647,6 +647,7 @@ mod tests {
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
             parent: None,
+            time_remap: None,
         };
         assert!(review_layer_can_reshape_below(&clip));
         let document = Document::default();

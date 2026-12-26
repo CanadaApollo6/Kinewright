@@ -4104,6 +4104,7 @@ fn add_and_remove_track_are_validated_and_atomic() {
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
             parent: None,
+            time_remap: None,
         }],
     };
     assert_eq!(
@@ -4391,6 +4392,7 @@ fn unsorted_input_document_is_rejected() {
         blend_mode: kinewright_core::BlendMode::Normal,
         track_matte: None,
         parent: None,
+        time_remap: None,
     };
     let earlier = Clip {
         enabled: true,

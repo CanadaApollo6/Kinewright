@@ -28,7 +28,7 @@ use crate::{
     derived_cache::CacheStats,
     frame::WorkingFrame,
     lut_store::LutLibrary,
-    timeline::TransitionRenderParams,
+    timeline::{TimelineSource, TransitionRenderParams},
     visual_layers_at,
 };
 
@@ -487,11 +487,13 @@ impl SourceSpec {
     /// a kept frame at `at` is converted without decoding; any other decode
     /// drops the kept frames. Amendment R57 [S2c]: first, the kept frames
     /// outside `discard` ([low, bound], Amendment R61) are dropped.
+    /// MO4: a frame of a `backwards` run is decoded forward from the cursor
+    /// over the frames the clip leaves out.
     pub(crate) fn decode(
         &self,
         decoder: &mut VideoDecoder,
         at: i64,
-        paused: bool,
+        (paused, backwards): (bool, bool),
         (refill, discard): (Option<Refill>, Option<(i64, i64)>),
     ) -> Result<WorkingFrame, MediaError> {
         self.check_authority()?;
@@ -511,7 +513,11 @@ impl SourceSpec {
             decoder.decode_paused(decoder.cursor(), TimeCode(at), &mut window)?;
         } else {
             decoder.drop_retained();
-            decoder.decode_window_sequential(TimeCode(at), TimeCode(at), &mut window)?;
+            if backwards && decoder.is_near(TimeCode(at)) {
+                decoder.decode_onward(TimeCode(at), &mut window)?;
+            } else {
+                decoder.decode_window_sequential(TimeCode(at), TimeCode(at), &mut window)?;
+            }
         }
         let frame = window.frame_at_or_before(TimeCode(at));
         frame.ok_or_else(|| no_frame(self.asset, TimeCode(at)))
@@ -625,7 +631,7 @@ pub(crate) fn reader_demand_with_inputs(
     }
     let mut demand = ReaderDemand::default();
     let mut generated = 0usize;
-    let mut ahead: Vec<(VideoSourceKey, i64)> = Vec::new();
+    let mut ahead: Vec<(VideoSourceKey, backwards::Ahead)> = Vec::new();
     let mut unmeasured: Vec<VideoSourceKey> = Vec::new();
     let in_points: HashMap<ClipId, TimeCode> = document
         .reachable_tracks()
@@ -698,15 +704,16 @@ pub(crate) fn reader_demand_with_inputs(
                 }
                 demand.sources.insert(key.clone(), (spec, Vec::new()));
             }
-            let time = video.source.source_at.0;
-            if frame == at.0 {
-                let floor = in_points
-                    .get(&video.source.clip)
-                    .map_or(time, |start| start.0);
-                demand.in_points.insert(key.clone(), floor);
-                demand.required.push((key, time));
-            } else if !ahead.contains(&(key.clone(), time)) {
-                ahead.push((key, time));
+            for time in source_times(&video.source) {
+                if frame == at.0 {
+                    let floor = in_points
+                        .get(&video.source.clip)
+                        .map_or(time, |start| start.0);
+                    demand.in_points.insert(key.clone(), floor);
+                    demand.required.push((key.clone(), time));
+                } else if !ahead.iter().any(|(k, it)| (k, it.time) == (&key, time)) {
+                    ahead.push((key.clone(), backwards::Ahead { time, frame }));
+                }
             }
         }
     }
@@ -722,18 +729,29 @@ pub(crate) fn reader_demand_with_inputs(
             .filter_map(|(k, t)| (k == key).then_some(*t))
             .collect();
         let room = window.saturating_sub(required.len());
-        let own = ahead
-            .iter()
-            .filter(|(k, t)| k == key && !required.contains(t));
-        lookahead.extend(own.map(|(_, t)| *t).take(room));
+        let mut own: Vec<_> = (ahead.iter())
+            .filter(|(k, it)| k == key && !required.contains(&it.time))
+            .map(|(_, it)| *it)
+            .take(room)
+            .collect();
+        backwards::whole_runs(at.0, &required, window, &mut own);
+        lookahead.extend(own.into_iter().map(|it| it.time));
     }
     demand.generated = generated;
     Ok(demand)
 }
 
+/// The source frames a layer needs: the one it shows, and the one after it
+/// when the clip mixes the two.
+fn source_times(source: &TimelineSource) -> impl Iterator<Item = i64> + use<> {
+    let next = (source.next > 0).then(|| source.source_at.0.saturating_add(1));
+    std::iter::once(source.source_at.0).chain(next)
+}
+
 struct VideoSource {
     decoder: VideoDecoder,
     cache: FrameCache<WorkingFrame>,
+    travel: backwards::Travel,
     /// Counts this open decoder in its engine's gauge while it lives.
     _counted: Option<DecoderHold>,
 }
@@ -872,6 +890,10 @@ pub(crate) struct FrameRenderer {
     /// Certified sources whose memory budget did not fit an extra sequential
     /// decoder slot; reuse slot 0 rather than retrying and failing the export.
     single_slot_sources: HashSet<VideoSourceKey>,
+    /// MO4: which frame this renderer is on, and whether each of its layers
+    /// has a decoder to itself.
+    frame_count: u64,
+    apart: bool,
     /// CC4 2.4: the verified lattices every `technical_lut` / `creative_look`
     /// node resolves against. Bound by the caller to the asset hashes of the
     /// document it is about to render; the renderer never opens a LUT file for
@@ -960,6 +982,8 @@ impl FrameRenderer {
             preview: None,
             sequential_export: false,
             single_slot_sources: HashSet::new(),
+            frame_count: 0,
+            apart: false,
             lut_library: Arc::new(LutLibrary::default()),
             inputs: None,
             export_stop: None,
@@ -1077,6 +1101,15 @@ impl FrameRenderer {
         self.video_sources
             .values()
             .map(|source| source.cache.eviction_count())
+            .sum()
+    }
+
+    /// The bytes of every video frame held now, ready to show or kept as the
+    /// decoder made it. Counted apart from what the budget works with.
+    #[cfg(test)]
+    pub(crate) fn held_bytes(&self) -> usize {
+        (self.video_sources.values())
+            .map(|source| source.cache.byte_len() + source.decoder.kept_bytes())
             .sum()
     }
 
@@ -1642,6 +1675,7 @@ impl FrameRenderer {
         }
         let (layer_slots, active_streams) =
             self.plan_sequential_slots(document, &layer_specs, scale, video);
+        self.begin_frame(document, &layer_specs);
         let mut slots = layer_slots.into_iter();
         let mut decoded_layers = Vec::with_capacity(layer_specs.len());
         for layer in layer_specs {
@@ -1710,7 +1744,9 @@ impl FrameRenderer {
                     slot_key.source == key
                         && !used.contains(&slot_key.slot)
                         && (source.cache.contains(layer.source.source_at)
-                            || source.decoder.is_continuation(layer.source.source_at))
+                            || source.decoder.is_continuation(layer.source.source_at)
+                            || source.decoder.keeps(layer.source.source_at)
+                            || source.travel.reaches(layer.source.source_at))
                 })
                 .map(|(slot_key, _)| slot_key.slot)
                 .min();
@@ -1818,13 +1854,20 @@ impl FrameRenderer {
                     self.inputs.as_deref(),
                     self.legacy_media.as_ref(),
                 );
-                let frame = match video {
+                let next = (layer.source.next > 0)
+                    .then(|| TimeCode(layer.source.source_at.0.saturating_add(1)));
+                if let Video::Decode(DecodeStrategy::Sequential) = video {
+                    self.follow(&key, slot, layer.source.source_at, next.is_some());
+                }
+                // Backwards, the later of two frames comes off the run first.
+                let read_first = next.filter(|_| self.goes_back(&key, slot));
+                let mut frame_at = |at: TimeCode| match video {
                     Video::Decode(strategy) => self.decode_video_frame(
                         asset.id,
                         &asset.path,
                         asset.fps,
                         asset.resolution,
-                        layer.source.source_at,
+                        at,
                         layer.source.source_end,
                         scale,
                         strategy,
@@ -1832,20 +1875,28 @@ impl FrameRenderer {
                         &asset.color_description,
                         slot,
                         active_streams,
-                    )?,
-                    Video::Supplied(frames) => {
-                        let at = layer.source.source_at;
-                        frames
-                            .get(&(key.clone(), at.0))
-                            .cloned()
-                            .unwrap_or_else(|| Err(no_frame(asset.id, at)))?
-                    }
+                    ),
+                    Video::Supplied(frames) => (frames.get(&(key.clone(), at.0)))
+                        .cloned()
+                        .unwrap_or_else(|| Err(no_frame(asset.id, at))),
                 };
+                let mut after = read_first.map(&mut frame_at).transpose()?;
+                let mut frame = frame_at(layer.source.source_at)?;
+                let mut identity = Some((
+                    ResidentContent::Video(Arc::new(key.clone())),
+                    layer.source.source_at,
+                ));
+                if let Some(next) = next {
+                    let after = match after.take() {
+                        Some(after) => after,
+                        None => frame_at(next)?,
+                    };
+                    frame = frame.mixed(&after, layer.source.next)?;
+                    // No one source frame has these pixels.
+                    identity = None;
+                }
                 Ok(DecodedLayer {
-                    identity: Some((
-                        ResidentContent::Video(Arc::new(key)),
-                        layer.source.source_at,
-                    )),
+                    identity,
                     clip: layer.source.clip,
                     frame,
                     effects: layer.effects,
@@ -2119,6 +2170,7 @@ impl FrameRenderer {
                     VideoSource {
                         decoder,
                         cache,
+                        travel: backwards::Travel::new(source_at, self.frame_count),
                         _counted: self.decoders.as_ref().map(DecoderGauge::hold),
                     },
                 );
@@ -2134,7 +2186,11 @@ impl FrameRenderer {
             .video_sources
             .get(&slot_key)
             .is_some_and(|source| source.cache.contains(source_at));
-        if cache_miss {
+        let sequential = matches!(strategy, DecodeStrategy::Sequential) && self.preview.is_none();
+        let served = cache_miss
+            && sequential
+            && self.decode_backward_frame(&slot_key, source_at, active_streams)?;
+        if cache_miss && !served {
             let frame_bytes = source_resolution
                 .map(|resolution| bounded_resolution(resolution, key.max_width))
                 .map_or(0, working_bytes);
@@ -2217,7 +2273,7 @@ impl FrameRenderer {
                             self.legacy_media.as_ref(),
                         );
                         let points = demand.sources.entry(key).or_default();
-                        points.push(layer.source.source_at);
+                        points.extend(source_times(&layer.source).map(TimeCode));
                     }
                     TimelineVisualLayer::Title(_) | TimelineVisualLayer::Solid(_) => {
                         demand.generated += working_bytes(resolution);
@@ -2259,7 +2315,7 @@ impl FrameRenderer {
     fn cache_bytes(&self) -> usize {
         self.video_sources
             .values()
-            .map(|source| source.cache.byte_len())
+            .map(|source| (source.cache.byte_len()).saturating_add(source.decoder.kept_bytes()))
             .fold(0, usize::saturating_add)
     }
 
@@ -2308,13 +2364,18 @@ impl FrameRenderer {
     }
 
     /// Make room for `incoming` bytes that `requesting` is about to decode.
-    fn reserve_for(&mut self, incoming: usize, requesting: Option<&DecoderSlotKey>) {
+    /// Return how much fits while other layers still hold frames.
+    fn reserve_for(&mut self, incoming: usize, requesting: Option<&DecoderSlotKey>) -> usize {
         while self.total_cache_bytes().saturating_add(incoming) > self.cache_budget {
-            if self.evict_video_frame(incoming, requesting) || self.evict_oldest_title_frame() {
+            if self.drop_idle_runs()
+                || self.evict_video_frame(incoming, requesting)
+                || self.evict_oldest_title_frame()
+            {
                 continue;
             }
-            break;
+            return self.cache_budget.saturating_sub(self.total_cache_bytes());
         }
+        incoming
     }
 
     /// Today's round-robin eviction, or (K-6, preview) inactive sources
@@ -2470,6 +2531,7 @@ pub(crate) struct StagedDeliveryLayers {
     layers: Vec<(usize, DecodedLayer)>,
 }
 
+mod backwards;
 mod isolated;
 mod staged_shots;
 #[cfg(test)]
@@ -3035,6 +3097,7 @@ mod tests {
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
                     parent: None,
+                    time_remap: None,
                 }],
             }],
             ..Document::default()
@@ -3925,6 +3988,7 @@ mod tests {
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
             parent: None,
+            time_remap: None,
         };
         let document = Document {
             resolution: (64, 36),

@@ -1471,6 +1471,7 @@ mod tests {
                     blend_mode: crate::BlendMode::Normal,
                     track_matte: None,
                     parent: None,
+                    time_remap: None,
                 }],
             }],
             media_pool: vec![asset(1, MediaKind::Video)],

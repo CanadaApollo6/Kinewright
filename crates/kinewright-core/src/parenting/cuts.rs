@@ -52,10 +52,17 @@ impl<'a> Index<'a> {
 
     /// Whether `right` is the part of the same clip that comes after `left`.
     pub(super) fn is_next_part(&self, left: &Clip, right: &Clip) -> bool {
-        left.source_range.end == right.source_range.start
-            && self.end(left) == Some(right.timeline_start)
-            && shows_the_same(left, right)
-            && self.moves_alike(left, right, PARENT_DEPTH_MAX)
+        if self.end(left) != Some(right.timeline_start) || !shows_the_same(left, right) {
+            return false;
+        }
+        // Reverses meet in the other direction and freezes repeat a frame.
+        // A split keeps the whole curve on both parts, shifted to each start.
+        let continuous = match (left.time_remap.as_deref(), right.time_remap.as_deref()) {
+            (None, None) => left.source_range.end == right.source_range.start,
+            (Some(a), Some(b)) => ramp_offset(a, b) == Some(a.duration.0),
+            _ => false,
+        };
+        continuous && self.moves_alike(left, right, PARENT_DEPTH_MAX)
     }
 
     /// The clips of a track in time order, those that are parts of one clip
@@ -93,6 +100,25 @@ impl<'a> Index<'a> {
                 _ => false,
             }
     }
+}
+
+/// Trims shift the entire speed curve, even points outside the clip.
+/// The same source frames can occur more than once, but this offset in
+/// timeline frames is unique as every valid curve has at least one key.
+pub(super) fn ramp_offset(whole: &crate::TimeRemap, part: &crate::TimeRemap) -> Option<i64> {
+    if whole.sampling != part.sampling || whole.fractions != part.fractions {
+        return None;
+    }
+    let (a, b) = (&whole.curve.keyframes, &part.curve.keyframes);
+    let shift = a.first()?.at.0 - b.first()?.at.0;
+    let matches = a.len() == b.len()
+        && a.iter().zip(b).all(|(old, new)| {
+            crate::Keyframe {
+                at: TimeCode(old.at.0 - shift),
+                ..*old
+            } == *new
+        });
+    matches.then_some(shift)
 }
 
 /// Whether two clips show the same thing at the same speed, as two parts of one

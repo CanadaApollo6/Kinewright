@@ -2117,6 +2117,12 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         )
         .with_annotations(read_only()),
         Tool::new(
+            "plan_speed_ramp",
+            "Prepare slow motion around one moment of a clip: a speed ramp that slows down, plays slowly centred on the picture at moment, and speeds up again. The clip keeps all its pictures, so it gets longer, and later clips on synced tracks move when it would run into one. Clips linked to it follow, and the sound is muted throughout. Works on footage and composite shots, on any stretch that plays at one speed, forwards or backwards; run it again for another moment. A slow_percent above the clip's speed makes a fast part instead. Returns the exact operations, where the moment is afterwards and the new length. For a freeze, a reverse or any other shape use set_clip_time_remap. Review the prepared_edit_plan before commit_edit_plan.",
+            schema_object::<super::speed_ramps::Request>(),
+        )
+        .with_annotations(read_only()),
+        Tool::new(
             "get_source_info",
             "Inspect one asset as source media with optional exact source-frame in/out marks. Returns the evidence snapshot's timeline_revision, typed compatible video/audio destinations with track ids and sync-lock state, technical metadata, cached transcript words, speaker labels, scene boundaries, beats, and analysis lifecycle for that range.",
             schema_object::<SourceInfoArgs>(),

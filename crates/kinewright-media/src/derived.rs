@@ -1003,7 +1003,7 @@ where
             if !clip.content.is_media() {
                 continue;
             }
-            if clip.speed_percent != 100 || clip.picture_only {
+            if !clip.plays_in_real_time() || clip.picture_only {
                 continue;
             }
             let Some(asset) = document.asset(clip.asset) else {
@@ -1105,7 +1105,7 @@ where
             if !clip.content.is_media() {
                 continue;
             }
-            if clip.speed_percent != 100 {
+            if !clip.plays_in_real_time() {
                 continue;
             }
             let Some(asset) = document.asset(clip.asset) else {
@@ -1186,7 +1186,7 @@ where
     let mut mapped = Vec::new();
     for track in &document.tracks {
         for clip in &track.clips {
-            if !clip.content.is_media() || clip.speed_percent != 100 || clip.picture_only {
+            if !clip.content.is_media() || !clip.plays_in_real_time() || clip.picture_only {
                 continue;
             }
             let Some(asset) = document.asset(clip.asset) else {
@@ -2083,6 +2083,7 @@ mod tests {
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
                     parent: None,
+                    time_remap: None,
                 }],
             }],
             media_pool: vec![asset],

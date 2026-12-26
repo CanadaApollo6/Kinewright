@@ -10,8 +10,8 @@ use crate::{
     MediaCatalog, MediaCounts, MediaKind, MediaSourceFingerprint, MotionFollower, MotionTrack,
     OpenComposite, Operation, PanLaw, ParamValue, PastedClip, Rational, RelinkCandidate,
     RemoteLocator, SolidColor, SourceSelect, StringOut, StringOutId, SyncGroup, SyncGroupId,
-    SyncGroupMember, TemplateField, TemplateFields, TimeCode, Title, Track, TrackId, TrackKind,
-    TrackMix, Transition,
+    SyncGroupMember, TemplateField, TemplateFields, TimeCode, TimeRemap, TimeRemapFractions, Title,
+    Track, TrackId, TrackKind, TrackMix, Transition,
 };
 use std::{collections::BTreeMap, mem::size_of, path::PathBuf};
 /// Source capacity and canonical wire replay capacity are both admitted.
@@ -96,6 +96,7 @@ inline!(
     ColorContext,
     BlendMode,
     crate::TrackMatte,
+    crate::FrameSampling,
     crate::ParentLink,
     PanLaw,
     LutAssetKind,
@@ -339,7 +340,8 @@ fields!(Clip {
     enabled_curve,
     blend_mode,
     track_matte,
-    parent
+    parent,
+    time_remap
 });
 fields!(Track {
     id,
@@ -566,6 +568,16 @@ impl<T: Preserve> Preserve for Box<T> {
     }
 }
 fields!(AutomationCurve { keyframes, motion });
+fields!(TimeRemapFractions {
+    divisor,
+    remainders
+});
+fields!(TimeRemap {
+    curve,
+    fractions,
+    duration,
+    sampling
+});
 fields!(Keyframe {
     at,
     value,
@@ -1071,6 +1083,14 @@ impl Heap for Operation {
                 fps,
                 keep_shapes: _,
             } => fps.measured(layout),
+            Self::SetClipTimeRemap { clip, remap } => {
+                sum([clip.measured(layout), remap.measured(layout)])
+            }
+            Self::TrimRemappedClip { clip, start, end } => sum([
+                clip.measured(layout),
+                start.measured(layout),
+                end.measured(layout),
+            ]),
         }
     }
 }
@@ -1117,6 +1137,161 @@ pub(super) fn compact_baseline(document: &Document, limit: u64) -> Result<Docume
 pub(super) fn padded_baseline(document: &Document) -> Document {
     super::metrics::document_copy();
     document.copied(Allocation::ReplaySafe)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::replay_budget::{ReplayBudget, operation_owned_bytes};
+    use crate::undo::{RoleBounds, batch_charge, operation_charge, payload_memory_bound};
+    use crate::{FrameSampling, KeyframeInterpolation, OperationIdentityEffect};
+
+    fn remap(capacity: usize) -> TimeRemap {
+        let mut remainders = Vec::with_capacity(capacity);
+        remainders.extend(0..5);
+        TimeRemap {
+            curve: AutomationCurve {
+                keyframes: (0..5)
+                    .map(|at| Keyframe {
+                        at: TimeCode(at),
+                        value: at * 1_000,
+                        interpolation: KeyframeInterpolation::Linear,
+                        tangent_in: 0,
+                        tangent_out: 0,
+                    })
+                    .collect(),
+                motion: None,
+            },
+            fractions: Some(Box::new(TimeRemapFractions {
+                divisor: 7,
+                remainders,
+            })),
+            duration: TimeCode(5),
+            sampling: FrameSampling::Nearest,
+        }
+    }
+
+    #[test]
+    fn fraction_storage_follows_the_selected_copy_layout() {
+        for capacity in [5, 13] {
+            let original = remap(capacity);
+            for (layout, slots) in [
+                (Allocation::Actual, capacity),
+                (Allocation::Canonical, 8),
+                (Allocation::ReplaySafe, capacity.max(8)),
+            ] {
+                let mut copy = original.copied(layout);
+                assert_eq!(copy, original);
+                let bytes = original.measured(layout).unwrap();
+                assert_eq!(copy.heap().unwrap(), bytes);
+                let fractions = copy.fractions.take().unwrap();
+                assert_eq!(fractions.remainders.capacity(), slots);
+                assert_eq!(
+                    bytes - copy.heap().unwrap(),
+                    (size_of::<TimeRemapFractions>() + 16 + slots * size_of::<u64>() + 16) as u64
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn remap_commands_cover_both_spare_capacity_and_json_growth() {
+        for capacity in [5, 13] {
+            let edit = || Operation::SetClipTimeRemap {
+                clip: ClipId(1),
+                remap: remap(capacity),
+            };
+            for operation in [edit(), edit().inside(CompositeId(1))] {
+                let wire = serde_json::to_vec(&operation).unwrap();
+                let decoded: Operation = serde_json::from_slice(&wire).unwrap();
+                let expected = operation.measured(Allocation::ReplaySafe).unwrap();
+                assert_eq!(operation_owned_bytes(&operation).unwrap(), expected);
+                assert!(expected >= decoded.heap().unwrap());
+                let charge = operation_charge(&[operation]).unwrap();
+                assert_eq!(charge.encoded, wire.len() as u64);
+                assert_eq!(charge.decoded, size_of::<Operation>() as u64 + expected);
+            }
+        }
+    }
+
+    #[test]
+    fn two_full_fractional_curves_fit_the_recorded_batch_limits() {
+        use crate::{TIME_REMAP_FRAMES_MAX, TIME_REMAP_KEYS_MAX, TIME_REMAP_POSITION_MAX};
+
+        let mut curve = remap(5);
+        curve.duration = TimeCode(TIME_REMAP_FRAMES_MAX);
+        let key = curve.curve.keyframes[0];
+        curve.curve.keyframes = (0..i64::try_from(TIME_REMAP_KEYS_MAX).unwrap())
+            .map(|i| Keyframe {
+                at: TimeCode(i - TIME_REMAP_FRAMES_MAX),
+                value: TIME_REMAP_POSITION_MAX - i - 1,
+                ..key
+            })
+            .collect();
+        curve.fractions = Some(Box::new(TimeRemapFractions {
+            divisor: u64::MAX,
+            remainders: vec![u64::MAX - 1; TIME_REMAP_KEYS_MAX],
+        }));
+        curve.check().unwrap();
+        let pair = [ClipId(1), ClipId(2)].map(|clip| Operation::SetClipTimeRemap {
+            clip,
+            remap: curve.clone(),
+        });
+        let charge = batch_charge(&pair).unwrap();
+        let bounds = RoleBounds::ORDINARY;
+        assert!(charge.encoded <= bounds.operation_bytes);
+        let recorder =
+            operation_charge(&pair).unwrap().decoded + std::mem::size_of_val(&pair) as u64;
+        assert!(charge.decoded + recorder <= bounds.decoded_history_bytes);
+        let wire = serde_json::to_vec(&pair).unwrap();
+        let forecast = payload_memory_bound(&wire).unwrap() + wire.len() as u64;
+        assert!(forecast <= crate::undo::DECODED_PAYLOAD_BYTES);
+    }
+
+    #[test]
+    fn split_observations_charge_each_fraction_table_once() {
+        let clip = |capacity| {
+            let mut clip = Clip::showing(
+                ClipId(1),
+                ClipContent::Media,
+                TimeCode::ZERO..TimeCode(5),
+                TimeCode::ZERO,
+            );
+            clip.time_remap = Some(Box::new(remap(capacity)));
+            clip
+        };
+        let mut identity = OperationIdentityEffect {
+            split_parent: Some(clip(13)),
+            split_results: vec![clip(5), clip(5)],
+            ..OperationIdentityEffect::default()
+        };
+        let charge = |identity: &OperationIdentityEffect| {
+            let mut budget = ReplayBudget::workspace(u64::MAX).unwrap();
+            budget.retain_identity(identity).unwrap();
+            budget.identity_charge()
+        };
+        let before = charge(&identity);
+        let limit = before + before.div_ceil(10);
+        ReplayBudget::workspace(limit)
+            .unwrap()
+            .retain_identity(&identity)
+            .unwrap();
+        assert_eq!(
+            ReplayBudget::workspace(limit - 1)
+                .unwrap()
+                .retain_identity(&identity),
+            Err(Error::Capacity)
+        );
+        for clip in identity
+            .split_parent
+            .iter_mut()
+            .chain(&mut identity.split_results)
+        {
+            clip.time_remap.as_mut().unwrap().fractions = None;
+        }
+        let tables = 3 * (size_of::<TimeRemapFractions>() + 32) + (13 + 8 + 8) * size_of::<u64>();
+        assert_eq!(before - charge(&identity), tables as u64);
+    }
 }
 
 #[test]

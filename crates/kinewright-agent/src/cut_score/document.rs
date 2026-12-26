@@ -70,7 +70,7 @@ pub fn candidate_from_document(
     let mut kept = Vec::new();
     // Document validation already requires timeline order.
     for clip in &track.clips {
-        if clip.speed_percent != 100 {
+        if !clip.plays_in_real_time() {
             return Err(CannotScore::Speed { clip: clip.id.0 });
         }
         if clip.asset != asset_id || !matches!(clip.content, ClipContent::Media) {

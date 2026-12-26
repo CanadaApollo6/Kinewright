@@ -94,6 +94,7 @@ operation_names! {
     MakeComposite => "make_composite", BreakComposite => "break_composite",
     InComposite => "in_composite", SetClipTrackMatte => "set_clip_track_matte",
     SetProjectFormat => "set_project_format",
+    SetClipTimeRemap => "set_clip_time_remap", TrimRemappedClip => "trim_remapped_clip",
     SetClipParent => "set_clip_parent",
     AddShapeClip => "add_shape_clip", SetShapeKind => "set_shape_kind",
 }
@@ -668,6 +669,15 @@ impl TaskPolicy {
                 self.clip(document, *clip, tracks)?;
                 self.fields(&["clip.timeline_start", "clip.source_range"])?;
             }
+            Operation::TrimRemappedClip { clip, .. } => {
+                self.allow(Domain::Editorial)?;
+                self.clip(document, *clip, tracks)?;
+                self.fields(&[
+                    "clip.timeline_start",
+                    "clip.time_remap",
+                    "clip.source_range",
+                ])?;
+            }
             Operation::RollEdit {
                 left_clip,
                 right_clip,
@@ -885,6 +895,11 @@ impl TaskPolicy {
                 self.allow(Domain::Editorial)?;
                 self.clip(document, *clip, tracks)?;
                 self.fields(&["clip.speed_percent"])?;
+            }
+            Operation::SetClipTimeRemap { clip, .. } => {
+                self.allow(Domain::Editorial)?;
+                self.clip(document, *clip, tracks)?;
+                self.fields(&["clip.time_remap", "clip.source_range"])?;
             }
             Operation::SetClipBlendMode { clip, .. } => {
                 self.allow(Domain::Motion)?;
@@ -1527,6 +1542,7 @@ fn audio_changed(before: &Document, after: &Document) -> bool {
             || left.audio_fade_out_frames != right.audio_fade_out_frames
             || left.audio_gain_curve != right.audio_gain_curve
             || left.speed_percent != right.speed_percent
+            || left.time_remap != right.time_remap
             || left.enabled != right.enabled
             || left.enabled_curve != right.enabled_curve
     })
@@ -1636,6 +1652,7 @@ const FIELDS: &[(&str, &[&str])] = &[
             "blend_mode",
             "picture_only",
             "track_matte",
+            "time_remap",
             "parent",
         ],
     ),

@@ -1409,6 +1409,7 @@ fn every_growing_kind_reaches_the_document_limit() {
         "RemoveTrack",
         "RemoveTransition",
         "RippleDeleteClip",
+        "TrimRemappedClip",
         "UnlinkClips",
     ]
     .into_iter()

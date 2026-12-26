@@ -1275,6 +1275,7 @@ fn snapshot_door_caps_against_a_large_realistic_session() {
                         blend_mode: kinewright_core::BlendMode::Normal,
                         track_matte: None,
                         parent: None,
+                        time_remap: None,
                     }
                 })
                 .collect(),

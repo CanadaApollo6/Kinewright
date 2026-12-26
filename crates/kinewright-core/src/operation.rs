@@ -3,6 +3,7 @@ pub(crate) use edges::TitleEnds;
 pub(crate) mod overwrite;
 pub use overwrite::ClipMove;
 pub(crate) mod paste;
+mod remap;
 pub use paste::PastedClip;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -17,10 +18,10 @@ use crate::composite::{
 use crate::{
     AUDIO_BUS_GAIN_MAX, AUDIO_BUS_GAIN_MIN, AUDIO_MASTER_GAIN_MAX, AUDIO_MASTER_GAIN_MIN, AssetId,
     AudioBus, AudioBusId, AudioChain, AudioMaster, AutomationCurve, BinId, BlendMode,
-    COLOR_CONFIDENCE_MAX_BASIS_POINTS, CaptionPreset, Clip, ClipContent, ClipId, ColorContext,
-    ColorDescription, ColorProvenance, CompositeId, Document, Effect, EffectId, FrameRounding,
-    FreezeFrame, IncidentCode, IncidentSubject, Keyframe, KeyframeInterpolation, LinkId, LutAsset,
-    LutAssetId, MARKER_COLOR_TOKEN_COUNT, Marker, MarkerId, MediaAsset, MediaBin,
+    COLOR_CONFIDENCE_MAX_BASIS_POINTS, CaptionPreset, Clip, ClipContent, ClipId, ClipTimeMap,
+    ColorContext, ColorDescription, ColorProvenance, CompositeId, Document, Effect, EffectId,
+    FrameRounding, FreezeFrame, IncidentCode, IncidentSubject, Keyframe, KeyframeInterpolation,
+    LinkId, LutAsset, LutAssetId, MARKER_COLOR_TOKEN_COUNT, Marker, MarkerId, MediaAsset, MediaBin,
     MediaSourceFingerprint, PanLaw, ParamValue, RelinkCandidate, SolidColor, StringOut,
     StringOutId, SyncGroup, SyncGroupId, TRACK_AUTOMATION_PARAMETERS, TRACK_MIX_GAIN_MAX,
     TRACK_MIX_GAIN_MIN, TRACK_MIX_PAN_MAX, TRACK_MIX_PAN_MIN, ThreePointMode, TimeCode,
@@ -600,6 +601,21 @@ pub enum Operation {
         /// keep their shape. Otherwise they are stretched over the new frame.
         #[serde(default)]
         keep_shapes: bool,
+    },
+    /// Make a clip slow down, hold, run backwards or speed up along a curve.
+    /// The clip keeps its start and is silent. Set a constant speed to remove
+    /// the curve.
+    SetClipTimeRemap {
+        clip: ClipId,
+        remap: crate::TimeRemap,
+    },
+    /// Trim a clip that has a speed curve. `start` and `end` are frames of its
+    /// timeline counted from the clip's present start. A negative `start` shows
+    /// more before it. What plays at each remaining frame does not change.
+    TrimRemappedClip {
+        clip: ClipId,
+        start: TimeCode,
+        end: TimeCode,
     },
     /// Make a clip move, turn and scale with another clip of its timeline, or
     /// clear that with `null`. Its own values and keys stay as they are.
@@ -1331,6 +1347,8 @@ pub enum OpError {
     UnsupportedProjectRate,
     #[error("the frame rate cannot change while the project has {0}")]
     ProjectRateInUse(&'static str),
+    #[error("clip {clip} cannot have that speed curve or edit: {reason}")]
+    InvalidTimeRemap { clip: ClipId, reason: &'static str },
     #[error("link id space is exhausted")]
     LinkIdExhausted,
     #[error("link operation requires at least {minimum} clip(s)")]
@@ -2028,6 +2046,8 @@ pub(crate) fn apply_edit(operation: &Operation, doc: &mut Document) -> Result<()
             fps,
             keep_shapes,
         } => crate::project_format::set(doc, *resolution, *fps, *keep_shapes),
+        Operation::SetClipTimeRemap { clip, remap } => remap::set(doc, *clip, remap),
+        Operation::TrimRemappedClip { clip, start, end } => remap::trim(doc, *clip, *start, *end),
         Operation::SetClipParent {
             clip,
             parent,
@@ -2112,6 +2132,7 @@ fn add_generated_clip(
         blend_mode: BlendMode::Normal,
         track_matte: None,
         parent: None,
+        time_remap: None,
     });
     doc.tracks[track_index]
         .clips
@@ -2493,7 +2514,7 @@ fn relink_asset(
         asset.kind = candidate.kind;
         asset.duration = candidate.duration;
         asset.resolution = candidate.resolution;
-        return Ok(());
+        return remap::refresh_sources_of(doc, asset_id);
     }
 
     let before = clip_durations_for_asset(doc, asset_id)?;
@@ -2818,6 +2839,7 @@ fn add_clip(
         blend_mode: BlendMode::Normal,
         track_matte: None,
         parent: None,
+        time_remap: None,
     };
     doc.tracks[track_index].clips.push(clip);
     doc.tracks[track_index]
@@ -2869,6 +2891,7 @@ fn add_title(
         blend_mode: BlendMode::Normal,
         track_matte: None,
         parent: None,
+        time_remap: None,
     });
     doc.tracks[track_index]
         .clips
@@ -2922,6 +2945,7 @@ fn add_freeze_frame(
         blend_mode: BlendMode::Normal,
         track_matte: None,
         parent: None,
+        time_remap: None,
     });
     doc.tracks[track_index]
         .clips
@@ -2958,29 +2982,36 @@ fn split_clip_beside(
         .ok_or(OpError::TimeOverflow)?;
     let whole = doc.clip_duration(&original)?;
     let source_split = if let Some(source) = doc.clip_source(&original)? {
-        let effective =
-            crate::clip_effective_fps(source.fps, &original).map_err(OpError::TimeMapping)?;
-        let playing = original
-            .content
-            .composite()
-            .and_then(|_| playing_boundary(&original.source_range, offset, effective, doc.fps));
-        playing
-            .or_else(|| {
-                find_source_boundary(original.source_range.clone(), offset, effective, doc.fps)
-            })
-            .ok_or(OpError::UnrepresentableSplit { clip: clip_id, at })?
+        match crate::clip_time_map(source.fps, &original).map_err(OpError::TimeMapping)? {
+            // Both halves keep the curve, and their ranges follow from it.
+            ClipTimeMap::Remap(_) => None,
+            ClipTimeMap::Constant(effective) => {
+                let playing = original.content.composite().and_then(|_| {
+                    playing_boundary(&original.source_range, offset, effective, doc.fps)
+                });
+                let split = playing.or_else(|| {
+                    find_source_boundary(original.source_range.clone(), offset, effective, doc.fps)
+                });
+                Some(split.ok_or(OpError::UnrepresentableSplit { clip: clip_id, at })?)
+            }
+        }
     } else {
-        original
-            .source_range
-            .start
-            .checked_add(offset)
-            .ok_or(OpError::TimeOverflow)?
+        let split = original.source_range.start.checked_add(offset);
+        Some(split.ok_or(OpError::TimeOverflow)?)
     };
     let new_id = doc.next_clip_id()?;
 
     let left = &mut doc.tracks[track_index].clips[clip_index];
-    left.source_range.end = source_split;
     let mut right = original;
+    if let Some(source_split) = source_split {
+        left.source_range.end = source_split;
+        right.source_range.start = source_split;
+    }
+    remap::set_length(left, offset);
+    remap::set_length(
+        &mut right,
+        end.checked_sub(at).ok_or(OpError::TimeOverflow)?,
+    );
     for part in [left, &mut right] {
         for effect in &mut part.effects {
             for curve in effect
@@ -2993,7 +3024,6 @@ fn split_clip_beside(
         }
     }
     right.id = new_id;
-    right.source_range.start = source_split;
     right.timeline_start = at;
     right.transition_in = None;
     if let ClipContent::Title(title) = &mut doc.tracks[track_index].clips[clip_index].content {
@@ -3024,6 +3054,8 @@ fn split_clip_beside(
         .position(|clip| clip.id == clip_id)
         .ok_or(OpError::MissingClip(clip_id))?;
     survive_clip_edit(doc, track_index, left_index, TimeCode::ZERO)?;
+    let (track_index, right_index) = find_clip(doc, new_id)?;
+    remap::refresh_source(doc, track_index, right_index)?;
     crate::parenting::after_split(doc, clip_id, new_id, at, pasted);
     Ok(())
 }
@@ -3035,13 +3067,21 @@ fn trim_clip(
 ) -> Result<(), OpError> {
     let (track_index, clip_index) = find_clip(doc, clip_id)?;
     let original = doc.tracks[track_index].clips[clip_index].clone();
-    validate_clip_range(doc, &original, &new_source)?;
     let source_fps = match doc.clip_source(&original)? {
         Some(source) => {
-            crate::clip_effective_fps(source.fps, &original).map_err(OpError::TimeMapping)?
+            match crate::clip_time_map(source.fps, &original).map_err(OpError::TimeMapping)? {
+                ClipTimeMap::Constant(rate) => rate,
+                ClipTimeMap::Remap(_) => {
+                    return Err(crate::time_remap::refused(
+                        &original,
+                        "it has a speed curve; use trim_remapped_clip",
+                    ));
+                }
+            }
         }
         None => doc.fps,
     };
+    validate_clip_range(doc, &original, &new_source)?;
     let shifted_start = match new_source.start.cmp(&original.source_range.start) {
         std::cmp::Ordering::Greater => {
             let offset = map_source_range_to_project(
@@ -3494,6 +3534,15 @@ fn slip_clip(doc: &mut Document, clip_id: ClipId, new_source_in: TimeCode) -> Re
     if clip.content.is_span() {
         return Err(OpError::EditorialRequiresMedia(clip_id));
     }
+    // A curve's range can stop at the end of the source, so only the slipped
+    // curve tells what it needs.
+    if clip.time_remap.is_some() {
+        remap::slip(
+            &mut doc.tracks[track_index].clips[clip_index],
+            new_source_in,
+        )?;
+        return remap::refresh_source(doc, track_index, clip_index);
+    }
     let span = clip
         .source_range
         .end
@@ -3569,16 +3618,7 @@ fn roll_edit(
 
     let right_duration = right_end.checked_sub(to).ok_or(OpError::TimeOverflow)?;
     let right_source_in = match doc.clip_source(&right)? {
-        Some(source) => {
-            let right_fps = crate::clip_effective_fps(source.fps, &right)?;
-            source_start_for_project_duration(
-                TimeCode::ZERO,
-                right.source_range.end,
-                right_fps,
-                doc.fps,
-                right_duration,
-            )
-        }
+        Some(source) => resized_source_start(&right, source.fps, doc.fps, right_duration)?,
         // MO1 R9: spans have no earlier source and must stay non-negative,
         // so the origin never moves — the window resizes around it below.
         None => Some(right.source_range.start),
@@ -3600,6 +3640,14 @@ fn roll_edit(
         doc.tracks[track_index].clips[right_index].source_range.end = span_end;
     }
 
+    remap::set_length(
+        &mut doc.tracks[track_index].clips[left_index],
+        left_duration,
+    );
+    remap::set_length(
+        &mut doc.tracks[track_index].clips[right_index],
+        right_duration,
+    );
     doc.tracks[track_index].clips[left_index].source_range.end = left_source_out;
     doc.tracks[track_index].clips[right_index]
         .source_range
@@ -3656,16 +3704,7 @@ fn slide_clip(doc: &mut Document, clip_id: ClipId, to: TimeCode) -> Result<(), O
         .checked_sub(new_end)
         .ok_or(OpError::TimeOverflow)?;
     let right_source_in = match doc.clip_source(&right)? {
-        Some(source) => {
-            let right_fps = crate::clip_effective_fps(source.fps, &right)?;
-            source_start_for_project_duration(
-                TimeCode::ZERO,
-                right.source_range.end,
-                right_fps,
-                doc.fps,
-                right_duration,
-            )
-        }
+        Some(source) => resized_source_start(&right, source.fps, doc.fps, right_duration)?,
         None => right.source_range.end.checked_sub(right_duration),
     }
     .ok_or(OpError::UnrepresentableEditBoundary {
@@ -3673,6 +3712,14 @@ fn slide_clip(doc: &mut Document, clip_id: ClipId, to: TimeCode) -> Result<(), O
         at: new_end,
     })?;
 
+    remap::set_length(
+        &mut doc.tracks[track_index].clips[clip_index - 1],
+        left_duration,
+    );
+    remap::set_length(
+        &mut doc.tracks[track_index].clips[clip_index + 1],
+        right_duration,
+    );
     doc.tracks[track_index].clips[clip_index - 1]
         .source_range
         .end = left_source_out;
@@ -3749,6 +3796,7 @@ fn replace_clip(
     clip.source_range = source;
     clip.content = ClipContent::Media;
     clip.speed_percent = speed_percent;
+    clip.time_remap = None;
     if let Some(link) = clip.link {
         separate_linked_sound(doc, link);
     }
@@ -3801,6 +3849,7 @@ fn rebase_clip_automation(clip: &mut Clip, delta_local: TimeCode, new_duration: 
             delta_local,
         )));
     }
+    remap::rebase(clip, delta_local);
     if let ClipContent::Title(title) = &mut clip.content {
         let parts = title.divided_by_a_cut();
         let words = parts.words_revealed_curve.as_deref_mut();
@@ -3847,6 +3896,7 @@ fn survive_clip_edit(
     refit_motion(clip.id, &mut clip.effects, new_duration)?;
     rebase_clip_automation(clip, delta_local, new_duration);
     clamp_clip_audio_fades(clip, new_duration);
+    remap::refresh_source(doc, track_index, clip_index)?;
     Ok(())
 }
 
@@ -3986,13 +4036,37 @@ fn resized_source_end(
     let Some(source) = doc.clip_source(clip)? else {
         return Ok(start.checked_add(duration));
     };
-    Ok(source_end_for_project_duration(
-        start,
-        source.search_end(start, duration, doc.fps, clip.speed_percent),
-        crate::clip_effective_fps(source.fps, clip)?,
-        doc.fps,
-        duration,
-    ))
+    Ok(match crate::clip_time_map(source.fps, clip)? {
+        ClipTimeMap::Constant(rate) => source_end_for_project_duration(
+            start,
+            source.search_end(start, duration, doc.fps, clip.speed_percent),
+            rate,
+            doc.fps,
+            duration,
+        ),
+        // Its range follows from its curve once its new length is set.
+        ClipTimeMap::Remap(_) => Some(clip.source_range.end),
+    })
+}
+
+/// Where a clip's source range must start for it to last `duration` and end
+/// where it does, or `None` when no source frame lands there exactly.
+fn resized_source_start(
+    clip: &Clip,
+    source_fps: crate::Rational,
+    project_fps: crate::Rational,
+    duration: TimeCode,
+) -> Result<Option<TimeCode>, OpError> {
+    Ok(match crate::clip_time_map(source_fps, clip)? {
+        ClipTimeMap::Constant(rate) => source_start_for_project_duration(
+            TimeCode::ZERO,
+            clip.source_range.end,
+            rate,
+            project_fps,
+            duration,
+        ),
+        ClipTimeMap::Remap(_) => Some(clip.source_range.start),
+    })
 }
 
 fn source_end_for_project_duration(
@@ -5285,7 +5359,10 @@ fn set_clip_speed(doc: &mut Document, clip_id: ClipId, speed_percent: u32) -> Re
     if doc.tracks[track_index].clips[clip_index].content.is_span() {
         return Err(OpError::SpeedOnNonMediaClip(clip_id));
     }
-    doc.tracks[track_index].clips[clip_index].speed_percent = speed_percent;
+    let clip = &mut doc.tracks[track_index].clips[clip_index];
+    clip.source_range = crate::time_remap::range_at_one_speed(clip);
+    clip.speed_percent = speed_percent;
+    clip.time_remap = None;
     survive_clip_edit(doc, track_index, clip_index, TimeCode::ZERO)?;
     Ok(())
 }
@@ -6273,6 +6350,7 @@ fn validate_timeline(
             if clip.content.is_span() && clip.speed_percent != 100 {
                 return Err(OpError::SpeedOnNonMediaClip(clip.id));
             }
+            remap::validate(timeline, clip, track.kind)?;
             let clip_duration = timeline.clip_duration(clip)?;
             if clip_duration <= TimeCode::ZERO {
                 return Err(OpError::ZeroProjectDuration(clip.id));
@@ -6965,6 +7043,7 @@ impl OpError {
             | Self::NestedInComposite { .. }
             | Self::UnsupportedProjectSize { .. }
             | Self::UnsupportedProjectRate { .. }
+            | Self::InvalidTimeRemap { .. }
             | Self::ShapeClipHasNoAudio { .. }
             | Self::NotShapeClip { .. }
             | Self::InvalidShape { .. } => IncidentFamily::Malformed,
@@ -7177,6 +7256,8 @@ impl Operation {
             | Self::SetClipBlendMode { clip, .. }
             | Self::SetSolidColor { clip, .. }
             | Self::SetClipTrackMatte { clip, .. }
+            | Self::SetClipTimeRemap { clip, .. }
+            | Self::TrimRemappedClip { clip, .. }
             | Self::SetShapeKind { clip, .. }
             | Self::SetClipParent { clip, .. } => IncidentSubject::Clip(*clip),
             // A roll edit addresses two adjacent clips; the left one is the
@@ -7367,7 +7448,7 @@ mod tests {
     /// another fails here instead of cancelling out against another move
     /// (review-2 S4, review-1 N2). It is transcribed from
     /// `docs/IN1B-ERROR-MIGRATION.md`'s Appendix A, not from the accessor.
-    const APPENDIX_A: [(&str, &str); 199] = [
+    const APPENDIX_A: [(&str, &str); 200] = [
         ("InvalidMotionTrack", "Malformed"),
         ("MissingMotionTrack", "Missing"),
         ("MotionTrackInUse", "Structure"),
@@ -7562,6 +7643,7 @@ mod tests {
         ("CompositeNotMakeable", "Structure"),
         ("LinkAcrossTimelines", "Structure"),
         ("ProjectRateInUse", "Structure"),
+        ("InvalidTimeRemap", "Malformed"),
         ("TrackIdExhausted", "Internal"),
         ("CompositeIdExhausted", "Internal"),
         ("ShapeOnAudioTrack", "Placement"),
@@ -7576,7 +7658,7 @@ mod tests {
     /// Read off `Operation`'s own declaration — which id fields the variant
     /// carries — rather than off the accessor, so a variant that answers with
     /// the wrong kind fails here (review-2 S4).
-    const OPERATION_SUBJECTS: [(&str, &str); 85] = [
+    const OPERATION_SUBJECTS: [(&str, &str); 87] = [
         ("SetMotionTrack", "Project"),
         ("AddAsset", "Asset"),
         ("RelinkAsset", "Asset"),
@@ -7659,6 +7741,8 @@ mod tests {
         ("SetClipTrackMatte", "Clip"),
         ("PasteClips", "Project"),
         ("SetProjectFormat", "Project"),
+        ("SetClipTimeRemap", "Clip"),
+        ("TrimRemappedClip", "Clip"),
         ("SetClipParent", "Clip"),
         ("AddShapeClip", "Track"),
         ("SetShapeKind", "Clip"),
@@ -7690,10 +7774,10 @@ mod tests {
             .collect();
         assert_eq!(
             declared.len(),
-            199,
-            "Appendix A names 199 distinct variants"
+            200,
+            "Appendix A names 200 distinct variants"
         );
-        assert_eq!(implemented.len(), 199, "the accessor names 199 variants");
+        assert_eq!(implemented.len(), 200, "the accessor names 200 variants");
         for (variant, family) in &declared {
             assert_eq!(
                 implemented.get(variant),
@@ -7921,8 +8005,8 @@ mod tests {
             .iter()
             .map(|(variant, kind)| ((*variant).to_owned(), (*kind).to_owned()))
             .collect();
-        assert_eq!(declared.len(), 85, "`Operation` has 85 distinct variants");
-        assert_eq!(implemented.len(), 85, "the accessor covers every variant");
+        assert_eq!(declared.len(), 87, "`Operation` has 87 distinct variants");
+        assert_eq!(implemented.len(), 87, "the accessor covers every variant");
         for (variant, kind) in &declared {
             assert_eq!(
                 implemented.get(variant),

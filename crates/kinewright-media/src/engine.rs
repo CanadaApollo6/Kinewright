@@ -4480,6 +4480,7 @@ mod tests {
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
                     parent: None,
+                    time_remap: None,
                 }],
             }],
             lut_assets: vec![asset],

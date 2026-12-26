@@ -295,6 +295,7 @@ pub(crate) fn mo1_still_document(
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
                 parent: None,
+                time_remap: None,
             }],
         }],
         media_pool: vec![asset.clone()],
@@ -1414,6 +1415,31 @@ fn untagged_jpeg_recovery_preserves_shadow_steps() {
     );
 }
 
+fn video_clip(id: ClipId, asset: AssetId, frames: i64) -> Clip {
+    Clip {
+        enabled: true,
+        enabled_curve: None,
+        id,
+        asset,
+        source_range: TimeCode::ZERO..TimeCode(frames),
+        content: ClipContent::Media,
+        timeline_start: TimeCode::ZERO,
+        effects: Vec::new(),
+        transition_in: None,
+        link: None,
+        picture_only: false,
+        audio_gain_tenth_db: 0,
+        audio_fade_in_frames: TimeCode::ZERO,
+        audio_fade_out_frames: TimeCode::ZERO,
+        speed_percent: 100,
+        audio_gain_curve: None,
+        blend_mode: kinewright_core::BlendMode::Normal,
+        track_matte: None,
+        parent: None,
+        time_remap: None,
+    }
+}
+
 /// MO1 R7: PNG alpha survives the hold path into alpha-over — a half-red
 /// still over grey video composites the honest blend.
 #[test]
@@ -1451,27 +1477,7 @@ fn still_alpha_composites_over_video() {
             kind: TrackKind::Video,
             name: None,
             sync_lock: true,
-            clips: vec![Clip {
-                enabled: true,
-                enabled_curve: None,
-                id: ClipId(2),
-                asset: AssetId(2),
-                source_range: TimeCode::ZERO..TimeCode(10),
-                content: ClipContent::Media,
-                timeline_start: TimeCode::ZERO,
-                effects: Vec::new(),
-                transition_in: None,
-                link: None,
-                picture_only: false,
-                audio_gain_tenth_db: 0,
-                audio_fade_in_frames: TimeCode::ZERO,
-                audio_fade_out_frames: TimeCode::ZERO,
-                speed_percent: 100,
-                audio_gain_curve: None,
-                blend_mode: kinewright_core::BlendMode::Normal,
-                track_matte: None,
-                parent: None,
-            }],
+            clips: vec![video_clip(ClipId(2), AssetId(2), 10)],
         },
     );
     // Track order note: `visual_layers_at` composites ascending document
@@ -1878,27 +1884,7 @@ fn disabled_clip_matches_removal_on_lavapipe() {
             kind: TrackKind::Video,
             name: None,
             sync_lock: true,
-            clips: vec![Clip {
-                enabled: true,
-                enabled_curve: None,
-                id: ClipId(2),
-                asset: AssetId(2),
-                source_range: TimeCode::ZERO..TimeCode(10),
-                content: ClipContent::Media,
-                timeline_start: TimeCode::ZERO,
-                effects: Vec::new(),
-                transition_in: None,
-                link: None,
-                picture_only: false,
-                audio_gain_tenth_db: 0,
-                audio_fade_in_frames: TimeCode::ZERO,
-                audio_fade_out_frames: TimeCode::ZERO,
-                speed_percent: 100,
-                audio_gain_curve: None,
-                blend_mode: kinewright_core::BlendMode::Normal,
-                track_matte: None,
-                parent: None,
-            }],
+            clips: vec![video_clip(ClipId(2), AssetId(2), 10)],
         },
     );
     document
@@ -1958,6 +1944,7 @@ fn disabled_clip_is_silent_in_the_mix() {
         blend_mode: kinewright_core::BlendMode::Normal,
         track_matte: None,
         parent: None,
+        time_remap: None,
     };
     let document = Document {
         investigator: None,
@@ -2111,48 +2098,16 @@ fn mo1_export_document(video: &GeneratedMedia, still: &GeneratedMedia) -> Docume
             sync_lock: true,
             clips: vec![
                 Clip {
-                    enabled: true,
-                    enabled_curve: None,
-                    id: ClipId(1),
-                    asset: video_asset.id,
-                    source_range: TimeCode::ZERO..TimeCode(5),
-                    content: ClipContent::Media,
-                    timeline_start: TimeCode::ZERO,
                     effects: vec![push_in],
-                    transition_in: None,
-                    link: None,
-                    picture_only: false,
-                    audio_gain_tenth_db: 0,
-                    audio_fade_in_frames: TimeCode::ZERO,
-                    audio_fade_out_frames: TimeCode::ZERO,
-                    speed_percent: 100,
-                    audio_gain_curve: None,
-                    blend_mode: kinewright_core::BlendMode::Normal,
-                    track_matte: None,
-                    parent: None,
+                    ..video_clip(ClipId(1), video_asset.id, 5)
                 },
                 Clip {
-                    enabled: true,
-                    enabled_curve: None,
-                    id: ClipId(2),
-                    asset: still_asset.id,
-                    source_range: TimeCode::ZERO..TimeCode(5),
                     content: ClipContent::Freeze(FreezeFrame {
                         source_frame: TimeCode::ZERO,
                     }),
                     timeline_start: TimeCode(5),
                     effects: vec![ken_burns],
-                    transition_in: None,
-                    link: None,
-                    picture_only: false,
-                    audio_gain_tenth_db: 0,
-                    audio_fade_in_frames: TimeCode::ZERO,
-                    audio_fade_out_frames: TimeCode::ZERO,
-                    speed_percent: 100,
-                    audio_gain_curve: None,
-                    blend_mode: kinewright_core::BlendMode::Normal,
-                    track_matte: None,
-                    parent: None,
+                    ..video_clip(ClipId(2), still_asset.id, 5)
                 },
             ],
         }],

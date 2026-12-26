@@ -228,6 +228,7 @@ fn fixture_document() -> Document {
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
                     parent: None,
+                    time_remap: None,
                 },
                 Clip {
                     enabled: true,
@@ -249,6 +250,7 @@ fn fixture_document() -> Document {
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
                     parent: None,
+                    time_remap: None,
                 },
             ],
         }],

@@ -127,9 +127,26 @@ fn content_payload(content: &ClipContent) -> Result<u64, BudgetError> {
         | ClipContent::Shape(_) => 0,
     })
 }
+// Match the typed heap charge for each allocation even when the decoded
+// vector grows beyond the original capacity. The divisor lives in the box.
+fn remap_vector_bytes<T>(values: &Vec<T>) -> Result<u64, BudgetError> {
+    sum([
+        transport_vector_bytes(values)?,
+        u64::from(values.capacity() > 0) * 16,
+    ])
+}
+fn fraction_bytes(remap: &crate::TimeRemap) -> Result<u64, BudgetError> {
+    remap.fractions.as_deref().map_or(Ok(0), |fractions| {
+        sum([
+            size_of::<crate::TimeRemapFractions>() as u64 + 16,
+            remap_vector_bytes(&fractions.remainders)?,
+        ])
+    })
+}
 fn clip_payload(clip: &Clip) -> Result<u64, BudgetError> {
     sum([
         content_payload(&clip.content)?,
+        u64::from(clip.parent.is_some()) * (size_of::<crate::ParentLink>() as u64 + 16),
         clip.transition_in
             .as_ref()
             .map_or(0, |entry| entry.name.len() as u64),
@@ -149,6 +166,13 @@ fn clip_payload(clip: &Clip) -> Result<u64, BudgetError> {
             sum([
                 size_of::<crate::AutomationCurve>() as u64 + 16,
                 allocation::<crate::Keyframe>(curve.keyframes.capacity())?,
+            ])
+        })?,
+        clip.time_remap.as_ref().map_or(Ok(0), |remap| {
+            sum([
+                size_of::<crate::TimeRemap>() as u64 + 16,
+                allocation::<crate::Keyframe>(remap.curve.keyframes.capacity())?,
+                fraction_bytes(remap)?,
             ])
         })?,
     ])
@@ -192,6 +216,20 @@ pub(crate) fn operation_owned_bytes(operation: &crate::Operation) -> Result<u64,
             names: None,
             include_keyframes,
         } => inline_command_bytes((*from_clip, *to_clip, *include_keyframes)),
+        Operation::SetClipTimeRemap { clip, remap } => sum([
+            inline_command_bytes((*clip, remap.duration, remap.sampling)),
+            remap_vector_bytes(&remap.curve.keyframes)?,
+            fraction_bytes(remap)?,
+            remap.curve.motion.as_ref().map_or(Ok(0), payload)?,
+        ])?,
+        Operation::InComposite { operation, .. }
+            if matches!(**operation, Operation::SetClipTimeRemap { .. }) =>
+        {
+            sum([
+                size_of::<Operation>() as u64 + 16,
+                operation_owned_bytes(operation)?,
+            ])?
+        }
         _ => payload(operation)?,
     })
 }
@@ -200,6 +238,7 @@ fn transport_clip_payload(clip: &Clip) -> Result<u64, BudgetError> {
     for curve in [
         clip.audio_gain_curve.as_deref(),
         clip.enabled_curve.as_deref(),
+        clip.time_remap.as_ref().map(|remap| &remap.curve),
     ]
     .into_iter()
     .flatten()
@@ -369,6 +408,8 @@ pub(crate) fn operation_workspace_bytes(
         | Operation::ReplaceClip { .. }
         | Operation::FitToFill { .. }
         | Operation::SetClipSpeed { .. }
+        | Operation::SetClipTimeRemap { .. }
+        | Operation::TrimRemappedClip { .. }
         | Operation::ConvertLegacyLook { .. }
         | Operation::SetTitleParam { .. }
         | Operation::SetEffectParam { .. }
@@ -511,4 +552,42 @@ fn a_split_charges_the_entrance_on_the_original_and_the_left_piece() {
     });
     let entrance = name.len() as u64;
     assert_eq!(observations(&fading) - plain, 2 * entrance);
+}
+
+#[test]
+fn split_observations_retain_the_parent_link_on_all_three_clips() {
+    use crate::{ClipId, ParentLink, TimeCode};
+
+    let mut original = Clip::showing(
+        ClipId(1),
+        ClipContent::Media,
+        TimeCode::ZERO..TimeCode(30),
+        TimeCode::ZERO,
+    );
+    let observations = |clip: &Clip| {
+        let mut left = clip.clone();
+        left.source_range.end = TimeCode(10);
+        let mut right = clip.clone();
+        right.id = ClipId(2);
+        right.source_range.start = TimeCode(10);
+        right.timeline_start = TimeCode(10);
+        identity_owned_bytes(
+            &vec![right.id],
+            &Vec::new(),
+            &Vec::new(),
+            &vec![(right.id, ClipContent::Media)],
+            Some(clip),
+            &vec![left, right],
+        )
+        .unwrap()
+    };
+    let plain = observations(&original);
+    original.parent = Some(Box::new(ParentLink {
+        clip: Some(ClipId(3)),
+        ..ParentLink::default()
+    }));
+    assert_eq!(
+        observations(&original) - plain,
+        3 * (size_of::<ParentLink>() as u64 + 16)
+    );
 }

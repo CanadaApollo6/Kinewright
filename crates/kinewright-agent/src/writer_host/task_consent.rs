@@ -169,7 +169,7 @@ fn class_name(name: &str) -> Option<&'static str> {
         "delete_clip" | "remove_composite" | "break_composite" => Some("clip_removal"),
         "ripple_delete_clip" => Some("ripple_delete"),
         "remove_track" => Some("track_removal"),
-        "trim_clip" => Some("trim"),
+        "trim_clip" | "trim_remapped_clip" => Some("trim"),
         "add_track"
         | "add_clip"
         | "add_title"
@@ -212,6 +212,7 @@ fn class_name(name: &str) -> Option<&'static str> {
         | "set_clip_speed"
         | "set_clip_blend_mode"
         | "set_clip_track_matte"
+        | "set_clip_time_remap"
         | "set_clip_parent"
         | "add_adjustment_clip"
         | "add_solid_clip"

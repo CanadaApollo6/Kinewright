@@ -18,6 +18,7 @@ impl ExclusionReason {
             Self::OverlayCovered => "graphics cover all of it",
             Self::Generated => "it is not a recording",
             Self::CompositeShot => "a composite shot is on screen",
+            Self::SpeedCurve => "the clip changes speed",
         }
     }
 }

@@ -3448,6 +3448,7 @@ mod tests {
             blend_mode: crate::BlendMode::Normal,
             track_matte: None,
             parent: None,
+            time_remap: None,
         }
     }
 

@@ -9,8 +9,11 @@ use image::{
     imageops::{FilterType as ResizeFilter, resize},
 };
 use kinewright_core::{
-    Document, ExactMicros, ExportCancellation, MediaError, Rational, TimeCode, TrackKind,
-    output_review::{OverlayPixels, ReviewExpectations, ReviewLane, ReviewRowResult, ReviewSpan},
+    Clip, Document, ExactMicros, ExportCancellation, MediaError, Rational, TimeCode, TrackKind,
+    clip_time_map,
+    output_review::{
+        OverlayPixels, ReviewExpectations, ReviewLane, ReviewRowResult, ReviewSpan, SegmentSampling,
+    },
 };
 use kinewright_media::{
     DecodedReviewStill, MAX_REVIEW_STILLS, OmittedReferenceOverlay, OverlayVerificationConfig,
@@ -701,6 +704,50 @@ pub(super) fn parent_shot_overlaps(parent: &Document, start_us: u64, end_us: u64
         })
 }
 
+/// The source time, in microseconds, that `span` microseconds of a clip show.
+/// A clip that changes speed can show a stretch in any order, so there this is
+/// everything it shows.
+fn source_span(
+    clip: &Clip,
+    span: (u64, u64),
+    source_fps: Rational,
+    fps: Rational,
+) -> Option<(u64, u64)> {
+    let at = |frame| Some(ExactMicros::frames(frame, source_fps).ok()?.floor());
+    let (from, to) = if let Some(remap) = &clip.time_remap {
+        let ticks = |micros: u64| u128::from(micros) * u128::from(fps.numerator());
+        let second = 1_000_000 * u128::from(fps.denominator());
+        let first = i64::try_from(ticks(span.0) / second).ok()?;
+        let end = i64::try_from(ticks(span.1).div_ceil(second)).ok()?;
+        // The clip's own ends were rounded to a microsecond, which can reach
+        // into the frame after it.
+        let end = end.clamp(1, remap.duration.0);
+        let first = first.min(end - 1);
+        let shown = if first == end - 1 {
+            // The last position can round beyond the source. Use playback's
+            // clamped frame and include the next picture only if it blends.
+            let moment = clip_time_map(source_fps, clip)
+                .ok()?
+                .moment(&clip.source_range, TimeCode(first), fps)
+                .ok()?;
+            let frames = if moment.next == 0 { 1 } else { 2 };
+            moment.frame..moment.frame.checked_add(TimeCode(frames))?
+        } else {
+            let part = remap.trimmed(TimeCode(first), TimeCode(end - first));
+            part.source_range(Some(clip.source_range.end)).ok()?
+        };
+        (at(shown.start)?, at(shown.end)?)
+    } else {
+        let start = u128::from(at(clip.source_range.start)?);
+        let speed = u128::from(clip.speed_percent.max(1));
+        let later = |micros: u64| {
+            u64::try_from(start + u128::from(micros) * speed / 100).unwrap_or(u64::MAX)
+        };
+        (later(span.0), later(span.1))
+    };
+    (from < to).then_some((from, to))
+}
+
 fn map_parent_output_span_to_candidate(
     parent_doc: &Document,
     parent_manifest: &OwnedInputManifest,
@@ -758,22 +805,14 @@ fn map_parent_output_span_to_candidate(
                 if ov_start >= ov_end {
                     continue;
                 }
-                let Ok(src_in_exact) =
-                    ExactMicros::frames(clip.source_range.start, parent_asset.fps)
-                else {
+                let Some((src_start_u, src_end_u)) = source_span(
+                    clip,
+                    (ov_start - clip_start_u, ov_end - clip_start_u),
+                    parent_asset.fps,
+                    parent_doc.fps,
+                ) else {
                     continue;
                 };
-                let src_in_u = src_in_exact.floor();
-                let speed = u128::from(clip.speed_percent.max(1));
-                let rel_start = u128::from(ov_start.saturating_sub(clip_start_u));
-                let rel_end = u128::from(ov_end.saturating_sub(clip_start_u));
-                let src_start_u = u64::try_from(u128::from(src_in_u) + (rel_start * speed) / 100)
-                    .unwrap_or(u64::MAX);
-                let src_end_u = u64::try_from(u128::from(src_in_u) + (rel_end * speed) / 100)
-                    .unwrap_or(u64::MAX);
-                if src_start_u >= src_end_u {
-                    continue;
-                }
 
                 for seg in &expectations.segments {
                     if seg.id.lane != lane {
@@ -795,6 +834,11 @@ fn map_parent_output_span_to_candidate(
                     let seg_ov_start = src_start_u.max(seg_src_start);
                     let seg_ov_end = src_end_u.min(seg_src_end);
                     if seg_ov_start >= seg_ov_end || seg_src_end <= seg_src_start {
+                        continue;
+                    }
+                    if matches!(seg.sampling, SegmentSampling::SpeedCurve { .. }) {
+                        // It can show the source in any order, so all of it.
+                        mapped.push(seg.output.clone());
                         continue;
                     }
                     let seg_src_len = u128::from(seg_src_end - seg_src_start);
@@ -2011,3 +2055,7 @@ impl HostCommandOwner {
             .map_err(|error| refused(&error.to_string()))
     }
 }
+
+#[cfg(test)]
+#[path = "review_stills_speed_tests.rs"]
+mod speed_tests;

@@ -874,7 +874,7 @@ where
             if !clip.content.is_media() {
                 continue;
             }
-            if clip.speed_percent != 100 || clip.picture_only {
+            if !clip.plays_in_real_time() || clip.picture_only {
                 continue;
             }
             let Some(asset) = document.asset(clip.asset) else {
@@ -1962,6 +1962,7 @@ mod tests {
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
                     parent: None,
+                    time_remap: None,
                 }],
             }],
             media_pool: vec![asset],

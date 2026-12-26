@@ -615,6 +615,7 @@ fn renderable_document(duration: i64) -> Document {
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
                 parent: None,
+                time_remap: None,
             }],
         }],
         duration: TimeCode(duration),

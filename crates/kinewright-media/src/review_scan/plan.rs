@@ -359,7 +359,7 @@ fn uncomparable(
             .any(|effect| live(effect) && kinewright_core::is_audio_effect(&effect.name))
     };
     let clip = clip?;
-    if clip.speed_percent != 100 {
+    if !clip.plays_in_real_time() {
         return Some("speed change");
     }
     if clip.enabled_curve.is_some() {
@@ -418,6 +418,9 @@ impl<'a> Plan<'a> {
                     None => Some(ExclusionReason::Generated),
                     Some((_, clip)) if !matches!(clip.content, ClipContent::Media) => {
                         Some(ExclusionReason::Generated)
+                    }
+                    Some((_, clip)) if clip.time_remap.is_some() => {
+                        Some(ExclusionReason::SpeedCurve)
                     }
                     Some((_, clip))
                         if clip.effects.iter().any(|effect| {
@@ -633,7 +636,9 @@ impl<'a> Plan<'a> {
                 i64::try_from(source.min(last).max(i128::from(source_in.0))).ok()
             }
             SegmentSampling::VideoHold { frame, .. } => Some(frame.0),
-            SegmentSampling::Audio | SegmentSampling::InsideShot { .. } => None,
+            SegmentSampling::Audio
+            | SegmentSampling::InsideShot { .. }
+            | SegmentSampling::SpeedCurve { .. } => None,
         }
     }
 
@@ -642,7 +647,8 @@ impl<'a> Plan<'a> {
         match part.segment.sampling {
             SegmentSampling::Video { source_fps, .. }
             | SegmentSampling::VideoHold { source_fps, .. }
-            | SegmentSampling::InsideShot { source_fps } => Some(source_fps),
+            | SegmentSampling::InsideShot { source_fps }
+            | SegmentSampling::SpeedCurve { source_fps } => Some(source_fps),
             SegmentSampling::Audio => None,
         }
     }

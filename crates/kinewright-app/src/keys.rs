@@ -3,13 +3,13 @@ use std::collections::HashSet;
 
 use eframe::egui;
 use kinewright_core::{
-    AngleChange, ClipContent, FrameRounding, IncidentSubject, LabelIncident, ThreePointMode,
-    TimeCode, clip_effective_fps, map_frames_with_rounding,
+    AngleChange, Clip, ClipContent, FrameRounding, IncidentSubject, LabelIncident, ThreePointMode,
+    TimeCode, map_frames_with_rounding,
 };
 
 use crate::app::{KinewrightApp, MaterialTab};
 use crate::edit_loop::point::adjacent_edit;
-use crate::timeline_ui::TimelineTool;
+use crate::timeline_ui::{TimelineTool, constant_rate};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum KeyAction {
@@ -630,7 +630,8 @@ impl KinewrightApp {
         self.seek_to(position);
     }
 
-    fn trim_selected_at_playhead(&mut self, set_in: bool) {
+    /// The selected clip, or a note that there is none to trim.
+    fn clip_to_trim(&mut self) -> Option<Clip> {
         let Some(clip_id) = self.focused().selected_clip else {
             // Appendix B row 65: the site fires because nothing is selected,
             // so it names no clip.
@@ -639,16 +640,28 @@ impl KinewrightApp {
                 IncidentSubject::Project,
                 "Select a clip before setting an in or out point",
             );
-            return;
+            return None;
         };
-        let Some(clip) = self.focused().view().clip(clip_id).cloned() else {
+        let clip = self.focused().view().clip(clip_id).cloned();
+        if clip.is_none() {
             self.note_label(
                 LabelIncident::Operations,
                 IncidentSubject::Clip(clip_id),
                 format!("Clip {clip_id} no longer exists"),
             );
+        }
+        clip
+    }
+
+    fn trim_selected_at_playhead(&mut self, set_in: bool) {
+        let Some(clip) = self.clip_to_trim() else {
             return;
         };
+        let clip_id = clip.id;
+        if clip.time_remap.is_some() {
+            self.trim_ramp_to_playhead(&clip, set_in);
+            return;
+        }
         // The rate the clip plays its source at, speed change included. Titles
         // and other generated clips count in project frames.
         let source_fps = match &clip.content {
@@ -661,13 +674,13 @@ impl KinewrightApp {
                     );
                     return;
                 };
-                clip_effective_fps(asset.fps, &clip).ok()
+                constant_rate(asset.fps, &clip).ok()
             }
             ClipContent::Composite(shot) => self
                 .focused()
                 .view()
                 .composite_fps(*shot)
-                .and_then(|fps| clip_effective_fps(fps, &clip).ok()),
+                .and_then(|fps| constant_rate(fps, &clip).ok()),
             _ => Some(self.focused().view().fps),
         };
         let (Some(source_fps), Ok(project_duration)) =

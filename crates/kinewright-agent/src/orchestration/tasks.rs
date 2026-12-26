@@ -364,6 +364,7 @@ impl TaskEndpoint {
                 | "discard_edit_plan"
                 | "invoke_capability"
                 | "plan_motion"
+                | "plan_speed_ramp"
         ) {
             Ok(())
         } else {

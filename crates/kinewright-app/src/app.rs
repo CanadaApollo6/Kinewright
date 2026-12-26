@@ -581,8 +581,8 @@ pub(crate) struct KinewrightApp {
     /// previous gesture's entry.
     edit_gesture: u64,
     /// The project and timeline the last frame drew, so a half-finished drag
-    /// never carries over to another one.
-    pub(crate) drawn_timeline: (u64, CompositeId),
+    /// never carries over to another one. Nothing once playback has started.
+    pub(crate) drawn_timeline: Option<(u64, CompositeId)>,
     /// The live press-and-hold A/B comparison, mirrored out of the look card
     /// so a card that stops rendering mid-hold cannot leave `bypass = 1` in
     /// the document (CC4 §7).
@@ -870,7 +870,7 @@ impl KinewrightApp {
             recording_imports: BTreeMap::new(),
             record_dialog: crate::recording::RecordDialog::default(),
             edit_gesture: 0,
-            drawn_timeline: (0, MAIN_TIMELINE),
+            drawn_timeline: None,
             look_ab_hold: None,
             look_ab_hold_seen: false,
             performance: None,
@@ -5351,7 +5351,9 @@ pub(crate) fn operation_status(operation: &Operation) -> String {
             ..
         } => format!("Added freeze frame {source_frame} from asset {asset}"),
         Operation::SplitClip { clip, at } => format!("Split clip {clip} at frame {at}"),
-        Operation::TrimClip { clip, .. } => format!("Trimmed clip {clip}"),
+        Operation::TrimClip { clip, .. } | Operation::TrimRemappedClip { clip, .. } => {
+            format!("Trimmed clip {clip}")
+        }
         Operation::OverwriteMove { moves } => match moves.as_slice() {
             [one] => format!("Moved clip {} to frame {}", one.clip, one.to),
             _ => format!("Moved {} clips", moves.len()),
@@ -5518,6 +5520,7 @@ pub(crate) fn operation_status(operation: &Operation) -> String {
             clip,
             speed_percent,
         } => format!("Set clip {clip} speed to {speed_percent}%"),
+        Operation::SetClipTimeRemap { clip, .. } => format!("Changed clip {clip} speed"),
         Operation::SetClipBlendMode { clip, blend_mode } => {
             format!("Set clip {clip} blend to {blend_mode:?}")
         }
@@ -6971,6 +6974,7 @@ mod tests {
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
                     parent: None,
+                    time_remap: None,
                 }],
             }],
             fps: Rational::new(30, 1).unwrap(),
@@ -7722,7 +7726,7 @@ pub(crate) mod in1_tests {
             recording_imports: BTreeMap::new(),
             record_dialog: crate::recording::RecordDialog::default(),
             edit_gesture: 0,
-            drawn_timeline: (0, MAIN_TIMELINE),
+            drawn_timeline: None,
             look_ab_hold: None,
             look_ab_hold_seen: false,
             performance: None,
@@ -13122,7 +13126,7 @@ mod in2b_tests {
             recording_imports: BTreeMap::new(),
             record_dialog: crate::recording::RecordDialog::default(),
             edit_gesture: 0,
-            drawn_timeline: (0, MAIN_TIMELINE),
+            drawn_timeline: None,
             look_ab_hold: None,
             look_ab_hold_seen: false,
             performance: None,

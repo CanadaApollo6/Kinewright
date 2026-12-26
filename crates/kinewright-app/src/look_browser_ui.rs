@@ -424,6 +424,7 @@ mod tests {
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
             parent: None,
+            time_remap: None,
         }
     }
 
@@ -677,6 +678,7 @@ mod tests {
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
             parent: None,
+            time_remap: None,
         };
         let mut document = Document {
             media_pool: vec![kinewright_core::MediaAsset {

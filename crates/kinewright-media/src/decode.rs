@@ -1790,7 +1790,7 @@ fn direct_yuv420_range(
     }
 }
 
-fn conversion_worker_count(pixel_count: usize) -> usize {
+pub(crate) fn conversion_worker_count(pixel_count: usize) -> usize {
     if pixel_count < 262_144 {
         return 1;
     }
@@ -2859,6 +2859,24 @@ impl VideoDecoder {
         self.decode_from_cursor(start, end, cache)
     }
 
+    /// MO4: whether `at` is so little past the cursor that decoding up to it
+    /// is less work than looking for it again.
+    pub(crate) fn is_near(&self, at: TimeCode) -> bool {
+        const NEAR: i64 = 12;
+        self.continuation_at
+            .is_some_and(|next| (next.0..=next.0.saturating_add(NEAR)).contains(&at.0))
+    }
+
+    /// MO4: decode forward from the cursor to `at` and keep only that frame,
+    /// as after a seek.
+    pub(crate) fn decode_onward<T: DecoderFrame>(
+        &mut self,
+        at: TimeCode,
+        cache: &mut FrameCache<T>,
+    ) -> Result<(), MediaError> {
+        self.decode_from_cursor(at, at, cache)
+    }
+
     /// PF1 H-2: a reader asked this decoder to stop.
     fn stopped(&self) -> bool {
         let stop = self.stop.as_ref();
@@ -3069,6 +3087,31 @@ impl VideoDecoder {
         result
     }
 
+    /// MO4: decode `t` into `cache` for a clip playing backwards, and keep the
+    /// decoded frames of [start, t) for `convert_retained`. One seek and one
+    /// run through the frames then serve the whole window, where a seek for
+    /// each frame would decode everything since the last key frame every time.
+    pub(crate) fn decode_backward<T: DecoderFrame>(
+        &mut self,
+        (start, t): (TimeCode, TimeCode),
+        cache: &mut FrameCache<T>,
+    ) -> Result<(), MediaError> {
+        self.retained.clear();
+        (self.retaining, self.retain) = (Some((start.0, t.0)), (start.0..t.0).collect());
+        let result = self.decode_window(t, t, cache);
+        self.retaining = None;
+        self.retain.clear();
+        if result.is_err() {
+            self.retained.clear();
+        }
+        result
+    }
+
+    /// Whether `convert_retained` has the frame at `at`.
+    pub(crate) fn keeps(&self, at: TimeCode) -> bool {
+        self.retained.times().contains(&at.0)
+    }
+
     /// Amendment R54 [S2c]: the first window time the last refill kept
     /// (`None`: it kept nothing).
     pub(crate) fn kept_from(&self) -> Option<i64> {
@@ -3153,9 +3196,8 @@ impl VideoDecoder {
         Some(frame)
     }
 
-    /// Amendment R54 (K-1) test support: the bytes of the decoded frames
-    /// the decoder keeps (every plane's rows).
-    #[cfg(test)]
+    /// The bytes of the decoded frames the decoder keeps (every plane's
+    /// rows).
     pub(crate) fn kept_bytes(&self) -> usize {
         (self.retained.values())
             .map(|kept| {
