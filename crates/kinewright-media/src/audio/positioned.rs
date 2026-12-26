@@ -146,6 +146,7 @@ struct Cold {
     recording: Option<packet_index::Recording>,
     source: Option<CertifiedSource>,
     sent: usize,
+    audio_span: Option<(i64, i64)>,
 }
 
 impl Cold {
@@ -155,15 +156,28 @@ impl Cold {
         &self,
         decoder: &mut AudioDecoder,
     ) -> Result<Option<ffmpeg::Packet>, MediaError> {
+        const BUDGET: usize = 8 * 1024 * 1024;
         if self.sent == 0 {
             return decoder.read_packet();
         }
         let mut skipped = 0;
         let mut bytes = 0;
-        decoder.read_until_audio(|packet| {
+        let mut span = self.audio_span;
+        decoder.read_until_audio(|packet, input| {
             skipped += 1;
             bytes += packet.size();
-            skipped >= 128 || (skipped >= 8 && bytes >= 8 * 1024 * 1024)
+            // Allow one more byte budget while pictures advance through the
+            // last sound packet. A picture stamp never clears the window.
+            span = span.and_then(|(previous, end)| {
+                let stream = input.stream(packet.stream())?;
+                let stamp = nearest_sample(packet.dts()?, stream.time_base(), AUDIO_RATE);
+                (stream.parameters().medium() == ffmpeg::media::Type::Video
+                    && (previous < stamp || (skipped == 1 && previous == stamp))
+                    && stamp <= end)
+                    .then_some((stamp, end))
+            });
+            let limit = if span.is_some() { 2 * BUDGET } else { BUDGET };
+            skipped >= 128 || (skipped >= 8 && bytes >= limit)
         })
     }
 
@@ -283,6 +297,7 @@ impl Stream {
                         recording: recording.take(),
                         source: options.source.cloned(),
                         sent: 0,
+                        audio_span: None,
                     });
                 } else {
                     kinewright_media_input::packet_samples::read_only(
@@ -468,7 +483,14 @@ impl AudioDecoder {
                     self.read_packet()?
                 };
             }
-            cold.sent += usize::from(packet.is_some());
+            if let Some(audio) = &packet {
+                cold.sent += 1;
+                cold.audio_span = audio.dts().and_then(|start| {
+                    let end = start.checked_add(audio.duration())?;
+                    let at = |ts| nearest_sample(ts, self.stream.time_base, AUDIO_RATE);
+                    Some((at(start), at(end)))
+                });
+            }
             self.send_audio_packet(packet)?;
         };
         let stamp = self.edit_timestamp(&decoded)?;

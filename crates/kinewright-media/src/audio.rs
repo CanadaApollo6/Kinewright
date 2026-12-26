@@ -6330,14 +6330,14 @@ impl AudioDecoder {
     /// over damage. A read that failed, was refused or was cancelled is an
     /// error, whatever the demuxer made of it.
     fn read_packet(&mut self) -> Result<Option<ffmpeg::Packet>, MediaError> {
-        self.read_until_audio(|_| false)
+        self.read_until_audio(|_, _| false)
     }
 
     /// A cold edit can stop on another stream's packet to check the index.
     /// Only the demuxer's end of file returns `None`.
     fn read_until_audio(
         &mut self,
-        mut stop: impl FnMut(&ffmpeg::Packet) -> bool,
+        mut stop: impl FnMut(&ffmpeg::Packet, &ffmpeg::format::context::Input) -> bool,
     ) -> Result<Option<ffmpeg::Packet>, MediaError> {
         let mut damaged = 0;
         self.input.check_reads(&self.path)?;
@@ -6365,7 +6365,7 @@ impl AudioDecoder {
                     }
                     return Ok(Some(packet));
                 }
-                Ok(()) if stop(&packet) => return Ok(Some(packet)),
+                Ok(()) if stop(&packet, &self.input) => return Ok(Some(packet)),
                 Ok(()) => damaged = 0,
                 Err(ffmpeg::Error::Eof) => return Ok(None),
                 Err(error) => {
