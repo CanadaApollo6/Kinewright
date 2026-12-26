@@ -9,7 +9,7 @@ fn visible(ui: &mut Inspector, label: &str) -> bool {
 
 fn save(ui: &mut Inspector) {
     ui.app
-        .write_project(&ui._root.path("edit.kinewright"))
+        .write_project(&ui.root.path("edit.kinewright"))
         .unwrap();
 }
 
@@ -29,7 +29,7 @@ fn isolation_is_opt_in_and_needs_a_saved_project_and_configured_model() {
 }
 
 fn synthetic(
-    _: &SessionMedia,
+    media: &SessionMedia,
     asset: &MediaAsset,
     frames: Range<u64>,
     model: &Path,
@@ -40,6 +40,7 @@ fn synthetic(
     assert!(model.ends_with("deep-filter"));
     assert_eq!(mix, 50);
     assert!(!cancel.is_cancelled());
+    media.verify_sample_source(asset, cancel)?;
     Ok(vec![
         0.25;
         2 * usize::try_from(frames.end - frames.start).unwrap()
@@ -49,7 +50,7 @@ fn synthetic(
 fn saved() -> Inspector {
     let mut ui = Inspector::new(paged_recording);
     save(&mut ui);
-    ui.app.sample_editor.voice_model = Some(ui._root.path("deep-filter"));
+    ui.app.sample_editor.voice_model = Some(ui.root.path("deep-filter"));
     ui.app.sample_editor.voice_render = Some(synthetic);
     ui.finish_worker();
     ui.finish_worker();
@@ -149,8 +150,8 @@ fn late_storage_cannot_replace_a_different_or_unavailable_cut() {
             "session" => ui.app.focused_mut().id += 1,
             "authority" => ui.app.focused().source_admission.revoke_legacy_media(),
             "comparison" => ui.app.branch_review_generation += 1,
-            "path" => ui.app.focused_mut().project_path = Some(ui._root.path("other.kinewright")),
-            "model" => ui.app.sample_editor.voice_model = Some(ui._root.path("other")),
+            "path" => ui.app.focused_mut().project_path = Some(ui.root.path("other.kinewright")),
+            "model" => ui.app.sample_editor.voice_model = Some(ui.root.path("other")),
             "cancel" => ui.start_click("Cancel"),
             _ => unreachable!(),
         }
@@ -200,7 +201,7 @@ fn short_cuts_and_bypassed_repairs_cannot_render() {
     }] {
         let mut ui = Inspector::new(init);
         save(&mut ui);
-        ui.app.sample_editor.voice_model = Some(ui._root.path("deep-filter"));
+        ui.app.sample_editor.voice_model = Some(ui.root.path("deep-filter"));
         ui.finish_worker();
         ui.finish_worker();
         ui.click("Voice isolation");
@@ -348,7 +349,7 @@ fn cancelled_render_and_wrong_length_can_be_retried_without_a_write() {
     ui.app.sample_editor.voice_render = Some(synthetic);
     ui.click("Retry");
     assert!(visible(&mut ui, "Apply take"));
-    assert!(!ui._root.path("edit.kinewright-assets/voice").exists());
+    assert!(!ui.root.path("edit.kinewright-assets/voice").exists());
     assert_eq!(ui.doc().media_pool.len(), 1);
 }
 
@@ -357,7 +358,7 @@ fn failed_storage_retries_the_rendered_samples() {
     let mut ui = saved();
     render(&mut ui);
     let before = ui.doc().clone();
-    let directory = ui._root.path("edit.kinewright-assets");
+    let directory = ui.root.path("edit.kinewright-assets");
     std::fs::create_dir_all(&directory).unwrap();
     let blocker = directory.join("voice");
     std::fs::write(&blocker, b"keep").unwrap();
