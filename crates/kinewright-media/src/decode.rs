@@ -2859,6 +2859,24 @@ impl VideoDecoder {
         self.decode_from_cursor(start, end, cache)
     }
 
+    /// MO4: whether `at` is so little past the cursor that decoding up to it
+    /// is less work than looking for it again.
+    pub(crate) fn is_near(&self, at: TimeCode) -> bool {
+        const NEAR: i64 = 12;
+        self.continuation_at
+            .is_some_and(|next| (next.0..=next.0.saturating_add(NEAR)).contains(&at.0))
+    }
+
+    /// MO4: decode forward from the cursor to `at` and keep only that frame,
+    /// as after a seek.
+    pub(crate) fn decode_onward<T: DecoderFrame>(
+        &mut self,
+        at: TimeCode,
+        cache: &mut FrameCache<T>,
+    ) -> Result<(), MediaError> {
+        self.decode_from_cursor(at, at, cache)
+    }
+
     /// PF1 H-2: a reader asked this decoder to stop.
     fn stopped(&self) -> bool {
         let stop = self.stop.as_ref();
@@ -3178,9 +3196,8 @@ impl VideoDecoder {
         Some(frame)
     }
 
-    /// Amendment R54 (K-1) test support: the bytes of the decoded frames
-    /// the decoder keeps (every plane's rows).
-    #[cfg(test)]
+    /// The bytes of the decoded frames the decoder keeps (every plane's
+    /// rows).
     pub(crate) fn kept_bytes(&self) -> usize {
         (self.retained.values())
             .map(|kept| {

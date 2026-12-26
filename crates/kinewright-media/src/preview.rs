@@ -1061,6 +1061,7 @@ fn read(lane: &Arc<Lane>, id: u64, spec: &SourceSpec, stop: &Arc<AtomicBool>) {
                 // A stop meant for an earlier lookahead decode (K-2) lapses.
                 stop.store(false, Ordering::Release);
                 let paused = state.paused_plan;
+                let backwards = !paused && state.readers.runs_backwards(id, at);
                 // Amendment R63 [S2c] (F2): a refill keeps only these times.
                 let refill = from.map(|start| (start, state.readers.retaining(id)));
                 drop(state);
@@ -1101,11 +1102,18 @@ fn read(lane: &Arc<Lane>, id: u64, spec: &SourceSpec, stop: &Arc<AtomicBool>) {
                 let traced =
                     crate::pf1_clock::decode_start((id, decoder.as_ref()), at, from, paused);
                 let result = match &mut decoder {
-                    Some(decoder) => spec.decode(decoder, at, paused, (refill, discard)),
+                    Some(decoder) => {
+                        spec.decode(decoder, at, (paused, backwards), (refill, discard))
+                    }
                     None => spec.open(threads, stop).and_then(|opened| {
                         #[cfg(test)]
                         lane.decoder_open(id, true);
-                        spec.decode(decoder.insert(opened), at, paused, (refill, None))
+                        spec.decode(
+                            decoder.insert(opened),
+                            at,
+                            (paused, backwards),
+                            (refill, None),
+                        )
                     }),
                 };
                 #[cfg(test)]
@@ -2677,6 +2685,8 @@ pub(crate) mod tests {
         cc1_fixtures::fallback_gpu, compositor::live_table_frames, engine::FfmpegMediaEngine,
         perf_fixtures::title_card, test_support::TempDirectory,
     };
+
+    mod backwards;
 
     include!("s3b_maintenance_tests.rs");
     include!("s3b_d14_preview_test.rs");

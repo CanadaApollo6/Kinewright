@@ -24,10 +24,20 @@ use crate::{
     timeline_audio_segments,
 };
 
-const SIZE: (u32, u32) = (320, 64);
+pub(crate) const SIZE: (u32, u32) = (320, 64);
+
+/// How fast, in percent, and whether frames are mixed.
+pub(crate) const BACKWARDS: [(i64, bool); 6] = [
+    (100, false),
+    (100, true),
+    (200, false),
+    (200, true),
+    (350, false),
+    (350, true),
+];
 
 /// `frames` numbered frames, a key frame every `gop`.
-fn counting(size: (u32, u32), frames: i64, gop: u32) -> (GeneratedMedia, MediaAsset) {
+pub(crate) fn counting(size: (u32, u32), frames: i64, gop: u32) -> (GeneratedMedia, MediaAsset) {
     let (width, height) = size;
     let bar = width / 10;
     let source = format!("color=black:size={width}x{height}:rate=30");
@@ -110,6 +120,20 @@ fn document(asset: &MediaAsset, speed: u32, remap: Option<TimeRemap>) -> Documen
     edit.apply(&mut document).expect("the speed applies");
     document.validate().expect("a valid document");
     document
+}
+
+/// The whole source played backwards at `speed` percent. One that mixes
+/// frames starts half a frame early, so it mixes two all the way.
+pub(crate) fn running_back(asset: &MediaAsset, speed: i64, blend: bool) -> Document {
+    let first = (asset.duration.0 - 1) * 1_000 - if blend { 500 } else { 0 };
+    let frames = first / (speed * 10);
+    let line = [(0, first), (frames, first - frames * speed * 10)]
+        .map(|(at, to)| key(at, to, KeyframeInterpolation::Linear));
+    let mut back = remap(line.to_vec(), frames + 1);
+    if blend {
+        back.sampling = FrameSampling::Blend;
+    }
+    document(asset, 100, Some(back))
 }
 
 /// The curve of the test film, and the frame each of its frames must show,
@@ -332,23 +356,16 @@ fn mo4_a_changing_speed_is_silent() {
     assert!(!audible(&ramped), "even where the curve is at real time");
 }
 
-/// One pass over a clip, as an export makes it: (frames read, seeks).
-fn pass(gpu: &crate::GpuContext, document: &Document) -> (Vec<i64>, u64, std::time::Duration) {
-    let mut renderer = FrameRenderer::legacy_export_fixture(gpu.clone());
-    let started = std::time::Instant::now();
-    let frames = (0..document.duration.0)
-        .map(|at| {
-            let image = renderer.render_working(
-                document,
-                TimeCode(at),
-                document.resolution,
-                RenderScale::FullResolution,
-                DecodeStrategy::Sequential,
-            );
-            counted(&image.expect("the frame renders"))
-        })
-        .collect();
-    (frames, renderer.video_seek_count(), started.elapsed())
+/// Frame `at` as an export renders it.
+fn exporting(renderer: &mut FrameRenderer, document: &Document, at: i64) -> LinearRgbaImage {
+    let image = renderer.render_working(
+        document,
+        TimeCode(at),
+        document.resolution,
+        RenderScale::FullResolution,
+        DecodeStrategy::Sequential,
+    );
+    image.expect("the frame renders")
 }
 
 /// One seek for each frame would decode the whole group of frames every time.
@@ -358,32 +375,136 @@ fn mo4_an_export_running_backwards_seeks_once_for_a_run_of_frames() {
         return;
     };
     let (_media, asset) = counting(SIZE, 240, 240);
-    let line = [(0, 239_000), (239, 0)].map(|(at, to)| key(at, to, KeyframeInterpolation::Linear));
-    let backwards = document(&asset, 100, Some(remap(line.to_vec(), 240)));
-    let (frames, seeks, _) = pass(&gpu, &backwards);
-    assert_eq!(frames, (0..240).rev().collect::<Vec<_>>());
-    assert!(seeks <= 5, "{seeks} seeks for 240 frames");
+    let mut reference = FrameRenderer::legacy_fixture(gpu.clone());
+    for (speed, blend) in BACKWARDS {
+        let backwards = running_back(&asset, speed, blend);
+        let mut renderer = FrameRenderer::legacy_export_fixture(gpu.clone());
+        for at in 0..backwards.duration.0 {
+            let image = exporting(&mut renderer, &backwards, at);
+            if !blend {
+                assert_eq!(
+                    counted(&image),
+                    239 - at * speed / 100 - i64::from(at * speed % 100 > 0)
+                );
+            }
+            assert!(
+                image == working(&mut reference, &backwards, at),
+                "-{speed}% {blend}: frame {at}"
+            );
+        }
+        let (seeks, shown) = (renderer.video_seek_count(), backwards.duration.0);
+        println!("MO4_EXPORT_SEEKS -{speed}% blend={blend} frames={shown} seeks={seeks}");
+        assert!(
+            seeks <= 6,
+            "-{speed}% {blend}: {seeks} seeks for {shown} frames"
+        );
+    }
 }
 
-/// How much longer a 1080p clip takes backwards than forwards.
+/// The run a clip keeps is memory like the frames that are ready to show.
+#[test]
+fn mo4_a_backward_run_stays_within_the_cache_budget() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let (_media, asset) = counting(SIZE, 240, 240);
+    let shown = (SIZE.0 * SIZE.1 * 8) as usize;
+    for (speed, blend) in BACKWARDS {
+        let backwards = running_back(&asset, speed, blend);
+        let mut renderer = FrameRenderer::legacy_export_fixture(gpu.clone());
+        // Room for what is on screen and about ten decoded frames.
+        let budget = shown * 4;
+        renderer.set_cache_budget(budget);
+        let mut most = 0;
+        for at in 0..backwards.duration.0 {
+            let _ = exporting(&mut renderer, &backwards, at);
+            most = most.max(renderer.held_bytes());
+        }
+        assert!(most <= budget, "-{speed}% {blend}: {most} of {budget}");
+        assert!(most > shown * 2, "-{speed}% {blend}: it keeps a run");
+        let (seeks, frames) = (renderer.video_seek_count(), backwards.duration.0);
+        assert!(
+            seeks.cast_signed() * 2 <= frames + 4,
+            "-{speed}% {blend}: {seeks} seeks for {frames} frames"
+        );
+    }
+}
+
+/// Two clips can run backwards through the same part of one file.
+#[test]
+fn mo4_two_clips_running_backwards_keep_a_run_each() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let (_media, asset) = counting(SIZE, 240, 240);
+    let mut both = running_back(&asset, 100, false);
+    let mut above = both.tracks[0].clone();
+    above.id = TrackId(2);
+    above.clips[0].id = ClipId(2);
+    above.clips[0].blend_mode = BlendMode::Add;
+    let later = above.clips[0].time_remap.as_ref().expect("a curve");
+    let later = later.trimmed(TimeCode(10), TimeCode(230));
+    let range = later.source_range(Some(asset.duration)).expect("it plays");
+    above.clips[0].time_remap = Some(Box::new(later));
+    above.clips[0].source_range = range;
+    both.tracks.push(above);
+    both.validate().expect("a valid document");
+    let mut renderer = FrameRenderer::legacy_export_fixture(gpu.clone());
+    let mut reference = FrameRenderer::legacy_fixture(gpu);
+    for at in 0..both.duration.0 {
+        assert!(
+            exporting(&mut renderer, &both, at) == working(&mut reference, &both, at),
+            "frame {at}"
+        );
+    }
+    let seeks = renderer.video_seek_count();
+    assert!(seeks <= 14, "{seeks} seeks for two clips");
+}
+
+/// How long a finished file takes, forwards and backwards.
 #[test]
 #[ignore = "MO4 perf lane: cargo test --release -p kinewright-media --lib mo4_backwards -- --ignored --nocapture"]
-fn mo4_backwards_costs_little_more_than_forwards() {
+fn mo4_backwards_exports_are_timed() {
     let gpu = crate::GpuContext::headless(false).expect("an adapter");
+    let directory = crate::test_support::TempDirectory::new("mo4-timed");
     for (size, frames) in [((1_920, 1_080), 480), ((3_840, 2_160), 240)] {
         let (_media, asset) = counting(size, frames, 240);
-        let last = (frames - 1) * 1_000;
-        let line =
-            [(0, last), (frames - 1, 0)].map(|(at, to)| key(at, to, KeyframeInterpolation::Linear));
-        let forwards = pass(&gpu, &document(&asset, 100, None)).2;
-        let film = document(&asset, 100, Some(remap(line.to_vec(), frames)));
-        let (_, seeks, backwards) = pass(&gpu, &film);
-        println!(
-            "MO4_PERF {size:?} frames={frames} forwards={forwards:.2?} backwards={backwards:.2?} seeks={seeks}"
-        );
-        assert!(
-            backwards < forwards * 4,
-            "{backwards:?} against {forwards:?}"
-        );
+        let timed = |label: &str, document: &Document| {
+            let settings = DeliveryProfile::SourceMaster.export_settings(
+                document,
+                DeliveryEncodeDepth::Eight,
+                ExportCancellation::default(),
+            );
+            let out = directory.path("out.mp4");
+            let (progress, _keep) = crossbeam_channel::unbounded();
+            // The first is warmed up by its own run, and the best counts.
+            let took = (0..3)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    export_document(document, &out, &settings, &progress, gpu.clone())
+                        .expect("it exports");
+                    started.elapsed()
+                })
+                .min()
+                .expect("three runs");
+            println!(
+                "MO4_EXPORT {size:?} {label} frames={} took={took:.2?}",
+                document.duration.0
+            );
+            took
+        };
+        let forwards = timed("forwards", &document(&asset, 100, None));
+        for (speed, blend) in [(100, false), (100, true)] {
+            let label = if blend {
+                "backwards, mixed"
+            } else {
+                "backwards"
+            };
+            let backwards = timed(label, &running_back(&asset, speed, blend));
+            assert!(
+                backwards < forwards * 4,
+                "{backwards:?} against {forwards:?}"
+            );
+        }
     }
 }

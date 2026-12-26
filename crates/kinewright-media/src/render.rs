@@ -482,11 +482,13 @@ impl SourceSpec {
     /// a kept frame at `at` is converted without decoding; any other decode
     /// drops the kept frames. Amendment R57 [S2c]: first, the kept frames
     /// outside `discard` ([low, bound], Amendment R61) are dropped.
+    /// MO4: a frame of a `backwards` run is decoded forward from the cursor
+    /// over the frames the clip leaves out.
     pub(crate) fn decode(
         &self,
         decoder: &mut VideoDecoder,
         at: i64,
-        paused: bool,
+        (paused, backwards): (bool, bool),
         (refill, discard): (Option<Refill>, Option<(i64, i64)>),
     ) -> Result<WorkingFrame, MediaError> {
         self.check_authority()?;
@@ -506,7 +508,11 @@ impl SourceSpec {
             decoder.decode_paused(decoder.cursor(), TimeCode(at), &mut window)?;
         } else {
             decoder.drop_retained();
-            decoder.decode_window_sequential(TimeCode(at), TimeCode(at), &mut window)?;
+            if backwards && decoder.is_near(TimeCode(at)) {
+                decoder.decode_onward(TimeCode(at), &mut window)?;
+            } else {
+                decoder.decode_window_sequential(TimeCode(at), TimeCode(at), &mut window)?;
+            }
         }
         let frame = window.frame_at_or_before(TimeCode(at));
         frame.ok_or_else(|| no_frame(self.asset, TimeCode(at)))
@@ -620,7 +626,7 @@ pub(crate) fn reader_demand_with_inputs(
     }
     let mut demand = ReaderDemand::default();
     let mut generated = 0usize;
-    let mut ahead: Vec<(VideoSourceKey, i64)> = Vec::new();
+    let mut ahead: Vec<(VideoSourceKey, backwards::Ahead)> = Vec::new();
     let mut unmeasured: Vec<VideoSourceKey> = Vec::new();
     let in_points: HashMap<ClipId, TimeCode> = document
         .reachable_tracks()
@@ -700,8 +706,8 @@ pub(crate) fn reader_demand_with_inputs(
                         .map_or(time, |start| start.0);
                     demand.in_points.insert(key.clone(), floor);
                     demand.required.push((key.clone(), time));
-                } else if !ahead.contains(&(key.clone(), time)) {
-                    ahead.push((key.clone(), time));
+                } else if !ahead.iter().any(|(k, it)| (k, it.time) == (&key, time)) {
+                    ahead.push((key.clone(), backwards::Ahead { time, frame }));
                 }
             }
         }
@@ -718,20 +724,17 @@ pub(crate) fn reader_demand_with_inputs(
             .filter_map(|(k, t)| (k == key).then_some(*t))
             .collect();
         let room = window.saturating_sub(required.len());
-        let own = ahead
-            .iter()
-            .filter(|(k, t)| k == key && !required.contains(t));
-        lookahead.extend(own.map(|(_, t)| *t).take(room));
-        whole_backward_runs(&required, window, lookahead);
+        let mut own: Vec<_> = (ahead.iter())
+            .filter(|(k, it)| k == key && !required.contains(&it.time))
+            .map(|(_, it)| *it)
+            .take(room)
+            .collect();
+        backwards::whole_runs(at.0, &required, window, &mut own);
+        lookahead.extend(own.into_iter().map(|it| it.time));
     }
     demand.generated = generated;
     Ok(demand)
 }
-
-/// MO4: the most decoded frames one run keeps for a clip playing backwards
-/// in an export. They are kept as the decoder made them, about a fifth of a
-/// working frame each.
-const BACKWARD_WINDOW_FRAMES: usize = 64;
 
 /// The source frames a layer needs: the one it shows, and the one after it
 /// when the clip mixes the two.
@@ -740,34 +743,10 @@ fn source_times(source: &TimelineSource) -> impl Iterator<Item = i64> + use<> {
     std::iter::once(source.source_at.0).chain(next)
 }
 
-/// MO4: the most frames a reader decodes in one run when a clip plays backwards.
-const BACKWARD_RUN: usize = 8;
-
-/// Playing backwards, a lookahead that grows by one frame at a time costs a
-/// seek and a run from the last key frame for each. Asking for whole runs
-/// costs that once for each run. Playing forwards changes nothing.
-fn whole_backward_runs(required: &[i64], window: usize, lookahead: &mut Vec<i64>) {
-    let (Some(shown), Some(last)) = (required.iter().min(), lookahead.last()) else {
-        return;
-    };
-    let backward = last < shown && lookahead.windows(2).all(|pair| pair[1] < pair[0]);
-    if !backward {
-        return;
-    }
-    // At least one whole run fits below the one being shown. The window stays
-    // the same from frame to frame, so the runs line up.
-    let run = i64::try_from((window / 2).clamp(1, BACKWARD_RUN)).unwrap_or(1);
-    let first_whole = (last + run - 1).div_euclid(run) * run;
-    if first_whole < *shown {
-        lookahead.retain(|time| *time >= first_whole);
-    }
-}
-
 struct VideoSource {
     decoder: VideoDecoder,
     cache: FrameCache<WorkingFrame>,
-    /// MO4: the source frame asked for last, to notice a clip playing backwards.
-    last_at: Option<TimeCode>,
+    travel: backwards::Travel,
     /// Counts this open decoder in its engine's gauge while it lives.
     _counted: Option<DecoderHold>,
 }
@@ -906,6 +885,10 @@ pub(crate) struct FrameRenderer {
     /// Certified sources whose memory budget did not fit an extra sequential
     /// decoder slot; reuse slot 0 rather than retrying and failing the export.
     single_slot_sources: HashSet<VideoSourceKey>,
+    /// MO4: which frame this renderer is on, and whether each of its layers
+    /// has a decoder to itself.
+    frame_count: u64,
+    apart: bool,
     /// CC4 2.4: the verified lattices every `technical_lut` / `creative_look`
     /// node resolves against. Bound by the caller to the asset hashes of the
     /// document it is about to render; the renderer never opens a LUT file for
@@ -994,6 +977,8 @@ impl FrameRenderer {
             preview: None,
             sequential_export: false,
             single_slot_sources: HashSet::new(),
+            frame_count: 0,
+            apart: false,
             lut_library: Arc::new(LutLibrary::default()),
             inputs: None,
             export_stop: None,
@@ -1112,6 +1097,12 @@ impl FrameRenderer {
             .values()
             .map(|source| source.cache.eviction_count())
             .sum()
+    }
+
+    /// All that counts against the cache budget now.
+    #[cfg(test)]
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.total_cache_bytes()
     }
 
     /// Total decoder seeks across video sources — the test-only churn
@@ -1676,6 +1667,7 @@ impl FrameRenderer {
         }
         let (layer_slots, active_streams) =
             self.plan_sequential_slots(document, &layer_specs, scale, video);
+        self.begin_frame(document, &layer_specs);
         let mut slots = layer_slots.into_iter();
         let mut decoded_layers = Vec::with_capacity(layer_specs.len());
         for layer in layer_specs {
@@ -1737,6 +1729,9 @@ impl FrameRenderer {
                 continue;
             }
             let used = claimed.entry(key.clone()).or_default();
+            // Runs of two clips can hold the same frames. Each keeps its own.
+            let back = (self.video_sources.iter())
+                .any(|(slot_key, source)| slot_key.source == key && source.travel.is_back());
             let preferred = self
                 .video_sources
                 .iter()
@@ -1745,10 +1740,15 @@ impl FrameRenderer {
                         && !used.contains(&slot_key.slot)
                         && (source.cache.contains(layer.source.source_at)
                             || source.decoder.is_continuation(layer.source.source_at)
-                            || source.decoder.keeps(layer.source.source_at))
+                            || source.decoder.keeps(layer.source.source_at)
+                            || source.travel.reaches(layer.source.source_at))
                 })
-                .map(|(slot_key, _)| slot_key.slot)
-                .min();
+                .map(|(slot_key, source)| {
+                    let far = source.travel.distance(layer.source.source_at);
+                    (if back { far } else { 0 }, slot_key.slot)
+                })
+                .min()
+                .map(|(_, slot)| slot);
             let slot = preferred.unwrap_or_else(|| {
                 (0..=u32::MAX)
                     .find(|candidate| !used.contains(candidate))
@@ -1852,6 +1852,13 @@ impl FrameRenderer {
                     self.inputs.as_deref(),
                     self.legacy_media.as_ref(),
                 );
+                let next = (layer.source.next > 0)
+                    .then(|| TimeCode(layer.source.source_at.0.saturating_add(1)));
+                if let Video::Decode(DecodeStrategy::Sequential) = video {
+                    self.follow(&key, slot, layer.source.source_at, next.is_some());
+                }
+                // Backwards, the later of two frames comes off the run first.
+                let later = next.filter(|_| self.goes_back(&key, slot));
                 let mut frame_at = |at: TimeCode| match video {
                     Video::Decode(strategy) => self.decode_video_frame(
                         asset.id,
@@ -1871,13 +1878,17 @@ impl FrameRenderer {
                         .cloned()
                         .unwrap_or_else(|| Err(no_frame(asset.id, at))),
                 };
+                let mut after = later.map(&mut frame_at).transpose()?;
                 let mut frame = frame_at(layer.source.source_at)?;
                 let mut identity = Some((
                     ResidentContent::Video(Arc::new(key.clone())),
                     layer.source.source_at,
                 ));
-                if layer.source.next > 0 {
-                    let after = frame_at(TimeCode(layer.source.source_at.0.saturating_add(1)))?;
+                if let Some(next) = next {
+                    let after = match after.take() {
+                        Some(after) => after,
+                        None => frame_at(next)?,
+                    };
                     frame = frame.mixed(&after, layer.source.next)?;
                     // No one source frame has these pixels.
                     identity = None;
@@ -2141,7 +2152,7 @@ impl FrameRenderer {
                     VideoSource {
                         decoder,
                         cache,
-                        last_at: None,
+                        travel: backwards::Travel::new(source_at, self.frame_count),
                         _counted: self.decoders.as_ref().map(DecoderGauge::hold),
                     },
                 );
@@ -2161,9 +2172,6 @@ impl FrameRenderer {
         let served = cache_miss
             && sequential
             && self.decode_backward_frame(&slot_key, source_at, active_streams)?;
-        if let Some(source) = self.video_sources.get_mut(&slot_key) {
-            source.last_at = Some(source_at);
-        }
         if cache_miss && !served {
             let frame_bytes = source_resolution
                 .map(|resolution| bounded_resolution(resolution, key.max_width))
@@ -2219,36 +2227,6 @@ impl FrameRenderer {
         self.touch_source(slot_key);
         self.reserve_for(0, None);
         Ok(frame)
-    }
-
-    /// MO4: serve a frame of a clip playing backwards outside the preview.
-    /// Returns whether it did; a clip playing forwards is left alone.
-    fn decode_backward_frame(
-        &mut self,
-        slot_key: &DecoderSlotKey,
-        at: TimeCode,
-        active_streams: usize,
-    ) -> Result<bool, MediaError> {
-        let budget = self.cache_budget / 2 / active_streams.max(1);
-        let Some(source) = self.video_sources.get_mut(slot_key) else {
-            return Ok(false);
-        };
-        if let Some(frame) = source.decoder.convert_retained(at.0) {
-            source.cache.insert(at, frame?);
-            return Ok(true);
-        }
-        if source.last_at.is_none_or(|last| last <= at) || source.decoder.is_continuation(at) {
-            source.decoder.drop_retained();
-            return Ok(false);
-        }
-        let window =
-            (budget / source.decoder.decoded_frame_bytes().max(1)).clamp(1, BACKWARD_WINDOW_FRAMES);
-        let window = i64::try_from(window).unwrap_or(1);
-        let start = TimeCode(at.0.saturating_sub(window).max(0));
-        source
-            .decoder
-            .decode_backward((start, at), &mut source.cache)?;
-        Ok(true)
     }
 
     /// PF1 K-6: the preview's demand for this frame (its active sources with
@@ -2318,7 +2296,7 @@ impl FrameRenderer {
     fn cache_bytes(&self) -> usize {
         self.video_sources
             .values()
-            .map(|source| source.cache.byte_len())
+            .map(|source| (source.cache.byte_len()).saturating_add(source.decoder.kept_bytes()))
             .fold(0, usize::saturating_add)
     }
 
@@ -2357,7 +2335,10 @@ impl FrameRenderer {
     /// Make room for `incoming` bytes that `requesting` is about to decode.
     fn reserve_for(&mut self, incoming: usize, requesting: Option<&DecoderSlotKey>) {
         while self.total_cache_bytes().saturating_add(incoming) > self.cache_budget {
-            if self.evict_video_frame(incoming, requesting) || self.evict_oldest_title_frame() {
+            if self.drop_idle_runs()
+                || self.evict_video_frame(incoming, requesting)
+                || self.evict_oldest_title_frame()
+            {
                 continue;
             }
             break;
@@ -2517,6 +2498,7 @@ pub(crate) struct StagedDeliveryLayers {
     layers: Vec<(usize, DecodedLayer)>,
 }
 
+mod backwards;
 mod staged_shots;
 pub(crate) use staged_shots::FrameTarget;
 
