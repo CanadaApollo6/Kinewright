@@ -4,10 +4,11 @@ use eframe::egui;
 use kinewright_agent::plan_measured_shot_match;
 use kinewright_core::{
     ClipId, Command, CompositeId, Document, IncidentSubject, Operation, TimeCode, TimelineRevision,
+    WorkingSpace,
 };
 use kinewright_media::{TimelineVisualLayer, visual_layers_at};
 
-use super::{ScopeMeasurement, ScopeRequestKey, scope_measurement_from_proof};
+use super::{Sample, ScopeMeasurement, ScopeRequestKey, scope_measurement_from_proof};
 use crate::{app::KinewrightApp, error_ui::WorkerError, studio::Mode, theme::color};
 
 pub(super) type MatchPlan = Result<Vec<Operation>, String>;
@@ -67,7 +68,14 @@ impl KinewrightApp {
         let reference = scopes.reference()?;
         let session = self.focused();
         let key = scopes.current_context?;
-        if !self.scopes_paused()
+        if session
+            .view()
+            .color_context
+            .management
+            .working_reference
+            .space
+            != WorkingSpace::Sdr709
+            || !self.scopes_paused()
             || session.ja1_read_only()
             || session
                 .ja1
@@ -109,6 +117,13 @@ impl KinewrightApp {
 
     pub(super) fn scope_match_controls(&mut self, ui: &mut egui::Ui) {
         if !self.color_scopes.has_reference() {
+            return;
+        }
+        if self.color_scopes.source.space == WorkingSpace::Hdr2020 {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled(false, egui::Button::new("Match to reference"));
+                ui.colored_label(color::TEXT_SECONDARY, "SDR only");
+            });
             return;
         }
         let target = self.match_target();
@@ -170,7 +185,7 @@ impl KinewrightApp {
                     (target.clip, &candidate.evidence),
                 )
             };
-            Ok((candidate, Some(plan)))
+            Ok(Sample::Monitor(Box::new(candidate), Some(plan)))
         });
     }
 
