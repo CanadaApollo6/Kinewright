@@ -511,6 +511,14 @@ fn sample_editor_loop_targets_the_containing_frame_and_leaves_the_transport_in_p
         converted(doc);
     });
     ui.enter("sample_cursor", "6406");
+    ui.click("+");
+    ui.click("+");
+    ui.assert_cursor("6406");
+    assert!(
+        texts(&ui.frame(vec![]))
+            .iter()
+            .any(|(s, _)| s == "299 samples")
+    );
     ui.click("Loop");
     assert!(ui.app.edit_loop.is_some(), "{}", ui.app.status);
     assert!(!ui.app.playing);
@@ -530,6 +538,14 @@ fn sample_editor_loop_targets_the_containing_frame_and_leaves_the_transport_in_p
     assert_eq!(ui.audio(0).at, 3203);
     ui.click("Stop loop");
     assert!(ui.app.edit_loop.is_none());
+    ui.assert_cursor("6406");
+    assert!(
+        texts(&ui.frame(vec![]))
+            .iter()
+            .any(|(s, _)| s == "299 samples")
+    );
+    ui.click("Split");
+    assert_eq!(ui.audio(1).at, 6406);
     assert_eq!(ui.app.focused().position, TimeCode(2));
 }
 
@@ -581,11 +597,7 @@ fn sample_editor_rejects_a_changed_recording() {
     assert!(changed.doc().clip(AUDIO).unwrap().sample_audio().is_none());
 }
 
-#[test]
-fn sample_editor_uses_certified_audio_and_locks_the_frozen_studio_version() {
-    // The fixture replaces its external file with a different recording after admission.
-    let mut fixtures = crate::studio::tests::fixtures();
-    let context = Arc::clone(&fixtures.contexts[0]);
+fn studio_inspector(fixtures: &mut crate::studio::tests::Fixtures) -> Inspector {
     let mut ui = Inspector::new(|_| {});
     crate::studio::tests::attach(&mut ui.app, fixtures.owners.remove(0));
     ui.app.sync_studio_selection();
@@ -602,6 +614,15 @@ fn sample_editor_uses_certified_audio_and_locks_the_frozen_studio_version() {
     drop(std::mem::take(&mut ui.app.media_workers));
     ui.settle();
     ui.app.focused_mut().selected_clip = Some(AUDIO);
+    ui
+}
+
+#[test]
+fn sample_editor_uses_certified_audio_and_locks_the_frozen_studio_version() {
+    // The fixture replaces its external file with a different recording after admission.
+    let mut fixtures = crate::studio::tests::fixtures();
+    let context = Arc::clone(&fixtures.contexts[0]);
+    let mut ui = studio_inspector(&mut fixtures);
     let picture = ui.doc().tracks[0].clone();
     ui.convert();
     assert_eq!(ui.audio(0).decoded_frames, 24_000);
@@ -775,6 +796,7 @@ fn sample_editor_drops_a_checked_split_when_its_target_or_access_changes() {
         "revision",
         "session",
         "authority",
+        "comparison",
         "playing",
         "cancel",
     ] {
@@ -799,6 +821,7 @@ fn sample_editor_drops_a_checked_split_when_its_target_or_access_changes() {
             }
             "session" => ui.app.focused_mut().id += 1,
             "authority" => ui.app.focused().source_admission.revoke_legacy_media(),
+            "comparison" => ui.app.branch_review_generation += 1,
             "playing" => ui.app.playing = true,
             "cancel" => ui.start_click("Cancel"),
             _ => unreachable!(),
@@ -809,4 +832,97 @@ fn sample_editor_drops_a_checked_split_when_its_target_or_access_changes() {
         ui.finish_worker();
         assert_eq!(ui.doc().tracks[1].clips.len(), 1, "{change}");
     }
+}
+
+#[test]
+fn sample_editor_refresh_during_measurement_keeps_the_conversion() {
+    let mut ui = Inspector::new(|_| {});
+    ui.start_click("Edit in samples");
+    drop(std::mem::take(&mut ui.app.media_workers));
+    let asset = ui.doc().media_pool[0].clone();
+    ui.app.force_source_edit_media_revalidation(&asset).unwrap();
+    ui.frame(vec![]);
+    ui.finish_worker();
+    ui.finish_worker();
+    ui.finish_worker();
+    assert!(ui.doc().clip(AUDIO).unwrap().sample_audio().is_some());
+}
+
+#[test]
+fn sample_editor_refresh_during_verification_keeps_the_split() {
+    let mut ui = Inspector::new(converted);
+    ui.click("+1");
+    ui.start_click("Split");
+    drop(std::mem::take(&mut ui.app.media_workers));
+    let asset = ui.doc().media_pool[0].clone();
+    ui.app.force_source_edit_media_revalidation(&asset).unwrap();
+    ui.frame(vec![]);
+    ui.finish_worker();
+    ui.finish_worker();
+    ui.finish_worker();
+    assert_eq!(ui.doc().tracks[1].clips.len(), 2);
+}
+
+#[test]
+fn sample_editor_paint_never_contacts_the_snapshot_owner_but_conversion_does() {
+    use kinewright_media::owned_io::ReadAuthority;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut fixtures = crate::studio::tests::fixtures();
+    let mut ui = studio_inspector(&mut fixtures);
+    let fixture = ui.app.focused().studio.manual_inputs.as_ref().unwrap();
+    let inputs = fixture
+        .with_document(ui.app.focused().document.clone())
+        .unwrap();
+    let origin = kinewright_core::MediaSourceOrigin::new_project();
+    let ui_thread = std::thread::current().id();
+    let calls = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+    let observed = calls.clone();
+    let authority = ReadAuthority::new(
+        origin.legacy_media().unwrap(),
+        "Inspector".into(),
+        Arc::new(move || {
+            let on_worker = usize::from(std::thread::current().id() != ui_thread);
+            observed[on_worker].fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }),
+    );
+    ui.app.focused_mut().studio.manual_inputs =
+        Some(Arc::new(inputs.with_read_authority(authority).unwrap()));
+    calls[0].store(0, Ordering::SeqCst);
+    ui.frame(vec![]);
+    drop(std::mem::take(&mut ui.app.media_workers));
+    ui.settle();
+    assert_eq!(calls[0].load(Ordering::SeqCst), 0);
+    calls[1].store(0, Ordering::SeqCst);
+    ui.start_click("Edit in samples");
+    drop(std::mem::take(&mut ui.app.media_workers));
+    assert!(calls[1].load(Ordering::SeqCst) > 0);
+    assert_eq!(calls[0].load(Ordering::SeqCst), 0);
+    origin.revoke_legacy_media();
+    ui.finish_worker();
+    ui.finish_worker();
+    assert!(ui.doc().clip(AUDIO).unwrap().sample_audio().is_none());
+}
+
+#[test]
+fn sample_editor_split_finishes_when_every_check_crosses_a_refresh() {
+    let mut ui = Inspector::new(converted);
+    ui.click("+1");
+    ui.start_click("Split");
+    let asset = ui.doc().media_pool[0].clone();
+    // A full source scan may take longer than the status cache lifetime.
+    // Expire the status on every scan and let each refresh finish.
+    for _ in 0..3 {
+        drop(std::mem::take(&mut ui.app.media_workers));
+        ui.app.force_source_edit_media_revalidation(&asset).unwrap();
+        ui.frame(vec![]);
+        ui.finish_worker();
+        ui.finish_worker();
+        if ui.doc().tracks[1].clips.len() == 2 {
+            break;
+        }
+    }
+    assert_eq!(ui.doc().tracks[1].clips.len(), 2);
+    assert_eq!(ui.audio(1).at, 3204);
 }

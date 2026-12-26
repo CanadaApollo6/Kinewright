@@ -49,6 +49,7 @@ struct Target {
 
 struct View {
     target: Target,
+    review_generation: u64,
     revision: TimelineRevision,
     document: Weak<Document>,
     grant: Option<LegacyMediaGrant>,
@@ -130,6 +131,17 @@ fn cancel_requested(ui: &mut egui::Ui, label: &str) -> bool {
 }
 
 impl View {
+    fn show_status(&self, ui: &mut egui::Ui, reason: Option<&String>, refreshing: bool) {
+        if let Some(reason) = reason.or(self.error.as_ref()) {
+            ui.colored_label(color::STATUS_DANGER, reason);
+        } else if refreshing
+            && matches!(self.dispatch, Dispatch::Idle)
+            && !matches!(self.state, State::Frames(Some(_)))
+        {
+            ui.label(SourceDisplayState::Checking.label());
+        }
+    }
+
     fn current(&self, project: &ProjectSession) -> bool {
         self.revision == project.revision
             && self.document.ptr_eq(&Arc::downgrade(project.view()))
@@ -144,6 +156,7 @@ impl View {
     fn open(
         project: &ProjectSession,
         target: Target,
+        review_generation: u64,
         clip: &Clip,
         previous: Option<&Self>,
     ) -> Self {
@@ -170,6 +183,7 @@ impl View {
         };
         Self {
             target,
+            review_generation,
             revision: project.revision,
             document: Arc::downgrade(project.view()),
             grant: project.legacy_media(),
@@ -269,48 +283,43 @@ fn measure(
 }
 
 impl KinewrightApp {
-    fn sample_block(
+    fn sample_access(
         &mut self,
         ctx: &egui::Context,
         asset: &MediaAsset,
         view: &View,
-    ) -> Option<String> {
+    ) -> Result<SourceDisplayState, String> {
         if self.playing
             || self.pending_resume.is_some()
             || self.comparison.is_some()
             || !matches!(self.recording, Recorder::Idle)
         {
-            return Some("Pause playback or recording to edit samples.".into());
+            return Err("Pause playback or recording to edit samples.".into());
         }
         if self.focused().studio.mode != Mode::Editor {
-            return Some("Open the current timeline to edit samples.".into());
+            return Err("Open the current timeline to edit samples.".into());
         }
         if let Some(reason) = self.manual_edit_refusal() {
-            return Some(reason);
+            return Err(reason);
         }
         let access = if let Some(grant) = &view.grant {
             grant.check().err().map(|error| error.to_string())
         } else if let Some(inputs) = &self.focused().studio.manual_inputs {
             inputs
-                .check_read_authority()
+                .check_local_grant()
                 .err()
                 .map(|error| error.to_string())
         } else {
             Some("Recording unavailable.".into())
         };
-        if access.is_some() {
-            return access;
+        if let Some(error) = access {
+            return Err(error);
         }
         let observation = self.source_media_status_for_asset(asset);
         if let Some(delay) = observation.refresh_after {
             ctx.request_repaint_after(delay);
         }
-        let state = source_display_state(observation.status.as_ref());
-        match state {
-            SourceDisplayState::OnlineVerified => None,
-            SourceDisplayState::Changed => Some("The recording has changed.".into()),
-            _ => Some(state.label().into()),
-        }
+        Ok(source_display_state(observation.status.as_ref()))
     }
 
     fn conversion(
@@ -362,15 +371,18 @@ impl KinewrightApp {
         view: &mut View,
         asset: &MediaAsset,
         blocked: bool,
+        refreshing: bool,
     ) {
-        let Dispatch::Checking(job) = &view.dispatch else {
+        let Dispatch::Checking(job) = &mut view.dispatch else {
             return;
         };
         if blocked || cancel_requested(ui, "Checking source…") {
             view.dispatch = Dispatch::Idle;
             return;
         }
-        if let Some(result) = job.poll(self, asset) {
+        // Both the edit and the availability refresh verify this recording.
+        // Wait for both results without restarting a long fingerprint read.
+        if !refreshing && let Some(result) = job.poll(self, asset) {
             view.dispatch = Dispatch::Idle;
             match result {
                 Ok(action) => self.submit_sample_edit(view, action),
@@ -413,6 +425,39 @@ impl KinewrightApp {
         }
     }
 
+    fn sample_view(&mut self, selected: ClipId, clip: &Clip) -> View {
+        let project = self.focused();
+        let target = Target {
+            session: project.id,
+            timeline: project.open_timeline(),
+            selected,
+            recording: clip.id,
+        };
+        let previous = self
+            .sample_editor
+            .view
+            .take()
+            .filter(|view| view.target == target);
+        let project = self.focused();
+        let generation = self.branch_review_generation;
+        match previous {
+            Some(mut view) if view.current(project) => {
+                if view.review_generation != generation {
+                    view.review_generation = generation;
+                    if matches!(view.dispatch, Dispatch::Checking(_)) {
+                        view.dispatch = Dispatch::Idle;
+                    }
+                    match &mut view.state {
+                        State::Frames(job) => *job = None,
+                        State::Samples(_, wave) => wave.discard_read(),
+                    }
+                }
+                view
+            }
+            old => View::open(project, target, generation, clip, old.as_ref()),
+        }
+    }
+
     pub(super) fn sample_controls(&mut self, ui: &mut egui::Ui, selected: ClipId, clip: &Clip) {
         let project = self.focused();
         let document = Arc::clone(project.view());
@@ -430,32 +475,30 @@ impl KinewrightApp {
         let Some(asset) = document.asset(clip.asset) else {
             return;
         };
-        let target = Target {
-            session: project.id,
-            timeline: project.open_timeline(),
-            selected,
-            recording: clip.id,
-        };
-        let previous = self
-            .sample_editor
-            .view
-            .take()
-            .filter(|view| view.target == target);
-        let project = self.focused();
-        let mut view = match previous {
-            Some(view) if view.current(project) => view,
-            old => View::open(project, target, clip, old.as_ref()),
-        };
+        let mut view = self.sample_view(selected, clip);
         view.drawn = ui.ctx().cumulative_pass_nr();
-        let reason = self.sample_block(ui.ctx(), asset, &view);
+        let access = self.sample_access(ui.ctx(), asset, &view);
+        let refreshing = matches!(access, Ok(SourceDisplayState::Checking));
+        let reason = match access {
+            Ok(SourceDisplayState::OnlineVerified | SourceDisplayState::Checking) => None,
+            Ok(SourceDisplayState::Changed) => Some("The recording has changed.".into()),
+            Ok(state) => Some(state.label().into()),
+            Err(reason) => Some(reason),
+        };
         let looping = self.edit_loop.is_some();
         let unavailable = reason.is_some() || looping;
-        let blocked = unavailable || !matches!(view.dispatch, Dispatch::Idle);
+        let blocked = unavailable || refreshing || !matches!(view.dispatch, Dispatch::Idle);
         let action = ui
-            .push_id(("sample", target, view.revision), |ui| {
+            .push_id(("sample", view.target, view.revision), |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(space::ONE, space::HALF);
                 match (&mut view.state, clip.sample_audio()) {
                     (State::Frames(_), None) if matches!(view.dispatch, Dispatch::Checking(_)) => {
+                        Ok(None)
+                    }
+                    (State::Frames(job @ Some(_)), None) if refreshing && !looping => {
+                        if cancel_requested(ui, "Measuring…") {
+                            *job = None;
+                        }
                         Ok(None)
                     }
                     (State::Frames(job), None) => {
@@ -469,7 +512,14 @@ impl KinewrightApp {
                         let header = panel.header(ui, track, index, audio, looping, blocked);
                         let edit = ui
                             .add_enabled_ui(!blocked, |ui| {
-                                wave.show(self, ui, asset, audio, panel, reason.is_some());
+                                wave.show(
+                                    self,
+                                    ui,
+                                    asset,
+                                    audio,
+                                    panel,
+                                    refreshing || reason.is_some(),
+                                );
                                 let cut = panel.cuts(ui, track, index, audio);
                                 let repair = view.spectrum.show(
                                     self,
@@ -502,11 +552,9 @@ impl KinewrightApp {
                 self.check_sample_edit(ui.ctx(), &mut view, asset, action);
             }
             Err(e) => view.error = Some(e),
-            _ => self.poll_sample_edit(ui, &mut view, asset, unavailable),
+            _ => self.poll_sample_edit(ui, &mut view, asset, unavailable, refreshing),
         }
-        if let Some(reason) = reason.as_ref().or(view.error.as_ref()) {
-            ui.colored_label(color::STATUS_DANGER, reason);
-        }
+        view.show_status(ui, reason.as_ref(), refreshing);
         if clip.sample_audio().is_some() {
             ui.separator();
         }

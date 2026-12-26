@@ -112,6 +112,10 @@ fn centered(source: &Range<u64>, at: u64, length: u64) -> Range<u64> {
 }
 
 impl Waveform {
+    pub(super) fn discard_read(&mut self) {
+        self.data = None;
+    }
+
     fn load(
         &mut self,
         app: &mut KinewrightApp,

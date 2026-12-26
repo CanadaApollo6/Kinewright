@@ -696,9 +696,15 @@ fn suspended_measurement(compared: bool) {
         assert!(signal.is_cancelled());
         assert!(sounds(bench.app.focused().view()).is_empty());
         assert!(bench.app.sound_cue_dialog.is_some());
+        bench.await_plan();
+        assert!(bench.planned().plan.is_err());
         std::fs::write(file.path(), original).unwrap();
-        bench.app.open_sound_cue_dialog(SOUND);
-        ready_sample(&mut bench);
+        bench.click("sound_cue_retry", |app, ui| {
+            app.show_sound_cue_dialog(ui.ctx());
+        });
+        bench.await_plan();
+        assert!(bench.planned().plan.is_ok());
+        assert!(sounds(bench.app.focused().view()).is_empty());
         bench.place();
     }
     assert_eq!(sounds(bench.app.focused().view()).len(), 1);
@@ -708,4 +714,66 @@ fn suspended_measurement(compared: bool) {
 fn a_verified_placement_cannot_resume_after_comparison() {
     suspended_measurement(false);
     suspended_measurement(true);
+}
+
+#[test]
+fn exact_cue_paint_never_contacts_the_snapshot_owner_and_observes_local_revocation() {
+    use kinewright_media::owned_io::{ManifestFonts, PlaybackInputs, ReadAuthority};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (mut bench, _file) = measured_bench();
+    let origin = kinewright_core::MediaSourceOrigin::new_project();
+    let ui_thread = std::thread::current().id();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let authority = ReadAuthority::new(
+        origin.legacy_media().unwrap(),
+        "sound cue".into(),
+        Arc::new(move || {
+            if std::thread::current().id() == ui_thread {
+                observed.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }),
+    );
+    // No source is admitted. The worker must report the missing admission
+    // independently of the local check that gates the Place button.
+    let inputs = PlaybackInputs::admit(
+        Arc::new(Document::default()),
+        std::collections::BTreeMap::new(),
+        Arc::new(kinewright_media::LutLibrary::default()),
+        Arc::new(()),
+        ManifestFonts::bind([]),
+    )
+    .unwrap()
+    .with_read_authority(authority)
+    .unwrap();
+    bench.app.focused_mut().studio.manual_inputs = Some(Arc::new(inputs));
+    calls.store(0, Ordering::SeqCst);
+    bench.settings().exact = true;
+    bench.dialog_frame();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let signal = bench
+        .app
+        .sound_cue_dialog
+        .as_ref()
+        .unwrap()
+        .measurement
+        .as_ref()
+        .unwrap()
+        .cancel
+        .clone();
+    origin.revoke_legacy_media();
+    bench.dialog_frame();
+    assert!(signal.is_cancelled());
+    assert!(
+        bench
+            .app
+            .sound_cue_dialog
+            .as_ref()
+            .unwrap()
+            .measurement
+            .is_none()
+    );
+    assert!(sounds(bench.app.focused().view()).is_empty());
 }

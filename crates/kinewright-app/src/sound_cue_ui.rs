@@ -130,6 +130,7 @@ enum Action {
     Stay,
     Cancel,
     Verify,
+    Retry,
     Place,
 }
 
@@ -199,7 +200,7 @@ impl KinewrightApp {
         if dialog.settings.exact
             && blocked.is_none()
             && let Some(inputs) = &session.studio.manual_inputs
-            && let Err(error) = inputs.check_read_authority()
+            && let Err(error) = inputs.check_local_grant()
         {
             blocked = Some(error.to_string());
         }
@@ -230,6 +231,11 @@ impl KinewrightApp {
         match action {
             Action::Stay => {}
             Action::Cancel => return,
+            Action::Retry => {
+                dialog.planned = None;
+                dialog.measurement = Some(Measurement::start(session, asset, ctx.clone()));
+                ctx.request_repaint();
+            }
             Action::Verify => {
                 if let Some(planned) = &mut dialog.planned {
                     planned.verification = Some(Measurement::start(session, asset, ctx.clone()));
@@ -381,6 +387,20 @@ impl SoundCueDialog {
                 }
             }
         };
+        if blocked.is_none()
+            && self.settings.exact
+            && self
+                .measurement
+                .as_ref()
+                .and_then(|job| job.result.as_ref())
+                .is_some_and(Result::is_err)
+        {
+            let retry = ui.button("Retry");
+            record_strip_rect("sound_cue_retry", retry.rect);
+            if retry.clicked() {
+                return Action::Retry;
+            }
+        }
         self.placement_buttons(ui, ready)
     }
 
