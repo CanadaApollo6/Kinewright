@@ -461,7 +461,7 @@ impl Indexes {
 
     /// The index of a recording, for playback that must not stop. If it does
     /// not come in time it is empty, and a thread counts for the next play.
-    fn live(
+    pub(super) fn live(
         &'static self,
         path: &Path,
         recording: &Recording,
@@ -598,8 +598,8 @@ impl Job {
     }
 }
 
-/// What one run of playback plays each recording by. A count that ends during
-/// it must not change that, or the sound would jump at a cut.
+/// Keep a frame clip's choice of index or timestamps for the entire play.
+/// Switching clocks when a count finishes would make the sound jump at a cut.
 #[derive(Default)]
 pub(crate) struct LiveRun(Mutex<Vec<(Recording, Arc<PacketIndex>)>>);
 

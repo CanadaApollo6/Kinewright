@@ -5955,14 +5955,16 @@ impl OpenedStream {
         recording: &Recording,
     ) -> Result<(Self, Arc<PacketIndex>), MediaError> {
         if let Some(run) = options.live {
-            // From the beginning we can follow the edit clock directly.
-            // Leave the run free to use the finished index at its next seek.
-            let index = if options.positioned && self.seek == 0 {
+            // Only frame clips choose between exact and approximate seeks
+            // for a whole play. An edit cursor owns its index while charged.
+            let index = if !options.positioned {
+                run.index(path, recording, options.source)
+            } else if self.seek == 0 {
                 INDEXES
                     .start_live(path, recording, options.source)
                     .unwrap_or_default()
             } else {
-                run.index(path, recording, options.source)
+                INDEXES.live(path, recording, options.source)
             };
             packet_index::check_wanted(options.cancel.as_ref())?;
             return Ok((self, index));
