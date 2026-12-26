@@ -3,8 +3,8 @@
 
 use eframe::egui;
 use kinewright_core::{
-    Clip, CompositeId, Effect, EffectId, SHAPE_CORNER_RADIUS, SHAPE_HEIGHT, SHAPE_WIDTH, ShapeKind,
-    ShapeLook, TimeCode, shape_effect,
+    Clip, CompositeId, Document, Effect, EffectId, SHAPE_CORNER_RADIUS, SHAPE_HEIGHT, SHAPE_WIDTH,
+    ShapeKind, ShapeLook, TimeCode, shape_effect,
 };
 
 use crate::{
@@ -13,6 +13,7 @@ use crate::{
         InspectorEdits, effect_value_matches, gesture_value_changed, is_live_drag,
         motion_static_operation,
     },
+    parent_ui::Carrying,
     preview_ui::transform_geometry,
     shapes_ui::{WHOLE, centidegrees, length, position, pressed_at, snapped},
     theme::color,
@@ -89,6 +90,7 @@ struct Layout {
     half: egui::Vec2,
     radius: f32,
     placement: Placement,
+    carrying: Carrying,
 }
 
 impl Layout {
@@ -96,22 +98,36 @@ impl Layout {
         clippy::cast_precision_loss,
         reason = "stored lengths stop at a hundred thousand"
     )]
-    fn of(clip: &Clip, kind: ShapeKind, at: TimeCode, image: egui::Rect) -> Self {
+    fn of(
+        document: &Document,
+        clip: &Clip,
+        kind: ShapeKind,
+        at: TimeCode,
+        image: egui::Rect,
+    ) -> Option<Self> {
+        let frame = TimeCode(clip.timeline_start.0.saturating_add(at.0));
+        let carrying = Carrying::of(document, clip, frame, image);
+        carrying.own(image.center())?;
         let look = ShapeLook::at(clip, at);
         let unit = image.width().min(image.height()) / WHOLE;
         let height = if kind.is_line() { 0 } else { look.height };
         let half = egui::vec2(look.width as f32, height as f32) * unit / 2.0;
-        Self {
+        Some(Self {
             kind,
             half,
             radius: (look.corner_radius as f32 * unit).min(largest_radius(kind, half)),
             placement: Placement::of(clip, at, image),
-        }
+            carrying,
+        })
+    }
+
+    fn seen(&self, spot: egui::Vec2) -> egui::Pos2 {
+        self.carrying.seen(self.placement.place(spot))
     }
 
     /// Every handle and where it is on screen, the one on top first.
     fn grips(&self) -> Vec<(Grip, egui::Pos2)> {
-        let at = |x: f32, y: f32| self.placement.place(egui::vec2(x, y));
+        let at = |x: f32, y: f32| self.seen(egui::vec2(x, y));
         let half = self.half;
         if self.kind.is_line() {
             return [1.0, -1.0]
@@ -119,11 +135,13 @@ impl Layout {
                 .to_vec();
         }
         let mut grips = Vec::new();
-        let inset = egui::vec2(
-            RADIUS_INSET / self.placement.across.length().max(0.01),
-            RADIUS_INSET / self.placement.down.length().max(0.01),
+        let middle = at(0.0, 0.0);
+        let on_screen = egui::vec2(
+            middle.distance(at(half.x, 0.0)),
+            middle.distance(at(0.0, half.y)),
         );
-        if self.kind.has_corners() && half.x > 2.0 * inset.x && half.y > 2.0 * inset.y {
+        if self.kind.has_corners() && on_screen.min_elem() > 2.0 * RADIUS_INSET {
+            let inset = half * RADIUS_INSET / on_screen;
             let inside = inset.max(egui::Vec2::splat(self.radius)) - half;
             let x = match self.kind {
                 ShapeKind::Rectangle => inside.x,
@@ -153,12 +171,14 @@ impl Layout {
             return Some(grip);
         }
         let on_it = if self.kind.is_line() {
-            let half = self.placement.turned(egui::vec2(self.half.x, 0.0));
-            let from = pointer - self.placement.middle;
+            let middle = self.seen(egui::Vec2::ZERO);
+            let half = self.seen(egui::vec2(self.half.x, 0.0)) - middle;
+            let from = pointer - middle;
             let along = (from.dot(half) / half.length_sq().max(1e-6)).clamp(-1.0, 1.0);
             (from - half * along).length() <= REACH
         } else {
-            let inside = (self.placement).undone(pointer - self.placement.middle);
+            let own = self.carrying.own(pointer)?;
+            let inside = self.placement.undone(own - self.placement.middle);
             inside.x.abs() <= self.half.x && inside.y.abs() <= self.half.y
         };
         on_it.then_some(Grip::Body)
@@ -166,7 +186,7 @@ impl Layout {
 
     fn paint(&self, painter: &egui::Painter) {
         let stroke = egui::Stroke::new(1.0, color::ACCENT);
-        let at = |x: f32, y: f32| (self.placement).place(egui::vec2(x, y) * self.half);
+        let at = |x: f32, y: f32| self.seen(egui::vec2(x, y) * self.half);
         painter.add(egui::Shape::closed_line(
             vec![at(-1.0, -1.0), at(1.0, -1.0), at(1.0, 1.0), at(-1.0, 1.0)],
             stroke,
@@ -374,7 +394,10 @@ impl KinewrightApp {
         image: egui::Rect,
         (clip, kind, at): &(Clip, ShapeKind, TimeCode),
     ) {
-        let layout = Layout::of(clip, *kind, *at, image);
+        let Some(layout) = Layout::of(self.focused().view(), clip, *kind, *at, image) else {
+            self.focused_mut().shapes.drag = None;
+            return;
+        };
         layout.paint(&ui.painter_at(response.rect));
         let timeline = self.focused().open_timeline();
         let can_move = placing(clip, *at).is_some();
@@ -386,6 +409,7 @@ impl KinewrightApp {
         }
         if let Some(origin) = pressed_at(ui, response)
             && let Some(grip) = layout.grip_at(origin)
+            && let Some(origin) = layout.carrying.own(origin)
         {
             self.hold_the_picture();
             self.focused_mut().shapes.drag = Some(ShapeDrag {
@@ -406,6 +430,7 @@ impl KinewrightApp {
             && let Some(pointer) = response.interact_pointer_pos()
             && let Some(drag) = &self.focused().shapes.drag
             && (drag.timeline, drag.clip.id) == (timeline, clip.id)
+            && let Some(pointer) = drag.layout.carrying.own(pointer)
         {
             let even = ui.input(|input| input.modifiers.shift);
             drag.follow(clip, drag.writes(pointer, even), &mut pending);

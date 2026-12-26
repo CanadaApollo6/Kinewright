@@ -43,7 +43,7 @@ pub(crate) fn bench(kind: ShapeKind, look: &[(&str, i64)], place: &[(&str, i64)]
 
 fn layout(bench: &Bench) -> Layout {
     let (clip, kind, at) = bench.app.shape_on_picture().expect("it is on the picture");
-    Layout::of(&clip, kind, at, image())
+    Layout::of(bench.app.focused().view(), &clip, kind, at, image()).unwrap()
 }
 
 fn spot(bench: &Bench, grip: Grip) -> egui::Pos2 {
@@ -183,9 +183,7 @@ fn a_parented_arrow_turns_around_the_end_that_stays() {
     assert_eq!([place[X], place[Y]], [-1_406, 2_500]);
 }
 
-#[test]
-fn a_collapsed_parent_leaves_no_shape_to_drag() {
-    let mut bench = bench(ShapeKind::Rectangle, &BOX, &[]);
+fn collapse_parent(bench: &mut Bench) {
     bench.app.send_operation(Operation::SetClipParent {
         clip: SHAPE,
         parent: Some(PLATE),
@@ -196,12 +194,36 @@ fn a_collapsed_parent_leaves_no_shape_to_drag() {
         }),
     });
     bench.settle();
-    assert_eq!(drawn_shape(&bench).parent_clip(), Some(PLATE));
+    assert_eq!(drawn_shape(bench).parent_clip(), Some(PLATE));
+}
+
+#[test]
+fn a_collapsed_parent_leaves_no_shape_to_drag() {
+    let mut bench = bench(ShapeKind::Rectangle, &BOX, &[]);
+    collapse_parent(&mut bench);
     let before = bench.document();
     let from = image().center();
     bench.drag(from, from + egui::vec2(25.0, 0.0), PICTURE);
     bench.settle();
     assert_eq!(*bench.document(), *before);
+}
+
+#[test]
+fn a_collapsed_parent_ends_a_drag_in_progress() {
+    let mut bench = carried(ShapeKind::Rectangle);
+    let from = image().center() + egui::vec2(160.0, 0.0);
+    bench.frame(vec![egui::Event::PointerMoved(from)], PICTURE);
+    bench.frame(vec![button(from, true)], PICTURE);
+    let to = from + egui::vec2(0.0, 24.0);
+    bench.frame(vec![egui::Event::PointerMoved(to)], PICTURE);
+    bench.settle();
+    assert_eq!(stored(&drawn_shape(&bench), "transform")[X], 250);
+    collapse_parent(&mut bench);
+    let further = to + egui::vec2(0.0, 24.0);
+    bench.frame(vec![egui::Event::PointerMoved(further)], PICTURE);
+    bench.frame(vec![button(further, false)], PICTURE);
+    bench.settle();
+    assert_eq!(stored(&drawn_shape(&bench), "transform")[X], 250);
 }
 
 #[test]

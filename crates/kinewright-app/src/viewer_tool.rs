@@ -193,25 +193,29 @@ impl KinewrightApp {
         .publish(ctx);
     }
 
+    pub(crate) fn close_viewer_tool(&mut self) {
+        self.focused_mut().viewer_tool = None;
+        self.matte_overlay.close_clip_tool();
+    }
+
     /// Take a card's choice of tool, and keep the open one open while its card
     /// is drawn.
     pub(crate) fn follow_viewer_tool(&mut self, edits: &InspectorEdits) {
         // A card reports the tool it drew, which a choice in the same frame
         // has already replaced.
         let shown = match edits.viewer_tool_choice() {
-            Some(ToolChoice::Open(tool)) => Some(tool),
+            Some(ToolChoice::Open(tool)) => {
+                let session = self.focused_mut();
+                session.shapes.stop();
+                session.viewer_tool = Some(tool);
+                Some(tool)
+            }
             Some(ToolChoice::Close) => {
-                self.matte_overlay.close_clip_tool();
+                self.close_viewer_tool();
                 None
             }
-            None => {
-                if let Some(tool) = edits.viewer_tool_report() {
-                    self.matte_overlay.report_clip_tool(tool.target, tool.kind);
-                }
-                return;
-            }
+            None => edits.viewer_tool_report(),
         };
-        self.focused_mut().viewer_tool = shown;
         if let Some(tool) = shown {
             self.matte_overlay.report_clip_tool(tool.target, tool.kind);
         }

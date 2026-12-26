@@ -352,6 +352,7 @@ impl KinewrightApp {
             return;
         }
         let at = session.position;
+        self.close_viewer_tool();
         if self.program_picture().is_none() {
             // Nothing to draw on, as in a project with no clips yet.
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(1.0));
