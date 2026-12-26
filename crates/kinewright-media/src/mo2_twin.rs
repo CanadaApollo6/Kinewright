@@ -281,9 +281,10 @@ fn shade(
     if p.legacy_stage_active > 0.5 {
         rgb = legacy(p, rgb, cube);
     }
+    let mut present = 1.0;
     if p.key_threshold >= 0.0 && p.key_method > 0.5 {
         let (clean, kept) = super::screen_key_twin::screen_key(p, rgb);
-        (rgb, alpha) = (clean, alpha * kept);
+        (rgb, alpha, present) = (clean, alpha * kept, kept);
     } else if p.key_threshold >= 0.0 {
         let key = [p.key_red, p.key_green, p.key_blue];
         let coded = rgb.map(|v| encode_bt709(v).clamp(0.0, 1.0));
@@ -307,7 +308,10 @@ fn shade(
     }
     rgb = rgb.map(|v| v * (1.0 - p.fade_mix) + p.fade_white * p.fade_mix);
     if p.fade_mix > 0.0 {
-        alpha = 1.0;
+        alpha = present;
+    }
+    if present <= 0.0 {
+        rgb = [0.0; 3];
     }
     if uv[0] < p.crop_left
         || uv[0] > 1.0 - p.crop_right

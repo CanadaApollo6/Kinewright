@@ -901,8 +901,13 @@ fn track_matte(position: vec2<f32>, by_luma: bool, invert: bool) -> f32 {
 // share is measured and subtracted in linear light, whatever the screen's own
 // brightness is at that pixel.
 //
-// Colours are turned so `x` is the channel the screen is lit in.
+// A pixel that is all screen is transparent black.  Colours are turned so `x`
+// is the channel the screen is lit in.
 fn screen_key(color: vec3<f32>) -> vec4<f32> {
+    // `min` and `max` can swallow a NaN, which the final check must still see.
+    if non_finite(color) {
+        return vec4<f32>(color, 1.0);
+    }
     let key = vec3<f32>(
         decode_bt709(params.key_red),
         decode_bt709(params.key_green),
@@ -939,8 +944,17 @@ fn screen_key(color: vec3<f32>) -> vec4<f32> {
     let kept = 1.0 - light;
     let band = max((1.0 - params.key_screen_removal) * params.key_screen_softness, 0.0001);
     let alpha = clamp((kept - params.key_screen_removal) / band, 0.0, 1.0);
+    if alpha <= 0.0 {
+        return vec4<f32>(0.0);
+    }
     if light > 0.0 {
-        c = (c - light * screen) / max(max(alpha, kept), 0.001);
+        // The less of a pixel is left, the more its noise counts, and a screen
+        // brighter than the picked colour leaves light behind.  So what is
+        // recovered stays between nothing and white, or as far past them as the
+        // pixel itself is.
+        let dark = min(c, vec3<f32>(0.0));
+        let bright = max(1.0, max(c.x, max(c.y, c.z)));
+        c = clamp((c - light * screen) / max(alpha, kept), dark, vec3<f32>(bright));
     }
 
     // Screen light that fell on the subject: whatever the main channel has
@@ -1096,6 +1110,9 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     // continues down the pipeline is never clamped.  This runs whether or not
     // a legacy display stage is active, and after it so a legacy + key stack
     // keeps its established behaviour.
+    // How much of the picture a lit screen leaves.  A fade covers what lies
+    // below with the picture, not with the hole the screen leaves in it.
+    var present = 1.0;
     if params.key_threshold >= 0.0 && params.key_method > 0.5 {
         let keyed = screen_key(output_linear);
         if grade_buffer.header.w == KEY_VIEW {
@@ -1103,6 +1120,7 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
         }
         output_linear = keyed.rgb;
         alpha *= keyed.a;
+        present = keyed.a;
     } else if params.key_threshold >= 0.0 {
         // Only the distance uses the clamped copy: the key colour is a
         // display-coded 0..1 triple, so comparing against an over-range value
@@ -1147,7 +1165,10 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     }
     output_linear = mix(output_linear, vec3<f32>(params.fade_white), params.fade_mix);
     if params.fade_mix > 0.0 {
-        alpha = 1.0;
+        alpha = present;
+    }
+    if present <= 0.0 {
+        output_linear = vec3<f32>(0.0);
     }
     // MO2 ME8: a rasterized centre on the quad edge interpolates uv a few
     // ulps outside [0, 1]; the crop tests the uv the rasterizer meant.

@@ -22,7 +22,7 @@ use kinewright_core::{
 
 use crate::{
     color_pipeline::{decode_bt709, encode_bt709},
-    compositor::{Compositor, CompositorLayer, LayerMode, twin},
+    compositor::{Compositor, CompositorLayer, LayerMode, params_for, screen_key_twin, twin},
     frame::WorkingFrame,
     gpu_test_support::fixture_gpu_or_skip,
     mo2_fixtures::{GREY, H, ORANGE, W, document, effect, matched, opacity, solid, working},
@@ -363,8 +363,9 @@ fn difference(a: Rgb, b: Rgb) -> f32 {
     (0..3).map(|c| (a[c] - b[c]).powi(2)).sum::<f32>().sqrt()
 }
 
-/// The old key at the settings a new one had, and at the best a search over
-/// its three controls finds for this shot, against the new one untouched.
+/// The old key at the settings a new one had, and at the best along the edges
+/// that 49 pairs of its threshold and softness reach on this shot with its
+/// spill removal at 100, against the new one untouched.
 #[test]
 fn the_screen_key_beats_the_old_key_on_a_hard_shot() {
     let Some(gpu) = fixture_gpu_or_skip() else {
@@ -412,6 +413,12 @@ fn the_screen_key_beats_the_old_key_on_a_hard_shot() {
     // Nobody has a hole in them, whatever colour they wear.
     assert!(after.subject.get() < 0.002, "{}", after.subject.get());
     assert!(after.yellow.get() < 2.5, "yellow {}", after.yellow.get());
+    // Neither original setting gives a better picture as a whole, or a better
+    // grey and white.
+    let better = |of: fn(&Quality) -> &Mean| of(&before).get().min(of(&tuned).get());
+    let (picture, neutral) = (after.picture.get(), after.neutral.get());
+    assert!(picture <= better(|q| &q.picture), "picture {picture}");
+    assert!(neutral <= better(|q| &q.neutral), "neutral {neutral}");
     // Skin is closer to its own colour, and the picture as a whole is.
     assert!(after.skin.get() < 0.85 * tuned.skin.get().min(before.skin.get()));
     assert!(after.edge_picture.get() < 0.65 * tuned.edge_picture.get());
@@ -504,6 +511,154 @@ fn the_screen_key_looks_like_the_reference() {
     let plain = composite(&compositor, &grey.0, &[]);
     let keyed = composite(&compositor, &grey.0, std::slice::from_ref(&grey.1));
     assert_eq!(plain[0].pixels, keyed[0].pixels);
+}
+
+/// `light` as decoded footage, for light 8-bit codes cannot hold.
+fn scene_light(light: &[Rgb]) -> WorkingFrame {
+    let pixels = (light.iter()).flat_map(|&[r, g, b]| [r, g, b, 1.0].map(f16::from_f32));
+    WorkingFrame {
+        width: u32::try_from(light.len()).expect("a small picture"),
+        height: 1,
+        pixels: Arc::new(pixels.collect()),
+    }
+}
+
+/// Light a camera could send for a screen: the picked colour, the same up to
+/// far past white, and greener or paler than it.
+fn screens() -> Vec<Rgb> {
+    let screen = linear(SCREEN);
+    let mut light: Vec<Rgb> = [1.0, 1.5, 8.0, 900.0].map(|k| screen.map(|v| k * v)).into();
+    light.extend([[0.3, 0.8, 0.3], [70.0, 71.0, 70.0], [-0.2, 0.6, -0.1]]);
+    light
+}
+
+/// A pixel that is all screen is transparent black, and stays that through a
+/// fade, a mask, opacity and every blend.
+#[test]
+fn a_screen_stays_gone_through_every_later_stage() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let compositor = Compositor::new(gpu);
+    let picture = scene_light(&screens());
+    let size = (picture.width, picture.height);
+    let behind = plain(size, BACKGROUND);
+    let expected = layers(&behind, &picture, &[]);
+    let expected = compositor.render_working(size, &expected[..1]).unwrap();
+    for spill in [0, 100] {
+        let key = screen_key(1, SCREEN, &[("screen_spill_percent", spill)]);
+        let mask = effect(2, "mask", &[("window_count", 1), ("window0_invert", 1)]);
+        for effects in [vec![key.clone()], vec![key, mask, opacity(3, 60)]] {
+            for (fade_mix, fade_white) in [(0.0, 0.0), (0.5, 0.0), (1.0, 0.0), (0.4, 1.0)] {
+                for blend in BlendMode::ALL {
+                    let mut layers = layers(&behind, &picture, &effects);
+                    layers[1].transition.fade_mix = fade_mix;
+                    layers[1].transition.fade_white = fade_white;
+                    layers[1].mode.blend = blend;
+                    let label = format!("spill {spill}, {fade_mix} to {fade_white}, {blend:?}");
+                    let gpu = compositor.render_working(size, &layers).expect("the GPU");
+                    let twin = twin::render_working(size, &layers, None).expect("the reference");
+                    for image in [&gpu, &twin] {
+                        for (seen, wanted) in image.pixels.iter().zip(&expected.pixels) {
+                            assert!((seen - wanted).abs() <= 1e-3, "{label}: {seen} {wanted}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Just above no coverage, the colour a key gives back is no brighter than
+/// white or than the pixel itself, and no darker than nothing, whatever noise
+/// or over-range light is divided by how little is left.
+#[test]
+fn a_sliver_of_picture_never_shines() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let compositor = Compositor::new(gpu);
+    let screen = linear(SCREEN);
+    let strength = screen[1] - f32::midpoint(screen[0], screen[2]);
+    let mut light = Vec::new();
+    for left in [0.0005, 0.002, 0.01, 0.05, 0.25, 0.26, 0.4] {
+        let held = (1.0 - left) * strength;
+        for base in [-0.3, 0.0, 0.02, 0.4, 5.0, 60_000.0] {
+            // Level with the others, and with one of them darker.
+            light.push([base, base + held, base]);
+            light.push([base * 0.5, base + held, base]);
+        }
+    }
+    let picture = scene_light(&light);
+    let size = (picture.width, picture.height);
+    let behind = plain(size, [0; 3]);
+    for removal in [0, 25] {
+        for spill in [0, 100] {
+            let settings = [
+                ("screen_removal_percent", removal),
+                ("screen_spill_percent", spill),
+            ];
+            let key = screen_key(1, SCREEN, &settings);
+            let params = params_for(
+                std::slice::from_ref(&key),
+                TransitionRenderParams::default(),
+            );
+            for pixel in picture.pixels.as_chunks::<4>().0 {
+                let rgb: Rgb = std::array::from_fn(|c| pixel[c].to_f32());
+                let (own, kept) = screen_key_twin::screen_key(&params, rgb);
+                let bright = rgb.into_iter().fold(1.0, f32::max);
+                for c in 0..3 {
+                    assert!(
+                        own[c] <= bright && own[c] >= rgb[c].min(0.0),
+                        "{rgb:?} gave {own:?} at {kept}"
+                    );
+                }
+            }
+            for (fade_mix, fade_white) in [(0.0, 0.0), (0.5, 0.0), (0.5, 1.0)] {
+                let effects = std::slice::from_ref(&key);
+                let mut layers = layers(&behind, &picture, effects);
+                layers[1].transition.fade_mix = fade_mix;
+                layers[1].transition.fade_white = fade_white;
+                let gpu = compositor.render_working(size, &layers).expect("the GPU");
+                let twin = twin::render_working(size, &layers, None).expect("the reference");
+                for (index, (a, e)) in gpu.pixels.iter().zip(&twin.pixels).enumerate() {
+                    let [r, g, b] = light[index / 4];
+                    let bright = 1.0_f32.max(r).max(g).max(b);
+                    let label = format!("{:?} removal {removal} spill {spill}", [r, g, b]);
+                    assert!(*a <= bright * 1.001, "{label}: {a}");
+                    // Half floats this far past white step by 32.
+                    let near = 1e-3 * bright.max(1.0);
+                    assert!((a - e).abs() <= near, "{label}: {a} vs {e}");
+                }
+            }
+        }
+    }
+}
+
+/// A number that is none reaches the check at the end through a key, wherever
+/// it stands and however little of the pixel is kept.
+#[test]
+fn a_key_does_not_hide_a_bad_number() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let compositor = Compositor::new(gpu);
+    let key = screen_key(1, SCREEN, &[]);
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for channel in 0..3 {
+            for mut rgb in [[0.5, 0.9, 0.5], linear(SCREEN), [0.4, 0.3, 0.2]] {
+                rgb[channel] = bad;
+                let picture = scene_light(&[rgb]);
+                let behind = plain((1, 1), BACKGROUND);
+                for fade_mix in [0.0, 0.5] {
+                    let mut layers = layers(&behind, &picture, std::slice::from_ref(&key));
+                    layers[1].transition.fade_mix = fade_mix;
+                    let drawn = compositor.render_working((1, 1), &layers);
+                    assert!(drawn.is_err(), "{rgb:?} faded {fade_mix}");
+                }
+            }
+        }
+    }
 }
 
 /// Everything under the screen key's own controls leaves an old key's picture
@@ -628,6 +783,31 @@ fn the_picture_to_pick_from_shows_the_screen() {
         for (shown, wanted) in pixel.iter().zip(working(SCREEN)) {
             assert!((shown - wanted).abs() < 2e-3);
         }
+    }
+}
+
+/// A clip that is switched off is there to pick from as well, and white behind
+/// it tells where a clip smaller than the frame has no picture.
+#[test]
+fn the_picture_to_pick_from_knows_where_it_ends() {
+    let Some(mut r) = fixture_gpu_or_skip().map(FrameRenderer::legacy_fixture) else {
+        return;
+    };
+    let half = effect(8, "transform", &[("scale_percent", 50)]);
+    let effects = vec![screen_key(7, seen(SCREEN), &[]), half];
+    let mut screen = solid(2, SCREEN, BlendMode::Normal, effects);
+    screen.enabled = false;
+    let document = document(vec![solid(1, GREY, BlendMode::Normal, vec![]), screen]);
+    let shown = kinewright_core::unkeyed_picture(&document, kinewright_core::ClipId(2));
+    let shown = shown.expect("the clip");
+    let lit = kinewright_core::over_white(&shown).expect("white behind it");
+    let [black, white] = [shown, lit].map(|document| matched(&mut r, &document, 4, "unkeyed"));
+    let middle = ((H / 2 * W + W / 2) * 4) as usize;
+    for c in 0..3 {
+        assert!((black.pixels[middle + c] - working(SCREEN)[c]).abs() < 2e-3);
+        assert!((white.pixels[middle + c] - working(SCREEN)[c]).abs() < 2e-3);
+        assert!(black.pixels[c].abs() < 2e-3);
+        assert!((white.pixels[c] - 1.0).abs() < 2e-3);
     }
 }
 

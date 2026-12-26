@@ -1,12 +1,17 @@
 //! The CPU reference for a `chroma_key` that takes a lit screen out of the
-//! picture. Written from the description in `docs/MO5-MATTES-AND-KEYS.md`,
-//! not from the shader: it names channels where the shader rotates them.
+//! picture. It follows the steps and constants under "The formula" in
+//! `docs/MO5-MATTES-AND-KEYS.md`, and names channels where the shader rotates
+//! them. The shader follows the same steps, so this catches a shader that
+//! departs from them: a swapped channel, a wrong uniform, a lost clamp. It
+//! cannot catch a step or a constant that is wrong in the document itself. The
+//! made-up shot in `screen_key_fixtures.rs`, whose matte and colours are known
+//! without any formula, is what measures that.
 
 use super::LayerParams;
 use crate::color_pipeline::decode_bt709;
 
 /// The picture without the screen, and how much of it is there.
-pub(super) fn screen_key(p: &LayerParams, rgb: [f32; 3]) -> ([f32; 3], f32) {
+pub(crate) fn screen_key(p: &LayerParams, rgb: [f32; 3]) -> ([f32; 3], f32) {
     let screen = [p.key_red, p.key_green, p.key_blue].map(decode_bt709);
     // The channel the screen is lit in. Green wins a tie, then red.
     let main = [1, 0, 2]
@@ -25,7 +30,7 @@ pub(super) fn screen_key(p: &LayerParams, rgb: [f32; 3]) -> ([f32; 3], f32) {
     };
     let between = |(low, high): (f32, f32), at: f32| low + at * (high - low);
     let strength = screen[main] - between(others(screen), 0.5);
-    if strength <= 0.02 {
+    if strength <= 0.02 || rgb.iter().any(|v| !v.is_finite()) {
         return (rgb, 1.0);
     }
 
@@ -38,10 +43,17 @@ pub(super) fn screen_key(p: &LayerParams, rgb: [f32; 3]) -> ([f32; 3], f32) {
     let band = ((1.0 - p.key_screen_removal) * p.key_screen_softness).max(0.0001);
     let alpha = ((kept - p.key_screen_removal) / band).clamp(0.0, 1.0);
 
+    if alpha <= 0.0 {
+        return ([0.0; 3], 0.0);
+    }
+
     let mut clean = rgb;
     if light > 0.0 {
-        let share = alpha.max(kept).max(0.001);
-        clean = std::array::from_fn(|c| (rgb[c] - light * screen[c]) / share);
+        let bright = rgb.into_iter().fold(1.0, f32::max);
+        clean = std::array::from_fn(|c| {
+            let own = (rgb[c] - light * screen[c]) / alpha.max(kept);
+            own.max(rgb[c].min(0.0)).min(bright)
+        });
     }
 
     // Screen light that fell on what is left.

@@ -2061,6 +2061,7 @@ impl Compositor {
                 raster,
                 wgpu::Color::TRANSPARENT,
                 shot.steps,
+                false,
             );
         }
         // MO2 R12: no schedule is an all-Normal frame, drawn in order.
@@ -2069,12 +2070,23 @@ impl Compositor {
         } else {
             steps
         };
-        self.encode_raster(&mut encoder, &frame, &output, wgpu::Color::BLACK, steps);
+        // A coverage render draws the layer it shows last.
+        let alone = matte_debug.is_some();
+        self.encode_raster(
+            &mut encoder,
+            &frame,
+            &output,
+            wgpu::Color::BLACK,
+            steps,
+            alone,
+        );
         Ok((output, frame, encoder))
     }
 
     /// Clear `target` to `clear` and play `steps` into it, splitting the pass
-    /// at every snapshot.
+    /// at every snapshot. With `last_alone`, what the last snapshot holds is
+    /// only there to be read: the target is cleared again, so where the last
+    /// layer does not reach, nothing of the layers below it is left.
     fn encode_raster(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -2082,7 +2094,10 @@ impl Compositor {
         target: &wgpu::Texture,
         clear: wgpu::Color,
         steps: Vec<Step>,
+        last_alone: bool,
     ) {
+        let is_snapshot = |step: &Step| matches!(step, Step::Snapshot(_));
+        let mut snapshots = steps.iter().filter(|step| is_snapshot(step)).count();
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
         let mut load = wgpu::LoadOp::Clear(clear);
         let mut steps = steps.into_iter().peekable();
@@ -2133,6 +2148,10 @@ impl Compositor {
                 target.size(),
             );
             self.accumulator_copies.fetch_add(1, Ordering::Relaxed);
+            snapshots -= 1;
+            if last_alone && snapshots == 0 {
+                load = wgpu::LoadOp::Clear(clear);
+            }
         }
     }
 
@@ -4770,7 +4789,7 @@ fn parameter_value(effect: &Effect, descriptor: &EffectParameterDescriptor) -> f
 
 #[cfg(test)]
 #[path = "screen_key_twin.rs"]
-mod screen_key_twin;
+pub(crate) mod screen_key_twin;
 #[cfg(test)]
 #[path = "mo2_twin.rs"]
 pub(crate) mod twin;
