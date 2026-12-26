@@ -39,6 +39,8 @@ struct Pass {
 @group(0) @binding(3) var below: texture_2d<f32>;
 // Set when a frame cannot hold a value, as in `compositor.wgsl`.
 @group(0) @binding(4) var<storage, read_write> validity: atomic<u32>;
+// The same picture before it cast a shadow.
+@group(0) @binding(5) var silhouette: texture_2d<f32>;
 
 @vertex
 fn vertex_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
@@ -219,6 +221,13 @@ fn shadow(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 fn dip(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let picture = textureLoad(below, vec2<i32>(position.xy), 0);
     let plain = textureLoad(source, vec2<i32>(position.xy), 0);
-    let finished = vec4<f32>(picture.rgb, max(plain.a, picture.a));
-    return stored(mix(finished, plain, job.strength));
+    let cover = textureLoad(silhouette, vec2<i32>(position.xy), 0).a;
+    var alpha = picture.a;
+    if plain.a > cover {
+        // Of the area the picture left clear, what fraction is still
+        // clear after its shadows? Apply it to the clear part of the mask.
+        let through = (1.0 - picture.a) / (1.0 - cover);
+        alpha = 1.0 - (1.0 - plain.a) * through;
+    }
+    return stored(mix(vec4<f32>(picture.rgb, alpha), plain, job.strength));
 }
