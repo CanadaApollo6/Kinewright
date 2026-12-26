@@ -519,29 +519,26 @@ impl SpeedLine {
         if frames < 1 || !(0..self.duration).contains(&at.0) {
             return false;
         }
-        let clamped = self.end.filter(|&end| {
-            at.0 == self.duration - 1 && source_position_up(&self.keys(), at.0) >= end
-        });
-        if clamped.is_some()
-            && at.0 > 0
-            && let Some(index) = self.stretch_at(at.0 - 1)
-        {
-            let start = self.knots[index].at;
-            let linear = self.stretches[index] == Stretch::Kept(KeyframeInterpolation::Linear);
-            if start < 0 && (linear || start >= -MAX_HIDDEN_FRAMES) {
-                let mut exact = self.clone();
-                exact.pin_incoming(index, at.0 - 1, start);
-                // The hold can add a point and drop a held endpoint.
-                if exact.hold_frame(at, frames, clamped)
-                    && exact.whole().curve.keyframes.len() <= TIME_REMAP_KEYS_MAX
-                {
-                    *self = exact;
-                    return true;
-                }
+        let clamped = self.clamped_end(at.0, self.duration);
+        if clamped.is_some() && at.0 > 0 {
+            // The hold can add a point and drop a held endpoint.
+            if let Some(mut exact) = self.with_hidden_prefix(at.0, 0)
+                && exact.hold_frame(at, frames, clamped)
+                && exact.whole().curve.keyframes.len() <= TIME_REMAP_KEYS_MAX
+            {
+                *self = exact;
+                return true;
             }
-            self.pin_incoming(index, at.0 - 1, 0);
+            if let Some(index) = self.stretch_at(at.0 - 1) {
+                self.pin_incoming(index, at.0 - 1, 0);
+            }
         }
         self.hold_frame(at, frames, clamped)
+    }
+
+    fn clamped_end(&self, at: i64, duration: i64) -> Option<i64> {
+        self.end
+            .filter(|&end| at == duration - 1 && source_position_up(&self.keys(), at) >= end)
     }
 
     fn hold_frame(&mut self, at: TimeCode, frames: i64, clamped: Option<i64>) -> bool {
@@ -574,29 +571,21 @@ impl SpeedLine {
         self.knots[index].place = end - 1;
     }
 
-    /// At the last cut the preceding stretch is hidden on the right
-    /// piece. Keep it available for a trim when it fits.
-    fn pin_last_cut(&mut self, at: i64, end: i64) {
-        if at > 0
-            && let Some(index) = self.stretch_at(at - 1)
-        {
-            let start = self.knots[index].at;
-            let linear = self.stretches[index] == Stretch::Kept(KeyframeInterpolation::Linear);
-            if linear || at - start <= MAX_HIDDEN_FRAMES {
-                let mut exact = self.clone();
-                exact.pin_incoming(index, at - 1, start);
-                if let Some(cut) = exact.add_point(TimeCode(at)) {
-                    exact.pin_last_picture(cut, end);
-                    if exact.whole().curve.keyframes.len() <= TIME_REMAP_KEYS_MAX {
-                        *self = exact;
-                        return;
-                    }
-                }
-            }
+    /// Keep the incoming stretch for a later trim. Only the finished
+    /// curve tells us whether these extra points fit.
+    fn with_hidden_prefix(&self, at: i64, first_visible: i64) -> Option<Self> {
+        if at <= 0 {
+            return None;
         }
-        if let Some(cut) = self.add_point(TimeCode(at)) {
-            self.pin_last_picture(cut, end);
+        let index = self.stretch_at(at - 1)?;
+        let start = self.knots[index].at;
+        let linear = self.stretches[index] == Stretch::Kept(KeyframeInterpolation::Linear);
+        if start >= first_visible || (!linear && first_visible - start > MAX_HIDDEN_FRAMES) {
+            return None;
         }
+        let mut exact = self.clone();
+        exact.pin_incoming(index, at - 1, start);
+        Some(exact)
     }
 
     /// Only the last frame may overshoot the source. Moving it back changes

@@ -3,8 +3,8 @@
 
 use super::{SpeedLine, fitted, rounded_up, without_held_ends};
 use crate::{
-    Clip, ClipContent, ClipId, Document, FrameSampling, Keyframe, MILLI_FRAMES, OpError, Operation,
-    REAL_TIME, TimeCode, TimeRemap, Track, TrackId,
+    AutomationCurve, Clip, ClipContent, ClipId, Document, FrameSampling, Keyframe, MILLI_FRAMES,
+    OpError, Operation, REAL_TIME, TIME_REMAP_KEYS_MAX, TimeCode, TimeRemap, Track, TrackId,
     time_remap::{range_at_one_speed, refused, source_position_up},
 };
 use std::{collections::BTreeMap, ops::Range};
@@ -314,6 +314,38 @@ impl SpeedLine {
     /// The clip used to start `later` frames before its leader. Its new span
     /// is relative to the leader's start. Only their overlap shares a speed.
     fn following(&self, leader: &Leader<'_>, later: i64, now: Range<i64>) -> TimeRemap {
+        let start = now.start;
+        let clamped = leader.now.clamped_end(start, leader.duration);
+        let join = |mut theirs: Self| {
+            if let Some(limit) = clamped
+                && let Some(cut) = theirs.add_point(TimeCode(start))
+            {
+                theirs.pin_last_picture(cut, limit);
+            }
+            self.joined_curve(leader, later, start, theirs)
+        };
+        // The right piece can keep the pictures before the cut only if
+        // its own tail still fits after the held endpoints drop out.
+        let curve = clamped
+            .and_then(|_| leader.now.with_hidden_prefix(start, start))
+            .map(join)
+            .filter(|curve| curve.keyframes.len() <= TIME_REMAP_KEYS_MAX)
+            .unwrap_or_else(|| join(leader.now.clone()));
+        let remap = TimeRemap {
+            curve,
+            duration: TimeCode(now.end - start),
+            sampling: self.sampling,
+        };
+        fitted(remap, self.end)
+    }
+
+    fn joined_curve(
+        &self,
+        leader: &Leader<'_>,
+        later: i64,
+        start: i64,
+        mut theirs: Self,
+    ) -> AutomationCurve {
         let lasted = leader.was.duration;
         let (starts_early, ends_late) = (later > 0, self.duration + -later > lasted);
         // The first moment both play, where they are in step.
@@ -329,15 +361,6 @@ impl SpeedLine {
             here.saturating_add(rounded_up(moved, by))
         };
         let end = leader.duration;
-        let mut theirs = leader.now.clone();
-        // Only the last frame can overshoot. If the piece starts there,
-        // pin that cut on its own copy so earlier pieces keep the curve.
-        if now.start == end - 1
-            && let Some(limit) = theirs.end
-            && source_position_up(&theirs.keys(), now.start) >= limit
-        {
-            theirs.pin_last_cut(now.start, limit);
-        }
         let mut ours = self.clone();
         let mut keys = Vec::new();
         if starts_early {
@@ -365,7 +388,7 @@ impl SpeedLine {
             tail.extend(
                 own.filter(|key| key.at.0 >= later + lasted)
                     .map(|key| Keyframe {
-                        at: TimeCode(key.at.0 + leader.grown() - now.start - later),
+                        at: TimeCode(key.at.0 + leader.grown() - start - later),
                         ..key
                     }),
             );
@@ -375,18 +398,13 @@ impl SpeedLine {
             theirs
                 .filter(|key| (!starts_early || key.at.0 >= 0) && key.at.0 < until)
                 .map(|key| Keyframe {
-                    at: TimeCode(key.at.0.saturating_sub(now.start)),
+                    at: TimeCode(key.at.0.saturating_sub(start)),
                     value: mapped(key.value),
                     ..key
                 }),
         );
         keys.append(&mut tail);
-        let remap = TimeRemap {
-            curve: without_held_ends(keys),
-            duration: TimeCode(now.end - now.start),
-            sampling: self.sampling,
-        };
-        fitted(remap, self.end)
+        without_held_ends(keys)
     }
 }
 
