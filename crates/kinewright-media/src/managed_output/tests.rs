@@ -73,6 +73,31 @@ fn default_black_white_and_highlight_recovery() {
 }
 
 #[test]
+fn neutral_sdr_white_does_not_report_gamut_or_luma_loss() {
+    let mut settings = hdr();
+    let white = image(2, &[[4.0; 3]; 4]);
+    for peak in [75, 100, 105, 203] {
+        settings.outputs.insert(
+            SdrFromHdr,
+            OutputTarget {
+                target_peak_nits: Some(peak),
+                ..OutputTarget::new(SdrFromHdr)
+            },
+        );
+        let (frame, light) = render_delivery(&white, &settings, SdrFromHdr).unwrap();
+        assert!(
+            frame
+                .rgba64le
+                .chunks_exact(8)
+                .all(|pixel| codes(pixel) == [65_280; 4])
+        );
+        assert_eq!(light.gamut_compressed_pixels, 0, "{peak} nits");
+        assert_eq!(light.y_clamped_pixels, 0, "{peak} nits");
+        near(light.max_rgb_nits, f64::from(peak), 0.0001);
+    }
+}
+
+#[test]
 fn measured_light_after_rendering_counts_every_pixel_and_skips_padding() {
     let settings = hdr();
     let red = working([203., 0., 0.]);

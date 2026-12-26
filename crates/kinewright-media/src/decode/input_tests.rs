@@ -606,12 +606,17 @@ fn input_adapters_use_display_nits_and_resolved_ceiling() {
             .working([code; 3], &mut InputCounts::default())
             .unwrap();
         assert!((wide[0] - 0.633_062_1).abs() < 0.0001);
-        management.preview.target_peak_nits = Some(80);
-        let expected = reference::eetf_to_target(203., 10_000., 80.).unwrap().value / 80.;
-        let custom = adapter(&management)
-            .working([code; 3], &mut InputCounts::default())
-            .unwrap();
-        assert!((f64::from(custom[0]) - expected).abs() < 0.0001);
+        for peak in [80, 100, 1_000] {
+            management.preview.target_peak_nits = Some(peak);
+            let custom = adapter(&management)
+                .working([code; 3], &mut InputCounts::default())
+                .unwrap();
+            assert_eq!(
+                custom.map(f32::to_bits),
+                wide.map(f32::to_bits),
+                "the monitor target must not change the source's 100-nit SDR mapping"
+            );
+        }
     }
 }
 
