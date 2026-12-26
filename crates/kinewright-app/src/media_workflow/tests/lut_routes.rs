@@ -128,6 +128,35 @@ fn sdr_drop_without_selection_registers_709_immediately() {
 }
 
 #[test]
+fn immediate_undo_does_not_stall_the_next_look_import() {
+    let dir = TempDirectory::new("lut-immediate-undo");
+    let (mut app, ctx) = import_app(&dir, false);
+    drop_files(&mut app, &ctx, &[cube(&dir, "first.cube")]);
+    assert_eq!(finish(&mut app).lut_assets.len(), 1);
+    assert!(app.lut_import_reservation.is_some());
+    let reply = app.focused().core.request(Command::Undo).unwrap();
+    assert!(matches!(reply, Event::DocumentChanged { .. }));
+    app.poll_background(&ctx);
+    assert!(app.focused().document.lut_assets.is_empty());
+    assert!(app.lut_import_reservation.is_none());
+    drop_files(&mut app, &ctx, &[cube(&dir, "second.cube")]);
+    poll_until(&mut app, &ctx, |app| {
+        app.focused().document.lut_assets.len() == 1
+    });
+    assert_eq!(
+        app.focused()
+            .core
+            .export_history()
+            .unwrap()
+            .history()
+            .undo
+            .len(),
+        1
+    );
+    in1_shutdown(&mut app);
+}
+
+#[test]
 fn a_stale_hdr_choice_cannot_import_into_a_new_context() {
     let dir = TempDirectory::new("hdr-lut-cancel");
     let (mut app, ctx) = import_app(&dir, true);
