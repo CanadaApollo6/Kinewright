@@ -269,3 +269,27 @@ fn recording_clock_places_detected_silence_and_beats_and_reloads_the_same_result
         );
     }
 }
+
+#[test]
+fn recording_energy_refuses_a_replacement_after_hashing() {
+    use crate::test_support::{TempDirectory, wav_f32};
+    crate::initialize_ffmpeg().unwrap();
+    let data = TempDirectory::new("energy-replacement");
+    let path = data.path("measured.wav");
+    std::fs::write(&path, wav_f32(&[0.; 1_600], 16_000, 1)).unwrap();
+    let content = ContentHashes::default().get(&path).unwrap();
+    let replacement = data.path("different.wav");
+    std::fs::write(&replacement, wav_f32(&[0.25; 1_600], 16_000, 1)).unwrap();
+    std::fs::rename(replacement, &path).unwrap();
+    assert!(
+        decode_energy_windows(
+            &path,
+            &content,
+            Rational::new(25, 1).unwrap(),
+            TimeCode(3),
+            20,
+            &ExportCancellation::default(),
+        )
+        .is_err()
+    );
+}
