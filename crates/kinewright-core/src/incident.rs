@@ -4565,6 +4565,7 @@ mod tests {
                 resolution: Some((320, 180)),
                 source_fingerprint: MediaSourceFingerprint::default(),
                 color_description: probed.clone(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             }],
             ..Document::default()

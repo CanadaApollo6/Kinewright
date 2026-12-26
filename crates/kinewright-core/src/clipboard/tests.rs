@@ -41,6 +41,7 @@ fn asset(id: u64, fps: u32) -> MediaAsset {
         resolution: Some((1920, 1080)),
         source_fingerprint: MediaSourceFingerprint::unknown(),
         color_description: ColorDescription::default(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     }
 }
@@ -1100,6 +1101,7 @@ fn with_things() -> Document {
         size: 33,
         byte_len: 100,
         domain_min_millionths: [0; 3],
+        authored_space: Default::default(),
         domain_max_millionths: [1_000_000; 3],
         source: LutAssetSource::Builtin {
             name: "look".to_owned(),

@@ -242,6 +242,7 @@ impl LutAssetImport {
             size: self.size,
             byte_len: self.byte_len,
             domain_min_millionths: self.domain_min_millionths,
+            authored_space: Default::default(),
             domain_max_millionths: self.domain_max_millionths,
             source: LutAssetSource::Imported {
                 source_path: self.source_path,

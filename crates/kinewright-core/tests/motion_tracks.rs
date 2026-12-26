@@ -611,6 +611,7 @@ fn overwriting_a_source_with_identical_footage_does_not_rebind_its_recycled_id()
         source_fingerprint: MediaSourceFingerprint::default(),
         remote_locator: None,
         color_description: ColorDescription::default(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     });
     let overwrite = Operation::ThreePointEdit {

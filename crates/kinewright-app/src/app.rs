@@ -6947,6 +6947,7 @@ mod tests {
                 resolution: Some((1920, 1080)),
                 source_fingerprint: MediaSourceFingerprint::default(),
                 color_description: kinewright_core::ColorDescription::default(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             }],
             tracks: vec![super::Track {
@@ -15227,6 +15228,7 @@ mod in2b_tests {
             resolution: Some((1_920, 1_080)),
             source_fingerprint: MediaSourceFingerprint::unknown(),
             color_description: ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: Some(ColorDescription::default()),
         });
         let doc_empty = Document::default();
@@ -15373,6 +15375,7 @@ mod in2b_tests {
             resolution: Some((1_920, 1_080)),
             source_fingerprint: MediaSourceFingerprint::unknown(),
             color_description: ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         });
         // No harness yet: half 1 is route mechanics, and without a harness
@@ -16303,6 +16306,7 @@ mod in2b_tests {
             resolution: Some((1_920, 1_080)),
             source_fingerprint: MediaSourceFingerprint::unknown(),
             color_description: ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         });
         fs::write(
@@ -17362,6 +17366,7 @@ mod in2b_tests {
             size: 33,
             byte_len: 1_000,
             domain_min_millionths: [0, 0, 0],
+            authored_space: Default::default(),
             domain_max_millionths: [1_000_000, 1_000_000, 1_000_000],
             source: LutAssetSource::Imported {
                 source_path: temp.path("unreadable.cube").to_string_lossy().into_owned(),
@@ -17379,6 +17384,7 @@ mod in2b_tests {
             resolution: Some((1_920, 1_080)),
             source_fingerprint: MediaSourceFingerprint::unknown(),
             color_description: ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         });
         fs::write(
@@ -19004,6 +19010,7 @@ pub(crate) fn ja_c9_manual_producer_gate_witness() {
         resolution: None,
         source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
         color_description: kinewright_core::ColorDescription::default(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     };
     app.projects[0]
@@ -19059,6 +19066,7 @@ pub(crate) fn ja_s2h_legacy_activation_witness() {
         resolution: Some((1920, 1080)),
         source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
         color_description: kinewright_core::ColorDescription::default(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     };
     let document = Document {

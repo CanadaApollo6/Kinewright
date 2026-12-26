@@ -296,6 +296,7 @@ fn short_reused_lut_ids_floor_save_and_reopen_both_contents() {
             kind: LutAssetKind::Cube3d,
             size: 2,
             domain_min_millionths: [0; 3],
+            authored_space: Default::default(),
             domain_max_millionths: [1_000_000; 3],
             source: LutAssetSource::Imported {
                 source_path: "missing.cube".into(),

@@ -297,8 +297,12 @@ impl ColorSourceError {
             Self::UnknownWhitePoint | Self::UnsupportedWhitePoint(_) => {
                 "d65, or an explicit D65 assumption for BT.709 or BT.2020"
             }
-            Self::UnknownBitDepth | Self::UnsupportedBitDepth(_) => "integer depth 8..=16 for SDR or 10..=16 for HDR",
-            Self::UnsupportedCombination { .. } => "rec709_video, srgb_full, pq_rec2020 or hlg_rec2020",
+            Self::UnknownBitDepth | Self::UnsupportedBitDepth(_) => {
+                "integer depth 8..=16 for SDR or 10..=16 for HDR"
+            }
+            Self::UnsupportedCombination { .. } => {
+                "rec709_video, srgb_full, pq_rec2020 or hlg_rec2020"
+            }
         }
     }
 
@@ -628,7 +632,11 @@ pub fn classify_source_with_assumption(
         return Ok(match description.transfer {
             ColorTransfer::Smpte2084 => ColorSourceProfile::PqRec2020,
             ColorTransfer::AribStdB67 => ColorSourceProfile::HlgRec2020,
-            _ => return Err(ColorSourceError::UnsupportedTransfer(description.transfer.clone())),
+            _ => {
+                return Err(ColorSourceError::UnsupportedTransfer(
+                    description.transfer.clone(),
+                ));
+            }
         });
     }
 
@@ -666,7 +674,10 @@ fn validate_source_fields(
     assumption: Option<ColorSourceProfileAssumption>,
 ) -> Result<(), ColorSourceError> {
     let hdr = description.primaries == ColorPrimaries::Bt2020
-        && matches!(description.transfer, ColorTransfer::Smpte2084 | ColorTransfer::AribStdB67);
+        && matches!(
+            description.transfer,
+            ColorTransfer::Smpte2084 | ColorTransfer::AribStdB67
+        );
     match &description.primaries {
         ColorPrimaries::Bt2020 if hdr => {}
         ColorPrimaries::Unknown => return Err(ColorSourceError::UnknownPrimaries),
@@ -714,22 +725,53 @@ fn validate_source_fields(
 
 /// A supported source with unspecified white may use D65 without editing the probe.
 #[must_use]
-pub fn normative_d65_assumption(description: &ColorDescription) -> Option<ColorSourceProfileAssumption> {
+pub fn normative_d65_assumption(
+    description: &ColorDescription,
+) -> Option<ColorSourceProfileAssumption> {
     let assumption = Some(ColorSourceProfileAssumption::D65);
-    assumption.filter(|_| description.white_point == ColorWhitePoint::Unknown
-        && classify_source_with_assumption(description, assumption).is_ok())
+    assumption.filter(|_| {
+        description.white_point == ColorWhitePoint::Unknown
+            && classify_source_with_assumption(description, assumption).is_ok()
+    })
 }
 
 /// The project colour descriptions.
 ///
 /// The working, monitoring and delivery stages are explicit in every saved context.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ColorContext {
     pub pipeline_state: ColorPipelineState,
     pub working: ColorDescription,
     pub monitoring: ColorDescription,
     pub delivery: ColorDescription,
+    #[serde(default, skip_serializing_if = "crate::ColorManagement::is_default")]
+    pub management: crate::ColorManagement,
+}
+
+impl<'de> Deserialize<'de> for ColorContext {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct ColorContextWire {
+            pipeline_state: ColorPipelineState,
+            working: ColorDescription,
+            monitoring: ColorDescription,
+            delivery: ColorDescription,
+            #[serde(default)]
+            management: crate::ColorManagement,
+        }
+        let wire = ColorContextWire::deserialize(deserializer)?;
+        let context = Self {
+            pipeline_state: wire.pipeline_state,
+            working: wire.working,
+            monitoring: wire.monitoring,
+            delivery: wire.delivery,
+            management: wire.management,
+        };
+        context.validate_management().map_err(D::Error::custom)?;
+        Ok(context)
+    }
 }
 
 impl Default for ColorContext {
@@ -749,6 +791,7 @@ impl ColorContext {
     pub fn sdr_rec709() -> Self {
         Self {
             pipeline_state: ColorPipelineState::ManagedSdrV1,
+            management: crate::ColorManagement::default(),
             working: ColorDescription::application_default_with(
                 ColorMatrix::Rgb,
                 ColorRange::Full,
@@ -806,7 +849,7 @@ impl ColorContext {
     }
 }
 
-fn color_description_matches_managed(
+pub(crate) fn color_description_matches_managed(
     actual: &ColorDescription,
     expected: &ColorDescription,
 ) -> bool {

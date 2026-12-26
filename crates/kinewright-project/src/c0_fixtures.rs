@@ -136,6 +136,7 @@ fn build(
         size: 2,
         byte_len: lut_ref.byte_length,
         domain_min_millionths: [0; 3],
+        authored_space: Default::default(),
         domain_max_millionths: [1_000_000; 3],
         source: LutAssetSource::Imported {
             source_path: format!("unavailable-{label}.cube"),

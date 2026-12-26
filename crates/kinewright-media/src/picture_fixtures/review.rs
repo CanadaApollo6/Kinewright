@@ -28,6 +28,7 @@ fn card(resolution: (u32, u32)) -> MediaAsset {
         resolution: Some(resolution),
         source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
         color_description: kinewright_core::ColorDescription::default(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     }
 }

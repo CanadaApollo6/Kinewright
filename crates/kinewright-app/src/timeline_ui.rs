@@ -5467,6 +5467,7 @@ mod tests {
             resolution: Some((1_920, 1_080)),
             source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let clip = |id, track_start| Clip {
@@ -5796,6 +5797,7 @@ mod tests {
             resolution: Some((1_920, 1_080)),
             source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         });
         document.tracks.push(Track {
@@ -7646,6 +7648,7 @@ mod tests {
             resolution: None,
             source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let tone = MediaAsset {
@@ -7659,6 +7662,7 @@ mod tests {
             resolution: None,
             source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let clip = |id: u64, at: i64, source_start: i64, source_end: i64| Clip {
@@ -7963,6 +7967,7 @@ mod tests {
             resolution: None,
             source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let tone = MediaAsset {

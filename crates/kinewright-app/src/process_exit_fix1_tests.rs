@@ -728,6 +728,7 @@ fn runtime_followup_export_preflight_cannot_slip_past_close_or_quit() {
                 resolution: Some((1920, 1080)),
                 source_fingerprint: MediaSourceFingerprint::unknown(),
                 color_description: ColorContext::sdr_rec709().delivery,
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             });
             enqueue_queue.enqueue(

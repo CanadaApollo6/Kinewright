@@ -1569,6 +1569,7 @@ mod tests {
                 resolution: Some((1920, 1080)),
                 source_fingerprint: MediaSourceFingerprint::default(),
                 color_description: ColorDescription::default(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             }],
             ..Document::default()
@@ -1677,6 +1678,7 @@ mod tests {
                 resolution: Some((1920, 1080)),
                 source_fingerprint: MediaSourceFingerprint::default(),
                 color_description: ColorDescription::default(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             }],
             fps: Rational::new(24, 1).expect("valid fps"),
@@ -2283,6 +2285,7 @@ mod tests {
                 resolution: Some((1920, 1080)),
                 source_fingerprint: MediaSourceFingerprint::default(),
                 color_description: ColorDescription::default(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             }],
             fps,

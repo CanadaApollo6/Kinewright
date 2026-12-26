@@ -29,6 +29,7 @@ pub mod cc7_scenarios;
 mod cc8_kernel;
 mod clipboard;
 mod color;
+mod color_management;
 mod color_qc;
 mod composite;
 mod creator;
@@ -37,6 +38,7 @@ pub mod dialogue;
 mod editorial;
 mod effect;
 mod enabled_runs;
+mod hdr_metadata;
 mod import_record;
 mod incident;
 mod journal;
@@ -143,6 +145,10 @@ pub use color::{
     ColorSourceProfile, ColorSourceProfileAssumption, ColorTransfer, ColorWhitePoint,
     classify_source, classify_source_with_assumption, normative_d65_assumption,
 };
+pub use color_management::{
+    ColorManagement, DeliveryLane, Insertion, IntentId, IntentParams, OutputTarget, ResolvedSource,
+    SourceInterpretation, VersionedIntent, WorkingReference, WorkingSpace,
+};
 pub use color_qc::{
     BT709_CB_DENOMINATOR, BT709_CR_DENOMINATOR, BT709_KB, BT709_KR, COLOR_QC_ENGINE,
     ChannelRangeExcursion, ColorGamutReport, ColorNodeQcContribution, ColorQcCheck, ColorQcError,
@@ -228,6 +234,7 @@ pub use effect::{
     managed_color_node_count, matte_capable, matte_parameter_names, matte_parameters,
     matte_window_parameter_names, matte_window_parameters, scale_to_frame_fit,
 };
+pub use hdr_metadata::{HdrMetadataKind, HdrMetadataRecord, HdrMetadataScope};
 pub use import_record::{
     DOCUMENT_MAX_IMPORT_RECORDS, Fidelity, IMPORT_RECORD_MAX_BYTES,
     IMPORT_RECORD_MAX_ESTIMATED_RANGES, IMPORT_RECORD_MAX_ROWS, ImportRecord, InterchangeFormat,

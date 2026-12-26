@@ -658,6 +658,7 @@ fn a_place_where_media_belongs_is_never_taken() {
         resolution: None,
         source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
         color_description: kinewright_core::ColorDescription::default(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     };
     let mut clip = plain();

@@ -46,6 +46,7 @@ fn baseline() -> Document {
             resolution: None,
             source_fingerprint: MediaSourceFingerprint::default(),
             color_description: ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         }],
         ..Document::default()

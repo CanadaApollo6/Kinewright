@@ -998,6 +998,23 @@ impl ApplyOp for Operation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum OpError {
+    #[error("invalid colour setting {field}={observed}, expected {allowed}")]
+    InvalidColorManagement {
+        field: &'static str,
+        observed: String,
+        allowed: &'static str,
+        asset: Option<AssetId>,
+    },
+    #[error(
+        "clip {clip}, effect {effect}: {node} cannot run in {space:?}, supported in {supported:?}"
+    )]
+    UnsupportedColorNodeDomain {
+        clip: ClipId,
+        effect: EffectId,
+        node: &'static str,
+        space: crate::WorkingSpace,
+        supported: crate::WorkingSpace,
+    },
     #[error("invalid motion track: {0}")]
     InvalidMotionTrack(&'static str),
     #[error("motion track {0} does not exist")]
@@ -6208,12 +6225,20 @@ pub(crate) fn validate_document(doc: &Document) -> Result<(), OpError> {
         validate_color_description(color_description)?;
     }
 
+    doc.color_context.validate_management()?;
+    let management = &doc.color_context.management;
     let mut asset_ids = HashSet::new();
     for asset in &doc.media_pool {
         if !asset_ids.insert(asset.id) {
             return Err(OpError::DuplicateAsset(asset.id));
         }
         validate_asset(asset)?;
+        if matches!(
+            management.sources.get(&asset.id),
+            Some(crate::SourceInterpretation::Explicit { .. })
+        ) {
+            management.resolve_source(asset)?;
+        }
         if asset.remote_locator.is_some()
             && (!asset.path.as_os_str().is_empty()
                 || !asset.source_fingerprint.is_unknown()
@@ -6226,6 +6251,15 @@ pub(crate) fn validate_document(doc: &Document) -> Result<(), OpError> {
                 "a preserved remote locator requires an estimated asset, empty playback path and unknown fingerprint",
             ));
         }
+    }
+
+    if let Some(&asset) = management.sources.keys().find(|id| !asset_ids.contains(id)) {
+        return Err(OpError::InvalidColorManagement {
+            field: "sources",
+            observed: asset.to_string(),
+            allowed: "an asset in the media pool",
+            asset: Some(asset),
+        });
     }
 
     let mut lut_asset_ids = HashSet::new();
@@ -7156,7 +7190,9 @@ impl OpError {
             | Self::LinkIdExhausted { .. }
             | Self::LutAssetIdExhausted { .. }
             | Self::TimeOverflow { .. } => IncidentFamily::Internal,
-            Self::ZeroConfidenceColorOverride { .. }
+            Self::InvalidColorManagement { .. }
+            | Self::UnsupportedColorNodeDomain { .. }
+            | Self::ZeroConfidenceColorOverride { .. }
             | Self::InvalidColorOverrideProvenance { .. }
             | Self::AssumedFromNotSuppliable { .. } => IncidentFamily::ColorPolicy,
             // IN1b §3.1 rule 4: six of the seven `TimeMappingError` variants
@@ -7448,7 +7484,7 @@ mod tests {
     /// another fails here instead of cancelling out against another move
     /// (review-2 S4, review-1 N2). It is transcribed from
     /// `docs/IN1B-ERROR-MIGRATION.md`'s Appendix A, not from the accessor.
-    const APPENDIX_A: [(&str, &str); 200] = [
+    const APPENDIX_A: [(&str, &str); 202] = [
         ("InvalidMotionTrack", "Malformed"),
         ("MissingMotionTrack", "Missing"),
         ("MotionTrackInUse", "Structure"),
@@ -7609,6 +7645,8 @@ mod tests {
         ("LutAssetIdExhausted", "Internal"),
         ("TimeOverflow", "Internal"),
         ("TimeMapping", "Internal"),
+        ("InvalidColorManagement", "ColorPolicy"),
+        ("UnsupportedColorNodeDomain", "ColorPolicy"),
         ("ZeroConfidenceColorOverride", "ColorPolicy"),
         ("InvalidColorOverrideProvenance", "ColorPolicy"),
         ("AssumedFromNotSuppliable", "ColorPolicy"),
@@ -7774,10 +7812,10 @@ mod tests {
             .collect();
         assert_eq!(
             declared.len(),
-            200,
-            "Appendix A names 200 distinct variants"
+            202,
+            "Appendix A names 202 distinct variants"
         );
-        assert_eq!(implemented.len(), 200, "the accessor names 200 variants");
+        assert_eq!(implemented.len(), 202, "the accessor names 202 variants");
         for (variant, family) in &declared {
             assert_eq!(
                 implemented.get(variant),

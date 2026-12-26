@@ -819,6 +819,7 @@ impl CertifiedSource {
                 byte_len: Some(self.0.identity.source_length),
             },
             color_description: probe.color_description,
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         })
     }

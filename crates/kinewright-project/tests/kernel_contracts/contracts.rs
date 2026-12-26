@@ -36,6 +36,7 @@ fn asset(id: u64, fps: Rational, duration: i64) -> MediaAsset {
         resolution: Some((1_920, 1_080)),
         source_fingerprint: MediaSourceFingerprint::default(),
         color_description: ColorDescription::default(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     }
 }
@@ -745,6 +746,7 @@ fn contract_lut_asset() -> LutAsset {
         size: 17,
         byte_len: 133_650,
         domain_min_millionths: [-1_000_000, -1_000_000, -1_000_000],
+        authored_space: Default::default(),
         domain_max_millionths: [2_000_000, 2_000_000, 2_000_000],
         source: LutAssetSource::Builtin {
             name: "warm".to_owned(),
@@ -1333,7 +1335,7 @@ fn asset_colour_override_is_typed_atomic_and_undoable_data() {
 fn project_colour_context_reset_is_typed_journaled_undoable_and_redoable() {
     let fps = Rational::new(30, 1).unwrap();
     let mut initial = empty_timeline(fps);
-    initial.color_context.working.bit_depth = ColorBitDepth::Eight;
+    initial.color_context = ColorContext::hdr_rec2020();
     initial.color_context.monitoring.transfer = ColorTransfer::Bt1886;
     initial.validate().unwrap();
     let target = ColorContext::sdr_rec709();
@@ -1345,15 +1347,26 @@ fn project_colour_context_reset_is_typed_journaled_undoable_and_redoable() {
         .unwrap();
     let core = super::spawn_actor(initial.clone()).unwrap();
 
+    let Event::QueryResult(QueryResult::Snapshot { revision, .. }) =
+        core.request(Command::Query(Query::Snapshot)).unwrap()
+    else {
+        panic!("expected a snapshot");
+    };
+    let command = || Command::DoIfRevision {
+        expected: revision,
+        operation: operation.clone(),
+        token: None,
+    };
     let Event::DocumentChanged {
         doc: changed,
         journal_command: Some(JournalCommand::Do(actual)),
         ..
-    } = core.request(Command::Do(operation.clone())).unwrap()
+    } = core.request(command()).unwrap()
     else {
         panic!("colour context reset should be journaled");
     };
     assert_eq!(actual, operation);
+    assert!(matches!(core.request(command()).unwrap(), Event::RevisionConflict { .. }));
     assert_eq!(changed.color_context, target);
 
     let Event::DocumentChanged { doc: undone, .. } = core.request(Command::Undo).unwrap() else {
@@ -1636,6 +1649,7 @@ fn add_freeze_frame_validates_track_asset_frame_and_duration() {
             resolution: None,
             source_fingerprint: MediaSourceFingerprint::default(),
             color_description: ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         },
     ]);

@@ -2486,6 +2486,7 @@ mod tests {
             resolution: Some((1920, 1080)),
             source_fingerprint: MediaSourceFingerprint::unknown(),
             color_description: ColorContext::sdr_rec709().delivery,
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         }
     }
@@ -3719,6 +3720,7 @@ mod tests {
             size: 17,
             byte_len: kinewright_media::BuiltinLook::Warm.byte_len(),
             domain_min_millionths: [-1_000_000; 3],
+            authored_space: Default::default(),
             domain_max_millionths: [2_000_000; 3],
             source: kinewright_core::LutAssetSource::Imported {
                 source_path: "/looks/warm.cube".to_owned(),

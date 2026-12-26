@@ -22,6 +22,7 @@ fn asset(id: AssetId, name: &str, kind: MediaKind, frames: i64) -> MediaAsset {
         resolution: Some((1_280, 720)),
         source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
         color_description: kinewright_core::ColorDescription::default(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     }
 }

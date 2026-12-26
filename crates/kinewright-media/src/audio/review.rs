@@ -206,6 +206,7 @@ mod tests {
                 resolution: Some((64, 64)),
                 source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
                 color_description: kinewright_core::ColorDescription::default(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             }],
             ..Document::default()

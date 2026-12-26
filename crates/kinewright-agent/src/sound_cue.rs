@@ -219,6 +219,7 @@ mod tests {
                 resolution: None,
                 source_fingerprint: MediaSourceFingerprint::unknown(),
                 color_description: ColorDescription::unknown(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             }],
             ..Document::default()

@@ -36,6 +36,7 @@ pub(super) fn with_take(document: &mut Document) {
         resolution: Some((1920, 1080)),
         source_fingerprint: MediaSourceFingerprint::unknown(),
         color_description: ColorDescription::default(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     };
     (Operation::AddAsset { asset }).apply(document).unwrap();

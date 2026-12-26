@@ -2214,6 +2214,7 @@ mod tests {
                 provenance: ColorProvenance::UserOverride,
                 ..ColorContext::sdr_rec709().delivery
             },
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         Document {
@@ -2550,6 +2551,7 @@ mod tests {
                 resolution: Some((1920, 1080)),
                 source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
                 color_description: ColorDescription::default(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             }],
             fps: Rational::new(24, 1).expect("valid fps"),

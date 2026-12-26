@@ -1597,6 +1597,7 @@ mod tests {
             resolution: Some((1920, 1080)),
             source_fingerprint: crate::MediaSourceFingerprint::default(),
             color_description: ColorContext::sdr_rec709().delivery,
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         Document {
@@ -1890,6 +1891,7 @@ mod tests {
             resolution: Some((1920, 1080)),
             source_fingerprint: crate::MediaSourceFingerprint::default(),
             color_description: ColorContext::sdr_rec709().delivery,
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         });
 
@@ -2108,7 +2110,7 @@ mod tests {
         let mut document = fixture();
         document.media_pool[0].path =
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
-        document.color_context.working.bit_depth = crate::ColorBitDepth::Eight;
+        document.color_context = crate::ColorContext::hdr_rec2020();
         document.color_context.monitoring.transfer = ColorTransfer::Bt1886;
 
         let report = delivery_conformance(
@@ -2150,6 +2152,7 @@ mod tests {
             resolution: Some((1920, 1080)),
             source_fingerprint: crate::MediaSourceFingerprint::default(),
             color_description: crate::ColorDescription::unknown(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         });
         document.media_pool[0].color_description = crate::ColorDescription::unknown();
@@ -2189,6 +2192,7 @@ mod tests {
             resolution: Some((1920, 1080)),
             source_fingerprint: crate::MediaSourceFingerprint::default(),
             color_description: crate::ColorDescription::unknown(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         });
         document.tracks.push(Track {

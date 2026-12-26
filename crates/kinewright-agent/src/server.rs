@@ -7099,6 +7099,7 @@ mod tests {
             resolution: Some((320, 180)),
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let document = Document {
@@ -7274,6 +7275,7 @@ mod tests {
             resolution: Some((320, 180)),
             source_fingerprint,
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         }
     }
@@ -7362,6 +7364,7 @@ mod tests {
             resolution: Some((1_920, 1_080)),
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let music = MediaAsset {
@@ -7375,6 +7378,7 @@ mod tests {
             resolution: Some((1_920, 1_080)),
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let document = Document {
@@ -7441,6 +7445,7 @@ mod tests {
             resolution: Some((1_920, 1_080)),
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let music = MediaAsset {
@@ -7454,6 +7459,7 @@ mod tests {
             resolution: None,
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let media_clip = |id, asset, track_start| Clip {
@@ -7522,6 +7528,7 @@ mod tests {
             resolution: None,
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let document = Document {
@@ -9534,6 +9541,7 @@ mod tests {
             size: 17,
             byte_len: 1_024,
             domain_min_millionths: [0; 3],
+            authored_space: Default::default(),
             domain_max_millionths: [1_000_000; 3],
             source: kinewright_core::LutAssetSource::Builtin {
                 name: "neutral".to_owned(),
@@ -12161,6 +12169,7 @@ mod tests {
             resolution: Some((TRACKED_SHOT_WIDTH, TRACKED_SHOT_HEIGHT)),
             source_fingerprint: MediaSourceFingerprint::default(),
             color_description: ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let document = Document {
@@ -13336,6 +13345,7 @@ mod tests {
             resolution: None,
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let room_tone = MediaAsset {
@@ -13349,6 +13359,7 @@ mod tests {
             resolution: None,
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let clip = |id: u64, at: i64| Clip {
@@ -14542,6 +14553,7 @@ mod tests {
             resolution: None,
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         });
         document.media_pool.push(MediaAsset {
@@ -14555,6 +14567,7 @@ mod tests {
             resolution: Some((320, 180)),
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         });
         let core = Core::for_test(document).unwrap();
@@ -15701,7 +15714,7 @@ mod tests {
         }
 
         let mut incompatible_document = proof_document.clone();
-        incompatible_document.color_context.working.transfer = ColorTransfer::Bt709;
+        incompatible_document.color_context = kinewright_core::ColorContext::hdr_rec2020();
         let incompatible = KinewrightMcp::new(
             Core::for_test(incompatible_document).unwrap(),
             Arc::new(NoopMedia::default()),
@@ -17808,6 +17821,7 @@ mod tests {
                 resolution: Some((320, 180)),
                 source_fingerprint: MediaSourceFingerprint::default(),
                 color_description,
+                hdr_source_metadata: Vec::new(),
                 assumed_from: assumed.then(in1_untagged_webm_probe),
             }],
             ..Document::default()
@@ -18614,6 +18628,7 @@ mod tests {
                 resolution: None,
                 source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
                 color_description: kinewright_core::ColorDescription::default(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             },
         }))
@@ -19191,6 +19206,7 @@ mod tests {
                 resolution: None,
                 source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
                 color_description: kinewright_core::ColorDescription::default(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             },
         }))
@@ -19460,6 +19476,7 @@ mod tests {
             resolution: Some((320, 180)),
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let transcript = AssetTranscript {
@@ -19536,6 +19553,7 @@ mod tests {
             resolution: Some((320, 180)),
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let transcript = AssetTranscript {
@@ -19594,6 +19612,7 @@ mod tests {
             resolution: Some((320, 180)),
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let transcript = AssetTranscript {
@@ -19656,6 +19675,7 @@ mod tests {
             resolution: Some((320, 180)),
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let transcript = AssetTranscript {
@@ -20532,6 +20552,7 @@ mod tests {
                 size: 2,
                 byte_len: 64,
                 domain_min_millionths: [0; 3],
+                authored_space: Default::default(),
                 domain_max_millionths: [1_000_000; 3],
                 source: kinewright_core::LutAssetSource::Imported {
                     source_path: "vendor.cube".to_owned(),
@@ -21936,6 +21957,7 @@ mod tests {
             resolution: Some((320, 180)),
             source_fingerprint: MediaSourceFingerprint::default(),
             color_description: ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let clip = |id: u64| Clip {
@@ -22807,6 +22829,7 @@ mod tests {
             resolution: Some((320, 180)),
             source_fingerprint: MediaSourceFingerprint::default(),
             color_description: ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         });
         document.tracks.push(Track {
@@ -23318,6 +23341,7 @@ mod tests {
                 resolution: Some((1920, 1080)),
                 source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
                 color_description: kinewright_core::ColorDescription::default(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             }],
             markers: Vec::new(),

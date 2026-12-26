@@ -1059,6 +1059,7 @@ mod tests {
             resolution: Some((1920, 1080)),
             source_fingerprint: crate::MediaSourceFingerprint::default(),
             color_description: crate::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let document = Document {
@@ -1148,6 +1149,7 @@ mod tests {
             resolution: Some((1920, 1080)),
             source_fingerprint: crate::MediaSourceFingerprint::default(),
             color_description: crate::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let media_clip = |id| Clip {
@@ -1220,6 +1222,7 @@ mod tests {
             resolution: Some((1920, 1080)),
             source_fingerprint: crate::MediaSourceFingerprint::default(),
             color_description: crate::ColorDescription::unknown(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let document = Document {
@@ -1264,6 +1267,7 @@ mod tests {
                 confidence_basis_points: 10_000,
                 provenance: ColorProvenance::StreamMetadata,
             },
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let document = Document {
@@ -1298,6 +1302,7 @@ mod tests {
             resolution: Some((1920, 1080)),
             source_fingerprint: crate::MediaSourceFingerprint::default(),
             color_description,
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let document = Document {

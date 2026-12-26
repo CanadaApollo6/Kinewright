@@ -4391,6 +4391,7 @@ mod tests {
             resolution: Some((320, 180)),
             source_fingerprint: fingerprint,
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         }
     }
@@ -4427,6 +4428,7 @@ mod tests {
             byte_len: text.len() as u64,
             domain_min_millionths,
             domain_max_millionths,
+            authored_space: Default::default(),
             source: LutAssetSource::Imported {
                 source_path: format!("/fixtures/green-{green}.cube"),
             },
@@ -4638,6 +4640,7 @@ mod tests {
             byte_len: 0,
             domain_min_millionths,
             domain_max_millionths,
+            authored_space: Default::default(),
             source: LutAssetSource::Builtin {
                 name: look.name().to_owned(),
             },

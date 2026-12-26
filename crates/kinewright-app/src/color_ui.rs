@@ -268,6 +268,7 @@ mod tests {
             resolution: (kind != MediaKind::Audio).then_some((1_920, 1_080)),
             source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
             color_description,
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         }
     }

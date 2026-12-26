@@ -5357,6 +5357,7 @@ mod tests {
             resolution: Some((1_920, 1_080)),
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let exclusions = [SourceRangeExclusion {
@@ -7726,6 +7727,7 @@ mod tests {
                 resolution: Some((CC7_SOURCE_WIDTH, CC7_SOURCE_HEIGHT)),
                 source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
                 color_description: kinewright_core::ColorContext::sdr_rec709().delivery,
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             })
             .collect::<Vec<_>>();
@@ -8515,6 +8517,7 @@ mod tests {
                 resolution: Some((AU6_SOURCE_WIDTH, AU6_SOURCE_HEIGHT)),
                 source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
                 color_description: kinewright_core::ColorContext::sdr_rec709().delivery,
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             })
             .collect();

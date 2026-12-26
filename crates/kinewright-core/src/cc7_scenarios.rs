@@ -1833,6 +1833,7 @@ pub fn cc7_log_lut_asset(sha256: &str, byte_len: u64, source_path: &str) -> LutA
         size: CC7_LOG_CUBE_SIZE,
         byte_len,
         domain_min_millionths: [0, 0, 0],
+        authored_space: Default::default(),
         domain_max_millionths: [1_000_000, 1_000_000, 1_000_000],
         source: LutAssetSource::Imported {
             source_path: source_path.to_owned(),

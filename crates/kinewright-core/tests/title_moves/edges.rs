@@ -238,6 +238,7 @@ fn add_a_shot_and_another_track(document: &mut Document) {
         source_fingerprint: MediaSourceFingerprint::default(),
         remote_locator: None,
         color_description: ColorDescription::default(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     });
     let track = Track {

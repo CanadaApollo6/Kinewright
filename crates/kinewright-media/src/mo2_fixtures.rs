@@ -1134,6 +1134,7 @@ fn r22_audio_ramp_is_type_independent() {
             resolution: Some((W, H)),
             source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         }],
         ..Document::default()

@@ -2213,6 +2213,7 @@ mod tests {
             resolution: Some((2, 1)),
             source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
             color_description: managed_color(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let first = asset(1);

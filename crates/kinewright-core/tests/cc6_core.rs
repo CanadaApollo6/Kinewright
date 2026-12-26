@@ -1502,6 +1502,7 @@ fn fixture_asset() -> MediaAsset {
         resolution: Some((1_920, 1_080)),
         source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
         color_description: ColorContext::sdr_rec709().delivery,
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     }
 }

@@ -197,6 +197,7 @@ pub(crate) fn probe_path_observed(
         resolution,
         source_fingerprint,
         color_description,
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     })
 }

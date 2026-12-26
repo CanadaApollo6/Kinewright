@@ -1242,6 +1242,7 @@ fn rereview_projection_enabled_curve_on(context: GpuContext) {
         resolution: Some((W, H)),
         source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
         color_description: kinewright_core::ColorDescription::default(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     });
     doc.tracks[2].clips[0].content = ClipContent::Media;

@@ -613,6 +613,7 @@ impl ProjectStore {
                 byte_len: Some(length),
             },
             color_description: effective_color.unwrap_or(probe.color_description),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let video = probe

@@ -65,6 +65,7 @@ fn managed_document() -> Document {
         resolution: Some((1_920, 1_080)),
         source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
         color_description: supported_source_description(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     };
     Document {
@@ -117,6 +118,7 @@ fn imported_asset(id: u64) -> LutAsset {
         size: 33,
         byte_len: 1_174_896,
         domain_min_millionths: [0, 0, 0],
+        authored_space: Default::default(),
         domain_max_millionths: [1_000_000, 1_000_000, 1_000_000],
         source: LutAssetSource::Imported {
             source_path: format!("/looks/look{id}.cube"),

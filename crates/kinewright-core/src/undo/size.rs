@@ -222,6 +222,7 @@ pub(super) fn reservation(
     let copied_encoded = copied_encoded.saturating_add(fan_encoded);
     let growth = match operation {
         O::SetMotionTrack { .. }
+        | O::SetColorContext { .. }
         | O::SetEffectParam { .. }
         | O::SetEffectKeyframes { .. }
         | O::SetClipEnabledCurve { .. }
@@ -296,7 +297,6 @@ pub(super) fn reservation(
         | O::SetSolidColor { .. }
         | O::SetShapeKind { .. }
         | O::SetAssetColorDescription { .. }
-        | O::SetColorContext { .. }
         | O::SetPanLaw { .. } => DocumentBound {
             encoded: encoded
                 .saturating_mul(4)

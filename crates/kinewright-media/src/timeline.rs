@@ -889,6 +889,7 @@ mod tests {
                     resolution: Some((320, 180)),
                     source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
                     color_description: kinewright_core::ColorDescription::default(),
+                    hdr_source_metadata: Vec::new(),
                     assumed_from: None,
                 },
                 MediaAsset {
@@ -902,6 +903,7 @@ mod tests {
                     resolution: Some((320, 180)),
                     source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
                     color_description: kinewright_core::ColorDescription::default(),
+                    hdr_source_metadata: Vec::new(),
                     assumed_from: None,
                 },
             ],
@@ -1337,6 +1339,7 @@ mod tests {
                 resolution: None,
                 source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
                 color_description: kinewright_core::ColorDescription::default(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             },
             MediaAsset {
@@ -1350,6 +1353,7 @@ mod tests {
                 resolution: Some((320, 180)),
                 source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
                 color_description: kinewright_core::ColorDescription::default(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             },
         ]);

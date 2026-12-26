@@ -5466,6 +5466,7 @@ mod tests {
             resolution: Some((1920, 1080)),
             source_fingerprint: MediaSourceFingerprint::default(),
             color_description: description(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         Document {
@@ -5584,6 +5585,7 @@ mod tests {
             resolution: Some((1920, 1080)),
             source_fingerprint: MediaSourceFingerprint::default(),
             color_description: ColorDescription::unknown(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         });
         document.media_pool[0].color_description = ColorDescription::unknown();
@@ -6900,6 +6902,7 @@ mod tests {
             size: 33,
             byte_len: 1_174_896,
             domain_min_millionths: [0, 0, 0],
+            authored_space: Default::default(),
             domain_max_millionths: [1_000_000, 1_000_000, 1_000_000],
             source: LutAssetSource::Imported {
                 source_path: "/looks/k2383.cube".to_owned(),
@@ -7979,6 +7982,7 @@ mod tests {
             size: 17,
             byte_len: 1_024,
             domain_min_millionths: [0; 3],
+            authored_space: Default::default(),
             domain_max_millionths: [1_000_000; 3],
             source: LutAssetSource::Builtin {
                 name: "neutral".to_owned(),
