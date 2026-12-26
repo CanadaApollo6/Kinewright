@@ -752,3 +752,31 @@ fn a_blurred_rectangle_wider_than_a_texture_still_fills_the_frame() {
     }
     assert_r27(&px(&image, 512, 200), &linear(GREY), "above the rectangle");
 }
+
+#[test]
+fn a_blur_reads_past_the_top_of_the_frame_before_the_shape_moves() {
+    let Some(mut r) = renderer() else {
+        return;
+    };
+    let mut pixel = |shift, y| {
+        // The rectangle reaches two pixels above the frame before it moves.
+        let rectangle = look(&[
+            (SHAPE_WIDTH, 5_000),
+            (SHAPE_HEIGHT, 10_455),
+            (SHAPE_OUTLINE_WIDTH, 0),
+        ]);
+        let effects = vec![
+            effect(2, "transform", &[("y_basis_points", shift)]),
+            effect(3, "gaussian_blur", &[("radius_basis_points", 600)]),
+        ];
+        let card = shape(2, ShapeKind::Rectangle, rectangle, effects);
+        let image = working(&mut r, &document(vec![plate(), card]), 4);
+        px(&image, 80, y)[0]
+    };
+    let still = pixel(0, 0);
+    let moved = pixel(1_250, 11);
+    // The first row is 2.5 pixels inside the edge at sigma 2.64.
+    let fill = (moved - linear(GREY)[0]) / (linear(ORANGE)[0] - linear(GREY)[0]);
+    assert!((0.80..0.86).contains(&fill), "top row fill {fill}");
+    assert!((still - moved).abs() <= ONE_STEP, "{still} vs {moved}");
+}

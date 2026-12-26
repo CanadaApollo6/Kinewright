@@ -14,7 +14,7 @@
 //! enough, so a large one costs no more than a small one.
 use std::{num::NonZeroU64, sync::OnceLock};
 
-use kinewright_core::{Blur, Glow, PictureEffect, Shadow};
+use kinewright_core::{Blur, Glow, PictureEffect, Shadow, ShapeKind};
 use wgpu::util::DeviceExt as _;
 
 use super::{
@@ -672,8 +672,13 @@ impl Stages<'_, '_, '_> {
         effects: &PictureEffects,
     ) -> Result<LastDraw, MediaError> {
         let bare = whole.undipped();
+        // Generated shapes can extend past all four edges of their picture.
+        let generated = layer
+            .frame
+            .shape()
+            .map(|kind| (kind, self.halo_margins(None, effects)));
         let picture = (effects.blur.as_ref())
-            .map(|blur| self.blurred_picture(layer, &bare, blur))
+            .map(|blur| self.blurred_picture(layer, &bare, blur, generated))
             .transpose()?;
         let dips = whole.fade_mix > 0.0;
         if !effects.has_halo() && !dips {
@@ -685,13 +690,14 @@ impl Stages<'_, '_, '_> {
             coverage_on: 0.0,
             ..params
         };
-        // A picture whose edges fade out is larger by its margins.
-        // A generated shape can extend beyond its unit quad on any side.
-        let outline = picture
-            .as_ref()
-            .map(|(picture, params)| picture.expanded(params))
-            .or_else(|| layer.frame.shape().is_none().then_some(bare));
-        let margins = self.halo_margins(outline.as_ref(), effects);
+        let margins = if let Some((_, margins)) = generated {
+            margins
+        } else {
+            let outline = picture
+                .as_ref()
+                .map_or(bare, |(picture, params)| picture.expanded(params));
+            self.halo_margins(Some(&outline), effects)
+        };
         let canvas = self.canvas(Place::Shape, self.raster, margins);
         self.frame_matte(&canvas);
         if let Some((picture, params)) = picture {
@@ -784,32 +790,32 @@ impl Stages<'_, '_, '_> {
         layer: &CompositorLayer<'_, F>,
         whole: &LayerParams,
         blur: &Blur,
+        generated: Option<(ShapeKind, [u32; 4])>,
     ) -> Result<(Canvas, LayerParams), MediaError> {
-        let source = if layer.frame.shape().is_some() {
-            self.raster
+        let (source, overhang) = if let Some((kind, halo)) = generated {
+            let extra = crate::shape::overhang(kind, layer.effects, whole, self.raster, halo);
+            (self.raster, extra)
         } else {
-            (layer.frame.width(), layer.frame.height())
+            ((layer.frame.width(), layer.frame.height()), [None; 2])
         };
         let shape = if whole.reframe_aspect > 0.0 {
             f64::from(whole.reframe_aspect)
         } else {
             ratio(source)
         };
-        let size = self.picture_size(source, whole, blur, shape);
-        let mut margins = [0; 4];
-        if blur.fades {
-            let [across, down] = deviations(blur, size, shape).map(reach);
-            let (x, y) = (self.margin(across, size.0), self.margin(down, size.1));
-            margins = [x, x, y, y];
-        }
-        let canvas = self.canvas(Place::Picture, size, margins);
+        let size = self.picture_size(source, whole, blur, shape, overhang);
+        let reach = deviations(blur, size, shape).map(reach);
+        let [x, y] = [0, 1].map(|axis| {
+            if let Some(extra) = overhang[axis].or(blur.fades.then_some(0.0)) {
+                let length = [size.0, size.1][axis];
+                self.margin(extra * f64::from(length) + reach[axis], length)
+            } else {
+                0
+            }
+        });
+        let canvas = self.canvas(Place::Picture, size, [x, x, y, y]);
         self.draw_source(layer, &canvas, &whole.picture_only(blur.fades), false)?;
-        let part = canvas.part([
-            whole.crop_left,
-            whole.crop_right,
-            whole.crop_top,
-            whole.crop_bottom,
-        ]);
+        let part = canvas.part(whole.crop_insets());
         self.blur(&canvas, blur, shape, part);
         Ok((canvas, whole.placed(blur.fades)))
     }
@@ -823,6 +829,7 @@ impl Stages<'_, '_, '_> {
         whole: &LayerParams,
         blur: &Blur,
         shape: f64,
+        overhang: [Option<f64>; 2],
     ) -> (u32, u32) {
         let scale = whole.picture_scale(self.raster);
         // Converting a parent's rotation to GPU floats can turn a unit
@@ -837,12 +844,13 @@ impl Stages<'_, '_, '_> {
             4
         };
         let limit = self.largest_side();
-        // An edge that fades and can be seen needs room outside the picture,
-        // which is worth more than the last bit of a size this large.
+        // Fit the picture and its visible margins together. Clamping only
+        // the margins would cut a large shape short.
         let room = blur.fades && !whole.sits_still();
-        let reaches = deviations(blur, (1, 1), shape).map(|share| 1.0 + 8.0 * share);
-        let side = |frame: u32, source: u32, reaches: f64| {
-            let most = if room {
+        let deviations = deviations(blur, (1, 1), shape);
+        let side = |frame: u32, source: u32, axis: usize| {
+            let reaches = 1.0 + 2.0 * overhang[axis].unwrap_or_default() + 8.0 * deviations[axis];
+            let most = if room || (overhang[axis].is_some() && reaches > 1.0) {
                 (f64::from(limit - 2 * MARGIN_STEP - 4) / reaches) as u32
             } else {
                 limit
@@ -853,10 +861,7 @@ impl Stages<'_, '_, '_> {
                 .min(most.max(1))
         };
         let (width, height) = self.raster;
-        (
-            side(width, source.0, reaches[0]),
-            side(height, source.1, reaches[1]),
-        )
+        (side(width, source.0, 0), side(height, source.1, 1))
     }
 
     fn largest_side(&self) -> u32 {

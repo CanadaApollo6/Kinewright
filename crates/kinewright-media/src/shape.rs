@@ -140,6 +140,33 @@ fn share(basis_points: i64) -> f64 {
 /// two rows, each with its shift. Any turn, stretch or slant will do.
 struct Inverse([[f64; 3]; 2]);
 
+/// On each axis where the shape exceeds the picture, the fraction beyond
+/// the edge visible in the frame or its halo. A blur can sample past that.
+pub(crate) fn overhang(
+    kind: ShapeKind,
+    effects: &[Effect],
+    layer: &LayerParams,
+    frame: (u32, u32),
+    halo: [u32; 4],
+) -> [Option<f64>; 2] {
+    let drawn = ShapeLook::of(effects).size_in(kind, frame);
+    let size = [frame.0, frame.1].map(f64::from);
+    let [left, right, top, bottom] = halo.map(f64::from);
+    let rows = Inverse::of(layer, size);
+    let mut far = [0.0_f64; 2];
+    for x in [-left, size[0] + right] {
+        for y in [-top, size[1] + bottom] {
+            for (extent, [a, b, shift]) in far.iter_mut().zip(rows.0) {
+                *extent = extent.max((a * x + b * y + shift).abs());
+            }
+        }
+    }
+    [0, 1].map(|axis| {
+        (drawn[axis] > size[axis])
+            .then(|| (far[axis].min(drawn[axis] * 0.5) / size[axis] - 0.5).max(0.0))
+    })
+}
+
 impl Inverse {
     /// This undoes the vertex stage's transform.
     fn of(layer: &LayerParams, [width, height]: [f64; 2]) -> Self {
