@@ -178,6 +178,8 @@ impl GeneratedMedia {
                 "bt2020nc",
                 "-color_range",
                 "tv",
+                "-x264-params",
+                "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
             ],
             "mp4",
         )
