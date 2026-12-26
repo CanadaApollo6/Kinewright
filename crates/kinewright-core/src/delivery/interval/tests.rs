@@ -315,3 +315,19 @@ fn a_long_ramp_only_reaches_the_insert_on_its_last_frame() {
         eprintln!("long ramp from {start}: {} clock probes", PROBES.get());
     }
 }
+
+#[test]
+fn empty_speed_curve_on_an_empty_visible_shot_returns_a_document_error() {
+    let mut doc = Document {
+        duration: TimeCode(2),
+        ..Document::default()
+    };
+    nest(&mut doc, [(0, 0), (1, 1)].into_iter());
+    let clip = &mut doc.tracks[0].clips[0];
+    clip.time_remap.as_mut().unwrap().curve.keyframes.clear();
+    let target = clip.id;
+    assert!(matches!(
+        job(&doc).delivery_visual_assets(&doc, TimeCode::ZERO..doc.duration),
+        Err(MediaError::InvalidDocument(error)) if matches!(*error, OpError::InvalidTimeRemap { clip, .. } if clip == target)
+    ));
+}
