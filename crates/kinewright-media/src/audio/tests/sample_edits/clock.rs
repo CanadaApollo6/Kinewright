@@ -804,3 +804,122 @@ fn interleaved_picture_keeps_every_pair_through_the_final_edit() {
     drop(counting);
     check_pcm(&delivered(&doc), &dry);
 }
+
+fn large_pictures(audio: &str, timestamps: &str, order: [&str; 2]) -> GeneratedMedia {
+    crate::initialize_ffmpeg().unwrap();
+    GeneratedMedia::ffmpeg(
+        "large-interleaved-picture",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=1152x640:r=120:d=0.2",
+            "-f",
+            "lavfi",
+            "-i",
+            audio,
+            "-map",
+            order[0],
+            "-map",
+            order[1],
+            "-c:v",
+            "rawvideo",
+            "-bsf:v",
+            timestamps,
+            "-c:a",
+            "pcm_s16le",
+        ],
+        "mkv",
+    )
+}
+
+#[test]
+fn large_interleaved_pictures_keep_the_cold_cut_playing() {
+    use packet_index::tests::{Point, hooked, named};
+    for order in [["0:v", "1:a"], ["1:a", "0:v"]] {
+        let file = large_pictures(
+            "aevalsrc=(n+1)/32768|-(9600-n)/32768:s=48000:n=4800:d=0.2",
+            "setts=ts=TS",
+            order,
+        );
+        let name = named(file.path(), None).for_edits();
+        assert!(matches!(INDEXES.find(&name), Found::Missing));
+        let counting = INDEXES.claim(&name).unwrap();
+        let mut doc = fixture(file.path(), false);
+        put_recording(&mut doc, 0, 0..9600, 9600);
+        let dry = (0_i16..9600)
+            .flat_map(|n| [f32::from(n + 1) / 32768., f32::from(n - 9600) / 32768.])
+            .collect::<Vec<_>>();
+        let mut cut = doc.clone();
+        edit(&mut cut, 1, AudioEdit::Trim { source: 0..1 });
+        let cancel = kinewright_core::AgentCancel::default();
+        let stop = cancel.clone();
+        let mut reads = 0;
+        let cancelled = hooked(
+            move |point| {
+                if point == Point::Packet {
+                    reads += 1;
+                    if reads == 12 {
+                        stop.cancel();
+                    }
+                }
+            },
+            || cancel.scope(|| live_chunk(&cut, 0)),
+        );
+        assert_eq!(cancelled, Err(MediaError::Cancelled));
+        check_pcm(&live_chunk(&cut, 0).unwrap(), &dry[..2]);
+        let first = live_chunk(&doc, 0).unwrap();
+        check_pcm(&first, &dry[..2 * MIX_CHUNK_SAMPLE_FRAMES]);
+        hooked(
+            |point| assert_ne!(point, Point::Wait),
+            || check_pcm(&playback(&doc, 0, 48_000), &dry),
+        );
+        drop(counting);
+        check_pcm(&delivered(&doc), &dry);
+    }
+}
+
+#[test]
+fn stalled_picture_and_video_tails_bound_the_cold_read() {
+    use packet_index::tests::{Point, hooked, named};
+    for (audio, timestamps, frames, max_reads) in [
+        (
+            "aevalsrc=0.25|-0.25:s=48000:n=4800:d=0.1",
+            r"setts=ts=min(TS\,1)",
+            4800,
+            10,
+        ),
+        (
+            "aevalsrc=0.25|-0.25:s=48000:n=960:d=0.02",
+            "setts=ts=TS",
+            960,
+            10,
+        ),
+        (
+            "aevalsrc=0.25|-0.25:s=48000:n=9600:d=0.2",
+            "setts=ts=TS",
+            9600,
+            18,
+        ),
+    ] {
+        let file = large_pictures(audio, timestamps, ["0:v", "1:a"]);
+        let name = named(file.path(), None).for_edits();
+        let _counting = INDEXES.claim(&name).unwrap();
+        let mut doc = fixture(file.path(), false);
+        put_recording(&mut doc, 0, 0..1, frames);
+        let mut reads = 0;
+        let first = hooked(
+            move |point| {
+                if point == Point::Packet {
+                    reads += 1;
+                    assert!(
+                        reads <= max_reads,
+                        "scanned too many large pictures for {audio}"
+                    );
+                }
+            },
+            || live_chunk(&doc, 0),
+        );
+        assert_eq!(first, Err(positioned::uncertain()));
+    }
+}
