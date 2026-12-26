@@ -4039,7 +4039,7 @@ struct AudioMixSource {
 }
 
 impl AudioMixSource {
-    fn open(&mut self) -> Result<(), MediaError> {
+    fn open(&mut self, wanted: usize) -> Result<(), MediaError> {
         if self.opened {
             return Ok(());
         }
@@ -4052,7 +4052,10 @@ impl AudioMixSource {
         }
         let _access = crate::locator::enter_retained(self.legacy_media.as_ref())?;
         let (path, options, feed) = match &mut self.feed {
-            SoundFeed::Shot { mixer, .. } => return mixer.preroll(),
+            SoundFeed::Shot { mixer, .. } => {
+                self.pending = mixer.start_shot(wanted)?;
+                return Ok(());
+            }
             SoundFeed::Media {
                 path,
                 certified,
@@ -4149,7 +4152,7 @@ impl AudioMixSource {
         if let SoundFeed::Media { cancel, .. } = &self.feed {
             check_cancel(cancel.as_ref())?;
         }
-        self.open()?;
+        self.open(destination.len())?;
         let mut destination_index = 0;
         while destination_index < destination.len() {
             while self.pending_index < self.pending.len() && destination_index < destination.len() {
@@ -4187,6 +4190,9 @@ impl AudioMixSource {
         match &mut self.feed {
             SoundFeed::Media { decoder, .. } => *decoder = None,
             SoundFeed::Shot { mixer, .. } => {
+                if let Some(edge) = &mut mixer.edge {
+                    edge.replay = None;
+                }
                 mixer.sources.iter_mut().for_each(Self::retire);
             }
         }
@@ -4647,6 +4653,7 @@ impl AudioMixer {
             setup,
             EditClock::default(),
         )?;
+        mixer.link_cuts();
         mixer.preroll()?;
         Ok(mixer)
     }
@@ -4660,14 +4667,16 @@ impl AudioMixer {
         samples: std::ops::Range<u64>,
         setup: MixerSetup<'_>,
     ) -> Result<Self, MediaError> {
-        Self::nested(
+        let mut mixer = Self::nested(
             timeline,
             segment.track.kind,
             composite,
             samples,
             setup,
             EditClock::default(),
-        )
+        )?;
+        mixer.link_cuts();
+        Ok(mixer)
     }
 
     fn nested(
@@ -4873,6 +4882,9 @@ impl AudioMixer {
         };
         if segments.len() != self.sources.len() {
             return false;
+        }
+        if let Some(edge) = &mut self.edge {
+            edge.discard_output();
         }
         let mut rebuilt = Vec::with_capacity(segments.len());
         for (
