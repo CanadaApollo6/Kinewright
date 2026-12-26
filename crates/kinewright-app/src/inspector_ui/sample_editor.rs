@@ -1,6 +1,7 @@
 //! The Inspector edits one recording even when its linked picture is selected.
 mod controls;
 mod spectrum;
+mod voice;
 mod waveform;
 
 use std::sync::{Arc, Weak};
@@ -30,6 +31,10 @@ use waveform::Waveform;
 pub(crate) struct SampleEditor {
     view: Option<View>,
     measured: Option<Measurement>,
+    #[cfg(test)]
+    pub(super) voice_model: Option<std::path::PathBuf>,
+    #[cfg(test)]
+    pub(super) voice_render: Option<voice::Render>,
 }
 
 #[derive(Clone)]
@@ -57,6 +62,7 @@ struct View {
     drawn: u64,
     state: State,
     spectrum: spectrum::Section,
+    voice: voice::Section,
     error: Option<String>,
     dispatch: Dispatch,
 }
@@ -68,6 +74,7 @@ enum Dispatch {
         recheck_studio: bool,
     },
     Sent(CommandToken),
+    Take(Vec<Operation>),
 }
 
 enum State {
@@ -196,6 +203,7 @@ impl View {
             spectrum: previous
                 .map(|view| view.spectrum.reopen())
                 .unwrap_or_default(),
+            voice: previous.map(|view| view.voice.reopen()).unwrap_or_default(),
             error: None,
             dispatch: Dispatch::Idle,
         }
@@ -212,6 +220,7 @@ impl SampleEditor {
             return;
         };
         let Dispatch::Sent(sent) = view.dispatch else {
+            view.observe_take(reply);
             return;
         };
         let (token, error) = match reply {
@@ -463,6 +472,7 @@ impl KinewrightApp {
                 if view.review_generation != generation {
                     view.review_generation = generation;
                     view.spectrum.discard_read();
+                    view.voice.discard();
                     if matches!(view.dispatch, Dispatch::Checking { .. }) {
                         view.dispatch = Dispatch::Idle;
                     }
@@ -574,6 +584,9 @@ impl KinewrightApp {
             }
             Err(e) => view.error = Some(e),
             _ => self.poll_sample_edit(ui, &mut view, asset, unavailable, refreshing),
+        }
+        if let Some(audio) = clip.sample_audio() {
+            view.voice_controls(self, ui, asset, audio, unavailable, refreshing);
         }
         view.show_status(ui, reason.as_ref(), refreshing);
         if clip.sample_audio().is_some() {
