@@ -1132,7 +1132,7 @@ impl KinewrightApp {
             ports.exporter,
             &project_path,
             &incidents,
-            ports.dialogue,
+            ports.session,
             local_execution,
             exports,
             &mut self.retirement,
@@ -1743,7 +1743,7 @@ impl KinewrightApp {
             &ports.exporter,
             &project_path,
             &incidents,
-            ports.dialogue,
+            ports.session,
             local_execution,
             self.projects[project_index].exports.clone(),
         );

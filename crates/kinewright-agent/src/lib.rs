@@ -115,6 +115,7 @@ pub use branch::{
     BranchApplyOutcome, BranchComparison, BranchError, TimelineBranch, apply_rebased_to_live,
     apply_to_live,
 };
+pub use color_scopes::plan_measured_shot_match;
 pub use copilot::{COPILOT_SANDBOX_NOTICE, CopilotDriver, copilot_models};
 pub use cursor::{CURSOR_SANDBOX_NOTICE, CursorAcpDriver, cursor_models};
 pub use drivers::{CODEX_SANDBOX_NOTICE, ClaudeCodeDriver, CodexDriver};

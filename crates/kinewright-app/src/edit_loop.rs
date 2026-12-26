@@ -186,7 +186,7 @@ impl EditLoop {
                 self.grant.clone(),
                 self.inputs.clone(),
             )
-            .dialogue
+            .session
             .ok_or("No preview renderer is available.")?;
         let (tx, rx) = crossbeam_channel::bounded(1);
         let cancel = AgentCancel::default();
