@@ -1876,8 +1876,8 @@ pub(super) fn resolve_layer_transform_at(effects: &[Effect], frame: TimeCode) ->
 }
 
 /// Equal products of stacked percentages can round differently.
-fn same_placement_value(a: f64, b: f64) -> bool {
-    (a - b).abs() <= 8.0 * f64::EPSILON * a.abs().max(b.abs()).max(1.0)
+fn same_placement_value(a: f64, b: f64, roundoff: f64) -> bool {
+    (a - b).abs() <= roundoff * a.abs().max(b.abs())
 }
 
 /// Reduce the compositor's placement to CC5's single scale and centre offset.
@@ -1885,6 +1885,7 @@ fn same_placement_value(a: f64, b: f64) -> bool {
 fn window_transform_at(
     effects: &[Effect],
     frame: TimeCode,
+    roundoff: f64,
 ) -> Result<LayerTransform, LayerTransformUnsupported> {
     let mut axis = [1.0_f64; 2];
     let mut rotation = 0_i64;
@@ -1913,12 +1914,12 @@ fn window_transform_at(
             recovery: "Set the layer rotation to zero over the tracked range.",
         });
     }
-    if !same_placement_value(axis[0], axis[1]) {
+    if !same_placement_value(axis[0], axis[1], roundoff) {
         return Err(LayerTransformUnsupported {
-            field: if !same_placement_value(axis[0], 1.0) {
-                "scale_x_percent"
-            } else {
+            field: if same_placement_value(axis[0], 1.0, roundoff) {
                 "scale_y_percent"
+            } else {
+                "scale_x_percent"
             },
             observed: serde_json::json!({
                 "at_frame": frame.0,
@@ -1949,9 +1950,17 @@ pub(super) fn resolve_static_layer_transform(
     effects: &[Effect],
     sample_frames: &[TimeCode],
 ) -> Result<LayerTransform, LayerTransformUnsupported> {
+    // Each transform multiplies master, fine and axis percentages. Allow
+    // for rounding on both sides, relative to the scales being compared.
+    #[allow(clippy::cast_precision_loss)]
+    let count = effects
+        .iter()
+        .filter(|effect| effect.name == "transform")
+        .count() as f64;
+    let roundoff = 8.0 * f64::EPSILON * count.max(1.0);
     let mut resolved: Option<LayerTransform> = None;
     for frame in sample_frames {
-        let transform = window_transform_at(effects, *frame)?;
+        let transform = window_transform_at(effects, *frame, roundoff)?;
         match resolved {
             None => resolved = Some(transform),
             Some(first) => {
@@ -1960,7 +1969,11 @@ pub(super) fn resolve_static_layer_transform(
                     ("offset_x", first.offset_x, transform.offset_x),
                     ("offset_y", first.offset_y, transform.offset_y),
                 ] {
-                    if !same_placement_value(first_value, value) {
+                    // Offset cancellation leaves roundoff near the origin.
+                    // Unlike scale, offsets are measured in frame units.
+                    let same = same_placement_value(first_value, value, roundoff)
+                        || (field != "scale" && (first_value - value).abs() <= roundoff);
+                    if !same {
                         return Err(LayerTransformUnsupported {
                             field,
                             observed: serde_json::json!({
@@ -2167,10 +2180,18 @@ pub(super) fn matte_track_centre_basis_points(pixel: u32, extent: u32) -> i64 {
 /// layer scale.
 pub(super) fn matte_track_box_percent(half_extent_basis_points: i64, scale: f64) -> i64 {
     #[allow(clippy::cast_precision_loss)]
-    let half = half_extent_basis_points as f64 / 10_000.0;
+    let percent = half_extent_basis_points as f64 * scale / 50.0;
+    // Rounding a product of percentages can miss an exact half step.
+    let half = percent.floor() + 0.5;
+    let snapped = if same_placement_value(percent, half, 8.0 * f64::EPSILON) {
+        half
+    } else {
+        percent
+    };
     #[allow(clippy::cast_possible_truncation)]
-    let percent = (2.0 * half * scale * 100.0).round() as i64;
-    percent
+    {
+        snapped.round() as i64
+    }
 }
 
 /// CC5 §5.2's tracker pixel as a *fraction of the composited extent*.

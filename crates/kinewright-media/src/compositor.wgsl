@@ -1095,6 +1095,7 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     // How far the picture is there. Light that covers nothing, as a glow around
     // a layer, is there as far as it is bright, and `light` is its part.
     let lit = (word & 512u) != 0u;
+    let by_screen = params.key_threshold >= 0.0 && params.key_method > 0.5;
     var there = sampled.a;
     var linear_rgb = vec3<f32>(
         decode_bt709(sampled.r),
@@ -1108,6 +1109,12 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
         linear_rgb = vec3<f32>(0.0);
         if lit {
             there = presence(sampled);
+            // A clear halo can contain only negative RGB after a grade.
+            // Preserve it for Normal and for any grade before a screen key.
+            // Other keyed blends measure the resulting light below.
+            if there == 0.0 && (by_screen || mode == 0u || mode == 8u) {
+                there = presence(vec4<f32>(-sampled.rgb, 0.0));
+            }
         }
         if there > 0.0 && !non_finite(sampled.rgb) {
             linear_rgb = clamp(
@@ -1197,7 +1204,6 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     // keeps its established behaviour.
     // How much of the picture a lit screen leaves.  A fade covers what lies
     // below with the picture, not with the hole the screen leaves in it.
-    let by_screen = params.key_threshold >= 0.0 && params.key_method > 0.5;
     var present = 1.0;
     if by_screen {
         let keyed = screen_key(output_linear);
@@ -1265,9 +1271,10 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
         output_linear = mix(output_linear, dip, params.fade_mix);
         alpha = present;
     }
-    if by_screen && light > 0.0 && !non_finite(output_linear) {
-        // Grade and dip can both change the strength of a halo. Blend
-        // the remaining light as the finished picture pass would.
+    // Normal blends the signed premultiplied colour directly. Other modes
+    // use the brightness after grading and fading, even where a highlight
+    // has only just become brighter than the surface underneath it.
+    if by_screen && lit && mode != 0u && mode != 8u && !non_finite(output_linear) {
         let cover = present * (1.0 - light);
         let colour = output_linear * present;
         let strength = presence(vec4<f32>(colour, cover));
