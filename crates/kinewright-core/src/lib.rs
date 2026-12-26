@@ -326,7 +326,9 @@ pub use scopes::{
 pub use sound_match::{
     LONGEST_SOUND_MATCH_HOURS, SoundMatch, SoundOffset, sound_match_reference, sound_match_too_long,
 };
-pub use speed_line::{PointSide, REAL_TIME, RampRefusal, SPEED_POINT_MAX, SpeedLine, SpeedPoint};
+pub use speed_line::{
+    PointSide, REAL_TIME, RampRefusal, SPEED_POINT_MAX, SpeedLine, SpeedPoint, make_room,
+};
 pub use time::{
     FrameRounding, Rational, TimeCode, TimeMappingError,
     covering_source_range_for_project_duration, longest_coverable_project_tile, map_frames,

@@ -3385,6 +3385,15 @@ fn slip_clip(doc: &mut Document, clip_id: ClipId, new_source_in: TimeCode) -> Re
     if clip.content.is_span() {
         return Err(OpError::EditorialRequiresMedia(clip_id));
     }
+    // A curve's range can stop at the end of the source, so only the slipped
+    // curve tells what it needs.
+    if clip.time_remap.is_some() {
+        remap::slip(
+            &mut doc.tracks[track_index].clips[clip_index],
+            new_source_in,
+        )?;
+        return remap::refresh_source(doc, track_index, clip_index);
+    }
     let span = clip
         .source_range
         .end
@@ -3409,12 +3418,7 @@ fn slip_clip(doc: &mut Document, clip_id: ClipId, new_source_in: TimeCode) -> Re
         )?;
         validate_clip_range(doc, clip, &(new_source_in..new_source_out))?;
     }
-    remap::slip(
-        &mut doc.tracks[track_index].clips[clip_index],
-        new_source_in,
-    )?;
     doc.tracks[track_index].clips[clip_index].source_range = new_source_in..new_source_out;
-    remap::refresh_source(doc, track_index, clip_index)?;
     let new_duration = doc.clip_duration(&doc.tracks[track_index].clips[clip_index])?;
     if new_duration != duration {
         refit_motion(

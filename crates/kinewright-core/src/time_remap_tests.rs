@@ -54,6 +54,21 @@ impl Random {
             sampling: FrameSampling::Nearest,
         }
     }
+    /// A curve whose timing curves have both handles anywhere.
+    fn hand_drawn(&mut self) -> TimeRemap {
+        let mut remap = self.remap();
+        for key in &mut remap.curve.keyframes {
+            if matches!(key.interpolation, KeyframeInterpolation::Bezier { .. }) {
+                key.interpolation = KeyframeInterpolation::Bezier {
+                    x1: self.byte(),
+                    y1: self.byte(),
+                    x2: self.byte(),
+                    y2: self.byte(),
+                };
+            }
+        }
+        remap
+    }
 }
 
 fn key(at: i64, value: i64, interpolation: KeyframeInterpolation) -> Keyframe {
@@ -127,18 +142,7 @@ fn every_position_matches_the_curve_worked_out_the_long_way() {
 fn a_position_never_leaves_the_span_of_its_two_points() {
     let mut random = Random(77);
     for _ in 0..4_000 {
-        let mut remap = random.remap();
-        for key in &mut remap.curve.keyframes {
-            // Any hand-drawn curve too, not only the ones with even time.
-            if matches!(key.interpolation, KeyframeInterpolation::Bezier { .. }) {
-                key.interpolation = KeyframeInterpolation::Bezier {
-                    x1: random.byte(),
-                    y1: random.byte(),
-                    x2: random.byte(),
-                    y2: random.byte(),
-                };
-            }
-        }
+        let remap = random.hand_drawn();
         for pair in remap.curve.keyframes.windows(2) {
             let (low, high) = (
                 pair[0].value.min(pair[1].value),
@@ -147,6 +151,64 @@ fn a_position_never_leaves_the_span_of_its_two_points() {
             for at in pair[0].at.0..=pair[1].at.0 {
                 assert!((low..=high).contains(&remap.position(TimeCode(at))));
             }
+        }
+    }
+}
+
+/// The cubic's height after `elapsed` of its time, from its definition: find
+/// the parameter by halving, in floating point.
+fn drawn_height([x1, y1, x2, y2]: [u8; 4], elapsed: f64) -> f64 {
+    let along = |t: f64, one: u8, two: u8| {
+        let (one, two) = (f64::from(one) / 255.0, f64::from(two) / 255.0);
+        3.0 * (1.0 - t).powi(2) * t * one + 3.0 * (1.0 - t) * t * t * two + t.powi(3)
+    };
+    // Where the handles make an end upright, halving cannot get near it.
+    if elapsed <= 0.0 || elapsed >= 1.0 {
+        return elapsed.clamp(0.0, 1.0);
+    }
+    let (mut low, mut high) = (0.0, 1.0);
+    for _ in 0..80 {
+        let middle = f64::midpoint(low, high);
+        if along(middle, x1, x2) < elapsed {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    along(high, y1, y2)
+}
+
+#[test]
+fn a_hand_drawn_timing_curve_is_the_cubic_through_its_handles() {
+    let mut random = Random(0x5DEE_CE66);
+    let travel = 1_000_000_000_i64;
+    for round in 0..3_000 {
+        // The corners too, where the curve starts or ends upright.
+        let mut byte = || match random.range(0..4) {
+            0 => 0,
+            1 => 255,
+            _ => random.byte(),
+        };
+        let handles = [byte(), byte(), byte(), byte()];
+        let [x1, y1, x2, y2] = handles;
+        let shape = KeyframeInterpolation::Bezier { x1, y1, x2, y2 };
+        let span = random.range(1..400);
+        let falls = round % 2 == 1;
+        let (from, to) = if falls { (travel, 0) } else { (0, travel) };
+        let keys = [key(0, from, shape), key(span, to, shape)];
+        for at in 0..=span {
+            let place = source_position(&keys, at);
+            let gone = if falls { travel - place } else { place };
+            let part = |value: i64| f64::from(i32::try_from(value).unwrap());
+            let (gone, elapsed) = (part(gone) / part(1_000_000_000), part(at) / part(span));
+            // Its time and its height each have steps of a millionth.
+            let step = 1.0e-6;
+            let least = drawn_height(handles, (elapsed - step).max(0.0)) - 2.0 * step;
+            let most = drawn_height(handles, (elapsed + step).min(1.0)) + 2.0 * step;
+            assert!(
+                (least..=most).contains(&gone),
+                "{gone} is not in {least}..={most} at {at} of {span} in {shape:?}"
+            );
         }
     }
 }
@@ -230,13 +292,14 @@ fn the_source_range_is_the_frames_shown() {
             Ok(TimeCode(low)..TimeCode(high + 1)),
             "{remap:?}"
         );
-        // One frame past the end shows the last frame, as constant speed does.
-        if high > low {
-            assert_eq!(
-                remap.source_range(Some(TimeCode(high))),
-                Ok(TimeCode(low)..TimeCode(high))
-            );
-        }
+        // Only the clip's last frame may lie one past the end of the source.
+        let (last, before) = shown.split_last().unwrap();
+        let rounds = *last == high && high > low && before.iter().all(|frame| *frame < high);
+        assert_eq!(
+            remap.source_range(Some(TimeCode(high))).ok(),
+            rounds.then_some(TimeCode(low)..TimeCode(high)),
+            "{remap:?}"
+        );
         assert!(remap.source_range(Some(TimeCode(high - 1))).is_err());
         // Blending needs the frame after the last too, where it mixes it in.
         let blend = TimeRemap {
@@ -284,9 +347,9 @@ fn every_run_that_shows_a_source_frame_is_found() {
 #[test]
 fn a_mirrored_curve_shows_every_frame_in_the_opposite_order() {
     let mut random = Random(29);
-    for _ in 0..4_000 {
-        let remap = random.remap();
-        let mirrored = remap.mirrored();
+    for _ in 0..8_000 {
+        let remap = random.hand_drawn();
+        let mirrored = remap.mirrored().unwrap();
         let last = remap.duration.0 - 1;
         for at in 0..=last {
             assert_eq!(
@@ -296,6 +359,54 @@ fn a_mirrored_curve_shows_every_frame_in_the_opposite_order() {
             );
         }
     }
+}
+
+#[test]
+fn a_curve_too_large_to_turn_round_is_refused() {
+    let curve = |keyframes| TimeRemap {
+        curve: AutomationCurve {
+            keyframes,
+            motion: None,
+        },
+        duration: TimeCode(10),
+        sampling: FrameSampling::Nearest,
+    };
+    // Held stretches take a point each to hold the other end's frame.
+    let held = (0..4_096).map(|at| key(at * 3, at, KeyframeInterpolation::Hold));
+    let held = curve(held.collect());
+    assert_eq!(held.check(), Ok(()));
+    let reason = held.mirrored().unwrap_err();
+    assert!(reason.contains("more than 4096 points"), "{reason}");
+    // A point as far before the clip as it may be would land too far after it.
+    let far = curve(vec![
+        key(-TIME_REMAP_FRAMES_MAX, 0, KeyframeInterpolation::Linear),
+        key(9, 9_000, KeyframeInterpolation::Linear),
+    ]);
+    assert_eq!(far.check(), Ok(()));
+    let reason = far.mirrored().unwrap_err();
+    assert!(reason.contains("too far from the clip"), "{reason}");
+}
+
+/// Holding there for many frames is not the rounding of one.
+#[test]
+fn a_curve_may_not_stay_past_the_end_of_its_source() {
+    let straight = KeyframeInterpolation::Linear;
+    let mut remap = TimeRemap {
+        curve: AutomationCurve {
+            keyframes: vec![
+                key(0, 0, straight),
+                key(10, 100_999, straight),
+                key(60, 100_999, straight),
+            ],
+            motion: None,
+        },
+        duration: TimeCode(61),
+        sampling: FrameSampling::Nearest,
+    };
+    let end = Some(TimeCode(100));
+    assert!(remap.source_range(end).is_err());
+    remap.duration = TimeCode(11);
+    assert_eq!(remap.source_range(end), Ok(TimeCode(0)..TimeCode(100)));
 }
 
 #[test]
@@ -352,37 +463,55 @@ fn curves_that_cannot_play_are_refused() {
 
 #[test]
 fn the_largest_curve_allowed_does_not_overflow() {
+    let bezier = |x1, y1, x2, y2| KeyframeInterpolation::Bezier { x1, y1, x2, y2 };
+    let (first, second) = EVEN_TIME;
+    let far = TIME_REMAP_POSITION_MAX;
     for interpolation in [
+        KeyframeInterpolation::Hold,
         KeyframeInterpolation::Linear,
+        KeyframeInterpolation::EaseIn,
+        KeyframeInterpolation::EaseOut,
         KeyframeInterpolation::EaseInOut,
-        KeyframeInterpolation::Bezier {
-            x1: EVEN_TIME.0,
-            y1: 255,
-            x2: EVEN_TIME.1,
-            y2: 255,
-        },
+        bezier(first, 255, second, 255),
+        bezier(first, 255, second, 0),
+        bezier(0, 255, 0, 255),
+        bezier(255, 0, 255, 0),
     ] {
-        let remap = TimeRemap {
-            curve: AutomationCurve {
-                keyframes: vec![
-                    key(-TIME_REMAP_FRAMES_MAX, 0, interpolation),
-                    key(
-                        TIME_REMAP_FRAMES_MAX,
-                        TIME_REMAP_POSITION_MAX,
-                        interpolation,
-                    ),
-                ],
-                motion: None,
-            },
-            duration: TimeCode(TIME_REMAP_FRAMES_MAX),
-            sampling: FrameSampling::Nearest,
-        };
-        assert_eq!(remap.check(), Ok(()));
-        for at in [-TIME_REMAP_FRAMES_MAX + 1, 0, TIME_REMAP_FRAMES_MAX - 1] {
-            assert_eq!(
-                remap.position(TimeCode(at)),
-                slow_position(&remap.curve.keyframes, at)
-            );
+        for (from, to) in [(0, far), (far, 0), (-far, far), (far, -far), (-far, -far)] {
+            let remap = TimeRemap {
+                curve: AutomationCurve {
+                    keyframes: vec![
+                        key(-TIME_REMAP_FRAMES_MAX, from, interpolation),
+                        key(TIME_REMAP_FRAMES_MAX, to, interpolation),
+                    ],
+                    motion: None,
+                },
+                duration: TimeCode(TIME_REMAP_FRAMES_MAX),
+                sampling: FrameSampling::Blend,
+            };
+            assert_eq!(remap.check(), Ok(()));
+            let even = !matches!(interpolation, KeyframeInterpolation::Bezier { x1, x2, .. }
+                if (x1, x2) != EVEN_TIME);
+            for at in [-TIME_REMAP_FRAMES_MAX + 1, 0, TIME_REMAP_FRAMES_MAX - 1] {
+                let place = remap.position(TimeCode(at));
+                assert!((from.min(to)..=from.max(to)).contains(&place));
+                if even {
+                    assert_eq!(place, slow_position(&remap.curve.keyframes, at));
+                }
+            }
+            // None of these may overflow, whatever they answer.
+            let range = remap.source_range(None);
+            let ends = [0, TIME_REMAP_FRAMES_MAX - 1].map(|at| remap.position(TimeCode(at)));
+            assert_eq!(range.is_ok(), ends[0].min(ends[1]) >= 0);
+            let _ = remap.source_range(Some(TimeCode(i64::MAX)));
+            let _ = remap.spare(Some(TimeCode(1_000)), true, i64::MAX);
+            let _ = remap.spare(None, false, i64::MAX);
+            let _ = remap.trimmed(TimeCode(i64::MIN), TimeCode(i64::MAX));
+            assert!(remap.mirrored().is_err(), "a point lands too far away");
+            let source = TimeCode(0)..TimeCode(far / MILLI_FRAMES);
+            let map = ClipTimeMap::Remap(&remap);
+            let wanted = TimeCode(5)..TimeCode(9);
+            map.showing(&source, &wanted, Rational::default()).unwrap();
         }
     }
 }

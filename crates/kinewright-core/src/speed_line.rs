@@ -7,13 +7,17 @@
 //! stretch that gets slower lasts longer, and everything after it moves.
 
 use crate::{
-    AutomationCurve, Clip, ClipContent, ClipId, Document, FrameSampling, Keyframe,
-    KeyframeInterpolation, MILLI_FRAMES, OpError, Operation, Rational, TimeCode, TimeRemap,
-    TrackId,
+    AutomationCurve, Clip, Document, FrameSampling, Keyframe, KeyframeInterpolation, MILLI_FRAMES,
+    OpError, Rational, TIME_REMAP_FRAMES_MAX, TimeCode, TimeRemap,
     time_remap::{
         EVEN_TIME, TIME_REMAP_POSITION_MAX, refused, source_position, source_position_up,
     },
 };
+
+mod eased;
+mod linked;
+
+pub use linked::make_room;
 
 /// Real time. Speeds are in hundredths of a percent, negative backwards.
 pub const REAL_TIME: i64 = 10_000;
@@ -21,6 +25,9 @@ pub const REAL_TIME: i64 = 10_000;
 pub const SPEED_POINT_MAX: i64 = 100_000;
 /// How far a line runs on past its clip, so a trim can bring the rest back.
 const REACH: i64 = 1 << 20;
+/// No place, speed or number of frames is worked out past this. It is far more
+/// than a curve may hold, and leaves room to add and multiply.
+const FARTHEST: i64 = 1 << 40;
 
 /// A point of the line a person can see and move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +75,7 @@ enum Stretch {
 pub struct SpeedLine {
     /// Thousandths of a source frame for each frame at real time, a fraction.
     rate: (i128, i128),
+    source_rate: Rational,
     /// Where the source ends, if it does, in thousandths of a frame.
     end: Option<i64>,
     knots: Vec<Knot>,
@@ -75,16 +83,32 @@ pub struct SpeedLine {
     stretches: Vec<Stretch>,
     duration: i64,
     sampling: FrameSampling,
+    /// The curve it was read from.
+    opened: Option<Box<Opened>>,
+}
+
+/// A stored curve and the line it was read as, so that a line nobody changed
+/// gives the very same curve back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Opened {
+    knots: Vec<Knot>,
+    stretches: Vec<Stretch>,
+    duration: i64,
+    curve: AutomationCurve,
+}
+
+fn bounded(value: i128) -> i64 {
+    let far = i128::from(FARTHEST);
+    i64::try_from(value.clamp(-far, far)).unwrap_or(FARTHEST)
 }
 
 fn rounded_up(value: i128, by: i128) -> i64 {
-    let up = value.div_euclid(by) + i128::from(value.rem_euclid(by) != 0);
-    i64::try_from(up).unwrap_or(i64::MAX)
+    bounded(value.div_euclid(by) + i128::from(value.rem_euclid(by) != 0))
 }
 
 fn nearest(value: i128, by: i128) -> i64 {
     let (value, by) = if by < 0 { (-value, -by) } else { (value, by) };
-    i64::try_from((2 * value + by).div_euclid(2 * by)).unwrap_or(i64::MAX)
+    bounded((2 * value + by).div_euclid(2 * by))
 }
 
 impl SpeedLine {
@@ -105,20 +129,32 @@ impl SpeedLine {
             )
         };
         let (numerator, denominator) = ratio(from, to);
+        let place = |frame: TimeCode| bounded(i128::from(frame.0) * i128::from(MILLI_FRAMES));
         let mut line = Self {
             rate: (numerator * i128::from(MILLI_FRAMES), denominator),
-            end: source.end.map(|end| end.0.saturating_mul(MILLI_FRAMES)),
+            source_rate: from,
+            end: source.end.map(place),
             knots: Vec::new(),
             stretches: Vec::new(),
             duration: document.clip_duration(clip)?.0,
             sampling: FrameSampling::Nearest,
+            opened: None,
         };
+        if line.duration > TIME_REMAP_FRAMES_MAX {
+            return Err(refused(clip, "a clip with a speed curve is too long"));
+        }
         if let Some(remap) = &clip.time_remap {
             line.sampling = remap.sampling;
             line.read(&remap.curve.keyframes);
+            line.opened = Some(Box::new(Opened {
+                knots: line.knots.clone(),
+                stretches: line.stretches.clone(),
+                duration: line.duration,
+                curve: remap.curve.clone(),
+            }));
         } else {
             let speed = i64::from(clip.speed_percent) * (REAL_TIME / 100);
-            let start = clip.source_range.start.0.saturating_mul(MILLI_FRAMES);
+            let start = place(clip.source_range.start);
             let knot = |at| Knot {
                 at,
                 place: start.saturating_add(line.moved(speed, at)),
@@ -144,7 +180,13 @@ impl SpeedLine {
     /// How far the source moves over `frames` between two speeds, times
     /// [`Self::unit`].
     fn travel(&self, from: i64, to: i64, frames: i64) -> i128 {
-        i128::from(from + to) * i128::from(frames) * self.rate.0
+        self.within((i128::from(from + to) * i128::from(frames)).saturating_mul(self.rate.0))
+    }
+
+    /// A place in units, no farther out than one can be.
+    fn within(&self, place: i128) -> i128 {
+        let far = i128::from(FARTHEST) * self.unit();
+        place.clamp(-far, far)
     }
 
     /// The frames it takes to move `distance`, in units, between two speeds.
@@ -157,6 +199,8 @@ impl SpeedLine {
 
     /// Read a stored curve. The handles of a parabola are coarse, but its
     /// average speed is not, so one good neighbour makes a ramp exact.
+    /// Where the curve starts after the clip does or stops before it, the line
+    /// goes on: it holds the frame there, as the clip does.
     fn read(&mut self, keys: &[Keyframe]) {
         let mut speeds = Vec::new();
         for pair in keys.windows(2) {
@@ -171,7 +215,15 @@ impl SpeedLine {
                 i128::from(REAL_TIME) * self.rate.1 * 3,
                 frames * self.rate.0,
             ) + 1;
-            speeds.push(ends(pair[0].interpolation, neat(average, slack)));
+            let mut ends = ends(pair[0].interpolation, neat(average, slack));
+            if !ends.straight
+                && matches!(pair[0].interpolation, KeyframeInterpolation::Bezier { .. })
+            {
+                let span = pair[1].at.0 - pair[0].at.0;
+                let at = |offset| eased::speed(pair[0].interpolation, average, offset, span);
+                (ends.from, ends.to) = (at(0), at(span - 1));
+            }
+            speeds.push(ends);
             self.stretches.push(Stretch::Kept(pair[0].interpolation));
         }
         for index in 1..speeds.len() {
@@ -195,6 +247,36 @@ impl SpeedLine {
                 }
             })
             .collect();
+        self.cover();
+    }
+
+    /// Run the line on to both ends of the clip. One frame is not held, so a
+    /// curve from the clip's first frame to its last has its own speed there.
+    fn cover(&mut self) {
+        let held = |at, place, speed| Knot {
+            at,
+            place,
+            before: speed,
+            after: speed,
+        };
+        let level = Stretch::Kept(KeyframeInterpolation::Linear);
+        if let Some(first) = self.knots.first_mut().filter(|knot| knot.at >= 0) {
+            if first.at > 0 {
+                first.before = 0;
+            }
+            let ahead = held(-1, first.place, first.before);
+            self.knots.insert(0, ahead);
+            self.stretches.insert(0, level);
+        }
+        let duration = self.duration;
+        if let Some(last) = self.knots.last_mut().filter(|knot| knot.at < duration) {
+            if last.at < duration - 1 {
+                last.after = 0;
+            }
+            let beyond = held(duration, last.place, last.after);
+            self.knots.push(beyond);
+            self.stretches.push(level);
+        }
     }
 
     /// Whether knot `index` is an end of the line outside the clip. The line
@@ -245,27 +327,6 @@ impl SpeedLine {
         }
     }
 
-    /// The speed at frame `at`. Zero past the ends, where a frame is held.
-    #[must_use]
-    pub fn speed_at(&self, at: TimeCode) -> i64 {
-        let Some(stretch) = self.stretch_at(at.0) else {
-            return 0;
-        };
-        let (from, to) = (self.knots[stretch], self.knots[stretch + 1]);
-        if self.is_straight(stretch) {
-            return along(from.after, to.before, at.0 - from.at, to.at - from.at);
-        }
-        let Stretch::Kept(interpolation) = self.stretches[stretch] else {
-            return 0;
-        };
-        let keys = [(from, interpolation), (to, KeyframeInterpolation::Linear)].map(stored_key);
-        let place = |at| i128::from(source_position_up(&keys, at));
-        nearest(
-            (place(at.0 + 1) - place(at.0)) * i128::from(REAL_TIME) * self.rate.1,
-            self.rate.0,
-        )
-    }
-
     /// The source frame the clip is at on its frame `at`.
     #[must_use]
     pub fn frame_at(&self, at: TimeCode) -> TimeCode {
@@ -273,7 +334,7 @@ impl SpeedLine {
     }
 
     /// Put a point on the line at frame `at` without changing what plays.
-    /// Returns its index, or nothing where the line has ended.
+    /// Returns its index, or nothing outside the clip.
     pub fn add_point(&mut self, at: TimeCode) -> Option<usize> {
         let at = at.0;
         if let Some(index) = self.knots.iter().position(|knot| knot.at == at) {
@@ -329,9 +390,10 @@ impl SpeedLine {
     /// Move a point by `frames` and set its speed. Taking one side of a jump
     /// away from the other draws a ramp between them.
     pub fn move_point(&mut self, index: usize, side: PointSide, frames: i64, speed: i64) -> bool {
-        let Some(knot) = self.knots.get(index).copied() else {
+        if index == 0 || index + 1 >= self.knots.len() {
             return false;
-        };
+        }
+        let knot = self.knots[index];
         let shown = self.shown();
         let speed = limited(speed);
         let (before, after, pulled) = match side {
@@ -339,8 +401,6 @@ impl SpeedLine {
             PointSide::Before => (speed, knot.after, frames < 0),
             PointSide::After => (knot.before, speed, frames > 0),
         };
-        let (first, last) = (index == 0, index + 1 == self.knots.len());
-        let pulled = pulled && !first && !last;
         let frames = self.move_limit(index, frames, before, if pulled { after } else { before });
         if pulled && frames != 0 {
             let twin = Knot {
@@ -358,17 +418,10 @@ impl SpeedLine {
             self.redraw(&changes, shown);
             return true;
         }
-        if first {
-            // Nothing plays before it, so its frame is held for longer.
-            for knot in &mut self.knots {
-                knot.at += frames;
-            }
-            self.duration += frames;
-        }
         let mut changes = self.moves(index, frames, before, after);
         changes.retain(|&(stretch, from, to, _)| {
             let now = (self.knots[stretch].after, self.knots[stretch + 1].before);
-            now != (from, to) || (frames != 0 && !first)
+            now != (from, to) || frames != 0
         });
         self.redraw(&changes, shown);
         true
@@ -429,7 +482,8 @@ impl SpeedLine {
     }
 
     /// Take a point away, leaving the line straight between its neighbours. The
-    /// speed at an end of the clip runs on up to the next point.
+    /// speed at an end of the clip runs on up to the next point. A frame held
+    /// there is let go instead.
     pub fn remove_point(&mut self, index: usize) -> bool {
         if index == 0 || index + 1 >= self.knots.len() {
             return false;
@@ -438,8 +492,18 @@ impl SpeedLine {
         let gone = self.knots[index];
         let (from, to) = (self.knots[index - 1].after, self.knots[index + 1].before);
         let (from, to) = match (self.is_far(index - 1), self.is_far(index + 1)) {
-            (true, _) => (gone.before, gone.before),
-            (false, true) => (gone.after, gone.after),
+            (true, _) => [if gone.before == 0 {
+                gone.after
+            } else {
+                gone.before
+            }; 2]
+                .into(),
+            (false, true) => [if gone.after == 0 {
+                gone.before
+            } else {
+                gone.after
+            }; 2]
+                .into(),
             (false, false) => (from, to),
         };
         self.knots.remove(index);
@@ -469,10 +533,14 @@ impl SpeedLine {
     }
 
     /// Play the whole clip backwards: the same frames in the opposite order.
-    pub fn reverse(&mut self) {
-        let mirrored = self.stored().mirrored();
+    ///
+    /// # Errors
+    /// Returns why the curve cannot be turned round.
+    pub fn reverse(&mut self) -> Result<(), &'static str> {
+        let mirrored = self.whole().mirrored()?;
         self.stretches.clear();
         self.read(&mirrored.curve.keyframes);
+        Ok(())
     }
 
     /// Slow down to `slow` around the picture at `moment`. `lengths` are the
@@ -482,6 +550,33 @@ impl SpeedLine {
     /// # Errors
     /// Returns why the clip has no room for it there.
     pub fn ramp(
+        &mut self,
+        moment: TimeCode,
+        slow: i64,
+        lengths: [i64; 3],
+    ) -> Result<usize, RampRefusal> {
+        let was = self.clone();
+        let start = self.place_ramp(moment, slow, lengths)?;
+        let missing = self.missing(&was);
+        if missing > 0 {
+            *self = was;
+            return Err(RampRefusal::TooLate(missing));
+        }
+        Ok(start)
+    }
+
+    /// How many frames of the end of `was` this line no longer plays.
+    fn missing(&self, was: &Self) -> i64 {
+        let last = |line: &Self| {
+            let remap = line.remap();
+            remap.position(TimeCode(remap.duration.0 - 1))
+        };
+        let speed = was.speed_at(TimeCode(was.duration - 1));
+        let step = self.moved(speed.abs(), 1).max(1);
+        (last(was) - last(self)) * speed.signum() / step
+    }
+
+    fn place_ramp(
         &mut self,
         moment: TimeCode,
         slow: i64,
@@ -508,8 +603,10 @@ impl SpeedLine {
         let first = slow_from - self.travel(speed, slow, slowing);
         let last = slow_to + self.travel(slow, speed, rising);
         let start = if from.at < 0 { shown.start } else { from.place };
-        let end = if to.at > self.duration {
-            shown.end
+        // A clip played backwards to the first frame of its source cuts a
+        // frame before it, and there is nothing there to play.
+        let end = if to.at >= self.duration {
+            shown.end.clamp(0, self.end.unwrap_or(FARTHEST))
         } else {
             to.place
         };
@@ -683,13 +780,13 @@ impl SpeedLine {
                         found.unwrap_or_else(|| lasted.min(self.reach(place, speeds.0, lasted)));
                     let travel = self.travel(speeds.0, speeds.1, frames);
                     if found.is_none() {
-                        shift += place + travel - wanted;
+                        shift = self.within(shift + place + travel - wanted);
                     }
                     (frames, travel)
                 }
                 Stretch::Lasts(frames) => (frames, self.travel(speeds.0, speeds.1, frames)),
             };
-            place += travel;
+            place = self.within(place + travel);
             self.knots[next].at = self.knots[index].at + frames;
             self.knots[next].place = rounded_up(place, unit);
         }
@@ -722,7 +819,7 @@ impl SpeedLine {
                     (frames, self.travel(speeds.0, speeds.1, frames))
                 }
             };
-            place -= travel;
+            place = self.within(place - travel);
             self.knots[index].at = self.knots[next].at - frames;
             self.knots[index].place = rounded_up(place, unit);
         }
@@ -794,12 +891,37 @@ impl SpeedLine {
             .collect()
     }
 
-    fn stored(&self) -> TimeRemap {
-        TimeRemap {
-            curve: AutomationCurve {
-                keyframes: self.keys(),
-                motion: None,
+    /// Whether nothing but how frames mix has changed since the line was read.
+    fn is_as_opened(&self, opened: &Opened) -> bool {
+        self.duration == opened.duration
+            && self.knots == opened.knots
+            && self.stretches == opened.stretches
+    }
+
+    /// The curve of the whole line, however far its source goes. A curve holds
+    /// its first and last places, so an end that only does that needs no key.
+    fn whole(&self) -> TimeRemap {
+        let opened = (self.opened.as_deref()).filter(|opened| self.is_as_opened(opened));
+        let curve = opened.map_or_else(
+            || {
+                let mut keyframes = self.keys();
+                if keyframes[0].value == keyframes[1].value {
+                    keyframes.remove(0);
+                }
+                if let [.., before, last] = keyframes.as_slice()
+                    && before.value == last.value
+                {
+                    keyframes.pop();
+                }
+                AutomationCurve {
+                    keyframes,
+                    motion: None,
+                }
             },
+            |opened| opened.curve.clone(),
+        );
+        TimeRemap {
+            curve,
             duration: TimeCode(self.duration),
             sampling: self.sampling,
         }
@@ -809,127 +931,7 @@ impl SpeedLine {
     /// source runs out.
     #[must_use]
     pub fn remap(&self) -> TimeRemap {
-        fitted(self.stored(), self.end)
-    }
-
-    /// The one speed of a clip that no longer changes it, in percent.
-    fn constant(&self) -> Option<u32> {
-        let [from, to] = self.knots.as_slice() else {
-            return None;
-        };
-        let speed = from.after;
-        let whole = speed == to.before && speed % 100 == 0 && self.is_straight(0);
-        let plain = speed == REAL_TIME || self.sampling == FrameSampling::Nearest;
-        let covers = from.at < 0 && to.at >= self.duration;
-        u32::try_from(speed / 100)
-            .ok()
-            .filter(|speed| whole && plain && covers && (10..=1_000).contains(speed))
-    }
-
-    /// The edits that make clip `clip` play this line, with the clips linked
-    /// to it that `members` names. Those play the same speeds at the same time,
-    /// so they stay in step. When the clip grows into another, room is made.
-    ///
-    /// # Errors
-    /// Returns [`OpError`] when a clip is missing or cannot change speed.
-    pub fn operations(
-        &self,
-        document: &Document,
-        clip: ClipId,
-        members: &[ClipId],
-    ) -> Result<Vec<Operation>, OpError> {
-        let find = |id: ClipId| document.clip(id).ok_or(OpError::MissingClip(id));
-        let primary = find(clip)?;
-        let was = Self::of(document, primary)?;
-        let start = was.shown().start;
-        let remap = self.remap();
-        let constant = self.constant();
-        let duration = match constant {
-            Some(speed) => {
-                let mut level = primary.clone();
-                if let Some(range) = self.moved_range(primary, &remap)? {
-                    level.source_range = range;
-                    level.time_remap = None;
-                }
-                document.clip_duration_at_speed(&level, speed)?
-            }
-            None => remap.duration,
-        };
-        let grown = duration.0 - was.duration;
-        let mut changes = Vec::new();
-        for id in std::iter::once(clip).chain(members.iter().copied().filter(|id| *id != clip)) {
-            let member = find(id)?;
-            if !matches!(
-                member.content,
-                ClipContent::Media | ClipContent::Composite(_)
-            ) {
-                continue;
-            }
-            let line = Self::of(document, member)?;
-            let remap = if id == clip {
-                remap.clone()
-            } else {
-                let later = primary.timeline_start.0 - member.timeline_start.0;
-                line.following(&remap, (start, self.rate), later, grown)
-            };
-            // One speed plays the clip's range, so a curve that left it wider
-            // first gives way to a level one.
-            if constant.is_none() || line.moved_range(member, &remap)?.is_some() {
-                changes.push(Operation::SetClipTimeRemap { clip: id, remap });
-            }
-            if let Some(speed_percent) = constant {
-                changes.push(Operation::SetClipSpeed {
-                    clip: id,
-                    speed_percent,
-                });
-            }
-        }
-        let gap = room(document, &changes, grown)?;
-        Ok(gap.into_iter().chain(changes).collect())
-    }
-
-    /// The range `remap` plays, when it is not the one `clip`'s curve leaves.
-    fn moved_range(
-        &self,
-        clip: &Clip,
-        remap: &TimeRemap,
-    ) -> Result<Option<std::ops::Range<TimeCode>>, OpError> {
-        if clip.time_remap.is_none() {
-            return Ok(None);
-        }
-        let mut plain = remap.clone();
-        plain.sampling = FrameSampling::Nearest;
-        let range = plain
-            .source_range(self.end.map(|end| TimeCode(end / MILLI_FRAMES)))
-            .map_err(|reason| refused(clip, reason))?;
-        // A place is rounded to a thousandth, which can add a frame at an end.
-        let near = |a: TimeCode, b: TimeCode| (a.0 - b.0).abs() <= 1;
-        let now = crate::time_remap::range_at_one_speed(clip);
-        let same = near(range.start, now.start) && near(range.end, now.end);
-        Ok((!same).then_some(range))
-    }
-
-    /// `leader` for a linked clip whose line is `self` and which starts
-    /// `later` frames before it. `from` is the leader's old first place and
-    /// its rate.
-    fn following(
-        &self,
-        leader: &TimeRemap,
-        from: (i64, (i128, i128)),
-        later: i64,
-        grown: i64,
-    ) -> TimeRemap {
-        let (start, rate) = from;
-        let here = source_position_up(&self.keys(), later);
-        let mut remap = leader.clone();
-        for key in &mut remap.curve.keyframes {
-            let moved = i128::from(key.value - start) * self.rate.0 * rate.1;
-            key.value = here.saturating_add(rounded_up(moved, self.rate.1 * rate.0));
-            key.at.0 += later;
-        }
-        remap.duration = TimeCode((self.duration + grown).max(1));
-        remap.sampling = self.sampling;
-        fitted(remap, self.end)
+        fitted(self.whole(), self.end)
     }
 }
 
@@ -984,7 +986,8 @@ fn ends(shape: KeyframeInterpolation, average: i64) -> Ends {
     };
     let full = i64::from(u8::MAX);
     match shape {
-        Shape::Hold | Shape::EaseInOut => made(0, 0, false, true),
+        Shape::Hold => made(0, 0, true, true),
+        Shape::EaseInOut => made(0, 0, false, true),
         Shape::Linear => made(average, average, true, true),
         Shape::EaseIn => made(0, 2 * average, true, true),
         Shape::EaseOut => made(2 * average, 0, true, true),
@@ -997,7 +1000,8 @@ fn ends(shape: KeyframeInterpolation, average: i64) -> Ends {
             };
             let from = slope(y1.into(), x1.into());
             let to = slope(full - i64::from(y2), full - i64::from(x2));
-            let near = (from + to - 2 * average).abs() <= average.abs() / 40 + 2;
+            // A parabola's two handles rise a third of the way between them.
+            let near = (i64::from(y1) + 85 - i64::from(y2)).abs() <= 2;
             if (x1, x2) == EVEN_TIME && near {
                 let from = if y2 == u8::MAX { 2 * average } else { from };
                 made(from, 2 * average - from, true, y1 == 0 || y2 == u8::MAX)
@@ -1145,7 +1149,7 @@ fn cut(
     (build(first(left), first(right)), build(left.1, right.1))
 }
 
-/// `remap`, no longer than the source lasts.
+/// `remap`, no longer than the source lasts. Unchanged when no length plays.
 fn fitted(mut remap: TimeRemap, end: Option<i64>) -> TimeRemap {
     let end = end.map(|end| TimeCode(end / MILLI_FRAMES));
     let plays = |remap: &mut TimeRemap, frames| {
@@ -1165,46 +1169,8 @@ fn fitted(mut remap: TimeRemap, end: Option<i64>) -> TimeRemap {
             bad = middle;
         }
     }
-    remap.duration = TimeCode(good.max(1));
+    remap.duration = TimeCode(if good == 0 { whole } else { good });
     remap
-}
-
-/// The gap to open when clips that grow by `grown` frames would run into the
-/// next one, as a change of constant speed opens it.
-fn room(
-    document: &Document,
-    changes: &[Operation],
-    grown: i64,
-) -> Result<Option<Operation>, OpError> {
-    if grown <= 0 {
-        return Ok(None);
-    }
-    for change in changes {
-        let (Operation::SetClipSpeed { clip, .. } | Operation::SetClipTimeRemap { clip, .. }) =
-            change
-        else {
-            continue;
-        };
-        let holds = |track: &&crate::Track| track.clips.iter().any(|other| other.id == *clip);
-        let Some(track) = document.tracks.iter().find(holds) else {
-            continue;
-        };
-        let id: TrackId = track.id;
-        let clip = document.clip(*clip).ok_or(OpError::MissingClip(*clip))?;
-        let end = clip.timeline_start.0 + document.clip_duration(clip)?.0;
-        let next = (track.clips.iter())
-            .map(|other| other.timeline_start.0)
-            .filter(|start| *start >= end)
-            .min();
-        if next.is_some_and(|next| next < end + grown) {
-            return Ok(Some(Operation::RippleInsertGap {
-                track: id,
-                at: TimeCode(end),
-                duration: TimeCode(grown),
-            }));
-        }
-    }
-    Ok(None)
 }
 
 #[cfg(test)]

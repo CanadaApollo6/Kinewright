@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    AssetId, ColorDescription, LinkId, MediaAsset, MediaKind, MediaSourceFingerprint, Track,
-    TrackKind,
+    AssetId, ClipContent, ClipId, ColorDescription, LinkId, MediaAsset, MediaKind,
+    MediaSourceFingerprint, Operation, Track, TrackId, TrackKind,
 };
 
 const PICTURE: ClipId = ClipId(1);
@@ -233,7 +233,7 @@ fn a_freeze_holds_the_picture_and_plays_on_from_it() {
 fn reversing_plays_the_same_frames_backwards_and_twice_restores_the_clip() {
     let document = plain();
     let mut line = line(&document);
-    line.reverse();
+    line.reverse().unwrap();
     let edited = drawn(&document, &line);
     let mut backwards = shown(&document, PICTURE);
     backwards.reverse();
@@ -241,7 +241,7 @@ fn reversing_plays_the_same_frames_backwards_and_twice_restores_the_clip() {
     assert_eq!(shown(&edited, SOUND), backwards);
     let mut again = SpeedLine::of(&edited, edited.clip(PICTURE).unwrap()).unwrap();
     assert_eq!(again.speed_at(TimeCode(10)), -10_000);
-    again.reverse();
+    again.reverse().unwrap();
     assert_eq!(drawn(&edited, &again).tracks, document.tracks);
 }
 
@@ -363,6 +363,372 @@ fn a_clip_that_grows_into_the_next_opens_a_gap() {
     assert_eq!(edited.clip(ClipId(3)).unwrap().timeline_start.0, 410);
 }
 
+/// A curve of any kind stored on the picture.
+fn curved(points: &[(i64, i64, KeyframeInterpolation)], duration: i64) -> Document {
+    let mut document = plain();
+    let keyframes = points
+        .iter()
+        .map(|&(at, value, interpolation)| Keyframe {
+            at: TimeCode(at),
+            value,
+            interpolation,
+            tangent_in: 0,
+            tangent_out: 0,
+        })
+        .collect();
+    let edit = Operation::SetClipTimeRemap {
+        clip: PICTURE,
+        remap: TimeRemap {
+            curve: AutomationCurve {
+                keyframes,
+                motion: None,
+            },
+            duration: TimeCode(duration),
+            sampling: FrameSampling::Nearest,
+        },
+    };
+    edit.apply(&mut document).unwrap();
+    document
+}
+
+const EASED: KeyframeInterpolation = KeyframeInterpolation::EaseInOut;
+const HOLD: KeyframeInterpolation = KeyframeInterpolation::Hold;
+const LINEAR: KeyframeInterpolation = KeyframeInterpolation::Linear;
+
+#[test]
+fn the_line_goes_on_where_the_curve_holds_a_frame() {
+    let document = curved(&[(10, 0, LINEAR), (20, 10_000, LINEAR)], 30);
+    let read = line(&document);
+    assert_eq!(points(&read), [(10, 0, 10_000), (20, 10_000, 0)]);
+    let speeds = [0, 9, 10, 19, 20, 29].map(|at| read.speed_at(TimeCode(at)));
+    assert_eq!(speeds, [0, 0, 10_000, 10_000, 0, 0]);
+    assert_eq!(read.speed_range(), (0, 10_000));
+
+    // A frozen part takes a point, another speed and a longer freeze.
+    let mut edited = read.clone();
+    assert!(edited.freeze(TimeCode(5), 7));
+    let after = shown(&drawn(&document, &edited), PICTURE);
+    assert_eq!(after.len(), 37);
+    assert_eq!(after[..17], [0; 17]);
+    assert_eq!(after[17..28], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    let mut edited = read.clone();
+    assert!(edited.add_point(TimeCode(25)).is_some());
+    assert!(edited.set_speed(TimeCode(27), 20_000));
+    let after = shown(&drawn(&document, &edited), PICTURE);
+    assert_eq!(after[20..], [10, 10, 10, 10, 10, 10, 12, 14, 16, 18]);
+
+    // Both of its points can go, and take the freeze with them.
+    let mut edited = read;
+    let dots = |line: &SpeedLine| line.points().map(|point| point.index).collect::<Vec<_>>();
+    assert!(edited.remove_point(dots(&edited)[1]) && edited.remove_point(dots(&edited)[0]));
+    assert!(dots(&edited).is_empty());
+    assert_eq!(edited.speed_range(), (10_000, 10_000));
+    assert_eq!(shown(&drawn(&document, &edited), PICTURE)[0], 0);
+}
+
+#[test]
+fn a_curve_with_one_point_is_a_line_at_a_standstill() {
+    let document = curved(&[(0, 50_000, LINEAR)], 30);
+    let read = line(&document);
+    assert_eq!(read.speed_range(), (0, 0));
+    let mut edited = read.clone();
+    assert!(edited.freeze(TimeCode(5), 10));
+    assert_eq!(shown(&drawn(&document, &edited), PICTURE), [50; 40]);
+    let mut edited = read;
+    assert!(edited.set_speed(TimeCode(20), 10_000));
+    let after = shown(&drawn(&document, &edited), PICTURE);
+    assert_eq!(after, (50..80).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_held_frame_reads_as_a_standstill() {
+    let document = curved(&[(0, 0, HOLD), (30, 30_000, LINEAR)], 30);
+    let read = line(&document);
+    assert_eq!(read.speed_at(TimeCode(29)), 0);
+    assert_eq!(read.speed_range(), (0, 0));
+    assert!(read.is_level_at(TimeCode(29)));
+}
+
+/// The slowest and fastest frame of any curve, found by looking at them all.
+#[test]
+fn the_slowest_and_fastest_speeds_are_the_ones_the_clip_plays() {
+    let read = line(&curved(&[(0, 0, EASED), (60, 60_000, LINEAR)], 60));
+    let (slowest, fastest) = read.speed_range();
+    assert_eq!((slowest / 100, fastest), (4, 14_994), "a peak of 150%");
+    assert!(!read.is_level_at(TimeCode(30)));
+    let read = line(&curved(&[(0, 60_000, EASED), (60, 0, LINEAR)], 60));
+    assert_eq!(read.speed_range().0, -14_994, "and the same backwards");
+
+    let mut random = Random(97);
+    for _ in 0..2_000 {
+        let mut byte = || match random.range(0, 5) {
+            0 => 0,
+            1 => 255,
+            _ => u8::try_from(random.range(0, 256)).unwrap(),
+        };
+        let shape = KeyframeInterpolation::Bezier {
+            x1: byte(),
+            y1: byte(),
+            x2: byte(),
+            y2: byte(),
+        };
+        let shape = [shape, EASED, LINEAR][usize::from(byte() % 3)];
+        let at = random.range(-80, 20);
+        let last = at + random.range(1, 400);
+        let duration = random.range(1, 300);
+        let ends = [(at, 100_000, shape), (last, 700_000, LINEAR)];
+        let read = line(&curved(&ends, duration));
+        let speeds = (0..duration).map(|at| read.speed_at(TimeCode(at)));
+        let all = speeds.fold((i64::MAX, i64::MIN), |(low, high), speed| {
+            (low.min(speed), high.max(speed))
+        });
+        if read.points().next().is_none() {
+            assert_eq!(read.speed_range(), all, "{shape:?} {at}..{last} {duration}");
+        }
+        // Each of those is what the frame really moves by.
+        let remap = read.remap();
+        for frame in 0..duration - 1 {
+            let moved = remap.position(TimeCode(frame + 1)) - remap.position(TimeCode(frame));
+            let speed = read.speed_at(TimeCode(frame));
+            // Places are picked in steps, which show most where it is steep.
+            let off = (moved * 10 - speed).abs();
+            assert!(
+                off <= 60 + speed.abs() / 100,
+                "{off} at {frame}: {shape:?} {at}..{last}"
+            );
+        }
+    }
+}
+
+#[test]
+fn looking_at_a_line_never_changes_the_curve() {
+    let mut random = Random(131);
+    for _ in 0..3_000 {
+        let shapes = [HOLD, LINEAR, EASED, KeyframeInterpolation::EaseIn];
+        let mut at = random.range(-50, 30);
+        let points = (0..random.range(1, 6))
+            .map(|_| {
+                let shape = match random.range(0, 6) {
+                    index @ 0..4 => shapes[usize::try_from(index).unwrap()],
+                    _ => KeyframeInterpolation::Bezier {
+                        x1: u8::try_from(random.range(0, 256)).unwrap(),
+                        y1: u8::try_from(random.range(0, 256)).unwrap(),
+                        x2: u8::try_from(random.range(0, 256)).unwrap(),
+                        y2: u8::try_from(random.range(0, 256)).unwrap(),
+                    },
+                };
+                let point = (at, random.range(0, 900) * 1_000, shape);
+                at += random.range(1, 60);
+                point
+            })
+            .collect::<Vec<_>>();
+        let document = curved(&points, random.range(1, 200));
+        let clip = document.clip(PICTURE).unwrap();
+        let mut read = line(&document);
+        assert_eq!(Some(&read.remap()), clip.time_remap.as_deref());
+        let edits = read.operations(&document, PICTURE, &[SOUND]).unwrap();
+        assert_eq!(edits, []);
+        // Every frame can be used, wherever the curve's points are.
+        let before = shown(&document, PICTURE);
+        for at in 0..read.duration().0 {
+            assert!(read.stretch_at(at).is_some(), "{at} in {points:?}");
+        }
+        // Turned round, whatever the curve, it is the same frames backwards.
+        read.reverse().unwrap();
+        let mut after = document.clone();
+        for edit in read.operations(&document, PICTURE, &[]).unwrap() {
+            edit.apply(&mut after).unwrap();
+        }
+        let mut turned = shown(&after, PICTURE);
+        turned.reverse();
+        assert_eq!(turned, before, "{points:?}");
+    }
+}
+
+/// The clip of the review: played backwards to the first frame of its source.
+#[test]
+fn a_ramp_never_loses_the_end_of_a_clip() {
+    let mut random = Random(211);
+    let mut fitted = 0;
+    for round in 0..6_000 {
+        let mut document = plain();
+        let length = random.range(30, 200);
+        // The source's own ends, or a part of it.
+        let from = [0, 1_000 - length, random.range(0, 1_000 - length)]
+            [usize::try_from(random.range(0, 3)).unwrap()];
+        for track in &mut document.tracks {
+            track.clips[0].source_range = TimeCode(from)..TimeCode(from + length);
+        }
+        document.recompute_duration().unwrap();
+        let mut read = line(&document);
+        let speed = [50, 100, 100, 200][usize::try_from(random.range(0, 4)).unwrap()];
+        read.set_speed(TimeCode(0), speed * 100);
+        if random.range(0, 3) > 0 {
+            read.reverse().unwrap();
+        }
+        document = drawn(&document, &read);
+        let before = shown(&document, PICTURE);
+        let read = line(&document);
+        let moment = random.range(0, read.duration().0);
+        let slow = [500, 2_500, 25_000, 95_000][usize::try_from(random.range(0, 4)).unwrap()];
+        let lengths = [
+            random.range(0, 12),
+            random.range(1, 12),
+            random.range(0, 12),
+        ];
+        let label = format!("{round}: {moment} {slow} {lengths:?} on {read:?}");
+        let mut ramped = read.clone();
+        match ramped.ramp(TimeCode(moment), slow, lengths) {
+            Ok(_) => {
+                fitted += 1;
+                let after = shown(&drawn(&document, &ramped), PICTURE);
+                assert_eq!(after[0], before[0], "{label}");
+                let (was, now) = (before[before.len() - 1], after[after.len() - 1]);
+                let step = (speed + 99) / 100;
+                assert!((was - now).abs() <= step, "{was} {now}: {label}");
+            }
+            Err(RampRefusal::TooEarly(missing) | RampRefusal::TooLate(missing)) => {
+                assert!(missing > 0, "{label}");
+                assert_eq!(ramped, read, "a refusal changes nothing");
+            }
+            Err(other) => panic!("{other:?}: {label}"),
+        }
+    }
+    assert!(fitted > 1_000, "{fitted}");
+
+    let mut document = plain();
+    for track in &mut document.tracks {
+        track.clips[0].source_range = TimeCode(0)..TimeCode(60);
+    }
+    document.recompute_duration().unwrap();
+    let mut read = line(&document);
+    read.reverse().unwrap();
+    let edited = drawn(&document, &read);
+    let read = line(&edited);
+    let ramp = |moment, slow, hold| {
+        read.clone()
+            .ramp(TimeCode(moment), slow, [0, hold, 0])
+            .err()
+    };
+    assert_eq!(ramp(54, 25_000, 3), Some(RampRefusal::TooLate(1)));
+    assert_eq!(ramp(53, 25_000, 3), None);
+}
+
+/// Rates, places and lengths as far out as a project file may hold them.
+#[test]
+fn no_curve_a_file_may_hold_overflows_the_line() {
+    let rates = [
+        fps(1, 1_000_000),
+        fps(1_000_000, 1),
+        fps(u32::MAX, 1),
+        fps(1, u32::MAX),
+        fps(30, 1),
+    ];
+    let far = crate::TIME_REMAP_POSITION_MAX;
+    let late = TIME_REMAP_FRAMES_MAX;
+    let bezier = |x1, y1, x2, y2| KeyframeInterpolation::Bezier { x1, y1, x2, y2 };
+    let shapes = [
+        HOLD,
+        LINEAR,
+        KeyframeInterpolation::EaseIn,
+        KeyframeInterpolation::EaseOut,
+        EASED,
+        bezier(85, 255, 170, 0),
+        bezier(0, 255, 0, 255),
+        bezier(255, 0, 255, 0),
+    ];
+    let mut played = 0;
+    for (source, timeline) in rates.iter().flat_map(|a| rates.iter().map(move |b| (a, b))) {
+        for shape in shapes {
+            for (points, duration) in [
+                ([(0, 0, shape), (1, far, LINEAR)], 1),
+                ([(-1, -far, shape), (0, 0, shape)], 1),
+                ([(-1, far, shape), (0, 0, shape)], 5),
+                ([(-late, 0, shape), (late, far, shape)], late),
+                ([(-late, far, shape), (late, 0, shape)], late),
+                ([(late - 1, 0, shape), (late, far, shape)], late),
+                ([(late - 1, far, shape), (late, 0, shape)], 9),
+            ] {
+                let mut document = plain();
+                document.fps = *timeline;
+                document.media_pool[0].fps = *source;
+                let end = TimeCode(far / MILLI_FRAMES + 1);
+                document.media_pool[0].duration = end;
+                let keyframes = points.map(|(at, value, interpolation)| Keyframe {
+                    at: TimeCode(at),
+                    value,
+                    interpolation,
+                    tangent_in: 0,
+                    tangent_out: 0,
+                });
+                let remap = TimeRemap {
+                    curve: AutomationCurve {
+                        keyframes: keyframes.into(),
+                        motion: None,
+                    },
+                    duration: TimeCode(duration),
+                    sampling: FrameSampling::Nearest,
+                };
+                let Ok(range) = remap.source_range(Some(end)) else {
+                    continue;
+                };
+                for track in &mut document.tracks {
+                    let clip = &mut track.clips[0];
+                    clip.timeline_start = TimeCode::ZERO;
+                    clip.source_range = range.clone();
+                    clip.time_remap = Some(Box::new(remap.clone()));
+                }
+                if document.recompute_duration().is_err() || document.validate().is_err() {
+                    continue;
+                }
+                played += 1;
+                use_everything(&document);
+            }
+        }
+    }
+    assert!(played > 500, "{played}");
+}
+
+/// Every reading and every edit of a clip's line, whatever they answer.
+fn use_everything(document: &Document) {
+    let read = line(document);
+    let last = read.duration().0 - 1;
+    let _ = read.speed_range();
+    let _ = read.remap();
+    for at in [0, 1, last / 2, last].map(TimeCode) {
+        let _ = (read.speed_at(at), read.is_level_at(at), read.frame_at(at));
+        for speed in [0, SPEED_POINT_MAX, -SPEED_POINT_MAX] {
+            let mut edited = read.clone();
+            let _ = edited.set_speed(at, speed);
+            let _ = edited.operations(document, PICTURE, &[SOUND]);
+        }
+        let mut edited = read.clone();
+        let _ = edited.freeze(at, 30);
+        let _ = edited.operations(document, PICTURE, &[SOUND]);
+        let mut edited = read.clone();
+        let _ = edited.ramp(at, 2_500, [12, 40, 20]);
+        let mut edited = read.clone();
+        let _ = edited.add_point(at);
+        let _ = edited.operations(document, PICTURE, &[SOUND]);
+        for point in read.points() {
+            for side in [PointSide::Both, PointSide::Before, PointSide::After] {
+                let mut edited = read.clone();
+                let _ = edited.move_point(point.index, side, i64::from(i32::MAX), 100_000);
+                let _ = edited.operations(document, PICTURE, &[SOUND]);
+                let mut edited = read.clone();
+                let _ = edited.move_point(point.index, side, -7, -100_000);
+                let _ = edited.remap();
+            }
+            let mut edited = read.clone();
+            let _ = edited.remove_point(point.index);
+            let _ = edited.operations(document, PICTURE, &[SOUND]);
+        }
+    }
+    let mut turned = read;
+    let _ = turned.reverse();
+    let _ = turned.operations(document, PICTURE, &[SOUND]);
+}
+
 /// Whatever is dragged, the clip opens on its frame, every stored curve can be
 /// applied, and reading it back gives the same line.
 #[test]
@@ -432,7 +798,7 @@ fn random_edits_always_make_a_line_that_plays() {
             );
             let read = SpeedLine::of(&edited, edited.clip(PICTURE).unwrap()).unwrap();
             if edited.clip(PICTURE).unwrap().time_remap.is_some() {
-                assert_eq!(read.keys(), line.keys(), "{label}");
+                assert_eq!(read.whole().curve, line.whole().curve, "{label}");
             } else {
                 assert_eq!(read.constant(), line.constant(), "{label}");
             }
@@ -440,3 +806,6 @@ fn random_edits_always_make_a_line_that_plays() {
         }
     }
 }
+
+#[path = "speed_line/linked_tests.rs"]
+mod linked;

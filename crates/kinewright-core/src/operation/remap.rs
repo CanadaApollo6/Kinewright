@@ -1,8 +1,8 @@
 //! MO4: edits to a clip whose speed follows a curve.
 use super::{ClipId, Document, OpError, TimeCode, find_clip, survive_clip_edit};
 use crate::{
-    AssetId, Clip, ClipContent, FrameSampling, MILLI_FRAMES, TimeRemap, Timeline, TrackKind,
-    time_remap::refused,
+    AssetId, Clip, ClipContent, FrameSampling, MILLI_FRAMES, MediaKind, TimeRemap, Timeline,
+    TrackKind, time_remap::refused,
 };
 
 /// Give a clip a speed curve, replacing its constant speed or earlier curve.
@@ -122,6 +122,12 @@ fn shown_range(
         .map_err(|reason| refused(clip, reason))
 }
 
+/// Whether a clip plays a recording, and not a still, a shot or a title.
+fn is_recording(document: &Document, clip: &Clip) -> bool {
+    clip.content == ClipContent::Media
+        && (document.asset(clip.asset)).is_some_and(|asset| asset.kind != MediaKind::Image)
+}
+
 /// Check a clip's curve, and that `source_range` is what it shows.
 pub(super) fn validate(
     timeline: Timeline<'_>,
@@ -138,7 +144,7 @@ pub(super) fn validate(
         ));
     }
     let blends = (clip.time_remap.as_ref()).is_some_and(|it| it.sampling == FrameSampling::Blend);
-    if blends && (kind != TrackKind::Video || clip.content != ClipContent::Media) {
+    if blends && !(kind == TrackKind::Video && is_recording(timeline.project, clip)) {
         return Err(refused(clip, "only a recording's picture can blend frames"));
     }
     Ok(())

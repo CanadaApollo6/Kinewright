@@ -186,6 +186,19 @@ pub(crate) fn operation_owned_bytes(operation: &crate::Operation) -> Result<u64,
             names: None,
             include_keyframes,
         } => inline_command_bytes((*from_clip, *to_clip, *include_keyframes)),
+        Operation::SetClipTimeRemap { clip, remap } => sum([
+            inline_command_bytes((*clip, remap.duration, remap.sampling)),
+            transport_vector_bytes(&remap.curve.keyframes)?,
+            remap.curve.motion.as_ref().map_or(Ok(0), payload)?,
+        ])?,
+        Operation::InComposite { operation, .. }
+            if matches!(**operation, Operation::SetClipTimeRemap { .. }) =>
+        {
+            sum([
+                size_of::<Operation>() as u64 + 16,
+                operation_owned_bytes(operation)?,
+            ])?
+        }
         _ => payload(operation)?,
     })
 }

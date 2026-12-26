@@ -4,7 +4,7 @@
 //! between a clip's frames and its source's goes through [`ClipTimeMap`], so
 //! code that only knows the constant case does not compile.
 
-use std::ops::Range;
+use std::{cmp::Ordering, ops::Range};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,9 @@ pub const TIME_REMAP_POSITION_MAX: i64 = 1 << 36;
 /// The timing curve a change of speed is stored as: elapsed time runs evenly
 /// and only progress bends, so a cubic draws an exact parabola or cubic.
 pub(crate) const EVEN_TIME: (u8, u8) = (85, 170);
+
+const BEFORE_SOURCE: &str = "the speed curve plays past the start of the source";
+const PAST_SOURCE: &str = "the speed curve plays past the end of the source";
 
 /// What a clip shows between two source frames.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -209,7 +212,7 @@ fn position_parts(keys: &[Keyframe], at: i64) -> (i64, i128, i128) {
 /// How far along a segment is after `offset` of its `span` frames, as a
 /// fraction. Exact for every kind except a hand-drawn timing curve, which has
 /// the millionth steps every other curve in the project has.
-fn progress(kind: KeyframeInterpolation, offset: i128, span: i128) -> (i128, i128) {
+pub(crate) fn progress(kind: KeyframeInterpolation, offset: i128, span: i128) -> (i128, i128) {
     let left = span - offset;
     match kind {
         KeyframeInterpolation::Hold => (0, 1),
@@ -229,10 +232,23 @@ fn progress(kind: KeyframeInterpolation, offset: i128, span: i128) -> (i128, i12
                 full * span * span * span,
             )
         }
-        KeyframeInterpolation::Bezier { .. } => {
+        KeyframeInterpolation::Bezier { x1, y1, x2, y2 } => {
             let scale = i128::from(crate::CURVE_SCALE);
-            let elapsed = i64::try_from(offset * scale / span).unwrap_or(crate::CURVE_SCALE);
-            (i128::from(crate::ease_kernel(elapsed, kind)), scale)
+            let eased = |kind, offset: i128| {
+                let elapsed = i64::try_from(offset * scale / span).unwrap_or(crate::CURVE_SCALE);
+                i128::from(crate::ease_kernel(elapsed, kind))
+            };
+            // The steps round down, so a curve and the same curve read from its
+            // other end are both worked out from the same one of the two. The
+            // clip then shows exactly the same frames either way.
+            let (full, turned) = (u8::MAX, backwards(kind));
+            let mine = (x1, y1, x2, y2);
+            let other = (full - x2, full - y2, full - x1, full - y1);
+            match mine.cmp(&other).then(offset.cmp(&left)) {
+                Ordering::Less => (eased(kind, offset), scale),
+                Ordering::Equal => (1, 2),
+                Ordering::Greater => (scale - eased(turned, left), scale),
+            }
         }
     }
 }
@@ -277,6 +293,12 @@ impl TimeRemap {
         if self.curve.motion.is_some() {
             return Err("a speed curve cannot refit itself to a new length");
         }
+        if keys
+            .iter()
+            .any(|key| (key.tangent_in, key.tangent_out) != (0, 0))
+        {
+            return Err("the points of a speed curve have no tangents");
+        }
         if keys.windows(2).any(|pair| pair[1].at <= pair[0].at) {
             return Err("the points of a speed curve must be in time order");
         }
@@ -301,11 +323,10 @@ impl TimeRemap {
         Ok(())
     }
 
-    /// The lowest and highest source positions reached, however far out of the
-    /// source they lie. A segment never leaves the span of its two ends, so
-    /// only the points and the clip's edges matter.
-    fn places_reached(&self) -> (i64, i64) {
-        let last = self.duration.0 - 1;
+    /// The lowest and highest source positions reached up to the clip's frame
+    /// `last`, however far out of the source they lie. A segment never leaves
+    /// the span of its two ends, so only the points and the edges matter.
+    fn places_reached(&self, last: i64) -> (i64, i64) {
         let inside = (self.curve.keyframes.iter())
             .map(|key| key.at.0)
             // The frame before a point ends a held segment.
@@ -324,29 +345,33 @@ impl TimeRemap {
     /// frame mixed into the last one. `end` is where the source stops, if it
     /// does.
     ///
-    /// The last frame may round one past the end, as a constant speed's can,
-    /// and then shows the source's last frame.
+    /// The clip's last frame may round one past the end, and then shows the
+    /// source's last frame. No frame before it may.
     ///
     /// # Errors
     /// Returns what is wrong with the curve, or that it leaves the source.
     pub fn source_range(&self, end: Option<TimeCode>) -> Result<Range<TimeCode>, &'static str> {
         self.check()?;
-        let (lowest, highest) = self.places_reached();
+        let last = self.duration.0 - 1;
+        let (lowest, highest) = self.places_reached(last);
         let (low, high) = (frame_of(lowest), frame_of(highest));
         if low < 0 {
-            return Err("the speed curve plays past the start of the source");
+            return Err(BEFORE_SOURCE);
+        }
+        let leaves = |end: TimeCode| {
+            high > end.0 || (last > 0 && frame_of(self.places_reached(last - 1).1) >= end.0)
+        };
+        if end.is_some_and(leaves) {
+            return Err(PAST_SOURCE);
         }
         let past = high + 1;
         let mixes = self.sampling == FrameSampling::Blend && highest.rem_euclid(MILLI_FRAMES) != 0;
         let past = match end {
-            Some(end) if past > end.0.saturating_add(1) => {
-                return Err("the speed curve plays past the end of the source");
-            }
             Some(end) => (past + i64::from(mixes)).min(end.0),
             None => past + i64::from(mixes),
         };
         if past <= low {
-            return Err("the speed curve plays past the end of the source");
+            return Err(PAST_SOURCE);
         }
         Ok(TimeCode(low)..TimeCode(past))
     }
@@ -398,8 +423,11 @@ impl TimeRemap {
     }
 
     /// The same frames in the opposite order.
-    #[must_use]
-    pub fn mirrored(&self) -> Self {
+    ///
+    /// # Errors
+    /// Returns why the curve cannot be turned round. A held stretch takes one
+    /// more point backwards, and a point far before the clip lands after it.
+    pub fn mirrored(&self) -> Result<Self, &'static str> {
         let last = self.duration.0 - 1;
         let keys = &self.curve.keyframes;
         let mut keyframes = Vec::with_capacity(keys.len());
@@ -426,14 +454,19 @@ impl TimeRemap {
                 });
             }
         }
-        Self {
+        if keyframes.len() > TIME_REMAP_KEYS_MAX {
+            return Err("reversed, the speed curve would need more than 4096 points");
+        }
+        let mirrored = Self {
             curve: AutomationCurve {
                 keyframes,
                 motion: None,
             },
             duration: self.duration,
             sampling: self.sampling,
-        }
+        };
+        mirrored.check()?;
+        Ok(mirrored)
     }
 
     /// How many more frames an end of the clip could show, up to `most`, before
@@ -484,7 +517,6 @@ const fn backwards(shape: KeyframeInterpolation) -> KeyframeInterpolation {
     }
 }
 
-/// Why a clip cannot have the speed curve it has or was given.
 /// The range a clip plays once it has one speed. A curve that mixes frames can
 /// reach one more than the clip shows.
 pub(crate) fn range_at_one_speed(clip: &Clip) -> Range<TimeCode> {
@@ -498,6 +530,7 @@ pub(crate) fn range_at_one_speed(clip: &Clip) -> Range<TimeCode> {
         .unwrap_or_else(|| clip.source_range.clone())
 }
 
+/// Why a clip cannot have the speed curve it has or was given.
 pub(crate) fn refused(clip: &Clip, reason: &'static str) -> OpError {
     OpError::InvalidTimeRemap {
         clip: clip.id,

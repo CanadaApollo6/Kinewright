@@ -369,6 +369,46 @@ fn a_slip_moves_every_frame_by_the_same_amount() {
     }
 }
 
+/// A blended clip's range stops at the end of the source, one frame early.
+#[test]
+fn a_blended_clip_slips_right_up_to_the_end_of_its_source() {
+    let mut document = project();
+    let clip = place(&mut document, V1, 1, 0, 100);
+    let mut remap = line(&[(0, 0), (10, 89_500)], 11);
+    remap.sampling = FrameSampling::Blend;
+    ramp(&mut document, clip, &remap);
+    assert_eq!(document.clip(clip).unwrap().source_range.end, TimeCode(91));
+    let slip = |to: i64| {
+        let mut slipped = document.clone();
+        let edit = Operation::SlipClip {
+            clip,
+            new_source_in: TimeCode(to),
+        };
+        edit.apply(&mut slipped).map(|()| {
+            slipped.validate().unwrap();
+            slipped.clip(clip).unwrap().source_range.clone()
+        })
+    };
+    assert_eq!(slip(FRAMES - 91).unwrap().end, TimeCode(FRAMES));
+    let end = TimeCode(FRAMES);
+    assert_eq!(slip(FRAMES - 90).unwrap(), TimeCode(FRAMES - 90)..end);
+    assert!(slip(FRAMES - 88).is_err());
+    assert!(slip(-1).is_err());
+}
+
+#[test]
+fn a_still_has_no_frames_to_blend() {
+    let mut document = project();
+    let clip = place(&mut document, V1, 1, 0, 100);
+    let mut remap = line(&[(0, 0)], 30);
+    remap.sampling = FrameSampling::Blend;
+    ramp(&mut document, clip, &remap);
+    document.validate().unwrap();
+    document.media_pool[0].kind = MediaKind::Image;
+    let error = document.validate().unwrap_err().to_string();
+    assert!(error.contains("only a recording's picture"), "{error}");
+}
+
 #[test]
 fn dropping_another_clip_on_one_keeps_what_it_does_not_cover() {
     let mut random = Random(5);
@@ -623,6 +663,10 @@ fn a_stored_curve_that_does_not_fit_its_clip_is_refused_on_load() {
             remap.curve.keyframes[1].value = i64::MAX;
         },
         |clip| clip.time_remap.as_mut().unwrap().curve.keyframes.clear(),
+        |clip| {
+            let remap = clip.time_remap.as_mut().unwrap();
+            remap.curve.keyframes[0].tangent_out = 1;
+        },
     ] {
         let mut bad = document.clone();
         change(&mut bad.tracks[0].clips[0]);
@@ -646,6 +690,54 @@ fn undo_brings_back_the_speed_and_the_length() {
     let mut ramped = document.clone();
     apply(&mut ramped, &ramp);
     assert_eq!(**history.document(), ramped);
+    history.execute(Command::Undo).unwrap();
+    assert_eq!(**history.document(), document);
+}
+
+/// A linked pair with as many points as a curve may have, each as long to
+/// write down as a point can be, is still one step, recorded for recovery.
+#[test]
+fn the_largest_curves_fit_on_a_linked_pair_in_one_step() {
+    let mut document = project();
+    let clips = [
+        place(&mut document, V1, 1, 0, 100),
+        place(&mut document, A1, 1, 0, 100),
+    ];
+    document.media_pool[0].duration = TimeCode(TIME_REMAP_POSITION_MAX / 1_000 + 1);
+    let interpolation = KeyframeInterpolation::Bezier {
+        x1: 255,
+        y1: 255,
+        x2: 255,
+        y2: 255,
+    };
+    let keyframes = (0..4_096)
+        .map(|at| {
+            key(
+                at - TIME_REMAP_FRAMES_MAX,
+                TIME_REMAP_POSITION_MAX - at,
+                interpolation,
+            )
+        })
+        .collect();
+    let remap = TimeRemap {
+        curve: AutomationCurve {
+            keyframes,
+            motion: None,
+        },
+        duration: TimeCode(TIME_REMAP_FRAMES_MAX),
+        sampling: FrameSampling::Nearest,
+    };
+    let edits = clips.map(|clip| Operation::SetClipTimeRemap {
+        clip,
+        remap: remap.clone(),
+    });
+    let mut history = undo::History::with_recorder(
+        document.clone(),
+        undo::RetentionPolicy::Fold,
+        undo::RoleBounds::ORDINARY,
+    )
+    .unwrap();
+    history.execute(Command::DoBatch(edits.to_vec())).unwrap();
     history.execute(Command::Undo).unwrap();
     assert_eq!(**history.document(), document);
 }
