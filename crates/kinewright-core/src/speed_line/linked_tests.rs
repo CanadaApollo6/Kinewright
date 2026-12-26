@@ -485,6 +485,92 @@ fn a_cut_between_fast_frames_stays_on_the_picture() {
     assert_eq!(shown(&edited, right), during(&edited, PICTURE, 13..25));
 }
 
+fn retime_split(document: &Document, right: ClipId, speed: i64) -> Document {
+    let mut speeds = line(document);
+    assert!(speeds.set_speed(TimeCode::ZERO, speed));
+    edit_linked(document, &speeds, &[right, SOUND])
+}
+
+#[test]
+fn split_sound_follows_the_whole_picture_after_two_fast_speeds() {
+    let mut document = cut(0..100, 0..100);
+    let right = split_sound(&mut document, SOUND, 50);
+    let fast = retime_split(&document, right, 40_000);
+    let edited = retime_split(&fast, right, 30_000);
+    assert_eq!(start(&edited, right.0), 18);
+    assert_eq!(shown(&edited, SOUND), during(&edited, PICTURE, 0..18));
+    assert_eq!(shown(&edited, right), during(&edited, PICTURE, 18..33));
+}
+
+#[test]
+fn split_sound_plays_again_when_both_pieces_return_to_real_time() {
+    let mut document = cut(0..100, 0..100);
+    let right = split_sound(&mut document, SOUND, 50);
+    let fast = retime_split(&document, right, 40_000);
+    let slower = retime_split(&fast, right, 30_000);
+    for (edited, at) in [(fast, 52), (slower, 54)] {
+        let back = retime_split(&edited, right, REAL_TIME);
+        assert_eq!(start(&back, right.0), at);
+        for (id, frames) in [(SOUND, 0..at), (right, at..100)] {
+            assert!(back.clip(id).unwrap().plays_in_real_time(), "{id}");
+            assert_eq!(shown(&back, id), during(&back, PICTURE, frames));
+        }
+    }
+}
+
+#[test]
+fn split_sound_with_an_existing_curve_keeps_its_source_offset() {
+    for offset in [0, 17] {
+        let mut document = cut(0..100, 0..100);
+        document.tracks[0].clips[0].source_range = TimeCode(0)..TimeCode(100);
+        document.tracks[1].clips[0].source_range = TimeCode(offset)..TimeCode(offset + 100);
+        Operation::SetClipTimeRemap {
+            clip: SOUND,
+            remap: SpeedLine::of(&document, document.clip(SOUND).unwrap())
+                .unwrap()
+                .remap(),
+        }
+        .apply(&mut document)
+        .unwrap();
+        let right = split_sound(&mut document, SOUND, 51);
+        let edited = retime_split(&document, right, 20_000);
+        assert_eq!(start(&edited, right.0), 26);
+        for (id, frames) in [(SOUND, 0..26), (right, 26..50)] {
+            let expected = during(&edited, PICTURE, frames)
+                .into_iter()
+                .map(|frame| frame + offset)
+                .collect::<Vec<_>>();
+            assert_eq!(shown(&edited, id), expected);
+        }
+        assert_eq!(edited.duration, TimeCode(50));
+    }
+}
+
+#[test]
+fn split_sound_cannot_lose_its_last_piece_to_a_speed_change() {
+    let mut document = cut(0..100, 0..100);
+    let right = split_sound(&mut document, SOUND, 99);
+    let mut fast = line(&document);
+    assert!(fast.set_speed(TimeCode::ZERO, 40_000));
+    assert_eq!(
+        fast.operations(&document, PICTURE, &[SOUND, right]),
+        Err(OpError::ZeroProjectDuration(right))
+    );
+}
+
+#[test]
+fn split_sound_cannot_lose_an_interior_piece_to_a_speed_change() {
+    let mut document = cut(0..100, 0..100);
+    let middle = split_sound(&mut document, SOUND, 49);
+    let right = split_sound(&mut document, middle, 50);
+    let mut fast = line(&document);
+    assert!(fast.set_speed(TimeCode::ZERO, 40_000));
+    assert_eq!(
+        fast.operations(&document, PICTURE, &[right, middle, SOUND]),
+        Err(OpError::ZeroProjectDuration(middle))
+    );
+}
+
 #[test]
 fn a_late_start_without_a_cut_stays_in_step() {
     let document = cut(0..100, 50..100);
