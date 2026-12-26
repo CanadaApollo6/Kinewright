@@ -670,3 +670,68 @@ fn hdr_raw_mask_and_partial_qualifier_preserve_coverage() {
         }
     }
 }
+
+#[test]
+fn hdr_normal_overlay_keeps_representable_highlights_in_either_order() {
+    let Some(c) = fallback() else { return };
+    let black = linear_frame([0.0; 3]);
+    let composite = |layers: &[CompositorLayer<'_, WorkingFrame>]| {
+        c.render_working_with_reference((4, 4), layers, None, hdr())
+            .unwrap()
+            .pixels
+    };
+    for (alpha, stops) in [(0.5, 1000), (0.25, 2000)] {
+        let frame = working(4, 4, [32768.0, -32768.0, 0.5, alpha]);
+        let grade = [exposure(1, stops)];
+        let highlight = || layer(&frame, &grade);
+        let cover = || layer(&black, &[]);
+        let alone = composite(&[highlight()]);
+        assert_eq!(alone, [32768.0, -32768.0, 0.5, 1.0].repeat(16));
+        assert_eq!(
+            composite(&[highlight(), cover()]),
+            [0.0, 0.0, 0.0, 1.0].repeat(16)
+        );
+        assert_eq!(composite(&[cover(), highlight()]), alone);
+    }
+}
+
+#[test]
+fn hdr_normal_overlay_keeps_nested_grades_and_fractional_coverage() {
+    let Some(c) = fallback() else { return };
+    let frame = working(4, 4, [32768.0, -32768.0, 0.5, 0.25]);
+    let leaf = Picture::new(&frame);
+    let inner = [exposure(1, 1000)];
+    let shot = Picture {
+        shot: Some((&leaf, &inner)),
+        ..leaf
+    };
+    let outer = [exposure(2, 1000)];
+    let below = working(4, 4, [4.0, -4.0, 2.0, 0.5]);
+    let background = Picture::new(&below);
+    let layers = [layer(&background, &[]), layer(&shot, &outer)];
+    let image = c
+        .render_transparent_with_reference((4, 4), &layers, None, hdr())
+        .unwrap()
+        .image;
+    assert_eq!(image.pixels, [32768.0, -32768.0, 1.25, 0.625].repeat(16));
+}
+
+#[test]
+fn hdr_normal_overlay_checks_the_rounded_sum_even_when_hidden() {
+    let Some(c) = fallback() else { return };
+    let frame = working(4, 4, [32768.0, 0.0, 0.0, 0.5]);
+    let grade = [exposure(1, 1000)];
+    let limit = linear_frame([65472.0; 3]);
+    let over = linear_frame([65504.0; 3]);
+    let cover = linear_frame([0.0; 3]);
+    let layers = [layer(&over, &[]), layer(&frame, &grade), layer(&cover, &[])];
+    assert!(matches!(
+        c.render_working_with_reference((4, 4), &layers, None, hdr()),
+        Err(MediaError::NonFiniteRender { layer: 1, .. })
+    ));
+    let layers = [layer(&limit, &[]), layer(&frame, &grade)];
+    let image = c
+        .render_working_with_reference((4, 4), &layers, None, hdr())
+        .unwrap();
+    assert_eq!(image.pixels, [65504.0, 32736.0, 32736.0, 1.0].repeat(16));
+}
