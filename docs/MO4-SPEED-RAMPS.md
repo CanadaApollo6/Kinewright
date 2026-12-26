@@ -16,7 +16,9 @@ speed up again. A clip that keeps one speed still uses `speed_percent`
   around the position.
 
 The field is left out of the file when it is empty, so older projects save the
-same bytes. Keys may lie before the clip's first frame or after its last. A trim
+same bytes. A project with a curve in it needs the second project format, as one
+with a track matte does. An older build refuses that file instead of dropping the
+curve. Keys may lie before the clip's first frame or after its last. A trim
 keeps them there, so pulling the edge out again brings the same pictures back.
 
 `source_range` of a ramped clip is the span of source frames the curve shows, with
@@ -25,8 +27,10 @@ core works it out after every edit, and refuses a document where it does not
 match. `speed_percent` keeps its last value and is not used while there is a
 curve.
 
-A curve has at most 4,096 points. It must stay inside its source over the whole
-clip, and may not overshoot between two points.
+A curve has at most 4,096 points, and its points have no tangents. It must stay
+inside its source over the whole clip, and may not overshoot between two points.
+Rounding can put the clip's last frame up to one frame past the end of the source.
+That frame shows the last picture. No earlier frame may.
 
 ## Which source frame shows
 
@@ -48,12 +52,16 @@ each frame out on its own.
 
 ## Operations
 
-- `set_clip_time_remap` stores a curve, or clears it.
+- `set_clip_time_remap` stores a curve.
 - `trim_remapped_clip` keeps the frames from `start` to `end` of a ramped clip,
   counted in its own frames. Values outside the clip make it longer.
   `trim_clip` refuses a ramped clip and names this operation.
 
-`set_clip_speed`, replacing a clip's media and fit to fill all clear the curve.
+`set_clip_speed` clears the curve. So do replacing a clip's media and fit to fill.
+
+Only a recording's picture can blend. A still, a composite shot and a sound are
+refused. The last picture of a blended clip needs no frame after it, so a blended
+clip can slip as far as any other.
 
 ## Editing with a line
 
@@ -67,11 +75,37 @@ agent's planner both use it. Its rules are:
 - The clip's first frame stays the same. Unless a stretch was held or turned
   round, so does the moment of the source its end cuts at.
 - Deleting the first or last point carries the speed at that end of the clip on
-  to the next point.
-- Linked clips get the same speeds at the same timeline frames.
-- A clip that would grow into the next one opens a gap first.
+  to the next point. Where that end held a frame, it plays on instead.
+- Before the first point of a curve and after its last one the clip holds a frame.
+  Those parts read 0% and can be changed like the others.
+- Opening a line and changing nothing gives back the same curve. An eased curve is
+  drawn as it plays and stays eased until its own stretch is changed.
+- Turning a clip round shows the same frames in the opposite order, for every kind
+  of curve. It is refused when the turned curve would need more than 4,096 points,
+  or when the clip's last frame relies on the rounding above.
 - A line with no points and one whole percent becomes `speed_percent` again, so
   100% brings the sound back.
+
+### Linked clips
+
+Linked clips play the same speeds at the same timeline frames, so sound and
+picture stay together. They need not start or end together:
+
+- One that starts before the changed clip, or ends after it, plays its own frames
+  there at its own speed, as it did.
+- One that ends earlier still ends on the same picture.
+- One whose own source runs out sooner is cut short there. If it cannot play at
+  all, the edit is refused with that clip's name.
+- One that never plays at the same time as the changed clip is left alone.
+
+Each clip that gets longer gets the room it needs on its own track. Tracks that
+ripple together move together, once. On a track with its ripple turned off, only
+the clips after the one that grows move. Track volume and pan curves there stay
+where they are. All of it is one undo step.
+
+One edit of a linked pair with 4,096 points on each clip fits in one undo step.
+
+### On the timeline
 
 **Speed** in the timeline toolbar shows the line on each clip. Drag a stretch up
 or down to change its speed. Click the line to add a point, right-click a point
@@ -80,7 +114,11 @@ a ramp between them. The scale gives slow speeds more room. A clip that runs
 backwards somewhere has its standstill in the middle.
 
 **Freeze**, **Reverse**, **Reset** and **Blend frames** are in the inspector.
-Freeze holds the frame under the playhead for one second.
+Freeze holds the frame under the playhead for one second. "Muted" shows for a clip
+whose sound its speed keeps from playing.
+
+Switching project, opening a shot and starting playback let go of every drag on
+the timeline, with nothing edited.
 
 ## For an agent
 
@@ -88,7 +126,11 @@ Freeze holds the frame under the playhead for one second.
 slow part and of the ramps around it. It centres the slow part on the picture at
 that moment and returns the exact operations at the stated revision. It applies
 nothing. When the ramp does not fit it says how many frames are missing and on
-which side. It also works on a clip inside a composite shot.
+which side. It refuses a moment that already plays at that speed. It also works on a
+clip inside a composite shot.
+
+An editor that works inside a scope can plan a ramp too. Its scope is checked when
+the plan is made and again when it is committed, as for any other edit.
 
 The timeline text shows a ramp as `speed=[0:100%,40:100%>25%,...]`: the clip's
 frame, then its speed there, with both speeds where it jumps.
@@ -103,19 +145,44 @@ are left out of dialogue tools for the same reason.
 ## Playing backwards
 
 Video files only decode forwards. Preview and export read a backward stretch in
-short runs: seek once, decode the run forwards, keep it, and show it in the
-opposite order. An export keeps up to 64 frames, and the preview runs of 8.
+runs: seek once, decode the run forwards, and show it in the opposite order. A clip
+that blends frames, and one that plays faster than real time, are read in runs too.
 
-Exporting a whole clip backwards took no longer than exporting it forwards, on a
-machine that other builds were using. Both times include encoding the file:
+An export keeps up to 64 decoded frames for each clip. They count against the same
+224 MB as the frames that are ready to show, so the run gets shorter when there is
+less room: 13 frames of 8-bit 4K footage, 8 when it blends, and fewer when
+several clips play at once.
 
-| Source | Frames | Forwards | Backwards | Seeks |
-| --- | --- | --- | --- | --- |
-| 1920 x 1080 H.264 | 480 | 22.8 s | 18.6 s | 16 |
-| 3840 x 2160 H.264 | 240 | 37.6 s | 32.7 s | 26 |
+The preview reads runs of 8 frames, or 4 where two are mixed for each one shown. It
+never works at more than 1,280 pixels wide, so this holds for 4K footage as well.
+Several sources share its memory. With room for only three frames of a source, it
+reads two at a time. With less than that, or three when two are mixed, there is no
+room for a run, and each frame costs a seek of its own.
 
-`mo4_backwards_costs_little_more_than_forwards` measures it again. Its ignored-test
-entry has the reason it does not run by default.
+Seeks for a 240-frame clip with one key frame at its start:
+
+| Speed | Frames shown | Export | Preview |
+| --- | --- | --- | --- |
+| -100% | 240 | 5 | 30 |
+| -100%, blended | 239 | 5 | 30 |
+| -200% | 120 | 5 | 15 |
+| -200%, blended | 120 | 5 | 30 |
+| -350% | 69 | 5 | 9 |
+| -350%, blended | 69 | 5 | 18 |
+
+Backwards is slower. These are times to export a whole clip to an H.264 file with
+`export_document`, encoding included: the best of three in a release build, on a
+laptop that was also building other things. Read them as a comparison only.
+
+| Clip | Forwards | Backwards | Backwards, blended |
+| --- | --- | --- | --- |
+| 1080p, 480 frames | 9.73 s | 11.63 s | 12.58 s |
+| 4K, 240 frames | 17.37 s | 19.41 s | 26.70 s |
+
+Each clip has a key frame every 240 frames.
+
+`mo4_backwards_exports_are_timed` measures it again. Its ignored-test entry has the
+reason it does not run by default.
 
 ## Left out
 
