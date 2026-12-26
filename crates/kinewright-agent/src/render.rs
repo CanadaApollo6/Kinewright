@@ -1591,7 +1591,7 @@ fn source_frame_and_seconds(frame: TimeCode, fps: Option<Rational>) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
     use kinewright_core::{
@@ -2979,6 +2979,85 @@ assets:
         let expected = r"asset 4 silences fps=30/1 threshold=-40.00dBFS min_duration=6f/0.200s spans=1
 36f/1.200s..60f/2.000s duration=24f/0.800s";
         assert_eq!(rendered, expected);
+    }
+
+    pub(crate) fn recording() -> Document {
+        let mut document = fixture();
+        let track = &mut document.tracks[0];
+        track.kind = TrackKind::Audio;
+        track.clips.truncate(1);
+        let clip = &mut track.clips[0];
+        clip.link = None;
+        clip.transition_in = None;
+        clip.effects.clear();
+        document.duration = TimeCode(90);
+        document.validate().unwrap();
+        document
+    }
+
+    pub(crate) fn shifted_split(document: &mut Document) {
+        use kinewright_core::{AudioEdit, Operation};
+        for edit in [
+            AudioEdit::Convert {
+                decoded_frames: 191_999,
+            },
+            AudioEdit::Move {
+                track: TrackId(7),
+                at: 1,
+            },
+            AudioEdit::Split { at: 1_600 },
+        ] {
+            Operation::EditSampleAudio {
+                clip: ClipId(10),
+                edit,
+            }
+            .apply(document)
+            .unwrap();
+        }
+        document.validate().unwrap();
+    }
+
+    #[test]
+    fn sample_projection_clamps_after_a_shifted_split() {
+        let mut document = recording();
+        let mut span = TimelineSilenceSpan {
+            asset: AssetId(4),
+            track: TrackId(7),
+            clip: ClipId(10),
+            source_start: TimeCode(30),
+            source_end: TimeCode(120),
+            project_start: TimeCode(0),
+            project_end: TimeCode(90),
+        };
+        let report = |doc: &Document, span, transcripts: &BTreeMap<_, _>| {
+            render_timeline_silences(
+                doc,
+                TimeCode(0)..TimeCode(90),
+                &[span],
+                transcripts,
+                TimeCode(1),
+            )
+        };
+        let empty = BTreeMap::new();
+        assert!(report(&document, span, &empty).contains("project=3f/0.100s..87f/2.900s"));
+        shifted_split(&mut document);
+        // The right piece keeps one sample of frame 30. Its last frame lacks one sample.
+        span.clip = document.tracks[0].clips[1].id;
+        span.project_start = TimeCode(1);
+        assert!(report(&document, span, &empty).contains("project=3f/0.100s..88f/2.933s"));
+        let transcript = Arc::new(AssetTranscript {
+            asset: span.asset,
+            source_fps: document.fps,
+            content_sha256: "fixture".into(),
+            words: vec![],
+        });
+        let transcripts = BTreeMap::from([(span.asset, transcript)]);
+        assert!(report(&document, span, &transcripts).contains("project=1f/0.033s..90f/3.000s"));
+        assert!(
+            cuttable_timeline_silences(&document, &[span], &transcripts, TimeCode(1)).is_empty()
+        );
+        document.tracks[0].clips[1].enabled = false;
+        assert!(report(&document, span, &transcripts).ends_with("spans=0"));
     }
 
     #[test]

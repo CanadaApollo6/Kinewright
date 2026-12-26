@@ -1142,13 +1142,7 @@ impl KinewrightMcp {
             None => DEFAULT_BEAT_STRENGTH_BASIS_POINTS,
         };
         let range = args.range.map(|range| range.start..range.end);
-        let referenced_assets = document
-            .tracks
-            .iter()
-            .flat_map(|track| &track.clips)
-            .filter(|clip| clip.content.is_media())
-            .map(|clip| clip.asset)
-            .collect::<BTreeSet<_>>();
+        let referenced_assets = beat_pacing_assets(&document);
         let mut pending = Vec::new();
         let mut unavailable = Vec::new();
         for asset_id in &referenced_assets {
@@ -1670,6 +1664,16 @@ pub(super) fn beat_montage_analysis_state(
     }
 }
 
+fn beat_pacing_assets(document: &Document) -> BTreeSet<AssetId> {
+    document
+        .tracks
+        .iter()
+        .flat_map(|track| &track.clips)
+        .filter(|clip| clip.content.is_media())
+        .map(|clip| clip.asset)
+        .collect::<BTreeSet<_>>()
+}
+
 pub(super) fn timeline_contains_asset(
     document: &Document,
     asset_id: AssetId,
@@ -2142,4 +2146,34 @@ pub(super) fn render_timeline_beats(
     }
     output.pop();
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::tests::{recording, shifted_split};
+    use kinewright_core::{TrackId, TrackMix};
+
+    #[test]
+    fn sample_projection_beat_readiness_and_music_overlap() {
+        let mut document = recording();
+        let asset = AssetId(4);
+        let last = TimeCode(89)..TimeCode(90);
+        assert_eq!(beat_pacing_assets(&document), BTreeSet::from([asset]));
+        assert!(timeline_contains_asset(&document, asset, &last));
+        shifted_split(&mut document);
+        assert_eq!(beat_pacing_assets(&document), BTreeSet::from([asset]));
+        assert!(timeline_contains_asset(&document, asset, &last));
+        assert!(!timeline_contains_asset(
+            &document,
+            asset,
+            &(TimeCode(90)..TimeCode(91))
+        ));
+        assert!(!timeline_contains_asset(&document, AssetId(5), &last));
+        let mut mix = TrackMix::neutral(TrackId(7));
+        mix.mute = true;
+        document.audio_mix.tracks.push(mix);
+        assert!(beat_pacing_assets(&document).is_empty());
+        assert!(!timeline_contains_asset(&document, asset, &last));
+    }
 }
