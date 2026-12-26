@@ -1,10 +1,10 @@
 //! Whole clips landing in one edit.
 use super::{
-    ClipId, Document, LinkId, OpError, TimeCode, Timeline, TrackId, delete_clip, find_clip,
+    ClipId, Document, LinkId, OpError, TimeCode, Timeline, TitleEnds, TrackId, find_clip,
     overwrite::{Covered, clear, covered_by},
-    ripple_insert_for_tracks, split_clip, validate_clip_selection,
+    ripple_insert_for_tracks, split_clip_beside, validate_clip_selection,
 };
-use crate::{Clip, ThreePointMode};
+use crate::{Clip, ThreePointMode, parenting::Heirs};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -74,27 +74,28 @@ pub(super) fn apply(
     // stay until all cuts are made, so a piece cut from another clip can never
     // take one of their ids.
     place(doc, pasted)?;
+    let new = ids(pasted);
     match mode {
         ThreePointMode::Overwrite => {
             let covered = coverage(doc.timeline(), pasted, remove)?;
-            clear(doc, covered)?;
-            for clip in remove {
-                delete_clip(doc, *clip)?;
-            }
-            Ok(())
+            clear(doc, covered, remove, &new)
         }
         ThreePointMode::Insert => {
             let (at, duration) = extent(doc.timeline(), pasted)?;
-            let mut spared = ids(pasted);
-            spared.extend(remove);
+            let gone: HashSet<_> = remove.iter().copied().collect();
+            let spared: HashSet<_> = new.union(&gone).copied().collect();
             let mut tracks: Vec<_> = pasted.iter().map(|pasted| pasted.track).collect();
             tracks.sort_unstable();
             tracks.dedup();
-            cut_at(doc, &tracks, &spared, at)?;
+            cut_at(doc, &tracks, &spared, &new, at)?;
+            let heirs = Heirs::of(doc, &gone, &new);
             for track in &mut doc.tracks {
                 track.clips.retain(|clip| !spared.contains(&clip.id));
             }
-            ripple_insert_for_tracks(doc, &tracks, at, duration, |doc| place(doc, pasted))
+            let mut pasted = pasted.to_vec();
+            heirs.take_over(doc.tracks.iter_mut().flat_map(|track| &mut track.clips));
+            heirs.take_over(pasted.iter_mut().map(|pasted| &mut pasted.clip));
+            ripple_insert_for_tracks(doc, &tracks, at, duration, |doc| place(doc, &pasted))
         }
     }
 }
@@ -135,6 +136,7 @@ fn cut_at(
     doc: &mut Document,
     tracks: &[TrackId],
     spared: &HashSet<ClipId>,
+    pasted: &HashSet<ClipId>,
     at: TimeCode,
 ) -> Result<(), OpError> {
     let mut straddling = Vec::new();
@@ -151,7 +153,7 @@ fn cut_at(
     let mut pieces = BTreeMap::<LinkId, Vec<ClipId>>::new();
     for (clip, link) in straddling {
         let piece = doc.next_clip_id()?;
-        split_clip(doc, clip, at)?;
+        split_clip_beside(doc, clip, at, pasted, TitleEnds::Restart)?;
         if let Some(link) = link {
             pieces.entry(link).or_default().push(piece);
         }

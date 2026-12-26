@@ -603,6 +603,7 @@ fn fixture_document() -> Document {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                     time_remap: None,
                 },
                 Clip {
@@ -624,6 +625,7 @@ fn fixture_document() -> Document {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                     time_remap: None,
                 },
             ],

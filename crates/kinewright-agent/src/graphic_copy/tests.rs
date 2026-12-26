@@ -11,6 +11,8 @@ use super::*;
 mod built_in;
 mod mattes;
 mod overlap;
+mod parents;
+mod shapes;
 mod timing;
 
 const CARD: CompositeId = CompositeId(1);
@@ -100,7 +102,7 @@ fn project() -> Document {
             5,
             25,
             Title {
-                text: "Ada Lovelace".to_owned(),
+                text: "Ada Lovelace".into(),
                 alignment: TitleAlignment::Left,
                 background_scrim: false,
                 fade_out_frames: TimeCode(4),
@@ -113,7 +115,7 @@ fn project() -> Document {
             30,
             30,
             Title {
-                text: "Analyst".to_owned(),
+                text: "Analyst".into(),
                 ..Title::default()
             },
         ),
@@ -142,7 +144,7 @@ fn project() -> Document {
         Operation::AddTransition {
             clip: PERSON,
             transition: Transition {
-                name: "crossfade".to_owned(),
+                name: "crossfade".into(),
                 duration: TimeCode(6),
             },
         },
@@ -227,6 +229,7 @@ fn selected(chosen: &[(ClipId, &str)]) -> TemplateFields {
             .map(|(clip, name)| TemplateField {
                 clip: *clip,
                 name: (*name).to_owned(),
+                outline: false,
             })
             .collect(),
     )
@@ -262,8 +265,11 @@ fn two_columns_fill_named_fields_without_resetting_other_edits() {
     let mut second = fields(&next, placed.composite).unwrap();
     let shot = next.composite(placed.composite).unwrap();
     fill_from_table(shot, &mut second, "Player\tGeorge Kittle\nYards\t1,106").unwrap();
-    assert_ne!(second[0].clip(), PERSON);
-    assert_eq!(second[0], title_text(second[0].clip(), "George Kittle"));
+    assert_ne!(second[0].part().clip, PERSON);
+    assert_eq!(
+        second[0],
+        title_text(second[0].part().clip, "George Kittle")
+    );
 }
 
 #[test]
@@ -395,7 +401,7 @@ fn new_words_and_colours_change_only_the_copy() {
     let ClipContent::Title(title) = &mut expected[1].clips[0].content else {
         panic!("the name is a title");
     };
-    title.text = "Rear Admiral Grace Hopper".to_owned();
+    title.text = "Rear Admiral Grace Hopper".into();
     title.words_revealed_curve = Some(Box::new(curve(&[(0, 0), (10, 4)])));
     assert_eq!(look(&after, plan.composite), expected);
 }
@@ -825,4 +831,31 @@ fn names_and_changes_are_checked() {
     );
     // An emptied line is a one-line lower third.
     copy(&document, "Copy", &[title_text(ROLE, "")]).unwrap();
+}
+
+/// A window's values on a mask that shows no window were never seen. A copy
+/// leaves them out instead of being refused for them.
+#[test]
+fn a_copy_leaves_out_window_values_that_never_show() {
+    let mut document = project();
+    let mask = |id, name: &str| Effect {
+        keyframes: BTreeMap::new(),
+        ..effect(id, "mask", name, &[(0, 1)])
+    };
+    let mut hidden = mask(20, "invert");
+    let feather = ParamValue::Integer(400);
+    (hidden.parameters).insert("window0_feather_basis_points".to_owned(), feather);
+    let shown = mask(21, "window_count");
+    layer(&mut document, BAR).effects = vec![hidden, shown.clone()];
+    layer(&mut document, LOOK).effects = vec![mask(22, "combine_token")];
+    document.validate().unwrap();
+
+    let plan = copy(&document, "Copy", &[]).unwrap();
+    let after = applied(&document, &plan);
+    let made = look(&after, plan.composite);
+    let masks: Vec<Vec<&str>> = (made.iter().flat_map(|track| &track.clips))
+        .flat_map(|clip| &clip.effects)
+        .map(|effect| effect.parameters.keys().map(String::as_str).collect())
+        .collect();
+    assert_eq!(masks, [vec!["invert"], vec!["window_count"], vec![]]);
 }

@@ -423,6 +423,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
             time_remap: None,
         }
     }
@@ -676,6 +677,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
             time_remap: None,
         };
         let mut document = Document {

@@ -909,33 +909,44 @@ fn typed_numeric_returns_reach_every_producer_family() {
         NumericFamily::TrackGain,
         NumericFamily::MixerEffect,
     ] {
-        let mut h = WheelProbe::with_setup(|d| family.setup(d));
-        let (output, _) = h.numeric_frame(vec![], |ui, doc, p| family.draw(ui, doc, p));
-        let position = family.position(&output);
-        focus_numeric(&mut h, family, position);
-        h.numeric_frame(
-            vec![egui::Event::Text(family.away().into())],
-            |ui, doc, p| family.draw(ui, doc, p),
-        );
-        h.numeric_frame(vec![enter_numeric()], |ui, doc, p| family.draw(ui, doc, p));
-        collect(&mut h.edits);
-        assert!(
-            h.edits.waiting_for_ack(),
-            "NUMERIC_TYPED_EXCURSION_WAITS {family:?}"
-        );
-        focus_numeric(&mut h, family, position);
-        h.numeric_frame(replace_numeric("0"), |ui, doc, p| family.draw(ui, doc, p));
-        h.numeric_frame(vec![enter_numeric()], |ui, doc, p| family.draw(ui, doc, p));
-        h.edits.end_gestures();
-        h.drain();
-        assert_eq!(
-            family.value(&h.core.export_history().unwrap().history().document),
-            0,
-            "NUMERIC_TYPED_RETURN_FINAL {family:?}"
-        );
-        assert!(!h.edits.pending());
-        assert_eq!(h.edits.message(), None);
+        check_typed_return(family, false);
+        check_typed_return(family, true);
     }
+}
+
+fn check_typed_return(family: NumericFamily, undo_first: bool) {
+    let mut h = WheelProbe::with_setup(|d| family.setup(d));
+    if undo_first {
+        h.edits.submit(Command::Undo, &h.permit).unwrap();
+        assert!(h.edits.history_pending());
+    }
+    let (output, _) = h.numeric_frame(vec![], |ui, doc, p| family.draw(ui, doc, p));
+    let position = family.position(&output);
+    focus_numeric(&mut h, family, position);
+    let (_, typed) = h.numeric_frame(
+        vec![egui::Event::Text(family.away().into())],
+        |ui, doc, p| family.draw(ui, doc, p),
+    );
+    let (_, committed) =
+        h.numeric_frame(vec![enter_numeric()], |ui, doc, p| family.draw(ui, doc, p));
+    assert!(typed + committed > 0, "no edit from {family:?}");
+    collect(&mut h.edits);
+    assert!(
+        h.edits.waiting_for_ack(),
+        "NUMERIC_TYPED_EXCURSION_WAITS {family:?}"
+    );
+    focus_numeric(&mut h, family, position);
+    h.numeric_frame(replace_numeric("0"), |ui, doc, p| family.draw(ui, doc, p));
+    h.numeric_frame(vec![enter_numeric()], |ui, doc, p| family.draw(ui, doc, p));
+    h.edits.end_gestures();
+    h.drain();
+    assert_eq!(
+        family.value(&h.core.export_history().unwrap().history().document),
+        0,
+        "NUMERIC_TYPED_RETURN_FINAL {family:?}, undo first {undo_first}"
+    );
+    assert!(!h.edits.pending());
+    assert_eq!(h.edits.message(), None);
 }
 #[test]
 fn invalid_numeric_text_and_unchanged_focus_make_no_edit() {

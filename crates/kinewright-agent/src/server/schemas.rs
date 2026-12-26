@@ -313,6 +313,9 @@ pub(super) struct TrackMaskArgs {
     pub(super) clip_id: ClipId,
     /// Stable mask effect id on the clip.
     pub(super) effect_id: EffectId,
+    /// Which window to follow, `0..=3`. Required when the mask holds windows.
+    #[serde(default)]
+    pub(super) window_index: Option<u8>,
     /// First clip-local frame to track. Defaults to zero.
     #[serde(default)]
     pub(super) start_local_frame: Option<TimeCode>,
@@ -2085,13 +2088,13 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         .with_annotations(read_only()),
         Tool::new(
             "get_composite_shot",
-            "Open one composite shot (a nested timeline that clips can show) and return what is inside it, exactly as get_timeline_state reports the main timeline, with its timeline_revision, plus a PNG of the shot on its own when timecode is given. Every frame, track id and clip id is the shot's own. template_fields is all, or the named title texts and solid colors plan_graphic_copy can change; set it with set_template_fields. get_timeline_state lists the shots. Edit inside one with an in_composite operation in prepare_edit_plan; create, place and unpack shots with make_composite, add_composite, add_composite_clip and break_composite. Read-only.",
+            "Open one composite shot (a nested timeline that clips can show) and return what is inside it, exactly as get_timeline_state reports the main timeline, with its timeline_revision, plus a PNG of the shot on its own when timecode is given. Every frame, track id and clip id is the shot's own. template_fields is all, or the named title texts, solid colors and shape colors plan_graphic_copy can change; set it with set_template_fields. get_timeline_state lists the shots. Edit inside one with an in_composite operation in prepare_edit_plan; create, place and unpack shots with make_composite, add_composite, add_composite_clip and break_composite. Read-only.",
             schema_object::<CompositeShotArgs>(),
         )
         .with_annotations(read_only()),
         Tool::new(
             "plan_graphic_copy",
-            "Prepare an independent copy of a title shot on the main timeline. Read template_fields in get_composite_shot. For each change give a field name (ASCII case ignored) or clip id and either text or color. When all layers are editable by default, use clip ids. Change each layer once. The shot may contain titles, solids and adjustment layers. Optional duration changes only the still part between entrance and exit. Check source_hold for the original frame range and minimum_duration. Uses the top video track if free or adds one. Review the prepared_edit_plan before commit_edit_plan.",
+            "Prepare an independent copy of a shot with titles or shapes on the main timeline. Read template_fields in get_composite_shot. For each change give a field name (ASCII case ignored) or clip id and either text or color, or a clip id and outline for a shape's outline color. When all layers are editable by default, use clip ids. Change each once. A color equal to the field's present one keeps its keys. The shot may contain titles, solids, shapes and adjustment layers. Optional duration changes only the still part between entrance and exit. Check source_hold for the original frame range and minimum_duration. Uses the top video track if free or adds one. Review the prepared_edit_plan before commit_edit_plan.",
             schema_object::<super::graphic_copies::Request>(),
         )
         .with_annotations(read_only()),
@@ -2199,13 +2202,13 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         .with_annotations(read_only()),
         Tool::new(
             "track_mask_region",
-            "Track an existing bounded mask region through one media clip using deterministic sequential template matching on isolated compositor frames. Returns confidence observations plus revision-gated SetEffectKeyframes operations for the mask center; it never silently mutates the timeline. The tracking template is the stored region rescaled onto the composite, so mask width_percent x layer scale and height_percent x layer scale must each be in 1..=75 at every sampled frame.",
+            "Track an existing bounded mask region through one media clip using deterministic sequential template matching on isolated compositor frames. Returns confidence observations plus revision-gated SetEffectKeyframes operations for the mask center; it never silently mutates the timeline. When the mask holds windows, window_index names the one to follow; its centre is then smoothed and low-confidence samples are dropped and reported, as track_matte_window does. The tracking template is the stored region rescaled onto the composite, so mask width_percent x layer scale and height_percent x layer scale must each be in 1..=75 at every sampled frame.",
             schema_object::<TrackMaskArgs>(),
         )
         .with_annotations(read_only()),
         Tool::new(
             "inspect_grade_matte",
-            "Measure one colour node's matte coverage at one exact project frame: covered/full/partial pixel counts, covered_basis_points, a 16-bucket coverage histogram, the tightest bounding box, the coverage-weighted centroid, the resolved 47 matte integers, active/inactive_reason, full renderer provenance, and a PNG of the coverage itself. This is the Matte (this correction), not the Mask (layer alpha) - the two never interact. Read-only; it mutates nothing. A node that is inactive, carries no matte, or that this build cannot proof fails typed rather than returning a blank frame.",
+            "Measure one colour node's matte coverage at one exact project frame: covered/full/partial pixel counts, covered_basis_points, a 16-bucket coverage histogram, the tightest bounding box, the coverage-weighted centroid, the resolved 47 matte integers, active/inactive_reason, full renderer provenance, and a PNG of the coverage itself. A mask or chroma_key effect id measures that layer alpha instead: 255 is kept, 0 is removed. Read-only. A node that is inactive, carries no matte, or that this build cannot proof fails typed rather than returning a blank frame.",
             schema_object::<InspectGradeMatteArgs>(),
         )
         .with_annotations(read_only()),
@@ -2225,7 +2228,7 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         .with_annotations(read_only()),
         Tool::new(
             "motion_track",
-            "List or inspect named subject tracks. Save a track_graphic pass with its first follower. Attach a graphic using recorded channels or centre an existing mask or active zero-based matte window without decoding. Correct replaces the correction list and retracks all followers together. Detach keeps keys. Remove only unused tracks. Edits return prepared_edit_plan. Review held_frames, recovered_frames and carried_pose_frames before committing.",
+            "List or inspect named subject tracks. Save a track_graphic pass with its first follower. Attach a graphic using recorded channels or centre an existing mask, or one active zero-based window of a mask (mask_window) or colour node (matte_window), without decoding. Correct replaces the correction list and retracks all followers together. Detach keeps keys. Remove only unused tracks. Edits return prepared_edit_plan. Review held_frames, recovered_frames and carried_pose_frames before committing.",
             schema_object::<super::tracked_graphics::shared::tools::Request>(),
         )
         .with_annotations(read_only()),
@@ -2278,6 +2281,18 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
             schema_object::<super::angle_cuts::Request>(),
         )
         .with_annotations(read_only()),
+        Tool::new(
+            "queue_transparent_export",
+            "Queue one clip as numbered 16-bit PNG files that keep its transparency (sRGB, straight alpha), one file per project frame at the full frame size, without sound. Works for titles, solids, stills, footage and composite shots, also for a clip inside a shot. output_folder must be new or empty, and appears only when every file is written and checked. The clip keeps its effects, title reveal, fades and track matte. Its blend mode, adjustments above it and the picture a push would move are left out, and the job's notes name them. A clip that is the track matte of others is exported as its own picture. Adjustment clips are refused. Follow it with get_export_jobs, whose report counts files, empty frames and clipped_frames, where see-through pixels were brighter than a PNG can hold. Stop it with cancel_export.",
+            schema_object::<super::transparent_export::Request>(),
+        )
+        .with_annotations(
+            ToolAnnotations::new()
+                .read_only(false)
+                .destructive(false)
+                .idempotent(false)
+                .open_world(true),
+        ),
     ]
 }
 

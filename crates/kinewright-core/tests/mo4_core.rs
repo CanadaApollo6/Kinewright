@@ -1806,3 +1806,222 @@ fn speed_prefix_the_sound_rate_cancels_the_fraction_at_a_late_start() {
         assert_eq!(after.position(TimeCode(local)), 1001 * (local + 1));
     }
 }
+
+#[test]
+fn a_cut_in_a_reversed_or_frozen_parent_keeps_the_right_half_with_its_child() {
+    for points in [vec![(0, 90000), (59, 31000)], vec![(0, 47000)]] {
+        let mut doc = project();
+        doc.tracks[1].kind = TrackKind::Video;
+        let parent = place(&mut doc, V1, 1, 10, 60);
+        let child = place(&mut doc, A1, 2, 10, 60);
+        ramp(&mut doc, parent, &line(&points, 60));
+        apply(
+            &mut doc,
+            &Operation::SetClipParent {
+                clip: child,
+                parent: Some(parent),
+                keep_at: None,
+                offset: None,
+            },
+        );
+        let right = doc.next_clip_id().unwrap();
+        apply(
+            &mut doc,
+            &Operation::SplitClip {
+                clip: parent,
+                at: TimeCode(31),
+            },
+        );
+        let later = doc.next_clip_id().unwrap();
+        apply(
+            &mut doc,
+            &Operation::SplitClip {
+                clip: child,
+                at: TimeCode(31),
+            },
+        );
+        assert_eq!(doc.clip(later).unwrap().parent_clip(), Some(right));
+        apply(&mut doc, &Operation::DeleteClip { clip: parent });
+        assert_eq!(doc.clip(child).unwrap().parent_clip(), Some(right));
+    }
+}
+
+#[test]
+fn matching_source_edges_do_not_join_two_different_speed_curves() {
+    let mut doc = project();
+    doc.tracks[1].kind = TrackKind::Video;
+    let parent = place(&mut doc, V1, 1, 10, 30);
+    let other = place(&mut doc, V1, 1, 40, 30);
+    let child = place(&mut doc, A1, 2, 10, 60);
+    ramp(&mut doc, parent, &line(&[(0, 0), (29, 29000)], 30));
+    ramp(&mut doc, other, &line(&[(0, 30000), (29, 88000)], 30));
+    assert_eq!(
+        doc.clip(parent).unwrap().source_range.end,
+        doc.clip(other).unwrap().source_range.start
+    );
+    apply(
+        &mut doc,
+        &Operation::SetClipParent {
+            clip: child,
+            parent: Some(parent),
+            keep_at: None,
+            offset: None,
+        },
+    );
+    let before = doc.clone();
+    assert!(matches!(
+        Operation::DeleteClip { clip: parent }.apply(&mut doc),
+        Err(OpError::MissingClipParent { .. })
+    ));
+    assert_eq!(doc, before);
+}
+
+#[test]
+fn a_parent_keeps_time_with_a_cut_child_until_the_cut_piece_moves() {
+    // Reverse, freeze, and a turn that makes the two halves show the same
+    // source frames. A source range alone cannot identify which part moved.
+    for keys in [
+        vec![(0, 90_000), (59, 31_000)],
+        vec![(0, 47_000)],
+        vec![(0, 0), (29, 58_000), (30, 58_000), (59, 0)],
+    ] {
+        let mut start = project();
+        start.tracks[1].kind = TrackKind::Video;
+        let parent = place(&mut start, V1, 1, 0, 100);
+        let child = place(&mut start, A1, 2, 0, 60);
+        ramp(&mut start, child, &line(&keys, 60));
+        apply(
+            &mut start,
+            &Operation::AddEffect {
+                clip: parent,
+                effect: Effect {
+                    id: EffectId(1),
+                    name: "transform".into(),
+                    parameters: BTreeMap::new(),
+                    keyframes: BTreeMap::from([(
+                        "x_percent".into(),
+                        line(&[(0, 0), (99, 99)], 100).curve,
+                    )]),
+                    enabled: true,
+                    enabled_curve: None,
+                },
+            },
+        );
+        apply(
+            &mut start,
+            &Operation::SetClipParent {
+                clip: child,
+                parent: Some(parent),
+                keep_at: None,
+                offset: None,
+            },
+        );
+        let mut split = start.clone();
+        let right = split.next_clip_id().unwrap();
+        apply(
+            &mut split,
+            &Operation::SplitClip {
+                clip: child,
+                at: TimeCode(30),
+            },
+        );
+        assert!(slipped_layers(&start, &split).is_empty(), "{keys:?}");
+        apply(
+            &mut split,
+            &Operation::MoveClip {
+                clip: right,
+                to_track: A1,
+                to: TimeCode(31),
+            },
+        );
+        assert_eq!(slipped_layers(&start, &split), [right], "{keys:?}");
+        let mut trimmed = start.clone();
+        apply(
+            &mut trimmed,
+            &Operation::TrimRemappedClip {
+                clip: child,
+                start: TimeCode(10),
+                end: TimeCode(50),
+            },
+        );
+        assert!(slipped_layers(&start, &trimmed).is_empty(), "{keys:?}");
+        assert!(
+            CarriedLayers::between(&start, &trimmed).moved.is_empty(),
+            "{keys:?}"
+        );
+    }
+}
+
+#[test]
+fn overwriting_two_identical_freezes_keeps_the_second_tail_in_time_with_its_parent() {
+    let mut before = project();
+    before.tracks[1].kind = TrackKind::Video;
+    let parent = place(&mut before, V1, 1, 0, 121);
+    apply(
+        &mut before,
+        &Operation::AddEffect {
+            clip: parent,
+            effect: Effect {
+                id: EffectId(1),
+                name: "transform".into(),
+                parameters: BTreeMap::new(),
+                keyframes: BTreeMap::from([(
+                    "x_percent".into(),
+                    line(&[(0, 0), (120, 90)], 121).curve,
+                )]),
+                enabled: true,
+                enabled_curve: None,
+            },
+        },
+    );
+    for at in [0, 60] {
+        let child = place(&mut before, A1, 2, at, 60);
+        ramp(&mut before, child, &line(&[(0, 47_000)], 60));
+        apply(
+            &mut before,
+            &Operation::SetClipParent {
+                clip: child,
+                parent: Some(parent),
+                keep_at: None,
+                offset: None,
+            },
+        );
+    }
+    let cover = place(&mut before, A1, 3, 120, 70);
+    let mut after = before.clone();
+    apply(
+        &mut after,
+        &Operation::OverwriteMove {
+            moves: vec![ClipMove {
+                clip: cover,
+                to_track: A1,
+                to: TimeCode(20),
+            }],
+        },
+    );
+
+    // Both freezes match the shifted key, but only the second had it at timeline frame 60.
+    let tail = after.tracks[1]
+        .clips
+        .iter()
+        .find(|clip| clip.timeline_start == TimeCode(90))
+        .unwrap();
+    assert_eq!(tail.parent_clip(), Some(parent));
+    assert_eq!(
+        tail.time_remap.as_deref(),
+        Some(&line(&[(-30, 47_000)], 30))
+    );
+    let tail = tail.id;
+    assert!(before.clip(tail).is_none());
+    assert!(slipped_layers(&before, &after).is_empty());
+
+    apply(
+        &mut after,
+        &Operation::MoveClip {
+            clip: tail,
+            to_track: A1,
+            to: TimeCode(91),
+        },
+    );
+    assert_eq!(slipped_layers(&before, &after), [tail]);
+}

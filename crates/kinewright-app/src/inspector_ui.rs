@@ -15,7 +15,8 @@ use kinewright_core::{
     ParamValue, ResolvedCurves, TITLE_COLORS, TITLE_FONT_SIZES, TITLE_MAX_WORDS,
     TRANSITION_DESCRIPTORS, TimeCode, Title, TitleAlignment, TitlePosition, TrackKind, Transition,
     color_node_inactive_reason, effect_compatibility_stage, envelope_coalesce_key, is_audio_effect,
-    is_legacy_display_effect, is_lut_color_node, is_matte_capable_color_node, is_matte_parameter,
+    is_hold_only_parameter, is_legacy_display_effect, is_lut_color_node,
+    is_matte_capable_color_node, is_matte_parameter,
 };
 use kinewright_media::BuiltinLook;
 
@@ -28,9 +29,14 @@ use crate::{
     media_workflow::{paint_source_status, source_display_state},
     theme::{self, color, size, space, type_size},
     timeline_ui::{is_internal_marker, linked_members, linked_transition_operations},
+    viewer_tool::{ToolChoice, ViewerTool},
 };
 
+mod color_keys;
+pub(crate) mod key_card;
+pub(crate) mod mask_card;
 mod motion_graph;
+mod shape_section;
 pub(crate) use motion_graph::graph_has_focus;
 
 const INSPECTOR_MAX_HEIGHT: f32 = 360.0;
@@ -106,6 +112,10 @@ pub(crate) struct InspectorEdits {
     /// like a control that simply did nothing. They travel out with the rest
     /// of the frame's edits instead, and land where every other failure does.
     errors: Vec<String>,
+    /// The viewer tool a card opened, or closed, this frame.
+    viewer_tool_choice: Option<ToolChoice>,
+    /// The open viewer tool whose card was drawn this frame.
+    viewer_tool_report: Option<ViewerTool>,
 }
 
 /// One live A/B hold, as the card reports it (CC4 §7).
@@ -167,7 +177,7 @@ impl InspectorEdits {
         self.operations.push(operation);
     }
 
-    fn extend(&mut self, operations: impl IntoIterator<Item = Operation>) {
+    pub(crate) fn extend(&mut self, operations: impl IntoIterator<Item = Operation>) {
         let before = self.operations.len();
         self.operations.extend(operations);
         if self.operations.len() != before {
@@ -266,6 +276,22 @@ impl InspectorEdits {
     /// that read the count.
     fn record_matte_window_selection(&mut self, window: usize, window_count: usize) {
         self.matte_selected_window = Some((window, window_count));
+    }
+
+    pub(crate) const fn choose_viewer_tool(&mut self, choice: ToolChoice) {
+        self.viewer_tool_choice = Some(choice);
+    }
+
+    pub(crate) const fn report_viewer_tool(&mut self, tool: ViewerTool) {
+        self.viewer_tool_report = Some(tool);
+    }
+
+    pub(crate) const fn viewer_tool_choice(&self) -> Option<ToolChoice> {
+        self.viewer_tool_choice
+    }
+
+    pub(crate) const fn viewer_tool_report(&self) -> Option<ViewerTool> {
+        self.viewer_tool_report
     }
 
     #[cfg(test)]
@@ -1008,6 +1034,7 @@ impl KinewrightApp {
         if let Some(target) = edits.matte_expanded {
             self.matte_overlay.report_expanded(target);
         }
+        self.follow_viewer_tool(&edits);
         if let Some((window, window_count)) = edits.matte_selected_window {
             self.matte_overlay.select_window(window, window_count);
         }
@@ -1190,11 +1217,12 @@ impl KinewrightApp {
             .and_then(|id| self.focused().view().clip(id))
             .cloned()
         {
+            self.publish_viewer_tool(ui.ctx(), &clip);
             match &clip.content {
                 ClipContent::Media => self.media_clip_inspector(ui, &clip),
                 ClipContent::Title(title) => self.title_inspector(ui, &clip, title),
                 ClipContent::Freeze(freeze) => self.freeze_clip_inspector(ui, &clip, freeze),
-                ClipContent::Adjustment | ClipContent::Solid(_) => {
+                ClipContent::Adjustment | ClipContent::Solid(_) | ClipContent::Shape(_) => {
                     self.generated_clip_inspector(ui, &clip);
                 }
                 ClipContent::Composite(shot) => self.shot_clip_inspector(ui, &clip, *shot),
@@ -1570,7 +1598,12 @@ impl KinewrightApp {
             ClipContent::Solid(color) => Some(color),
             _ => None,
         };
-        let kind = solid.map_or("Adjustment", |_| "Solid");
+        let kind = match &clip.content {
+            ClipContent::Solid(_) if crate::parent_ui::is_controller(clip) => "Controller",
+            ClipContent::Solid(_) => "Solid",
+            ClipContent::Shape(shape) => shape.label(),
+            _ => "Adjustment",
+        };
         ui.label(egui::RichText::new(kind).font(theme::semibold(type_size::BODY)));
         let duration = document.clip_duration(clip).unwrap_or(TimeCode::ZERO);
         data_row(ui, "Duration", &frame_readout(duration, document.fps));
@@ -1584,6 +1617,9 @@ impl KinewrightApp {
                 .as_ref()
                 .and_then(|attachment| attachment.desired_solid_color(clip.id));
             solid_color_row(ui, clip.id, color, desired, &mut pending);
+        }
+        if let ClipContent::Shape(shape) = clip.content {
+            shape_section::shape_section(ui, clip, shape, playhead_local, duration, &mut pending);
         }
         let availability = &self.focused().lut_availability;
         let qc_clipping = self.color_qc.node_clipping();
@@ -1636,9 +1672,9 @@ impl KinewrightApp {
         let draft = self
             .focused_mut()
             .title_text_draft
-            .get_or_insert_with(|| (clip.id, title.text.clone()));
+            .get_or_insert_with(|| (clip.id, title.text.to_string()));
         if draft.0 != clip.id {
-            *draft = (clip.id, title.text.clone());
+            *draft = (clip.id, title.text.to_string());
         }
         let response = ui
             .scope(|ui| {
@@ -1658,7 +1694,7 @@ impl KinewrightApp {
                 && ui
                     .input(|input| input.modifiers.command && input.key_pressed(egui::Key::Enter)));
         let mut pending = InspectorEdits::default();
-        if submit_text && draft.1 != title.text {
+        if submit_text && draft.1.as_str() != title.text.as_ref() {
             pending.push(title_param_operation(
                 clip.id,
                 "text",
@@ -1773,6 +1809,15 @@ impl KinewrightApp {
             ui,
             clip.id,
             title,
+            playhead_local,
+            clip_duration,
+            &mut pending,
+        );
+        crate::title_moves_ui::section(
+            ui,
+            clip.id,
+            title,
+            title_document.fps,
             playhead_local,
             clip_duration,
             &mut pending,
@@ -1895,7 +1940,7 @@ impl LookInspectorContext<'_> {
         label: &str,
     ) -> egui::Response {
         ui.add_enabled(
-            !self.document.has_linked_colour_windows(clip, effect),
+            !self.document.has_linked_windows(clip, effect),
             egui::Button::new(label).small(),
         )
         .on_disabled_hover_text(
@@ -1953,7 +1998,7 @@ fn effects_section(
         }
         // MO1 R22: motion effects live on MOTION cards, whose sliders
         // auto-key; the generic static slider would write shadowed statics.
-        if is_motion_effect(&effect.name) {
+        if is_motion_effect(&effect.name) || effect.name == kinewright_core::SHAPE_EFFECT {
             continue;
         }
 
@@ -2957,6 +3002,7 @@ pub(crate) fn matte_gesture_coalesce_key(
         MatteHit::Move => matte_window_move_coalesce_key(clip, effect, window),
         MatteHit::Resize(_) => matte_window_resize_coalesce_key(clip, effect, window),
         MatteHit::Rotate => matte_window_rotate_coalesce_key(clip, effect, window),
+        MatteHit::Feather => format!("matte_window_feather:{}:{}:{window}", clip.0, effect.0),
     }
 }
 
@@ -3209,6 +3255,7 @@ pub(crate) fn matte_window_drag_operations(
             }
         }
         MatteHit::Rotate => write(5, values.rotation_cd),
+        MatteHit::Feather => write(6, values.feather_bp),
     }
     operations
 }
@@ -3239,7 +3286,7 @@ fn matte_section(
                 clip,
                 effect,
                 &params,
-                document.has_linked_colour_windows(clip.id, effect.id),
+                document.has_linked_windows(clip.id, effect.id),
                 pending,
             );
         });
@@ -4529,6 +4576,43 @@ pub(crate) const fn interpolation_label(interpolation: KeyframeInterpolation) ->
     }
 }
 
+/// Return a selection only when the user changes the easing. A colour row
+/// can combine keys whose easing differs.
+fn interpolation_choice(
+    ui: &mut egui::Ui,
+    current: Option<KeyframeInterpolation>,
+) -> Option<KeyframeInterpolation> {
+    let mut chosen = current;
+    let combo = egui::ComboBox::from_id_salt("interpolation")
+        .selected_text(current.map_or("Mixed", interpolation_label))
+        .width(76.0)
+        .show_ui(ui, |ui| {
+            for option in KEYFRAME_INTERPOLATIONS {
+                let label = interpolation_label(option);
+                let choice = ui.selectable_value(&mut chosen, Some(option), label);
+                crate::mixer_ui::record_strip_rect(label, choice.rect);
+            }
+        });
+    crate::mixer_ui::record_strip_rect("keyframe_row_easing", combo.response.rect);
+    chosen.filter(|_| chosen != current)
+}
+
+/// N5 K4: the frame of the key a lane diamond click chose on this clip.
+fn focused_key_frame(ui: &egui::Ui, clip: ClipId) -> Option<TimeCode> {
+    ui.data(|data| {
+        data.get_temp::<(ClipId, TimeCode)>(egui::Id::new(
+            crate::timeline_ui::KEYFRAME_FOCUS_MEMORY_ID,
+        ))
+    })
+    .filter(|(focused_clip, _)| *focused_clip == clip)
+    .map(|(_, frame)| frame)
+}
+
+fn show_focused_key(ui: &egui::Ui, row: egui::Rect) {
+    ui.scroll_to_rect(row, None);
+    (ui.painter()).rect_filled(row.expand(2.0), theme::radius::SM, color::ACCENT_WASH);
+}
+
 /// AU4 §5.4 rule 114: one editable keyframe — `{frame} {value}
 /// {interpolation}` and a remove button.
 ///
@@ -4578,23 +4662,10 @@ pub(crate) fn keyframe_row(
                 },
             ));
             crate::mixer_ui::record_strip_rect("keyframe_row_value", level.rect);
-            egui::ComboBox::from_id_salt("interpolation")
-                .selected_text(interpolation_label(interpolation))
-                .width(76.0)
-                .show_ui(ui, |ui| {
-                    for option in KEYFRAME_INTERPOLATIONS {
-                        if ui
-                            .selectable_value(
-                                &mut interpolation,
-                                option,
-                                interpolation_label(option),
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                    }
-                });
+            if let Some(easing) = interpolation_choice(ui, Some(interpolation)) {
+                interpolation = easing;
+                changed = true;
+            }
             let remove = ui.small_button("×").on_hover_text("Remove this key.");
             crate::mixer_ui::record_strip_rect("keyframe_row_remove", remove.rect);
             action.removed = remove.clicked();
@@ -4606,12 +4677,7 @@ pub(crate) fn keyframe_row(
         });
     });
     if focused {
-        ui.scroll_to_rect(outer.response.rect, None);
-        ui.painter().rect_filled(
-            outer.response.rect.expand(2.0),
-            theme::radius::SM,
-            color::ACCENT_WASH,
-        );
+        show_focused_key(ui, outer.response.rect);
     }
     if changed {
         let edited = Keyframe {
@@ -4649,6 +4715,28 @@ impl CurveWrite {
     }
 }
 
+fn bounded_key_frame(
+    curve: &AutomationCurve,
+    index: usize,
+    requested: TimeCode,
+    min_frame: i64,
+) -> TimeCode {
+    let low = index
+        .checked_sub(1)
+        .and_then(|previous| curve.keyframes.get(previous))
+        .map_or(min_frame, |key| key.at.0.saturating_add(1));
+    let high = curve
+        .keyframes
+        .get(index + 1)
+        .map_or(i64::MAX, |key| key.at.0.saturating_sub(1));
+    let at = if low > high {
+        low
+    } else {
+        requested.0.clamp(low, high)
+    };
+    TimeCode(at.max(min_frame))
+}
+
 /// AU4 §5.4 rule 114 and §5.5: fold one [`KeyframeRowAction`] into the whole
 /// curve its row belongs to. Pure; provable without a window.
 ///
@@ -4684,23 +4772,10 @@ pub(crate) fn apply_keyframe_row_action(
     if index >= curve.keyframes.len() {
         return None;
     }
-    let low = index
-        .checked_sub(1)
-        .and_then(|previous| curve.keyframes.get(previous))
-        .map_or(min_frame, |key| key.at.0.saturating_add(1));
-    let high = curve
-        .keyframes
-        .get(index + 1)
-        .map_or(i64::MAX, |key| key.at.0.saturating_sub(1));
-    let at = if low > high {
-        low
-    } else {
-        edited.at.0.clamp(low, high)
-    };
     let stored = &curve.keyframes[index];
     let mut keyframes = curve.keyframes.clone();
     keyframes[index] = Keyframe {
-        at: TimeCode(at.max(min_frame)),
+        at: bounded_key_frame(curve, index, edited.at, min_frame),
         value: edited.value.clamp(*range.start(), *range.end()),
         interpolation: edited.interpolation,
         tangent_in: stored.tangent_in,
@@ -4759,7 +4834,7 @@ pub(crate) fn is_motion_effect(name: &str) -> bool {
 /// MO1 R25: the §4 motion operations, defined once — the rebuilt parity test
 /// enumerates this list against the agent's operation registry.
 #[cfg(test)]
-pub(crate) const MOTION_OPERATIONS: [&str; 12] = [
+pub(crate) const MOTION_OPERATIONS: [&str; 13] = [
     "UpsertEffectKeyframe",
     "RemoveEffectKeyframe",
     "SetEffectEnabled",
@@ -4772,6 +4847,7 @@ pub(crate) const MOTION_OPERATIONS: [&str; 12] = [
     "AddEffect",
     "RemoveEffect",
     "SetTitleRevealCurve",
+    "SetTitleAnimation",
 ];
 
 pub(crate) fn motion_gui_senders(operation: &str) -> Option<&'static [&'static str]> {
@@ -4801,6 +4877,10 @@ pub(crate) fn motion_gui_senders(operation: &str) -> Option<&'static [&'static s
             "title inspector (word rows, '+ Key at playhead')",
             "timeline key lane (hover + Delete)",
             "plan 'Apply' confirmation",
+        ]),
+        "SetTitleAnimation" => Some(&[
+            "title inspector (In, Out and Letter spacing)",
+            "timeline key lane (hover + Delete)",
         ]),
         "plan_motion" => Some(&["plan 'Apply' confirmation"]),
         _ => None,
@@ -5036,7 +5116,8 @@ fn hidden_motion_channel(
         return;
     }
     ui.separator();
-    ui.monospace(format!("{} #{} · {name}", effect.name, effect.id));
+    let label = mask_card::label(name);
+    ui.monospace(format!("{} #{} · {label}", effect.name, effect.id));
     if let Some(CurveWrite::Set(curve)) = motion_timing_control(ui, curve) {
         pending.push(Operation::SetEffectKeyframes {
             clip,
@@ -5045,6 +5126,14 @@ fn hidden_motion_channel(
             curve,
         });
     }
+}
+
+/// A new key as this parameter takes it: a switch only holds.
+fn legal_key(effect: &str, name: &str, mut key: Keyframe) -> Keyframe {
+    if is_hold_only_parameter(effect, name) {
+        key.interpolation = KeyframeInterpolation::Hold;
+    }
+    key
 }
 
 /// MO1 R22: one motion parameter's keyframe list with `+ Key at playhead` and
@@ -5071,14 +5160,7 @@ fn motion_curve_list(
     let mut removed_at: Option<TimeCode> = None;
     let mut live = false;
     // N5 K4: a lane diamond click focuses its key's row here.
-    let focus = ui
-        .data(|data| {
-            data.get_temp::<(ClipId, TimeCode)>(egui::Id::new(
-                crate::timeline_ui::KEYFRAME_FOCUS_MEMORY_ID,
-            ))
-        })
-        .filter(|(focused_clip, _)| *focused_clip == clip)
-        .map(|(_, frame)| frame);
+    let focus = focused_key_frame(ui, clip);
     if let Some(curve) = curve {
         next = motion_timing_control(ui, curve);
         for index in 0..curve.keyframes.len() {
@@ -5114,11 +5196,12 @@ fn motion_curve_list(
             .on_hover_text("Add a key at the playhead, holding the value it has there.");
         crate::mixer_ui::record_strip_rect("motion_add_key", add.rect);
         if add.clicked() {
+            let key = motion_plus_key(curve, at, fallback, range.clone());
             pending.push(Operation::UpsertEffectKeyframe {
                 clip,
                 effect: effect.id,
                 name: name.to_owned(),
-                key: motion_plus_key(curve, at, fallback, range.clone()),
+                key: legal_key(&effect.name, name, key),
             });
         }
         let clear = ui
@@ -5176,7 +5259,7 @@ fn motion_value_control(
         ui.add_enabled(
             editable,
             intent_slider(value, parameter.min..=parameter.max, |slider| {
-                slider.text(parameter.name).integer()
+                slider.text(mask_card::label(parameter.name)).integer()
             }),
         )
     } else {
@@ -5185,7 +5268,7 @@ fn motion_value_control(
             crate::inspector_ui::intent_drag_value(value, |field| {
                 field
                     .range(parameter.min..=parameter.max)
-                    .prefix(format!("{}: ", parameter.name))
+                    .prefix(format!("{}: ", mask_card::label(parameter.name)))
             }),
         );
         if relative_value_changed(&response) {
@@ -5229,7 +5312,7 @@ fn motion_param_row(
         .unwrap_or(parked)
         .clamp(parameter.min, parameter.max);
     ui.horizontal(|ui| {
-        ui.monospace(egui::RichText::new(name).size(type_size::CAPTION));
+        ui.monospace(egui::RichText::new(mask_card::label(name)).size(type_size::CAPTION));
         if curve.is_some() {
             ui.colored_label(color::STATUS_WARNING, "KEYFRAMED");
             ui.colored_label(color::TEXT_MUTED, MOTION_KEYFRAMED_NOTE);
@@ -5494,10 +5577,13 @@ fn motion_effect_card(
             });
             crate::mixer_ui::record_strip_rect("motion_reset_effect", reset.rect);
             if reset.clicked() {
-                for operation in motion_reset_operations(clip.id, effect.id, descriptor, keep_fit)
-                {
-                    pending.push(operation);
-                }
+                let operations = mask_card::reset(clip.id, effect).unwrap_or_else(|| {
+                    motion_reset_operations(clip.id, effect.id, descriptor, keep_fit)
+                });
+                pending.extend(
+                    (operations.into_iter())
+                        .filter(|operation| !key_card::keeps(effect, operation, at)),
+                );
             }
             let remove = ui.small_button("Remove");
             crate::mixer_ui::record_strip_rect("motion_remove", remove.rect);
@@ -5511,8 +5597,24 @@ fn motion_effect_card(
         if !keyed || effect.enabled_curve.is_some() {
             motion_enabled_row(ui, clip.id, effect, at, clip_duration, pending);
         }
+        let card = mask_card::Card {
+            clip,
+            effect,
+            at,
+            duration: clip_duration,
+            keyed_only: keyed,
+        };
+        if effect.name == "mask" && mask_card::show(ui, card, pending) {
+            return;
+        }
+        let key = effect.name == "chroma_key";
+        if key {
+            key_card::show(ui, card, pending);
+        }
         for parameter in descriptor.parameters {
-            if !should_render_effect_parameter(descriptor, parameter.name) {
+            if !should_render_effect_parameter(descriptor, parameter.name)
+                || key && !key_card::shows(effect, parameter.name, at)
+            {
                 if let Some(curve) = effect.keyframes.get(parameter.name) {
                     hidden_motion_channel(ui, clip.id, effect, parameter.name, curve, pending);
                 }
@@ -5630,6 +5732,8 @@ fn clip_enable_header(
         Some(TrackKind::Video) => {
             blend_and_solo_row(ui, clip, pending);
             crate::track_matte_ui::section(ui, document, clip, pending);
+            let playhead = TimeCode(clip.timeline_start.0.saturating_add(playhead_local));
+            crate::parent_ui::section(ui, document, clip, playhead, pending);
         }
         Some(TrackKind::Audio) => hidden_motion_controls(ui, clip, pending),
         None => {}
@@ -5914,6 +6018,11 @@ pub(crate) fn effect_display_name(name: &str) -> &str {
         "audio_denoise" => "Denoise",
         "audio_hum_removal" => "Hum removal",
         "audio_declick" => "De-click",
+        "mask" => "Mask",
+        "chroma_key" => "Chroma key",
+        "gaussian_blur" => "Gaussian blur",
+        "glow" => "Glow",
+        "drop_shadow" => "Drop shadow",
         _ => name,
     }
 }
@@ -5928,7 +6037,10 @@ pub(crate) fn is_effect_insertable(name: &str) -> bool {
     kinewright_core::effect_descriptor(name).is_some()
         && !is_audio_effect(name)
         && !is_legacy_display_effect(name)
-        && !matches!(name, "cube_lut" | "look_lut")
+        && !matches!(
+            name,
+            "cube_lut" | "look_lut" | kinewright_core::SHAPE_EFFECT
+        )
 }
 
 /// Keep internal, high-precision reframe storage out of the generic inspector
@@ -5942,6 +6054,9 @@ fn should_render_effect_parameter(
         return false;
     }
     if matches!(descriptor.name, "color_wheels" | "color_curves") {
+        return false;
+    }
+    if descriptor.name == "mask" && mask_card::owns(parameter_name) {
         return false;
     }
     if is_lut_color_node(descriptor.name) {
@@ -5977,7 +6092,7 @@ fn transition_section(
         let maximum = document
             .clip_duration(clip)
             .map_or(1, |value| value.0.max(1));
-        let mut name = transition.name.clone();
+        let mut name = transition.name.to_string();
         let mut changed = false;
         ui.horizontal(|ui| {
             ui.label("Type");
@@ -6015,10 +6130,9 @@ fn transition_section(
                 let unchanged = linked_members(document, clip.id)
                     .into_iter()
                     .all(|(_, member)| {
-                        member
-                            .transition_in
-                            .as_ref()
-                            .is_some_and(|t| t.name == name && t.duration.0 == duration)
+                        member.transition_in.as_ref().is_some_and(|t| {
+                            t.name.as_ref() == name.as_str() && t.duration.0 == duration
+                        })
                     });
                 pending.extend_live_value(
                     operations,
@@ -6042,7 +6156,7 @@ fn transition_section(
                 crate::mixer_ui::record_strip_rect(descriptor.name, item.rect);
                 if item.on_hover_text(descriptor.description).clicked() {
                     let transition = Transition {
-                        name: descriptor.name.to_owned(),
+                        name: descriptor.name.into(),
                         duration: TimeCode(duration),
                     };
                     pending.extend(linked_transition_operations(
@@ -6058,7 +6172,7 @@ fn transition_section(
     }
 }
 
-fn title_param_operation(clip: ClipId, name: &str, value: ParamValue) -> Operation {
+pub(crate) fn title_param_operation(clip: ClipId, name: &str, value: ParamValue) -> Operation {
     Operation::SetTitleParam {
         clip,
         name: name.to_owned(),
@@ -6128,6 +6242,75 @@ fn word_count_slider(
     }
 }
 
+/// The keys of one of a title's own curves: a row for each, then the buttons
+/// that add one at the playhead and clear them all.
+pub(crate) struct TitleKeys<'a> {
+    pub(crate) clip: ClipId,
+    pub(crate) curve: Option<&'a AutomationCurve>,
+    pub(crate) range: std::ops::RangeInclusive<i64>,
+    /// The playhead in the clip, and the value a new key there holds.
+    pub(crate) at: TimeCode,
+    pub(crate) value: i64,
+    pub(crate) clip_duration: TimeCode,
+    pub(crate) live_key: &'a str,
+    pub(crate) buttons: [&'static str; 2],
+}
+
+impl TitleKeys<'_> {
+    /// The change the person made, and whether a drag is still making it.
+    pub(crate) fn show(
+        self,
+        ui: &mut egui::Ui,
+        pending: &mut InspectorEdits,
+    ) -> Option<(CurveWrite, bool)> {
+        let mut next = None;
+        if let Some(curve) = self.curve {
+            let focus = ui
+                .data(|data| {
+                    data.get_temp::<(ClipId, TimeCode)>(egui::Id::new(
+                        crate::timeline_ui::KEYFRAME_FOCUS_MEMORY_ID,
+                    ))
+                })
+                .filter(|(focused_clip, _)| *focused_clip == self.clip)
+                .map(|(_, frame)| frame);
+            let first = -MAX_KEY_FRAME_OFFSET;
+            for (index, key) in curve.keyframes.iter().enumerate() {
+                let focused = focus == Some(key.at);
+                let action = keyframe_row(ui, self.live_key, curve, index, first, focused);
+                if action.gesture_started {
+                    pending.begin_gesture();
+                }
+                let range = self.range.clone();
+                if let Some(applied) =
+                    apply_keyframe_row_action(curve, index, &action, range, first)
+                {
+                    next = Some((applied, action.live && !action.removed));
+                }
+            }
+        }
+        ui.horizontal(|ui| {
+            let add = ui.add_enabled(
+                frame_in_clip(self.at, self.clip_duration),
+                egui::Button::new(MOTION_ADD_KEY).small(),
+            );
+            crate::mixer_ui::record_strip_rect(self.buttons[0], add.rect);
+            if add.clicked() {
+                let curve = upsert_keyframe(self.curve, self.at, self.value);
+                next = Some((CurveWrite::Set(curve), false));
+            }
+            let clear = ui.add_enabled(
+                self.curve.is_some(),
+                egui::Button::new(MOTION_CLEAR).small(),
+            );
+            crate::mixer_ui::record_strip_rect(self.buttons[1], clear.rect);
+            if clear.clicked() {
+                next = Some((CurveWrite::Clear, false));
+            }
+        });
+        next
+    }
+}
+
 /// How many words of a title show: a slider, or the rows of its keys.
 fn word_reveal_section(
     ui: &mut egui::Ui,
@@ -6144,66 +6327,27 @@ fn word_reveal_section(
     }
     let every_word = i64::from(TITLE_MAX_WORDS);
     let at = TimeCode(playhead_local.clamp(-MAX_KEY_FRAME_OFFSET, MAX_KEY_FRAME_OFFSET));
-    let shown = i64::from(title.evaluated_at(at).words_revealed).min(total);
+    let shown = i64::from(title.words_shown_at(at)).min(total);
     let live_key = format!("title_reveal:{}", clip.0);
-    let mut next: Option<CurveWrite> = None;
-    let mut live = false;
-    if let Some(curve) = curve {
+    if curve.is_some() {
         ui.horizontal(|ui| {
             ui.label(format!("Words shown: {shown} of {total}"));
             ui.colored_label(color::STATUS_WARNING, "KEYFRAMED");
         });
-        let focus = ui
-            .data(|data| {
-                data.get_temp::<(ClipId, TimeCode)>(egui::Id::new(
-                    crate::timeline_ui::KEYFRAME_FOCUS_MEMORY_ID,
-                ))
-            })
-            .filter(|(focused_clip, _)| *focused_clip == clip)
-            .map(|(_, frame)| frame);
-        for (index, key) in curve.keyframes.iter().enumerate() {
-            let focused = focus == Some(key.at);
-            let action = keyframe_row(ui, &live_key, curve, index, -MAX_KEY_FRAME_OFFSET, focused);
-            if action.gesture_started {
-                pending.begin_gesture();
-            }
-            if let Some(applied) = apply_keyframe_row_action(
-                curve,
-                index,
-                &action,
-                0..=every_word,
-                -MAX_KEY_FRAME_OFFSET,
-            ) {
-                live = action.live && !action.removed;
-                next = Some(applied);
-            }
-        }
     } else {
         word_count_slider(ui, clip, shown, total, pending);
     }
-    ui.horizontal(|ui| {
-        let add = ui
-            .add_enabled(
-                frame_in_clip(at, clip_duration),
-                egui::Button::new(MOTION_ADD_KEY).small(),
-            )
-            .on_hover_text("Add a key at the playhead, holding the words shown there.");
-        crate::mixer_ui::record_strip_rect("title_reveal_add_key", add.rect);
-        if add.clicked() {
-            let value = curve.and_then(|curve| curve.value_at(at)).unwrap_or(shown);
-            next = Some(CurveWrite::Set(upsert_keyframe(curve, at, value)));
-            live = false;
-        }
-        let clear = ui
-            .add_enabled(curve.is_some(), egui::Button::new(MOTION_CLEAR).small())
-            .on_hover_text("Remove the word keys.");
-        crate::mixer_ui::record_strip_rect("title_reveal_clear", clear.rect);
-        if clear.clicked() {
-            next = Some(CurveWrite::Clear);
-            live = false;
-        }
-    });
-    if let Some(applied) = next {
+    let keys = TitleKeys {
+        clip,
+        curve,
+        range: 0..=every_word,
+        at,
+        value: curve.and_then(|curve| curve.value_at(at)).unwrap_or(shown),
+        clip_duration,
+        live_key: &live_key,
+        buttons: ["title_reveal_add_key", "title_reveal_clear"],
+    };
+    if let Some((applied, live)) = keys.show(ui, pending) {
         let next_curve = applied.into_curve();
         let unchanged = next_curve.as_ref() == curve;
         let operation = Operation::SetTitleRevealCurve {
@@ -6439,7 +6583,7 @@ fn add_effect_operation(clip: &Clip, descriptor: &kinewright_core::EffectDescrip
         .max()
         .unwrap_or(0)
         .saturating_add(1);
-    let parameters = descriptor
+    let mut parameters = descriptor
         .parameters
         .iter()
         .filter(|parameter| should_render_effect_parameter(descriptor, parameter.name))
@@ -6450,6 +6594,13 @@ fn add_effect_operation(clip: &Clip, descriptor: &kinewright_core::EffectDescrip
             )
         })
         .collect::<BTreeMap<_, _>>();
+    if descriptor.name == "mask" {
+        // A new mask starts with a window instead of the old single shape.
+        let count = kinewright_core::MASK_WINDOW_COUNT_PARAMETER.to_owned();
+        parameters = [(count, ParamValue::Integer(1))].into();
+    } else if descriptor.name == "chroma_key" {
+        parameters = key_card::new_parameters();
+    }
     let effect = Effect {
         enabled: true,
         enabled_curve: None,
@@ -6478,7 +6629,7 @@ fn transition_duration_operations(
     duration: i64,
 ) -> Vec<Operation> {
     let transition = Transition {
-        name: name.to_owned(),
+        name: name.into(),
         duration: TimeCode(duration),
     };
     linked_transition_operations(document, clip, Some(&transition))
@@ -6694,7 +6845,7 @@ mod tests {
                 timeline_start: TimeCode::ZERO,
                 effects: Vec::new(),
                 transition_in: Some(Transition {
-                    name: "crossfade".to_owned(),
+                    name: "crossfade".into(),
                     duration: TimeCode(6),
                 }),
                 link: None,
@@ -6706,6 +6857,7 @@ mod tests {
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
                 time_remap: None,
             }],
         });
@@ -6716,7 +6868,7 @@ mod tests {
                 Operation::AddTransition {
                     clip: ClipId(3),
                     transition: Transition {
-                        name: "fade_from_black".to_owned(),
+                        name: "fade_from_black".into(),
                         duration: TimeCode(12),
                     },
                 },
@@ -6763,6 +6915,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
             time_remap: None,
         };
         assert_eq!(
@@ -6806,6 +6959,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
             time_remap: None,
         };
 
@@ -7129,6 +7283,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
             time_remap: None,
         };
         let Operation::AddEffect { effect, .. } = add_effect_operation(&clip, descriptor) else {
@@ -7163,6 +7318,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
             time_remap: None,
         };
         let mut freeze = media.clone();
@@ -7202,7 +7358,7 @@ mod tests {
             vec![Operation::AddTransition {
                 clip: ClipId(1),
                 transition: Transition {
-                    name: "crossfade".to_owned(),
+                    name: "crossfade".into(),
                     duration: TimeCode(6),
                 },
             }]
@@ -8669,6 +8825,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
             time_remap: None,
         }
     }
@@ -10790,6 +10947,7 @@ mod tests {
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
                 time_remap: None,
             });
         }
@@ -12023,12 +12181,21 @@ mod tests {
         }
     }
 
-    /// MO1 R22: the six motion names are cards; colour, audio and unknown
+    /// MO1 R22: the motion names are cards; colour, audio and unknown
     /// names stay where they are.
     #[test]
-    fn motion_effects_table_names_the_six() {
+    fn motion_effects_table_names_the_motion_cards() {
         for name in MOTION_EFFECT_NAMES {
             assert!(is_motion_effect(name), "{name}");
+            assert!(is_effect_insertable(name), "{name}");
+        }
+        for (name, shown) in [
+            ("gaussian_blur", "Gaussian blur"),
+            ("glow", "Glow"),
+            ("drop_shadow", "Drop shadow"),
+        ] {
+            assert!(is_motion_effect(name), "{name}");
+            assert_eq!(effect_display_name(name), shown);
         }
         for name in [
             "saturation",
@@ -13141,7 +13308,7 @@ mod tests {
             .collect();
         assert_eq!(
             MOTION_OPERATIONS.len(),
-            12,
+            13,
             "the §4 motion set, pinned so a quiet add/remove fails here"
         );
         for operation in MOTION_OPERATIONS {
@@ -13239,6 +13406,15 @@ mod tests {
                         TimeCode(30),
                         &mut pending,
                     );
+                    crate::title_moves_ui::section(
+                        ui,
+                        ClipId(2),
+                        title,
+                        Rational::new(30, 1).unwrap(),
+                        playhead_local,
+                        TimeCode(30),
+                        &mut pending,
+                    );
                 },
             );
             (crate::mixer_ui::take_strip_rects(), pending)
@@ -13286,7 +13462,7 @@ mod tests {
             }),
         };
         let mut title = Title {
-            text: "One two three four".to_owned(),
+            text: "One two three four".into(),
             ..Title::default()
         };
         // The first key holds what the title already shows: every word.
@@ -13515,6 +13691,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                     time_remap: None,
                 }],
             }],
@@ -13702,11 +13879,27 @@ mod tests {
                 sender_variants(
                     press_title_button(
                         &Title {
-                            text: "One two".to_owned(),
+                            text: "One two".into(),
                             ..Title::default()
                         },
                         9,
                         "title_reveal_add_key",
+                    )
+                    .operations()
+                    .to_vec(),
+                ),
+            ),
+            (
+                "SetTitleAnimation",
+                "title inspector + Key",
+                sender_variants(
+                    press_title_button(
+                        &Title {
+                            text: "One two".into(),
+                            ..Title::default()
+                        },
+                        9,
+                        "title_spacing_add_key",
                     )
                     .operations()
                     .to_vec(),
@@ -14466,7 +14659,7 @@ pub(crate) mod mo2_parity {
     fn press_transition(transition: Option<&str>, opener: &str, name: &str) -> Vec<Operation> {
         let mut clip = media_clip(ClipId(2), AssetId(1), None);
         clip.transition_in = transition.map(|name| Transition {
-            name: name.to_owned(),
+            name: name.into(),
             duration: TimeCode(6),
         });
         let document = mo2_document(clip.clone());
@@ -14496,7 +14689,7 @@ pub(crate) mod mo2_parity {
                     operations.iter().any(|operation| matches!(
                         operation,
                         Operation::AddTransition { clip, transition }
-                            if *clip == ClipId(2) && transition.name == descriptor.name
+                            if *clip == ClipId(2) && transition.name.as_ref() == descriptor.name
                     )),
                     "{opener} ▸ {}: {operations:?}",
                     descriptor.name

@@ -312,7 +312,11 @@ fn peak_generated_layers(
                         peak
                     }
                 }
-                _ => continue,
+                // The compositor draws a shape itself, so it holds no picture.
+                ClipContent::Shape(_)
+                | ClipContent::Adjustment
+                | ClipContent::Media
+                | ClipContent::Freeze(_) => continue,
             };
             let layers = i64::try_from(layers).map_err(backend)?;
             let bytes = i64::try_from(bytes).map_err(backend)?;

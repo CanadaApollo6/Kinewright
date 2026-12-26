@@ -57,7 +57,7 @@ fn lower_third() -> Document {
             0,
             70,
             Title {
-                text: "GUEST NAME".to_owned(),
+                text: "GUEST NAME".into(),
                 background_scrim: false,
                 fade_in_frames: TimeCode(8),
                 fade_out_frames: TimeCode(12),
@@ -159,7 +159,17 @@ pub(super) fn shown(shot: &CompositeShot, frame: i64) -> Vec<Option<Clip>> {
                 transition.duration = ramp(transition.duration, local);
             }
             if let ClipContent::Title(title) = &mut clip.content {
-                *title = title.evaluated_at(frame);
+                *title = title.evaluated_at(frame, TimeCode(length));
+                // Moves are kept by their distance from both ends, so compare
+                // where each letter is.
+                let lines = kinewright_core::title_layout(title, (1_920, 1_080))
+                    .unwrap()
+                    .lines;
+                if let Some(pieces) = title.text_pieces(&lines) {
+                    title.text = format!("{pieces:?}").into_boxed_str();
+                    title.lettering = None;
+                }
+                *title = std::mem::take(title).settled((1_920, 1_080));
                 title.fade_in_frames = ramp(title.fade_in_frames, local);
                 title.fade_out_frames = ramp(title.fade_out_frames, length - 1 - local);
             }
@@ -413,7 +423,7 @@ fn early_and_late_layers_keep_their_length() {
         Operation::AddTransition {
             clip: ClipId(5),
             transition: Transition {
-                name: "crossfade".to_owned(),
+                name: "crossfade".into(),
                 duration: TimeCode(12),
             },
         },
@@ -484,7 +494,7 @@ fn a_longer_pause_before_the_last_word_is_not_the_hold() {
         0,
         60,
         Title {
-            text: "Two words".to_owned(),
+            text: "Two words".into(),
             words_revealed_curve: Some(Box::new(reveal)),
             ..Title::default()
         },
@@ -496,7 +506,7 @@ fn a_longer_pause_before_the_last_word_is_not_the_hold() {
     let ClipContent::Title(title) = &mut layer(&mut document, ClipId(1)).content else {
         unreachable!()
     };
-    title.text = "Ada".to_owned();
+    title.text = "Ada".into();
     assert_eq!(found(&document), Ok((0, 40, 21)));
     for duration in [100, 45] {
         let copy = plan(
@@ -514,8 +524,18 @@ fn a_longer_pause_before_the_last_word_is_not_the_hold() {
             .content
             .title()
             .unwrap();
-        assert_eq!(title.evaluated_at(TimeCode(39)).words_revealed, 1);
-        assert_eq!(title.evaluated_at(TimeCode(40)).revealed_characters(), None);
+        assert_eq!(
+            title
+                .evaluated_at(TimeCode(39), TimeCode(duration))
+                .words_revealed,
+            1
+        );
+        assert_eq!(
+            title
+                .evaluated_at(TimeCode(40), TimeCode(duration))
+                .revealed_characters(),
+            None
+        );
     }
 }
 
@@ -571,7 +591,7 @@ fn a_graphic_with_no_hold_only_keeps_its_length() {
         0,
         60,
         Title {
-            text: "Two words".to_owned(),
+            text: "Two words".into(),
             words_revealed: 1,
             ..Title::default()
         },
@@ -653,4 +673,296 @@ fn new_words_are_all_shown_in_a_shorter_copy() {
     };
     let reveal = title.words_revealed_curve.as_ref().unwrap();
     assert_eq!(reveal.value_at(TimeCode(14)), Some(4));
+}
+
+/// A name that arrives by letter and leaves by word, both 4 frames a unit.
+fn moving_name(text: &str) -> Document {
+    let play = |unit| kinewright_core::TextMove {
+        unit,
+        order: kinewright_core::TextOrder::Forwards,
+        delay_hundredths: 100,
+        length_frames: 4,
+        offsets: kinewright_core::TextOffsets {
+            opacity_percent: 0,
+            ..kinewright_core::TextOffsets::REST
+        },
+        easing: KeyframeInterpolation::Linear,
+    };
+    card(tracks(1).chain([words(
+        2,
+        0,
+        60,
+        Title {
+            text: text.into(),
+            lettering: Some(Box::new(kinewright_core::Lettering {
+                entrance: Some(play(kinewright_core::TextUnit::Letter)),
+                exit: Some(play(kinewright_core::TextUnit::Word)),
+                ..kinewright_core::Lettering::default()
+            })),
+            ..Title::default()
+        },
+    )]))
+}
+
+#[test]
+fn letters_that_arrive_and_leave_stay_whole_at_every_length() {
+    // Five letters take 8 frames to arrive, and two words take 5 to leave.
+    let document = moving_name("Ada Lo");
+    assert_eq!(found(&document), Ok((8, 55, 14)));
+    for duration in [14, 20, 60, 200] {
+        checked(&document, duration);
+    }
+    assert!(at_length(&document, 13).is_err());
+}
+
+#[test]
+fn a_longer_name_takes_its_own_time_to_arrive() {
+    let document = moving_name("Ada");
+    assert_eq!(found(&document), Ok((6, 56, 11)));
+    let shot = document.composite(CARD).unwrap();
+    let hold = hold_with_fields(shot, &[title_text(ClipId(1), "Ada King Lovelace")]).unwrap();
+    // Fifteen letters and three words.
+    assert_eq!((hold.start, hold.end), (TimeCode(18), TimeCode(54)));
+
+    // Too many letters for 60 frames, so no part of the copy is still.
+    let long = "a".repeat(80);
+    assert!(hold_with_fields(shot, &[title_text(ClipId(1), &long)]).is_err());
+}
+
+/// A move by line counts the lines the picture really has, so a copy is not
+/// refused for lines that the text might have at another size.
+#[test]
+fn a_move_by_line_counts_the_lines_of_this_picture() {
+    let line = kinewright_core::TextMove {
+        unit: kinewright_core::TextUnit::Line,
+        order: kinewright_core::TextOrder::Forwards,
+        delay_hundredths: 200,
+        length_frames: 6,
+        offsets: kinewright_core::TextOffsets {
+            opacity_percent: 0,
+            ..kinewright_core::TextOffsets::REST
+        },
+        easing: KeyframeInterpolation::Linear,
+    };
+    let mut title = kinewright_core::CaptionPreset::Social.title("Hello world today");
+    title.lettering = Some(Box::new(kinewright_core::Lettering {
+        entrance: Some(line),
+        exit: Some(line),
+        ..kinewright_core::Lettering::default()
+    }));
+    let document = card(tracks(1).chain([words(2, 0, 30, title)]));
+    // One line: six frames in and six frames out.
+    assert_eq!(found(&document), Ok((6, 24, 13)));
+    checked(&document, 60);
+}
+
+#[test]
+fn letter_spacing_keys_move_with_the_part_they_are_in() {
+    let mut document = moving_name("Ada");
+    let ClipContent::Title(title) = &mut layer(&mut document, ClipId(1)).content else {
+        unreachable!()
+    };
+    title.lettering = Some(Box::new(kinewright_core::Lettering {
+        spacing_curve: Some(curve(&[(0, 400), (10, 0), (50, 0), (59, 400)])),
+        ..kinewright_core::Lettering::default()
+    }));
+    assert_eq!(found(&document), Ok((10, 50, 21)));
+    checked(&document, 21);
+    checked(&document, 90);
+}
+
+#[test]
+fn retimed_arrow_and_title_keep_their_own_parent_and_named_fields() {
+    use kinewright_core::{SHAPE_DRAWN, SHAPE_EFFECT, ShapeKind};
+
+    let mut document = card(tracks(2).chain([
+        Operation::AddShapeClip {
+            track: TrackId(2),
+            timeline_start: TimeCode::ZERO,
+            duration: TimeCode(60),
+            shape: ShapeKind::ARROW,
+            effects: vec![effect(
+                1,
+                SHAPE_EFFECT,
+                SHAPE_DRAWN,
+                &[(50, 10_000), (59, 0)],
+            )],
+        },
+        still_title(3, 0, 60),
+        Operation::SetClipParent {
+            clip: NAME,
+            parent: Some(BAR),
+            keep_at: None,
+            offset: None,
+        },
+    ]));
+    let names = |arrow, title| [(arrow, "Accent"), (title, "Label")];
+    choose(&mut document, &names(BAR, NAME));
+    let mut source = CARD;
+    for (name, at, length, color) in [("Ada", 100, 80, TEAL), ("Bo", 200, 40, RED)] {
+        let shot = document.composite(source).unwrap();
+        let edits = |clip, title| [Field::Color { clip, value: color }, title_text(title, name)];
+        let changes = edits(
+            named_part(shot, "Accent").unwrap().clip,
+            named_part(shot, "Label").unwrap().clip,
+        );
+        let copy = plan(
+            &document,
+            source,
+            name,
+            TimeCode(at),
+            None,
+            &changes,
+            Some(TimeCode(length)),
+        )
+        .unwrap();
+        let after = applied(&document, &copy);
+        after.validate().unwrap();
+        assert_eq!(after.composite(source), Some(shot));
+        assert_eq!(after.composite(CARD), document.composite(CARD));
+
+        let made = after.composite(copy.composite).unwrap();
+        let arrow = &made.tracks[0].clips[0];
+        let title = &made.tracks[1].clips[0];
+        assert_eq!(made.name, name);
+        assert_eq!(made.duration, TimeCode(length));
+        assert!(layers(shot).all(|old| ![arrow.id, title.id].contains(&old.id)));
+        assert_eq!(title.parent_clip(), Some(arrow.id));
+        assert_eq!(made.template_fields, selected(&names(arrow.id, title.id)));
+        assert_eq!(
+            fields(&after, copy.composite).unwrap(),
+            edits(arrow.id, title.id)
+        );
+        assert_eq!(
+            arrow.effects[0].keyframes[SHAPE_DRAWN],
+            curve(&[(length - 10, 10_000), (length - 1, 0)])
+        );
+        source = copy.composite;
+        document = after;
+    }
+}
+
+fn animated_fill() -> Operation {
+    use kinewright_core::{SHAPE_EFFECT, SHAPE_FILL, ShapeKind};
+
+    let fill = effect(1, SHAPE_EFFECT, SHAPE_FILL[0], &[(0, 10), (59, 200)]);
+    Operation::AddShapeClip {
+        track: TrackId(2),
+        timeline_start: TimeCode::ZERO,
+        duration: TimeCode(60),
+        shape: ShapeKind::Rectangle,
+        effects: vec![fill],
+    }
+}
+
+#[test]
+fn replacing_a_named_animated_fill_allows_a_different_length() {
+    use kinewright_core::{SHAPE_FILL, ShapeLook};
+
+    let mut document = card(tracks(1).chain([animated_fill()]));
+    choose(&mut document, &[(BAR, "Accent")]);
+    let shot = document.composite(CARD).unwrap();
+    let original = &shot.tracks[0].clips[0];
+    let accent = |value| Field::Color {
+        clip: named_part(shot, "Accent").unwrap().clip,
+        value,
+    };
+    let place = |field, length| {
+        plan(
+            &document,
+            CARD,
+            "Copy",
+            TimeCode(100),
+            None,
+            &[field],
+            Some(TimeCode(length)),
+        )
+    };
+    let same = accent(ShapeLook::at(original, TimeCode::ZERO).fill);
+    assert!(place(same.clone(), 80).is_err());
+    let plan = place(same, 60).unwrap();
+    let after = applied(&document, &plan);
+    assert_eq!(
+        after.composite(plan.composite).unwrap().tracks[0].clips[0].effects,
+        original.effects
+    );
+
+    let plan = place(accent(TEAL), 80).unwrap();
+    let after = applied(&document, &plan);
+    after.validate().unwrap();
+    assert_eq!(after.composite(CARD), Some(shot));
+    let made = after.composite(plan.composite).unwrap();
+    assert_eq!(made.duration, TimeCode(80));
+    let back = &made.tracks[0].clips[0];
+    assert!(!back.effects[0].keyframes.contains_key(SHAPE_FILL[0]));
+    for frame in [0, 59, 79] {
+        assert_eq!(ShapeLook::at(back, TimeCode(frame)).fill, TEAL);
+    }
+    let hold = hold_with_fields(shot, &[accent(TEAL)]).unwrap();
+    assert_eq!(
+        (hold.start, hold.end, hold.minimum_duration),
+        (TimeCode(0), TimeCode(60), TimeCode(1))
+    );
+    let one_frame = place(accent(TEAL), 1).unwrap();
+    applied(&document, &one_frame).validate().unwrap();
+}
+
+#[test]
+fn a_recoloured_parent_keeps_its_exit_and_its_titles_word_reveal() {
+    let mut exit = effect(2, "transform", "x_percent", &[(50, 0), (59, 100)]);
+    fit(&mut exit, 0, 9, 60);
+    let title = Title {
+        text: "Guest".into(),
+        words_revealed_curve: Some(Box::new(curve(&[(0, 0), (14, 1)]))),
+        ..Title::default()
+    };
+    let document = card(tracks(2).chain([
+        animated_fill(),
+        Operation::AddEffect {
+            clip: BAR,
+            effect: exit,
+        },
+        words(3, 0, 60, title),
+        Operation::SetClipParent {
+            clip: NAME,
+            parent: Some(BAR),
+            keep_at: None,
+            offset: None,
+        },
+    ]));
+    let changes = [
+        Field::Color {
+            clip: BAR,
+            value: RED,
+        },
+        title_text(NAME, "Ada King Lovelace"),
+    ];
+    let shot = document.composite(CARD).unwrap();
+    let hold = hold_with_fields(shot, &changes).unwrap();
+    assert_eq!((hold.start, hold.end), (TimeCode(14), TimeCode(50)));
+    let plan = plan(
+        &document,
+        CARD,
+        "Copy",
+        TimeCode(100),
+        None,
+        &changes,
+        Some(TimeCode(80)),
+    )
+    .unwrap();
+    let after = applied(&document, &plan);
+    after.validate().unwrap();
+    assert_eq!(after.composite(CARD), Some(shot));
+    let copy = after.composite(plan.composite).unwrap();
+    let parent = &copy.tracks[0].clips[0];
+    let child = &copy.tracks[1].clips[0];
+    assert_eq!(child.parent_clip(), Some(parent.id));
+    let exit = &parent.effects[1].keyframes["x_percent"];
+    assert_eq!(exit.keyframes, curve(&[(70, 0), (79, 100)]).keyframes);
+    assert!(exit.motion.is_some());
+    let title = child.content.title().unwrap();
+    assert_eq!(
+        title.words_revealed_curve.as_deref(),
+        Some(&curve(&[(0, 0), (14, 3)]))
+    );
 }

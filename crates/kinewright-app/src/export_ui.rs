@@ -154,15 +154,23 @@ pub(crate) struct ExportOutcome {
     pub(crate) result: Result<ExportReport, MediaError>,
     pub(crate) verification: Option<ExportVerification>,
     pub(crate) audio_verification: Option<ExportAudioVerification>,
+    /// What an export of one clip with its transparency wrote.
+    pub(crate) transparent: Option<kinewright_core::TransparentExportReport>,
 }
 
+/// Why an export button is off while the other kind of export runs.
+pub(crate) const ANOTHER_EXPORT: &str = "Another export is running.";
+
 pub(crate) struct ExportJob {
+    pub(crate) destination: PathBuf,
     pub(crate) project: u64,
     pub(crate) cancellation: ExportCancellation,
     pub(crate) progress_rx: crossbeam_channel::Receiver<ExportProgress>,
     pub(crate) result_rx: mpsc::Receiver<ExportOutcome>,
     pub(crate) progress: ExportProgress,
-    worker: crate::joined_thread::JoinedThread<()>,
+    pub(crate) worker: crate::joined_thread::JoinedThread<()>,
+    /// One clip with its transparency, which has a dialog of its own.
+    pub(crate) transparent: bool,
 }
 
 impl ExportJob {
@@ -175,8 +183,10 @@ impl ExportJob {
         let (_, result_rx) = mpsc::channel();
         Self {
             project,
+            destination: PathBuf::new(),
             cancellation,
             worker: crate::joined_thread::JoinedThread::new(worker),
+            transparent: false,
             progress_rx: crossbeam_channel::never(),
             result_rx,
             progress: ExportProgress {
@@ -1306,8 +1316,10 @@ struct ExportDialogBodyContext<'a> {
     conformance: &'a Result<ExportConformance, DeliveryVariantError>,
     export_blocked: bool,
     caption_cues: &'a Result<Vec<CaptionCue>, String>,
-    /// The running export's latest progress, when one is running.
+    /// The running movie export's latest progress, when one is running.
     job_progress: Option<&'a ExportProgress>,
+    /// An export of another kind is running.
+    other_export: bool,
     verification: Option<&'a ExportVerification>,
     audio_verification: Option<&'a ExportAudioVerification>,
     audio_report: Option<&'a ExportAudioReport>,
@@ -1346,6 +1358,7 @@ fn export_dialog_body(
         export_blocked,
         caption_cues,
         job_progress,
+        other_export,
         verification,
         audio_verification,
         audio_report,
@@ -1549,15 +1562,18 @@ fn export_dialog_body(
         }
     } else {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .add_enabled(
-                    !export_blocked,
-                    egui::Button::image_and_text(Icon::Export.image(size::ICON_MD), "Export MP4")
-                        .fill(color::ACCENT_WASH)
-                        .stroke(egui::Stroke::new(1.0, color::ACCENT_DIM_BORDER)),
-                )
+            let export = ui.add_enabled(
+                !export_blocked && !other_export,
+                egui::Button::image_and_text(Icon::Export.image(size::ICON_MD), "Export MP4")
+                    .fill(color::ACCENT_WASH)
+                    .stroke(egui::Stroke::new(1.0, color::ACCENT_DIM_BORDER)),
+            );
+            crate::mixer_ui::record_strip_rect("export_movie_start", export.rect);
+            if export
                 .on_disabled_hover_text(if color_pipeline_reset_needed {
                     "Reset the project colour pipeline before exporting."
+                } else if other_export {
+                    ANOTHER_EXPORT
                 } else {
                     "Resolve every blocking delivery-conformance issue before exporting."
                 })
@@ -1884,6 +1900,7 @@ impl KinewrightApp {
                     result,
                     verification,
                     audio_verification,
+                    transparent: None,
                 });
             });
         let worker = match spawn {
@@ -1898,6 +1915,7 @@ impl KinewrightApp {
         self.export_dialog.audio_verification = None;
         self.export_dialog.audio_report = None;
         self.export_job = Some(ExportJob {
+            destination: output,
             project: self.focused().id,
             worker,
             cancellation,
@@ -1907,6 +1925,7 @@ impl KinewrightApp {
                 completed_frames: 0,
                 total_frames: 0,
             },
+            transparent: false,
         });
     }
 
@@ -1968,10 +1987,11 @@ impl KinewrightApp {
                 Ok(result) => completed = Some(result),
                 Err(mpsc::TryRecvError::Disconnected) => {
                     completed = Some(ExportOutcome {
-                        path: PathBuf::from(&self.export_dialog.output),
+                        path: job.destination.clone(),
                         result: Err(MediaError::Backend("export worker stopped".to_owned())),
                         verification: None,
                         audio_verification: None,
+                        transparent: None,
                     });
                 }
                 Err(mpsc::TryRecvError::Empty) => {
@@ -1979,11 +1999,26 @@ impl KinewrightApp {
                 }
             }
         }
+        // One with transparency ends in a window of its own, and one of a closed
+        // project has nobody left to tell.
+        if let Some(job) = &self.export_job
+            && (job.transparent || self.projects.iter().all(|open| open.id != job.project))
+            && let Some(outcome) = completed.take()
+        {
+            let (project, transparent) = (job.project, job.transparent);
+            if let Some(job) = self.export_job.take() {
+                self.retirement.export(job);
+            }
+            if transparent {
+                self.finish_transparent_export(project, outcome);
+            }
+        }
         if let Some(ExportOutcome {
             path,
             result,
             verification,
             audio_verification,
+            ..
         }) = completed
         {
             if let Some(job) = self.export_job.take() {
@@ -2065,7 +2100,8 @@ impl KinewrightApp {
         let verification = self.export_dialog.verification.clone();
         let audio_verification = self.export_dialog.audio_verification.clone();
         let audio_report = self.export_dialog.audio_report.clone();
-        let job_progress = self.export_job.as_ref().map(|job| &job.progress);
+        let job = self.export_job.as_ref();
+        let job_progress = job.filter(|job| !job.transparent).map(|job| &job.progress);
         let body = ExportDialogBodyContext {
             project_color_pipeline: &project_color_pipeline,
             color_pipeline_reset_needed,
@@ -2073,6 +2109,7 @@ impl KinewrightApp {
             export_blocked,
             caption_cues: &caption_cues,
             job_progress,
+            other_export: job.is_some_and(|job| job.transparent),
             verification: verification.as_ref(),
             audio_verification: audio_verification.as_ref(),
             audio_report: audio_report.as_ref(),
@@ -2122,7 +2159,7 @@ impl KinewrightApp {
         if let (Some(format), Ok(cues)) = (caption_format, caption_cues) {
             self.save_caption_sidecar(format, &cues);
         }
-        if cancel && let Some(job) = &self.export_job {
+        if cancel && let Some(job) = self.export_job.as_ref().filter(|job| !job.transparent) {
             job.cancellation.cancel();
             "Cancelling export…".clone_into(&mut self.status);
         }
@@ -2204,6 +2241,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                     time_remap: None,
                 }],
             }],
@@ -2497,6 +2535,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                     time_remap: None,
                 }],
             }],
@@ -3861,6 +3900,7 @@ mod tests {
                                     export_blocked: false,
                                     caption_cues: &caption_cues,
                                     job_progress: None,
+                                    other_export: false,
                                     verification,
                                     audio_verification: audio,
                                     audio_report: report,

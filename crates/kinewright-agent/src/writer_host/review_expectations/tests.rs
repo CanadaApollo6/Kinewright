@@ -13,6 +13,8 @@ use kinewright_project::bundle_records::{ObjectRef, RecordKind};
 use kinewright_project::owned_inputs::{MediaInterpretation, StreamInterpretation};
 use std::collections::BTreeMap;
 
+mod carried;
+
 const SNAPSHOT: SnapshotIdentity = SnapshotIdentity {
     core: [1; 32],
     owner: [2; 32],
@@ -110,6 +112,7 @@ fn clip(id: u64, asset: u64, at: i64, start: i64, end: i64) -> Clip {
         enabled_curve: None,
         blend_mode: BlendMode::Normal,
         track_matte: None,
+        parent: None,
         time_remap: None,
     }
 }
@@ -762,6 +765,50 @@ fn output_review_bounds_follow_animated_title_at_export_raster() {
     assert!(record.overlays.is_resolved());
 }
 
+/// The review looks for moving letters where they are drawn at each frame, and
+/// does not look for them on a frame that draws none.
+#[test]
+fn output_review_bounds_follow_letters_on_their_way() {
+    let mut clip = title(1, 0, "Ada", false);
+    let ClipContent::Title(text) = &mut clip.content else {
+        unreachable!()
+    };
+    text.background_scrim = false;
+    text.lettering = Some(Box::new(kinewright_core::Lettering {
+        entrance: Some(kinewright_core::TextMove {
+            unit: kinewright_core::TextUnit::Letter,
+            order: kinewright_core::TextOrder::Forwards,
+            delay_hundredths: 200,
+            length_frames: 8,
+            offsets: kinewright_core::TextOffsets {
+                y_hundredths: 200,
+                opacity_percent: 0,
+                ..kinewright_core::TextOffsets::REST
+            },
+            easing: KeyframeInterpolation::Linear,
+        }),
+        ..kinewright_core::Lettering::default()
+    }));
+    let text = text.clone();
+    let document = doc(Vec::new(), vec![track(1, vec![clip])]);
+    let raster = settings(&document).resolution;
+    let record = derive(&document, &manifest(&document), &[], &annotations()).unwrap();
+    let found = record.overlays.titles.known().next().unwrap();
+    let mut empty = 0;
+    for frame in 0..30 {
+        let output = times(TimeCode(frame)..TimeCode(frame + 1), document.fps).unwrap();
+        let place = (found.visible.iter())
+            .find(|run| run.output.start <= output.start && output.end <= run.output.end)
+            .map(|run| run.bounds.unwrap());
+        let still = text.evaluated_at(TimeCode(frame), TimeCode(30));
+        let drawn = kinewright_core::title_drawing(&still, raster).unwrap();
+        assert_eq!(place, drawn.bounds, "frame {frame}");
+        empty += i32::from(place.is_none());
+    }
+    assert_eq!(empty, 1, "every letter is clear on the first frame only");
+    assert!(record.overlays.is_resolved());
+}
+
 #[test]
 fn output_review_landmarks_keep_independent_measurement_and_clock_uncertainty() {
     let document = doc(
@@ -959,6 +1006,50 @@ fn output_review_fix1_upper_adjustment_splits_bounds_and_color_preserves_them() 
     assert_eq!(graded_runs[0].output, us(0)..us(1_000_000));
     assert_eq!(graded_runs[0].bounds, geometry_runs[0].bounds);
     assert!(graded.overlays.is_resolved());
+}
+
+/// A blur above a title changes how it looks, though it stays where it is.
+#[test]
+fn a_blurring_adjustment_above_a_title_leaves_its_bounds_unknown() {
+    let runs = |effects: Vec<Effect>| {
+        let mut above = adjustment(2, 10, 10, effects[0].clone());
+        above.effects = effects;
+        for (id, effect) in (1..).zip(&mut above.effects) {
+            effect.id = EffectId(id);
+        }
+        let document = doc(
+            Vec::new(),
+            vec![
+                track(1, vec![title(1, 0, "Lower title", false)]),
+                track(2, vec![above]),
+            ],
+        );
+        let derived = derive(&document, &manifest(&document), &[], &annotations()).unwrap();
+        let resolved = derived.overlays.is_resolved();
+        let title = derived.overlays.titles.known().next().unwrap();
+        (title.visible.clone(), resolved)
+    };
+    let blur = || test_effect("gaussian_blur", "radius_basis_points", 800);
+    for effect in [blur(), test_effect("glow", "strength_percent", 100)] {
+        let (visible, resolved) = runs(vec![effect]);
+        assert_eq!(visible.len(), 3);
+        assert!(visible[0].bounds.is_ok());
+        assert_eq!(visible[1].bounds, Err(OverlayUnknown::UpperLayerGeometry));
+        assert_eq!(visible[2].bounds, visible[0].bounds);
+        assert!(!resolved);
+    }
+    // One that is off, clear or only a shadow under a whole picture does not.
+    let mut off = blur();
+    off.enabled = false;
+    for effects in [
+        vec![off],
+        vec![test_effect("gaussian_blur", "radius_basis_points", 0)],
+        vec![blur(), test_effect("opacity", "percent", 0)],
+        vec![test_effect("drop_shadow", "opacity_percent", 100)],
+    ] {
+        let (visible, resolved) = runs(effects);
+        assert!(visible.iter().all(|run| run.bounds.is_ok()) && resolved);
+    }
 }
 
 #[test]

@@ -50,7 +50,7 @@ fn misspell(document: &mut Document, name: u64) {
     let ClipContent::Title(title) = &mut clip.content else {
         panic!("clip {name} is a title");
     };
-    title.text = title.text.replace(['o', 'e'], "a");
+    title.text = title.text.replace(['o', 'e'], "a").into_boxed_str();
 }
 
 struct Case {

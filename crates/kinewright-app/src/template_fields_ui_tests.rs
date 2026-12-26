@@ -1,4 +1,6 @@
-use kinewright_core::{ClipContent, ParamValue, SolidColor, TimeCode};
+use kinewright_core::{
+    ClipContent, ClipId, ParamValue, ShapeKind, SolidColor, TimeCode, TrackId, TrackKind,
+};
 
 use super::*;
 use crate::graphic_copy_ui::tests::{
@@ -25,7 +27,7 @@ fn dialog(bench: &Bench) -> &TemplateFieldsDialog {
 fn drafted(bench: &Bench) -> Vec<(ClipId, bool, &str)> {
     let rows = dialog(bench).rows.as_ref().expect("the shot has fields");
     rows.iter()
-        .map(|row| (row.clip, row.offered, row.name.as_str()))
+        .map(|row| (row.part.clip, row.offered, row.name.as_str()))
         .collect()
 }
 
@@ -57,6 +59,7 @@ fn chosen(fields: &[(ClipId, &str)]) -> TemplateFields {
             .map(|(clip, name)| TemplateField {
                 clip: *clip,
                 name: (*name).to_owned(),
+                outline: false,
             })
             .collect(),
     )
@@ -403,4 +406,65 @@ fn a_read_only_project_keeps_the_draft_and_saves_nothing() {
     bench.app.template_fields_dialog = None;
     bench.press("shot_template_fields:1", CARDS);
     assert!(bench.app.template_fields_dialog.is_none());
+}
+
+/// The outline colour of a shape is a field of its own.
+#[test]
+fn a_shape_offers_its_fill_and_its_outline_apart() {
+    let shape = ClipId(40);
+    let plain = CompositeId(2);
+    let mut document = crate::graphic_copy_ui::tests::project();
+    for operation in [
+        Operation::AddTrack {
+            track: crate::timeline_ui::empty_track(TrackId(90), TrackKind::Video),
+        },
+        Operation::AddShapeClip {
+            track: TrackId(90),
+            timeline_start: TimeCode::ZERO,
+            duration: TimeCode(60),
+            shape: ShapeKind::Ellipse,
+            effects: Vec::new(),
+        },
+    ] {
+        operation.inside(plain).apply(&mut document).unwrap();
+    }
+    let clip = &mut document.composites[1].tracks[1].clips[0];
+    clip.id = shape;
+    document.validate().unwrap();
+
+    let mut bench = Bench::on(document);
+    bench.press("shot_template_fields:2", CARDS);
+    let layers = |bench: &Bench| -> Vec<_> {
+        let rows = dialog(bench).rows.as_ref().unwrap();
+        (rows.iter())
+            .map(|row| (row.part.clip.0, row.part.outline, row.name.clone()))
+            .collect()
+    };
+    let row = |clip, outline, name: &str| (clip, outline, name.to_owned());
+    assert_eq!(
+        layers(&bench),
+        [
+            row(20, false, "Colour"),
+            row(40, false, "Colour 2"),
+            row(40, true, "Outline colour"),
+        ]
+    );
+    let outline = &dialog(&bench).rows.as_ref().unwrap()[2];
+    assert!(
+        outline.layer.ends_with("ellipse outline"),
+        "{}",
+        outline.layer
+    );
+    for hidden in [20, shape.0] {
+        bench.press(&format!("template_field_offered:{hidden}"), FIELDS);
+    }
+    save(&mut bench);
+    assert_eq!(
+        bench.document().composite(plain).unwrap().template_fields,
+        TemplateFields::Selected(vec![TemplateField {
+            clip: shape,
+            name: "Outline colour".to_owned(),
+            outline: true,
+        }])
+    );
 }

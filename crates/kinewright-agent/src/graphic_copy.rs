@@ -5,18 +5,20 @@ use std::collections::BTreeMap;
 use kinewright_core::{
     COMPOSITE_NAME_MAX_BYTES, Clip, ClipContent, ClipId, CompositeId, CompositeShot, Document,
     MAIN_TIMELINE, OpError, Operation, ParamValue, SolidColor, TemplateField, TemplateFields,
-    TimeCode, TitleParameterKind, Track, TrackId, TrackKind, title_parameter_descriptor,
+    TimeCode, TitleParameterKind, Track, TrackId, TrackKind, drop_unused_mask_windows,
+    title_parameter_descriptor,
 };
 
 mod built_in;
 mod overlap;
+mod shape;
 mod table;
 mod timing;
 
 pub use built_in::{built_in_hold, built_in_name, built_in_template, plan_built_in};
 pub use overlap::TextOverlap;
 pub use table::fill_from_table;
-pub(crate) use table::named_layer;
+pub(crate) use table::named_part;
 pub use timing::{Hold, HoldError, hold, hold_with_fields};
 
 /// The most tracks, layers, effects and markers one shot can have together.
@@ -37,15 +39,51 @@ pub enum Field {
         #[serde(rename = "color")]
         value: SolidColor,
     },
+    /// The colour of a shape's outline.
+    Outline {
+        clip: ClipId,
+        #[serde(rename = "outline")]
+        value: SolidColor,
+    },
 }
 
-impl Field {
-    const fn clip(&self) -> ClipId {
-        match self {
-            Self::Text { clip, .. } | Self::Color { clip, .. } => *clip,
+/// What a field changes: a layer, or the outline of one that is a shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Part {
+    pub clip: ClipId,
+    pub outline: bool,
+}
+
+impl Part {
+    /// A layer's own words or colour.
+    const fn own(clip: ClipId) -> Self {
+        Self {
+            clip,
+            outline: false,
+        }
+    }
+
+    const fn of(field: &TemplateField) -> Self {
+        Self {
+            clip: field.clip,
+            outline: field.outline,
         }
     }
 }
+
+impl Field {
+    #[must_use]
+    pub const fn part(&self) -> Part {
+        let (clip, outline) = match self {
+            Self::Text { clip, .. } | Self::Color { clip, .. } => (*clip, false),
+            Self::Outline { clip, .. } => (*clip, true),
+        };
+        Part { clip, outline }
+    }
+}
+
+/// The changes to a shot, by what they change.
+type Changes<'a> = BTreeMap<Part, &'a Field>;
 
 /// One atomic edit that adds the copy and shows it on the main timeline.
 #[derive(Debug)]
@@ -85,39 +123,44 @@ pub fn fields(document: &Document, source: CompositeId) -> Result<Vec<Field>, St
 #[must_use]
 pub fn offered_fields(shot: &CompositeShot) -> Vec<Field> {
     match &shot.template_fields {
-        TemplateFields::All => layers(shot).filter_map(layer_field).collect(),
+        TemplateFields::All => layers(shot).flat_map(layer_fields).collect(),
         TemplateFields::Selected(selected) => selected
             .iter()
-            .filter_map(|chosen| layers(shot).find(|clip| clip.id == chosen.clip))
-            .filter_map(layer_field)
+            .filter_map(|chosen| {
+                let layer = layers(shot).find(|clip| clip.id == chosen.clip)?;
+                layer_fields(layer).find(|field| field.part() == Part::of(chosen))
+            })
             .collect(),
     }
 }
 
-/// Every title and solid colour in the shot, including those its author keeps
-/// fixed, from the bottom track up and then in time order.
+/// Every title and colour in the shot, including those its author keeps fixed,
+/// from the bottom track up and then in time order.
 ///
 /// # Errors
 ///
 /// Returns why the shot cannot be copied.
 pub fn all_fields(document: &Document, source: CompositeId) -> Result<Vec<Field>, String> {
     Ok(layers(template(document, source)?)
-        .filter_map(layer_field)
+        .flat_map(layer_fields)
         .collect())
 }
 
-fn layer_field(clip: &Clip) -> Option<Field> {
-    match &clip.content {
-        ClipContent::Title(title) => Some(Field::Text {
-            clip: clip.id,
-            value: title.text.clone(),
-        }),
-        ClipContent::Solid(color) => Some(Field::Color {
-            clip: clip.id,
-            value: *color,
-        }),
-        _ => None,
-    }
+fn layer_fields(layer: &Clip) -> impl Iterator<Item = Field> + use<> {
+    let clip = layer.id;
+    let fields = match &layer.content {
+        ClipContent::Title(title) => {
+            let value = title.text.to_string();
+            [Some(Field::Text { clip, value }), None]
+        }
+        ClipContent::Solid(color) => {
+            let value = *color;
+            [Some(Field::Color { clip, value }), None]
+        }
+        ClipContent::Shape(kind) => shape::fields(layer, *kind),
+        _ => [None, None],
+    };
+    fields.into_iter().flatten()
 }
 
 /// Plan a copy of `source` called `name`, starting at frame `at` of the main
@@ -132,8 +175,8 @@ fn layer_field(clip: &Clip) -> Option<Field> {
 ///
 /// With no `duration`, or the length `source` already has, the copy keeps every
 /// frame. Any other length adds or removes frames at the end of the still part
-/// that [`hold_with_fields`] finds with the new words, and all movement keeps
-/// its speed.
+/// that [`hold_with_fields`] finds with the new words and colours. All movement
+/// keeps its speed.
 ///
 /// # Errors
 ///
@@ -161,18 +204,16 @@ fn plan_shot(
     name: &str,
     at: TimeCode,
     track: Option<TrackId>,
-    by_layer: &BTreeMap<ClipId, &Field>,
+    by_layer: &Changes<'_>,
     duration: Option<TimeCode>,
 ) -> Result<Plan, String> {
     let name = new_name(document, name)?;
-    let retimed = duration
+    let mut draft = shape::recolored(source_shot, by_layer);
+    let still_start = duration
         .filter(|duration| *duration != source_shot.duration)
-        .map(|duration| timing::retimed(source_shot, duration, by_layer))
+        .map(|duration| timing::retime(draft.to_mut(), duration, by_layer))
         .transpose()?;
-    let (shot, still_start) = match &retimed {
-        Some((shot, start)) => (shot, Some(*start)),
-        None => (source_shot, None),
-    };
+    let shot = draft.as_ref();
     let existing = destination(document, track, at, shot.duration)?;
 
     let composite = document
@@ -214,7 +255,7 @@ fn plan_shot(
         for clip in clips {
             let copy = next_clip()?;
             copied.insert(clip.id, copy);
-            copy_layer(clip, copy, id, by_layer.get(&clip.id).copied(), &mut inside)?;
+            copy_layer(clip, copy, id, by_layer, &mut inside)?;
         }
         operations.extend(inside.into_iter().map(|step| step.inside(composite)));
     }
@@ -228,6 +269,7 @@ fn plan_shot(
         };
         Some(set.inside(composite))
     }));
+    operations.extend(links(shot, &copied).map(|link| link.inside(composite)));
     operations.extend(shot.markers.iter().map(|marker| {
         Operation::AddMarker {
             marker: marker.clone(),
@@ -276,6 +318,7 @@ fn copied_fields(selected: &[TemplateField], copied: &BTreeMap<ClipId, ClipId>) 
                 Some(TemplateField {
                     clip: *copied.get(&field.clip)?,
                     name: field.name.clone(),
+                    outline: field.outline,
                 })
             })
             .collect(),
@@ -346,8 +389,10 @@ fn template(document: &Document, source: CompositeId) -> Result<&CompositeShot, 
     for clip in layers(shot) {
         check_layer(clip)?;
     }
-    if !layers(shot).any(|clip| clip.content.title().is_some()) {
-        return Err("This shot has no title to change.".into());
+    if !layers(shot)
+        .any(|clip| matches!(clip.content, ClipContent::Title(_) | ClipContent::Shape(_)))
+    {
+        return Err("This shot has no title or shape to change.".into());
     }
     if document.motion_tracks.values().any(|track| {
         track.timeline == source && (track.source_clip.is_some() || !track.followers.is_empty())
@@ -360,18 +405,41 @@ fn template(document: &Document, source: CompositeId) -> Result<&CompositeShot, 
     Ok(shot)
 }
 
+/// Links between the copies of layers, with the offsets of the originals.
+fn links<'a>(
+    shot: &'a CompositeShot,
+    copied: &'a BTreeMap<ClipId, ClipId>,
+) -> impl Iterator<Item = Operation> + 'a {
+    layers(shot).filter_map(|layer| {
+        let link = layer.parent.as_deref()?;
+        let parent = match link.clip {
+            Some(parent) => Some(*copied.get(&parent)?),
+            None => None,
+        };
+        Some(Operation::SetClipParent {
+            clip: *copied.get(&layer.id)?,
+            parent,
+            keep_at: None,
+            offset: Some(link.offset),
+        })
+    })
+}
+
 fn check_layer(clip: &Clip) -> Result<(), String> {
     match clip.content {
-        ClipContent::Title(_) | ClipContent::Solid(_) | ClipContent::Adjustment => {}
+        ClipContent::Title(_)
+        | ClipContent::Solid(_)
+        | ClipContent::Shape(_)
+        | ClipContent::Adjustment => {}
         ClipContent::Media | ClipContent::Freeze(_) => {
             return Err(format!(
-                "Layer {} shows a media file. Only titles, solids and adjustment layers can be copied.",
+                "Layer {} shows a media file. Only titles, solids, shapes and adjustment layers can be copied.",
                 clip.id
             ));
         }
         ClipContent::Composite(_) => {
             return Err(format!(
-                "Layer {} shows another shot. Only titles, solids and adjustment layers can be copied.",
+                "Layer {} shows another shot. Only titles, solids, shapes and adjustment layers can be copied.",
                 clip.id
             ));
         }
@@ -392,6 +460,7 @@ fn check_layer(clip: &Clip) -> Result<(), String> {
         enabled_curve: clip.enabled_curve.clone(),
         blend_mode: clip.blend_mode,
         track_matte: clip.track_matte,
+        parent: clip.parent.clone(),
         ..Clip::showing(
             clip.id,
             clip.content.clone(),
@@ -416,15 +485,18 @@ fn copy_layer(
     clip: &Clip,
     id: ClipId,
     track: TrackId,
-    change: Option<&Field>,
+    changes: &Changes<'_>,
     operations: &mut Vec<Operation>,
 ) -> Result<(), String> {
+    let change = changes.get(&Part::own(clip.id)).copied();
     let at = clip.timeline_start;
     let duration = clip
         .source_range
         .end
         .checked_sub(clip.source_range.start)
         .ok_or_else(|| format!("Layer {} has no valid length.", clip.id))?;
+    let mut effects = clip.effects.clone();
+    effects.iter_mut().for_each(drop_unused_mask_windows);
     match &clip.content {
         ClipContent::Title(title) => {
             operations.push(Operation::AddTitle {
@@ -435,7 +507,7 @@ fn copy_layer(
             });
             // Core refits a word reveal when text changes on an existing title.
             if let Some(Field::Text { value, .. }) = change
-                && *value != title.text
+                && value.as_str() != title.text.as_ref()
             {
                 operations.push(Operation::SetTitleParam {
                     clip: id,
@@ -457,18 +529,21 @@ fn copy_layer(
             track,
             timeline_start: at,
             duration,
-            effects: clip.effects.clone(),
+            effects: std::mem::take(&mut effects),
+        }),
+        ClipContent::Shape(shape) => operations.push(Operation::AddShapeClip {
+            track,
+            timeline_start: at,
+            duration,
+            shape: *shape,
+            effects: std::mem::take(&mut effects),
         }),
         ClipContent::Media | ClipContent::Freeze(_) | ClipContent::Composite(_) => {
             return check_layer(clip);
         }
     }
-    if clip.content != ClipContent::Adjustment {
-        operations.extend(clip.effects.iter().map(|effect| Operation::AddEffect {
-            clip: id,
-            effect: effect.clone(),
-        }));
-    }
+    operations
+        .extend((effects.into_iter()).map(|effect| Operation::AddEffect { clip: id, effect }));
     if let Some(transition) = &clip.transition_in {
         operations.push(Operation::AddTransition {
             clip: id,
@@ -516,13 +591,11 @@ fn new_name<'a>(document: &Document, name: &'a str) -> Result<&'a str, String> {
     Ok(name)
 }
 
-fn changes_by_layer<'a>(
-    shot: &CompositeShot,
-    changes: &'a [Field],
-) -> Result<BTreeMap<ClipId, &'a Field>, String> {
+fn changes_by_layer<'a>(shot: &CompositeShot, changes: &'a [Field]) -> Result<Changes<'a>, String> {
     let mut by_layer = BTreeMap::new();
     for change in changes {
-        let id = change.clip();
+        let part = change.part();
+        let id = part.clip;
         let layer = layers(shot)
             .find(|clip| clip.id == id)
             .ok_or_else(|| format!("Layer {id} is not in this shot. Start the copy again."))?;
@@ -542,22 +615,28 @@ fn changes_by_layer<'a>(
                     .to_string());
                 }
             }
-            (Field::Color { .. }, ClipContent::Solid(_)) => {}
+            (Field::Color { .. }, ClipContent::Solid(_) | ClipContent::Shape(_)) => {}
+            (Field::Outline { .. }, ClipContent::Shape(kind)) if !kind.is_line() => {}
             (Field::Text { .. }, _) => {
                 return Err(format!("Layer {id} is not a title. Start the copy again."));
             }
             (Field::Color { .. }, _) => {
                 return Err(format!(
-                    "Layer {id} is not a solid colour. Start the copy again."
+                    "Layer {id} is not a solid colour or a shape. Start the copy again."
+                ));
+            }
+            (Field::Outline { .. }, _) => {
+                return Err(format!(
+                    "Layer {id} has no outline colour of its own. Start the copy again."
                 ));
             }
         }
         if let TemplateFields::Selected(selected) = &shot.template_fields
-            && !selected.iter().any(|field| field.clip == id)
+            && !selected.iter().any(|field| Part::of(field) == part)
         {
             return Err(format!("Layer {id} is fixed in this template."));
         }
-        if by_layer.insert(id, change).is_some() {
+        if by_layer.insert(part, change).is_some() {
             return Err(format!("Layer {id} is changed more than once."));
         }
     }

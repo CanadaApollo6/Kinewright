@@ -847,6 +847,7 @@ pub enum IncidentResolver {
 | `convert_legacy_look` | copies bytes under the project directory | **yes** (also brokered) |
 | `capture_room_tone` | writes 48 kHz samples under the project directory | **yes** (also brokered) |
 | `queue_export` | writes or overwrites an output file | **yes** (also brokered on `overwrite`) |
+| `queue_transparent_export` (added with [MO6](MO6-TRANSPARENT-EXPORT.md), the tenth) | writes a new folder of PNG files | **yes** |
 | `resolve_incident` | writes the person's live incident log | **yes** (N1/B7) |
 | `cancel_export` | cancels the person's **running** export job (`server.rs:1174-1177`) | **yes** |
 | `cancel_analysis` | cancels the person's **running** analysis (`server.rs:1192-1195`) | **yes** |

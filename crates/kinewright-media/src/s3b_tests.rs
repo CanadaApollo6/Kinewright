@@ -699,8 +699,7 @@ fn s3b_u2_an_unsubmitted_pin_prevents_recycling() {
 fn resident_upload(c: &Compositor, input: &ResidentInput) {
     let mut frame = FrameResources::default();
     c.stage_frame(
-        input.width(),
-        input.height(),
+        Raster::frame(input.width(), input.height()),
         &[resident_layer(input)],
         None,
         None,

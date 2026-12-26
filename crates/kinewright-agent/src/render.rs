@@ -10,9 +10,9 @@ use kinewright_core::{
     AssetId, AssetTranscript, AutomationCurve, ClipContent, ClipId, Document, Effect,
     FrameRounding, LinkId, MAIN_TIMELINE, MatteChannel, NOISE_PROFILE_BAND_COUNT,
     NOISE_PROFILE_PARAMETER_NAMES, PROFILE_BAND_NEUTRAL_TENTH_DB, PanLaw, ParamValue, Rational,
-    SceneStatus, SilenceSpan, SilenceStatus, TRACK_AUTOMATION_PARAMETERS, TemplateFields, TimeCode,
-    TimelineSceneChange, TimelineSilenceSpan, Title, TrackKind, TranscriptStatus,
-    is_noise_profile_parameter, map_frames_with_rounding,
+    SceneStatus, ShapeKind, SilenceSpan, SilenceStatus, TRACK_AUTOMATION_PARAMETERS,
+    TemplateFields, TimeCode, TimelineSceneChange, TimelineSilenceSpan, Title, TrackKind,
+    TranscriptStatus, is_noise_profile_parameter, map_frames_with_rounding,
 };
 
 use crate::shrink_silence_span_for_cutting_with_transcript;
@@ -321,7 +321,8 @@ fn render_template_fields(output: &mut String, document: &Document, fields: &Tem
     for field in fields {
         let kind = match document.clip(field.clip).map(|clip| &clip.content) {
             Some(ClipContent::Title(_)) => "text",
-            Some(ClipContent::Solid(_)) => "color",
+            Some(ClipContent::Shape(_)) if field.outline => "outline color",
+            Some(ClipContent::Solid(_) | ClipContent::Shape(_)) => "color",
             _ => "missing",
         };
         let _ = writeln!(
@@ -613,7 +614,7 @@ fn render_title(title: &Title) -> String {
         count => format!(" words_revealed={count}"),
     };
     format!(
-        "text={:?} font_size_token={} color_token={} position={}{alignment} scrim={} fade_in_frames={} fade_out_frames={}{words}{}",
+        "text={:?} font_size_token={} color_token={} position={}{alignment} scrim={} fade_in_frames={} fade_out_frames={}{words}{}{}",
         title.text,
         title.font_size_token,
         title.color_token,
@@ -625,7 +626,42 @@ fn render_title(title: &Title) -> String {
             " words_revealed_curve=",
             title.words_revealed_curve.as_deref()
         ),
+        render_lettering(title),
     )
+}
+
+/// Letter spacing and moves in the names that `set_title_param` and
+/// `set_title_animation` take. A plain title prints nothing.
+fn render_lettering(title: &Title) -> String {
+    let Some(lettering) = title.lettering.as_deref() else {
+        return String::new();
+    };
+    let mut out = String::new();
+    if lettering.spacing != 0 {
+        let _ = write!(out, " letter_spacing={}", lettering.spacing);
+    }
+    out.push_str(&render_named_curve(
+        " letter_spacing_curve=",
+        lettering.spacing_curve.as_ref(),
+    ));
+    for (name, text_move) in [("entrance", &lettering.entrance), ("exit", &lettering.exit)] {
+        if let Some(text_move) = text_move {
+            // The same JSON the operation takes, so it can be sent back.
+            let json = serde_json::to_string(text_move).unwrap_or_default();
+            let _ = write!(out, " {name}={json}");
+        }
+    }
+    // Either count can matter to a move at the other end, so neither is left
+    // out with its own move.
+    for (name, hidden) in [
+        ("before", lettering.hidden_before.0),
+        ("after", lettering.hidden_after.0),
+    ] {
+        if hidden > 0 {
+            let _ = write!(out, " frames_cut_{name}={hidden}");
+        }
+    }
+    out
 }
 
 /// AU4 §4.1 rule 78: the envelope joins the existing audio suffix, and its
@@ -759,7 +795,7 @@ fn render_clip_speed(document: &Document, clip: &kinewright_core::Clip) -> Strin
 /// MO2 R1: a non-`Normal` blend joins the clip line; `Normal` renders the
 /// pre-MO2 bytes. MO5: a track matte follows it the same way.
 fn render_clip_blend(clip: &kinewright_core::Clip) -> String {
-    let matte = render_clip_matte(clip);
+    let matte = render_clip_matte(clip) + &render_clip_parent(clip);
     if clip.blend_mode.is_normal() {
         matte
     } else {
@@ -778,6 +814,19 @@ fn render_clip_matte(clip: &kinewright_core::Clip) -> String {
     })
 }
 
+/// What the clip follows, and whether a fixed offset places it there.
+fn render_clip_parent(clip: &kinewright_core::Clip) -> String {
+    clip.parent.as_deref().map_or_else(String::new, |link| {
+        let parent = (link.clip).map_or_else(|| "none".to_owned(), |clip| format!("clip:{clip}"));
+        let offset = if link.offset == kinewright_core::ParentOffset::NONE {
+            ""
+        } else {
+            ",offset"
+        };
+        format!(" parent={parent}{offset}")
+    })
+}
+
 /// MO2 R2/R3: the generated kinds' label, `None` for the other kinds.
 fn render_generated_kind(content: &ClipContent) -> Option<String> {
     match content {
@@ -786,10 +835,21 @@ fn render_generated_kind(content: &ClipContent) -> Option<String> {
             "solid=#{:02x}{:02x}{:02x}",
             color.r, color.g, color.b
         )),
+        ClipContent::Shape(shape) => Some(render_shape(*shape)),
         ClipContent::Media
         | ClipContent::Title(_)
         | ClipContent::Freeze(_)
         | ClipContent::Composite(_) => None,
+    }
+}
+
+/// A shape's kind. Its look is on the line of its `shape` effect.
+fn render_shape(shape: ShapeKind) -> String {
+    match shape {
+        ShapeKind::Rectangle => "shape=rectangle".to_owned(),
+        ShapeKind::Ellipse => "shape=ellipse".to_owned(),
+        ShapeKind::Line { start, end } => format!("shape=line:{start:?},{end:?}").to_lowercase(),
+        ShapeKind::Polygon { sides } => format!("shape=polygon:{sides}"),
     }
 }
 
@@ -1724,7 +1784,7 @@ mod tests {
                             keyframes: BTreeMap::new(),
                         }],
                         transition_in: Some(Transition {
-                            name: "crossfade".to_owned(),
+                            name: "crossfade".into(),
                             duration: TimeCode(15),
                         }),
                         link: Some(LinkId(2)),
@@ -1736,6 +1796,7 @@ mod tests {
                         audio_gain_curve: None,
                         blend_mode: kinewright_core::BlendMode::Normal,
                         track_matte: None,
+                        parent: None,
                         time_remap: None,
                     },
                     Clip {
@@ -1757,6 +1818,7 @@ mod tests {
                         audio_gain_curve: None,
                         blend_mode: kinewright_core::BlendMode::Normal,
                         track_matte: None,
+                        parent: None,
                         time_remap: None,
                     },
                 ],
@@ -2426,7 +2488,7 @@ assets:
                 asset: AssetId::default(),
                 source_range: TimeCode(0)..TimeCode(60),
                 content: ClipContent::Title(Title {
-                    text: "Lower third".to_owned(),
+                    text: "Lower third".into(),
                     font_size_token: 2,
                     color_token: 2,
                     position: kinewright_core::TitlePosition::LowerThird,
@@ -2447,6 +2509,7 @@ assets:
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
                 time_remap: None,
             }],
         });
@@ -2476,6 +2539,7 @@ assets:
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
                 time_remap: None,
             }],
         });
@@ -2603,6 +2667,35 @@ assets:
         );
     }
 
+    /// Layer parenting: ` parent=clip:<id>` ends the clip's attributes, and
+    /// `,offset` says that a fixed offset places the clip under it.
+    #[test]
+    fn a_parent_is_shown_after_the_matte() {
+        use kinewright_core::{ParentLink, ParentOffset};
+
+        let mut document = fixture();
+        let link = |clip, offset| Some(Box::new(ParentLink { clip, offset }));
+        let moved = ParentOffset {
+            shift: [250_000_000, 0],
+            ..ParentOffset::NONE
+        };
+        for (parent, shown) in [
+            (
+                link(Some(ClipId(7)), ParentOffset::NONE),
+                " parent=clip:7\n",
+            ),
+            (link(Some(ClipId(7)), moved), " parent=clip:7,offset\n"),
+            (link(None, moved), " parent=none,offset\n"),
+        ] {
+            document.tracks[0].clips[0].parent = parent;
+            let state = render_timeline_state(&document);
+            assert!(state.contains(shown), "{state}");
+            assert_eq!(state.matches("parent=").count(), 1);
+            let info = render_clip_info(&document, ClipId(10)).unwrap();
+            assert!(info.contains(shown.trim_end()), "{info}");
+        }
+    }
+
     #[test]
     fn timeline_state_and_clip_info_include_declarative_title_parameters() {
         let mut document = fixture();
@@ -2618,7 +2711,7 @@ assets:
                 asset: AssetId::default(),
                 source_range: TimeCode(0)..TimeCode(60),
                 content: ClipContent::Title(Title {
-                    text: "Lower third".to_owned(),
+                    text: "Lower third".into(),
                     font_size_token: 2,
                     color_token: 2,
                     position: kinewright_core::TitlePosition::LowerThird,
@@ -2639,6 +2732,7 @@ assets:
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
                 time_remap: None,
             }],
         });
@@ -2694,6 +2788,37 @@ assets:
         assert!(info.contains(keys), "{info}");
     }
 
+    #[test]
+    fn a_title_s_letters_are_shown_as_they_are_set() {
+        let mut title = Title {
+            text: "Maya Chen".into(),
+            ..Title::default()
+        };
+        assert!(!render_title(&title).contains("entrance"));
+        let fps = kinewright_core::Rational::new(30, 1).unwrap();
+        let entrance = kinewright_core::TextMovePreset::Fade.entrance(fps);
+        title.lettering = Some(Box::new(kinewright_core::Lettering {
+            spacing: 120,
+            entrance: Some(entrance),
+            hidden_before: TimeCode(4),
+            ..Default::default()
+        }));
+        let shown = render_title(&title);
+        assert!(shown.contains(" letter_spacing=120 entrance={"), "{shown}");
+        assert!(shown.ends_with("} frames_cut_before=4"), "{shown}");
+        let (_, after) = shown.split_once("entrance=").unwrap();
+        let mut json = serde_json::Deserializer::from_str(after).into_iter();
+        let read: kinewright_core::TextMove = json.next().unwrap().unwrap();
+        assert_eq!(read, entrance, "an agent can send back what it reads");
+
+        // What a cut hid at the end without a move still sets the pace.
+        let lettering = title.lettering.as_mut().unwrap();
+        lettering.hidden_after = TimeCode(7);
+        let shown = render_title(&title);
+        let cut = "} frames_cut_before=4 frames_cut_after=7";
+        assert!(shown.ends_with(cut), "{shown}");
+    }
+
     /// A name is the person's text, so it cannot add a field of its own.
     #[test]
     fn a_shot_says_which_layers_are_template_fields() {
@@ -2740,7 +2865,11 @@ assets:
             )
         };
         let name = "Bar\" text name=\"Logo".to_owned();
-        let (main, inside) = configure(vec![TemplateField { clip, name }]);
+        let (main, inside) = configure(vec![TemplateField {
+            clip,
+            name,
+            outline: false,
+        }]);
         assert!(
             main.lines()
                 .any(|line| line.ends_with(" template_fields=1")),
@@ -2789,7 +2918,7 @@ assets:
                     keyframes: BTreeMap::new(),
                 }],
                 transition_in: Some(Transition {
-                    name: "crossfade".to_owned(),
+                    name: "crossfade".into(),
                     duration: TimeCode(6),
                 }),
                 link: None,
@@ -2801,6 +2930,7 @@ assets:
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
                 time_remap: None,
             }],
         });

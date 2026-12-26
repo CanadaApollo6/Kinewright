@@ -5,13 +5,13 @@ use crate::{
     AssetId, AudioBus, AudioBusId, AudioMaster, AudioMix, AutomationCurve, BinId, BlendMode, Clip,
     ClipContent, ClipId, ColorContext, ColorDescription, CompositeId, CompositeShot, Document,
     Effect, EffectId, Fidelity, FreezeFrame, ImportRecord, InterchangeFormat,
-    InvestigatorPreferences, Keyframe, LinkId, LossBound, LossCode, LossRow, LossSite, LutAsset,
-    LutAssetId, LutAssetKind, LutAssetSource, Marker, MarkerId, MediaAsset, MediaBin, MediaCatalog,
-    MediaCounts, MediaKind, MediaSourceFingerprint, MotionFollower, MotionTrack, OpenComposite,
-    Operation, PanLaw, ParamValue, PastedClip, Rational, RelinkCandidate, RemoteLocator,
-    SolidColor, SourceSelect, StringOut, StringOutId, SyncGroup, SyncGroupId, SyncGroupMember,
-    TemplateField, TemplateFields, TimeCode, TimeRemap, TimeRemapFractions, Title, Track, TrackId,
-    TrackKind, TrackMix, Transition,
+    InvestigatorPreferences, Keyframe, Lettering, LinkId, LossBound, LossCode, LossRow, LossSite,
+    LutAsset, LutAssetId, LutAssetKind, LutAssetSource, Marker, MarkerId, MediaAsset, MediaBin,
+    MediaCatalog, MediaCounts, MediaKind, MediaSourceFingerprint, MotionFollower, MotionTrack,
+    OpenComposite, Operation, PanLaw, ParamValue, PastedClip, Rational, RelinkCandidate,
+    RemoteLocator, SolidColor, SourceSelect, StringOut, StringOutId, SyncGroup, SyncGroupId,
+    SyncGroupMember, TemplateField, TemplateFields, TimeCode, TimeRemap, TimeRemapFractions, Title,
+    Track, TrackId, TrackKind, TrackMix, Transition,
 };
 use std::{collections::BTreeMap, mem::size_of, path::PathBuf};
 /// Source capacity and canonical wire replay capacity are both admitted.
@@ -69,6 +69,7 @@ inline!(
     crate::ClipMove,
     bool,
     u8,
+    i16,
     u16,
     u32,
     u64,
@@ -96,9 +97,11 @@ inline!(
     BlendMode,
     crate::TrackMatte,
     crate::FrameSampling,
+    crate::ParentLink,
     PanLaw,
     LutAssetKind,
     SolidColor,
+    crate::ShapeKind,
     FreezeFrame,
     InterchangeFormat,
     LossCode,
@@ -107,6 +110,7 @@ inline!(
     MediaCounts,
     crate::title::TitlePosition,
     crate::TitleAlignment,
+    crate::TextMove,
     crate::CaptionPreset,
     crate::automation::KeyframeInterpolation,
     crate::editorial::ThreePointMode,
@@ -159,6 +163,18 @@ impl Heap for String {
     fn measured(&self, layout: Allocation) -> Result<u64, Error> {
         let bytes = slots(self.len(), self.capacity(), layout, 8);
         Ok(bytes as u64 + u64::from(bytes > 0) * 16)
+    }
+}
+// A boxed string owns exactly its UTF-8 bytes, including after
+// deserialization or cloning. It has no growable buffer to pad.
+impl Heap for Box<str> {
+    fn measured(&self, _layout: Allocation) -> Result<u64, Error> {
+        Ok(self.len() as u64 + u64::from(!self.is_empty()) * 16)
+    }
+}
+impl Preserve for Box<str> {
+    fn copied(&self, _layout: Allocation) -> Self {
+        self.clone()
     }
 }
 impl Heap for PathBuf {
@@ -324,6 +340,7 @@ fields!(Clip {
     enabled_curve,
     blend_mode,
     track_matte,
+    parent,
     time_remap
 });
 fields!(Track {
@@ -436,7 +453,11 @@ fields!(OpenComposite {
     name,
     template_fields
 });
-fields!(TemplateField { clip, name });
+fields!(TemplateField {
+    clip,
+    name,
+    outline
+});
 impl Heap for TemplateFields {
     fn measured(&self, layout: Allocation) -> Result<u64, Error> {
         match self {
@@ -499,7 +520,16 @@ fields!(Title {
     fade_out_frames,
     caption_preset,
     words_revealed,
-    words_revealed_curve
+    words_revealed_curve,
+    lettering
+});
+fields!(Lettering {
+    spacing,
+    spacing_curve,
+    entrance,
+    exit,
+    hidden_before,
+    hidden_after
 });
 fields!(MotionTiming {
     protected,
@@ -572,7 +602,8 @@ impl Heap for ClipContent {
             | Self::Freeze(_)
             | Self::Adjustment
             | Self::Solid(_)
-            | Self::Composite(_) => Ok(0),
+            | Self::Composite(_)
+            | Self::Shape(_) => Ok(0),
         }
     }
 }
@@ -602,6 +633,7 @@ impl Preserve for ClipContent {
             Self::Freeze(v) => Self::Freeze(v.copied(layout)),
             Self::Solid(v) => Self::Solid(v.copied(layout)),
             Self::Composite(v) => Self::Composite(v.copied(layout)),
+            Self::Shape(v) => Self::Shape(v.copied(layout)),
         }
     }
 }
@@ -875,6 +907,13 @@ impl Heap for Operation {
             | Self::SetClipGainEnvelope { clip, curve } => {
                 sum([clip.measured(layout), curve.measured(layout)])
             }
+            Self::SetTitleAnimation { clip, animation } => sum([
+                clip.measured(layout),
+                match animation {
+                    crate::TitleAnimation::Entrance(_) | crate::TitleAnimation::Exit(_) => Ok(0),
+                    crate::TitleAnimation::LetterSpacing(curve) => curve.measured(layout),
+                },
+            ]),
             Self::CopyClipAttributes {
                 from_clip,
                 to_clip,
@@ -972,6 +1011,17 @@ impl Heap for Operation {
             Self::SetClipTrackMatte { clip, matte } => {
                 sum([clip.measured(layout), matte.measured(layout)])
             }
+            Self::SetClipParent {
+                clip,
+                parent,
+                keep_at,
+                // Held in place.
+                offset: _,
+            } => sum([
+                clip.measured(layout),
+                parent.measured(layout),
+                keep_at.measured(layout),
+            ]),
             Self::SetSolidColor { clip, color } => {
                 sum([clip.measured(layout), color.measured(layout)])
             }
@@ -1012,6 +1062,22 @@ impl Heap for Operation {
                 clips,
                 remove,
             } => sum([clips.measured(layout), remove.measured(layout)]),
+            Self::AddShapeClip {
+                track,
+                timeline_start,
+                duration,
+                shape,
+                effects,
+            } => sum([
+                track.measured(layout),
+                timeline_start.measured(layout),
+                duration.measured(layout),
+                shape.measured(layout),
+                effects.measured(layout),
+            ]),
+            Self::SetShapeKind { clip, shape } => {
+                sum([clip.measured(layout), shape.measured(layout)])
+            }
             Self::SetProjectFormat {
                 resolution: _,
                 fps,
@@ -1225,5 +1291,37 @@ mod tests {
         }
         let tables = 3 * (size_of::<TimeRemapFractions>() + 32) + (13 + 8 + 8) * size_of::<u64>();
         assert_eq!(before - charge(&identity), tables as u64);
+    }
+}
+
+#[test]
+fn transition_storage_is_charged_only_on_the_clip_that_uses_it() {
+    let mut clip = Clip::showing(
+        ClipId(1),
+        ClipContent::Title(Title::default()),
+        TimeCode::ZERO..TimeCode(30),
+        TimeCode::ZERO,
+    );
+    let transition = Transition {
+        name: "crossfade".into(),
+        duration: TimeCode(4),
+    };
+    let add = Operation::AddTransition {
+        clip: clip.id,
+        transition: transition.clone(),
+    };
+    let plain = clip.clone();
+    clip.transition_in = Some(transition);
+    for layout in [
+        Allocation::Actual,
+        Allocation::Canonical,
+        Allocation::ReplaySafe,
+    ] {
+        let name = "crossfade".len() as u64 + 16;
+        assert_eq!(add.measured(layout).unwrap(), name);
+        assert_eq!(
+            clip.measured(layout).unwrap() - plain.measured(layout).unwrap(),
+            name
+        );
     }
 }

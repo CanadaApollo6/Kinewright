@@ -303,6 +303,10 @@ pub struct EditPlanPreview {
     /// What new picture sizes do, for a plan that has any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size_change: Option<Value>,
+    /// Layers that the plan moves in time against a parent with keys, so that
+    /// they are carried elsewhere: how many, and the first of them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub out_of_step: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -442,7 +446,17 @@ fn plan_preview(
             .map(|operation| crate::schema::operation_tool_name(operation.edit()).to_owned())
             .collect(),
         size_change: crate::project_format::preview(before, operations),
+        out_of_step: out_of_step(before, after),
     }
+}
+
+fn out_of_step(before: &Document, after: &Document) -> Option<Value> {
+    const SHOWN: usize = 32;
+    let layers = kinewright_core::slipped_layers(before, after);
+    (!layers.is_empty()).then(|| {
+        let clips = &layers[..layers.len().min(SHOWN)];
+        serde_json::json!({"count": layers.len(), "clips": clips})
+    })
 }
 
 pub(crate) fn decode_plan_operation_value(value: Value) -> Result<Operation, String> {

@@ -2,11 +2,12 @@ use std::ops::Range;
 
 use kinewright_core::{
     AssetId, BlendMode, COMPOSITE_DEPTH_MAX, Clip, ClipContent, ClipId, CompositeId, Document,
-    Effect, FrameRounding, MediaError, Rational, SolidColor, SourceMoment, TimeCode, Timeline,
-    Title, Track, TrackId, TrackKind, TransitionAxis, TransitionShading, clip_time_map,
-    map_frames_with_rounding, map_source_range_to_project, transition_descriptor,
+    Effect, FrameRounding, MediaError, Parents, Rational, ShapeKind, SolidColor, SourceMoment,
+    TimeCode, Timeline, Title, Track, TrackId, TrackKind, TransitionAxis, TransitionShading,
+    clip_time_map, map_frames_with_rounding, map_source_range_to_project, transition_descriptor,
 };
 
+use crate::carrier::Carrier;
 use crate::timeline_matte::shaped_layers;
 pub use crate::timeline_matte::{TimelineMatte, TimelineMattedLayer};
 
@@ -57,6 +58,18 @@ pub struct TimelineSolidLayer {
     pub blend_mode: BlendMode,
 }
 
+/// A shape clip, drawn by the compositor itself. How it looks is the `shape`
+/// effect among its effects.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimelineShapeLayer {
+    pub track: TrackId,
+    pub clip: ClipId,
+    pub kind: ShapeKind,
+    pub effects: Vec<Effect>,
+    pub transition: TransitionRenderParams,
+    pub blend_mode: BlendMode,
+}
+
 /// MO2 R18: an adjustment instruction. It has no pixels of its own: the
 /// compositor grades the composite of the layers below it (R17).
 #[derive(Debug, Clone, PartialEq)]
@@ -100,6 +113,8 @@ pub struct TransitionRenderParams {
     /// MO2 R13: the Push backdrop displacement `q` in screen fractions;
     /// `Some` only while a Push is active.
     pub backdrop: Option<[f32; 2]>,
+    /// What the layer's parents do after its own transform, before `offset`.
+    pub carrier: Option<Carrier>,
 }
 
 /// MO2 R21: the revealed region, tested at output pixel centres.
@@ -121,6 +136,7 @@ impl Default for TransitionRenderParams {
             offset: [0.0; 2],
             coverage: None,
             backdrop: None,
+            carrier: None,
         }
     }
 }
@@ -134,6 +150,7 @@ pub enum TimelineVisualLayer {
     Composite(TimelineCompositeLayer),
     /// MO5: any of the others, shaped by another track.
     Matted(TimelineMattedLayer),
+    Shape(TimelineShapeLayer),
 }
 
 impl TimelineVisualLayer {
@@ -147,6 +164,7 @@ impl TimelineVisualLayer {
             Self::Adjustment(layer) => layer.clip,
             Self::Composite(layer) => layer.clip,
             Self::Matted(layer) => layer.layer.clip(),
+            Self::Shape(layer) => layer.clip,
         }
     }
 
@@ -160,6 +178,7 @@ impl TimelineVisualLayer {
             Self::Adjustment(layer) => &layer.effects,
             Self::Composite(layer) => &layer.effects,
             Self::Matted(layer) => layer.layer.effects(),
+            Self::Shape(layer) => &layer.effects,
         }
     }
 }
@@ -225,7 +244,7 @@ pub fn video_layers_at(
     if project_at < TimeCode::ZERO {
         return Ok(Vec::new());
     }
-    let mut layers = Vec::new();
+    let mut shown = Vec::new();
     for track in document
         .tracks
         .iter()
@@ -239,15 +258,18 @@ pub fn video_layers_at(
                 .ok_or_else(|| {
                     MediaError::Backend("active timeline clip disappeared".to_owned())
                 })?;
-            layers.push(TimelineVideoLayer {
-                source,
-                effects: evaluated_effects(clip, project_at),
-                transition: transition_render_params(clip, project_at),
-                blend_mode: clip.blend_mode,
-            });
+            shown.push((source, clip));
         }
     }
-    Ok(layers)
+    let parents = Parents::of(document.timeline(), shown.iter().map(|(_, clip)| *clip));
+    Ok((shown.into_iter())
+        .map(|(source, clip)| TimelineVideoLayer {
+            source,
+            effects: evaluated_effects(clip, project_at),
+            transition: placed_render_params(&parents, clip, project_at),
+            blend_mode: clip.blend_mode,
+        })
+        .collect())
 }
 
 /// Resolve every active visual layer at a project frame in bottom-to-top track
@@ -272,7 +294,7 @@ fn visual_layers_on(
     if project_at < TimeCode::ZERO {
         return Ok(Vec::new());
     }
-    let mut active = Vec::new();
+    let mut active: Vec<(TrackId, &Clip)> = Vec::new();
     for track in timeline
         .tracks
         .iter()
@@ -282,22 +304,24 @@ fn visual_layers_on(
             active.push((track.id, clip));
         }
     }
+    let parents = Parents::of(timeline, active.iter().map(|(_, clip)| *clip));
     shaped_layers(&active, |track, clip| {
-        clip_layer(timeline, track, clip, project_at, depth)
+        clip_layer(&parents, track, clip, project_at, depth)
     })
 }
 
 /// What one clip shows at a frame, before any matte.
 #[allow(clippy::too_many_lines, reason = "one arm for each kind of clip")]
 fn clip_layer(
-    timeline: Timeline<'_>,
+    parents: &Parents<'_>,
     track: TrackId,
     clip: &Clip,
     project_at: TimeCode,
     depth: usize,
 ) -> Result<TimelineVisualLayer, MediaError> {
+    let timeline = parents.timeline();
     let effects = evaluated_effects(clip, project_at);
-    let transition = transition_render_params(clip, project_at);
+    let transition = placed_render_params(parents, clip, project_at);
     let blend_mode = clip.blend_mode;
     Ok(match &clip.content {
         ClipContent::Media => {
@@ -310,10 +334,13 @@ fn clip_layer(
             })
         }
         ClipContent::Title(title) => {
-            let title =
-                title.evaluated_at(TimeCode(project_at.0.saturating_sub(clip.timeline_start.0)));
+            let duration = timeline
+                .clip_duration(clip)
+                .map_err(|error| MediaError::Backend(error.to_string()))?;
+            let at = TimeCode(project_at.0.saturating_sub(clip.timeline_start.0));
+            let title = title.evaluated_at(at, duration);
             let mut transition = transition;
-            transition.alpha *= title_alpha_on(timeline, clip, &title, project_at)?;
+            transition.alpha *= title_alpha(timeline, clip, &title, project_at)?;
             TimelineVisualLayer::Title(TimelineTitleLayer {
                 track,
                 clip: clip.id,
@@ -354,6 +381,14 @@ fn clip_layer(
             track,
             clip: clip.id,
             color: *color,
+            effects,
+            transition,
+            blend_mode,
+        }),
+        ClipContent::Shape(kind) => TimelineVisualLayer::Shape(TimelineShapeLayer {
+            track,
+            clip: clip.id,
+            kind: *kind,
             effects,
             transition,
             blend_mode,
@@ -727,17 +762,20 @@ pub(crate) fn transition_render_params(
     }
 }
 
-pub(crate) fn title_alpha(
-    document: &Document,
+/// [`transition_render_params`] with what the parents of the clip do.
+pub(crate) fn placed_render_params(
+    parents: &Parents<'_>,
     clip: &Clip,
-    title: &Title,
     project_at: TimeCode,
-) -> Result<f32, MediaError> {
-    title_alpha_on(document.timeline(), clip, title, project_at)
+) -> TransitionRenderParams {
+    TransitionRenderParams {
+        carrier: Carrier::of(parents, clip, project_at),
+        ..transition_render_params(clip, project_at)
+    }
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn title_alpha_on(
+pub(crate) fn title_alpha(
     timeline: Timeline<'_>,
     clip: &Clip,
     title: &Title,
@@ -747,7 +785,7 @@ fn title_alpha_on(
         .clip_duration(clip)
         .map_err(|error| MediaError::Backend(error.to_string()))?;
     let offset = project_at.0.saturating_sub(clip.timeline_start.0);
-    if !title.background_scrim && title.evaluated_at(TimeCode(offset)).words_revealed == 0 {
+    if !title.background_scrim && title.words_shown_at(TimeCode(offset)) == 0 {
         return Ok(0.0);
     }
     let remaining = duration.0.saturating_sub(offset).saturating_sub(1);
@@ -812,6 +850,7 @@ mod tests {
                         audio_gain_curve: None,
                         blend_mode: BlendMode::Normal,
                         track_matte: None,
+                        parent: None,
                         time_remap: None,
                     },
                     Clip {
@@ -833,6 +872,7 @@ mod tests {
                         audio_gain_curve: None,
                         blend_mode: BlendMode::Normal,
                         track_matte: None,
+                        parent: None,
                         time_remap: None,
                     },
                 ],
@@ -988,6 +1028,7 @@ mod tests {
                 audio_gain_curve: None,
                 blend_mode: BlendMode::Normal,
                 track_matte: None,
+                parent: None,
                 time_remap: None,
             }],
         });
@@ -1008,7 +1049,7 @@ mod tests {
     fn media_crossfade_ramps_alpha_across_integer_frames() {
         let mut document = fixture();
         document.tracks[0].clips[0].transition_in = Some(Transition {
-            name: "crossfade".to_owned(),
+            name: "crossfade".into(),
             duration: TimeCode(3),
         });
 
@@ -1027,7 +1068,7 @@ mod tests {
         for (name, fade_white) in [("fade_from_black", 0.0), ("fade_from_white", 1.0)] {
             let mut document = fixture();
             document.tracks[0].clips[0].transition_in = Some(Transition {
-                name: name.to_owned(),
+                name: name.into(),
                 duration: TimeCode(3),
             });
 
@@ -1044,7 +1085,7 @@ mod tests {
         for name in ["crossfade", "fade_from_black", "fade_from_white"] {
             let mut document = fixture();
             document.tracks[0].clips[0].transition_in = Some(Transition {
-                name: name.to_owned(),
+                name: name.into(),
                 duration: TimeCode(1),
             });
 
@@ -1070,7 +1111,7 @@ mod tests {
                 asset: AssetId::default(),
                 source_range: TimeCode(0)..TimeCode(10),
                 content: ClipContent::Title(Title {
-                    text: "Overlay".to_owned(),
+                    text: "Overlay".into(),
                     fade_in_frames: TimeCode(3),
                     fade_out_frames: TimeCode(3),
                     ..Title::default()
@@ -1087,6 +1128,7 @@ mod tests {
                 audio_gain_curve: None,
                 blend_mode: BlendMode::Normal,
                 track_matte: None,
+                parent: None,
                 time_remap: None,
             }],
         });
@@ -1127,7 +1169,7 @@ mod tests {
         clip.timeline_start = TimeCode(2);
         clip.source_range = TimeCode(0)..TimeCode(8);
         clip.content = ClipContent::Title(Title {
-            text: "One two".to_owned(),
+            text: "One two".into(),
             background_scrim: false,
             words_revealed_curve: Some(Box::new(AutomationCurve {
                 motion: None,
@@ -1199,7 +1241,7 @@ mod tests {
                     keyframes: std::collections::BTreeMap::new(),
                 }],
                 transition_in: Some(Transition {
-                    name: "crossfade".to_owned(),
+                    name: "crossfade".into(),
                     duration: TimeCode(3),
                 }),
                 link: None,
@@ -1211,6 +1253,7 @@ mod tests {
                 audio_gain_curve: None,
                 blend_mode: BlendMode::Normal,
                 track_matte: None,
+                parent: None,
                 time_remap: None,
             }],
         }];
@@ -1265,6 +1308,7 @@ mod tests {
                 audio_gain_curve: None,
                 blend_mode: BlendMode::Normal,
                 track_matte: None,
+                parent: None,
                 time_remap: None,
             }],
         }];
@@ -1334,6 +1378,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                     time_remap: None,
                 }],
             },
@@ -1361,6 +1406,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                     time_remap: None,
                 }],
             },
@@ -1817,7 +1863,7 @@ mod tests {
         for descriptor in &kinewright_core::TRANSITION_DESCRIPTORS[3..] {
             let mut document = fixture();
             document.tracks[0].clips[0].transition_in = Some(Transition {
-                name: descriptor.name.to_owned(),
+                name: descriptor.name.into(),
                 duration: TimeCode(5),
             });
             let (_, direction, below) = directions

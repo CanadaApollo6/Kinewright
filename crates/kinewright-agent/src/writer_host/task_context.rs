@@ -1595,6 +1595,7 @@ mod tests {
                     kinewright_core::TemplateField {
                         clip: inner,
                         name: "Accent".into(),
+                        outline: false,
                     },
                 ]),
             }],

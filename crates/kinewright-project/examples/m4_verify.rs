@@ -84,6 +84,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                     time_remap: None,
                 }],
             },
@@ -111,6 +112,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                     time_remap: None,
                 }],
             },
@@ -136,7 +138,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     kinewright_core::Operation::AddTransition {
         clip: ClipId(2),
         transition: Transition {
-            name: "crossfade".to_owned(),
+            name: "crossfade".into(),
             duration: TimeCode(15),
         },
     }

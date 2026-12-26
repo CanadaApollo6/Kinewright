@@ -3,13 +3,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::{AutomationCurve, Keyframe, TimeCode};
 
-pub const MOTION_EFFECT_NAMES: [&str; 6] = [
+pub const MOTION_EFFECT_NAMES: [&str; 9] = [
     "transform",
     "opacity",
     "crop",
     "reframe",
     "mask",
     "chroma_key",
+    "gaussian_blur",
+    "glow",
+    "drop_shadow",
 ];
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]

@@ -16,12 +16,12 @@ use std::ops::Range;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::operation::{clear_track_range, validate_clip_selection};
-use crate::track_matte;
+use crate::operation::{TitleEnds, clear_track_range, validate_clip_selection};
 use crate::{
     AudioMix, Clip, ClipContent, ClipId, Document, LinkId, Marker, OpError, PanLaw, Rational,
     TimeCode, Track, TrackId, TrackKind, TrackMix, model::CompositeId, rebase_clip_curve,
 };
+use crate::{parenting, track_matte};
 
 /// The id the main timeline is parked under while a shot is open. No shot may
 /// use it, and no clip may reference it.
@@ -53,18 +53,21 @@ pub const TEMPLATE_FIELD_NAME_MAX_BYTES: usize = 128;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TemplateField {
-    /// A title or solid on a video track of the shot.
+    /// A title, solid or shape on a video track of the shot.
     pub clip: ClipId,
     /// The label shown for the field, unique in the shot ignoring ASCII case.
     pub name: String,
+    /// The colour of a shape's outline, rather than of the shape itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outline: bool,
 }
 
-/// Which titles and solids of a shot can be changed when it is copied as a
-/// template.
+/// Which titles, solids and shapes of a shot can be changed when it is copied
+/// as a template.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TemplateFields {
-    /// Every title and solid.
+    /// Every title, solid and shape.
     #[default]
     All,
     /// Only these, in this order. An empty list offers nothing.
@@ -80,8 +83,8 @@ impl TemplateFields {
     ///
     /// # Errors
     /// Returns [`OpError::InvalidTemplateFields`] when there are too many
-    /// fields, a name is malformed or repeated, or a clip is repeated or is not
-    /// a title or solid on a video track.
+    /// fields, a name is malformed or repeated, or a clip is repeated or has
+    /// nothing a copy can change.
     pub fn validate(&self, composite: CompositeId, tracks: &[Track]) -> Result<(), OpError> {
         let Self::Selected(fields) = self else {
             return Ok(());
@@ -93,7 +96,12 @@ impl TemplateFields {
         let layers = template_layers(tracks);
         let mut clips = BTreeSet::new();
         let mut names = BTreeSet::new();
-        for TemplateField { clip, name } in fields {
+        for TemplateField {
+            clip,
+            name,
+            outline,
+        } in fields
+        {
             if name.is_empty() {
                 return refuse(format!("layer {clip} needs a name"));
             }
@@ -110,29 +118,42 @@ impl TemplateFields {
                     "the name for layer {clip} contains a control character"
                 ));
             }
-            if !clips.insert(*clip) {
+            if !clips.insert((*clip, *outline)) {
                 return refuse(format!("layer {clip} is listed twice"));
             }
             if !names.insert(name.to_ascii_lowercase()) {
                 return refuse(format!("the name for layer {clip} is already used"));
             }
-            if !layers.contains(clip) {
+            let Some(content) = layers.get(clip) else {
                 return refuse(format!(
-                    "layer {clip} is not a title or solid on a video track of the shot"
+                    "layer {clip} is not a title, solid or shape on a video track of the shot"
                 ));
+            };
+            if *outline && !has_outline(content) {
+                return refuse(format!("layer {clip} has no outline of its own"));
             }
         }
         Ok(())
     }
 }
 
-fn template_layers(tracks: &[Track]) -> BTreeSet<ClipId> {
+/// Whether a layer has an outline with a colour apart from its own.
+const fn has_outline(content: &ClipContent) -> bool {
+    matches!(content, ClipContent::Shape(kind) if !kind.is_line())
+}
+
+fn template_layers(tracks: &[Track]) -> BTreeMap<ClipId, &ClipContent> {
     tracks
         .iter()
         .filter(|track| track.kind == TrackKind::Video)
         .flat_map(|track| &track.clips)
-        .filter(|clip| matches!(clip.content, ClipContent::Title(_) | ClipContent::Solid(_)))
-        .map(|clip| clip.id)
+        .filter(|clip| {
+            matches!(
+                clip.content,
+                ClipContent::Title(_) | ClipContent::Solid(_) | ClipContent::Shape(_)
+            )
+        })
+        .map(|clip| (clip.id, &clip.content))
         .collect()
 }
 
@@ -321,7 +342,10 @@ impl Document {
         }
     }
 
-    fn stored_timeline<'a>(&'a self, shot: &'a CompositeShot) -> Timeline<'a> {
+    /// The timeline of `shot`, which may be a changed copy that is not in the
+    /// project.
+    #[must_use]
+    pub fn stored_timeline<'a>(&'a self, shot: &'a CompositeShot) -> Timeline<'a> {
         Timeline {
             project: self,
             id: shot.id,
@@ -561,7 +585,8 @@ impl Document {
             ClipContent::Title(_)
             | ClipContent::Freeze(_)
             | ClipContent::Adjustment
-            | ClipContent::Solid(_) => Ok(None),
+            | ClipContent::Solid(_)
+            | ClipContent::Shape(_) => Ok(None),
         }
     }
 }
@@ -804,7 +829,10 @@ pub(crate) fn drop_missing_template_fields(doc: &mut Document) {
             && !fields.is_empty()
         {
             let layers = template_layers(tracks);
-            fields.retain(|field| layers.contains(&field.clip));
+            fields.retain(|field| {
+                (layers.get(&field.clip))
+                    .is_some_and(|content| !field.outline || has_outline(content))
+            });
         }
     };
     if let Some(open) = &mut doc.opened {
@@ -992,6 +1020,7 @@ pub(crate) fn make_composite(
     let span = start..end;
     let stacking = Stacking::of(doc, &selected)?;
     let mattes = track_matte::Making::of(doc, &selected)?;
+    parenting::check_going(doc, &selected)?;
 
     unlink_split_groups(doc, &selected);
     let moved = move_clips_inside(doc, &selected, start)?;
@@ -1387,12 +1416,14 @@ pub(crate) fn break_composite(doc: &mut Document, clips: &[ClipId]) -> Result<()
     for track in 0..inside.tracks.len() {
         let track = inside.tracks[track].id;
         let past = inside.duration.max(window.end).0.saturating_add(1);
-        clear_track_range(&mut inside, track, TimeCode::ZERO..window.start)?;
-        clear_track_range(&mut inside, track, window.end..TimeCode(past))?;
+        for range in [TimeCode::ZERO..window.start, window.end..TimeCode(past)] {
+            clear_track_range(&mut inside, track, range, TitleEnds::Cut)?;
+        }
     }
 
     let mut links = BTreeMap::new();
     let mut landed = BTreeMap::new();
+    let mut pairs = BTreeMap::new();
     for (outer, _) in &shown {
         let kind = doc.tracks[track_index(doc, *outer)?].kind;
         let shapes = track_matte::used_during(doc.timeline(), *outer, &(at..until))?;
@@ -1440,6 +1471,7 @@ pub(crate) fn break_composite(doc: &mut Document, clips: &[ClipId]) -> Result<()
             for clip in &track.clips {
                 let mut copy = clip.clone();
                 copy.id = doc.next_clip_id()?;
+                pairs.insert(clip.id, copy.id);
                 copy.timeline_start = clip
                     .timeline_start
                     .checked_sub(window.start)
@@ -1460,9 +1492,12 @@ pub(crate) fn break_composite(doc: &mut Document, clips: &[ClipId]) -> Result<()
     }
     let copies = doc.tracks.iter_mut().flat_map(|track| &mut track.clips);
     track_matte::rename(copies, &landed);
+    parenting::after_break(doc, &pairs, shown[0].1.id)?;
+    let gone = clips.iter().copied().collect();
+    parenting::hand_over(doc, &gone, &pairs.values().copied().collect());
     // Last, so that no copy takes the id of a clip it replaces.
     for track in &mut doc.tracks {
-        track.clips.retain(|clip| !clips.contains(&clip.id));
+        track.clips.retain(|clip| !gone.contains(&clip.id));
     }
     Ok(())
 }
@@ -1533,6 +1568,9 @@ fn check_breakable(doc: &Document, shown: &[(TrackId, Clip)]) -> Result<Composit
         }
         if clip.track_matte.is_some() {
             return refuse("it has a track matte of its own");
+        }
+        if clip.parent.is_some() {
+            return refuse("it follows another clip, or keeps an offset to one");
         }
         let heard = (shot.tracks.iter())
             .filter(|track| track.kind == kind)

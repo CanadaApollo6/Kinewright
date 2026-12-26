@@ -392,7 +392,8 @@ monospace data treatment. Controls stay in compact descriptor-driven rows;
 the empty state is a single `text-muted` sentence with `space-3` breathing room.
 
 The `MOTION` section holds one card per motion effect (`transform`, `crop`,
-`reframe`, `opacity`). Each animated parameter is a row with a value readout,
+`reframe`, `opacity`, `mask`, `chroma_key`, and the
+[blur, glow and drop shadow](BLUR-GLOW-SHADOW.md)). Each animated parameter is a row with a value readout,
 prev/next-key navigation, `+ Key at playhead` / `Clear`, and a `KEYFRAMED`
 badge; editing a value at the playhead auto-keys there. A keyed control shows
 the value at the playhead, and keying controls disable with the playhead

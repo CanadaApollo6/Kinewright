@@ -599,7 +599,7 @@ fn renderable_document(duration: i64) -> Document {
                 asset: AssetId::default(),
                 source_range: TimeCode::ZERO..TimeCode(duration),
                 content: ClipContent::Title(Title {
-                    text: "Export queue fixture".to_owned(),
+                    text: "Export queue fixture".into(),
                     ..Title::default()
                 }),
                 timeline_start: TimeCode::ZERO,
@@ -614,6 +614,7 @@ fn renderable_document(duration: i64) -> Document {
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
                 time_remap: None,
             }],
         }],

@@ -2270,7 +2270,7 @@ DOMAIN_MAX 1 1 1
                     asset: AssetId::default(),
                     source_range: TimeCode(0)..TimeCode(4),
                     content: ClipContent::Title(Title {
-                        text: "CC4".to_owned(),
+                        text: "CC4".into(),
                         ..Title::default()
                     }),
                     timeline_start: TimeCode::ZERO,
@@ -2285,6 +2285,7 @@ DOMAIN_MAX 1 1 1
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                     time_remap: None,
                 }
             })

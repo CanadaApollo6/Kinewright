@@ -101,6 +101,7 @@ fn prepared_event(owner: &OwnerHistory, revision: TimelineRevision) -> Event {
         revision,
         last_op: None,
         journal_command: None,
+        replayed: None,
         token: None,
     }
 }

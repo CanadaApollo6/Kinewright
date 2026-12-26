@@ -2443,6 +2443,7 @@ fn cc7_timeline_document(assets: Vec<MediaAsset>) -> Result<Document, EvalError>
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
             time_remap: None,
         });
         timeline_start = timeline_start
@@ -2924,6 +2925,7 @@ fn au6_fixture_from_sources(
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                     time_remap: None,
                 })
                 .collect(),
@@ -3941,6 +3943,7 @@ fn fixture_real_event_multicam() -> Result<PreparedFixture, EvalError> {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                     time_remap: None,
                 }],
             },
@@ -3969,6 +3972,7 @@ fn fixture_real_event_multicam() -> Result<PreparedFixture, EvalError> {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                     time_remap: None,
                 }],
             },
@@ -4947,6 +4951,7 @@ fn timeline_document(
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
             time_remap: None,
         });
         timeline_start = timeline_start
@@ -8544,6 +8549,7 @@ mod tests {
                         audio_gain_curve: None,
                         blend_mode: kinewright_core::BlendMode::Normal,
                         track_matte: None,
+                        parent: None,
                         time_remap: None,
                     })
                     .collect(),

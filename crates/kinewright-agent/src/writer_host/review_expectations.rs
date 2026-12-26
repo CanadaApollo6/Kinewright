@@ -258,10 +258,12 @@ impl DerivationWork {
                 .fold(0, usize::saturating_add);
             bound("derivation_work", units, MAX_REVIEW_DERIVATION_WORK)?;
         }
-        if let kinewright_core::ClipContent::Title(title) = &clip.content
-            && let Some(curve) = &title.words_revealed_curve
-        {
-            units = units.saturating_add(curve.keyframes.len());
+        if let kinewright_core::ClipContent::Title(title) = &clip.content {
+            let spacing = (title.lettering.as_ref()).and_then(|held| held.spacing_curve.as_ref());
+            let curves = title.words_revealed_curve.as_deref().into_iter();
+            for curve in curves.chain(spacing) {
+                units = units.saturating_add(curve.keyframes.len());
+            }
         }
         self.charge(units)?;
         if clip.enabled_curve.is_some() {

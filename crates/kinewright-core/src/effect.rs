@@ -154,6 +154,25 @@ pub enum EffectUniform {
     /// node stack described in `docs/CC3-CURVES-AND-WHEELS.md` §3.2 and must
     /// never flatten them into the per-layer uniform block.
     ColorNode,
+    /// Every window parameter of a `mask`, read by name through
+    /// [`crate::mask_windows`] rather than flattened into the uniform block.
+    MaskWindow,
+    /// Which way a `chroma_key` keys.
+    KeyMethod,
+    /// How much of the screen's light a pixel holds before it is all screen.
+    KeyScreenRemoval,
+    /// How wide the edge of a screen key's matte is.
+    KeyScreenSoftness,
+    /// How much of the screen's light on the subject is taken out.
+    KeyScreenSpill,
+    /// Which colour is left where that light was, between the subject's other
+    /// two channels.
+    KeyScreenBalance,
+    /// Every control of a blur, a glow or a drop shadow. The compositor reads
+    /// them through [`crate::PictureEffect`] and draws passes of their own.
+    PictureEffect,
+    /// Read by the shape drawing, never by the `LayerParams` uniform block.
+    Shape,
 }
 
 /// The accepted integer domain and neutral value for one effect parameter.
@@ -973,6 +992,12 @@ pub const fn matte_window_parameter_names(
     Some(&MATTE_WINDOW_PARAMETER_NAMES[window])
 }
 
+/// Every window's descriptors, for the mask that shares them.
+pub(crate) const fn all_matte_window_parameters()
+-> &'static [[EffectParameterDescriptor; MATTE_WINDOW_PARAMETER_COUNT]; MATTE_WINDOW_LIMIT] {
+    &MATTE_WINDOW_PARAMETERS
+}
+
 /// The eight descriptors window `j` owns, or `None` past window 3.
 #[must_use]
 pub const fn matte_window_parameters(
@@ -1093,9 +1118,15 @@ impl MatteWindowParams {
     };
 
     fn resolve(effect: &Effect, window: usize) -> Self {
-        let Some(table) = matte_window_parameters(window) else {
-            return Self::NEUTRAL;
-        };
+        matte_window_parameters(window)
+            .map_or(Self::NEUTRAL, |table| Self::resolve_from(effect, table))
+    }
+
+    /// Resolve one window from a table in [`matte_window_parameters`] order.
+    pub(crate) fn resolve_from(
+        effect: &Effect,
+        table: &[EffectParameterDescriptor; MATTE_WINDOW_PARAMETER_COUNT],
+    ) -> Self {
         let stored = |index: usize| {
             let descriptor = table[index];
             stored_integer(effect, descriptor.name, descriptor.neutral)
@@ -1795,7 +1826,7 @@ pub const EFFECT_DESCRIPTORS: &[EffectDescriptor] = &[
     },
     EffectDescriptor {
         name: "mask",
-        parameters: &[
+        parameters: &crate::mask_windows::with_mask_windows(&[
             EffectParameterDescriptor {
                 name: "shape_token",
                 min: 1,
@@ -1845,11 +1876,11 @@ pub const EFFECT_DESCRIPTORS: &[EffectDescriptor] = &[
                 neutral: 0,
                 uniform: EffectUniform::MaskInvert,
             },
-        ],
+        ]),
     },
     EffectDescriptor {
         name: "chroma_key",
-        parameters: &[
+        parameters: &crate::screen_key::with_screen_key(&[
             EffectParameterDescriptor {
                 name: "key_red",
                 min: 0,
@@ -1892,7 +1923,19 @@ pub const EFFECT_DESCRIPTORS: &[EffectDescriptor] = &[
                 neutral: 50,
                 uniform: EffectUniform::KeySpill,
             },
-        ],
+        ]),
+    },
+    EffectDescriptor {
+        name: crate::GAUSSIAN_BLUR_EFFECT_NAME,
+        parameters: &crate::picture_effects::GAUSSIAN_BLUR_PARAMETERS,
+    },
+    EffectDescriptor {
+        name: crate::GLOW_EFFECT_NAME,
+        parameters: &crate::picture_effects::GLOW_PARAMETERS,
+    },
+    EffectDescriptor {
+        name: crate::DROP_SHADOW_EFFECT_NAME,
+        parameters: &crate::picture_effects::DROP_SHADOW_PARAMETERS,
     },
     EffectDescriptor {
         name: "audio_gain",
@@ -2329,6 +2372,10 @@ pub const EFFECT_DESCRIPTORS: &[EffectDescriptor] = &[
                 uniform: EffectUniform::DeclickLookahead,
             },
         ],
+    },
+    EffectDescriptor {
+        name: crate::shape::SHAPE_EFFECT,
+        parameters: crate::shape::SHAPE_PARAMETERS,
     },
 ];
 

@@ -334,7 +334,7 @@ impl<'a> Stage<'a> {
         let (token, _) = drawn_size(fitted.style.bold, fitted.pixels, fitted.short_edge);
         let (start, length) = self.span(cue);
         let title = Title {
-            text: fitted.text.clone(),
+            text: fitted.text.as_str().into(),
             font_size_token: token,
             color_token: fitted.style.color_token,
             alignment,
@@ -526,6 +526,7 @@ impl<'a> Stage<'a> {
             TemplateField {
                 clip: ClipId(id),
                 name,
+                outline: false,
             },
         ));
     }
@@ -718,7 +719,11 @@ const MEASURE: f32 = 100.0;
 
 /// The width of a line, as a share of its text size.
 fn em_width(text: &str, bold: bool) -> f64 {
-    f64::from(title_line_width(&title_font(bold).as_scaled(MEASURE), text)) / f64::from(MEASURE)
+    f64::from(title_line_width(
+        &title_font(bold).as_scaled(MEASURE),
+        text,
+        0.0,
+    )) / f64::from(MEASURE)
 }
 
 fn line_height(bold: bool) -> f64 {

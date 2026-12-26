@@ -3,15 +3,13 @@
 //! This compares text areas on one still frame. It draws no pixels, so two
 //! areas can overlap where no letters touch.
 
-use std::collections::BTreeMap;
-
 use kinewright_core::{
-    Clip, ClipId, CompositeShot, Document, TemplateFields, TimeCode, Title, TitlePixelBounds,
-    title_layout,
+    Clip, ClipId, CompositeShot, Document, Parents, TemplateFields, TimeCode, Title,
+    TitlePixelBounds, title_layout,
 };
 use kinewright_media::{OverlayGeometry, project_text_box, review_layer_reshapes_below_at};
 
-use super::{Field, layers, timing};
+use super::{Changes, Field, Part, layers, timing};
 
 /// Two titles whose text areas overlap more with a copy's new words than with
 /// the original ones.
@@ -40,7 +38,7 @@ struct Words {
 pub(super) fn text_overlaps(
     document: &Document,
     copy: &CompositeShot,
-    changes: &BTreeMap<ClipId, &Field>,
+    changes: &Changes<'_>,
     still_start: Option<TimeCode>,
 ) -> Vec<TextOverlap> {
     if !layers(copy).any(|clip| edited(clip, changes).is_some()) {
@@ -54,25 +52,27 @@ pub(super) fn text_overlaps(
         },
     };
     let shown: Vec<_> = layers(copy).filter(|clip| is_shown(clip, at)).collect();
+    let parents = Parents::of(document.stored_timeline(copy), shown.iter().copied());
     // An adjustment layer that moves or crops the picture takes every title
     // below it somewhere this cannot follow.
     let lowest = shown
         .iter()
-        .rposition(|clip| review_layer_reshapes_below_at(clip, at))
+        .rposition(|clip| review_layer_reshapes_below_at(&parents, clip, at))
         .unwrap_or(0);
     let mut titles: Vec<_> = shown[lowest..]
         .iter()
         .filter_map(|clip| {
             let title = clip.content.title()?;
-            let before = text_area(document, clip, title, at)?;
+            let before = text_area(&parents, clip, title, at)?;
             let after = match edited(clip, changes) {
                 Some(text) => {
                     let replacement = Title {
-                        text: text.to_owned(),
+                        text: text.into(),
                         words_revealed_curve: None,
+                        lettering: title.lettering.clone(),
                         ..*title
                     };
-                    text_area(document, clip, &replacement, at)?
+                    text_area(&parents, clip, &replacement, at)?
                 }
                 None => before,
             };
@@ -104,11 +104,11 @@ pub(super) fn text_overlaps(
     overlaps
 }
 
-fn edited<'a>(clip: &Clip, changes: &BTreeMap<ClipId, &'a Field>) -> Option<&'a str> {
-    let Field::Text { value, .. } = *changes.get(&clip.id)? else {
+fn edited<'a>(clip: &Clip, changes: &Changes<'a>) -> Option<&'a str> {
+    let Field::Text { value, .. } = *changes.get(&Part::own(clip.id))? else {
         return None;
     };
-    (clip.content.title()?.text != *value).then_some(value)
+    (clip.content.title()?.text.as_ref() != value).then_some(value)
 }
 
 fn is_shown(clip: &Clip, at: TimeCode) -> bool {
@@ -123,7 +123,7 @@ fn is_shown(clip: &Clip, at: TimeCode) -> bool {
 /// All the words count, even where an original that appears word by word still
 /// waits for some. An overlap in the finished design is not a new one.
 fn text_area(
-    document: &Document,
+    parents: &Parents<'_>,
     clip: &Clip,
     title: &Title,
     at: TimeCode,
@@ -131,9 +131,9 @@ fn text_area(
     if title.word_count() == 0 {
         return Some(TitlePixelBounds::default());
     }
-    let size = document.resolution;
+    let size = parents.timeline().resolution;
     let bounds = title_layout(title, size)?.text_bounds;
-    match project_text_box(document, clip, at, bounds).ok()? {
+    match project_text_box(parents, clip, at, bounds).ok()? {
         OverlayGeometry::Hidden => Some(TitlePixelBounds::default()),
         OverlayGeometry::Unresolved => None,
         OverlayGeometry::Visible(area) => Some(area),

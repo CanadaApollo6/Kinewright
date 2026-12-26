@@ -168,24 +168,29 @@ impl KinewrightApp {
         }
     }
 
-    fn send_paste(
+    /// Send new clips that are selected once the project shows them. False when
+    /// they were not sent, which the status line explains.
+    pub(crate) fn send_paste(
         &mut self,
         plan: Result<PastePlan, PasteError>,
         playhead: Option<(TimeCode, TimeCode)>,
-    ) {
+    ) -> bool {
         if self.refuse_ja1_manual_edit() {
-            return;
+            return false;
         }
         let session = self.focused();
         // Clip ids are chosen from the project on screen, so a second paste
         // waits until it shows the first.
         if session.pasting.is_some() {
             "Still pasting.".clone_into(&mut self.status);
-            return;
+            return false;
         }
         let document = Arc::clone(session.view());
         let (timeline, expected) = (session.open_timeline(), session.revision);
-        let checked = plan.and_then(|plan| {
+        let playhead_now = session.position;
+        let checked = plan.and_then(|mut plan| {
+            plan.operations =
+                crate::parent_ui::letting_go(&document, playhead_now, plan.operations);
             pasted(&document, &plan)?;
             Ok(plan)
         });
@@ -204,7 +209,7 @@ impl KinewrightApp {
                         IncidentSubject::Project,
                         "Core actor stopped while pasting",
                     );
-                    return;
+                    return false;
                 }
                 self.focused_mut().pasting = Some(Pasting {
                     timeline,
@@ -214,6 +219,7 @@ impl KinewrightApp {
                     playhead,
                 });
                 "Pasting…".clone_into(&mut self.status);
+                return true;
             }
             Err(PasteError::Operation(error)) => self.status = refusal(&document, &error),
             Err(PasteError::ShotInsideItself(shot)) => {
@@ -224,6 +230,7 @@ impl KinewrightApp {
             }
             Err(error) => self.status = error.to_string(),
         }
+        false
     }
 
     /// Follow a paste the project turned down, so another can be made.

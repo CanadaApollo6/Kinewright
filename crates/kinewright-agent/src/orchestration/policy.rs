@@ -5,7 +5,8 @@
 //! `effect:2:3` (clip then effect), `asset:4`, `bus:5`, `mix:1`, `marker:6`,
 //! `bin:7`, `string_out:8`, `sync_group:9`, `lut:10`, `composite:11`, or
 //! `document`. An edit inside a composite shot needs that shot's
-//! `composite:11` and everything the same edit needs outside one. Tracks use
+//! `composite:11` and everything the same edit needs outside one. An edit that
+//! moves a clip needs every layer that follows it. Tracks use
 //! `track:1`; the routing closure uses `track:1` and `bus:5`. Fields use model
 //! names such as `clip.audio_gain_tenth_db`, `track.clips`, `mix.gain_tenth_db`,
 //! `effect.parameters.percent`, and `effect.keyframes.percent`. Collection
@@ -20,8 +21,8 @@ use std::{
 };
 
 use kinewright_core::{
-    AudioBusId, Clip, ClipId, ColorNodeKind, CompositeId, CompositeShot, Document, Effect,
-    EffectId, MAIN_TIMELINE, Operation, Track, TrackId, TrackKind, apply_batch,
+    AudioBusId, CarriedLayers, Clip, ClipId, ColorNodeKind, CompositeId, CompositeShot, Document,
+    Effect, EffectId, MAIN_TIMELINE, Operation, Track, TrackId, TrackKind, apply_batch,
     effect_compatibility_stage, effect_descriptor, is_audio_effect,
 };
 use serde::Serialize;
@@ -80,7 +81,7 @@ operation_names! {
     SetClipEnabledCurve => "set_clip_enabled_curve", CopyClipAttributes => "copy_clip_attributes",
     ConvertLegacyLook => "convert_legacy_look", AddLutAsset => "add_lut_asset",
     RemoveLutAsset => "remove_lut_asset", SetTitleParam => "set_title_param",
-    SetTitleRevealCurve => "set_title_reveal_curve",
+    SetTitleRevealCurve => "set_title_reveal_curve", SetTitleAnimation => "set_title_animation",
     SetClipAudio => "set_clip_audio", SetClipGainEnvelope => "set_clip_gain_envelope",
     AddTransition => "add_transition", RemoveTransition => "remove_transition",
     SetMarkerParam => "set_marker_param", AddFreezeFrame => "add_freeze_frame",
@@ -94,6 +95,8 @@ operation_names! {
     InComposite => "in_composite", SetClipTrackMatte => "set_clip_track_matte",
     SetProjectFormat => "set_project_format",
     SetClipTimeRemap => "set_clip_time_remap", TrimRemappedClip => "trim_remapped_clip",
+    SetClipParent => "set_clip_parent",
+    AddShapeClip => "add_shape_clip", SetShapeKind => "set_shape_kind",
 }
 
 #[derive(Clone, Copy)]
@@ -612,6 +615,14 @@ impl TaskPolicy {
                 self.track(document, *track, tracks)?;
                 self.fields(&["track.clips"])?;
             }
+            Operation::AddShapeClip { track, effects, .. } => {
+                self.allow(Domain::Motion)?;
+                self.track(document, *track, tracks)?;
+                self.fields(&["track.clips"])?;
+                for effect in effects {
+                    self.effect_value(effect)?;
+                }
+            }
             Operation::AddAdjustmentClip { track, effects, .. } => {
                 if effects.is_empty() {
                     return Err("adjustment has no classified effects".into());
@@ -802,11 +813,13 @@ impl TaskPolicy {
                     }
                 }
                 let mut selected = false;
+                // Copying everything leaves a shape's look out for other clips.
+                let shaped = matches!(target.content, kinewright_core::ClipContent::Shape(_));
                 for effect in &source.effects {
-                    if names
-                        .as_ref()
-                        .is_none_or(|names| names.contains(&effect.name))
-                    {
+                    if names.as_ref().map_or(
+                        shaped || effect.name != kinewright_core::SHAPE_EFFECT,
+                        |names| names.contains(&effect.name),
+                    ) {
                         selected = true;
                         self.effect(document, *from_clip, effect.id, tracks)?;
                         self.effect_value(effect)?;
@@ -852,7 +865,9 @@ impl TaskPolicy {
             }
             Operation::SetTitleParam { clip, .. }
             | Operation::SetTitleRevealCurve { clip, .. }
-            | Operation::SetSolidColor { clip, .. } => {
+            | Operation::SetTitleAnimation { clip, .. }
+            | Operation::SetSolidColor { clip, .. }
+            | Operation::SetShapeKind { clip, .. } => {
                 self.allow(Domain::Motion)?;
                 self.clip(document, *clip, tracks)?;
                 self.fields(&["clip.content"])?;
@@ -938,6 +953,16 @@ impl TaskPolicy {
                 }
                 self.fields(&["clip.track_matte"])?;
             }
+            // The parent does not change, and a clip that was followed may be
+            // let go of by whoever may change the clip that follows it.
+            Operation::SetClipParent { clip, parent, .. } => {
+                self.allow(Domain::Motion)?;
+                self.clip(document, *clip, tracks)?;
+                if let Some(parent) = parent {
+                    self.clip(document, *parent, tracks)?;
+                }
+                self.fields(&["clip.parent"])?;
+            }
             // Judged as the edit it wraps, on the shot's own timeline. Naming
             // the shot is required on top, never instead.
             Operation::InComposite {
@@ -992,19 +1017,40 @@ impl TaskPolicy {
         after: &Document,
         tracks: &mut BTreeSet<TrackId>,
     ) -> Result<(), String> {
+        let layers = CarriedLayers::between(before, after);
         let shots = changed_shots(before, after);
         let carried = if shots.is_empty() {
             BTreeSet::new()
         } else {
             carried_effects(before, after)
         };
-        self.validate_timeline_changes(before, after, tracks, &carried)?;
+        let repointed = &layers.repointed;
+        self.validate_timeline_changes(before, after, tracks, &carried, repointed)?;
         for id in shots {
             self.shot(id)?;
             let (before, after) = shot_pair(before, after, id)?;
-            self.validate_timeline_changes(&before, &after, tracks, &carried)?;
+            self.validate_timeline_changes(&before, &after, tracks, &carried, repointed)?;
         }
+        self.validate_carried(after, &layers.moved)?;
         self.validate_showing(before, after)
+    }
+
+    /// An edit that moves a clip takes along everything that follows it, so it
+    /// needs each of those layers and their tracks as well.
+    fn validate_carried(&self, after: &Document, moved: &[ClipId]) -> Result<(), String> {
+        let mut left: BTreeSet<_> = moved.iter().copied().collect();
+        for id in timeline_ids(after) {
+            if left.is_empty() {
+                break;
+            }
+            let view = opened(after, id)?;
+            for clip in view.timeline().video_clips() {
+                if left.remove(&clip.id) {
+                    self.clip(&view, clip.id, &mut BTreeSet::new())?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// An edit inside a shot changes every clip that shows it, through any shots
@@ -1144,9 +1190,19 @@ impl TaskPolicy {
         after: &Document,
         tracks: &mut BTreeSet<TrackId>,
         carried: &BTreeSet<String>,
+        repointed: &[ClipId],
     ) -> Result<(), String> {
-        let old = timeline_objects(before)?;
-        let new = timeline_objects(after)?;
+        let mut old = timeline_objects(before)?;
+        let mut new = timeline_objects(after)?;
+        // A cut gave these another part of the clip they followed, which leaves
+        // them where they were.
+        for clip in repointed {
+            for objects in [&mut old, &mut new] {
+                if let Some(clip) = objects.get_mut(&format!("clip:{clip}")) {
+                    clip.remove("parent");
+                }
+            }
+        }
         for key in old.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
             let left = old.get(key);
             let right = new.get(key);
@@ -1504,7 +1560,16 @@ fn effect_domain(name: &str) -> Result<Domain, String> {
         return Ok(Domain::Colour);
     }
     match name {
-        "opacity" | "transform" | "crop" | "reframe" | "mask" | "chroma_key" => Ok(Domain::Motion),
+        "opacity"
+        | "transform"
+        | "crop"
+        | "reframe"
+        | "mask"
+        | "chroma_key"
+        | "gaussian_blur"
+        | "glow"
+        | "drop_shadow"
+        | kinewright_core::SHAPE_EFFECT => Ok(Domain::Motion),
         _ => Err(format!("unclassified effect: {name}")),
     }
 }
@@ -1588,6 +1653,7 @@ const FIELDS: &[(&str, &[&str])] = &[
             "picture_only",
             "track_matte",
             "time_remap",
+            "parent",
         ],
     ),
     ("effect", &["id", "name", "enabled", "enabled_curve"]),
@@ -2106,6 +2172,8 @@ mod tests {
             },
         }
     }
+
+    mod followers;
 
     fn audio(clip: u64, gain: i32) -> Operation {
         Operation::SetClipAudio {
@@ -3170,6 +3238,45 @@ mod tests {
         );
     }
 
+    /// A shape's look stays behind when everything is copied to another clip,
+    /// so a colour editor may copy the grade.
+    #[test]
+    fn a_grade_is_copied_off_a_shape_without_its_look() {
+        let mut document = fixture();
+        let shape = document.next_clip_id().unwrap();
+        for operation in [
+            Operation::AddShapeClip {
+                track: TrackId(1),
+                timeline_start: TimeCode(1_000),
+                duration: TimeCode(30),
+                shape: kinewright_core::ShapeKind::Ellipse,
+                effects: Vec::new(),
+            },
+            Operation::AddEffect {
+                clip: shape,
+                effect: effect("primary_correction", 40),
+            },
+        ] {
+            operation.apply(&mut document).unwrap();
+        }
+        let copy = |names| Operation::CopyClipAttributes {
+            from_clip: shape,
+            to_clip: ClipId(1),
+            names,
+            include_keyframes: false,
+        };
+        let colour = policy(&document, Role::Colour);
+        colour.validate_batch(&document, &[copy(None)]).unwrap();
+        let mut after = document.clone();
+        copy(None).apply(&mut after).unwrap();
+        let names: Vec<_> = (after.clip(ClipId(1)).unwrap().effects.iter())
+            .map(|effect| effect.name.as_str())
+            .collect();
+        assert_eq!(names, ["primary_correction"]);
+        let look = Some(vec![kinewright_core::SHAPE_EFFECT.to_owned()]);
+        assert!(colour.validate_batch(&document, &[copy(look)]).is_err());
+    }
+
     #[test]
     fn imports_relinks_and_file_backed_effects_need_authority_outside_this_api() {
         let document = fixture();
@@ -3556,5 +3663,53 @@ mod tests {
         }
         allowed.scope.tracks.remove("track:5");
         assert!(allowed.validate_batch(&document, &[set(5)]).is_err());
+    }
+
+    /// Following a clip needs both in scope. Letting go of it needs only the one
+    /// that followed.
+    #[test]
+    fn a_parent_needs_both_clips_and_clearing_it_only_the_child() {
+        let mut document = fixture();
+        let parent = document.next_clip_id().unwrap();
+        let track = Track {
+            id: TrackId(4),
+            kind: TrackKind::Video,
+            name: None,
+            sync_lock: true,
+            clips: vec![],
+        };
+        let solid = Operation::AddSolidClip {
+            track: TrackId(4),
+            timeline_start: TimeCode(0),
+            duration: TimeCode(10),
+            color: kinewright_core::SolidColor { r: 9, g: 9, b: 9 },
+        };
+        apply_batch(&mut document, &[Operation::AddTrack { track }, solid]).unwrap();
+        let link = |parent| Operation::SetClipParent {
+            clip: ClipId(1),
+            parent,
+            keep_at: None,
+            offset: None,
+        };
+        let (follow, clear) = ([link(Some(parent))], [link(None)]);
+        let name = format!("clip:{parent}");
+        let mut allowed = policy(&document, Role::Motion);
+        allowed.scope.tracks.insert("track:4".to_owned());
+        allowed.scope.objects.insert(name.clone());
+        allowed.validate_batch(&document, &follow).unwrap();
+        for scope in [&name, "clip:1"] {
+            let mut without = allowed.clone();
+            without.scope.objects.remove(scope);
+            assert!(without.validate_batch(&document, &follow).is_err());
+        }
+        let mut without = allowed.clone();
+        without.scope.fields.remove("clip.parent");
+        assert!(without.validate_batch(&document, &follow).is_err());
+
+        link(Some(parent)).apply(&mut document).unwrap();
+        allowed.scope.objects.remove(&name);
+        allowed.validate_batch(&document, &clear).unwrap();
+        allowed.scope.objects.remove("clip:1");
+        assert!(allowed.validate_batch(&document, &clear).is_err());
     }
 }

@@ -1132,6 +1132,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                     time_remap: None,
                 }],
             }],
@@ -1312,7 +1313,7 @@ mod tests {
     fn title_fixture(text: &str, duration: i64) -> Document {
         let mut document = motion_fixture(TrackKind::Video, duration, Vec::new());
         document.tracks[0].clips[0].content = ClipContent::Title(Title {
-            text: text.to_owned(),
+            text: text.into(),
             ..Title::default()
         });
         document

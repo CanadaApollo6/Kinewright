@@ -54,8 +54,22 @@ struct Held {
 #[derive(Clone)]
 struct Preview {
     revision: TimelineRevision,
+    playhead: TimeCode,
+    /// What the gesture asks for.
+    asked: Vec<Operation>,
+    /// The same, and letting go of the layers that follow what it covers.
     operations: Vec<Operation>,
     outcome: Result<Arc<Document>, String>,
+}
+
+impl Preview {
+    /// Layers are let go where they are at the playhead. Without any, it does
+    /// not matter where that is.
+    fn is_for(&self, revision: TimelineRevision, playhead: TimeCode, asked: &[Operation]) -> bool {
+        self.revision == revision
+            && self.asked == asked
+            && (self.playhead == playhead || self.operations == self.asked)
+    }
 }
 
 #[derive(Clone)]
@@ -219,8 +233,8 @@ pub(super) fn frame(
         ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
     let plan = view
         .filter(|_| !cancelled)
-        .and_then(|view| plan(document, &held, &view));
-    let Some(plan) = plan else {
+        .and_then(|view| Some((TimeCode(view.playhead), plan(document, &held, &view)?)));
+    let Some((playhead, plan)) = plan else {
         // Escape, or an agent removed the clip from under the pointer.
         forget();
         return out;
@@ -243,8 +257,8 @@ pub(super) fn frame(
         return out;
     }
     let preview = cached
-        .filter(|cached| cached.revision == revision && cached.operations == plan.operations)
-        .unwrap_or_else(|| preview(document, revision, plan.operations));
+        .filter(|cached| cached.is_for(revision, playhead, &plan.operations))
+        .unwrap_or_else(|| preview(document, revision, playhead, plan.operations));
     match &preview.outcome {
         Ok(shown) => {
             out.shown = Arc::clone(shown);
@@ -276,7 +290,13 @@ pub(super) fn frame(
     out
 }
 
-fn preview(document: &Document, revision: TimelineRevision, operations: Vec<Operation>) -> Preview {
+fn preview(
+    document: &Document,
+    revision: TimelineRevision,
+    playhead: TimeCode,
+    asked: Vec<Operation>,
+) -> Preview {
+    let operations = crate::parent_ui::letting_go(document, playhead, asked.clone());
     let mut candidate = document.clone();
     let outcome = match apply_batch(&mut candidate, &operations) {
         Ok(()) => Ok(Arc::new(candidate)),
@@ -301,6 +321,8 @@ fn preview(document: &Document, revision: TimelineRevision, operations: Vec<Oper
     };
     Preview {
         revision,
+        playhead,
+        asked,
         operations,
         outcome,
     }
@@ -602,7 +624,7 @@ impl KinewrightApp {
     /// Send what a released drag planned, or say why it could not land.
     pub(super) fn finish_timeline_drag(&mut self, drag: DragFrame) {
         if let Some(operations) = drag.commit {
-            self.send_operations(operations);
+            self.send_planned_operations(operations);
         } else if let Some(notice) = drag.notice {
             self.status = notice;
         }
@@ -620,6 +642,7 @@ mod tests {
     use super::*;
     use crate::app::in1_tests::{in1_drain_core, in1_harness, in1_shutdown};
 
+    mod parents;
     mod speed_ramps;
 
     const V1: TrackId = TrackId(1);
@@ -646,6 +669,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
             time_remap: None,
         }
     }

@@ -3289,7 +3289,7 @@ fn relocatable_document(assets: &[LutAsset], effects: Vec<Effect>) -> Document {
                 asset: kinewright_core::AssetId::default(),
                 source_range: TimeCode(0)..TimeCode(4),
                 content: kinewright_core::ClipContent::Title(kinewright_core::Title {
-                    text: "CC4".to_owned(),
+                    text: "CC4".into(),
                     ..kinewright_core::Title::default()
                 }),
                 timeline_start: TimeCode::ZERO,
@@ -3304,6 +3304,7 @@ fn relocatable_document(assets: &[LutAsset], effects: Vec<Effect>) -> Document {
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
                 time_remap: None,
             }],
         }],

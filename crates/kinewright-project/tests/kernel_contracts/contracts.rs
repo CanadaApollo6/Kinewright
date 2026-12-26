@@ -16,9 +16,10 @@ use kinewright_core::{
     LinkId, LutAsset, LutAssetId, LutAssetKind, LutAssetSource, Marker, MarkerId, MediaAsset,
     MediaBin, MediaKind, MediaSourceFingerprint, OpError, Operation, POST_PRIMARY_LUT_EFFECT_NAMES,
     PanLaw, ParamValue, Query, QueryResult, Rational, RelinkCandidate, SourceSelect, StringOut,
-    StringOutId, SyncGroup, SyncGroupId, SyncGroupMember, TRANSITION_DESCRIPTORS, ThreePointMode,
-    TimeCode, Title, TitlePosition, Track, TrackId, TrackKind, Transition,
-    effect_compatibility_stage, effect_descriptor, is_legacy_display_effect, transition_descriptor,
+    StringOutId, SyncGroup, SyncGroupId, SyncGroupMember, TRANSITION_DESCRIPTORS, TextMove,
+    TextOffsets, TextOrder, TextUnit, ThreePointMode, TimeCode, Title, TitleAnimation,
+    TitlePosition, Track, TrackId, TrackKind, Transition, effect_compatibility_stage,
+    effect_descriptor, is_legacy_display_effect, transition_descriptor,
 };
 use proptest::prelude::*;
 use schemars::schema_for;
@@ -584,6 +585,20 @@ fn document_and_every_operation_variant_round_trip_through_json() {
             clip: ClipId(1),
             curve: None,
         },
+        Operation::SetTitleAnimation {
+            clip: ClipId(1),
+            animation: TitleAnimation::Exit(Some(TextMove {
+                unit: TextUnit::Word,
+                order: TextOrder::Backwards,
+                delay_hundredths: 150,
+                length_frames: 12,
+                offsets: TextOffsets {
+                    opacity_percent: 0,
+                    ..TextOffsets::REST
+                },
+                easing: KeyframeInterpolation::EaseOut,
+            })),
+        },
         Operation::SetClipAudio {
             clip: ClipId(1),
             gain_tenth_db: -60,
@@ -620,7 +635,7 @@ fn document_and_every_operation_variant_round_trip_through_json() {
         Operation::AddTransition {
             clip: ClipId(1),
             transition: Transition {
-                name: "crossfade".to_owned(),
+                name: "crossfade".into(),
                 duration: TimeCode(10),
             },
         },
@@ -1500,7 +1515,7 @@ fn title_clips_reuse_move_trim_split_ripple_link_and_undo_contracts() {
         at: TimeCode(30),
         duration: TimeCode(90),
         title: Title {
-            text: "Lower third".to_owned(),
+            text: "Lower third".into(),
             position: TitlePosition::LowerThird,
             fade_in_frames: TimeCode(10),
             fade_out_frames: TimeCode(12),
@@ -1594,7 +1609,7 @@ fn title_clips_reuse_move_trim_split_ripple_link_and_undo_contracts() {
     let ClipContent::Title(title) = &undone.clip(ClipId(2)).unwrap().content else {
         panic!("clip must remain a title");
     };
-    assert_eq!(title.text, "Lower third");
+    assert_eq!(title.text.as_ref(), "Lower third");
 }
 
 #[test]
@@ -3362,7 +3377,7 @@ fn transition_operations_validate_crossfade_duration_and_are_atomic() {
     Operation::AddTransition {
         clip: ClipId(1),
         transition: Transition {
-            name: "crossfade".to_owned(),
+            name: "crossfade".into(),
             duration: TimeCode(12),
         },
     }
@@ -3371,7 +3386,7 @@ fn transition_operations_validate_crossfade_duration_and_are_atomic() {
     assert_eq!(
         doc.clip(ClipId(1)).unwrap().transition_in,
         Some(Transition {
-            name: "crossfade".to_owned(),
+            name: "crossfade".into(),
             duration: TimeCode(12),
         })
     );
@@ -3381,7 +3396,7 @@ fn transition_operations_validate_crossfade_duration_and_are_atomic() {
         Operation::AddTransition {
             clip: ClipId(1),
             transition: Transition {
-                name: "crossfade".to_owned(),
+                name: "crossfade".into(),
                 duration: TimeCode(4),
             },
         }
@@ -3397,7 +3412,7 @@ fn transition_operations_validate_crossfade_duration_and_are_atomic() {
         Operation::AddTransition {
             clip: ClipId(1),
             transition: Transition {
-                name: "crossfade".to_owned(),
+                name: "crossfade".into(),
                 duration: TimeCode(31),
             },
         }
@@ -3414,7 +3429,7 @@ fn transition_operations_validate_crossfade_duration_and_are_atomic() {
         Operation::AddTransition {
             clip: ClipId(1),
             transition: Transition {
-                name: "unknown".to_owned(),
+                name: "unknown".into(),
                 duration: TimeCode(4),
             },
         }
@@ -3427,7 +3442,7 @@ fn transition_operations_validate_crossfade_duration_and_are_atomic() {
         Operation::AddTransition {
             clip: ClipId(1),
             transition: Transition {
-                name: "fade_from_black".to_owned(),
+                name: "fade_from_black".into(),
                 duration: TimeCode::ZERO,
             },
         }
@@ -3464,7 +3479,7 @@ fn transition_descriptors_validate_all_registered_names_and_document_loads() {
         Operation::AddTransition {
             clip: ClipId(1),
             transition: Transition {
-                name: name.to_owned(),
+                name: name.into(),
                 duration: TimeCode(12),
             },
         }
@@ -3481,7 +3496,8 @@ fn transition_descriptors_validate_all_registered_names_and_document_loads() {
                 .transition_in
                 .as_ref()
                 .unwrap()
-                .name,
+                .name
+                .as_ref(),
             name
         );
     }
@@ -4087,6 +4103,7 @@ fn add_and_remove_track_are_validated_and_atomic() {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
             time_remap: None,
         }],
     };
@@ -4374,6 +4391,7 @@ fn unsorted_input_document_is_rejected() {
         audio_gain_curve: None,
         blend_mode: kinewright_core::BlendMode::Normal,
         track_matte: None,
+        parent: None,
         time_remap: None,
     };
     let earlier = Clip {

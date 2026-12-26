@@ -545,3 +545,45 @@ fn product_baseline_forks_keep_the_required_task_slots_and_candidate_room() {
         );
     }
 }
+
+#[test]
+#[cfg_attr(
+    not(feature = "slow-tests"),
+    ignore = "slow tier: cargo test --features slow-tests"
+)]
+fn a_fork_can_split_and_reopen_dense_multibyte_captions() {
+    use kinewright_core::{ClipContent, TimeCode, Title};
+    let mut baseline = fixture::document(2048, 1, 40);
+    for clip in &mut baseline.tracks[0].clips {
+        // 1,026 bytes, just over a power of two. Decoding the text
+        // must not reserve 2,048 bytes for every copy in a split.
+        clip.content = ClipContent::Title(Title {
+            text: "界".repeat(342).into_boxed_str(),
+            ..Title::default()
+        });
+    }
+    baseline.validate().unwrap();
+    let splits = baseline.tracks[0]
+        .clips
+        .iter()
+        .take(400)
+        .map(|clip| Operation::SplitClip {
+            clip: clip.id,
+            at: TimeCode(clip.timeline_start.0 + 20),
+        })
+        .collect();
+    let pool = HistoryPool::new(PoolLimits::default());
+    let ordinary = OwnerHistory::new(
+        &pool,
+        Role::Ordinary,
+        Role::Ordinary.policy(),
+        &origin(1),
+        || Ok(baseline),
+    )
+    .unwrap();
+    let mut task = ordinary.fork_current(Role::Task, true).unwrap();
+    task.execute(Command::DoBatch(splits), origin(2), vec![], None)
+        .unwrap();
+    assert_eq!(task.history().document().tracks[0].clips.len(), 2448);
+    super::roundtrip_tests::saved_open(&task);
+}

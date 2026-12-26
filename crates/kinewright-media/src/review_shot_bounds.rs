@@ -6,14 +6,15 @@
 use std::collections::BTreeMap;
 
 use kinewright_core::{
-    AssetId, BlendMode, Clip, ClipId, Document, MediaKind, TimeCode, Title, TitlePixelBounds,
-    TrackKind, output_review::OverlayUnknown, title_layout,
+    AssetId, BlendMode, Clip, ClipId, Document, MediaKind, Parents, TimeCode, Title, TitleDrawing,
+    TitlePixelBounds, output_review::OverlayUnknown, title_drawing,
 };
 
 use crate::compositor::{LayerParams, params_for};
 use crate::render::shot_raster;
 use crate::review_geometry::{
-    Extent, OverlayGeometry, effect_parameters_reshape, project, review_layer_reshapes_below_at,
+    Extent, OverlayGeometry, Spread, effect_parameters_reshape, project,
+    review_layer_disturbs_below_at,
 };
 use crate::review_overlays::is_transformed;
 use crate::review_shots::ShotPicture;
@@ -27,25 +28,25 @@ pub(crate) struct ShotOverlayPlacer<'a> {
     document: &'a Document,
     raster: (u32, u32),
     main: BTreeMap<ClipId, &'a Clip>,
+    parents: Parents<'a>,
     /// The last layout of each title and the raster it was made for. A title
-    /// keeps its layout for most of the frames it is on.
+    /// keeps its layout for most of the frames it is on, but not while its
+    /// letters move.
     layouts: BTreeMap<ClipId, Layout>,
 }
 
-/// A title, the raster it was laid out for and where it drew.
-type Layout = (Title, (u32, u32), Option<TitlePixelBounds>);
+/// A title, the raster it was laid out for and what it drew there.
+type Layout = (Title, (u32, u32), Option<TitleDrawing>);
 
 impl<'a> ShotOverlayPlacer<'a> {
     pub(crate) fn new(document: &'a Document, raster: (u32, u32)) -> Self {
-        let main = (document.tracks.iter())
-            .filter(|track| track.kind == TrackKind::Video)
-            .flat_map(|track| &track.clips)
-            .map(|clip| (clip.id, clip))
-            .collect();
+        let timeline = document.timeline();
+        let main = (timeline.video_clips().map(|clip| (clip.id, clip))).collect();
         Self {
             document,
             raster,
             main,
+            parents: Parents::of(timeline, timeline.video_clips()),
             layouts: BTreeMap::new(),
         }
     }
@@ -71,12 +72,14 @@ impl<'a> ShotOverlayPlacer<'a> {
                 return None;
             }
             unknown = unknown
-                .or_else(|| own_unknown(layer))
+                .or_else(|| own_unknown(layer, path.len() > 1))
                 .or_else(|| match depth {
                     0 => self.moved_by_main_layers(above, at),
                     _ => above.iter().find_map(upper_unknown),
                 });
-            steps.push((params, drawn));
+            let shape = self.shown_size(layer).unwrap_or(drawn);
+            let spread = Spread::of(layer.effects(), None, (drawn, shape), &params);
+            steps.push((params, spread, drawn));
             if let TimelineVisualLayer::Composite(shot) = layer {
                 drawn = shot_raster(shot.resolution, authored, drawn);
                 authored = shot.resolution;
@@ -91,12 +94,24 @@ impl<'a> ShotOverlayPlacer<'a> {
         None
     }
 
+    /// The size of a layer's own picture where that is not the raster's.
+    fn shown_size(&self, layer: &TimelineVisualLayer) -> Option<(u32, u32)> {
+        let size = match layer.unmatted() {
+            TimelineVisualLayer::Video(video) => {
+                self.document.asset(video.source.asset)?.resolution?
+            }
+            TimelineVisualLayer::Composite(shot) => shot.resolution,
+            _ => return None,
+        };
+        (size.0 > 0 && size.1 > 0).then_some(size)
+    }
+
     /// Whether a picture is a title or image card, which the review checks.
     pub(crate) fn is_graphic(&self, picture: &ShotPicture) -> bool {
         match picture {
             ShotPicture::Title | ShotPicture::HiddenByMatte => true,
             ShotPicture::Media { asset, .. } => self.is_image(*asset),
-            ShotPicture::Solid => false,
+            ShotPicture::Solid | ShotPicture::Shape => false,
         }
     }
 
@@ -105,7 +120,8 @@ impl<'a> ShotOverlayPlacer<'a> {
     }
 
     /// Layers above the shot on the main timeline follow the rule of the main
-    /// timeline's own titles: only one that moves the picture is in the way.
+    /// timeline's own titles: only one that moves the picture, or blurs or
+    /// lights it, is in the way.
     fn moved_by_main_layers(
         &self,
         above: &[TimelineVisualLayer],
@@ -113,7 +129,7 @@ impl<'a> ShotOverlayPlacer<'a> {
     ) -> Option<OverlayUnknown> {
         (above.iter())
             .filter_map(|layer| self.main.get(&layer.clip()))
-            .any(|clip| review_layer_reshapes_below_at(clip, at))
+            .any(|clip| review_layer_disturbs_below_at(&self.parents, clip, at))
             .then_some(OverlayUnknown::UpperLayerGeometry)
     }
 
@@ -127,14 +143,17 @@ impl<'a> ShotOverlayPlacer<'a> {
             TimelineVisualLayer::Title(title) => {
                 let known = (self.layouts.get(&title.clip))
                     .filter(|(text, size, _)| *text == title.title && *size == raster)
-                    .map(|(_, _, bounds)| *bounds);
-                let bounds = known.unwrap_or_else(|| {
-                    let bounds = title_layout(&title.title, raster).map(|it| it.visual_bounds);
-                    let entry = (title.title.clone(), raster, bounds);
+                    .map(|(_, _, drawing)| *drawing);
+                let drawing = known.unwrap_or_else(|| {
+                    let drawing = title_drawing(&title.title, raster);
+                    let entry = (title.title.clone(), raster, drawing);
                     self.layouts.insert(title.clip, entry);
-                    bounds
+                    drawing
                 });
-                Some(bounds.ok_or(OverlayUnknown::TextLayoutUnavailable))
+                match drawing {
+                    Some(drawing) => drawing.bounds.map(Ok),
+                    None => Some(Err(OverlayUnknown::TextLayoutUnavailable)),
+                }
             }
             TimelineVisualLayer::Video(video) => {
                 self.is_image(video.source.asset).then(|| Ok(whole(raster)))
@@ -148,16 +167,16 @@ impl<'a> ShotOverlayPlacer<'a> {
 fn follow(
     mut bounds: TitlePixelBounds,
     mut from: (u32, u32),
-    steps: Vec<(LayerParams, (u32, u32))>,
+    steps: Vec<(LayerParams, Spread, (u32, u32))>,
     unknown: Option<OverlayUnknown>,
 ) -> Option<ShotOverlayBounds> {
-    for (params, raster) in steps.into_iter().rev() {
+    for (params, spread, raster) in steps.into_iter().rev() {
         let sampled = from != raster || is_transformed(&params);
         if sampled {
             bounds = stretched(bounds, from, raster);
         }
         let placed = cropped(bounds, raster, &params).map_or(OverlayGeometry::Hidden, |visible| {
-            project(visible, raster, params, Extent::Review)
+            project(visible, raster, params, spread, Extent::Review)
         });
         bounds = match placed {
             OverlayGeometry::Visible(bounds) => bounds,
@@ -191,12 +210,15 @@ fn blend_mode(layer: &TimelineVisualLayer) -> BlendMode {
         TimelineVisualLayer::Adjustment(layer) => layer.blend_mode,
         TimelineVisualLayer::Composite(layer) => layer.blend_mode,
         TimelineVisualLayer::Matted(matted) => blend_mode(&matted.layer),
+        TimelineVisualLayer::Shape(layer) => layer.blend_mode,
     }
 }
 
 /// What keeps the graphic, or a clip around it, from being checked.
-fn own_unknown(layer: &TimelineVisualLayer) -> Option<OverlayUnknown> {
-    if blend_mode(layer) != BlendMode::Normal {
+fn own_unknown(layer: &TimelineVisualLayer, through_shot: bool) -> Option<OverlayUnknown> {
+    // A main-timeline title is compared using its authored blend. Only a
+    // shot needs to isolate the graphic from other layers inside it.
+    if through_shot && blend_mode(layer) != BlendMode::Normal {
         return Some(OverlayUnknown::BlendMode);
     }
     (layer.effects().iter())

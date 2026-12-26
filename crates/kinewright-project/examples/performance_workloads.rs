@@ -294,6 +294,7 @@ fn build_document(
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
             time_remap: None,
         });
         cursors[track] = start + clip_len;

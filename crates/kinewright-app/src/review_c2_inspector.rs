@@ -44,6 +44,7 @@ fn clip(id: u64, start: i64, source: std::ops::Range<i64>, effects: Vec<Effect>)
         audio_gain_curve: None,
         blend_mode: kinewright_core::BlendMode::Normal,
         track_matte: None,
+        parent: None,
         time_remap: None,
     }
 }

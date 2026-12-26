@@ -24,9 +24,11 @@ use super::{
     MatteSource, blend_word, legacy_stage_active, params_for,
 };
 use crate::color_pipeline::{
-    apply_color_nodes_at, decode_bt709, encode_bt709, resolve_color_nodes_with,
+    Matte, apply_color_nodes_at, decode_bt709, encode_bt709, resolve_color_nodes_with,
 };
 use crate::lut::{CubeLut, parse_cube_lut};
+use crate::shape::ShapeParams;
+use crate::shape_reference;
 
 type Rgba = [f32; 4];
 
@@ -133,7 +135,17 @@ pub(crate) fn blend(mode: u32, s: f32, d: f32) -> f32 {
 
 /// The quad uv the rasterizer interpolates at an NDC pixel centre (MO1 R3,
 /// inverted).
-fn quad_uv(p: &LayerParams, ndc: [f32; 2]) -> [f32; 2] {
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "the twin keeps to the shader's single precision"
+)]
+fn quad_uv(p: &LayerParams, mut ndc: [f32; 2]) -> [f32; 2] {
+    if p.carrier_on != 0.0 {
+        let [a, b, x, c, d, y] = p.carrier.map(f64::from);
+        let [dx, dy] = [f64::from(ndc[0]) - x, f64::from(ndc[1]) - y];
+        let area = a * d - b * c;
+        ndc = [(d * dx - b * dy) / area, (a * dy - c * dx) / area].map(|v| v as f32);
+    }
     let anchor = [p.anchor_x * 2.0 - 1.0, 1.0 - p.anchor_y * 2.0];
     let mut q = [
         ndc[0] - anchor[0] - p.offset_x,
@@ -163,6 +175,12 @@ pub(crate) fn rasterized(p: &LayerParams, size: [f32; 2], pixel: [usize; 2]) -> 
             [c[0] * cos + c[1] * a * s, (-c[0] * s + c[1] * a * cos) / a]
         };
         let t = [r[0] + anchor[0] + p.offset_x, r[1] + anchor[1] - p.offset_y];
+        let t = if p.carrier_on == 0.0 {
+            t
+        } else {
+            let [a, b, x, c, d, y] = p.carrier;
+            [a * t[0] + b * t[1] + x, c * t[0] + d * t[1] + y]
+        };
         let snap = |v: f32| (f64::from(v) * 256.0).round() / 256.0;
         [
             snap((t[0] + 1.0) * 0.5 * size[0]),
@@ -271,17 +289,22 @@ fn legacy(p: &LayerParams, linear: [f32; 3], cube: Option<&CubeLut>) -> [f32; 3]
 fn shade(
     p: &LayerParams,
     cube: Option<&CubeLut>,
-    rgb: [f32; 3],
-    a: f32,
+    [r, g, b, a]: Rgba,
     uv: [f32; 2],
     pixel: [usize; 2],
     extent: [f32; 2],
+    mask: Option<&Matte>,
 ) -> Rgba {
-    let (mut rgb, mut alpha) = (rgb, (a * p.opacity).clamp(0.0, 1.0));
+    let (mut rgb, mut alpha) = ([r, g, b], (a * p.opacity).clamp(0.0, 1.0));
+    let within = uv.map(|v| v.clamp(0.0, 1.0));
     if p.legacy_stage_active > 0.5 {
         rgb = legacy(p, rgb, cube);
     }
-    if p.key_threshold >= 0.0 {
+    let mut present = 1.0;
+    if p.key_threshold >= 0.0 && p.key_method > 0.5 {
+        let (clean, kept) = super::screen_key_twin::screen_key(p, rgb);
+        (rgb, alpha, present) = (clean, alpha * kept, kept * a.clamp(0.0, 1.0));
+    } else if p.key_threshold >= 0.0 {
         let key = [p.key_red, p.key_green, p.key_blue];
         let coded = rgb.map(|v| encode_bt709(v).clamp(0.0, 1.0));
         let distance = (0..3)
@@ -304,19 +327,24 @@ fn shade(
     }
     rgb = rgb.map(|v| v * (1.0 - p.fade_mix) + p.fade_white * p.fade_mix);
     if p.fade_mix > 0.0 {
-        alpha = 1.0;
+        alpha = present;
     }
-    if uv[0] < p.crop_left
-        || uv[0] > 1.0 - p.crop_right
-        || uv[1] < p.crop_top
-        || uv[1] > 1.0 - p.crop_bottom
+    if present <= 0.0 && rgb.iter().all(|v| v.is_finite()) {
+        rgb = [0.0; 3];
+    }
+    if within[0] < p.crop_left
+        || within[0] > 1.0 - p.crop_right
+        || within[1] < p.crop_top
+        || within[1] > 1.0 - p.crop_bottom
     {
         alpha = 0.0;
     }
-    if p.mask_shape > 0.5 {
+    if let Some(mask) = mask {
+        alpha *= mask.coverage(uv, extent[0] / extent[1], [0.0; 3]);
+    } else if p.mask_shape > 0.5 {
         let half = [
-            (p.mask_width * 0.5).max(0.005),
-            (p.mask_height * 0.5).max(0.005),
+            (p.mask_width * 0.5).max(0.000_01),
+            (p.mask_height * 0.5).max(0.000_01),
         ];
         let n = [
             (uv[0] - p.mask_center_x).abs() / half[0],
@@ -490,41 +518,51 @@ fn render_sampled<F: CompositorInput>(
         }
         let adjustment = matches!(layer.mode.role, LayerRole::Adjustment);
         let mut p = params_for(layer.effects, layer.transition);
-        p.input_linear = f32::from(u8::from(F::LINEAR || adjustment));
         p.legacy_stage_active = f32::from(u8::from(legacy_stage_active(layer.effects)));
         p.frame_aspect = h / w;
         p.blend_mode = blend_word(layer.mode.blend);
         let filtering = !Compositor::is_pixel_exact_blit(layer, &p, resolution.0, resolution.1);
         let nodes = resolve_color_nodes_with(layer.effects, library.unwrap_or(&empty))
             .map_err(|error| MediaError::Backend(error.to_string()))?;
-        let source = if adjustment {
-            d0
+        // The last enabled mask is the one a layer draws.
+        let mask = (layer.effects.iter())
+            .rfind(|effect| effect.enabled && effect.name == "mask")
+            .and_then(kinewright_core::mask_windows)
+            .and_then(|windows| Matte::from_params(&windows));
+        let shape =
+            (layer.frame.shape()).map(|kind| ShapeParams::new(kind, layer.effects, &p, resolution));
+        p.input_linear = f32::from(u8::from(F::LINEAR || adjustment || shape.is_some()));
+        let (source, size) = if adjustment || shape.is_some() {
+            (d0, resolution)
         } else {
-            Texture::of(layer.frame)
+            (
+                Texture::of(layer.frame),
+                (layer.frame.width(), layer.frame.height()),
+            )
         };
+        let reframe = p.reframe(size);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let mode = p.blend_mode as u32;
         for (i, texel) in accumulator.iter_mut().enumerate() {
-            if !rasterized(&p, [w, h], [i % width, i / width]) {
-                continue;
-            }
+            let pixel = [i % width, i / width];
             let screen = centre(i);
             let uv = quad_uv(&p, [screen[0] * 2.0 - 1.0, 1.0 - screen[1] * 2.0]);
-            let mut sample_uv = uv;
-            if p.reframe_aspect > 0.0 {
-                let aspect = source.width as f32 / source.height.max(1) as f32;
-                let visible = (p.reframe_aspect / aspect).min(aspect / p.reframe_aspect);
-                let (axis, focus) = if aspect > p.reframe_aspect {
-                    (0, p.reframe_focus_x)
-                } else {
-                    (1, p.reframe_focus_y)
-                };
-                if aspect != p.reframe_aspect {
-                    let start = (focus - visible * 0.5).clamp(0.0, 1.0 - visible);
-                    sample_uv[axis] = start + uv[axis] * visible;
-                }
+            let covered = match &shape {
+                Some(shape) if reframe.is_none() => shape_reference::covers(shape, uv),
+                _ => rasterized(&p, [w, h], pixel),
+            };
+            if !covered {
+                continue;
             }
-            let [r, g, b, a] = source.sample(sample_uv, filtering, subtexel);
+            let [r, g, b, a] = if let Some(shape) = &shape {
+                shape_reference::color(shape, pixel)
+            } else {
+                let mut sample_uv = uv;
+                if let Some(crop) = reframe {
+                    sample_uv[crop.axis] = crop.start + uv[crop.axis] * crop.visible;
+                }
+                source.sample(sample_uv, filtering, subtexel)
+            };
             // ME11: the sampled alpha's bits, before `shade` clamps them.
             let source_alpha_invalid = !a.is_finite();
             let mut rgb = [r, g, b];
@@ -535,11 +573,11 @@ fn render_sampled<F: CompositorInput>(
             let [r, g, b, alpha] = shade(
                 &p,
                 cube.as_ref(),
-                rgb,
-                a,
+                [rgb[0], rgb[1], rgb[2], a],
                 uv,
                 [i % width, i / width],
                 [w, h],
+                mask.as_ref(),
             );
             let alpha = alpha * kept.as_ref().map_or(1.0, |kept| kept[i]);
             let below = *texel;

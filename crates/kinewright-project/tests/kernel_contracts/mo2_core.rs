@@ -94,6 +94,7 @@ fn generated(id: u64, content: ClipContent, at: i64, duration: i64) -> Clip {
         enabled_curve: None,
         blend_mode: BlendMode::Normal,
         track_matte: None,
+        parent: None,
         time_remap: None,
     }
 }
@@ -784,7 +785,7 @@ fn r18_adjustment_refuses_colour_fades_and_admits_the_rest() {
     let doc = stack();
     for descriptor in TRANSITION_DESCRIPTORS {
         let transition = Transition {
-            name: descriptor.name.to_owned(),
+            name: descriptor.name.into(),
             duration: TimeCode(5),
         };
         let op = Operation::AddTransition {

@@ -44,6 +44,9 @@ mod room_tone_store;
 mod s4_d13;
 mod sched;
 mod sha256;
+mod shape;
+#[cfg(test)]
+mod shape_reference;
 mod sound_match;
 pub mod sound_profile;
 mod spectrum;
@@ -174,6 +177,8 @@ mod mo1_fixtures;
 /// MO6: the built-in graphics in each frame shape.
 #[cfg(test)]
 mod built_in_graphics_fixtures;
+#[cfg(test)]
+mod mask_window_fixtures;
 /// MO2 R28: the preview benchmark behind gate 10 (budgeted as production).
 #[cfg(test)]
 mod mo2_bench;
@@ -205,6 +210,9 @@ mod mo5_fixtures;
 mod multicam_fixtures;
 #[cfg(test)]
 mod multicam_tests;
+/// Layers that follow others, against the CPU reference.
+#[cfg(test)]
+mod parenting_fixtures;
 #[cfg(test)]
 mod paste_fixtures;
 /// PF1 W-0/W-1: the shared performance workloads (MO2 R28's and PF1's).
@@ -226,9 +234,13 @@ mod pf1_s2c_fixtures;
 #[cfg(test)]
 mod pf1_s2c_witness;
 #[cfg(test)]
+mod picture_fixtures;
+#[cfg(test)]
 mod project_format_fixtures;
 #[cfg(test)]
 mod project_format_layout;
+#[cfg(test)]
+mod screen_key_fixtures;
 mod still_orientation;
 
 use ffmpeg_next as ffmpeg;
@@ -268,7 +280,7 @@ pub use engine::{
 pub use export::{
     NORMALIZATION_MAXIMUM_GAIN_HUNDREDTHS, NORMALIZATION_MINIMUM_GAIN_HUNDREDTHS, OwnedExport,
     OwnedExportCleanup, OwnedExportCommitGate, OwnedExportError, OwnedExportReceipt,
-    OwnedExportTarget,
+    OwnedExportTarget, check_transparent_export_folder,
 };
 pub use kinewright_core::{
     LutAvailabilityKind, LutAvailabilityStatus, MediaAvailabilityKind, MediaAvailabilityStatus,
@@ -285,8 +297,9 @@ pub use lut_store::{
     LutStore, LutStoreError, LutStoreErrorCode, metadata_mismatch,
 };
 pub use review_geometry::{
-    OverlayGeometry, layer_coordinates_at, project_text_box, review_layer_can_reshape_below,
-    review_layer_reshapes_below_at, review_overlay_geometry,
+    OverlayGeometry, layer_coordinates_at, project_text_box, review_layer_can_disturb_below,
+    review_layer_can_reshape_below, review_layer_disturbs_below_at, review_layer_reshapes_below_at,
+    review_overlay_geometry,
 };
 pub use room_tone_store::{
     ROOM_TONE_ASSET_FRAMES_PER_SECOND, ROOM_TONE_CHANNELS, ROOM_TONE_MAX_CAPTURE_MILLISECONDS,
@@ -298,10 +311,12 @@ pub use room_tone_store::{
 pub use sha256::{sha256_bytes, sha256_file, sha256_reader, source_fingerprint};
 pub use timeline::{
     TimelineAdjustmentLayer, TimelineAudioSegment, TimelineMatte, TimelineMattedLayer,
-    TimelineSolidLayer, TimelineSource, TimelineTitleLayer, TimelineVideoLayer,
+    TimelineShapeLayer, TimelineSolidLayer, TimelineSource, TimelineTitleLayer, TimelineVideoLayer,
     TimelineVisualLayer, TransitionCoverage, TransitionRenderParams, enabled_clip_runs,
     timeline_audio_segments, timeline_source_at, video_layers_at, visual_layers_at,
 };
+mod carrier;
+pub use carrier::Carrier;
 mod data_dir;
 pub use data_dir::{data_subdirectory, default_data_dir};
 pub use transcript::{

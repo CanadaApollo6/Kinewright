@@ -12,8 +12,8 @@ use kinewright_core::{
     AssetId, BlendMode, ClipId, ColorBitDepth, ColorDescription, ColorMatrix, ColorPrimaries,
     ColorProvenance, ColorRange, ColorSourceProfileAssumption, ColorTransfer, ColorWhitePoint,
     Document, Effect, EffectId, EffectUniform, FrameTexture, LinearRgbaImage, MatteChannel,
-    MatteProofError, MediaError, MediaSourceFingerprint, Rational, SourceColorRefusal, TimeCode,
-    Title, TrackId, classify_source_with_assumption, effect_descriptor,
+    MatteProofError, MediaError, MediaSourceFingerprint, Rational, ShapeKind, SourceColorRefusal,
+    TimeCode, Title, TrackId, classify_source_with_assumption, effect_descriptor,
 };
 
 use crate::{
@@ -97,6 +97,8 @@ struct DecodedLayer {
     shot: Option<DecodedShot>,
     /// MO5: what shapes the layer.
     matte: Option<DecodedMatte>,
+    /// A shape, which the compositor draws. `frame` is then unused.
+    shape: Option<ShapeKind>,
 }
 
 struct DecodedMatte {
@@ -146,6 +148,9 @@ impl CompositorInput for DecodedLayer {
             invert: matte.invert,
             layer: matte.source.as_deref().map(compositor_layer),
         })
+    }
+    fn shape(&self) -> Option<ShapeKind> {
+        self.shape
     }
     fn upload_bytes(&self) -> Vec<u8> {
         self.frame.upload_bytes()
@@ -645,7 +650,7 @@ pub(crate) fn reader_demand_with_inputs(
             let video = match layer {
                 TimelineVisualLayer::Video(video) => video,
                 TimelineVisualLayer::Title(layer) if frame == at.0 => {
-                    let content = Generated::Title(layer.title.clone());
+                    let content = Generated::Title(layer.title.clone().settled(resolution));
                     demand
                         .generated_keys
                         .push((layer.clip, resolution, content));
@@ -1831,6 +1836,7 @@ impl FrameRenderer {
                     layers,
                 }),
                 matte: None,
+                shape: None,
             });
         }
         let slot = slots.next().unwrap_or(0);
@@ -1899,10 +1905,11 @@ impl FrameRenderer {
                     recycle_on_drop: matches!(video, Video::Decode(_)),
                     shot: None,
                     matte: None,
+                    shape: None,
                 })
             }
             TimelineVisualLayer::Title(layer) => {
-                let content = Generated::Title(layer.title);
+                let content = Generated::Title(layer.title.settled(resolution));
                 Ok(DecodedLayer {
                     identity: Some((
                         ResidentContent::Generated((layer.clip, resolution, content.clone())),
@@ -1916,6 +1923,7 @@ impl FrameRenderer {
                     recycle_on_drop: false,
                     shot: None,
                     matte: None,
+                    shape: None,
                 })
             }
             TimelineVisualLayer::Solid(layer) => {
@@ -1933,6 +1941,7 @@ impl FrameRenderer {
                     recycle_on_drop: false,
                     shot: None,
                     matte: None,
+                    shape: None,
                 })
             }
             // MO2 R18: the compositor ignores an adjustment's frame and
@@ -1950,6 +1959,19 @@ impl FrameRenderer {
                 recycle_on_drop: false,
                 shot: None,
                 matte: None,
+                shape: None,
+            }),
+            TimelineVisualLayer::Shape(layer) => Ok(DecodedLayer {
+                identity: None,
+                clip: layer.clip,
+                frame: PLACEHOLDER_FRAME.clone(),
+                effects: layer.effects,
+                transition: layer.transition,
+                mode: pixels(layer.blend_mode),
+                recycle_on_drop: false,
+                shot: None,
+                matte: None,
+                shape: Some(layer.kind),
             }),
             TimelineVisualLayer::Composite(_) | TimelineVisualLayer::Matted(_) => {
                 unreachable!("staged above")
@@ -2258,7 +2280,8 @@ impl FrameRenderer {
                     }
                     TimelineVisualLayer::Adjustment(_)
                     | TimelineVisualLayer::Composite(_)
-                    | TimelineVisualLayer::Matted(_) => {}
+                    | TimelineVisualLayer::Matted(_)
+                    | TimelineVisualLayer::Shape(_) => {}
                 }
             }
         }
@@ -2314,6 +2337,18 @@ impl FrameRenderer {
         }
         if self.title_cache.remove(&key).is_some() {
             self.title_order.retain(|entry| *entry != key);
+        }
+        // An animated title has a raster for each frame. Keep the latest one,
+        // so that they never push decoded footage out.
+        let animated = |generated: &Generated| match generated {
+            Generated::Title(title) => title.lettering.is_some(),
+            Generated::Solid(_) => false,
+        };
+        if self.used_titles.is_none() && animated(&key.2) {
+            let replaced =
+                |entry: &TitleCacheKey| (entry.0, entry.1) == (key.0, key.1) && animated(&entry.2);
+            self.title_cache.retain(|entry, _| !replaced(entry));
+            self.title_order.retain(|entry| !replaced(entry));
         }
         self.reserve_cache_bytes(incoming);
         if self.total_cache_bytes().saturating_add(incoming) > self.cache_budget {
@@ -2497,8 +2532,11 @@ pub(crate) struct StagedDeliveryLayers {
 }
 
 mod backwards;
+mod isolated;
 mod staged_shots;
-pub(crate) use staged_shots::FrameTarget;
+#[cfg(test)]
+mod still_titles;
+pub(crate) use staged_shots::{FrameTarget, boundary_layer};
 
 /// One staged overlay clip layer with its document track order for outside-cue timing probes.
 pub(crate) struct StagedClipLayer {
@@ -2571,6 +2609,7 @@ fn layer_effects_and_transition_mut(
         TimelineVisualLayer::Adjustment(a) => (&mut a.effects, &mut a.transition),
         TimelineVisualLayer::Composite(c) => (&mut c.effects, &mut c.transition),
         TimelineVisualLayer::Matted(m) => layer_effects_and_transition_mut(&mut m.layer),
+        TimelineVisualLayer::Shape(s) => (&mut s.effects, &mut s.transition),
     }
 }
 
@@ -2584,6 +2623,7 @@ fn layer_effects_and_transition(
         TimelineVisualLayer::Adjustment(a) => (&a.effects, &a.transition),
         TimelineVisualLayer::Composite(c) => (&c.effects, &c.transition),
         TimelineVisualLayer::Matted(m) => layer_effects_and_transition(&m.layer),
+        TimelineVisualLayer::Shape(s) => (&s.effects, &s.transition),
     }
 }
 
@@ -2593,6 +2633,7 @@ fn merge_boundary_placement(visibility: &mut TimelineVisualLayer, placement: &Ti
     let (vis_effects, vis_transition) = layer_effects_and_transition_mut(visibility);
     let (place_effects, place_transition) = layer_effects_and_transition(placement);
     vis_transition.offset = place_transition.offset;
+    vis_transition.carrier = place_transition.carrier;
 
     // Remove spatial-only effects from the visibility frame; they will be replaced by the
     // placement frame's evaluated spatial transforms.
@@ -2848,6 +2889,7 @@ mod tests {
                 recycle_on_drop: false,
                 shot: None,
                 matte: None,
+                shape: None,
             }
             .residency()
             .unwrap()
@@ -3039,7 +3081,7 @@ mod tests {
                     asset: AssetId::default(),
                     source_range: TimeCode(0)..TimeCode(4),
                     content: ClipContent::Title(Title {
-                        text: "CC4".to_owned(),
+                        text: "CC4".into(),
                         ..Title::default()
                     }),
                     timeline_start: TimeCode::ZERO,
@@ -3054,6 +3096,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                     time_remap: None,
                 }],
             }],
@@ -3944,6 +3987,7 @@ mod tests {
             enabled_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
             time_remap: None,
         };
         let document = Document {
@@ -4035,10 +4079,10 @@ mod k1_allocation {
     use super::*;
     use crate::{cc1_fixtures::fallback_gpu, engine::monitor_max_width, frame::CachedFrame};
 
-    /// A solid, a title and two adjustments allocate exactly G, the
-    /// generated bytes `reader_demand` reserves; the adjustments share one
-    /// process-wide frame with no pixel buffer (R38 D4: every layer's frame
-    /// is counted, none filtered out).
+    /// A solid, a title, two adjustments and a shape allocate exactly G, the
+    /// generated bytes `reader_demand` reserves; the adjustments and the shape
+    /// share one process-wide frame with no pixel buffer (R38 D4: every
+    /// layer's frame is counted, none filtered out).
     #[test]
     fn a_render_allocates_exactly_its_generated_reservation() {
         let clip = |id: u64, content| {
@@ -4046,7 +4090,7 @@ mod k1_allocation {
         };
         let solid = ClipContent::Solid(SolidColor { r: 1, g: 2, b: 3 });
         let title = ClipContent::Title(Title {
-            text: "K-1".to_owned(),
+            text: "K-1".into(),
             ..Title::default()
         });
         let clips = [
@@ -4054,6 +4098,16 @@ mod k1_allocation {
             clip(2, ClipContent::Adjustment),
             clip(3, title),
             clip(4, ClipContent::Adjustment),
+            crate::mo2_fixtures::clip(
+                5,
+                ClipContent::Shape(ShapeKind::Ellipse),
+                BlendMode::Normal,
+                vec![crate::mo2_fixtures::effect(
+                    1,
+                    kinewright_core::SHAPE_EFFECT,
+                    &[],
+                )],
+            ),
         ];
         let document = Document {
             resolution: (160, 88),
@@ -4083,7 +4137,7 @@ mod k1_allocation {
         let video = Video::Supplied(&supplied);
         let layers = (renderer.decoded_layers(&document, TimeCode(0), resolution, scale, video))
             .expect("the layers");
-        assert_eq!(layers.len(), 4);
+        assert_eq!(layers.len(), 5);
         let adjustments = (layers.iter())
             .filter(|layer| layer.mode.role == LayerRole::Adjustment)
             .map(|layer| layer.frame.pixels.capacity());

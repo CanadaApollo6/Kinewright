@@ -1591,6 +1591,70 @@ mod tracked_graphic {
     }
 
     #[test]
+    fn a_mask_window_follows_a_track_and_its_other_windows_stay() {
+        use crate::tracked_graphics::shared::{self, Target};
+        use kinewright_core::{EffectId, Operation};
+        let (doc, media, args) = scene();
+        let mut doc = saved(doc, &media, &args);
+        let (clip, effect) = (ClipId(1), EffectId(83));
+        doc.tracks[0].clips[0].effects.push(kinewright_core::Effect {
+            id: effect,
+            name: "mask".into(),
+            parameters: [("window_count".to_owned(), ParamValue::Integer(2))].into(),
+            keyframes: std::collections::BTreeMap::new(),
+            enabled: true,
+            enabled_curve: None,
+        });
+        let target = Target::MaskWindow { effect, window: 1 };
+        for wrong in [
+            Target::Mask { effect },
+            Target::MatteWindow { effect, window: 1 },
+            Target::MaskWindow { effect, window: 2 },
+        ] {
+            assert!(shared::attach(&doc, "Runner", clip, wrong, false).is_err());
+        }
+        assert!(shared::targets(&doc, &doc.motion_tracks["Runner"], clip).contains(&target));
+        let ops = shared::attach(&doc, "Runner", clip, target, false).unwrap();
+        apply_batch(&mut doc, &ops).unwrap();
+        let link = doc.motion_tracks["Runner"].followers.last().unwrap().clone();
+        assert_eq!(shared::target(&link), target);
+        assert!(shared::follower_current(&doc, &link));
+        let mask = &doc.tracks[0].clips[0].effects[0];
+        assert_eq!(
+            mask.keyframes.keys().collect::<Vec<_>>(),
+            [
+                "window1_center_x_basis_points",
+                "window1_center_y_basis_points"
+            ]
+        );
+
+        // Correcting the track moves the window with the other followers.
+        let correction = Correction {
+            frame: TimeCode(17),
+            center: [6250, 5000],
+        };
+        let progress = TrackingProgress::default();
+        let edit = shared::correct(&doc, &media, "Runner", &[correction], &progress).unwrap();
+        apply_batch(&mut doc, &edit.operations).unwrap();
+        let x = &doc.tracks[0].clips[0].effects[0].keyframes["window1_center_x_basis_points"];
+        assert_eq!(x.value_at(TimeCode(18)), Some(6516));
+
+        // Hiding the window makes the link stale, and removing it is refused.
+        let count = |n| Operation::SetEffectParam {
+            clip,
+            effect,
+            name: "window_count".into(),
+            value: ParamValue::Integer(n),
+        };
+        let error = apply_batch(&mut doc, &[count(1)]).unwrap_err();
+        assert!(error.to_string().contains("Detach"), "{error}");
+        let mut more = doc.clone();
+        apply_batch(&mut more, &[count(3)]).unwrap();
+        let link = more.motion_tracks["Runner"].followers.last().unwrap();
+        assert!(!shared::follower_current(&more, link));
+    }
+
+    #[test]
     fn window_slot_reuse_cannot_transfer_a_link_to_a_detached_window() {
         use crate::tracked_graphics::shared::{self, Target};
         use kinewright_core::{EffectId, Operation, effect_descriptor};

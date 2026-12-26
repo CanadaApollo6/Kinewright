@@ -396,6 +396,7 @@ pub(crate) mod tests {
             audio_gain_curve: None,
             blend_mode: BlendMode::Screen,
             track_matte: None,
+            parent: None,
             time_remap: None,
         };
         let document = Document {
@@ -494,6 +495,7 @@ pub(crate) mod tests {
                 audio_gain_curve: None,
                 blend_mode: blend,
                 track_matte: None,
+                parent: None,
                 time_remap: None,
             };
             let document = Document {
@@ -568,6 +570,7 @@ pub(crate) mod tests {
             audio_gain_curve: None,
             blend_mode: BlendMode::Normal,
             track_matte: None,
+            parent: None,
             time_remap: None,
         };
         let track = |id, clip| Track {
@@ -702,6 +705,7 @@ pub(crate) mod tests {
             audio_gain_curve: None,
             blend_mode: BlendMode::Normal,
             track_matte: None,
+            parent: None,
             time_remap: None,
         };
         let track = |id, clip| Track {

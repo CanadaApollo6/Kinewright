@@ -4,14 +4,14 @@
 //! shot, and everything after it keeps its distance from the end. The work grows
 //! with the number of layers and keys, never with the number of frames.
 
-use std::{collections::BTreeMap, ops::Range};
+use std::{borrow::Cow, collections::BTreeSet, ops::Range};
 
 use kinewright_core::{
     AutomationCurve, Clip, ClipContent, ClipId, CompositeShot, Effect, KeyframeInterpolation,
-    Marker, MotionTiming, ProtectedFrames, TimeCode, TrackKind,
+    Marker, MotionTiming, ProtectedFrames, TimeCode, Title, TrackKind,
 };
 
-use super::{Field, changes_by_layer, check_layer, layers};
+use super::{Changes, Field, Part, changes_by_layer, check_layer, layers, shape};
 
 /// The frames of a shot that a copy can repeat or leave out.
 ///
@@ -34,7 +34,7 @@ pub struct Hold {
 ///
 /// Returns why a copy can only have the original length.
 pub fn hold(shot: &CompositeShot) -> Result<Hold, String> {
-    hold_for_changes(shot, &BTreeMap::new())
+    hold_for_changes(shot, &Changes::new())
 }
 
 /// A field error says nothing about whether the shot can change length.
@@ -46,20 +46,18 @@ pub enum HoldError {
     FixedLength(String),
 }
 
-/// Find the still part on the original clock with the copy's words in place.
+/// Find the still part on the original clock with the copy's words and colours.
 ///
 /// # Errors
 ///
 /// Returns why the fields are invalid or only the original length is available.
 pub fn hold_with_fields(shot: &CompositeShot, changes: &[Field]) -> Result<Hold, HoldError> {
     let changes = changes_by_layer(shot, changes).map_err(HoldError::InvalidFields)?;
-    hold_for_changes(shot, &changes).map_err(HoldError::FixedLength)
+    let draft = shape::recolored(shot, &changes);
+    hold_for_changes(&draft, &changes).map_err(HoldError::FixedLength)
 }
 
-fn hold_for_changes(
-    shot: &CompositeShot,
-    changes: &BTreeMap<ClipId, &Field>,
-) -> Result<Hold, String> {
+fn hold_for_changes(shot: &CompositeShot, changes: &Changes<'_>) -> Result<Hold, String> {
     let still = still_part(shot, changes)?;
     let (spare, _) = spare_frames(shot, &still)?;
     Ok(Hold {
@@ -69,13 +67,12 @@ fn hold_for_changes(
     })
 }
 
-/// The shot at a new length, with frames added or removed just before the end
-/// of its still part. The start of the hold stays at the same frame.
-pub(super) fn retimed(
-    shot: &CompositeShot,
+/// Add or remove frames at the end of the hold and return its first frame.
+pub(super) fn retime(
+    shot: &mut CompositeShot,
     duration: TimeCode,
-    changes: &BTreeMap<ClipId, &Field>,
-) -> Result<(CompositeShot, TimeCode), String> {
+    changes: &Changes<'_>,
+) -> Result<TimeCode, String> {
     let still = still_part(shot, changes)?;
     let (spare, limit) = spare_frames(shot, &still)?;
     let shortest = shot.duration.0 - spare;
@@ -103,21 +100,20 @@ pub(super) fn retimed(
     }
 
     let change = duration.0 - shot.duration.0;
-    let mut copy = shot.clone();
-    copy.duration = duration;
-    for marker in &mut copy.markers {
+    shot.duration = duration;
+    for marker in &mut shot.markers {
         if marker.position.0 >= still.end {
             shift(&mut marker.position, change)?;
         }
     }
-    for track in &mut copy.tracks {
+    for track in &mut shot.tracks {
         if track.kind == TrackKind::Video {
             for clip in &mut track.clips {
                 move_ending(clip, still.end, change)?;
             }
         }
     }
-    Ok((copy, TimeCode(still.start)))
+    Ok(TimeCode(still.start))
 }
 
 /// Move the part of a layer at or after frame `end` of the shot by `change`
@@ -197,7 +193,7 @@ fn spare_frames<'a>(
         }
     }
     for clip in layers(shot) {
-        let layer = Layer::new(clip)?;
+        let layer = Layer::new(clip, shot.resolution)?;
         if layer.start >= still.end || layer.end() < still.end {
             continue;
         }
@@ -241,19 +237,31 @@ fn spare_frames<'a>(
 /// its words.
 pub(super) fn still_part(
     shot: &CompositeShot,
-    changes: &BTreeMap<ClipId, &Field>,
+    changes: &Changes<'_>,
 ) -> Result<Range<i64>, String> {
     let duration = shot.duration.0;
     if duration <= 0 {
         return Err("This shot has no frames.".to_owned());
     }
     let mut busy = Vec::new();
+    let followed: BTreeSet<_> = layers(shot).filter_map(Clip::parent_clip).collect();
     for clip in layers(shot) {
-        let layer = Layer::new(clip)?;
+        let layer = Layer::new(clip, shot.resolution)?;
         if layer.end() > duration {
             return Err(format!("Layer {} ends after the shot.", clip.id));
         }
-        let mut moves = layer.moves();
+        // A parent also carries its layers while it is not on the timeline.
+        let inside = |curve: &AutomationCurve| {
+            (curve.keyframes.iter()).all(|key| (0..layer.length).contains(&key.at.0))
+        };
+        if followed.contains(&clip.id) && !curves(clip).all(inside) {
+            return Err(format!(
+                "Layer {} moves the layers that follow it before it starts or after it ends. Keep {duration} frames.",
+                clip.id
+            ));
+        }
+        let title = titled(clip, changes.get(&Part::own(clip.id)).copied());
+        let mut moves = layer.moves(title.as_deref());
         if longest_gap(&mut moves, duration).is_none() {
             return Err(format!(
                 "Layer {} moves from the first frame to the last, so this graphic has no still part to make longer or shorter. Keep {duration} frames.",
@@ -261,7 +269,9 @@ pub(super) fn still_part(
             ));
         }
         busy.append(&mut moves);
-        layer.add_incomplete_title(duration, changes.get(&clip.id).copied(), &mut busy);
+        if let Some(title) = &title {
+            layer.add_incomplete_title(duration, title, &mut busy);
+        }
     }
     longest_gap(&mut busy, duration).ok_or_else(|| {
         format!(
@@ -294,12 +304,14 @@ fn longest_gap(spans: &mut [Range<i64>], end: i64) -> Option<Range<i64>> {
 /// A layer's place in the shot. Its own frames count from its start.
 struct Layer<'a> {
     clip: &'a Clip,
+    /// The picture size of the shot, which decides how its titles wrap.
+    resolution: (u32, u32),
     start: i64,
     length: i64,
 }
 
 impl<'a> Layer<'a> {
-    fn new(clip: &'a Clip) -> Result<Self, String> {
+    fn new(clip: &'a Clip, resolution: (u32, u32)) -> Result<Self, String> {
         check_layer(clip)?;
         let length = length(clip)?;
         let start = clip.timeline_start.0;
@@ -308,6 +320,7 @@ impl<'a> Layer<'a> {
         }
         Ok(Self {
             clip,
+            resolution,
             start,
             length,
         })
@@ -331,14 +344,14 @@ impl<'a> Layer<'a> {
 
     /// Where the layer changes. Its start, its end and each key split a still
     /// part, so whatever moves with the ending is never inside one.
-    fn moves(&self) -> Vec<Range<i64>> {
+    fn moves(&self, title: Option<&Title>) -> Vec<Range<i64>> {
         let mut spans = vec![self.span(0, 0), self.span(self.length, self.length)];
         if let Some(transition) = &self.clip.transition_in
             && transition.duration.0 > 1
         {
             spans.push(self.moving(0, transition.duration.0 - 1));
         }
-        if let ClipContent::Title(title) = &self.clip.content {
+        if let Some(title) = title {
             // The renderer shows a fade of one frame as no fade.
             if title.fade_in_frames.0 > 1 {
                 spans.push(self.moving(0, title.fade_in_frames.0 - 1));
@@ -348,6 +361,14 @@ impl<'a> Layer<'a> {
                     self.length.saturating_sub(title.fade_out_frames.0),
                     self.length,
                 ));
+            }
+            // More letters take longer to arrive and to leave.
+            match title.text_at_rest(TimeCode(self.length), self.resolution) {
+                Some(rest) => {
+                    spans.push(self.span(0, *rest.start()));
+                    spans.push(self.span(rest.end() + 1, self.length));
+                }
+                None => spans.push(self.span(0, self.length)),
             }
         }
         for curve in curves(self.clip) {
@@ -373,15 +394,7 @@ impl<'a> Layer<'a> {
 
     /// Add the frames where a title is missing, switched off or without some of
     /// its words. A title that is never switched on does not count.
-    fn add_incomplete_title(
-        &self,
-        duration: i64,
-        change: Option<&Field>,
-        spans: &mut Vec<Range<i64>>,
-    ) {
-        let ClipContent::Title(title) = &self.clip.content else {
-            return;
-        };
+    fn add_incomplete_title(&self, duration: i64, title: &Title, spans: &mut Vec<Range<i64>>) {
         let switch = self.clip.enabled_curve.as_deref();
         let last = TimeCode(self.length - 1);
         let ever_on = self.clip.is_enabled_at(TimeCode::ZERO)
@@ -395,18 +408,6 @@ impl<'a> Layer<'a> {
         if !ever_on {
             return;
         }
-        // A pause that showed the full original name may show only the
-        // first word of its replacement. Use the same refit as the edit.
-        let mut edited;
-        let title = if let Some(Field::Text { value, .. }) = change
-            && *value != title.text
-        {
-            edited = title.clone();
-            edited.set_text(value.clone());
-            &edited
-        } else {
-            title
-        };
         spans.extend([0..self.start, self.end()..duration]);
         let words = i64::try_from(title.word_count()).unwrap_or(i64::MAX);
         let reveal = title.words_revealed_curve.as_deref();
@@ -422,6 +423,21 @@ impl<'a> Layer<'a> {
                     .map(|piece| self.span(piece.from, piece.to)),
             );
         }
+    }
+}
+
+/// The title of a layer with the copy's words in place. A pause that showed the
+/// full original name may show only the first word of its replacement, so this
+/// uses the same refit as the edit.
+fn titled<'a>(clip: &'a Clip, change: Option<&Field>) -> Option<Cow<'a, Title>> {
+    let title = clip.content.title()?;
+    match change {
+        Some(Field::Text { value, .. }) if value.as_str() != title.text.as_ref() => {
+            let mut edited = title.clone();
+            edited.set_text(value.clone());
+            Some(Cow::Owned(edited))
+        }
+        _ => Some(Cow::Borrowed(title)),
     }
 }
 
@@ -467,22 +483,25 @@ fn pieces(curve: &AutomationCurve) -> impl Iterator<Item = Piece> {
 
 /// Every curve that a copied layer keeps, on or off.
 fn curves(clip: &Clip) -> impl Iterator<Item = &AutomationCurve> {
-    let words = match &clip.content {
-        ClipContent::Title(title) => title.words_revealed_curve.as_deref(),
-        _ => None,
-    };
+    let title = clip.content.title();
+    let words = title.and_then(|title| title.words_revealed_curve.as_deref());
+    let spacing = title.and_then(|title| title.lettering.as_ref()?.spacing_curve.as_ref());
     clip.effects
         .iter()
         .flat_map(|effect| effect.keyframes.values().chain(&effect.enabled_curve))
         .chain(clip.enabled_curve.as_deref())
         .chain(words)
+        .chain(spacing)
 }
 
 /// The same curves as [`curves`], to change.
 fn curves_mut(clip: &mut Clip) -> impl Iterator<Item = &mut AutomationCurve> {
-    let words = match &mut clip.content {
-        ClipContent::Title(title) => title.words_revealed_curve.as_deref_mut(),
-        _ => None,
+    let (words, spacing) = match &mut clip.content {
+        ClipContent::Title(title) => (
+            title.words_revealed_curve.as_deref_mut(),
+            (title.lettering.as_mut()).and_then(|lettering| lettering.spacing_curve.as_mut()),
+        ),
+        _ => (None, None),
     };
     clip.effects
         .iter_mut()
@@ -494,4 +513,5 @@ fn curves_mut(clip: &mut Clip) -> impl Iterator<Item = &mut AutomationCurve> {
         })
         .chain(clip.enabled_curve.as_deref_mut())
         .chain(words)
+        .chain(spacing)
 }

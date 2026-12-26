@@ -174,7 +174,7 @@ fn contents() -> impl Strategy<Value = (ClipContent, AssetId, i64)> {
         Just((ClipContent::Media, AssetId(2), 1_000)),
         ".{0,12}".prop_map(|text| {
             let title = Title {
-                text: format!("Hi {text}"),
+                text: format!("Hi {text}").into_boxed_str(),
                 fade_in_frames: TimeCode(4),
                 words_revealed_curve: Some(Box::new(keys(&[(0, 0), (20, 2)]))),
                 ..Title::default()
@@ -224,7 +224,7 @@ prop_compose! {
             clip.enabled_curve = Some(Box::new(keys(&[(0, 1), (9, 0), (12, 1)])));
         }
         clip.transition_in = entrance.map(|frames| Transition {
-            name: "crossfade".to_owned(),
+            name: "crossfade".into(),
             duration: TimeCode(frames),
         });
         if let Some((from, to)) = opacity {
@@ -458,7 +458,7 @@ fn two_links_are_never_joined_when_the_ids_run_out() {
 fn a_transition_between_two_pasted_neighbours_is_kept() {
     let mut second = solid(2, 20, 20);
     second.transition_in = Some(Transition {
-        name: "wipe_left".to_owned(),
+        name: "wipe_left".into(),
         duration: TimeCode(8),
     });
     let mut document = project(

@@ -456,11 +456,7 @@ fn key_lane_diamonds(clip: &Clip, duration: TimeCode) -> Vec<i64> {
                 .chain(effect.enabled_curve.iter())
                 .flat_map(|curve| curve.keyframes.iter().map(|key| key.at.0))
         })
-        .chain(
-            title_reveal_curve(clip)
-                .into_iter()
-                .flat_map(|curve| curve.keyframes.iter().map(|key| key.at.0)),
-        )
+        .chain(title_curves(clip).flat_map(|curve| curve.keyframes.iter().map(|key| key.at.0)))
         .filter(|frame| *frame >= 0 && *frame < duration.0)
         .collect();
     frames.sort_unstable();
@@ -468,12 +464,17 @@ fn key_lane_diamonds(clip: &Clip, duration: TimeCode) -> Vec<i64> {
     frames
 }
 
-/// The keys that reveal a title's words, if the clip has any.
-fn title_reveal_curve(clip: &Clip) -> Option<&AutomationCurve> {
-    match &clip.content {
-        ClipContent::Title(title) => title.words_revealed_curve.as_deref(),
-        _ => None,
-    }
+/// The keys of a title's words and letter spacing, if the clip has any.
+fn title_curves(clip: &Clip) -> impl Iterator<Item = &AutomationCurve> {
+    clip.content.title().into_iter().flat_map(|title| {
+        let spacing = title.lettering.as_ref();
+        let spacing = spacing.and_then(|lettering| lettering.spacing_curve.as_ref());
+        title
+            .words_revealed_curve
+            .as_deref()
+            .into_iter()
+            .chain(spacing)
+    })
 }
 
 /// MO1 R23: the lane strip — below the 19 px label strip, clear of the
@@ -981,9 +982,9 @@ pub(crate) enum KeyLaneDelete {
         clip: ClipId,
         frame: TimeCode,
         removes: Vec<(EffectId, String)>,
-        /// The word keys a title keeps, when it had one at the frame. Empty
-        /// clears the curve, so the whole title shows.
-        title_keys: Option<Vec<Keyframe>>,
+        /// The edits that take the frame's keys out of a title's own curves.
+        /// Without keys a curve is cleared, so the whole title shows.
+        title_writes: Vec<Operation>,
     },
 }
 
@@ -1018,19 +1019,17 @@ pub(crate) fn key_lane_delete_action(
             removes.push((effect.id, "enabled".to_owned()));
         }
     }
-    let title_keys = title_reveal_curve(clip).and_then(|curve| {
-        let mut keys = curve.keyframes.clone();
-        keys.retain(|key| key.at != hover.frame);
-        (keys.len() != curve.keyframes.len()).then_some(keys)
+    let title_writes = clip.content.title().map_or_else(Vec::new, |title| {
+        crate::title_moves_ui::without_keys_at(clip.id, title, hover.frame)
     });
-    if removes.is_empty() && title_keys.is_none() {
+    if removes.is_empty() && title_writes.is_empty() {
         return KeyLaneDelete::Clip;
     }
     KeyLaneDelete::RemoveKeys {
         clip: hover.clip,
         frame: hover.frame,
         removes,
-        title_keys,
+        title_writes,
     }
 }
 
@@ -1045,7 +1044,7 @@ pub(crate) fn key_lane_delete_operations(action: &KeyLaneDelete) -> Vec<Operatio
             clip,
             frame,
             removes,
-            title_keys,
+            title_writes,
         } => removes
             .iter()
             .map(|(effect, name)| Operation::RemoveEffectKeyframe {
@@ -1054,17 +1053,7 @@ pub(crate) fn key_lane_delete_operations(action: &KeyLaneDelete) -> Vec<Operatio
                 name: name.clone(),
                 at: *frame,
             })
-            .chain(
-                title_keys
-                    .iter()
-                    .map(|keys| Operation::SetTitleRevealCurve {
-                        clip: *clip,
-                        curve: (!keys.is_empty()).then(|| AutomationCurve {
-                            motion: None,
-                            keyframes: keys.clone(),
-                        }),
-                    }),
-            )
+            .chain(title_writes.iter().cloned())
             .collect(),
     }
 }
@@ -1240,6 +1229,12 @@ impl KinewrightApp {
                     ui.close();
                 }
             }
+            let item = ui.button("New controller");
+            crate::mixer_ui::record_strip_rect("New controller", item.rect);
+            if item.clicked() {
+                self.add_controller();
+                ui.close();
+            }
         });
         crate::mixer_ui::record_strip_rect("timeline_add_layer", menu.response.rect);
     }
@@ -1318,8 +1313,13 @@ impl KinewrightApp {
             return;
         };
         let session = self.focused();
-        match crate::selection::delete_operations(session.view(), &session.selection(), ripple) {
-            Ok(operations) => self.send_operations(operations),
+        match crate::selection::delete_operations(
+            session.view(),
+            &session.selection(),
+            ripple,
+            session.position,
+        ) {
+            Ok(operations) => self.send_planned_operations(operations),
             Err(error) => {
                 self.note_label(
                     LabelIncident::Operations,
@@ -1476,6 +1476,7 @@ impl KinewrightApp {
                     self.freeze_frame_at_playhead();
                 }
                 self.generated_layer_menu(ui);
+                self.shape_menu(ui);
                 let ripple = ui
                     .add(
                         egui::Button::new("Ripple")
@@ -1752,6 +1753,7 @@ impl KinewrightApp {
                     // While a drag is held, every lane shows what releasing it
                     // would produce.
                     let document = Arc::clone(&drag.shown);
+                    let placed = crate::parent_ui::PlacedClips::on(document.timeline());
                     for (lane_index, track_index) in lanes.iter().copied().enumerate() {
                         let Some(track) = document.tracks.get(track_index) else {
                             continue;
@@ -2320,6 +2322,9 @@ impl KinewrightApp {
                                         ui.close();
                                     }
                                 }
+                                if track.kind == TrackKind::Video {
+                                    self.transparent_export_menu_item(ui, Some(clip.id));
+                                }
                                 ui.separator();
                                 self.clipboard_menu(ui);
                                 ui.separator();
@@ -2394,10 +2399,15 @@ impl KinewrightApp {
                                         .map(|transition| transition.duration),
                                     pixels_per_frame,
                                 ),
-                                (ClipContent::Adjustment | ClipContent::Solid(_), _) => {
+                                (
+                                    ClipContent::Adjustment
+                                    | ClipContent::Solid(_)
+                                    | ClipContent::Shape(_),
+                                    _,
+                                ) => {
                                     paint_generated_clip(
                                         &painter,
-                                        &clip.content,
+                                        clip,
                                         draw_rect,
                                         body.hovered() || left.hovered() || right.hovered(),
                                         selected,
@@ -2447,6 +2457,7 @@ impl KinewrightApp {
                             crate::track_matte_ui::paint_clip_badge(
                                 &painter, &document, clip, draw_rect,
                             );
+                            crate::parent_ui::paint_clip_badge(&painter, &placed, clip, draw_rect);
                             if let Some(band) = envelope_kind
                                 .filter(|_| envelope_shown)
                                 .and_then(|kind| envelope_band_rect(draw_rect, kind))
@@ -3194,7 +3205,7 @@ fn add_track_items(ui: &mut egui::Ui, document: &Document) -> Option<Vec<Operati
     chosen
 }
 
-const fn empty_track(id: TrackId, kind: TrackKind) -> kinewright_core::Track {
+pub(crate) const fn empty_track(id: TrackId, kind: TrackKind) -> kinewright_core::Track {
     kinewright_core::Track {
         id,
         kind,
@@ -3650,19 +3661,23 @@ fn paint_title_clip(
     paint_clip_chrome(painter, rect, hovered, selected, dragging);
 }
 
-/// MO2 R26: an adjustment (labelled wash) or a solid (its own colour).
+/// MO2 R26: an adjustment or a shape (labelled wash) or a solid (its own colour).
 fn paint_generated_clip(
     painter: &egui::Painter,
-    content: &ClipContent,
+    clip: &Clip,
     rect: egui::Rect,
     hovered: bool,
     selected: bool,
     dragging: bool,
 ) {
-    let (fill, label) = match content {
+    let raised = [color::SURFACE_RAISED, color::SURFACE_ACTIVE][usize::from(dragging || hovered)];
+    let (fill, label) = match &clip.content {
+        ClipContent::Solid(_) if crate::parent_ui::is_controller(clip) => {
+            (color::SURFACE_RAISED, "Controller")
+        }
         ClipContent::Solid(color) => (egui::Color32::from_rgb(color.r, color.g, color.b), "Solid"),
-        _ if dragging || hovered => (color::SURFACE_ACTIVE, "Adjustment"),
-        _ => (color::SURFACE_RAISED, "Adjustment"),
+        ClipContent::Shape(kind) => (raised, kind.label()),
+        _ => (raised, "Adjustment"),
     };
     painter.rect_filled(rect, radius::SM, fill);
     let text_color = if fill.intensity() > 0.5 {
@@ -5473,6 +5488,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
             time_remap: None,
         };
         Document {
@@ -5733,11 +5749,11 @@ mod tests {
     fn linked_transition_operations_replace_each_member_in_one_batch() {
         let mut document = linked_fixture();
         document.tracks[0].clips[0].transition_in = Some(Transition {
-            name: "crossfade".to_owned(),
+            name: "crossfade".into(),
             duration: TimeCode(6),
         });
         let replacement = Transition {
-            name: "fade_from_white".to_owned(),
+            name: "fade_from_white".into(),
             duration: TimeCode(12),
         };
 
@@ -5807,6 +5823,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                     time_remap: None,
                 },
                 Clip {
@@ -5828,6 +5845,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                     time_remap: None,
                 },
             ],
@@ -6643,7 +6661,7 @@ mod tests {
     fn title_word_keys_show_on_the_lane_and_delete() {
         let mut document = linked_fixture();
         document.tracks[0].clips[0].content = ClipContent::Title(Title {
-            text: "One two".to_owned(),
+            text: "One two".into(),
             words_revealed_curve: Some(Box::new(AutomationCurve {
                 motion: None,
                 keyframes: vec![lane_key(-5, 0), lane_key(3, 0), lane_key(15, 2)],
@@ -6716,12 +6734,13 @@ mod tests {
             clip: target,
             frame,
             removes,
-            title_keys: None,
+            title_writes,
         } = hovered
         else {
             panic!("a hovered diamond is removed, not the clip: {hovered:?}");
         };
         assert_eq!((target, frame), (clip, TimeCode(15)));
+        assert!(title_writes.is_empty());
         assert_eq!(
             removes,
             [
@@ -7661,6 +7680,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
             time_remap: None,
         };
         let second =
@@ -7994,6 +8014,7 @@ mod tests {
                         audio_gain_curve: None,
                         blend_mode: kinewright_core::BlendMode::Normal,
                         track_matte: None,
+                        parent: None,
                         time_remap: None,
                     }],
                 },
@@ -8539,6 +8560,7 @@ pub(crate) mod mo2_tests {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
             time_remap: None,
         }
     }
@@ -8779,7 +8801,7 @@ pub(crate) mod mo2_tests {
             let mut document = layered((30, 1), &[(V, &[(1, 0, 60), (2, 60, 120)])]);
             document.duration = TimeCode(120);
             document.tracks[0].clips[1].transition_in = Some(Transition {
-                name: name.to_owned(),
+                name: name.into(),
                 duration: TimeCode(30),
             });
             let (mut app, _engine) = in1_harness(document);
@@ -8950,7 +8972,7 @@ pub(crate) mod mo2_tests {
             let output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200.0, 40.0));
                 let transition = Transition {
-                    name: name.to_owned(),
+                    name: name.into(),
                     duration: TimeCode(duration),
                 };
                 paint_transition_glyph(ui.painter(), rect, &transition, 4.0);

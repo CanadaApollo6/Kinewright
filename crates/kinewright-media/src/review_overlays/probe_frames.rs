@@ -1,6 +1,8 @@
 //! Which frames of a cue show the most of an overlay.
 use std::ops::Range;
 
+use super::Shown;
+
 /// How far apart two scores must be to differ.
 const TIE: f32 = 1e-4;
 
@@ -8,64 +10,70 @@ const TIE: f32 = 1e-4;
 /// and after the cue. `score` tells how much of the overlay a frame shows, from
 /// 0 to 1, and may be costly.
 ///
-/// The choice is that of [`Choice::see`] over every frame in order, though
-/// most frames are not looked at. A score is never over 1, so once the first
-/// choice is within a tie of 1 nothing can replace it. In the same way a frame
-/// within a tie of 1 always becomes the last choice, whatever came before it,
-/// so the frames before the last such one do not matter.
+/// On a tie, prefer a frame with the letters at rest. The moving edge
+/// has a separate probe. A settled frame within a tie of 1 cannot lose
+/// to a later candidate for first place or an earlier one for last place.
 pub(super) fn most_visible<E>(
     frames: Range<u64>,
-    mut score: impl FnMut(u64) -> Result<f32, E>,
+    mut shown: impl FnMut(u64) -> Result<Shown, E>,
 ) -> Result<(u64, u64), E> {
     let mut first = Choice::none(frames.start);
     let mut seen = Vec::new();
     for frame in frames.clone() {
-        let score = score(frame)?;
-        seen.push((frame, score));
-        first.see_first(frame, score);
-        if first.score + TIE >= 1.0 {
+        let view = shown(frame)?;
+        seen.push((frame, view));
+        first.see_first(frame, view);
+        if !first.shown.moving && first.shown.score + TIE >= 1.0 {
             break;
         }
     }
     let mut tail = Vec::new();
     let unseen = frames.start.saturating_add(seen.len() as u64)..frames.end;
     for frame in unseen.rev() {
-        let score = score(frame)?;
-        tail.push((frame, score));
-        if score >= 1.0 - TIE {
+        let view = shown(frame)?;
+        tail.push((frame, view));
+        if !view.moving && view.score >= 1.0 - TIE {
             // Nothing before this frame can change what comes after it.
             seen.clear();
             break;
         }
     }
     let mut last = Choice::none(frames.end.saturating_sub(1));
-    for (frame, score) in seen.into_iter().chain(tail.into_iter().rev()) {
-        last.see_last(frame, score);
+    for (frame, view) in seen.into_iter().chain(tail.into_iter().rev()) {
+        last.see_last(frame, view);
     }
     Ok((first.frame, last.frame))
 }
 
 struct Choice {
     frame: u64,
-    score: f32,
+    shown: Shown,
 }
 
 impl Choice {
     const fn none(frame: u64) -> Self {
-        Self { frame, score: -1.0 }
-    }
-
-    /// Keep the earlier frame of a tie.
-    fn see_first(&mut self, frame: u64, score: f32) {
-        if score > self.score + TIE {
-            *self = Self { frame, score };
+        Self {
+            frame,
+            shown: Shown {
+                score: -1.0,
+                moving: false,
+            },
         }
     }
 
-    /// Keep the later frame of a tie.
-    fn see_last(&mut self, frame: u64, score: f32) {
-        if score >= self.score - TIE {
-            *self = Self { frame, score };
+    fn see_first(&mut self, frame: u64, shown: Shown) {
+        if shown.score > self.shown.score + TIE
+            || (self.shown.moving && !shown.moving && shown.score >= self.shown.score - TIE)
+        {
+            *self = Self { frame, shown };
+        }
+    }
+
+    fn see_last(&mut self, frame: u64, shown: Shown) {
+        if shown.score > self.shown.score + TIE
+            || (shown.score >= self.shown.score - TIE && (self.shown.moving || !shown.moving))
+        {
+            *self = Self { frame, shown };
         }
     }
 }
@@ -94,7 +102,10 @@ mod tests {
         let mut looked_at = std::collections::BTreeSet::new();
         let found = most_visible(start..start + scores.len() as u64, |frame| {
             assert!(looked_at.insert(frame), "frame {frame} is looked at once");
-            Ok::<_, ()>(scores[usize::try_from(frame - start).unwrap()])
+            Ok::<_, ()>(Shown {
+                score: scores[usize::try_from(frame - start).unwrap()],
+                moving: false,
+            })
         })
         .unwrap();
         (found, looked_at.len())
