@@ -260,7 +260,11 @@ fn cc8_s4_hdr_to_both_sdr_depths_and_refuse_wrong_staged_file() {
             [64, 512, 512]
         };
         assert_eq!(codes[0], black);
-        assert!(codes[1][0] > codes[0][0] && codes[1][0] < codes[2][0]);
+        // HLG 0.75 gives 203.152 nits. CC8 §6 maps that to 88.259 nits.
+        // Inverse BT.1886 gives 0.949291, or 223.895 and 895.579 in legal
+        // range. Allow one code for conversion and one for lossy encoding.
+        let midtone = if scale == 1 { 224 } else { 896 };
+        assert!(codes[1][0].abs_diff(midtone) <= 2, "{depth:?} {codes:?}");
         assert!(codes[2][0].abs_diff(235 * scale) <= 1);
         let hlg = settings(&doc, DeliveryEncodeDepth::Ten, true);
         let err = output::check_staged(fs::File::open(&out).unwrap(), &hlg).unwrap_err();
@@ -467,4 +471,57 @@ fn cc8_s4_programme_uses_display_rgb_and_the_full_active_area() {
     assert!((light.max_cll_nits - 400.).abs() < 0.5);
     assert!((light.max_fall_nits - 203.).abs() < 0.5);
     assert!((light.max_frame_mean_luminance_nits - 67.8).abs() < 0.5);
+}
+
+#[test]
+fn cc8_s4_matte_hides_untagged_picture_until_first_exposure() {
+    use kinewright_core::{ClipId, TrackId, TrackMatte};
+
+    let dir = TempDirectory::new("cc8-s4-matte");
+    let mut doc = document(&dir, "arib-std-b67", &[[721, 512, 512]; 3]);
+    let job = settings(&doc, DeliveryEncodeDepth::Ten, true);
+    let mut overlay = doc.tracks[0].clone();
+    overlay.id = TrackId(2);
+    let mut untagged = doc.media_pool[0].clone();
+    untagged.id = AssetId(2);
+    untagged.color_description = ColorDescription::unknown();
+    overlay.clips[0].asset = untagged.id;
+    overlay.clips[0].id = ClipId(2);
+    overlay.clips[0].picture_only = true;
+    overlay.clips[0].track_matte = Some(TrackMatte {
+        track: TrackId(3),
+        channel: kinewright_core::MatteChannel::Alpha,
+        invert: false,
+    });
+    let mut source = doc.tracks[0].clone();
+    source.id = TrackId(3);
+    source.clips[0].id = ClipId(3);
+    source.clips[0].timeline_start = TimeCode(2);
+    source.clips[0].source_range.end = TimeCode(1);
+    source.clips[0].enabled = false;
+    doc.tracks.extend([overlay, source]);
+    doc.media_pool.push(untagged);
+    doc.validate().unwrap();
+    let layers = crate::timeline::visual_layers_at(&doc, TimeCode(2)).unwrap();
+    assert_eq!(layers.len(), 1);
+    assert_eq!(layers[0].clip(), ClipId(1));
+
+    let out = dir.path("delivery.mp4");
+    write(&doc, &out, &job).unwrap();
+    for [y, _, _] in verify(&doc, &out, &job) {
+        assert!(y.abs_diff(721) <= 2);
+    }
+    let original = fs::read(&out).unwrap();
+    doc.tracks[2].clips[0].enabled = true;
+    let layers = crate::timeline::visual_layers_at(&doc, TimeCode(2)).unwrap();
+    assert_eq!(layers.len(), 2);
+    assert_eq!(layers[1].clip(), ClipId(2));
+    Output::preflight(&doc, &ExportChecks::legacy(&job), TimeCode(0)..TimeCode(2)).unwrap();
+    let err = write(&doc, &out, &job).unwrap_err();
+    assert!(
+        matches!(err, MediaError::SourceColorForAsset(ref refusal) if refusal.asset == AssetId(2)),
+        "{err}"
+    );
+    assert!(original == fs::read(&out).unwrap());
+    assert!(!temporary_output(&out).exists());
 }
