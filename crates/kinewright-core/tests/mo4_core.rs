@@ -2564,6 +2564,7 @@ fn a_frozen_tail_cannot_borrow_stationary_frames_after_a_parent_handover() {
     check_stationary_claim(FrozenEdit::RemoveLeftParent);
 }
 
+#[derive(Clone, Copy)]
 enum FrozenEdit {
     TrimFirst,
     SplitMovedTail,
