@@ -1,3 +1,5 @@
+mod compatibility;
+
 use std::cell::Cell;
 
 use super::*;
