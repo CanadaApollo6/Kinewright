@@ -2352,25 +2352,27 @@ impl KinewrightApp {
                             let selected = lit.contains(&clip.id);
                             let dragging = drag.holds_clip(clip.id);
                             match (&clip.content, asset) {
-                                (ClipContent::Media, Some(asset)) => paint_clip(
-                                    &painter,
-                                    ui.clip_rect(),
-                                    &mut self.visual_cache,
-                                    analysis.as_ref(),
-                                    asset,
-                                    band_kind(clip, asset),
-                                    speed_ramps::Shown::of(clip),
-                                    draw_rect,
-                                    body.hovered() || left.hovered() || right.hovered(),
-                                    selected,
-                                    dragging,
-                                    clip.transition_in
-                                        .as_ref()
-                                        .map(|transition| transition.duration),
-                                    pixels_per_frame,
-                                    duration,
-                                    document.fps,
-                                ),
+                                (ClipContent::Media | ClipContent::SampleAudio(_), Some(asset)) => {
+                                    paint_clip(
+                                        &painter,
+                                        ui.clip_rect(),
+                                        &mut self.visual_cache,
+                                        analysis.as_ref(),
+                                        asset,
+                                        band_kind(clip, asset),
+                                        speed_ramps::Shown::of(clip),
+                                        draw_rect,
+                                        body.hovered() || left.hovered() || right.hovered(),
+                                        selected,
+                                        dragging,
+                                        clip.transition_in
+                                            .as_ref()
+                                            .map(|transition| transition.duration),
+                                        pixels_per_frame,
+                                        duration,
+                                        document.fps,
+                                    );
+                                }
                                 (ClipContent::Title(title), _) => paint_title_clip(
                                     &painter,
                                     title,
@@ -2433,7 +2435,12 @@ impl KinewrightApp {
                                         pixels_per_frame,
                                     );
                                 }
-                                (ClipContent::Media | ClipContent::Freeze(_), None) => {}
+                                (
+                                    ClipContent::Media
+                                    | ClipContent::SampleAudio(_)
+                                    | ClipContent::Freeze(_),
+                                    None,
+                                ) => {}
                             }
                             if let Some(transition) = &clip.transition_in {
                                 paint_transition_glyph(

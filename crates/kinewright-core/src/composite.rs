@@ -18,8 +18,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::operation::{TitleEnds, clear_track_range, validate_clip_selection};
 use crate::{
-    AudioMix, Clip, ClipContent, ClipId, Document, LinkId, Marker, OpError, PanLaw, Rational,
-    TimeCode, Track, TrackId, TrackKind, TrackMix, model::CompositeId, rebase_clip_curve,
+    AUDIO_EDIT_RATE, AudioMix, Clip, ClipContent, ClipId, Document, LinkId, Marker, OpError,
+    PanLaw, Rational, TimeCode, Track, TrackId, TrackKind, TrackMix, frame_to_samples,
+    model::CompositeId, rebase_clip_curve,
 };
 use crate::{parenting, track_matte};
 
@@ -374,7 +375,7 @@ impl Document {
     /// not there for the picture alone. A speed change still mutes it.
     #[must_use]
     pub fn clip_plays_media(&self, clip: &Clip) -> bool {
-        clip.content.is_media()
+        (clip.content.is_media() || clip.sample_audio().is_some())
             && !clip.picture_only
             && self
                 .asset(clip.asset)
@@ -567,6 +568,10 @@ impl Document {
     /// already a span of project frames.
     pub(crate) fn clip_source(&self, clip: &Clip) -> Result<Option<ClipSource>, OpError> {
         match clip.content {
+            ClipContent::SampleAudio(_) => Err(crate::sample_audio::invalid(
+                clip.id,
+                "edit this recording in samples",
+            )),
             ClipContent::Media => {
                 let asset = self
                     .asset(clip.asset)
@@ -892,9 +897,34 @@ fn track_index(doc: &Document, id: TrackId) -> Result<usize, OpError> {
 
 fn insert_clip(track: &mut Track, clip: Clip) {
     track.clips.push(clip);
-    track
-        .clips
-        .sort_by_key(|clip| (clip.timeline_start, clip.id));
+    track.clips.sort_by_key(Clip::placement_key);
+}
+
+impl Clip {
+    /// Move a selection between frame origins on the same clock. Subtract
+    /// absolute sample boundaries before adding the destination boundary.
+    pub(crate) fn rebase_placement(
+        &mut self,
+        from: TimeCode,
+        to: TimeCode,
+        fps: Rational,
+    ) -> Result<(), OpError> {
+        self.timeline_start = if let ClipContent::SampleAudio(audio) = &mut self.content {
+            let sample = |frame| frame_to_samples(frame, AUDIO_EDIT_RATE, fps);
+            audio.at = audio
+                .at
+                .checked_sub(sample(from))
+                .and_then(|offset| sample(to).checked_add(offset))
+                .ok_or(OpError::TimeOverflow)?;
+            audio.frames(fps)?.start
+        } else {
+            self.timeline_start
+                .checked_sub(from)
+                .and_then(|offset| to.checked_add(offset))
+                .ok_or(OpError::TimeOverflow)?
+        };
+        Ok(())
+    }
 }
 
 fn new_track(id: TrackId, kind: TrackKind, name: Option<String>) -> Track {
@@ -1023,15 +1053,8 @@ pub(crate) fn make_composite(
     parenting::check_going(doc, &selected)?;
 
     unlink_split_groups(doc, &selected);
-    let moved = move_clips_inside(doc, &selected, start)?;
-    let shot = doc.composites.last_mut().expect("the shot added above");
-    shot.duration = end.checked_sub(start).ok_or(OpError::TimeOverflow)?;
-    let inner = moved
-        .iter()
-        .map(|track| (track.outer, track.inner))
-        .collect();
-    let inside = shot.tracks.iter_mut().flat_map(|track| &mut track.clips);
-    track_matte::rename(inside, &inner);
+    let origin = shot_origin(doc, &selected, start)?;
+    let moved = move_clips_inside(doc, &selected, &(origin..end))?;
 
     let routed: Vec<_> = (moved.iter())
         .filter(|track| heard.contains(&track.outer))
@@ -1094,13 +1117,13 @@ pub(crate) fn make_composite(
                 kind.is_some_and(|kind| of_kind(kind).next().is_some())
             })
             .collect();
-        move_mix_inside(doc, &routed, &playing, &span)?;
+        move_mix_inside(doc, &routed, &playing, &span, origin)?;
     }
     let link = (shown_on.len() > 1)
         .then(|| doc.next_link_id())
         .transpose()?;
     for track in shown_on {
-        show(doc, track, id, &span, link)?;
+        show(doc, track, id, &span, origin, link)?;
     }
     Ok(())
 }
@@ -1108,7 +1131,7 @@ pub(crate) fn make_composite(
 /// Whether a clip can be heard at all.
 fn has_sound(doc: &Document, clip: &Clip) -> bool {
     match clip.content {
-        ClipContent::Media => doc.clip_plays_media(clip),
+        ClipContent::Media | ClipContent::SampleAudio(_) => doc.clip_plays_media(clip),
         ClipContent::Composite(_) => true,
         _ => false,
     }
@@ -1181,11 +1204,69 @@ struct MovedTrack {
     inner: TrackId,
 }
 
+/// Rebase a recording directly when it fits. A nested shot also has
+/// internal frame boundaries, so preserve their 48 kHz phase together.
+fn shot_origin(
+    doc: &Document,
+    selected: &BTreeSet<ClipId>,
+    start: TimeCode,
+) -> Result<TimeCode, OpError> {
+    if !doc.fps.is_valid() {
+        return Err(OpError::TimeOverflow);
+    }
+    let frames = u64::from(doc.fps.numerator());
+    let samples = u64::from(doc.fps.denominator()) * u64::from(AUDIO_EDIT_RATE);
+    let period = i64::try_from(frames / crate::audible::gcd(frames, samples))
+        .map_err(|_| OpError::TimeOverflow)?;
+    let aligned = TimeCode(start.0 - start.0 % period);
+    if aligned == start {
+        return Ok(start);
+    }
+    let sample = |frame| frame_to_samples(frame, AUDIO_EDIT_RATE, doc.fps);
+    let first = sample(start);
+    let mut seen = BTreeSet::new();
+    for clip in doc.tracks.iter().flat_map(|track| &track.clips) {
+        if !selected.contains(&clip.id) {
+            continue;
+        }
+        if let Some(audio) = clip.sample_audio() {
+            let end = audio.frames(doc.fps)?.end;
+            let local_end = end.checked_sub(start).ok_or(OpError::TimeOverflow)?;
+            if audio.project()?.end > first.saturating_add(sample(local_end)) {
+                return Ok(aligned);
+            }
+        } else if let ClipContent::Composite(id) = clip.content
+            && contains_sample_audio(doc, id, &mut seen)
+        {
+            return Ok(aligned);
+        }
+    }
+    Ok(start)
+}
+
+fn contains_sample_audio(
+    doc: &Document,
+    id: CompositeId,
+    seen: &mut BTreeSet<CompositeId>,
+) -> bool {
+    seen.insert(id)
+        && doc.composite_timeline(id).is_some_and(|shot| {
+            shot.tracks
+                .iter()
+                .flat_map(|track| &track.clips)
+                .any(|clip| match clip.content {
+                    ClipContent::SampleAudio(_) => true,
+                    ClipContent::Composite(child) => contains_sample_audio(doc, child, seen),
+                    _ => false,
+                })
+        })
+}
+
 /// Move the selected clips onto matching tracks of the last shot.
 fn move_clips_inside(
     doc: &mut Document,
     selected: &BTreeSet<ClipId>,
-    start: TimeCode,
+    span: &Range<TimeCode>,
 ) -> Result<Vec<MovedTrack>, OpError> {
     let mut moved = Vec::new();
     for index in 0..doc.tracks.len() {
@@ -1199,7 +1280,7 @@ fn move_clips_inside(
             continue;
         }
         for clip in &mut inside {
-            clip.timeline_start.0 -= start.0;
+            clip.rebase_placement(span.start, TimeCode::ZERO, doc.fps)?;
         }
         moved.push(MovedTrack {
             kind: track.kind,
@@ -1211,6 +1292,17 @@ fn move_clips_inside(
         let shot = doc.composites.last_mut().expect("the shot being made");
         shot.tracks.push(copy);
     }
+    let shot = doc.composites.last_mut().expect("the shot being made");
+    shot.duration = span
+        .end
+        .checked_sub(span.start)
+        .ok_or(OpError::TimeOverflow)?;
+    let inner = moved
+        .iter()
+        .map(|track| (track.outer, track.inner))
+        .collect();
+    let inside = shot.tracks.iter_mut().flat_map(|track| &mut track.clips);
+    track_matte::rename(inside, &inner);
     Ok(moved)
 }
 
@@ -1241,17 +1333,15 @@ fn show(
     track: TrackId,
     composite: CompositeId,
     span: &Range<TimeCode>,
+    origin: TimeCode,
     link: Option<LinkId>,
 ) -> Result<(), OpError> {
     let index = track_index(doc, track)?;
-    let duration = span
-        .end
-        .checked_sub(span.start)
-        .ok_or(OpError::TimeOverflow)?;
+    let local = |frame: TimeCode| frame.checked_sub(origin).ok_or(OpError::TimeOverflow);
     let mut clip = Clip::showing(
         doc.next_clip_id()?,
         ClipContent::Composite(composite),
-        TimeCode::ZERO..duration,
+        local(span.start)?..local(span.end)?,
         span.start,
     );
     clip.link = link;
@@ -1266,12 +1356,10 @@ fn move_mix_inside(
     routed: &[(MovedTrack, AudioRoute)],
     shown_on: &[TrackId],
     span: &Range<TimeCode>,
+    origin: TimeCode,
 ) -> Result<(), OpError> {
     let refuse = |reason| Err(OpError::CompositeNotMakeable { reason });
-    let duration = span
-        .end
-        .checked_sub(span.start)
-        .ok_or(OpError::TimeOverflow)?;
+    let duration = span.end.checked_sub(origin).ok_or(OpError::TimeOverflow)?;
     let every = |member: &dyn Fn(&AudioRoute) -> bool| routed.iter().all(|(_, r)| member(r));
     let any = |member: &dyn Fn(&AudioRoute) -> bool| routed.iter().any(|(_, r)| member(r));
 
@@ -1316,7 +1404,7 @@ fn move_mix_inside(
     let shot = doc.composites.last_mut().expect("the shot being made");
     for (moved, route) in routed {
         let mut mix = route.mix.clone();
-        shift_mix(&mut mix, span.start, duration);
+        shift_mix(&mut mix, origin, duration);
         store_mix(&mut shot.audio_mix, moved.inner, mix);
     }
     // Panned tracks need the project's law inside, so its centre level is
@@ -1352,14 +1440,14 @@ fn move_mix_inside(
             copy.effects.retain(|effect| effect.name != "audio_ducking");
         }
         if let Some(curve) = &mut copy.gain_curve {
-            *curve = rebase_clip_curve(curve, span.start, duration);
+            *curve = rebase_clip_curve(curve, origin, duration);
         }
         for curve in copy
             .effects
             .iter_mut()
             .flat_map(|effect| effect.keyframes.values_mut())
         {
-            *curve = rebase_clip_curve(curve, span.start, duration);
+            *curve = rebase_clip_curve(curve, origin, duration);
         }
         shot.audio_mix.buses.push(copy);
     }
@@ -1472,11 +1560,13 @@ pub(crate) fn break_composite(doc: &mut Document, clips: &[ClipId]) -> Result<()
                 let mut copy = clip.clone();
                 copy.id = doc.next_clip_id()?;
                 pairs.insert(clip.id, copy.id);
-                copy.timeline_start = clip
-                    .timeline_start
-                    .checked_sub(window.start)
-                    .and_then(|local| local.checked_add(at))
-                    .ok_or(OpError::TimeOverflow)?;
+                copy.rebase_placement(window.start, at, doc.fps)?;
+                if copy.sample_audio().is_some() && doc.clip_end(&copy)? > until {
+                    return Err(OpError::CompositeNotBreakable {
+                        clip: shown[0].1.id,
+                        reason: "the recording would extend past the end of the shot",
+                    });
+                }
                 if let Some(link) = clip.link {
                     let fresh = match links.get(&link) {
                         Some(fresh) => *fresh,

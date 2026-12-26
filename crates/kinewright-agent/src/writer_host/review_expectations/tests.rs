@@ -1961,3 +1961,101 @@ fn mo3_a_recording_used_only_in_a_shot_has_its_transcript_loaded() {
     assert_eq!(missing.uncovered_speech_segments.len(), 2);
     assert!(!missing.kept_words.is_determined());
 }
+
+#[test]
+fn sample_edits_review_evidence_keeps_neighboring_sources_separate() {
+    let mut audio = track(1, vec![]);
+    audio.kind = TrackKind::Audio;
+    let mut document = doc(vec![asset(1, MediaKind::Audio)], vec![audio]);
+    for (at, start) in [(3203, 199), (3204, 16)] {
+        kinewright_core::Operation::AddSampleAudio {
+            track: TrackId(1),
+            asset: AssetId(1),
+            at,
+            source: start..start + 1,
+            decoded_frames: 48000,
+        }
+        .apply(&mut document)
+        .unwrap();
+    }
+    let record = derive(&document, &manifest(&document), &[], &annotations()).unwrap();
+    let segments = &record.segments;
+    assert_eq!(segments.len(), 2);
+    let exact = |n: u64| ExactMicros::new(u128::from(n) * 1_000_000, 48_000).unwrap();
+    assert_eq!(segments[0].output, exact(3203)..exact(3204));
+    assert_eq!(segments[1].output, exact(3204)..exact(3205));
+    assert_eq!(segments[0].source, exact(199)..exact(200));
+    assert_eq!(segments[1].source, exact(16)..exact(17));
+}
+
+#[test]
+fn sample_edits_review_binds_converted_speech() {
+    check_converted_speech(kinewright_core::MAIN_TIMELINE);
+}
+
+#[test]
+fn sample_edits_review_binds_converted_speech_inside_a_shot() {
+    check_converted_speech(kinewright_core::CompositeId(1));
+}
+
+fn check_converted_speech(timeline: kinewright_core::CompositeId) {
+    use kinewright_core::{AudioEdit, MAIN_TIMELINE, Operation};
+
+    let exact = |n: u64| ExactMicros::new(u128::from(n) * 1_000_000, 48_000).unwrap();
+
+    let mut audio = track(1, vec![clip(1, 1, 5, 3, 18)]);
+    audio.kind = TrackKind::Audio;
+    let mut document = doc(vec![asset(1, MediaKind::Audio)], vec![audio]);
+
+    let (target, start) = if timeline == MAIN_TIMELINE {
+        (TrackId(1), 8_000)
+    } else {
+        Operation::MakeComposite {
+            composite: timeline,
+            name: "Speech".into(),
+            clips: vec![ClipId(1)],
+        }
+        .apply(&mut document)
+        .unwrap();
+        (document.composites[0].tracks[0].id, 0)
+    };
+    for edit in [
+        AudioEdit::Convert {
+            decoded_frames: 384_000,
+        },
+        AudioEdit::Trim {
+            source: 4_801..19_199,
+        },
+        AudioEdit::Move {
+            track: target,
+            at: start + 2,
+        },
+        AudioEdit::Split { at: start + 4_001 },
+    ] {
+        Operation::EditSampleAudio {
+            clip: ClipId(1),
+            edit,
+        }
+        .inside(timeline)
+        .apply(&mut document)
+        .unwrap();
+    }
+    let kept = loaded_speech(&document, |_, _, _| Ok(Some(stored_transcript(1, 800_000))));
+    assert_eq!(kept.transcripts.len(), 1);
+    assert!(kept.kept_words.is_determined());
+    assert!(kept.uncovered_speech_segments.is_empty());
+    assert_eq!(
+        kept.kept_words
+            .known()
+            .map(|word| (word.text.as_str(), word.output.clone(), word.clipped))
+            .collect::<Vec<_>>(),
+        [
+            ("hello", exact(8_002)..exact(12_001), true),
+            ("hello", exact(12_001)..exact(22_400), true),
+        ]
+    );
+    let refused = loaded_speech(&document, |_, _, _| Ok(Some(stored_transcript(2, 800_000))));
+    assert!(refused.transcripts.is_empty());
+    assert!(!refused.kept_words.is_determined());
+    assert_eq!(refused.uncovered_speech_segments.len(), 2);
+}

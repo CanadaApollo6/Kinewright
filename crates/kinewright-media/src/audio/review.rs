@@ -38,7 +38,7 @@ pub fn review_audio_spans(
 ) -> Result<Vec<ReviewAudioSpan>, MediaError> {
     ReviewMedia::validate_range(document, &range)?;
     let samples = frame_to_samples(range.start, REVIEW_AUDIO_RATE, document.fps)
-        ..frame_to_samples(range.end, REVIEW_AUDIO_RATE, document.fps);
+        ..document.timeline().audio_end(range.end, REVIEW_AUDIO_RATE);
     let mut spans = Vec::new();
     collect_spans(
         document.timeline(),
@@ -68,7 +68,9 @@ pub fn review_shot_audio_spans(
         .flat_map(|track| &track.clips)
         .any(|clip| clip.content.composite().is_some());
     if shows_shot {
-        let end = frame_to_samples(document.duration, REVIEW_AUDIO_RATE, document.fps);
+        let end = document
+            .timeline()
+            .audio_end(document.duration, REVIEW_AUDIO_RATE);
         collect_spans(
             document.timeline(),
             None,

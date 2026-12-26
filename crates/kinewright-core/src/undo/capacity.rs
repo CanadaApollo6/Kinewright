@@ -1,5 +1,4 @@
 //! Typed capacity bounds and the single candidate copy that preserves capacity.
-use crate::MotionTiming;
 use crate::undo::Error;
 use crate::{
     AssetId, AudioBus, AudioBusId, AudioMaster, AudioMix, AutomationCurve, BinId, BlendMode, Clip,
@@ -13,6 +12,7 @@ use crate::{
     SyncGroupMember, TemplateField, TemplateFields, TimeCode, TimeRemap, TimeRemapFractions, Title,
     Track, TrackId, TrackKind, TrackMix, Transition,
 };
+use crate::{AudioEdit, MotionTiming, SampleAudio, SampleEnvelope, SourceAudioSettings};
 use std::{collections::BTreeMap, mem::size_of, path::PathBuf};
 /// Source capacity and canonical wire replay capacity are both admitted.
 #[derive(Clone, Copy)]
@@ -65,6 +65,8 @@ impl Heap for $t {fn measured(&self, _layout: Allocation) ->Result<u64,Error>{co
 impl Preserve for $t {fn copied(&self, _layout: Allocation)->Self{inline_copy(self)}}
 )*};}
 inline!(
+    crate::SampleGain,
+    crate::SpectralCorrection,
     crate::ProtectedFrames,
     crate::ClipMove,
     bool,
@@ -594,9 +596,24 @@ impl Heap for ParamValue {
         }
     }
 }
+fields!(SampleAudio {
+    at,
+    source,
+    decoded_frames,
+    settings
+});
+fields!(SourceAudioSettings { envelope, repair });
+fields!(SampleEnvelope {
+    offset,
+    length,
+    fade_in,
+    fade_out,
+    gain
+});
 impl Heap for ClipContent {
     fn measured(&self, layout: Allocation) -> Result<u64, Error> {
         match self {
+            Self::SampleAudio(v) => v.measured(layout),
             Self::Title(v) => v.measured(layout),
             Self::Media
             | Self::Freeze(_)
@@ -628,6 +645,7 @@ impl Preserve for ClipContent {
     fn copied(&self, layout: Allocation) -> Self {
         match self {
             Self::Media => Self::Media,
+            Self::SampleAudio(v) => Self::SampleAudio(v.copied(layout)),
             Self::Adjustment => Self::Adjustment,
             Self::Title(v) => Self::Title(v.copied(layout)),
             Self::Freeze(v) => Self::Freeze(v.copied(layout)),
@@ -656,6 +674,29 @@ impl Heap for Operation {
     )]
     fn measured(&self, layout: Allocation) -> Result<u64, Error> {
         match self {
+            Self::AddSampleAudio {
+                track,
+                asset,
+                at,
+                source,
+                decoded_frames,
+            } => sum([
+                track.measured(layout),
+                asset.measured(layout),
+                at.measured(layout),
+                source.measured(layout),
+                decoded_frames.measured(layout),
+            ]),
+            Self::EditSampleAudio { clip: _, edit } => match edit {
+                AudioEdit::Shape { gain, .. } => gain.measured(layout),
+                AudioEdit::SpectralRepair { repair } => repair.measured(layout),
+                AudioEdit::Convert { .. }
+                | AudioEdit::Split { .. }
+                | AudioEdit::Join { .. }
+                | AudioEdit::Slip { .. }
+                | AudioEdit::Trim { .. }
+                | AudioEdit::Move { .. } => Ok(0),
+            },
             Self::SetMotionTrack { name, track } => {
                 sum([name.measured(layout), track.measured(layout)])
             }

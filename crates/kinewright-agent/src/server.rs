@@ -4162,16 +4162,22 @@ impl KinewrightMcp {
         document: &Document,
         asset_ids: &BTreeSet<AssetId>,
     ) -> Result<(), String> {
+        let check_cancel = || {
+            if AgentCancel::current().is_some_and(|cancel| cancel.is_cancelled()) {
+                return Err("Source check cancelled.".to_owned());
+            }
+            Ok(())
+        };
         for asset_id in asset_ids {
+            check_cancel()?;
             let Some(asset) = document.asset(*asset_id) else {
-                return Err(format!(
-                    "patched_three_point_edit references missing asset {asset_id}"
-                ));
+                return Err(format!("The edit references missing asset {asset_id}"));
             };
             let availability = self.analysis.media_availability(asset);
+            check_cancel()?;
             if availability.kind != MediaAvailabilityKind::OnlineVerified {
                 return Err(format!(
-                    "patched_three_point_edit requires asset {asset_id} to be online_verified at preparation and commit; current availability is {:?} ({})",
+                    "The edit requires asset {asset_id} to be online_verified. Current availability is {:?} ({})",
                     availability.kind,
                     availability
                         .reason
@@ -16950,6 +16956,8 @@ mod tests {
             "RelinkAsset",
             "SetMotionTrack",
             "PasteClips",
+            "AddSampleAudio",
+            "EditSampleAudio",
         ] {
             assert!(!offers(blocked), "{blocked} cannot be planned");
         }
@@ -18275,6 +18283,9 @@ mod tests {
     ///   estimated-source relink description move the registry only.
     /// - **Transparent export: +1 906 / +923 / +811.** One registry-only
     ///   action, `queue_transparent_export`. Served quad unchanged.
+    /// - Sample cue placement reduces the registry by 58 bytes. The two
+    ///   new fields and shorter descriptions save 28 schema bytes and
+    ///   30 tool description bytes. The served tools stay unchanged.
     #[test]
     fn served_surface_is_small_and_keeps_the_internal_registry_discoverable() {
         let registry = KinewrightMcp::capability_tools().unwrap();
@@ -18302,15 +18313,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (592_266, 5_660),
+            (592_208, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 396_464,
+            registry_metrics.input_schema_bytes, 396_436,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 165_156,
+            registry_metrics.description_bytes, 165_126,
             "registry={registry_metrics:?}"
         );
         assert_eq!(

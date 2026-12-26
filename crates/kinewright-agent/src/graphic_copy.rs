@@ -431,7 +431,7 @@ fn check_layer(clip: &Clip) -> Result<(), String> {
         | ClipContent::Solid(_)
         | ClipContent::Shape(_)
         | ClipContent::Adjustment => {}
-        ClipContent::Media | ClipContent::Freeze(_) => {
+        ClipContent::Media | ClipContent::SampleAudio(_) | ClipContent::Freeze(_) => {
             return Err(format!(
                 "Layer {} shows a media file. Only titles, solids, shapes and adjustment layers can be copied.",
                 clip.id
@@ -538,7 +538,10 @@ fn copy_layer(
             shape: *shape,
             effects: std::mem::take(&mut effects),
         }),
-        ClipContent::Media | ClipContent::Freeze(_) | ClipContent::Composite(_) => {
+        ClipContent::Media
+        | ClipContent::SampleAudio(_)
+        | ClipContent::Freeze(_)
+        | ClipContent::Composite(_) => {
             return check_layer(clip);
         }
     }

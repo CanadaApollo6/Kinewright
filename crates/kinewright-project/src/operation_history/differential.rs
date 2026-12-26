@@ -844,7 +844,12 @@ fn reference(
             let mut ordinal = 0;
             for operation in &command.operations {
                 let before = document.every_clip().map(|c| c.id).collect::<BTreeSet<_>>();
-                let parent = if let Operation::SplitClip { clip, .. } = operation.edit() {
+                let parent = if let Operation::SplitClip { clip, .. }
+                | Operation::EditSampleAudio {
+                    clip,
+                    edit: kinewright_core::AudioEdit::Split { .. },
+                } = operation.edit()
+                {
                     Some((*clip, lineage.current[clip].clone()))
                 } else {
                     None
@@ -1096,4 +1101,66 @@ fn generated_implicit_title_splits_preserve_every_folded_baseline() {
         streams, 36,
         "ALL_IMPLICIT_TITLE_DIFFERENTIAL_CLASSES_EXECUTED"
     );
+}
+
+#[test]
+fn sample_edits_survive_owner_history_and_project_open() {
+    use crate::project::{load_document, serialize_project_document, write_project_document};
+    use kinewright_core::{AudioEdit, ClipContent, ClipId};
+    use kinewright_media::test_support::TempDirectory;
+    let mut cases = oracle::operation_cases();
+    let legacy = cases.remove("AddClip").unwrap();
+    let mut original = legacy.document;
+    legacy.operation.apply(&mut original).unwrap();
+    let dir = TempDirectory::new("sample-edits");
+    let path = dir.path("mix.kinewright");
+    let old = serialize_project_document(&original).unwrap();
+    assert!(!old.contains("sample_audio"));
+    std::fs::write(&path, old.as_bytes()).unwrap();
+    let (opened, _, _) = load_document(&path).unwrap();
+    assert_eq!(serialize_project_document(&opened).unwrap(), old);
+
+    let case = cases.remove("EditSampleAudio").unwrap();
+    let mut owner = OwnerHistory::new(
+        &HistoryPool::new(PoolLimits::default()),
+        Role::Task,
+        RetentionPolicy::NeverFold,
+        &origin(1),
+        || Ok(case.document),
+    )
+    .unwrap();
+    owner
+        .execute(Command::Do(case.operation), origin(2), vec![], None)
+        .unwrap();
+    owner
+        .execute(
+            Command::Do(Operation::EditSampleAudio {
+                clip: ClipId(1),
+                edit: AudioEdit::Split { at: 45 },
+            }),
+            origin(3),
+            vec![],
+            None,
+        )
+        .unwrap();
+    let before = owner.history().document().as_ref().clone();
+    owner
+        .execute(Command::Undo, origin(4), vec![], None)
+        .unwrap();
+    super::roundtrip_tests::saved_open(&owner);
+    owner
+        .execute(Command::Redo, origin(5), vec![], None)
+        .unwrap();
+    super::roundtrip_tests::saved_open(&owner);
+    assert_eq!(owner.history().document().as_ref(), &before);
+    write_project_document(&before, &path, None).unwrap();
+    let (mut reopened, _, _) = load_document(&path).unwrap();
+    assert_eq!(reopened, before);
+    let ClipContent::SampleAudio(audio) = &mut reopened.tracks[0].clips[1].content else {
+        panic!()
+    };
+    assert_eq!(audio.envelope().unwrap().offset, 33);
+    audio.decoded_frames = audio.source.end - 1;
+    std::fs::write(&path, serialize_project_document(&reopened).unwrap()).unwrap();
+    assert!(load_document(&path).is_err());
 }

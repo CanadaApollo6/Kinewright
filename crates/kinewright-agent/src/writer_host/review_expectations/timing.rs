@@ -181,7 +181,7 @@ fn audio_segments(
         .tracks
         .iter()
         .flat_map(|track| &track.clips)
-        .filter(|clip| clip.content.is_media())
+        .filter(|clip| clip.content.is_media() || clip.sample_audio().is_some())
         .count();
     let assets = document.media_pool.len();
     work.charge(media_clips.saturating_mul(assets))?;
@@ -203,8 +203,17 @@ fn audio_segments(
             Ok(frame_to_samples(frames.start, MIX_RATE, fps)
                 ..frame_to_samples(frames.end, MIX_RATE, fps))
         };
-        let source = samples(segment.source, asset.fps)?;
-        let output = samples(segment.project.clone(), document.fps)?;
+        let (source, output) = if let Some(exact) = segment.exact_samples {
+            (
+                exact.source_start..exact.source_end,
+                exact.project_start..exact.project_end,
+            )
+        } else {
+            (
+                samples(segment.source, asset.fps)?,
+                samples(segment.project.clone(), document.fps)?,
+            )
+        };
         let count = (source.end - source.start).min(output.end - output.start);
         if count == 0 {
             continue;

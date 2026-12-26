@@ -1565,3 +1565,161 @@ fn an_interrupted_export_is_never_padded_with_silence() {
         assert!(wrong.is_empty(), "{kind:?} interrupted after {wrong:#?}");
     }
 }
+
+fn last_track_clip_ids(timeline: &Document) -> Vec<ClipId> {
+    timeline
+        .tracks
+        .last()
+        .unwrap()
+        .clips
+        .iter()
+        .map(|clip| clip.id)
+        .collect()
+}
+
+fn budget_gain() -> kinewright_core::AudioEdit {
+    kinewright_core::AudioEdit::Shape {
+        fade_in: 0,
+        fade_out: 0,
+        gain: (0..1024)
+            .map(|at| kinewright_core::SampleGain { at, tenth_db: -20 })
+            .collect(),
+    }
+}
+
+const GAIN_BYTES: u64 = 1024 * size_of::<(u64, f32)>() as u64;
+
+#[test]
+fn sample_review_budget_reserves_gain_anchors_for_each_sound_in_a_shot() {
+    check_sample_reservation(&[budget_gain()], GAIN_BYTES);
+}
+
+#[test]
+fn spectral_review_budget_reserves_synthesis_only_for_active_repairs() {
+    use kinewright_core::{AudioEdit, SpectralCorrection};
+    // Both projects pay for dry input. The repair replaces that reservation.
+    const REPAIR_BYTES: u64 = (1024 - 384) * 1024;
+    let correction = |enabled, reduction| AudioEdit::SpectralRepair {
+        repair: Some(SpectralCorrection {
+            frames: 0..9000,
+            band_hz: 2900..3100,
+            attenuation_tenth_db: reduction,
+            enabled,
+        }),
+    };
+    let active = correction(true, 300);
+    check_sample_reservation(std::slice::from_ref(&active), REPAIR_BYTES);
+    check_sample_reservation(&[budget_gain(), active.clone()], REPAIR_BYTES + GAIN_BYTES);
+    check_sample_reservation(&[correction(false, 300)], 0);
+    check_sample_reservation(&[correction(true, 0)], 0);
+    for source_start in [8999, 9000] {
+        check_sample_reservation(
+            &[active.clone(), AudioEdit::Slip { source_start }],
+            if source_start == 8999 {
+                REPAIR_BYTES
+            } else {
+                0
+            },
+        );
+    }
+}
+
+fn check_sample_reservation(edits: &[kinewright_core::AudioEdit], bytes: u64) {
+    const CURSOR: u64 = 384 * 1024;
+    let fixture = Fixture::new();
+    let settings = fixture.settings();
+    let mut doc = (*fixture.document).clone();
+    let track = TrackId(4);
+    doc.tracks.push(Track {
+        id: track,
+        kind: TrackKind::Audio,
+        name: None,
+        sync_lock: true,
+        clips: Vec::new(),
+    });
+    for at in [0, 12000] {
+        Operation::AddSampleAudio {
+            track,
+            asset: AssetId(1),
+            at,
+            source: 0..12000,
+            decoded_frames: 36000,
+        }
+        .apply(&mut doc)
+        .unwrap();
+    }
+    let mut reference = doc.clone();
+    let ids = last_track_clip_ids(&doc);
+    for &clip in &ids {
+        for edit in edits {
+            let operation = Operation::EditSampleAudio {
+                clip,
+                edit: edit.clone(),
+            };
+            operation.apply(&mut doc).unwrap();
+            if matches!(edit, kinewright_core::AudioEdit::Slip { .. }) {
+                operation.apply(&mut reference).unwrap();
+            }
+        }
+    }
+    let difference = |doc: &Document, reference: &Document| {
+        working_bytes(doc, &settings, STAGING_BYTES)
+            - working_bytes(reference, &settings, STAGING_BYTES)
+    };
+    let dry_bytes = |project: &Document| {
+        sample_processing_bytes(project.timeline(), false, &mut HashMap::new())
+    };
+    assert_eq!(
+        dry_bytes(&reference),
+        CURSOR,
+        "direct cursors are sequential"
+    );
+    let flat = difference(&doc, &reference);
+    for timeline in [&mut doc, &mut reference] {
+        Operation::MakeComposite {
+            composite: CompositeId(1),
+            name: "Sound".into(),
+            clips: ids.clone(),
+        }
+        .apply(timeline)
+        .unwrap();
+        timeline.validate().unwrap();
+    }
+    assert_eq!(flat, bytes, "root sounds mix one at a time");
+    assert_eq!(difference(&doc, &reference), 2 * bytes);
+    assert_eq!(dry_bytes(&reference), 2 * CURSOR);
+
+    for timeline in [&mut doc, &mut reference] {
+        let placed = &timeline.tracks.last().unwrap().clips[0];
+        Operation::AddCompositeClip {
+            track,
+            composite: CompositeId(1),
+            at: TimeCode(32),
+            source: placed.source_range.clone(),
+        }
+        .apply(timeline)
+        .unwrap();
+        let clips = last_track_clip_ids(timeline);
+        Operation::MakeComposite {
+            composite: CompositeId(2),
+            name: "Repeated".into(),
+            clips,
+        }
+        .apply(timeline)
+        .unwrap();
+        timeline.validate().unwrap();
+    }
+    assert_eq!(difference(&doc, &reference), 4 * bytes);
+    assert_eq!(dry_bytes(&reference), 4 * CURSOR);
+    for timeline in [&mut doc, &mut reference] {
+        Operation::SetClipEnabled {
+            clip: timeline.tracks.last().unwrap().clips[0].id,
+            enabled: false,
+        }
+        .apply(timeline)
+        .unwrap();
+        timeline.validate().unwrap();
+    }
+    assert_eq!(difference(&doc, &reference), 0);
+    assert_eq!(dry_bytes(&reference), 0);
+}

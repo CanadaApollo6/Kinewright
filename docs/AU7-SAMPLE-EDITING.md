@@ -1,0 +1,23 @@
+# Edit a recording in samples
+
+Select a recording on an audio track or its linked picture. Open **Inspector** and choose **Edit in samples**. Clips start in frames. The editor measures the recording and keeps the audible part of the clip, including a partial last frame. **Cancel** stops a pending measurement or source check. Speed changes, frame fades, transitions and frame automation can prevent conversion. The editor leaves those settings intact.
+
+**Timeline** and **Source** count stereo samples at 48 kHz, starting at zero. Each end is exclusive. A range of `3203..3204` contains one sample. Source positions refer to the recording. Timeline positions refer to the open timeline. The picture stays in place.
+
+## Find and edit a cut
+
+- Click or drag on the waveform to set **Cursor**, type a timeline sample, or step by one sample with **−1** and **+1**. Use **−** and **+** to zoom and **‹** and **›** to page. The cursor moves independently of the transport.
+- **Split** cuts inside the clip. **Prev** and **Next** select neighboring clips on the audio track, even when several cuts share a picture frame. **Join next** rejoins matching pieces that touch in both the source and timeline.
+- Enter the timeline **Start** and choose **Move**, or shift one sample with **← 1** and **1 →**. Movement stays on the same track.
+- Enter source **In** and **Out** and choose **Trim** to change the edges while keeping the surviving sound in sync. **Slip to in** uses only **In** and keeps the timeline position and length.
+- **Loop** opens Loop Cut around the picture frame containing the cursor. At the exclusive end it uses the last sample. Adjust the handles in Loop Cut and choose **Stop loop** to resume editing. Audition plays the timeline mix.
+
+## Set levels
+
+Enter fade lengths in samples and choose **Set fades**. Enter dB in tenths and choose **Gain** for a constant level. **Set key** writes the level at the cursor. Use **Prev key**, **Next key** and **Delete key** to adjust the envelope. Keys override the constant level until the last key is removed.
+
+Cutting or trimming a shaped clip preserves the original envelope and its offset. Rejoin or restore the full range before changing its keys or fades. Undo and redo work for each accepted edit, including conversion.
+
+The waveform shows up to one second of source audio before clip gain, fades and mixing. The display uses 16-bit stereo review audio with separate left and right traces. A failed read can be retried with **Retry waveform**. Edits require a writable timeline, verified source access and paused playback.
+
+The editor checks the recording before and after reading each waveform page. It checks again before sending an edit, including conversion. Studio uses its admitted recording. Keep linked files in place while editing. A page already on screen can show the previous samples until the next check. The editor cannot detect a file replacement between the final check and the edit.

@@ -99,6 +99,15 @@ pub(crate) fn payload_memory_bound(bytes: &[u8]) -> Result<u64, BudgetError> {
 
 fn content_payload(content: &ClipContent) -> Result<u64, BudgetError> {
     Ok(match content {
+        ClipContent::SampleAudio(audio) => audio.settings.as_ref().map_or(Ok(0), |settings| {
+            sum([
+                size_of::<crate::SourceAudioSettings>() as u64 + 16,
+                settings
+                    .envelope
+                    .as_ref()
+                    .map_or(Ok(0), |shape| remap_vector_bytes(&shape.gain))?,
+            ])
+        })?,
         ClipContent::Title(title) => {
             let curve_bytes = |curve: Option<&crate::AutomationCurve>| {
                 curve.map_or(Ok(0), |curve| {
@@ -216,6 +225,14 @@ pub(crate) fn operation_owned_bytes(operation: &crate::Operation) -> Result<u64,
             names: None,
             include_keyframes,
         } => inline_command_bytes((*from_clip, *to_clip, *include_keyframes)),
+        Operation::EditSampleAudio {
+            edit: crate::AudioEdit::Shape { gain, .. },
+            ..
+        } => remap_vector_bytes(gain)?,
+        Operation::EditSampleAudio {
+            edit: crate::AudioEdit::SpectralRepair { .. },
+            ..
+        } => 0,
         Operation::SetClipTimeRemap { clip, remap } => sum([
             inline_command_bytes((*clip, remap.duration, remap.sampling)),
             remap_vector_bytes(&remap.curve.keyframes)?,
@@ -223,7 +240,10 @@ pub(crate) fn operation_owned_bytes(operation: &crate::Operation) -> Result<u64,
             remap.curve.motion.as_ref().map_or(Ok(0), payload)?,
         ])?,
         Operation::InComposite { operation, .. }
-            if matches!(**operation, Operation::SetClipTimeRemap { .. }) =>
+            if matches!(
+                **operation,
+                Operation::SetClipTimeRemap { .. } | Operation::EditSampleAudio { .. }
+            ) =>
         {
             sum([
                 size_of::<Operation>() as u64 + 16,
@@ -402,6 +422,7 @@ pub(crate) fn operation_workspace_bytes(
         | Operation::OverwriteMove { .. }
         | Operation::PasteClips { .. }
         | Operation::SetProjectFormat { .. }
+        | Operation::EditSampleAudio { .. }
         | Operation::SplitClip { .. }
         | Operation::TrimClip { .. }
         | Operation::SlipClip { .. }
@@ -442,6 +463,7 @@ pub(crate) fn operation_workspace_bytes(
         | Operation::AddTrack { .. }
         | Operation::RemoveTrack { .. }
         | Operation::SetTrackSyncLock { .. }
+        | Operation::AddSampleAudio { .. }
         | Operation::AddClip { .. }
         | Operation::AddTitle { .. }
         | Operation::MoveClip { .. }

@@ -16,7 +16,7 @@ use crate::{
     AssetId, Clip, ClipContent, ClipId, CompositeId, Document, JournalCommand,
     LUT_ASSET_ID_PARAMETER, LinkId, LutAssetId, OpError, Operation, PastedClip, Rational,
     ThreePointMode, TimeCode, Timeline, Track, TrackId, TrackKind, is_lut_color_node,
-    operation::paste::coverage,
+    operation::paste::{coverage, extent},
 };
 
 /// Why clips could not be copied or pasted.
@@ -61,7 +61,7 @@ struct CopiedTrack {
     kind: TrackKind,
     /// Its place among the tracks of its kind, from the bottom or first.
     place: usize,
-    /// Starts count from the first copied clip's.
+    /// Original placements on the copied timeline.
     clips: Vec<Clip>,
 }
 
@@ -171,7 +171,6 @@ impl CopiedClips {
             return Err(PasteError::NothingCopied);
         }
         for clip in tracks.iter_mut().flat_map(|track| &mut track.clips) {
-            clip.timeline_start.0 -= start.0;
             clip.link = clip.link.filter(|link| members[link] > 1);
         }
         Ok(Self {
@@ -498,12 +497,11 @@ impl CopiedClips {
                         *link = fresh;
                     }
                 }
-                clip.timeline_start = at
-                    .checked_add(clip.timeline_start)
-                    .ok_or(OpError::TimeOverflow)?;
+                clip.rebase_placement(self.start, at, self.fps)?;
                 pasted.push(PastedClip { track, clip });
             }
         }
+        let (_, duration) = extent(document.timeline(), &pasted)?;
         let clips = pasted.iter().map(|pasted| pasted.clip.id).collect();
         operations.push(Operation::PasteClips {
             mode,
@@ -514,7 +512,7 @@ impl CopiedClips {
             operations,
             clips,
             new_tracks: new_tracks.into_iter().map(|(id, _)| id).collect(),
-            duration: self.duration,
+            duration,
         })
     }
 

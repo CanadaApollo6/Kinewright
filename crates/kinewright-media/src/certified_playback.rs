@@ -87,6 +87,18 @@ impl PlaybackInputs {
         self.read_authority = Some(authority);
         Ok(self)
     }
+    /// Observe local revocation without contacting the snapshot owner.
+    /// UI controls may use this to discard pending work. Reads and verification
+    /// must still check the current owner on their worker.
+    ///
+    /// # Errors
+    /// Returns the admission error if the host snapshot has been released.
+    pub fn check_local_grant(&self) -> Result<(), MediaError> {
+        self.read_authority
+            .as_ref()
+            .map_or(Ok(()), |authority| authority.grant.check())
+    }
+
     pub fn check_read_authority(&self) -> Result<(), MediaError> {
         self.read_authority
             .as_ref()

@@ -242,8 +242,12 @@ impl Version {
                 samples.extend_from_slice(&chunk);
             }
             drop(mixer);
-            let count = usize::try_from(range.end.0 - range.start.0).unwrap_or_default();
-            if samples.len() != 2 * window.edges[count] {
+            // An edit may finish partway through the last picture. Check
+            // every requested sample before padding to the common window.
+            let first = frame_to_samples(range.start, window.rate, doc.fps);
+            let end = doc.timeline().audio_end(range.end, window.rate);
+            let expected = usize::try_from(end.saturating_sub(first)).map_err(backend)?;
+            if expected > window.samples() || samples.len() != 2 * expected {
                 return Err(MediaError::Backend("Incomplete preview audio mix".into()));
             }
             if pictures.is_empty() {
@@ -1719,6 +1723,59 @@ mod tests {
         assert_eq!(display(&player, 500), TimeCode(10));
         player.seek(TimeCode(15));
         assert_eq!(display(&player, 500), TimeCode(15));
+    }
+
+    #[test]
+    fn sample_review_pads_only_after_the_last_source_sample() {
+        use crate::test_support::{GeneratedMedia, single_clip_document, wav_f32};
+        use kinewright_core::{Operation, TrackId, TrackKind};
+
+        let mut pcm = vec![0.0; 8009 * 2];
+        pcm[8008 * 2..].copy_from_slice(&[0.625, -0.25]);
+        let file =
+            GeneratedMedia::from_bytes("sample-review-edge", "wav", &wav_f32(&pcm, 48_000, 2));
+        let engine = super::super::FfmpegMediaEngine::legacy_fixture().unwrap();
+        let asset = engine.probe(file.path()).unwrap();
+        let id = asset.id;
+        let mut doc = single_clip_document(asset);
+        doc.tracks[0].kind = TrackKind::Audio;
+        doc.tracks[0].clips.clear();
+        doc.fps = Rational::new(30_000, 1001).unwrap();
+        doc.duration = TimeCode::ZERO;
+        Operation::AddSampleAudio {
+            track: TrackId(1),
+            asset: id,
+            at: 0,
+            source: 0..8009,
+            decoded_frames: 8009,
+        }
+        .apply(&mut doc)
+        .unwrap();
+        doc.validate().unwrap();
+        assert_eq!(doc.duration, TimeCode(6));
+        let origin = MediaSourceOrigin::new_project();
+        let media = engine
+            .engine()
+            .legacy_media(origin.legacy_media().unwrap(), Arc::new(doc));
+        let cancel = AgentCancel::default();
+        let tail = PreparedComparison::prepare_loop(
+            Arc::clone(&media),
+            TimeCode(5)..TimeCode(6),
+            &cancel,
+            || {},
+        )
+        .unwrap();
+        let pair =
+            PreparedComparison::prepare([Arc::clone(&media), media], TimeCode(3), &cancel, || {})
+                .unwrap();
+        for (versions, start) in [(&tail.versions, 8008), (&pair.versions, 0)] {
+            for version in versions {
+                assert_eq!(version.samples.len(), (9609 - start) * 2);
+                let (heard, pad) = version.samples.split_at((8009 - start) * 2);
+                assert_eq!(heard, &pcm[start * 2..]);
+                assert!(pad.iter().all(|&v| v == 0.0));
+            }
+        }
     }
 
     #[test]
