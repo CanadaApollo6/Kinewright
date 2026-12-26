@@ -4040,7 +4040,7 @@ pub(crate) struct AudioMixSource {
 }
 
 impl AudioMixSource {
-    fn open(&mut self) -> Result<(), MediaError> {
+    fn open(&mut self, wanted: usize) -> Result<(), MediaError> {
         if self.opened {
             return Ok(());
         }
@@ -4053,7 +4053,10 @@ impl AudioMixSource {
         }
         let _access = crate::locator::enter_retained(self.legacy_media.as_ref())?;
         let (path, options, feed) = match &mut self.feed {
-            SoundFeed::Shot { mixer, .. } => return mixer.preroll(),
+            SoundFeed::Shot { mixer, .. } => {
+                self.pending = mixer.start_shot(wanted)?;
+                return Ok(());
+            }
             SoundFeed::Media {
                 path,
                 certified,
@@ -4142,7 +4145,7 @@ impl AudioMixSource {
                 return Ok(true);
             }
         }
-        self.open()?;
+        self.open(wanted)?;
         if self.pending_index == self.pending.len() {
             let chunk = match &mut self.feed {
                 SoundFeed::Media { decoder, .. } => decoder
@@ -4258,6 +4261,9 @@ impl AudioMixSource {
         match &mut self.feed {
             SoundFeed::Media { decoder, .. } => *decoder = None,
             SoundFeed::Shot { mixer, .. } => {
+                if let Some(edge) = &mut mixer.edge {
+                    edge.replay = None;
+                }
                 mixer.sources.iter_mut().for_each(Self::retire);
             }
         }
@@ -4516,6 +4522,18 @@ fn mixer_runs(
     output_rate: u32,
     clock: EditClock,
 ) -> Result<Vec<MixRun<'_>>, MediaError> {
+    let mut runs = resolved_runs(timeline, shot, input.clone(), output_rate, clock)?;
+    clock.pair_inputs(&mut runs, timeline, output_rate, &input)?;
+    Ok(runs)
+}
+
+fn resolved_runs(
+    timeline: Timeline<'_>,
+    shot: Option<TrackKind>,
+    input: std::ops::Range<u64>,
+    output_rate: u32,
+    clock: EditClock,
+) -> Result<Vec<MixRun<'_>>, MediaError> {
     if timeline.duration <= TimeCode::ZERO {
         return Ok(Vec::new());
     }
@@ -4534,18 +4552,8 @@ fn mixer_runs(
         {
             runs.clear();
         }
-        if clock.edge().is_some() {
-            // A child need only plan the part of its shot this processor reads.
-            // Its own lookahead is added by the nested mixer.
-            for run in &mut runs {
-                if let SoundSource::Shot(_) = run.segment.source {
-                    let span = &mut run.span;
-                    let length = input.end.min(span.project_end) - span.project_start;
-                    span.source_end = span
-                        .source_end
-                        .min(span.source_start.saturating_add(length));
-                }
-            }
+        if let Some(edge) = clock.edge() {
+            runs.retain_mut(|run| run.trim_for_edge(edge, &input));
         }
     }
     Ok(runs)
@@ -4629,17 +4637,24 @@ impl MixRun<'_> {
                     decoder: None,
                 }
             }
-            SoundSource::Shot(composite) => SoundFeed::Shot {
-                composite,
-                mixer: Box::new(AudioMixer::nested(
+            SoundSource::Shot(composite) => {
+                let mut mixer = Box::new(AudioMixer::nested(
                     timeline,
                     self.segment.track.kind,
                     composite,
                     samples.source_start..samples.source_end,
                     setup,
                     self.child,
-                )?),
-            },
+                )?);
+                if let Input::Paired(tap) | Input::Joined(tap) = self.input
+                    && let Some(child) = timeline.project.composite_timeline(composite)
+                    && let Some(edge) = &mut mixer.edge
+                {
+                    let delay = matches!(self.input, Input::Joined(_)).then_some(mixer.latency);
+                    edge.share_inputs(tap, child, delay);
+                }
+                SoundFeed::Shot { composite, mixer }
+            }
         })
     }
 }
@@ -4761,6 +4776,7 @@ impl AudioMixer {
             setup,
             EditClock::default(),
         )?;
+        mixer.link_cuts();
         mixer.preroll()?;
         Ok(mixer)
     }
@@ -4774,14 +4790,16 @@ impl AudioMixer {
         samples: std::ops::Range<u64>,
         setup: MixerSetup<'_>,
     ) -> Result<Self, MediaError> {
-        Self::nested(
+        let mut mixer = Self::nested(
             timeline,
             segment.track.kind,
             composite,
             samples,
             setup,
             EditClock::default(),
-        )
+        )?;
+        mixer.link_cuts();
+        Ok(mixer)
     }
 
     fn nested(
@@ -4830,19 +4848,17 @@ impl AudioMixer {
             output_rate,
         ))
         .unwrap_or(0);
-        let offset = clock.frame_offset();
-        let mut decode_from =
-            seek_decode_start(timeline, samples.start.saturating_sub(offset), output_rate);
-        if decode_from > 0 {
-            decode_from += offset;
-        }
+        let decode_from = clock.decode_start(timeline, samples.start, output_rate);
         let end_sample = samples.end.saturating_add(latency);
         let runs = mixer_runs(timeline, shot, decode_from..end_sample, output_rate, clock)?;
         let mut processor =
             AudioMixProcessor::new(timeline, output_rate, usize::from(output_channels), None);
         let mut edge = clock
             .edge()
-            .filter(|_| runs.iter().any(|run| run.input == Input::Detector))
+            .filter(|_| {
+                runs.iter()
+                    .any(|run| matches!(run.input, Input::Detector | Input::Paired(_)))
+            })
             .map(|edge| {
                 Box::new(EdgeMix::new(
                     edge,
@@ -4920,7 +4936,7 @@ impl AudioMixer {
     pub(crate) fn update_audio_mix(&mut self, timeline: Timeline<'_>) {
         self.processor.update_audio_mix(timeline);
         if let Some(edge) = &mut self.edge {
-            edge.detector.update_audio_mix(timeline);
+            edge.update_audio_mix(timeline);
         }
         for source in &mut self.sources {
             if let SoundFeed::Shot { composite, mixer } = &mut source.feed
@@ -4959,6 +4975,9 @@ impl AudioMixer {
         };
         if segments.len() != self.sources.len() {
             return false;
+        }
+        if let Some(edge) = &mut self.edge {
+            edge.discard_output();
         }
         let mut rebuilt = Vec::with_capacity(segments.len());
         for (
@@ -5112,15 +5131,19 @@ impl AudioMixer {
                 .unwrap_or(usize::MAX)
                 .saturating_mul(self.output_channels)
                 .min(sample_count);
-            let tracks = match (&mut self.edge, source.input) {
-                (Some(edge), Input::Detector) => &mut edge.context,
-                (Some(edge), Input::Program) => &mut edge.program,
-                _ => &mut *track_buffers,
-            };
-            let track = tracks
-                .entry(source.track)
-                .or_insert_with(|| vec![0.0; sample_count]);
-            source.add_samples(&mut track[start..end])?;
+            if let (Some(edge), Input::Paired(_)) = (&mut self.edge, source.input) {
+                edge.add_pair(source, sample_count, start..end)?;
+            } else {
+                let tracks = match (&mut self.edge, source.input) {
+                    (Some(edge), Input::Detector) => &mut edge.context,
+                    (Some(edge), Input::Program) => &mut edge.program,
+                    _ => &mut *track_buffers,
+                };
+                let track = tracks
+                    .entry(source.track)
+                    .or_insert_with(|| vec![0.0; sample_count]);
+                source.add_samples(&mut track[start..end])?;
+            }
             if overlap_end >= source.project_sample_end {
                 source.retire();
             }
@@ -5805,6 +5828,8 @@ pub(crate) fn selected_audio_stream(
 /// Where a read began, which decides how its first frame is placed.
 enum Begun {
     AtStart,
+    /// An edit from the start without a complete packet clock.
+    Uncounted(Option<Recording>),
     /// Playback needs the cursor until its first frame. Edits use the
     /// indexed position of each packet for the duration of the block.
     Sought(Option<PacketCursor>),
@@ -5835,6 +5860,8 @@ struct OpenedStream {
     seek: u64,
     edit_offset: Option<i64>,
 }
+
+type IndexedInput = (OpenedStream, Option<Arc<PacketIndex>>, Option<Recording>);
 
 impl OpenedStream {
     fn open(
@@ -5883,7 +5910,8 @@ impl OpenedStream {
         let decoder = open_audio_decoder(&mut input, path, options.source, index, seek != 0)?;
         let rate = decoder.rate();
         let stream = input.stream(index).expect("selected audio stream exists");
-        let needs_index = sample_clock::needs_index(input.format().name(), &stream, rate);
+        let needs_index =
+            sample_clock::needs_index(input.format().name(), &stream, rate, options.positioned);
         let stream = IndexedStream {
             index,
             time_base,
@@ -5910,7 +5938,7 @@ impl OpenedStream {
         output_rate: u32,
         start_sample: u64,
         options: &ReadOptions<'_>,
-    ) -> Result<(Self, Option<Arc<PacketIndex>>), MediaError> {
+    ) -> Result<IndexedInput, MediaError> {
         let latest = start_sample.max(options.run_origin.unwrap_or(0));
         let may_seek = options.positioned || latest > preroll_samples(output_rate);
         // The second time is for a file that was replaced during the first.
@@ -5922,10 +5950,10 @@ impl OpenedStream {
             // A backward stamp can dispute an edit even in the first packet.
             // Playback still opens directly at the start of the file.
             if !opened.stream.needs_index || (!options.positioned && opened.seek == 0) {
-                return Ok((opened, None));
+                return Ok((opened, None, None));
             }
             let Some(recording) = recording else {
-                return Ok((opened, Some(Arc::default())));
+                return Ok((opened, Some(Arc::default()), None));
             };
             let mut recording = recording.on_stream(opened.stream.index);
             if options.positioned {
@@ -5936,7 +5964,7 @@ impl OpenedStream {
             // One name before the first open and after the last, so the index
             // and the open stream are of one file.
             if recording.unchanged() {
-                return Ok((opened, Some(index)));
+                return Ok((opened, Some(index), Some(recording)));
             }
         }
         Err(MediaError::Backend(format!(
@@ -5955,14 +5983,14 @@ impl OpenedStream {
         recording: &Recording,
     ) -> Result<(Self, Arc<PacketIndex>), MediaError> {
         if let Some(run) = options.live {
-            // From the beginning we can follow the edit clock directly.
-            // Leave the run free to use the finished index at its next seek.
-            let index = if options.positioned && self.seek == 0 {
-                INDEXES
+            // Only frame clips choose between exact and approximate seeks
+            // for a whole play. An edit cursor owns its index while charged.
+            let index = match (options.positioned, self.seek) {
+                (false, _) => run.index(path, recording, options.source),
+                (true, 0) => INDEXES
                     .start_live(path, recording, options.source)
-                    .unwrap_or_default()
-            } else {
-                run.index(path, recording, options.source)
+                    .unwrap_or_default(),
+                (true, _) => INDEXES.live(path, recording, options.source),
             };
             packet_index::check_wanted(options.cancel.as_ref())?;
             return Ok((self, index));
@@ -6081,7 +6109,7 @@ impl AudioDecoder {
         range: std::ops::Range<u64>,
         options: &ReadOptions<'_>,
     ) -> Result<Self, MediaError> {
-        let (mut opened, index) =
+        let (mut opened, index, recording) =
             OpenedStream::open_indexed(path, output_rate, range.start, options)?;
         if options.positioned
             && let Some(first) = index.as_ref().and_then(|i| i.disputed_from)
@@ -6096,15 +6124,21 @@ impl AudioDecoder {
         }
         // A zero seek can discard codec preroll (including AAC's first
         // overlap frame). Opening at the beginning must decode those packets.
-        let mut begun = Begun::AtStart;
-        if opened.seek != 0 {
-            if options.positioned && index.as_ref().is_some_and(|i| i.is_empty()) {
+        let uncounted = options.positioned && index.as_ref().is_some_and(|i| i.is_empty());
+        let begun = if opened.seek != 0 {
+            if uncounted {
                 return Err(positioned::uncertain());
             }
-            let packets = index.map(|index| PacketCursor::new(index, options.source));
-            begun = Begun::Sought(packets.transpose()?);
+            let packets = index
+                .map(|index| PacketCursor::new(index, options.source))
+                .transpose()?;
             opened.seek(path, output_rate)?;
-        }
+            Begun::Sought(packets)
+        } else if uncounted {
+            Begun::Uncounted(recording)
+        } else {
+            Begun::AtStart
+        };
         let OpenedStream {
             input,
             decoder,
@@ -6269,7 +6303,12 @@ impl AudioDecoder {
     }
 
     fn send_next_packet(&mut self) -> Result<(), MediaError> {
-        if let Some(packet) = self.read_packet()? {
+        let packet = self.read_packet()?;
+        self.send_audio_packet(packet)
+    }
+
+    fn send_audio_packet(&mut self, packet: Option<ffmpeg::Packet>) -> Result<(), MediaError> {
+        if let Some(packet) = packet {
             if let Begun::Sought(Some(packets)) = &mut self.begun {
                 packets.follow(packet.position());
             }
@@ -6292,6 +6331,15 @@ impl AudioDecoder {
     /// over damage. A read that failed, was refused or was cancelled is an
     /// error, whatever the demuxer made of it.
     fn read_packet(&mut self) -> Result<Option<ffmpeg::Packet>, MediaError> {
+        self.read_until_audio(|_, _| false)
+    }
+
+    /// A cold edit can stop on another stream's packet to check the index.
+    /// Only the demuxer's end of file returns `None`.
+    fn read_until_audio(
+        &mut self,
+        mut stop: impl FnMut(&ffmpeg::Packet, &ffmpeg::format::context::Input) -> bool,
+    ) -> Result<Option<ffmpeg::Packet>, MediaError> {
         let mut damaged = 0;
         self.input.check_reads(&self.path)?;
         loop {
@@ -6318,6 +6366,7 @@ impl AudioDecoder {
                     }
                     return Ok(Some(packet));
                 }
+                Ok(()) if stop(&packet, &self.input) => return Ok(Some(packet)),
                 Ok(()) => damaged = 0,
                 Err(ffmpeg::Error::Eof) => return Ok(None),
                 Err(error) => {
@@ -6465,7 +6514,7 @@ impl AudioDecoder {
     ) -> Result<(), MediaError> {
         self.start_resampler(decoded)?;
         let first = match &mut self.begun {
-            Begun::AtStart => None,
+            Begun::AtStart | Begun::Uncounted(_) => None,
             Begun::Sought(packets) => packets
                 .take()
                 .and_then(|packets| packets.end())

@@ -15,6 +15,7 @@ fn count_and_dry_playback_include_the_delay_to_picture() {
     for pair in dry[2 * 9600..].as_chunks::<2>().0 {
         assert_eq!(pair[0].to_bits(), 0.25_f32.to_bits());
     }
+    check_pcm(&playback(&doc, 20, 48_000), &dry[2 * 32_032..]);
     let repair = correction(4001..20_003);
     let expected = reference(&dry, &repair);
     set(&mut doc, 1, repair);
@@ -73,6 +74,7 @@ fn a_gap_across_a_repair_edge_keeps_every_stereo_pair_in_place() {
     check_pcm(&read.samples, &dry);
     assert_eq!(decoded_audio_frames(file.path(), &cancel).unwrap(), 25_440);
     check_pcm(&delivered(&doc), &dry);
+    check_seeks(&doc, 48_000, &dry);
     for frames in [4001..10_321, 10_321..19_003, 9177..11_352] {
         let repair = correction(frames);
         let expected = reference(&dry, &repair);
@@ -514,7 +516,25 @@ fn export_rejects_the_first_disputed_pair_even_before_the_conflicting_packet() {
         put_recording(&mut doc, 0, source, 48_000);
         doc
     };
-    let mut disputed = clip(boundary..boundary + 1);
+    let name = packet_index::tests::named(file.path(), None).for_edits();
+    assert!(matches!(INDEXES.find(&name), Found::Missing));
+    let counting = INDEXES.claim(&name).unwrap();
+    let disputed = clip(boundary..boundary + 1);
+    let safe = clip(boundary - 1..boundary);
+    check_pcm(&live_chunk(&safe, 0).unwrap(), &[0.25, -0.25]);
+    let dry = live_chunk(&disputed, 0);
+    let mut wet = disputed.clone();
+    set(&mut wet, 1, correction(boundary..boundary + 1));
+    let repaired = live_chunk(&wet, 0);
+    let mut guarded = safe.clone();
+    set(&mut guarded, 1, correction(boundary - 1..boundary));
+    let guard = live_chunk(&guarded, 0);
+    drop(counting);
+    assert_eq!(
+        [dry, repaired, guard],
+        std::array::from_fn(|_| Err(positioned::uncertain()))
+    );
+
     let reject = |doc: &Document| {
         assert_eq!(
             crate::export::mix_audio(doc, &parity_settings(doc.fps)),
@@ -523,12 +543,185 @@ fn export_rejects_the_first_disputed_pair_even_before_the_conflicting_packet() {
         assert_eq!(live_chunk(doc, 0), Err(positioned::uncertain()));
     };
     reject(&disputed);
-    set(&mut disputed, 1, correction(boundary..boundary + 1));
-    reject(&disputed);
-    let mut safe = clip(boundary - 1..boundary);
+    reject(&wet);
     check_pcm(&delivered(&safe), &[0.25, -0.25]);
-    set(&mut safe, 1, correction(boundary - 1..boundary));
-    reject(&safe);
+    reject(&guarded);
+}
+
+#[test]
+fn a_cold_stream_checks_the_next_stamp_before_releasing_a_late_pair() {
+    use packet_index::tests::{Point, hooked, named};
+    crate::initialize_ffmpeg().unwrap();
+    let clean = GeneratedMedia::ffmpeg(
+        "late-overlap-source",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.25|-0.25:s=48000:n=4800:d=6",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        "mkv",
+    );
+    let shifted = |shift| {
+        GeneratedMedia::ffmpeg(
+            "late-overlap",
+            &[
+                "-i",
+                clean.path().to_str().unwrap(),
+                "-c",
+                "copy",
+                "-bsf:a",
+                &format!(r"setts=ts=TS+({shift})*gte(TS\,5000)"),
+            ],
+            "mkv",
+        )
+    };
+    let overlap = shifted(-90);
+    let gap = shifted(90);
+    let play = |file: &GeneratedMedia, end, repair| {
+        let name = named(file.path(), None).for_edits();
+        assert!(matches!(INDEXES.find(&name), Found::Missing));
+        let _counting = INDEXES.claim(&name).unwrap();
+        let mut doc = fixture(file.path(), false);
+        doc.media_pool[0].duration = TimeCode(160);
+        put_recording(&mut doc, 0, 0..end, 6 * 48_000);
+        if repair {
+            set(&mut doc, 1, correction(end - 1..end));
+        }
+        hooked(
+            |point| assert_ne!(point, Point::Wait),
+            || AudioMixer::open(&doc, TimeCode::ZERO, 48_000, 2, None)?.render_remaining(),
+        )
+    };
+    let boundary = 4910 * 48;
+    let pcm = [0.25, -0.25].repeat(5 * 48_000);
+    check_pcm(&play(&clean, 5 * 48_000, false).unwrap(), &pcm);
+    let mut gapped = pcm.clone();
+    gapped.resize(gapped.len() + 2 * 4320, 0.);
+    gapped.extend([0.25, -0.25]);
+    check_pcm(&play(&gap, 5090 * 48 + 1, false).unwrap(), &gapped);
+    check_pcm(
+        &play(&overlap, boundary, false).unwrap(),
+        &pcm[..2 * 4910 * 48],
+    );
+    for (end, repair) in [(boundary + 1, false), (boundary, true)] {
+        assert_eq!(
+            play(&overlap, end, repair).err(),
+            Some(positioned::uncertain()),
+            "end={end} repair={repair}"
+        );
+    }
+}
+
+#[test]
+fn a_cold_clock_checks_past_jitter_and_reuses_the_accepted_pairs() {
+    use packet_index::tests::{Point, hooked, named};
+    crate::initialize_ffmpeg().unwrap();
+    let clean = GeneratedMedia::ffmpeg(
+        "cold-jitter",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=(n+1)/32768|-(24000-n)/32768:s=48000:n=960:d=0.5",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        "mkv",
+    );
+    let shifted = |stamps| {
+        GeneratedMedia::ffmpeg(
+            "jitter-shift",
+            &[
+                "-i",
+                clean.path().to_str().unwrap(),
+                "-c",
+                "copy",
+                "-bsf:a",
+                stamps,
+            ],
+            "mkv",
+        )
+    };
+    let drift = shifted(r"setts=ts=TS-19*gte(TS\,200)");
+    let overlap = shifted(r"setts=ts=TS-10*gte(TS\,200)-19*gte(TS\,220)");
+    let boundary = 191 * 48;
+    let pcm = (0_i16..24_000)
+        .flat_map(|n| [f32::from(n + 1) / 32768., f32::from(n - 24_000) / 32768.])
+        .collect::<Vec<_>>();
+    let play = |file: &GeneratedMedia, end| {
+        let name = named(file.path(), None).for_edits();
+        assert!(matches!(INDEXES.find(&name), Found::Missing));
+        let _counting = INDEXES.claim(&name).unwrap();
+        let mut doc = fixture(file.path(), false);
+        doc.media_pool[0].duration = TimeCode(13);
+        put_recording(&mut doc, 0, 0..end, 24_000);
+        let mut mixer = AudioMixer::open(&doc, TimeCode::ZERO, 48_000, 2, None)?;
+        mixer.render_remaining()
+    };
+    check_pcm(&play(&drift, 24_000).unwrap(), &pcm);
+    check_pcm(&play(&overlap, boundary).unwrap(), &pcm[..2 * 191 * 48]);
+    assert_eq!(
+        play(&overlap, boundary + 1).err(),
+        Some(positioned::uncertain())
+    );
+
+    let cancel = kinewright_core::AgentCancel::default();
+    let stop = cancel.clone();
+    let mut packets = 0;
+    let result = hooked(
+        move |point| {
+            if point == Point::Packet {
+                packets += 1;
+                // The 220 ms packet is the first stamp beyond 191 ms.
+                if packets == 12 {
+                    stop.cancel();
+                }
+            }
+        },
+        || cancel.scope(|| play(&drift, boundary)),
+    );
+    assert_eq!(result, Err(MediaError::Cancelled));
+    check_pcm(&play(&drift, boundary).unwrap(), &pcm[..2 * 191 * 48]);
+}
+
+#[test]
+fn a_stalled_timestamp_cannot_turn_a_cold_pair_into_a_whole_file_read() {
+    use packet_index::tests::{Point, hooked, named};
+    crate::initialize_ffmpeg().unwrap();
+    let file = GeneratedMedia::ffmpeg(
+        "stalled-packet-clock",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.25|-0.25:s=48000:n=1:d=0.25",
+            "-c:a",
+            "pcm_s16le",
+            "-bsf:a",
+            "setts=ts=0",
+        ],
+        "mkv",
+    );
+    let name = named(file.path(), None).for_edits();
+    assert!(matches!(INDEXES.find(&name), Found::Missing));
+    let _counting = INDEXES.claim(&name).unwrap();
+    let mut doc = fixture(file.path(), false);
+    doc.media_pool[0].duration = TimeCode(7);
+    put_recording(&mut doc, 0, 0..1, 12_000);
+    let mut packets = 0;
+    let result = hooked(
+        move |point| {
+            if point == Point::Packet {
+                packets += 1;
+                assert!(packets < 12_000, "read the whole stalled recording");
+            }
+        },
+        || live_chunk(&doc, 0),
+    );
+    assert_eq!(result, Err(positioned::uncertain()));
 }
 
 #[test]
@@ -576,5 +769,269 @@ fn a_certified_cut_can_use_the_count_that_finished_after_play_started() {
         )
         .unwrap();
         check_pcm(&heard, &expected.samples);
+    }
+}
+
+#[test]
+fn a_video_only_tail_cannot_hold_up_the_first_pair() {
+    use packet_index::tests::{Point, hooked, named};
+    crate::initialize_ffmpeg().unwrap();
+    let file = GeneratedMedia::ffmpeg(
+        "video-only-tail",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=32x32:r=30:d=300",
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.25|-0.25:s=48000:n=960:d=0.02",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "1",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        "mkv",
+    );
+    let name = named(file.path(), None).for_edits();
+    assert!(matches!(INDEXES.find(&name), Found::Missing));
+    let counting = INDEXES.claim(&name).unwrap();
+    let mut doc = fixture(file.path(), false);
+    doc.media_pool[0].duration = TimeCode(7500);
+    put_recording(&mut doc, 0, 0..1, 960);
+    let packets = Arc::new(AtomicU32::new(0));
+    let count = packets.clone();
+    let first = hooked(
+        move |point| {
+            if point == Point::Packet {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        },
+        || live_chunk(&doc, 0),
+    );
+    let reads = packets.load(Ordering::Relaxed);
+    eprintln!("first pair before a video-only tail took {reads} foreground packet reads");
+    assert!(reads < 512, "read {reads} packets before first sound");
+    assert_eq!(first, Err(positioned::uncertain()));
+
+    let mut wet = doc.clone();
+    set(&mut wet, 1, correction(0..960));
+    let cancel = kinewright_core::AgentCancel::default();
+    let stop = cancel.clone();
+    let cancelled = hooked(
+        move |point| {
+            if point == Point::Wait {
+                stop.cancel();
+            }
+        },
+        || cancel.scope(|| live_chunk(&wet, 0)),
+    );
+    assert_eq!(cancelled, Err(MediaError::Cancelled));
+
+    let mut counting = Some(counting);
+    let path = file.path().to_owned();
+    let recovered = hooked(
+        move |point| {
+            if point == Point::Wait {
+                drop(counting.take().unwrap());
+                INDEXES.start_live(&path, &name, None);
+                packet_index::wait_for_background_count(&name);
+            }
+        },
+        || live_chunk(&doc, 0),
+    );
+    check_pcm(&recovered.unwrap(), &[0.25, -0.25]);
+    assert_eq!(packet_index::tests::scans(file.path()), 1);
+    edit(&mut doc, 1, AudioEdit::Slip { source_start: 959 });
+    check_pcm(&live_chunk(&doc, 0).unwrap(), &[0.25, -0.25]);
+    check_pcm(&delivered(&doc), &[0.25, -0.25]);
+    let cancel = ExportCancellation::default();
+    let end = read_positioned_stereo(file.path(), None, 959..961, &cancel).unwrap();
+    assert_eq!(end.source_frames, Some(960));
+    check_pcm(&end.samples, &[0.25, -0.25]);
+}
+
+#[test]
+fn interleaved_picture_keeps_every_pair_through_the_final_edit() {
+    use packet_index::tests::{Point, hooked, named};
+    crate::initialize_ffmpeg().unwrap();
+    let file = GeneratedMedia::ffmpeg(
+        "interleaved-picture",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=32x32:r=120:d=5",
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.25|-0.25:s=48000:n=4800:d=5",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        "mkv",
+    );
+    let name = named(file.path(), None).for_edits();
+    let counting = INDEXES.claim(&name).unwrap();
+    let mut doc = fixture(file.path(), false);
+    doc.media_pool[0].duration = TimeCode(125);
+    put_recording(&mut doc, 0, 0..240_000, 240_000);
+    let dry = [0.25, -0.25].repeat(240_000);
+    let repair = correction(238_000..240_000);
+    let wet = reference(&dry, &repair);
+    let play = |doc: &Document| {
+        hooked(
+            |point| assert_ne!(point, Point::Wait),
+            || playback(doc, 0, 48_000),
+        )
+    };
+    check_pcm(&play(&doc), &dry);
+    set(&mut doc, 1, repair);
+    check_pcm(&play(&doc), &wet);
+    drop(counting);
+    check_pcm(&delivered(&doc), &wet);
+}
+
+fn large_pictures(size: &str, audio: &str, timestamps: &str, order: [&str; 2]) -> GeneratedMedia {
+    crate::initialize_ffmpeg().unwrap();
+    GeneratedMedia::ffmpeg(
+        "large-interleaved-picture",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=black:s={size}:r=120:d=0.2"),
+            "-f",
+            "lavfi",
+            "-i",
+            audio,
+            "-map",
+            order[0],
+            "-map",
+            order[1],
+            "-c:v",
+            "rawvideo",
+            "-bsf:v",
+            timestamps,
+            "-c:a",
+            "pcm_s16le",
+        ],
+        "mkv",
+    )
+}
+
+#[test]
+fn large_interleaved_pictures_keep_the_cold_cut_playing() {
+    check_interleaved("1152x640");
+}
+
+#[test]
+fn full_hd_pictures_keep_the_cold_cut_playing() {
+    check_interleaved("1920x1080");
+}
+
+fn check_interleaved(size: &str) {
+    use packet_index::tests::{Point, hooked, named};
+    for order in [["0:v", "1:a"], ["1:a", "0:v"]] {
+        let file = large_pictures(
+            size,
+            "aevalsrc=(n+1)/32768|-(9600-n)/32768:s=48000:n=4800:d=0.2",
+            "setts=ts=TS",
+            order,
+        );
+        let name = named(file.path(), None).for_edits();
+        assert!(matches!(INDEXES.find(&name), Found::Missing));
+        let counting = INDEXES.claim(&name).unwrap();
+        let mut doc = fixture(file.path(), false);
+        put_recording(&mut doc, 0, 0..9600, 9600);
+        let dry = (0_i16..9600)
+            .flat_map(|n| [f32::from(n + 1) / 32768., f32::from(n - 9600) / 32768.])
+            .collect::<Vec<_>>();
+        let mut cut = doc.clone();
+        edit(&mut cut, 1, AudioEdit::Trim { source: 0..1 });
+        let cancel = kinewright_core::AgentCancel::default();
+        let stop = cancel.clone();
+        let mut reads = 0;
+        let cancelled = hooked(
+            move |point| {
+                if point == Point::Packet {
+                    reads += 1;
+                    if reads == 12 {
+                        stop.cancel();
+                    }
+                }
+            },
+            || cancel.scope(|| live_chunk(&cut, 0)),
+        );
+        assert_eq!(cancelled, Err(MediaError::Cancelled));
+        check_pcm(&live_chunk(&cut, 0).unwrap(), &dry[..2]);
+        let first = live_chunk(&doc, 0).unwrap();
+        check_pcm(&first, &dry[..2 * MIX_CHUNK_SAMPLE_FRAMES]);
+        let repair = correction(7600..9600);
+        let wet = reference(&dry, &repair);
+        hooked(
+            |point| assert_ne!(point, Point::Wait),
+            || {
+                check_pcm(&playback(&doc, 0, 48_000), &dry);
+                set(&mut doc, 1, repair);
+                check_pcm(&playback(&doc, 0, 48_000), &wet);
+            },
+        );
+        drop(counting);
+        check_pcm(&delivered(&doc), &wet);
+    }
+}
+
+#[test]
+fn stalled_picture_and_video_tails_bound_the_cold_read() {
+    use packet_index::tests::{Point, hooked, named};
+    for (audio, timestamps, frames, max_reads) in [
+        (
+            "aevalsrc=0.25|-0.25:s=48000:n=4800:d=0.1",
+            r"setts=ts=min(TS\,1)",
+            4800,
+            10,
+        ),
+        (
+            "aevalsrc=0.25|-0.25:s=48000:n=960:d=0.02",
+            "setts=ts=TS",
+            960,
+            10,
+        ),
+        (
+            "aevalsrc=0.25|-0.25:s=48000:n=9600:d=0.2",
+            "setts=ts=TS",
+            9600,
+            18,
+        ),
+    ] {
+        let file = large_pictures("1152x640", audio, timestamps, ["0:v", "1:a"]);
+        let name = named(file.path(), None).for_edits();
+        let _counting = INDEXES.claim(&name).unwrap();
+        let mut doc = fixture(file.path(), false);
+        put_recording(&mut doc, 0, 0..1, frames);
+        let mut reads = 0;
+        let first = hooked(
+            move |point| {
+                if point == Point::Packet {
+                    reads += 1;
+                    assert!(
+                        reads <= max_reads,
+                        "scanned too many large pictures for {audio}"
+                    );
+                }
+            },
+            || live_chunk(&doc, 0),
+        );
+        assert_eq!(first, Err(positioned::uncertain()));
     }
 }

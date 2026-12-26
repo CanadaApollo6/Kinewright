@@ -49,8 +49,8 @@ const MAX_PACKETS: usize = 1 << 22;
 const MAX_STORED_BYTES: u64 = 8 * MAX_PACKETS as u64;
 /// What the indexes kept in memory may hold together.
 const MAX_KEPT_BYTES: u64 = 64 * 1024 * 1024;
-/// Packets that may pass before one of them decodes.
-const MAX_SILENT_PACKETS: usize = 1 << 12;
+/// Limit packets without a decoded frame or a timestamp past a filled window.
+pub(super) const MAX_SILENT_PACKETS: usize = 1 << 12;
 /// Entries are allocated, and charged to a certified source, this many at a time.
 const GROWTH: usize = 1 << 16;
 /// How long live playback waits for a count it has just started. Most files
@@ -71,6 +71,10 @@ pub(super) struct PacketIndex {
 impl PacketIndex {
     pub(super) fn is_empty(&self) -> bool {
         self.ends.is_empty()
+    }
+
+    pub(super) fn all_packets_read(&self, sent: usize) -> bool {
+        self.disputed_from.is_none() && !self.is_empty() && self.ends.len() == sent
     }
 
     pub(super) fn bytes(&self) -> u64 {
@@ -461,7 +465,7 @@ impl Indexes {
 
     /// The index of a recording, for playback that must not stop. If it does
     /// not come in time it is empty, and a thread counts for the next play.
-    fn live(
+    pub(super) fn live(
         &'static self,
         path: &Path,
         recording: &Recording,
@@ -598,8 +602,8 @@ impl Job {
     }
 }
 
-/// What one run of playback plays each recording by. A count that ends during
-/// it must not change that, or the sound would jump at a cut.
+/// Keep a frame clip's choice of index or timestamps for the entire play.
+/// Switching clocks when a count finishes would make the sound jump at a cut.
 #[derive(Default)]
 pub(crate) struct LiveRun(Mutex<Vec<(Recording, Arc<PacketIndex>)>>);
 

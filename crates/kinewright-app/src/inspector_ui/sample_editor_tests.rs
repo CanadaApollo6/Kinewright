@@ -985,3 +985,35 @@ fn sample_editor_rechecks_the_studio_object_after_refresh_before_splitting() {
         }
     }
 }
+
+#[test]
+fn sample_editor_caption_readiness_follows_the_current_take() {
+    use crate::captions::caption_readiness;
+    use kinewright_core::TranscriptStatus::{NoSpeech, Queued};
+    let root = TempDirectory::new("sample-caption-readiness");
+    let mut doc = linked(&root);
+    converted(&mut doc);
+    let mut replacement = doc.media_pool[0].clone();
+    replacement.id = AssetId(2);
+    replacement.kind = MediaKind::Audio;
+    replacement.resolution = None;
+    replacement.path = root.path("replacement.wav");
+    replacement.name = "Replacement".into();
+    doc.media_pool.push(replacement);
+    doc.tracks[1].clips[0].asset = AssetId(2);
+    doc.validate().unwrap();
+    assert_eq!(
+        caption_readiness(&doc, &[NoSpeech, Queued]),
+        Err("Transcript is not ready for Replacement".to_owned())
+    );
+    assert_eq!(caption_readiness(&doc, &[Queued, NoSpeech]), Ok(()));
+    doc.tracks.remove(0);
+    doc.tracks[0].clips[0].link = None;
+    doc.validate().unwrap();
+    assert_eq!(caption_readiness(&doc, &[Queued, NoSpeech]), Ok(()));
+    doc.tracks[0].clips[0].asset = AssetId(1);
+    assert_eq!(
+        caption_readiness(&doc, &[Queued, NoSpeech]),
+        Err("Transcript is not ready for Take".to_owned())
+    );
+}

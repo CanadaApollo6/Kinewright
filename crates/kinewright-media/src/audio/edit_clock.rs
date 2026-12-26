@@ -1,12 +1,13 @@
 //! Frame clips use the native device clock. Recordings inherit the project's
 //! 48 kHz phase, even inside a shot.
 use super::{
-    AudioSampleSpan, COMPOSITE_DEPTH_MAX, CompositeId, HashMap, SoundSegment, SoundSource,
-    Timeline, has_gain_computer,
+    AudioSampleSpan, COMPOSITE_DEPTH_MAX, CompositeId, HashMap, MediaError, Rational, SoundSegment,
+    SoundSource, TimeCode, Timeline, TrackKind, graph_latency_frames, has_gain_computer,
+    resolved_runs, seek_decode_start,
 };
 use kinewright_core::AUDIO_EDIT_RATE;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub(super) struct EditClock {
     origin: i128,
     frames: Window,
@@ -14,13 +15,14 @@ pub(super) struct EditClock {
     edge: Option<Edge>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct Edge {
     pub(super) start: u64,
     pub(super) end: u64,
+    separate_tail: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Window {
     offset: u64,
     start: u64,
@@ -90,6 +92,8 @@ pub(super) enum Input {
     Shared,
     Program,
     Detector,
+    Paired(Tap),
+    Joined(Tap),
 }
 
 impl EditClock {
@@ -157,7 +161,7 @@ impl EditClock {
                 SoundSource::Media(_) => ShotAudio {
                     frames: segment.clip.sample_audio().is_none(),
                     recordings: segment.clip.sample_audio().is_some(),
-                    effects: false,
+                    ..ShotAudio::default()
                 },
                 SoundSource::Shot(id) => shot_audio(timeline, id, &mut shots, 0),
             };
@@ -209,11 +213,22 @@ impl EditClock {
                 let (exact, origin) =
                     self.project(segment.samples(timeline.fps, AUDIO_EDIT_RATE), rate);
                 let (span, child) = Self::shot(native(), exact, origin);
-                if audio.effects {
+                if audio.frames
+                    && audio.effects
+                    && self == Self::default()
+                    && audio.whole_gain_mix == Some((timeline.fps, segment.project.end))
+                    && segment.project.start == TimeCode::ZERO
+                    && segment.source_range == segment.project
+                {
+                    // The media already ends on each clock. Compensated gain
+                    // changes cannot carry sound across that boundary.
+                    (span, child.both_inputs())
+                } else if audio.effects {
                     child.effect_runs(&segment, span, audio.frames, self.edge, &mut runs);
                     continue;
+                } else {
+                    (span, child)
                 }
-                (span, child)
             } else if rate != AUDIO_EDIT_RATE && segment.clip.sample_audio().is_some() {
                 let (exact, _) = self.project(segment.samples(timeline.fps, AUDIO_EDIT_RATE), rate);
                 (exact, Self::default())
@@ -274,16 +289,18 @@ impl EditClock {
                     frames,
                     samples,
                     edge: (has_frames && frames.end != samples.end).then(|| {
-                        parent.map_or(Edge { start, end }, |edge| {
+                        let (start, end) = parent.map_or((start, end), |edge| {
                             let local = |at: u64| {
                                 at.saturating_sub(span.project_start)
                                     .saturating_add(span.source_start)
                             };
-                            Edge {
-                                start: local(edge.start),
-                                end: local(edge.end),
-                            }
-                        })
+                            (local(edge.start), local(edge.end))
+                        });
+                        Edge {
+                            start,
+                            end,
+                            separate_tail: false,
+                        }
                     }),
                     ..self
                 },
@@ -347,7 +364,216 @@ impl EditClock {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Tap {
+    BeforeCut,
+    AfterCut,
+}
+
 impl MixRun<'_> {
+    fn same_clip(&self, other: &Self) -> bool {
+        self.segment.clip.id == other.segment.clip.id
+            && self.segment.track.id == other.segment.track.id
+            && self.segment.source == other.segment.source
+    }
+
+    fn same_input(&self, other: &Self) -> bool {
+        self.same_clip(other) && self.child == other.child && self.span == other.span
+    }
+
+    fn same_preroll(&self, tail: &Self, timeline: Timeline<'_>, rate: u32, from: u64) -> bool {
+        let SoundSource::Shot(id) = self.segment.source else {
+            return false;
+        };
+        let Some(shot) = timeline.project.composite_timeline(id) else {
+            return false;
+        };
+        let start = self.span.from_sample(from).source_start;
+        self.child.decode_start(shot, start, rate)
+            == tail.child.decode_start(shot, tail.span.source_start, rate)
+    }
+}
+
+impl EditClock {
+    pub(super) fn decode_start(self, timeline: Timeline<'_>, at: u64, rate: u32) -> u64 {
+        let offset = self.frame_offset();
+        let start = seek_decode_start(timeline, at.saturating_sub(offset), rate);
+        if start == 0 { 0 } else { start + offset }
+    }
+
+    // Can the child's ordinary mix read the tracks already needed for its
+    // edge? Check both requests before opening either tree of mixers.
+    fn tap(
+        &mut self,
+        shot: Timeline<'_>,
+        kind: TrackKind,
+        edge: Edge,
+        from: u64,
+        rate: u32,
+    ) -> Result<Option<Tap>, MediaError> {
+        let delay = graph_latency_frames(&shot.audio_mix.lookahead_milliseconds(), rate) as u64;
+        let inputs = |clock, end: u64| {
+            resolved_runs(
+                shot,
+                Some(kind),
+                from..end.saturating_add(delay),
+                rate,
+                clock,
+            )
+        };
+        let program = inputs(*self, edge.end)?;
+        let Some(first_detector) = program.iter().find(|run| run.input == Input::Detector) else {
+            return Ok(None);
+        };
+        let full = inputs(self.both_inputs(), edge.start)?;
+        let context = program.iter().filter(|run| run.input != Input::Program);
+        // Shared and detector tracks are summed separately. Preserve the
+        // ordinary track's addition order if both groups use the same track.
+        let last_shared = program.iter().rfind(|run| run.input == Input::Shared);
+        if last_shared.is_none_or(|run| run.segment.track.id != first_detector.segment.track.id)
+            && context.clone().count() == full.len()
+            && context.zip(&full).all(|(a, b)| a.same_input(b))
+        {
+            return Ok(Some(Tap::BeforeCut));
+        }
+        // A nested shot can supply the last sample on the other clock.
+        // Its long run may replace that short read only with the same preroll.
+        if let [own, detector] = program.as_slice()
+            && own.input == Input::Program
+            && detector.input == Input::Detector
+            && let [both, tail] = full.as_slice()
+            && own.same_clip(detector)
+            && detector.same_input(both)
+            && both.span.project_end == edge.start
+            && tail.span.project_start == edge.start
+            && tail.span.project_end == edge.end
+            && own.same_clip(tail)
+            && own.child == tail.child
+            && own.span.from_sample(edge.start) == tail.span
+        {
+            if own.same_preroll(tail, shot, rate, from) {
+                return Ok(Some(Tap::AfterCut));
+            }
+            if edge.end > edge.start.saturating_add(delay) {
+                return Ok(None);
+            }
+            // Both parents still need the same prefix. Only the ordinary
+            // mix's lookahead must replay the suffix from its later anchor.
+            self.edge = Some(Edge {
+                separate_tail: true,
+                ..edge
+            });
+            return Ok(Some(Tap::BeforeCut));
+        }
+        Ok(None)
+    }
+
+    pub(super) fn pair_inputs(
+        self,
+        runs: &mut Vec<MixRun<'_>>,
+        timeline: Timeline<'_>,
+        rate: u32,
+        input: &std::ops::Range<u64>,
+    ) -> Result<(), MediaError> {
+        if let Some(edge) = self.edge {
+            let tail = runs
+                .first()
+                .filter(|_| edge.separate_tail)
+                .map(|own| MixRun {
+                    segment: own.segment.clone(),
+                    span: own.span.from_sample(edge.start),
+                    child: own.child,
+                    input: Input::Detector,
+                });
+            if let [own, detector] = runs.as_mut_slice()
+                && own.input == Input::Program
+                && detector.input == Input::Detector
+                && own.span.project_start == detector.span.project_start
+                && own.span.source_start == detector.span.source_start
+                && own.span.project_end == edge.end
+                && detector.span.project_end == edge.start
+                && let Some(tap) = own.shared_tap(detector, timeline, rate, input.start)?
+            {
+                own.input = Input::Paired(tap);
+                runs.pop();
+            }
+            runs.extend(tail);
+        } else if rate != AUDIO_EDIT_RATE && runs.iter().any(|run| run.child.edge.is_some()) {
+            let mut joined: Vec<MixRun<'_>> = Vec::with_capacity(runs.len());
+            for mut run in runs.drain(..) {
+                if let Some(left) = joined.last_mut()
+                    && left.input == Input::Shared
+                    && left.span.project_end == run.span.project_start
+                    && left.span.source_end == run.span.source_start
+                    && run.span.project_end <= input.end
+                    && let Some(tap) = run.shared_tap(left, timeline, rate, input.start)?
+                {
+                    left.span.project_end = run.span.project_end;
+                    left.span.source_end = run.span.source_end;
+                    left.child = run.child;
+                    left.input = Input::Joined(tap);
+                } else {
+                    joined.push(run);
+                }
+            }
+            *runs = joined;
+        }
+        Ok(())
+    }
+}
+
+impl MixRun<'_> {
+    // The same child can supply two simultaneous tracks to an edge mixer,
+    // or one continuous output ending with the edge. Both must start with
+    // exactly the history each separate request would have decoded.
+    fn shared_tap(
+        &mut self,
+        full: &Self,
+        timeline: Timeline<'_>,
+        rate: u32,
+        from: u64,
+    ) -> Result<Option<Tap>, MediaError> {
+        if let Some(edge) = self.child.edge
+            && self.same_clip(full)
+            && self.child.both_inputs() == full.child
+            && edge.start == full.span.source_end
+            && edge.end == self.span.source_end
+            && let SoundSource::Shot(id) = self.segment.source
+            && let Some(shot) = timeline.project.composite_timeline(id)
+        {
+            let start = self.span.from_sample(from).source_start;
+            let full_start = full.span.from_sample(from).source_start;
+            let anchor = self.child.decode_start(shot, start, rate);
+            if start == full_start || anchor == self.child.decode_start(shot, full_start, rate) {
+                return self
+                    .child
+                    .tap(shot, self.segment.track.kind, edge, anchor, rate);
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn trim_for_edge(&mut self, edge: Edge, input: &std::ops::Range<u64>) -> bool {
+        let span = &mut self.span;
+        let end = span.project_end.min(input.end);
+        // EdgeMix substitutes the program here. Keep a detector that plays
+        // beyond the cut continuous so its filters retain their own history.
+        if self.input == Input::Detector && end <= edge.end {
+            span.project_end = span.project_end.min(edge.start);
+            if span.project_end <= span.project_start.max(input.start) {
+                return false;
+            }
+        }
+        if let SoundSource::Shot(_) = self.segment.source {
+            // Crop the requested output. The child adds its own preroll and lookahead.
+            let length = span.project_end.min(input.end) - span.project_start;
+            span.source_end = span
+                .source_end
+                .min(span.source_start.saturating_add(length));
+        }
+        true
+    }
+
     fn shares_cut(&self, next: &Self) -> bool {
         let flat = |run: &SoundSegment<'_>| {
             run.clip.audio_gain_curve.is_none()
@@ -377,6 +603,7 @@ struct ShotAudio {
     frames: bool,
     recordings: bool,
     effects: bool,
+    whole_gain_mix: Option<(Rational, TimeCode)>,
 }
 
 fn has_effects(timeline: Timeline<'_>) -> bool {
@@ -398,17 +625,33 @@ fn shot_audio(
         && let Some(shot) = timeline.project.composite_timeline(id)
     {
         audio.effects = has_effects(shot);
+        let mix = shot.audio_mix;
+        let gains_only = mix.buses.is_empty()
+            && mix.master.effects.iter().all(|effect| {
+                matches!(
+                    effect.name.as_str(),
+                    "audio_gate" | "audio_compressor" | "audio_true_peak_limiter"
+                )
+            });
+        audio.whole_gain_mix = gains_only.then_some((shot.fps, shot.duration));
         for clip in shot.tracks.iter().flat_map(|track| &track.clips) {
             if let Some(child) = clip.content.composite() {
                 let nested = shot_audio(shot, child, known, depth + 1);
                 audio.frames |= nested.frames;
                 audio.recordings |= nested.recordings;
                 audio.effects |= nested.effects;
+                if nested.whole_gain_mix != audio.whole_gain_mix
+                    || clip.enabled_curve.is_some()
+                    || clip.timeline_start != TimeCode::ZERO
+                    || clip.source_range != (TimeCode::ZERO..shot.duration)
+                {
+                    audio.whole_gain_mix = None;
+                }
             } else {
                 audio.frames |= clip.content.is_media();
                 audio.recordings |= clip.sample_audio().is_some();
             }
-            if audio.frames && audio.recordings && audio.effects {
+            if audio.frames && audio.recordings && audio.effects && audio.whole_gain_mix.is_none() {
                 break;
             }
         }

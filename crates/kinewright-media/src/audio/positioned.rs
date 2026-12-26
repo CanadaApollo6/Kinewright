@@ -1,7 +1,7 @@
 //! Absolute source frames for edits. A later frame proves a gap. Only a
 //! drained decoder proves the end of the source.
 
-use std::{ops::Range, path::Path};
+use std::{collections::VecDeque, ops::Range, path::Path};
 
 use ffmpeg_next as ffmpeg;
 use kinewright_core::{ExportCancellation, MediaError};
@@ -119,8 +119,8 @@ pub(crate) fn read_positioned_stereo(
     })
 }
 
-/// Continue within one fixed codec block. Only a converted packet straddling
-/// the last read needs to survive alongside the decoder and its clocks.
+/// Continue within one fixed codec block, including any sound already
+/// decoded to check the next timestamp.
 #[derive(Default)]
 pub(super) struct Stream {
     block: Option<Block>,
@@ -137,7 +137,99 @@ struct Position {
     run: Option<Run>,
     previous_end: Option<i64>,
     run_start: i64,
-    tail: Option<(i64, ffmpeg::frame::Audio)>,
+    tail: VecDeque<(i64, ffmpeg::frame::Audio)>,
+    ahead: Option<ffmpeg::frame::Audio>,
+    cold: Option<Cold>,
+}
+
+struct Cold {
+    recording: Option<packet_index::Recording>,
+    source: Option<CertifiedSource>,
+    sent: usize,
+    audio_span: Option<(i64, i64)>,
+}
+
+impl Cold {
+    // Restart the allowance at each audio packet. A long interleaved
+    // recording can have many more video packets than a video-only tail.
+    fn next_packet(
+        &self,
+        decoder: &mut AudioDecoder,
+    ) -> Result<Option<ffmpeg::Packet>, MediaError> {
+        const BUDGET: usize = 8 * 1024 * 1024;
+        if self.sent == 0 {
+            return decoder.read_packet();
+        }
+        let mut skipped = 0;
+        let mut bytes = 0_usize;
+        let mut span = self.audio_span;
+        let horizon = self
+            .audio_span
+            .map(|(start, _)| start.saturating_add(i64::from(AUDIO_RATE) / 10));
+        decoder.read_until_audio(|packet, input| {
+            skipped += 1;
+            bytes = bytes.saturating_add(packet.size());
+            // Even uncompressed pictures can arrive between two adjacent
+            // audio packets. Follow up to 100 ms of advancing video within
+            // the known sound interval. Only audio can clear the window.
+            span = span.and_then(|(previous, end)| {
+                let stream = input.stream(packet.stream())?;
+                let stamp = nearest_sample(packet.dts()?, stream.time_base(), AUDIO_RATE);
+                (stream.parameters().medium() == ffmpeg::media::Type::Video
+                    && (previous < stamp || (skipped == 1 && previous == stamp))
+                    && stamp <= end)
+                    .then_some((stamp, end))
+            });
+            let advancing = span
+                .zip(horizon)
+                .is_some_and(|((stamp, _), until)| stamp <= until || bytes < 2 * BUDGET);
+            skipped >= 128 || (skipped >= 8 && bytes >= BUDGET && !advancing)
+        })
+    }
+
+    fn check_tail(
+        &self,
+        decoder: &mut AudioDecoder,
+        window: &Window<'_>,
+    ) -> Result<bool, MediaError> {
+        let recording = self.recording.as_ref().ok_or_else(uncertain)?;
+        let index = packet_index::INDEXES.live(&decoder.path, recording, self.source.as_ref());
+        packet_index::check_wanted(decoder.cancel.as_ref())?;
+        decoder.input.check_reads(&decoder.path)?;
+        if index.is_empty() || !recording.unchanged() {
+            return Err(uncertain());
+        }
+        if let Some(first) = index.disputed_from
+            && window.at(first, decoder.stream.rate)? < window.range.end
+        {
+            return Err(uncertain());
+        }
+        Ok(index.all_packets_read(self.sent))
+    }
+}
+
+impl Position {
+    fn resume(&mut self, window: &mut Window<'_>) -> Result<(), MediaError> {
+        while let Some((start, frame)) = self.tail.front() {
+            window.copy(frame, *start)?;
+            if window.through > window.range.end {
+                break;
+            }
+            self.tail.pop_front();
+        }
+        Ok(())
+    }
+
+    fn retain(&mut self, start: i64, frame: ffmpeg::frame::Audio) -> bool {
+        // Several short packets can fit inside the allowed timestamp jitter.
+        let bytes = |audio: &ffmpeg::frame::Audio| audio.data(0).len() as u64 * 2;
+        let held = self.tail.iter().map(|(_, audio)| bytes(audio)).sum::<u64>();
+        if held + bytes(&frame) > MAX_TAIL_BYTES {
+            return false;
+        }
+        self.tail.push_back((start, frame));
+        true
+    }
 }
 
 enum BlockEnd {
@@ -148,8 +240,8 @@ enum BlockEnd {
 }
 
 impl Stream {
-    /// Fill a zeroed range from one source. Validate the index through the
-    /// final guard up front, even when the mixer reads it in pieces.
+    /// A complete index covers the final guard up front. A cold reader
+    /// checks each requested range, including its guards, before returning.
     pub(super) fn read(
         &mut self,
         path: &Path,
@@ -202,14 +294,27 @@ impl Stream {
             } else {
                 let mut decoder =
                     AudioDecoder::open_with(path, AUDIO_RATE, 2, from..limit, &options)?;
-                kinewright_media_input::packet_samples::read_only(
-                    &mut decoder.input,
-                    decoder.stream.index,
-                );
+                let mut state = Position::default();
+                if options.live.is_some()
+                    && let Begun::Uncounted(recording) = &mut decoder.begun
+                {
+                    // Discarding video inside FFmpeg can hide the whole tail in one read.
+                    state.cold = Some(Cold {
+                        recording: recording.take(),
+                        source: options.source.cloned(),
+                        sent: 0,
+                        audio_span: None,
+                    });
+                } else {
+                    kinewright_media_input::packet_samples::read_only(
+                        &mut decoder.input,
+                        decoder.stream.index,
+                    );
+                }
                 Block {
                     decoder,
                     next: from,
-                    state: Position::default(),
+                    state,
                 }
             };
             let target = *origin.get_or_insert(block.decoder.target_sample);
@@ -254,30 +359,10 @@ impl AudioDecoder {
         // A backward seek can land on picture in the gap. The packet index
         // can still place the first sound beyond the requested start.
         let unindexed_seek = matches!(self.begun, Begun::Sought(None));
-        if let Some((start, tail)) = state.tail.take() {
-            self.input.check_reads(&self.path)?;
-            window.copy(&tail, start)?;
-            if window.through >= window.range.end {
-                state.tail = Some((start, tail));
-                return Ok(BlockEnd::Filled);
-            }
-        }
-        loop {
-            packet_index::check_wanted(self.cancel.as_ref())?;
-            self.input.check_reads(&self.path)?;
-            let Some(decoded) = self.receive_decoded()? else {
-                if self.eof_sent {
-                    self.finish_run(&mut window)?;
-                    return Ok(if window.through > window.range.end {
-                        BlockEnd::Reopen
-                    } else {
-                        BlockEnd::Eof(u64::try_from(window.through).unwrap_or(0))
-                    });
-                }
-                self.send_next_packet()?;
-                continue;
-            };
-            let stamp = self.edit_timestamp(&decoded)?;
+        self.input.check_reads(&self.path)?;
+        state.resume(&mut window)?;
+        let mut filled = BlockEnd::Filled;
+        while let Some((decoded, stamp)) = self.next_edit_frame(state, &mut window)? {
             let size = i64::try_from(decoded.samples()).map_err(backend)?;
             // The index has already followed drift from the first packet.
             // Use every resulting position so a seek never resets that prediction.
@@ -300,16 +385,14 @@ impl AudioDecoder {
                     return Ok(BlockEnd::RetryAt(0));
                 }
                 self.finish_run(&mut window)?;
-                let base = ffmpeg::Rational(1, i32::try_from(decoded.rate()).map_err(backend)?);
-                window.run_start = nearest_sample(first, base, AUDIO_RATE)
-                    .checked_add(offset)
-                    .ok_or_else(uncertain)?;
+                window.run_start = window.at(first, decoded.rate())?;
                 if state.previous_end.is_none()
                     && first > stamp
                     && matches!(self.begun, Begun::Sought(Some(_)))
                 {
                     // A slow timestamp clock can consume all the preroll.
                     // Correct once against the fixed decoder origin.
+                    let base = ffmpeg::Rational(1, i32::try_from(decoded.rate()).map_err(backend)?);
                     let delay = nearest_sample(first.saturating_sub(stamp), base, AUDIO_RATE);
                     if self.target_sample == target
                         && delay.unsigned_abs() > super::preroll_samples(AUDIO_RATE) / 2
@@ -340,21 +423,93 @@ impl AudioDecoder {
             state.previous_end = Some(end);
             let converted = self.resample(&decoded)?;
             let start = window.write(&converted, self.clock.as_mut().expect("started run"))?;
-            if window.through >= window.range.end {
-                state.run_start = window.run_start;
-                if window.through > window.range.end
-                    && window.range.end < self.end_sample.cast_signed()
-                {
-                    // A rare oversized packet can be decoded again instead
-                    // of retaining an unbounded buffer between mix chunks.
-                    if converted.data(0).len() as u64 * 2 > MAX_TAIL_BYTES {
-                        return Ok(BlockEnd::Reopen);
-                    }
-                    state.tail = Some((start, converted));
-                }
-                return Ok(BlockEnd::Filled);
+            state.run_start = window.run_start;
+            if window.through > window.range.end
+                && window.range.end < self.end_sample.cast_signed()
+                && converted.samples() > 0
+                && !state.retain(start, converted)
+            {
+                // An oversized tail can be decoded again, but must still
+                // pass the same timestamp check before this read returns.
+                filled = BlockEnd::Reopen;
             }
         }
+        if window.through >= window.range.end {
+            return Ok(filled);
+        }
+        self.finish_run(&mut window)?;
+        Ok(if window.through > window.range.end {
+            BlockEnd::Reopen
+        } else {
+            BlockEnd::Eof(u64::try_from(window.through).unwrap_or(0))
+        })
+    }
+
+    fn next_edit_frame(
+        &mut self,
+        state: &mut Position,
+        window: &mut Window<'_>,
+    ) -> Result<Option<(ffmpeg::frame::Audio, i64)>, MediaError> {
+        let ready = window.through >= window.range.end;
+        if ready && !matches!(self.begun, Begun::Uncounted(_)) {
+            return Ok(None);
+        }
+        let decoded = loop {
+            packet_index::check_wanted(self.cancel.as_ref())?;
+            self.input.check_reads(&self.path)?;
+            if let Some(frame) = state.ahead.take() {
+                break frame;
+            }
+            if let Some(frame) = self.receive_decoded()? {
+                break frame;
+            }
+            if self.eof_sent {
+                return Ok(None);
+            }
+            if ready {
+                window.lookahead_left =
+                    window.lookahead_left.checked_sub(1).ok_or_else(uncertain)?;
+            }
+            let Some(cold) = state.cold.as_mut() else {
+                self.send_next_packet()?;
+                continue;
+            };
+            let mut packet = cold.next_packet(self)?;
+            if packet
+                .as_ref()
+                .is_some_and(|p| p.stream() != self.stream.index)
+            {
+                // The complete index can clear a filled window. Only the
+                // last audio packet lets us drain a codec or its filter.
+                packet = if cold.check_tail(self, window)? {
+                    None
+                } else if ready {
+                    return Ok(None);
+                } else {
+                    self.read_packet()?
+                };
+            }
+            if let Some(audio) = &packet {
+                cold.sent += 1;
+                cold.audio_span = audio.dts().and_then(|start| {
+                    let end = start.checked_add(audio.duration())?;
+                    let at = |ts| nearest_sample(ts, self.stream.time_base, AUDIO_RATE);
+                    Some((at(start), at(end)))
+                });
+            }
+            self.send_audio_packet(packet)?;
+        };
+        let stamp = self.edit_timestamp(&decoded)?;
+        // A stamp can dispute the preceding sound. Follow the clock
+        // through any jitter until a stamp clears this window.
+        if ready {
+            let first = stamp.min(state.previous_end.ok_or_else(uncertain)?);
+            if window.at(first, self.stream.rate)? >= window.range.end {
+                state.ahead = Some(decoded);
+                return Ok(None);
+            }
+        }
+        Ok(Some((decoded, stamp)))
     }
 
     fn edit_timestamp(&self, decoded: &ffmpeg::frame::Audio) -> Result<i64, MediaError> {
@@ -452,6 +607,7 @@ struct Window<'a> {
     run_start: i64,
     through: i64,
     offset: i64,
+    lookahead_left: usize,
 }
 
 impl<'a> Window<'a> {
@@ -475,7 +631,15 @@ impl<'a> Window<'a> {
             output: output.as_chunks_mut::<2>().0,
             run_start: state.run_start,
             offset,
+            lookahead_left: packet_index::MAX_SILENT_PACKETS,
         })
+    }
+
+    fn at(&self, native: i64, rate: u32) -> Result<i64, MediaError> {
+        let base = ffmpeg::Rational(1, i32::try_from(rate).map_err(backend)?);
+        nearest_sample(native, base, AUDIO_RATE)
+            .checked_add(self.offset)
+            .ok_or_else(uncertain)
     }
 
     fn write(
