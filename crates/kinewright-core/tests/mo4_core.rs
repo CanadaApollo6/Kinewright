@@ -1046,3 +1046,89 @@ fn unchanged_points_keep_linked_points_hidden_by_a_trim() {
     remove_speed_point(&mut document, 80);
     assert_eq!(document, trimmed);
 }
+
+#[test]
+fn a_last_point_on_low_rate_footage_still_reads_the_original_speed() {
+    for (rate, frames) in [(5, 10), (10, 100)] {
+        let mut document = project();
+        document.fps = Rational::new(60, 1).unwrap();
+        document.media_pool[0].fps = Rational::new(rate, 1).unwrap();
+        document.media_pool[0].duration = TimeCode(frames);
+        let clip = place(&mut document, V1, 1, 0, frames / 2);
+        let original = document.clone();
+        let last = document.duration.0 - 1;
+        edit_speed_line(&mut document, |line| {
+            line.add_point(TimeCode(last)).unwrap();
+        });
+        let encoded = serde_json::to_vec(&document).unwrap();
+        let mut reopened: Document = serde_json::from_slice(&encoded).unwrap();
+        let line = SpeedLine::of(&reopened, reopened.clip(clip).unwrap()).unwrap();
+        let point = line.points().next().unwrap();
+        assert_eq!(point.at, TimeCode(last));
+        assert_eq!((point.before, point.after), (REAL_TIME, REAL_TIME));
+        remove_speed_point(&mut reopened, last);
+        assert!(reopened.clip(clip).unwrap().plays_in_real_time());
+        assert_eq!(reopened, original);
+    }
+}
+
+#[test]
+fn removing_the_shared_point_keeps_each_recordings_own_hidden_points() {
+    for hidden in [ClipId(1), ClipId(2)] {
+        let mut document = project();
+        document.fps = Rational::new(24, 1).unwrap();
+        for (track, id) in [(V1, ClipId(1)), (A1, ClipId(2))] {
+            let (rate, source) = if id == hidden {
+                (24, TimeCode(0)..TimeCode(200))
+            } else {
+                (30, TimeCode(20)..TimeCode(220))
+            };
+            document.media_pool[usize::try_from(id.0 - 1).unwrap()].fps =
+                Rational::new(rate, 1).unwrap();
+            apply(
+                &mut document,
+                &Operation::AddClip {
+                    track,
+                    asset: AssetId(id.0),
+                    at: TimeCode::ZERO,
+                    source,
+                },
+            );
+        }
+        // A point beyond this recording's trim predates the link. Only that
+        // recording should retain its curve after the shared point is gone.
+        let mut line = SpeedLine::of(&document, document.clip(hidden).unwrap()).unwrap();
+        line.add_point(TimeCode(170)).unwrap();
+        let ops = line.operations(&document, hidden, &[hidden]).unwrap();
+        apply_batch(&mut document, &ops).unwrap();
+        apply(
+            &mut document,
+            &Operation::TrimRemappedClip {
+                clip: hidden,
+                start: TimeCode::ZERO,
+                end: TimeCode(160),
+            },
+        );
+        apply(
+            &mut document,
+            &Operation::LinkClips {
+                clips: vec![ClipId(1), ClipId(2)],
+            },
+        );
+        let original = document.clone();
+        edit_speed_line(&mut document, |line| {
+            line.add_point(TimeCode(79)).unwrap();
+        });
+        remove_speed_point(&mut document, 79);
+        for id in [ClipId(1), ClipId(2)] {
+            let now = document.clip(id).unwrap();
+            assert_eq!(
+                now.source_range,
+                original.clip(id).unwrap().source_range,
+                "hidden point on {hidden:?}, measuring {id:?}"
+            );
+            assert_eq!(now.plays_in_real_time(), id != hidden);
+        }
+        assert_eq!(document, original);
+    }
+}
