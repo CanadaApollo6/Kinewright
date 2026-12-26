@@ -503,3 +503,23 @@ fn releasing_the_picker_keeps_other_edits_made_during_the_drag() {
     bench.settle();
     assert_eq!(*bench.document(), *before_release);
 }
+
+#[test]
+fn releasing_on_the_displayed_colour_supersedes_a_queued_picker_change() {
+    let mut bench = sparse_fill(&[(0, 0), (40, 160)]);
+    let before = bench.document();
+    let shade = drag_to_pink(&mut bench, "Fill");
+    let red = shade + egui::vec2(300.0, 20.0);
+    bench.frame(vec![egui::Event::PointerMoved(red)], SECTION);
+    bench.settle();
+    let displayed = bench.document();
+    assert_eq!(fills(&bench, &[0])[0][1], 0);
+
+    bench.frame(vec![egui::Event::PointerMoved(shade)], SECTION);
+    bench.frame(vec![button(red, false)], SECTION);
+    bench.settle();
+    assert_eq!(*bench.document(), *displayed);
+    bench.app.undo();
+    bench.settle();
+    assert_eq!(*bench.document(), *before);
+}

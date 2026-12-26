@@ -277,24 +277,23 @@ impl Row<'_> {
         let mut rgb = [stored.r, stored.g, stored.b];
         ui.horizontal(|ui| {
             ui.label(label);
-            let picker = ui.add_enabled_ui(self.on_clip() || !keyed, |ui| {
-                ui.color_edit_button_srgb(&mut rgb)
-            });
-            let picker = picker.inner;
+            let picker = if keyed {
+                ui.add_enabled_ui(self.on_clip(), |ui| keys.picker(ui, self.at, rgb, pending))
+                    .inner
+            } else {
+                let picker = ui.color_edit_button_srgb(&mut rgb);
+                if picker.clicked() {
+                    pending.begin_gesture();
+                }
+                if picker.changed() {
+                    let (operations, unchanged) = self.plain_color(names, rgb);
+                    let key = motion_coalesce_key(self.clip.id, self.effect.id, names[0]);
+                    pending.extend_live_value(operations, key, unchanged);
+                }
+                picker
+            };
             record_strip_rect(label, picker.rect);
             badge(ui, keyed);
-            if picker.clicked() {
-                pending.begin_gesture();
-            }
-            if picker.changed() {
-                let (operations, unchanged) = if keyed {
-                    keys.with_key(self.at, Some(rgb))
-                } else {
-                    self.plain_color(names, rgb)
-                };
-                let key = motion_coalesce_key(self.clip.id, self.effect.id, names[0]);
-                pending.extend_live_value(operations, key, unchanged);
-            }
         });
         keys.rows(ui, pending);
         ui.horizontal(|ui| {

@@ -27,14 +27,19 @@ pub(super) struct ColorKeys<'a> {
     pub(super) duration: TimeCode,
 }
 
+#[derive(Clone)]
+struct PickerDrag {
+    start: Effect,
+    rgb: [u8; 3],
+}
+
 impl ColorKeys<'_> {
     pub(super) fn keyed(&self) -> bool {
         (self.names.iter()).any(|name| self.effect.keyframes.contains_key(*name))
     }
 
-    /// A curve for every channel, all with keys on the same frames: the frames
-    /// where any channel has one. A key that was missing holds what its channel
-    /// shows there, so a later write leaves the colour of those frames alone.
+    /// Display one row wherever any channel has a key. Fill gaps with the
+    /// channel's sampled value so the row can move as a whole.
     fn curves(&self) -> [AutomationCurve; 3] {
         let mut frames: BTreeMap<TimeCode, Keyframe> = BTreeMap::new();
         for name in self.names {
@@ -81,16 +86,46 @@ impl ColorKeys<'_> {
             .unwrap_or(0)
     }
 
+    /// Only the segments meeting the edited row need other rows' samples.
+    /// Writing a sample into any other segment would restart its easing.
+    fn edited_segment(
+        &self,
+        name: &str,
+        at: TimeCode,
+        mut curve: AutomationCurve,
+    ) -> AutomationCurve {
+        let Some(stored) = self.effect.keyframes.get(name) else {
+            return curve;
+        };
+        let keys = &stored.keyframes;
+        let mut left = keys.partition_point(|key| key.at < at);
+        let right = keys.partition_point(|key| key.at <= at);
+        if left < right
+            && let Ok(index) = curve.keyframes.binary_search_by_key(&at, |key| key.at)
+            && keys[left].value == curve.keyframes[index].value
+        {
+            if keys[left].interpolation == curve.keyframes[index].interpolation {
+                return stored.clone();
+            }
+            // Easing alone affects only the outgoing segment.
+            left = right;
+        }
+        let from = left.checked_sub(1).map(|i| keys[i].at);
+        let to = keys.get(right).map(|key| key.at);
+        curve.keyframes.retain(|key| {
+            (from.is_none_or(|start| key.at >= start) && to.is_none_or(|end| key.at <= end))
+                || keys.binary_search_by_key(&key.at, |held| held.at).is_ok()
+        });
+        curve.reanchor_moved_keys(stored, self.duration);
+        curve
+    }
+
     /// The operations that store `curves`, and whether they change nothing.
     fn stored(&self, curves: [AutomationCurve; 3]) -> (Vec<Operation>, bool) {
         let mut unchanged = true;
         let operations = (self.names.into_iter().zip(curves))
-            .map(|(name, mut curve)| {
-                let before = self.effect.keyframes.get(name);
-                if let Some(before) = before {
-                    curve.reanchor_moved_keys(before, self.duration);
-                }
-                unchanged &= before == Some(&curve);
+            .map(|(name, curve)| {
+                unchanged &= self.effect.keyframes.get(name) == Some(&curve);
                 Operation::SetEffectKeyframes {
                     clip: self.clip.id,
                     effect: self.effect.id,
@@ -104,8 +139,12 @@ impl ColorKeys<'_> {
 
     /// Add a key for the whole colour, or change the channels the picker edited.
     pub(super) fn with_key(&self, at: TimeCode, rgb: Option<[u8; 3]>) -> (Vec<Operation>, bool) {
+        self.stored(self.key_curves(at, rgb))
+    }
+
+    fn key_curves(&self, at: TimeCode, rgb: Option<[u8; 3]>) -> [AutomationCurve; 3] {
         let curves = self.curves();
-        self.stored(std::array::from_fn(|index| {
+        std::array::from_fn(|index| {
             let name = self.names[index];
             let current = self.channel(name, at);
             let value = rgb.map_or(current, |color| i64::from(color[index]));
@@ -122,8 +161,80 @@ impl ColorKeys<'_> {
             if before > 0 && curve.keyframes.get(before).is_none_or(|key| key.at != at) {
                 next.keyframes[before].interpolation = curve.keyframes[before - 1].interpolation;
             }
-            next
-        }))
+            self.edited_segment(name, at, next)
+        })
+    }
+
+    /// The document can show any earlier request from this drag. Rebuild that
+    /// preview at the displayed colour and rewind only the channels that match.
+    fn picker_start(&self, at: TimeCode, stored: [u8; 3], drag: Option<PickerDrag>) -> Effect {
+        let mut start = self.effect.clone();
+        let Some(mut drag) = drag else {
+            return start;
+        };
+        let original = ColorKeys {
+            effect: &drag.start,
+            ..*self
+        };
+        let preview = original.key_curves(at, Some(stored));
+        for (name, curve) in self.names.into_iter().zip(preview) {
+            if start.keyframes.get(name) != Some(&curve) {
+                continue;
+            }
+            if let Some(held) = drag.start.keyframes.remove(name) {
+                start.keyframes.insert(name.to_owned(), held);
+            } else {
+                start.keyframes.remove(name);
+            }
+        }
+        start
+    }
+
+    pub(super) fn picker(
+        &self,
+        ui: &mut egui::Ui,
+        at: TimeCode,
+        stored: [u8; 3],
+        pending: &mut InspectorEdits,
+    ) -> egui::Response {
+        let id = ui.auto_id_with((self.clip.id, self.effect.id, self.names[0], at));
+        let (pressed, down, released) = ui.input(|input| {
+            let pointer = &input.pointer;
+            (
+                pointer.primary_pressed(),
+                pointer.primary_down(),
+                pointer.primary_released(),
+            )
+        });
+        let drag = ui.data_mut(|data| {
+            let drag = data.get_temp::<PickerDrag>(id);
+            if pressed || !down {
+                data.remove::<PickerDrag>(id);
+            }
+            drag.filter(|_| !pressed && (down || released))
+        });
+        // Let the widget compare against its last request even if the document
+        // hasn't caught up. A release can carry the final colour.
+        let previous = drag.as_ref().map_or(stored, |drag| drag.rgb);
+        let mut rgb = previous;
+        let picker = ui.color_edit_button_srgb(&mut rgb);
+        if picker.clicked() {
+            pending.begin_gesture();
+        }
+        if picker.changed() && rgb != previous {
+            let start = self.picker_start(at, stored, drag);
+            let original = ColorKeys {
+                effect: &start,
+                ..*self
+            };
+            let (operations, unchanged) = self.stored(original.key_curves(at, Some(rgb)));
+            let key = motion_coalesce_key(self.clip.id, self.effect.id, self.names[0]);
+            pending.extend_live_value(operations, key, unchanged);
+            if down {
+                ui.data_mut(|data| data.insert_temp(id, PickerDrag { start, rgb }));
+            }
+        }
+        picker
     }
 
     /// One row for each frame that has a key.
@@ -135,7 +246,7 @@ impl ColorKeys<'_> {
         let focus = focused_key_frame(ui, self.clip.id);
         for index in 0..curves[0].keyframes.len() {
             let key = curves[0].keyframes[index];
-            let action = self.row(ui, &curves, index, focus == Some(key.at));
+            let action = self.row(ui, &curves, index, focus == Some(key.at), pending);
             if action.gesture_started {
                 pending.begin_gesture();
             }
@@ -150,35 +261,30 @@ impl ColorKeys<'_> {
                     name: (*name).to_owned(),
                     at: key.at,
                 }));
-            } else if let Some((at, rgb, easing)) = action.edited {
-                let (operations, unchanged) = if at == key.at && easing.is_none() {
-                    self.with_key(at, Some(rgb))
-                } else {
-                    let mut values = rgb.into_iter();
-                    let next = curves.clone().map(|curve| {
-                        let value = values.next().map_or(0, i64::from);
-                        let held = curve.keyframes[index];
-                        let action = KeyframeRowAction {
-                            edited: Some(Keyframe {
-                                at,
-                                value,
-                                interpolation: easing.unwrap_or(held.interpolation),
-                                ..held
-                            }),
-                            ..KeyframeRowAction::default()
-                        };
-                        apply_keyframe_row_action(
-                            &curve,
-                            index,
-                            &action,
-                            0..=255,
-                            -MAX_KEY_FRAME_OFFSET,
-                        )
-                        .and_then(super::CurveWrite::into_curve)
-                        .unwrap_or(curve)
-                    });
-                    self.stored(next)
-                };
+            } else if let Some((at, easing)) = action.edited {
+                let next = std::array::from_fn(|channel| {
+                    let curve = &curves[channel];
+                    let held = curve.keyframes[index];
+                    let action = KeyframeRowAction {
+                        edited: Some(Keyframe {
+                            at,
+                            interpolation: easing.unwrap_or(held.interpolation),
+                            ..held
+                        }),
+                        ..KeyframeRowAction::default()
+                    };
+                    let edited = apply_keyframe_row_action(
+                        curve,
+                        index,
+                        &action,
+                        0..=255,
+                        -MAX_KEY_FRAME_OFFSET,
+                    )
+                    .and_then(super::CurveWrite::into_curve)
+                    .unwrap_or_else(|| curve.clone());
+                    self.edited_segment(self.names[channel], key.at, edited)
+                });
+                let (operations, unchanged) = self.stored(next);
                 if action.live {
                     let key = motion_coalesce_key(self.clip.id, self.effect.id, self.names[0]);
                     pending.extend_live_value(operations, key, unchanged);
@@ -205,14 +311,15 @@ impl ColorKeys<'_> {
         curves: &[AutomationCurve; 3],
         index: usize,
         focused: bool,
+        pending: &mut InspectorEdits,
     ) -> RowAction {
         let mut action = RowAction::default();
-        let mut key = curves[0].keyframes[index];
-        let current = self.easing(key.at);
+        let at = curves[0].keyframes[index].at;
+        let mut edited_at = at;
+        let current = self.easing(at);
         let stored = curves
             .each_ref()
             .map(|curve| u8::try_from(curve.keyframes[index].value).unwrap_or(u8::MAX));
-        let mut rgb = stored;
         let id = (
             "color",
             self.clip.id.0,
@@ -225,23 +332,23 @@ impl ColorKeys<'_> {
                 ui.spacing_mut().interact_size.y = size::ICON_SM;
                 ui.spacing_mut().item_spacing.x = space::HALF;
                 ui.spacing_mut().button_padding = egui::vec2(space::HALF, 0.0);
-                let frame = ui.add(intent_drag_value(&mut key.at.0, |field| {
+                let frame = ui.add(intent_drag_value(&mut edited_at.0, |field| {
                     field
                         .range(-MAX_KEY_FRAME_OFFSET..=i64::from(u32::MAX))
                         .suffix(" f")
                         .update_while_editing(false)
                 }));
                 record_strip_rect("color_key_frame", frame.rect);
-                let picker = ui.color_edit_button_srgb(&mut rgb);
+                let picker = self.picker(ui, at, stored, pending);
                 record_strip_rect("color_key_value", picker.rect);
                 let easing = interpolation_choice(ui, current);
                 let remove = ui.small_button("×");
                 record_strip_rect("color_key_remove", remove.rect);
                 action.removed = remove.clicked();
-                action.gesture_started = frame.drag_started() || picker.clicked();
-                action.live = is_live_drag(&frame) || picker.changed();
-                if easing.is_some() || relative_value_changed(&frame) || picker.changed() {
-                    action.edited = Some((key.at, rgb, easing));
+                action.gesture_started = frame.drag_started();
+                action.live = is_live_drag(&frame);
+                if easing.is_some() || relative_value_changed(&frame) {
+                    action.edited = Some((edited_at, easing));
                 }
             });
         });
@@ -255,7 +362,7 @@ impl ColorKeys<'_> {
 /// What one row asked for.
 #[derive(Default)]
 struct RowAction {
-    edited: Option<(TimeCode, [u8; 3], Option<KeyframeInterpolation>)>,
+    edited: Option<(TimeCode, Option<KeyframeInterpolation>)>,
     removed: bool,
     live: bool,
     gesture_started: bool,
