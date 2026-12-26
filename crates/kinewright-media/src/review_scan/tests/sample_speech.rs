@@ -1,0 +1,206 @@
+use super::*;
+use crate::audio::{AudioMixer, count_audio_frames};
+use crate::owned_io::{ManifestFonts, PlaybackInputs};
+use kinewright_core::{AudioEdit, Operation, SampleGain};
+
+fn recording(delay: &str) -> Sources {
+    crate::initialize_ffmpeg().unwrap();
+    let directory = TempDirectory::new("sample-speech");
+    let wave = directory.path("speech.wav");
+    let movie = directory.path("source.mkv");
+    let look = Look::default();
+    let pcm: Vec<_> = (0..sample_of_frame(SOURCE_FRAMES))
+        .flat_map(|n| voice(n, look))
+        .collect();
+    std::fs::write(&wave, wav_f32(&pcm, RATE, 2)).unwrap();
+    run_ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=128x72:r=30:d=6",
+            "-itsoffset",
+            delay,
+            "-i",
+            wave.to_str().unwrap(),
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        &movie,
+    );
+    let pinned = certify(&movie)
+        .with_selected_streams(Some(0), Some(1))
+        .unwrap();
+    Sources {
+        directory,
+        look,
+        heads: Vec::new(),
+        speech: asset(&movie, SPEECH, &pinned),
+        music: asset(&movie, MUSIC, &pinned),
+        pinned: Pinned(BTreeMap::from([(SPEECH, pinned)])),
+    }
+}
+
+fn sample_cut(sources: &Sources, cut: &Cut, clips: &[ClipId]) -> (Document, ReviewExpectations) {
+    let (mut doc, mut expected) = frozen(sources, cut);
+    doc.media_pool.retain(|asset| asset.id == SPEECH);
+    doc.tracks[0].kind = TrackKind::Audio;
+    expected.segments.retain(|s| s.id.lane == ReviewLane::Audio);
+    let _deny = crate::locator::DenyLocatorOpens::enter();
+    let decoded_frames = count_audio_frames(
+        &sources.speech.path,
+        Some(&sources.pinned.source(SPEECH).unwrap()),
+        &ExportCancellation::default(),
+    )
+    .unwrap();
+    for &clip in clips {
+        Operation::EditSampleAudio {
+            clip,
+            edit: AudioEdit::Convert { decoded_frames },
+        }
+        .apply(&mut doc)
+        .unwrap();
+    }
+    (doc, expected)
+}
+
+fn mix_cut(sources: &Sources, doc: &Document) -> Vec<f32> {
+    doc.validate().unwrap();
+    let playback = PlaybackInputs::admit(
+        Arc::new(doc.clone()),
+        sources.pinned.0.clone(),
+        Arc::new(crate::LutLibrary::default()),
+        Arc::new(()),
+        ManifestFonts::bind([]),
+    )
+    .unwrap();
+    let _deny = crate::locator::DenyLocatorOpens::enter();
+    AudioMixer::for_range(doc, TimeCode::ZERO..doc.duration, RATE, 2, Some(&playback))
+        .unwrap()
+        .render_remaining()
+        .unwrap()
+}
+
+fn review(
+    sources: &Sources,
+    doc: &Document,
+    expected: &ReviewExpectations,
+    pcm: &[f32],
+) -> ReviewCheckReport {
+    let picture = raw_frames((0..doc.duration.0).map(|_| vec![16; WIDTH * HEIGHT]), false);
+    let encoded = encode_raw(sources, "mix", &picture, pcm, PLAIN);
+    let _deny = crate::locator::DenyLocatorOpens::enter();
+    check_review_artifact(
+        &File::open(&encoded.path).unwrap(),
+        &ReviewScanInputs {
+            timing: &encoded.timing,
+            expectations: expected,
+            document: doc,
+            settings: &settings(doc, false),
+            sources: &sources.pinned,
+        },
+        &TechnicalScanConfig::default(),
+        &RetainedSpeechConfig::default(),
+        &ExportCancellation::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn untranscribed_sample_cuts_keep_both_edges_without_borrowing_stream_words() {
+    let sources = recording("0.2");
+    let cut = Cut {
+        parts: vec![
+            Part {
+                source: 0..60,
+                at: 0,
+            },
+            Part {
+                source: 18..21,
+                at: 60,
+            },
+        ],
+        frames: 63,
+        ..standard_cut()
+    };
+    let (doc, mut expected) = sample_cut(&sources, &cut, &[ClipId(2)]);
+    // Only "today" is transcribed. The delayed first burst now spans
+    // 500..800 ms, so both sample cuts at 600 and 700 ms land in sound.
+    let word = expected.kept_words.known().nth(1).unwrap().clone();
+    let absent = AbsenceProof::NoRecognizedSpeechInKeptRanges;
+    expected.speech_windows = inventory(vec![word.output.clone()], absent);
+    expected.kept_words = inventory(vec![word], absent);
+    let pcm = mix_cut(&sources, &doc);
+    let burst = &pcm[2 * sample_of_frame(60)..2 * sample_of_frame(63)];
+    assert!(burst.iter().any(|v| v.abs() > 0.05));
+    let row = review(&sources, &doc, &expected, &pcm).speech;
+    let joins = |row: &ReviewRowReport| {
+        let coverage = row
+            .coverage
+            .iter()
+            .find(|c| c.unit == CoverageUnit::Joins)
+            .unwrap();
+        (coverage.checked, coverage.expected)
+    };
+    assert_eq!(joins(&row), (1, 3), "{row:?}");
+    assert_eq!(row.result, ReviewRowResult::Unknown);
+    let unmeasured: Vec<_> = row
+        .findings
+        .iter()
+        .filter(|f| f.kind == FindingKind::JoinUnmeasured)
+        .map(|f| f.output_us)
+        .collect();
+    assert_eq!(unmeasured, [[2_000_000; 2], [2_100_000; 2]]);
+
+    expected.speech_windows = inventory(Vec::new(), absent);
+    expected.kept_words = inventory(Vec::new(), absent);
+    let row = review(&sources, &doc, &expected, &pcm).speech;
+    assert_eq!(joins(&row), (0, 0));
+    assert_pass("no retained words", &row);
+}
+
+#[test]
+fn sample_gain_keys_over_one_word_are_heard_on_main_and_inside_a_shot() {
+    let sources = recording("0");
+    let (mut doc, mut expected) = sample_cut(&sources, &standard_cut(), &[ClipId(1), ClipId(2)]);
+    for clip in [ClipId(1), ClipId(2)] {
+        // The middle word of each two-second clip plays 30 dB down.
+        let gain = [(38_400, 0), (40_800, -300), (64_800, -300), (67_200, 0)]
+            .map(|(at, tenth_db)| SampleGain { at, tenth_db });
+        Operation::EditSampleAudio {
+            clip,
+            edit: AudioEdit::Shape {
+                fade_in: 0,
+                fade_out: 0,
+                gain: gain.to_vec(),
+            },
+        }
+        .apply(&mut doc)
+        .unwrap();
+    }
+    into_shot(&mut doc, &mut expected, |_| {});
+    let mut pcm = mix_cut(&sources, &doc);
+    let report = review(&sources, &doc, &expected, &pcm);
+    assert_pass("sample gain", &report.speech);
+    assert!(!report.defects.has(gain_changed), "{:?}", report.defects);
+
+    pcm[2 * sample_of_us(2_900_000)..2 * sample_of_us(3_300_000)].fill(0.0);
+    let missing = review(&sources, &doc, &expected, &pcm).speech;
+    assert!(
+        missing.has(|k| matches!(k, FindingKind::WordMissing { word_index: 5, .. })),
+        "{missing:?}"
+    );
+}
+
+#[test]
+fn static_sample_clip_gains_remain_comparable_on_main_and_inside_a_shot() {
+    let sources = recording("0");
+    let (mut doc, mut expected) = sample_cut(&sources, &standard_cut(), &[ClipId(1), ClipId(2)]);
+    doc.tracks[0].clips[0].audio_gain_tenth_db = -90;
+    into_shot(&mut doc, &mut expected, |_| {});
+    let report = review(&sources, &doc, &expected, &mix_cut(&sources, &doc));
+    assert_pass("static gain", &report.speech);
+    assert!(!report.defects.has(gain_changed), "{:?}", report.defects);
+}
