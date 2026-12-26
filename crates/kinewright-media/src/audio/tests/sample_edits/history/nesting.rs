@@ -80,8 +80,9 @@ fn check_nested_work(effects: &[Effect]) {
     let mut excess = Vec::new();
     for (rate, edge, frame) in [CUT_44100, (48_000, 1601, 1601), CUT_96000] {
         let (_media, mut doc) = gated_shot(rate, false);
+        let mut picture = [0.25, -0.125].repeat(frame);
         let mut expected = [0.375, 0.125].repeat(edge);
-        expected.extend([0.25, -0.125].repeat(frame - edge));
+        expected.extend_from_slice(&picture[2 * edge..]);
         for depth in 1..=COMPOSITE_DEPTH_MAX {
             if depth > 1 {
                 wrap_audio(&mut doc, depth as u64);
@@ -89,11 +90,20 @@ fn check_nested_work(effects: &[Effect]) {
             doc.composites.last_mut().unwrap().audio_mix.master.effects = effects.to_vec();
             doc.validate().unwrap();
             assert_eq!(doc.duration, TimeCode(1));
+            let effect = &effects[0];
+            if effect.name == "audio_eq" {
+                picture = process_buffer_static(effect, rate, 2, &picture).unwrap();
+                expected = process_buffer_static(effect, rate, 2, &expected).unwrap();
+                expected[2 * edge..].copy_from_slice(&picture[2 * edge..]);
+            } else if effect.name == "audio_true_peak_limiter" {
+                expected = process_buffer_static(effect, rate, 2, &expected).unwrap();
+                assert!(expected[0] < 0.26);
+            }
             let mut mixer = AudioMixer::open(&doc, TimeCode::ZERO, rate, 2, None).unwrap();
             check_pcm(&mixer.render_remaining().unwrap(), &expected);
             let mut work = Work::default();
             work.count(&mixer);
-            eprintln!("{rate} Hz depth {depth} {work:?}");
+            eprintln!("{} {rate} Hz depth {depth} {work:?}", effect.name);
             if rate == 48_000 {
                 assert_eq!(
                     (work.mixers, work.leaves, work.decoders, work.edges),
@@ -117,7 +127,19 @@ fn nested_gates_bound_mixed_clock_work() {
 
 #[test]
 fn nested_limiters_bound_mixed_clock_work() {
-    check_nested_work(&limiter());
+    let mut chain = limiter();
+    chain[0]
+        .parameters
+        .insert("ceiling_tenth_db".into(), ParamValue::Integer(-120));
+    check_nested_work(&chain);
+}
+
+#[test]
+fn nested_gates_preserve_each_clocks_eq_history() {
+    check_nested_work(&[
+        audio_effect(2, "audio_eq", &[("low_gain_tenth_db", -240)]),
+        audio_effect(1, "audio_gate", &[]),
+    ]);
 }
 
 fn check_excluded_recording(rate: u32, frame: usize) {
