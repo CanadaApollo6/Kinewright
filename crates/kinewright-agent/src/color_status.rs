@@ -5742,9 +5742,11 @@ mod tests {
             doc.validate().unwrap();
             let value = color_context_value(TimelineRevision(0), doc);
             assert_eq!(value["proof"]["available"], true);
-            value["color_context"]["lut_spaces"][0]["active_in_enabled_timeline"].clone()
+            value["color_context"]["lut_spaces"][0]["active_in_enabled_timeline"]
+                .as_bool()
+                .unwrap()
         };
-        assert_eq!(active(&doc), false);
+        assert!(!active(&doc));
         doc.tracks[0].clips[0].effects[0].enabled_curve = Some(step(51, 1, 0));
         assert!(active(&doc));
         apply_batch(
@@ -5758,7 +5760,7 @@ mod tests {
         .unwrap();
         assert!(active(&doc));
         doc.tracks[0].clips[0].enabled = false;
-        assert_eq!(active(&doc), false);
+        assert!(!active(&doc));
         doc.tracks[0].clips[0].enabled = true;
         // The look is enabled only at local frame 50.
         for (source, visible) in [(0..50, false), (50..51, true), (51..100, false)] {
