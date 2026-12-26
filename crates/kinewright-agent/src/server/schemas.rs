@@ -1379,6 +1379,7 @@ fn edit_plan_schema() -> std::sync::Arc<rmcp::model::JsonObject> {
     let mut schema = schema_object::<EditPlanArgs>();
     let root = std::sync::Arc::make_mut(&mut schema);
     let mut definitions = root.remove("$defs").expect("edit plan schema definitions");
+    crate::schema::restrict_clip_inputs(&mut definitions);
     let variants = definitions["Operation"]["oneOf"]
         .as_array_mut()
         .expect("Operation variants");
