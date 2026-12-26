@@ -1132,3 +1132,54 @@ fn removing_the_shared_point_keeps_each_recordings_own_hidden_points() {
         assert_eq!(document, original);
     }
 }
+
+#[test]
+fn a_shared_point_preserves_independent_points_on_unequally_trimmed_recordings() {
+    for other in [170, 60] {
+        let mut document = project();
+        document.fps = Rational::new(24, 1).unwrap();
+        document.media_pool[0].fps = document.fps;
+        document.media_pool[1].fps = document.fps;
+        // These points were set on separate recordings before the link.
+        // One is hidden after the picture. The other can be visible or lie
+        // between the trimmed end of the sound and the end of the picture.
+        for (track, asset, point, end) in [(V1, 1, 210, 200), (A1, 2, other, 160)] {
+            let clip = place(&mut document, track, asset, 0, 120);
+            let mut line = SpeedLine::of(&document, document.clip(clip).unwrap()).unwrap();
+            line.add_point(TimeCode(point)).unwrap();
+            let ops = line.operations(&document, clip, &[clip]).unwrap();
+            apply_batch(&mut document, &ops).unwrap();
+            apply(
+                &mut document,
+                &Operation::TrimRemappedClip {
+                    clip,
+                    start: TimeCode::ZERO,
+                    end: TimeCode(end),
+                },
+            );
+        }
+        apply(
+            &mut document,
+            &Operation::LinkClips {
+                clips: vec![ClipId(1), ClipId(2)],
+            },
+        );
+        let original = document.clone();
+        let sound_points = |document: &Document| {
+            let clip = document.clip(ClipId(2)).unwrap();
+            clip.time_remap
+                .iter()
+                .flat_map(|remap| &remap.curve.keyframes)
+                .map(|key| key.at.0)
+                .filter(|&at| (0..240).contains(&at))
+                .collect::<Vec<_>>()
+        };
+        edit_speed_line(&mut document, |line| {
+            line.add_point(TimeCode(79)).unwrap();
+        });
+        assert_eq!(sound_points(&document), [79.min(other), 79.max(other)]);
+        remove_speed_point(&mut document, 79);
+        assert_eq!(sound_points(&document), [other]);
+        assert_eq!(document, original);
+    }
+}
