@@ -73,7 +73,15 @@ impl KinewrightApp {
             .effects
             .iter()
             .find(|effect| effect.id == node.effect)?;
+        // Off the clip the viewer has no overlay. Start from the same
+        // first frame as the tracking range, without extending a held key.
+        let duration = session.view().clip_duration(clip).ok()?;
         let local = session.position.checked_sub(clip.timeline_start)?;
+        let local = if (TimeCode::ZERO..duration).contains(&local) {
+            local
+        } else {
+            TimeCode::ZERO
+        };
         let count =
             kinewright_core::MatteParams::from_effect(&effect.evaluated_at(local)).window_count;
         let window = u8::try_from(self.matte_overlay.selected_window(count)?).ok()?;
