@@ -1512,3 +1512,89 @@ fn speed_prefix_opens_a_rounded_line_with_its_original_source_cut() {
         .value += 1;
     assert!(document.validate().is_err());
 }
+
+#[test]
+fn speed_prefix_on_another_recording_rate_remains_exact_inside_the_ramp() {
+    let mut document = project();
+    document.fps = Rational::new(24, 1).unwrap();
+    document.media_pool[0].fps = document.fps;
+    document.media_pool[1].fps = Rational::new(25, 1).unwrap();
+    let picture = place(&mut document, V1, 1, 0, 48);
+    let sound = place(&mut document, A1, 2, 0, 50);
+    apply(
+        &mut document,
+        &Operation::LinkClips {
+            clips: vec![picture, sound],
+        },
+    );
+    edit_speed_line(&mut document, |line| {
+        line.ramp(TimeCode(25), 0, [8, 8, 8]).unwrap();
+    });
+    // The first four frames of slowing cover three original frames.
+    // Source position 24 on the picture is exactly 25 on the sound.
+    let after = shown(&document);
+    assert_eq!(after[&(V1, 25)].1.frame, TimeCode(24));
+    assert_eq!(after[&(A1, 25)].1.frame, TimeCode(25));
+}
+
+#[test]
+fn speed_prefix_reversal_keeps_a_fractional_point_next_to_a_hold() {
+    let mut curve = line(&[(0, 999), (6, 1000), (11, 4000)], 12);
+    curve.curve.keyframes[1].interpolation = KeyframeInterpolation::Hold;
+    curve.fractions = Some(Box::new(TimeRemapFractions {
+        divisor: 3,
+        remainders: vec![2, 2, 0],
+    }));
+    curve.check().unwrap();
+    let back = curve.mirrored().unwrap();
+    back.check().unwrap();
+    for at in 0..12 {
+        assert_eq!(
+            curve.position(TimeCode(at)),
+            back.position(TimeCode(11 - at))
+        );
+    }
+}
+
+#[test]
+fn speed_prefix_reduces_repeated_units_before_splitting_a_stretch() {
+    let mut document = project();
+    let picture = place(&mut document, V1, 1, 0, 50);
+    let mut curve = line(&[(0, 0), (2, 1001)], 3);
+    curve.fractions = Some(Box::new(TimeRemapFractions {
+        divisor: u64::MAX,
+        remainders: vec![u64::MAX / 3; 2],
+    }));
+    ramp(&mut document, picture, &curve);
+    let before = shown(&document);
+    edit_speed_line(&mut document, |line| {
+        line.add_point(TimeCode(1)).unwrap();
+    });
+    assert_eq!(shown(&document), before);
+    let stored = document.clip(picture).unwrap().time_remap.as_ref().unwrap();
+    let parts = stored.fractions.as_ref().unwrap();
+    assert_eq!(parts.divisor, 6);
+    assert_eq!(parts.remainders, [2, 5, 2]);
+}
+
+#[test]
+fn speed_prefix_inserting_into_a_rounded_file_keeps_the_visible_line() {
+    let mut document = project();
+    document.fps = Rational::new(24_000, 1001).unwrap();
+    document.media_pool[0].fps = Rational::new(5, 1).unwrap();
+    place(&mut document, V1, 1, 0, 100);
+    let old = line(
+        &[(-1, -208), (387, 80_706), (409, 85_294), (960, 200_200)],
+        959,
+    );
+    document.tracks[0].clips[0].time_remap = Some(Box::new(old));
+    document.validate().unwrap();
+    let before = shown(&document);
+    assert_eq!(before[&(V1, 398)].1.frame, TimeCode(83));
+    edit_speed_line(&mut document, |line| {
+        line.add_point(TimeCode(400)).unwrap();
+    });
+    let after = shown(&document);
+    assert_eq!(after[&(V1, 398)], before[&(V1, 398)]);
+    assert_eq!(after, before);
+}
