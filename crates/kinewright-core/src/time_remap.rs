@@ -643,18 +643,32 @@ impl TimeRemap {
     /// `last`, however far out of the source they lie. A segment never leaves
     /// the span of its two ends, so only the points and the edges matter.
     fn places_reached(&self, last: i64) -> (i64, i64) {
-        let inside = (self.curve.keyframes.iter())
-            .map(|key| key.at.0)
-            // The frame before a point ends a held segment.
-            .flat_map(|at| [at - 1, at])
-            .filter(|at| (0..=last).contains(at));
-        [0, last]
-            .into_iter()
-            .chain(inside)
-            .map(|at| self.position(TimeCode(at)))
-            .fold((i64::MAX, i64::MIN), |(low, high), place| {
-                (low.min(place), high.max(place))
-            })
+        let mut low = self.position(TimeCode(0));
+        let mut high = low;
+        if last == 0 {
+            return (low, high);
+        }
+        let mut include = |place| {
+            low = low.min(place);
+            high = high.max(place);
+        };
+        include(self.position(TimeCode(last)));
+
+        let keys = &self.curve.keyframes;
+        let first = keys.partition_point(|key| key.at.0 <= 0);
+        let past = keys.partition_point(|key| key.at.0 <= last);
+        let mut previous = 0;
+        for key in &keys[first..past] {
+            // The frame before a point ends a hold. Consecutive points already cover it.
+            let before = key.at.0 - 1;
+            if before > previous {
+                include(self.position(TimeCode(before)));
+            }
+            // At a point, even a fractional position rounds down to its stored value.
+            include(key.value);
+            previous = key.at.0;
+        }
+        (low, high)
     }
 
     /// The source frames the clip shows, first to one past the last, with the
