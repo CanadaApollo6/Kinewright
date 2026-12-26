@@ -460,3 +460,92 @@ fn a_whole_drag_in_one_frame_keeps_both_corners_unless_cancelled() {
         }
     }
 }
+
+fn draw_with_shift_at_release(one_frame: bool) {
+    let mut bench = bench();
+    choose(&mut bench, ShapeTool::Rectangle);
+    let from = image().center();
+    let to = from + egui::vec2(72.0, 36.0);
+    bench.frame(vec![egui::Event::PointerMoved(from)], PICTURE);
+    let mut events = vec![button(from, true), egui::Event::PointerMoved(to)];
+    if !one_frame {
+        for event in events.drain(..) {
+            bench.frame(vec![event], PICTURE);
+        }
+    }
+    let shift = |pressed| egui::Event::Key {
+        key: egui::Key::ShiftLeft,
+        physical_key: Some(egui::Key::ShiftLeft),
+        pressed,
+        repeat: false,
+        modifiers: if pressed {
+            egui::Modifiers::SHIFT
+        } else {
+            egui::Modifiers::NONE
+        },
+    };
+    events.push(shift(true));
+    events.push(egui::Event::PointerButton {
+        pos: to,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::SHIFT,
+    });
+    events.push(egui::Event::PointerMoved(from + egui::vec2(144.0, 108.0)));
+    events.push(shift(false));
+    bench.frame(events, PICTURE);
+    bench.frame(Vec::new(), PICTURE);
+    bench.settle();
+    assert_eq!(shapes_in(&bench.document()), 1);
+    assert!(!bench.app.drawing_a_shape());
+    let shape = drawn_shape(&bench);
+    assert_eq!(
+        stored(&shape, SHAPE_EFFECT),
+        values(&[(SHAPE_WIDTH, 2_000), (SHAPE_HEIGHT, 2_000)])
+    );
+    assert_eq!(
+        stored(&shape, "transform"),
+        values(&[("x_basis_points", 563), ("y_basis_points", 1_000)])
+    );
+}
+
+#[test]
+fn a_held_drag_uses_the_pointer_and_shift_at_release() {
+    draw_with_shift_at_release(false);
+}
+
+#[test]
+fn a_one_frame_drag_uses_the_pointer_and_shift_at_release() {
+    draw_with_shift_at_release(true);
+}
+
+#[test]
+fn a_one_frame_stroke_must_start_and_end_on_the_viewer_layer() {
+    const COVERED: Draw = |app, ui| {
+        egui::Area::new(egui::Id::new("overlay"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(image().center() - egui::Vec2::splat(12.0))
+            .show(ui.ctx(), |ui| ui.set_min_size(egui::Vec2::splat(24.0)));
+        PICTURE(app, ui);
+    };
+    let covered = image().center();
+    let clear = covered + egui::vec2(80.0, 60.0);
+    let mut bench = bench();
+    choose(&mut bench, ShapeTool::Rectangle);
+    bench.frame(Vec::new(), COVERED);
+    for (from, to) in [(covered, clear), (clear, covered), (covered, covered)] {
+        bench.frame(vec![egui::Event::PointerMoved(from)], COVERED);
+        bench.frame(
+            vec![
+                button(from, true),
+                egui::Event::PointerMoved(to),
+                button(to, false),
+                egui::Event::PointerMoved(clear),
+            ],
+            COVERED,
+        );
+        bench.settle();
+        assert_eq!(shapes_in(&bench.document()), 0);
+        assert!(bench.app.drawing_a_shape());
+    }
+}
