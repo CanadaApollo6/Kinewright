@@ -4,6 +4,19 @@ use super::*;
 use kinewright_core::{Effect, EffectId, MediaSourceOrigin, ParamValue};
 use kinewright_media::owned_io::{ManifestFonts, PlaybackInputs, ReadAuthority};
 
+fn sample_studio(panel: &mut Panel) -> String {
+    panel.press("Sample current frame");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while panel.app.color_scopes.is_pending() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+        panel.draw(vec![]);
+    }
+    let painted = crate::theme::painted_text(&panel.draw(vec![])).join(" ");
+    assert!(panel.app.color_scopes.has_sample(), "{painted}");
+    painted
+}
+
 fn solid_inputs(document: Arc<Document>) -> PlaybackInputs {
     PlaybackInputs::admit(
         document,
@@ -65,7 +78,8 @@ fn revoked_studio_inputs_discard_an_undrained_proof() {
 fn revoked_studio_inputs_hide_a_displayed_proof() {
     let mut panel = Panel::new(solids());
     let origin = admit(&mut panel);
-    assert!(sample(&mut panel).contains("320.0"));
+    let white = sample_studio(&mut panel);
+    assert!(white.contains("320.0"), "{white}");
     origin.revoke_legacy_media();
     let painted = crate::theme::painted_text(&panel.draw(vec![])).join(" ");
     assert!(!painted.contains("320.0"), "{painted}");
@@ -86,10 +100,12 @@ fn exposure_edit_and_studio_input_turnover_keep_the_captured_light() {
         keyframes: BTreeMap::new(),
     });
     let mut panel = Panel::new(document);
+    panel.settle();
     let inputs = solid_inputs(Arc::clone(&panel.app.focused().document));
     panel.app.focused_mut().studio.manual_inputs = Some(Arc::new(inputs));
     panel.seek(0, clip.0);
-    assert!(sample(&mut panel).contains("320.0"));
+    let white = sample_studio(&mut panel);
+    assert!(white.contains("320.0"), "{white}");
     panel.press("Capture reference shot");
     assert!(panel.app.color_scopes.has_reference());
     panel.app.send_operation(Operation::SetEffectParam {
@@ -109,7 +125,7 @@ fn exposure_edit_and_studio_input_turnover_keep_the_captured_light() {
     panel.press("Sample current frame");
     assert!(!panel.app.color_scopes.is_pending());
     let _origin = admit(&mut panel);
-    let edited = sample(&mut panel);
+    let edited = sample_studio(&mut panel);
     assert!(edited.contains("Y -"), "{edited}");
 }
 
@@ -156,7 +172,7 @@ fn selecting_a_frozen_version_cannot_show_the_manual_sample() {
     let version = &fixtures.contexts[0];
     let mut panel = Panel::new(version.document.clone());
     panel.app.focused_mut().studio.manual_inputs = Some(version.playback_inputs().unwrap());
-    panel.sample();
+    sample_studio(&mut panel);
     panel.press("Capture reference shot");
     assert!(panel.app.color_scopes.has_reference());
     panel
