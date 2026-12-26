@@ -460,3 +460,29 @@ fn sixteen_channel_projection_fits_the_repair_reservation() {
         }
     }
 }
+
+#[test]
+fn review_at_another_rate_distinguishes_hidden_repairs_from_overlapping_ones() {
+    let mut repair = SpectralCorrection {
+        frames: 48_000..96_000,
+        band_hz: 2900..3100,
+        attenuation_tenth_db: 120,
+        enabled: true,
+    };
+    for dry in [0..44_100, 88_200..132_300] {
+        assert!(
+            Selection::for_review(Some(&repair), &dry, 44_100)
+                .unwrap()
+                .is_none()
+        );
+    }
+    for wet in [0..44_101, 88_199..132_300] {
+        assert!(Selection::for_review(Some(&repair), &wet, 44_100).is_err());
+    }
+    repair.enabled = false;
+    assert!(
+        Selection::for_review(Some(&repair), &(0..132_300), 44_100)
+            .unwrap()
+            .is_none()
+    );
+}
