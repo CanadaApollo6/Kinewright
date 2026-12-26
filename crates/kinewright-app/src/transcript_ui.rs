@@ -888,3 +888,6 @@ mod tests {
         assert!(scrolled.len() < 100 && !scrolled.contains(&0));
     }
 }
+
+#[cfg(test)]
+mod word_seek;
