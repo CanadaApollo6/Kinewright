@@ -2364,34 +2364,9 @@ fn a_frozen_tail_keeps_its_own_clock_when_the_parent_was_split_between_siblings(
 }
 
 fn check_stationary_claim(move_pair: bool, split_parent: bool) {
-    let (mut before, parent, [first, second]) = two_frozen_children(true, 90);
-    if split_parent {
-        apply(
-            &mut before,
-            &Operation::SplitClip {
-                clip: parent,
-                at: TimeCode(60),
-            },
-        );
-        assert_ne!(
-            before.clip(first).unwrap().parent_clip(),
-            before.clip(second).unwrap().parent_clip()
-        );
-    } else if !move_pair {
-        apply(
-            &mut before,
-            &Operation::AddEffect {
-                clip: first,
-                effect: Effect {
-                    id: EffectId(2),
-                    name: "transform".into(),
-                    parameters: BTreeMap::new(),
-                    keyframes: BTreeMap::new(),
-                    enabled: true,
-                    enabled_curve: None,
-                },
-            },
-        );
+    let (mut before, parent, children @ [first, second]) = two_frozen_children(true, 90);
+    if !move_pair {
+        distinguish_freezes(&mut before, parent, children, split_parent);
     }
     let trim = |end| Operation::TrimRemappedClip {
         clip: first,
@@ -2459,6 +2434,184 @@ fn check_stationary_claim(move_pair: bool, split_parent: bool) {
     assert_eq!(slipped_layers(&before, &after), warned);
 }
 
+fn distinguish_freezes(
+    before: &mut Document,
+    parent: ClipId,
+    [first, second]: [ClipId; 2],
+    split_parent: bool,
+) {
+    if split_parent {
+        apply(
+            before,
+            &Operation::SplitClip {
+                clip: parent,
+                at: TimeCode(60),
+            },
+        );
+        assert_ne!(
+            before.clip(first).unwrap().parent_clip(),
+            before.clip(second).unwrap().parent_clip()
+        );
+    } else {
+        apply(
+            before,
+            &Operation::AddEffect {
+                clip: first,
+                effect: Effect {
+                    id: EffectId(2),
+                    name: "transform".into(),
+                    parameters: BTreeMap::new(),
+                    keyframes: BTreeMap::new(),
+                    enabled: true,
+                    enabled_curve: None,
+                },
+            },
+        );
+    }
+}
+
+#[test]
+fn a_frozen_tail_moved_farther_than_a_copy_keeps_its_original_effects() {
+    check_distant_tail(false);
+}
+
+#[test]
+fn a_frozen_tail_moved_farther_than_a_copy_keeps_its_piece_of_a_split_parent() {
+    check_distant_tail(true);
+}
+
+fn check_distant_tail(split_parent: bool) {
+    let (mut before, parent, children @ [first, second]) = two_frozen_children(true, 90);
+    distinguish_freezes(&mut before, parent, children, split_parent);
+    let trim = |clip, end| Operation::TrimRemappedClip {
+        clip,
+        start: TimeCode::ZERO,
+        end: TimeCode(end),
+    };
+    apply(&mut before, &trim(first, 50));
+    let (mut after, tail) = copy_and_trim_second_tail(&before, children, 155, true);
+    let original = before.clip(second).unwrap();
+    for at in [185, 190, 30] {
+        apply(
+            &mut after,
+            &Operation::MoveClip {
+                clip: tail,
+                to_track: A1,
+                to: TimeCode(at),
+            },
+        );
+        let moved = after.clip(tail).unwrap();
+        assert_eq!(moved.parent, original.parent);
+        assert_eq!(moved.effects, original.effects);
+        let expected = if at < 90 { vec![tail] } else { vec![] };
+        assert_eq!(slipped_layers(&before, &after), expected, "moved to {at}");
+    }
+}
+#[test]
+fn a_frozen_tail_keeps_the_effect_keys_shifted_by_its_cut() {
+    let (mut before, _, children @ [first, second]) = two_frozen_children(true, 90);
+    // Both use the same effect and values. Only the key times differ.
+    for (clip, at) in [(first, 0), (second, 30)] {
+        apply(
+            &mut before,
+            &Operation::AddEffect {
+                clip,
+                effect: Effect {
+                    id: EffectId(2),
+                    name: "transform".into(),
+                    parameters: BTreeMap::new(),
+                    keyframes: BTreeMap::from([(
+                        "y_percent".into(),
+                        line(&[(at, 0), (at + 10, 30)], 60).curve,
+                    )]),
+                    enabled: true,
+                    enabled_curve: None,
+                },
+            },
+        );
+    }
+    apply(
+        &mut before,
+        &Operation::TrimRemappedClip {
+            clip: first,
+            start: TimeCode::ZERO,
+            end: TimeCode(50),
+        },
+    );
+    let (mut after, tail) = copy_and_trim_second_tail(&before, children, 155, true);
+    let keys = &after.clip(tail).unwrap().effects[0].keyframes["y_percent"].keyframes;
+    assert_eq!([keys[0].at, keys[1].at], [TimeCode(0), TimeCode(10)]);
+    for (at, expected) in [(185, vec![]), (30, vec![tail])] {
+        apply(
+            &mut after,
+            &Operation::MoveClip {
+                clip: tail,
+                to_track: A1,
+                to: TimeCode(at),
+            },
+        );
+        assert_eq!(slipped_layers(&before, &after), expected, "moved to {at}");
+    }
+}
+
+fn copy_and_trim_second_tail(
+    before: &Document,
+    [first, second]: [ClipId; 2],
+    start: i64,
+    linked: bool,
+) -> (Document, ClipId) {
+    let mut after = before.clone();
+    apply(
+        &mut after,
+        &Operation::TrimRemappedClip {
+            clip: first,
+            start: TimeCode(0),
+            end: TimeCode(20),
+        },
+    );
+    let tail = after.next_clip_id().unwrap();
+    apply(
+        &mut after,
+        &Operation::SplitClip {
+            clip: second,
+            at: TimeCode(90),
+        },
+    );
+    let mut copy = after.clip(tail).unwrap().clone();
+    copy.id = after.next_clip_id().unwrap();
+    copy.timeline_start = TimeCode(start);
+    if !linked {
+        copy.parent = None;
+    }
+    let pasted = copy.id;
+    apply(
+        &mut after,
+        &Operation::PasteClips {
+            mode: ThreePointMode::Overwrite,
+            clips: vec![PastedClip {
+                track: A1,
+                clip: copy,
+            }],
+            remove: Vec::new(),
+        },
+    );
+    apply(
+        &mut after,
+        &Operation::TrimRemappedClip {
+            clip: tail,
+            start: TimeCode(0),
+            end: TimeCode(20),
+        },
+    );
+    for (id, duration) in [(tail, 20), (pasted, 30)] {
+        assert_eq!(
+            after.clip(id).unwrap().time_remap.as_deref(),
+            Some(&line(&[(-30, 47_000)], duration))
+        );
+    }
+    (after, tail)
+}
+
 #[test]
 fn copying_a_frozen_tail_does_not_move_the_original_away_from_its_parent() {
     let (mut before, _, [first, second]) = two_frozen_children(true, 90);
@@ -2471,55 +2624,7 @@ fn copying_a_frozen_tail_does_not_move_the_original_away_from_its_parent() {
         },
     );
     for (start, linked) in [(30, false), (30, true), (155, false), (155, true)] {
-        let mut after = before.clone();
-        apply(
-            &mut after,
-            &Operation::TrimRemappedClip {
-                clip: first,
-                start: TimeCode(0),
-                end: TimeCode(20),
-            },
-        );
-        let tail = after.next_clip_id().unwrap();
-        apply(
-            &mut after,
-            &Operation::SplitClip {
-                clip: second,
-                at: TimeCode(90),
-            },
-        );
-        let mut copy = after.clip(tail).unwrap().clone();
-        copy.id = after.next_clip_id().unwrap();
-        copy.timeline_start = TimeCode(start);
-        if !linked {
-            copy.parent = None;
-        }
-        let pasted = copy.id;
-        apply(
-            &mut after,
-            &Operation::PasteClips {
-                mode: ThreePointMode::Overwrite,
-                clips: vec![PastedClip {
-                    track: A1,
-                    clip: copy,
-                }],
-                remove: Vec::new(),
-            },
-        );
-        apply(
-            &mut after,
-            &Operation::TrimRemappedClip {
-                clip: tail,
-                start: TimeCode(0),
-                end: TimeCode(20),
-            },
-        );
-        for (id, duration) in [(tail, 20), (pasted, 30)] {
-            assert_eq!(
-                after.clip(id).unwrap().time_remap.as_deref(),
-                Some(&line(&[(-30, 47_000)], duration))
-            );
-        }
+        let (mut after, tail) = copy_and_trim_second_tail(&before, [first, second], start, linked);
         assert_eq!(after.clip(tail).unwrap().timeline_start, TimeCode(90));
         let parent = before.clip(second).unwrap().parent_clip().unwrap();
         assert_eq!(after.clip(tail).unwrap().parent_clip(), Some(parent));
