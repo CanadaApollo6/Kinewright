@@ -399,6 +399,43 @@ fn dip(mix: f32, white: f32) -> TransitionRenderParams {
     }
 }
 
+#[test]
+fn a_dip_counts_the_soft_edge_of_a_mask_once() {
+    let Some(compositor) = compositor() else {
+        return;
+    };
+    let white = frame(|_| [1.0; 4]);
+    let black = frame(|_| [0.0, 0.0, 0.0, 1.0]);
+    let mask = effect(
+        3,
+        "mask",
+        &[
+            ("shape_token", 2),
+            ("width_percent", 70),
+            ("height_percent", 80),
+            ("feather_percent", 30),
+        ],
+    );
+    let draw = |effects, mix| {
+        let layers = [
+            Layer::picture(&white, vec![]),
+            Layer::picture(&black, effects).moving(dip(mix, 0.0)),
+        ];
+        drawn(&compositor, SIZE, &layers)
+    };
+    // Blurring a solid black rectangle leaves it solid black. A dip from
+    // that same black must leave the white behind its mask equally visible.
+    let plain = draw(vec![mask.clone()], 0.0);
+    for mix in [0.25, 0.5, 0.75] {
+        let blurred = draw(
+            vec![mask.clone(), blur(&[("radius_basis_points", 400)])],
+            mix,
+        );
+        let error = difference(&plain, &blurred);
+        assert!(error <= ONE_STEP, "dip {mix}: {error}");
+    }
+}
+
 /// A dip is laid over the finished layer. Its first frame is the plain colour
 /// where the layer lies, as it is without these effects.
 #[test]
@@ -456,11 +493,11 @@ fn a_dip_covers_the_glow_and_the_shadow() {
                 let first = at(&stack, 1.0);
                 let worst = difference(&first, &at(&plain, 1.0));
                 assert!(worst <= ONE_STEP, "{label}, first frame: {worst}");
-                let layer = picture_twin::layer(&picture(source, &stack), &stack);
+                let input = picture(source, &stack);
                 let colour = (0.5, f64::from(white));
                 close(
                     &at(&stack, 0.5),
-                    &picture_twin::dipped(&layer, &stack, colour, BELOW),
+                    &picture_twin::dipped(&input, &stack, colour, BELOW),
                     &format!("{label}, half way from {white}"),
                 );
             }
@@ -536,4 +573,92 @@ fn dipping_an_adjustment_preserves_the_coverage_of_the_glow_below_it() {
             assert!(halo > 10);
         }
     }
+}
+
+#[test]
+fn a_transparent_part_of_a_soft_mask_can_receive_a_shadow_during_a_dip() {
+    let Some(compositor) = compositor() else {
+        return;
+    };
+    let white = frame(|_| [1.0; 4]);
+    let half = frame(|[x, _]| {
+        let alpha = match x {
+            ..144 => 1.0,
+            155 => 0.5,
+            _ => 0.0,
+        };
+        [0.0, 0.0, 0.0, alpha]
+    });
+    let window = effect(
+        3,
+        "mask",
+        &[
+            ("shape_token", 1),
+            ("width_percent", 70),
+            ("height_percent", 80),
+            ("feather_percent", 40),
+        ],
+    );
+    // The shadow at x = 156 comes from 27 pixels to the left. There the
+    // image is opaque. At x = 156 it is clear but the mask is about half full.
+    let cast = |id, colour| {
+        effect(
+            id,
+            "drop_shadow",
+            &[
+                (colour, 255),
+                ("opacity_percent", 50),
+                ("distance_basis_points", 2_500),
+                ("angle_centidegrees", 9_000),
+                ("softness_basis_points", 0),
+            ],
+        )
+    };
+    let first = cast(13, "shadow_red");
+    let second = cast(14, "shadow_blue");
+    let backdrop = |effects, mix, x| {
+        let layers = [
+            Layer::picture(&white, vec![]),
+            Layer::picture(&half, effects).moving(dip(mix, 0.0)),
+        ];
+        pixel(&drawn(&compositor, SIZE, &layers), x, 54)
+    };
+    let [through, ..] = backdrop(vec![window.clone()], 1.0, 156);
+    assert!(
+        (0.45..0.55).contains(&through),
+        "background through mask {through}"
+    );
+    // Without a mask the whole rectangle starts black. The shadow's red
+    // still fades in, just like the red in the rest of the picture.
+    for mix in [1.0, 0.75, 0.5, 0.25] {
+        let [red, ..] = backdrop(vec![first.clone()], mix, 156);
+        assert!(
+            (red - 0.5 * (1.0 - mix)).abs() <= ONE_STEP,
+            "dip {mix}, red {red}"
+        );
+    }
+    // At x = 155 the picture covers half the mask. Red falls behind
+    // the picture, blue behind red. Together they block 75% of the light
+    // from the white backdrop once the dip is over.
+    for mut stack in [vec![], vec![window.clone()]] {
+        let [clear, ..] = backdrop(stack.clone(), 1.0, 155);
+        let uncovered = 1.0 - 0.5 * (1.0 - clear);
+        stack.extend([first.clone(), second.clone()]);
+        let [red, green, blue] = backdrop(stack, 0.5, 155);
+        assert!(
+            (green - 0.625 * clear).abs() <= ONE_STEP
+                && (red - green - 0.25 * uncovered).abs() <= ONE_STEP
+                && (blue - green - 0.125 * uncovered).abs() <= ONE_STEP,
+            "before {clear}, stacked [{red}, {green}, {blue}]"
+        );
+    }
+    let [red, green, blue] = backdrop(vec![window, first], 0.5, 156);
+    // Halfway through the dip, a 50% shadow covers a quarter of the
+    // exposed background. The same shadow contributes 25% red.
+    assert!(
+        (green - 0.75 * through).abs() <= ONE_STEP
+            && (blue - green).abs() <= ONE_STEP
+            && (red - green - 0.25).abs() <= ONE_STEP,
+        "before {through}, halfway [{red}, {green}, {blue}]"
+    );
 }

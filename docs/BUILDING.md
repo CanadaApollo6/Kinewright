@@ -106,6 +106,12 @@ LD_LIBRARY_PATH=<repo>/third_party/ffmpeg/lib:<existing LD_LIBRARY_PATH>
 RUSTFLAGS=-Lnative=<repo>/third_party/ffmpeg/lib <existing RUSTFLAGS>
 ```
 
+Outside CI it also sets `CARGO_PROFILE_DEV_INCREMENTAL` and
+`CARGO_PROFILE_TEST_INCREMENTAL` to `true`. After an edit to two core crates,
+rebuilding the `kinewright-project` tests took 28 CPU seconds instead of 103, and
+`target` grew from 3.6 to 6.5 GB. Set `CARGO_INCREMENTAL=0` to save the disk space
+instead.
+
 If the script is executed rather than sourced, it still provisions the archive
 and prints the `source` command to run next.
 
