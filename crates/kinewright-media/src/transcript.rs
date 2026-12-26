@@ -518,6 +518,12 @@ impl TranscriptService {
             .flat_map(|track| &track.clips)
             .filter(|clip| clip.asset == transcript.asset)
         {
+            // Navigation can use a different placement of this exact word.
+            // Caption generation must still account for every audible cut.
+            if clip.sample_audio().is_some() && matches!(live.timing, WordTiming::Recognized(None))
+            {
+                continue;
+            }
             let Some(projection) = AudioProjection::new(document, clip)? else {
                 continue;
             };
@@ -974,13 +980,12 @@ fn source_frame(
 
 impl TimelineWords {
     fn matches_source(&self, asset: &MediaAsset) -> bool {
-        matches!(self.timing, WordTiming::Authored)
-            || (self.frames.source_fps == asset.fps
-                && asset
-                    .source_fingerprint
-                    .content_sha256
-                    .as_ref()
-                    .is_none_or(|digest| *digest == self.frames.content_sha256))
+        self.frames.source_fps == asset.fps
+            && asset
+                .source_fingerprint
+                .content_sha256
+                .as_ref()
+                .is_none_or(|digest| *digest == self.frames.content_sha256)
     }
 
     fn project(

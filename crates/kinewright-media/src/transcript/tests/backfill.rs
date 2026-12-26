@@ -17,7 +17,7 @@ fn gap(file: &GeneratedMedia) -> GeneratedMedia {
 }
 
 struct Hit {
-    _data: TempDirectory,
+    data: TempDirectory,
     job: TranscriptJob,
     input: Input,
     worker: TranscriptWorker,
@@ -51,7 +51,7 @@ impl Hit {
         );
         worker.store.save(&entry, &job.cancellation).unwrap();
         Self {
-            _data: data,
+            data,
             input,
             job,
             worker,
@@ -267,7 +267,7 @@ fn an_unavailable_recording_clock_cannot_authorize_partial_captions() {
     assert_eq!(frames[0].clip, ClipId(10));
     assert!(matches!(query(None), Err(MediaError::Backend(_))));
 
-    let mut service = TranscriptService::new(hit._data.root().into()).unwrap();
+    let mut service = TranscriptService::new(hit.data.root().into()).unwrap();
     service.requests = hit.worker.requests.clone();
     let mut placements = doc;
     placements.media_pool[0]
