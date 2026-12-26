@@ -304,6 +304,47 @@ fn leading_crop_preserves_the_mixed_release_on_seek() {
     }
 }
 
+#[test]
+fn the_prefix_and_its_last_sample_hear_different_limiter_peaks() {
+    for (rate, edge, frame) in [CUT_44100, CUT_96000] {
+        let (_media, mut doc) = mixed_bed(rate, false, edge..frame);
+        trim(&mut doc, 0, 1);
+        let effects = limiter();
+        doc.composites[0]
+            .audio_mix
+            .master
+            .effects
+            .clone_from(&effects);
+        let limit = |input: &[f32]| process_buffer_static(&effects[0], rate, 2, input).unwrap();
+        let mut input = [0.25, -0.125].repeat(2 * frame);
+        input[2 * edge..2 * frame].copy_from_slice(&[1.0, -0.5]);
+        let mut expected = limit(&input)[..2 * frame].to_vec();
+        input[2 * edge..2 * frame].copy_from_slice(&[0.75, -0.375]);
+        let picture = limit(&input);
+        assert!(expected[2 * edge - 2] < picture[2 * edge - 2]);
+        expected[2 * edge..].copy_from_slice(&picture[2 * edge..2 * frame]);
+        check_pcm(&playback(&doc, 0, rate), &expected);
+
+        for depth in 2..=COMPOSITE_DEPTH_MAX {
+            wrap_audio(&mut doc, depth as u64);
+            let shot = doc.composites.last_mut().unwrap();
+            let bus = part_b_bus(1, vec![shot.tracks[0].id.0], effects.clone());
+            shot.audio_mix.buses.push(bus);
+            expected = limit(&expected);
+        }
+        doc.validate().unwrap();
+        let mut mixer = AudioMixer::open(&doc, TimeCode::ZERO, rate, 2, None).unwrap();
+        let mut played = Vec::new();
+        while let Some(chunk) = mixer.next_chunk_limited(37).unwrap() {
+            played.extend(chunk);
+        }
+        check_pcm(&played, &expected);
+        let mut work = Work::default();
+        work.count(&mixer);
+        assert_eq!((work.leaves, work.opened_feeds), (1, 2));
+    }
+}
+
 fn check_excluded_recording(rate: u32, frame: usize) {
     let (_media, mut doc) = gated_shot(rate, true);
     let needs_recording = |project: &Document| {
