@@ -6,6 +6,7 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use super::cuts::{Index, ramp_offset, same_motion, same_transforms, shows_the_same, transforms};
 use super::{PARENT_DEPTH_MAX, ParentLink, ParentOffset, Placement};
@@ -132,6 +133,8 @@ struct Change<'a> {
     cut: OnceCell<HashMap<TrackId, Vec<&'a Clip>>>,
     /// Several candidates can follow pieces of the same freshly cut parent.
     origins: RefCell<HashMap<ClipId, Option<&'a Clip>>>,
+    /// Old timeline intervals that can only have gone to one of the new pieces.
+    taken: RefCell<HashMap<usize, Vec<Range<TimeCode>>>>,
     /// Which cut clip each clip of a track was a part of, for tracks asked about.
     runs: RefCell<HashMap<usize, HashMap<ClipId, usize>>>,
 }
@@ -147,6 +150,7 @@ fn changes<'a>(before: &'a Document, after: &'a Document) -> impl Iterator<Item 
             new: Index::of(new),
             cut: OnceCell::new(),
             origins: RefCell::default(),
+            taken: RefCell::default(),
             runs: RefCell::default(),
         })
     })
@@ -194,56 +198,29 @@ impl<'a> Change<'a> {
                 .collect()
         });
         // A copy looks the same, but the clip it was made from still shows it.
-        let shown = &layer.source_range;
-        let mut candidates = (cut
-            .get(&self.new.timeline.tracks[track].id)?
-            .iter()
-            .copied())
-        .filter_map(|whole| {
-            if !shows_the_same(whole, layer) {
-                return None;
-            }
-            let left = left_of(whole);
-            match (&whole.time_remap, &layer.time_remap) {
-                (Some(a), Some(b)) => {
-                    let start = ramp_offset(a, b)?;
-                    let end = start + b.duration.0;
-                    if start < 0 || end > a.duration.0 {
-                        return None;
-                    }
-                    let adjoining = if let Some(left) = left {
-                        let rest = left.time_remap.as_ref()?;
-                        let at = ramp_offset(a, rest)?;
-                        let until = at + rest.duration.0;
-                        if until > start && end > at {
-                            return None;
-                        }
-                        until == start || end == at
-                    } else {
-                        false
-                    };
-                    let cut = whole.timeline_start.checked_add(TimeCode(start))?;
-                    Some((whole, adjoining, cut))
-                }
-                (None, None) => (whole.source_range.start <= shown.start
-                    && shown.end <= whole.source_range.end
-                    && left.is_none_or(|left| {
-                        left.source_range.end <= shown.start || shown.end <= left.source_range.start
-                    }))
-                .then_some((whole, false, whole.timeline_start)),
-                _ => None,
-            }
-        });
-        let first = candidates.next()?;
+        let originals = cut.get(&self.new.timeline.tracks[track].id)?;
         if layer.time_remap.is_none() {
-            return Some(first.0);
+            let shown = &layer.source_range;
+            return originals.iter().copied().find(|whole| {
+                whole.time_remap.is_none()
+                    && shows_the_same(whole, layer)
+                    && whole.source_range.start <= shown.start
+                    && shown.end <= whole.source_range.end
+                    && left_of(whole).is_none_or(|left| {
+                        left.source_range.end <= shown.start || shown.end <= left.source_range.start
+                    })
+            });
         }
+        let mut candidates = originals
+            .iter()
+            .filter_map(|whole| self.part_of(whole, layer));
+        let first = candidates.next()?;
         let Some(second) = candidates.next() else {
             return Some(first.0);
         };
-        // Two freezes can show the same frame. A tail can meet either the
-        // surviving prefix or the end of an overwrite at the original cut.
-        // In either case compare it with the closest matching parent piece.
+        // Two freezes can show the same frame. First account for pieces
+        // whose duration or curve leaves them only one possible origin.
+        // A remaining tail can meet a prefix or the end of an overwrite.
         [first, second]
             .into_iter()
             .chain(candidates)
@@ -252,14 +229,73 @@ impl<'a> Change<'a> {
                     (Some(a), Some(b)) => self.same_link(*a, *b),
                     (a, b) => a == b,
                 };
-                let meets_cut = *adjoining || self.cover_ends_at_cut(track, *cut, layer.id);
+                let meets_cut = *adjoining || self.cover_ends_at_cut(track, cut.start, layer.id);
                 (
                     !same_parent,
+                    self.taken(track, originals, cut),
                     !meets_cut,
-                    cut.0.abs_diff(layer.timeline_start.0),
+                    cut.start.0.abs_diff(layer.timeline_start.0),
                 )
             })
             .map(|(whole, _, _)| whole)
+    }
+
+    /// The part of the original curve this piece would consume, measured
+    /// on the old timeline where the originals do not overlap.
+    fn part_of(&self, whole: &'a Clip, layer: &Clip) -> Option<(&'a Clip, bool, Range<TimeCode>)> {
+        if !shows_the_same(whole, layer) {
+            return None;
+        }
+        let a = whole.time_remap.as_ref()?;
+        let b = layer.time_remap.as_ref()?;
+        let start = ramp_offset(a, b)?;
+        let end = start + b.duration.0;
+        if start < 0 || end > a.duration.0 {
+            return None;
+        }
+        let adjoining = if let Some(left) = self.new.clip(whole.id) {
+            let rest = left.time_remap.as_ref()?;
+            let at = ramp_offset(a, rest)?;
+            let until = at + rest.duration.0;
+            if until > start && end > at {
+                return None;
+            }
+            until == start || end == at
+        } else {
+            false
+        };
+        let cut = whole.timeline_start.checked_add(TimeCode(start))?;
+        Some((whole, adjoining, cut..cut.checked_add(b.duration)?))
+    }
+
+    fn taken(&self, track: usize, originals: &[&'a Clip], cut: &Range<TimeCode>) -> bool {
+        let mut taken = self.taken.borrow_mut();
+        let ranges = taken.entry(track).or_insert_with(|| {
+            let mut unique = Vec::new();
+            for piece in &self.new.timeline.tracks[track].clips {
+                if piece.time_remap.is_none() || self.old.clip(piece.id).is_some() {
+                    continue;
+                }
+                let mut fits = originals
+                    .iter()
+                    .filter_map(|whole| self.part_of(whole, piece));
+                if let Some((_, _, range)) = fits.next()
+                    && fits.next().is_none()
+                {
+                    unique.push(range);
+                }
+            }
+            // Keep the farthest end up to each start, including copies.
+            unique.sort_unstable_by_key(|range| range.start);
+            let mut end = TimeCode::ZERO;
+            for range in &mut unique {
+                end = end.max(range.end);
+                range.end = end;
+            }
+            unique
+        });
+        let past = ranges.partition_point(|range| range.start < cut.end);
+        past != 0 && ranges[past - 1].end > cut.start
     }
 
     fn cover_ends_at_cut(&self, track: usize, at: TimeCode, tail: ClipId) -> bool {
