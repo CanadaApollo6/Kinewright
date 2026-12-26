@@ -7,7 +7,7 @@ use super::{
 };
 use kinewright_core::AUDIO_EDIT_RATE;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub(super) struct EditClock {
     origin: i128,
     frames: Window,
@@ -15,13 +15,14 @@ pub(super) struct EditClock {
     edge: Option<Edge>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct Edge {
     pub(super) start: u64,
     pub(super) end: u64,
+    separate_tail: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Window {
     offset: u64,
     start: u64,
@@ -288,16 +289,18 @@ impl EditClock {
                     frames,
                     samples,
                     edge: (has_frames && frames.end != samples.end).then(|| {
-                        parent.map_or(Edge { start, end }, |edge| {
+                        let (start, end) = parent.map_or((start, end), |edge| {
                             let local = |at: u64| {
                                 at.saturating_sub(span.project_start)
                                     .saturating_add(span.source_start)
                             };
-                            Edge {
-                                start: local(edge.start),
-                                end: local(edge.end),
-                            }
-                        })
+                            (local(edge.start), local(edge.end))
+                        });
+                        Edge {
+                            start,
+                            end,
+                            separate_tail: false,
+                        }
                     }),
                     ..self
                 },
@@ -378,20 +381,16 @@ impl MixRun<'_> {
         self.same_clip(other) && self.child == other.child && self.span == other.span
     }
 
-    fn covers_edge(&self, tail: &Self, timeline: Timeline<'_>, rate: u32, from: u64) -> bool {
+    fn same_preroll(&self, tail: &Self, timeline: Timeline<'_>, rate: u32, from: u64) -> bool {
         let SoundSource::Shot(id) = self.segment.source else {
             return false;
         };
         let Some(shot) = timeline.project.composite_timeline(id) else {
             return false;
         };
-        let span = self.span.from_sample(tail.span.project_start);
         let start = self.span.from_sample(from).source_start;
-        self.same_clip(tail)
-            && self.child == tail.child
-            && span == tail.span
-            && self.child.decode_start(shot, start, rate)
-                == tail.child.decode_start(shot, span.source_start, rate)
+        self.child.decode_start(shot, start, rate)
+            == tail.child.decode_start(shot, tail.span.source_start, rate)
     }
 }
 
@@ -405,7 +404,7 @@ impl EditClock {
     // Can the child's ordinary mix read the tracks already needed for its
     // edge? Check both requests before opening either tree of mixers.
     fn tap(
-        self,
+        &mut self,
         shot: Timeline<'_>,
         kind: TrackKind,
         edge: Edge,
@@ -422,7 +421,7 @@ impl EditClock {
                 clock,
             )
         };
-        let program = inputs(self, edge.end)?;
+        let program = inputs(*self, edge.end)?;
         let Some(first_detector) = program.iter().find(|run| run.input == Input::Detector) else {
             return Ok(None);
         };
@@ -448,9 +447,23 @@ impl EditClock {
             && both.span.project_end == edge.start
             && tail.span.project_start == edge.start
             && tail.span.project_end == edge.end
-            && own.covers_edge(tail, shot, rate, from)
+            && own.same_clip(tail)
+            && own.child == tail.child
+            && own.span.from_sample(edge.start) == tail.span
         {
-            return Ok(Some(Tap::AfterCut));
+            if own.same_preroll(tail, shot, rate, from) {
+                return Ok(Some(Tap::AfterCut));
+            }
+            if edge.end > edge.start.saturating_add(delay) {
+                return Ok(None);
+            }
+            // Both parents still need the same prefix. Only the ordinary
+            // mix's lookahead must replay the suffix from its later anchor.
+            self.edge = Some(Edge {
+                separate_tail: true,
+                ..edge
+            });
+            return Ok(Some(Tap::BeforeCut));
         }
         Ok(None)
     }
@@ -463,6 +476,15 @@ impl EditClock {
         input: &std::ops::Range<u64>,
     ) -> Result<(), MediaError> {
         if let Some(edge) = self.edge {
+            let tail = runs
+                .first()
+                .filter(|_| edge.separate_tail)
+                .map(|own| MixRun {
+                    segment: own.segment.clone(),
+                    span: own.span.from_sample(edge.start),
+                    child: own.child,
+                    input: Input::Detector,
+                });
             if let [own, detector] = runs.as_mut_slice()
                 && own.input == Input::Program
                 && detector.input == Input::Detector
@@ -475,9 +497,10 @@ impl EditClock {
                 own.input = Input::Paired(tap);
                 runs.pop();
             }
+            runs.extend(tail);
         } else if rate != AUDIO_EDIT_RATE && runs.iter().any(|run| run.child.edge.is_some()) {
             let mut joined: Vec<MixRun<'_>> = Vec::with_capacity(runs.len());
-            for run in runs.drain(..) {
+            for mut run in runs.drain(..) {
                 if let Some(left) = joined.last_mut()
                     && left.input == Input::Shared
                     && left.span.project_end == run.span.project_start
@@ -504,7 +527,7 @@ impl MixRun<'_> {
     // or one continuous output ending with the edge. Both must start with
     // exactly the history each separate request would have decoded.
     fn shared_tap(
-        &self,
+        &mut self,
         full: &Self,
         timeline: Timeline<'_>,
         rate: u32,

@@ -2,17 +2,21 @@
 //! own continuous input, while gain reduction listens to both clocks before
 //! and after the edge. Both paths use the usual seek and lookahead bounds.
 use super::{
-    AudioEffectRuntime, AudioMixProcessor, AudioMixSource, HashMap, MediaError, Rational,
-    SoundFeed, Timeline, TrackId, add_signal,
+    AudioEffectRuntime, AudioMixProcessor, AudioMixSource, AudioMixer, ClipId, CompositeId,
+    EditClock, HashMap, MIX_CHUNK_SAMPLE_FRAMES, MediaError, Rational, SoundFeed, Timeline,
+    TrackId, TrackKind, add_signal,
     edit_clock::{Edge, Tap},
     samples_to_frame,
 };
+
+use std::sync::{Arc, OnceLock};
 
 type Tracks = HashMap<TrackId, Vec<f32>>;
 
 pub(super) struct EdgeMix {
     edge: Edge,
     full: Option<Box<FullMix>>,
+    pub(super) replay: Option<Replay>,
     pub(super) detector: AudioMixProcessor,
     pub(super) context: Tracks,
     pub(super) program: Tracks,
@@ -23,6 +27,7 @@ impl EdgeMix {
         Self {
             edge,
             full: None,
+            replay: None,
             detector: AudioMixProcessor::new(timeline, rate, channels, None),
             context: Tracks::new(),
             program: Tracks::new(),
@@ -159,7 +164,18 @@ impl EdgeMix {
         }));
     }
 
+    pub(super) fn discard_output(&mut self) {
+        if self
+            .replay
+            .as_ref()
+            .is_some_and(|slot| slot.get().is_some())
+        {
+            self.replay = None;
+        }
+    }
+
     pub(super) fn update_audio_mix(&mut self, timeline: Timeline<'_>) {
+        self.discard_output();
         self.detector.update_audio_mix(timeline);
         if let Some(full) = &mut self.full {
             full.processor.update_audio_mix(timeline);
@@ -216,13 +232,108 @@ impl EdgeMix {
                 let gain = source.shaping.gain_at(source.next_project_sample);
                 for channel in 0..channels {
                     program[index] += frame[channel] * gain;
-                    context[index] += mixed[channel] * gain;
+                    if source.next_project_sample < self.edge.start {
+                        context[index] += mixed[channel] * gain;
+                    }
                     index += 1;
                 }
                 source.next_project_sample += 1;
             }
         }
         Ok(())
+    }
+}
+
+type Replay = Arc<OnceLock<Vec<f32>>>;
+
+#[derive(PartialEq, Eq, Hash)]
+struct Request {
+    shot: CompositeId,
+    clip: ClipId,
+    track: TrackId,
+    audio: bool,
+    clock: EditClock,
+    origin: i128,
+    anchor: u64,
+}
+
+struct Cuts {
+    remaining: u64,
+    requests: HashMap<Request, Replay>,
+}
+
+impl Cuts {
+    fn link(&mut self, mixer: &mut AudioMixer, origin: i128) {
+        for source in &mut mixer.sources {
+            let SoundFeed::Shot { composite, mixer } = &mut source.feed else {
+                continue;
+            };
+            let origin = origin + i128::from(source.project_sample_start)
+                - i128::from(source.source_sample_start);
+            if let Some(edge) = &mut mixer.edge
+                && edge.full.is_none()
+                && source.source_sample_start == edge.edge.start
+                && source.source_sample_end == edge.edge.end
+                && source.project_sample_end - source.project_sample_start
+                    == edge.edge.end - edge.edge.start
+            {
+                let key = Request {
+                    shot: *composite,
+                    clip: source.clip,
+                    track: source.track,
+                    audio: mixer.shot == Some(TrackKind::Audio),
+                    clock: mixer.clock,
+                    origin,
+                    anchor: mixer.decode_from,
+                };
+                let length = edge.edge.end - edge.edge.start;
+                if let Some(output) = self.requests.get(&key) {
+                    edge.replay = Some(Arc::clone(output));
+                } else if length <= self.remaining {
+                    self.remaining -= length;
+                    let output = Replay::default();
+                    self.requests.insert(key, Arc::clone(&output));
+                    edge.replay = Some(output);
+                }
+            }
+            self.link(mixer, origin);
+        }
+    }
+}
+
+impl AudioMixer {
+    // Only complete cut outputs can wait for another parent. Limit all such
+    // samples together to one mixer block, regardless of the preroll length.
+    pub(super) fn link_cuts(&mut self) {
+        if self.output_rate != kinewright_core::AUDIO_EDIT_RATE {
+            Cuts {
+                remaining: MIX_CHUNK_SAMPLE_FRAMES as u64,
+                requests: HashMap::new(),
+            }
+            .link(self, 0);
+        }
+    }
+
+    pub(super) fn start_shot(&mut self, wanted: usize) -> Result<Vec<f32>, MediaError> {
+        let replay = self.edge.as_mut().and_then(|edge| edge.replay.take());
+        let frames = self.end_sample.saturating_sub(self.preroll_end);
+        if let Some(replay) = replay
+            && frames.saturating_mul(self.output_channels as u64) == wanted as u64
+        {
+            if let Some(output) = replay.get() {
+                return Ok(output.clone());
+            }
+            if Arc::strong_count(&replay) > 1 {
+                self.preroll()?;
+                let output = self.mix_next(MIX_CHUNK_SAMPLE_FRAMES)?.unwrap_or_default();
+                if output.len() == wanted {
+                    let _ = replay.set(output.clone());
+                }
+                return Ok(output);
+            }
+        }
+        self.preroll()?;
+        Ok(Vec::new())
     }
 }
 

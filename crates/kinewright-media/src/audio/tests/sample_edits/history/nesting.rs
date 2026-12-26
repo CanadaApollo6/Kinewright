@@ -1,20 +1,28 @@
 use super::*;
 
 fn gated_shot(rate: u32, missing: bool) -> (GeneratedMedia, Document) {
+    stereo_shot(rate, missing, TimeCode(1))
+}
+
+fn stereo_shot(rate: u32, missing: bool, duration: TimeCode) -> (GeneratedMedia, Document) {
     crate::initialize_ffmpeg().unwrap();
-    let mut pcm = vec![0.0; usize::try_from(rate).unwrap() * 2];
-    let (frame, recording) = pcm.split_at_mut(usize::try_from(rate).unwrap());
+    let fps = Rational::new(30_000, 1001).unwrap();
+    let samples = frame_to_samples(duration, 48_000, fps);
+    let half_seconds = u32::try_from(samples.div_ceil(24_000)).unwrap();
+    let length = usize::try_from(rate * half_seconds).unwrap();
+    let mut pcm = vec![0.0; length * 2];
+    let (frame, recording) = pcm.split_at_mut(length);
     frame.as_chunks_mut::<2>().0.fill([0.25, -0.125]);
     recording.as_chunks_mut::<2>().0.fill([0.125, 0.25]);
     let media = GeneratedMedia::from_bytes("nested-gates", "wav", &wav_f32(&pcm, rate, 2));
     let mut doc = fixture(media.path(), false);
     doc.media_pool[0].fps = doc.fps;
-    doc.media_pool[0].duration = TimeCode(30);
+    doc.media_pool[0].duration = TimeCode(30 * i64::from(half_seconds));
     Operation::AddClip {
         track: TrackId(1),
         asset: AssetId(1),
         at: TimeCode::ZERO,
-        source: TimeCode(0)..TimeCode(1),
+        source: TimeCode(0)..duration,
     }
     .apply(&mut doc)
     .unwrap();
@@ -29,12 +37,13 @@ fn gated_shot(rate: u32, missing: bool) -> (GeneratedMedia, Document) {
         asset.path = media.path().with_extension("missing.wav");
         doc.media_pool.push(asset);
     }
+    let offset = 24_000 * u64::from(half_seconds);
     Operation::AddSampleAudio {
         track: TrackId(2),
         asset: AssetId(if missing { 2 } else { 1 }),
         at: if missing { 1601 } else { 0 },
-        source: 24000..25601,
-        decoded_frames: 48000,
+        source: offset..offset + samples,
+        decoded_frames: offset * 2,
     }
     .apply(&mut doc)
     .unwrap();
@@ -212,14 +221,18 @@ fn eq_reference(
     }
 }
 
-#[test]
-fn nested_filtered_limiters_have_bounded_work() {
+fn filtered_limiter() -> Vec<Effect> {
     let mut effects = limiter();
     effects[0]
         .parameters
         .insert("ceiling_tenth_db".into(), ParamValue::Integer(-120));
     effects.insert(0, audio_effect(2, "audio_eq", &[("low_gain_tenth_db", 30)]));
-    check_nested_work(&effects);
+    effects
+}
+
+#[test]
+fn nested_filtered_limiters_have_bounded_work() {
+    check_nested_work(&filtered_limiter());
 }
 
 fn check_crop(gain: bool, bus: bool) {
@@ -381,3 +394,5 @@ fn excluded_recording_at_48000() {
 fn excluded_recording_at_96000() {
     check_excluded_recording(96_000, 3203);
 }
+
+mod preroll;
