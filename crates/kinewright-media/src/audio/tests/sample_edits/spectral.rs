@@ -322,3 +322,120 @@ fn aac_at_44100_uses_the_positioned_clock_across_thirty_seconds() {
     check_pcm(&playback(&doc, 7, 48_000), &expected[11_211 * 2..]);
     check_pcm(&delivered(&doc), &expected);
 }
+
+#[test]
+fn physical_end_on_a_guard_boundary_stays_in_the_source() {
+    crate::initialize_ffmpeg().unwrap();
+    let end = SpectralRepair {
+        frames: 0..12_000,
+        band_hz: 2930..3070,
+        attenuation_tenth_db: 300,
+    }
+    .required_input(12_000, 0..8192)
+    .unwrap()
+    .end;
+    let pcm = (0..end)
+        .flat_map(|n| {
+            let x = f32::from(u8::try_from(n % 16).unwrap()) / 32.;
+            [x, -x]
+        })
+        .collect::<Vec<_>>();
+    let media = GeneratedMedia::from_bytes("repair-exact-eof", "wav", &wav_f32(&pcm, 48_000, 2));
+    let mut doc = fixture(media.path(), false);
+    doc.media_pool[0].duration = TimeCode(6);
+    put_recording(&mut doc, 0, 0..end, end);
+    let repair = correction(0..end);
+    let expected = reference(&delivered(&doc), &repair);
+    set(&mut doc, 1, repair);
+    check_pcm(&delivered(&doc), &expected);
+    check_pcm(&playback(&doc, 0, 48_000), &expected);
+}
+
+#[test]
+fn projected_selection_follows_fractional_placement_through_a_nested_cut() {
+    let (_media, mut doc) = recording(48_000);
+    edit(
+        &mut doc,
+        1,
+        AudioEdit::Trim {
+            source: 101..23_200,
+        },
+    );
+    edit(
+        &mut doc,
+        1,
+        AudioEdit::Move {
+            track: TrackId(1),
+            at: 143,
+        },
+    );
+    let dry = playback(&doc, 0, 44_100);
+    set(&mut doc, 1, correction(4011..20_097));
+    let wet = playback(&doc, 0, 44_100);
+    assert_eq!(wet.len(), dry.len());
+    assert_ne!(&wet[10_000..11_000], &dry[10_000..11_000]);
+    let first = 2 * ((4011 + 42) * 147 / 160);
+    let last = 2 * ((20_097 + 42) * 147 / 160);
+    check_pcm(&wet[..first], &dry[..first]);
+    check_pcm(&wet[last..], &dry[last..]);
+    edit(&mut doc, 1, AudioEdit::Split { at: 8237 });
+    check_seeks(&doc, 44_100, &wet);
+    wrap_audio(&mut doc, 1);
+    Operation::SplitClip {
+        clip: doc.tracks[0].clips[0].id,
+        at: TimeCode(7),
+    }
+    .apply(&mut doc)
+    .unwrap();
+    let mut expected = wet;
+    expected.resize(
+        2 * usize::try_from(frame_to_samples(doc.duration, 44_100, doc.fps)).unwrap(),
+        0.,
+    );
+    check_seeks(&doc, 44_100, &expected);
+}
+
+fn delayed_recording() -> (GeneratedMedia, Document) {
+    crate::initialize_ffmpeg().unwrap();
+    let file = GeneratedMedia::ffmpeg(
+        "repair-picture",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=32x32:r=5:d=1",
+            "-itsoffset",
+            "0.2",
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.25|0.25*sin(2*PI*3000*t):s=48000:n=960:d=0.5",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        "mkv",
+    );
+    let mut doc = fixture(file.path(), false);
+    doc.media_pool[0].duration = TimeCode(25);
+    put_recording(&mut doc, 0, 0..24_000, 24_000);
+    (file, doc)
+}
+
+#[test]
+fn repair_places_delayed_audio_relative_to_picture() {
+    let (file, mut doc) = delayed_recording();
+    let cancel = ExportCancellation::default();
+    let positioned = read_positioned_stereo(file.path(), None, 0..40_000, &cancel).unwrap();
+    assert_eq!(positioned.source_frames, Some(33_600));
+    assert!(positioned.samples[..9600 * 2].iter().all(|&x| x == 0.));
+    assert_eq!(positioned.samples[9600 * 2], 0.25);
+    let repair = correction(4001..20_003);
+    let expected = reference(&positioned.samples, &repair);
+    set(&mut doc, 1, repair);
+    let mixed = delivered(&doc);
+    check_pcm(&mixed[8002..40_006], &expected[8002..40_006]);
+    let seek = playback(&doc, 3, 48_000);
+    check_pcm(&seek[..(20_003 - 4804) * 2], &expected[4804 * 2..40_006]);
+}
