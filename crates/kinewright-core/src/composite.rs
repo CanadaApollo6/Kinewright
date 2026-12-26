@@ -374,7 +374,7 @@ impl Document {
     /// not there for the picture alone. A speed change still mutes it.
     #[must_use]
     pub fn clip_plays_media(&self, clip: &Clip) -> bool {
-        clip.content.is_media()
+        (clip.content.is_media() || clip.sample_audio().is_some())
             && !clip.picture_only
             && self
                 .asset(clip.asset)
@@ -567,6 +567,10 @@ impl Document {
     /// already a span of project frames.
     pub(crate) fn clip_source(&self, clip: &Clip) -> Result<Option<ClipSource>, OpError> {
         match clip.content {
+            ClipContent::SampleAudio(_) => Err(crate::sample_audio::invalid(
+                clip.id,
+                "edit this recording in samples",
+            )),
             ClipContent::Media => {
                 let asset = self
                     .asset(clip.asset)
@@ -1108,7 +1112,7 @@ pub(crate) fn make_composite(
 /// Whether a clip can be heard at all.
 fn has_sound(doc: &Document, clip: &Clip) -> bool {
     match clip.content {
-        ClipContent::Media => doc.clip_plays_media(clip),
+        ClipContent::Media | ClipContent::SampleAudio(_) => doc.clip_plays_media(clip),
         ClipContent::Composite(_) => true,
         _ => false,
     }

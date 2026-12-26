@@ -324,6 +324,9 @@ fn clip_layer(
     let transition = placed_render_params(parents, clip, project_at);
     let blend_mode = clip.blend_mode;
     Ok(match &clip.content {
+        ClipContent::SampleAudio(_) => {
+            return Err(MediaError::Backend("an audio clip has no picture".into()));
+        }
         ClipContent::Media => {
             let source = media_source_for_clip(timeline, track, clip, project_at)?;
             TimelineVisualLayer::Video(TimelineVideoLayer {

@@ -34,6 +34,7 @@ impl Resources {
         match content {
             ClipContent::Title(_) => Some(Resource::TitleFont),
             ClipContent::Media
+            | ClipContent::SampleAudio(_)
             | ClipContent::Freeze(_)
             | ClipContent::Adjustment
             | ClipContent::Solid(_)

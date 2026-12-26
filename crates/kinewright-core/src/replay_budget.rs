@@ -99,6 +99,12 @@ pub(crate) fn payload_memory_bound(bytes: &[u8]) -> Result<u64, BudgetError> {
 
 fn content_payload(content: &ClipContent) -> Result<u64, BudgetError> {
     Ok(match content {
+        ClipContent::SampleAudio(audio) => audio.envelope.as_ref().map_or(Ok(0), |shape| {
+            sum([
+                size_of::<crate::SampleEnvelope>() as u64 + 16,
+                remap_vector_bytes(&shape.gain)?,
+            ])
+        })?,
         ClipContent::Title(title) => {
             let curve_bytes = |curve: Option<&crate::AutomationCurve>| {
                 curve.map_or(Ok(0), |curve| {
@@ -402,6 +408,7 @@ pub(crate) fn operation_workspace_bytes(
         | Operation::OverwriteMove { .. }
         | Operation::PasteClips { .. }
         | Operation::SetProjectFormat { .. }
+        | Operation::EditSampleAudio { .. }
         | Operation::SplitClip { .. }
         | Operation::TrimClip { .. }
         | Operation::SlipClip { .. }
@@ -442,6 +449,7 @@ pub(crate) fn operation_workspace_bytes(
         | Operation::AddTrack { .. }
         | Operation::RemoveTrack { .. }
         | Operation::SetTrackSyncLock { .. }
+        | Operation::AddSampleAudio { .. }
         | Operation::AddClip { .. }
         | Operation::AddTitle { .. }
         | Operation::MoveClip { .. }

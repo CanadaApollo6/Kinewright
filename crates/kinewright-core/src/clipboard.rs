@@ -498,9 +498,22 @@ impl CopiedClips {
                         *link = fresh;
                     }
                 }
-                clip.timeline_start = at
-                    .checked_add(clip.timeline_start)
-                    .ok_or(OpError::TimeOverflow)?;
+                if let ClipContent::SampleAudio(audio) = &mut clip.content {
+                    let sample =
+                        |frame| crate::frame_to_samples(frame, crate::AUDIO_EDIT_RATE, self.fps);
+                    let offset = audio
+                        .at
+                        .checked_sub(sample(self.start))
+                        .ok_or(OpError::TimeOverflow)?;
+                    audio.at = sample(at)
+                        .checked_add(offset)
+                        .ok_or(OpError::TimeOverflow)?;
+                    clip.timeline_start = audio.frames(self.fps)?.start;
+                } else {
+                    clip.timeline_start = at
+                        .checked_add(clip.timeline_start)
+                        .ok_or(OpError::TimeOverflow)?;
+                }
                 pasted.push(PastedClip { track, clip });
             }
         }

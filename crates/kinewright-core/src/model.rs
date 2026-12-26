@@ -357,6 +357,7 @@ pub struct InvestigatorPreferences {
 pub enum ClipContent {
     #[default]
     Media,
+    SampleAudio(crate::SampleAudio),
     Title(Title),
     Freeze(FreezeFrame),
     /// MO2 R2: an adjustment layer. No asset (`asset` is ignored, as for
@@ -444,6 +445,7 @@ impl ClipContent {
     pub const fn title(&self) -> Option<&Title> {
         match self {
             Self::Media
+            | Self::SampleAudio(_)
             | Self::Freeze(_)
             | Self::Adjustment
             | Self::Solid(_)
@@ -458,13 +460,19 @@ impl ClipContent {
     /// `Composite`, MO1 R9 / MO2 R5).
     #[must_use]
     pub const fn is_span(&self) -> bool {
-        !matches!(self, Self::Media | Self::Composite(_))
+        !matches!(
+            self,
+            Self::Media | Self::SampleAudio(_) | Self::Composite(_)
+        )
     }
 
     /// Whether the clip can carry sound (`Media` and `Composite`).
     #[must_use]
     pub const fn can_carry_audio(&self) -> bool {
-        matches!(self, Self::Media | Self::Composite(_))
+        matches!(
+            self,
+            Self::Media | Self::SampleAudio(_) | Self::Composite(_)
+        )
     }
 
     /// The composite shot the clip shows, if it shows one.
@@ -479,7 +487,7 @@ impl ClipContent {
     /// Whether the clip references a real asset (`Media` and `Freeze`).
     #[must_use]
     pub const fn references_asset(&self) -> bool {
-        matches!(self, Self::Media | Self::Freeze(_))
+        matches!(self, Self::Media | Self::SampleAudio(_) | Self::Freeze(_))
     }
 }
 
@@ -1843,6 +1851,13 @@ impl Document {
         speed_percent: u32,
         timeline_fps: Rational,
     ) -> Result<TimeCode, OpError> {
+        if let Some(audio) = clip.sample_audio() {
+            let span = audio.frames(timeline_fps)?;
+            return span
+                .end
+                .checked_sub(span.start)
+                .ok_or(OpError::TimeOverflow);
+        }
         let Some(source) = self.clip_source(clip)? else {
             return clip
                 .source_range

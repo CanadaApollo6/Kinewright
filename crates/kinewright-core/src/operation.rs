@@ -4,6 +4,7 @@ pub(crate) mod overwrite;
 pub use overwrite::ClipMove;
 pub(crate) mod paste;
 mod remap;
+mod sample;
 pub use paste::PastedClip;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -142,6 +143,17 @@ pub enum Operation {
         #[serde(deserialize_with = "deserialize_required_curve")]
         #[schemars(required, with = "RequiredNullableCurve")]
         curve: Option<AutomationCurve>,
+    },
+    AddSampleAudio {
+        track: TrackId,
+        asset: AssetId,
+        at: u64,
+        source: std::ops::Range<u64>,
+        decoded_frames: u64,
+    },
+    EditSampleAudio {
+        clip: ClipId,
+        edit: crate::AudioEdit,
     },
     AddClip {
         track: TrackId,
@@ -911,15 +923,22 @@ pub(crate) fn apply_validated_step(
                 .collect::<Vec<_>>(),
         )
     });
-    let split_parent =
-        if let (true, Operation::SplitClip { clip, .. }) = (capture_identities, operation.edit()) {
-            candidate
-                .every_clip()
-                .find(|each| each.id == *clip)
-                .cloned()
-        } else {
-            None
-        };
+    let split_parent = if let (
+        true,
+        Operation::SplitClip { clip, .. }
+        | Operation::EditSampleAudio {
+            clip,
+            edit: crate::AudioEdit::Split { .. },
+        },
+    ) = (capture_identities, operation.edit())
+    {
+        candidate
+            .every_clip()
+            .find(|each| each.id == *clip)
+            .cloned()
+    } else {
+        None
+    };
     apply_unchecked(operation, candidate)?;
     candidate.recompute_duration()?;
     validate_document(candidate)?;
@@ -1686,6 +1705,8 @@ pub enum OpError {
     ShapeClipHasNoAudio(ClipId),
     #[error("clip {0} is not a shape clip")]
     NotShapeClip(ClipId),
+    #[error("audio clip {clip}: {reason}")]
+    InvalidSampleAudio { clip: ClipId, reason: &'static str },
     #[error("clip {clip}: {reason}")]
     InvalidShape { clip: ClipId, reason: &'static str },
 }
@@ -1767,6 +1788,14 @@ pub(crate) fn apply_edit(operation: &Operation, doc: &mut Document) -> Result<()
             parameter,
             curve,
         } => set_track_automation(doc, *track, parameter, curve.as_ref()),
+        Operation::AddSampleAudio {
+            track,
+            asset,
+            at,
+            source,
+            decoded_frames,
+        } => sample::add(doc, *track, *asset, *at, source.clone(), *decoded_frames),
+        Operation::EditSampleAudio { clip, edit } => sample::edit(doc, *clip, edit),
         Operation::AddClip {
             track,
             asset,
@@ -2136,7 +2165,7 @@ fn add_generated_clip(
     });
     doc.tracks[track_index]
         .clips
-        .sort_by_key(|clip| (clip.timeline_start, clip.id));
+        .sort_by_key(Clip::placement_key);
     Ok(())
 }
 
@@ -2371,7 +2400,7 @@ fn set_clip_gain_envelope(
         ClipContent::Media if clip.picture_only => {
             return Err(OpError::PictureOnlyClipHasNoAudio(clip_id));
         }
-        ClipContent::Media | ClipContent::Composite(_) => {}
+        ClipContent::Media | ClipContent::SampleAudio(_) | ClipContent::Composite(_) => {}
     }
     let clip_duration = doc.clip_duration(clip)?;
     if let Some(curve) = curve {
@@ -2501,6 +2530,14 @@ fn relink_asset(
         if current.source_fingerprint != candidate.fingerprint {
             return Err(OpError::RelinkFingerprintMismatch { asset: asset_id });
         }
+    } else if let Some(clip) = doc
+        .every_clip()
+        .find(|clip| clip.asset == asset_id && clip.sample_audio().is_some())
+    {
+        return Err(crate::sample_audio::invalid(
+            clip.id,
+            "relinking this recording requires a matching fingerprint",
+        ));
     } else if !allow_unverified_source {
         return Err(OpError::RelinkRequiresExplicitUnverifiedSource { asset: asset_id });
     }
@@ -2844,7 +2881,7 @@ fn add_clip(
     doc.tracks[track_index].clips.push(clip);
     doc.tracks[track_index]
         .clips
-        .sort_by_key(|clip| (clip.timeline_start, clip.id));
+        .sort_by_key(Clip::placement_key);
     Ok(())
 }
 
@@ -2895,7 +2932,7 @@ fn add_title(
     });
     doc.tracks[track_index]
         .clips
-        .sort_by_key(|clip| (clip.timeline_start, clip.id));
+        .sort_by_key(Clip::placement_key);
     Ok(())
 }
 
@@ -2949,7 +2986,7 @@ fn add_freeze_frame(
     });
     doc.tracks[track_index]
         .clips
-        .sort_by_key(|clip| (clip.timeline_start, clip.id));
+        .sort_by_key(Clip::placement_key);
     Ok(())
 }
 
@@ -3047,7 +3084,7 @@ fn split_clip_beside(
     doc.tracks[track_index].clips.push(right);
     doc.tracks[track_index]
         .clips
-        .sort_by_key(|clip| (clip.timeline_start, clip.id));
+        .sort_by_key(Clip::placement_key);
     let left_index = doc.tracks[track_index]
         .clips
         .iter()
@@ -3143,6 +3180,12 @@ fn move_clip(
         .position(|track| track.id == target_track_id)
         .ok_or(OpError::MissingTrack(target_track_id))?;
     match &doc.tracks[source_track_index].clips[clip_index].content {
+        ClipContent::SampleAudio(_) => {
+            return Err(crate::sample_audio::invalid(
+                clip_id,
+                "move this recording in samples",
+            ));
+        }
         ClipContent::Media => {
             let asset_id = doc.tracks[source_track_index].clips[clip_index].asset;
             let asset = doc.asset(asset_id).ok_or(OpError::MissingAsset(asset_id))?;
@@ -3193,7 +3236,7 @@ fn move_clip(
     }
     doc.tracks[target_track_index]
         .clips
-        .sort_by_key(|clip| (clip.timeline_start, clip.id));
+        .sort_by_key(Clip::placement_key);
     Ok(())
 }
 
@@ -4015,6 +4058,7 @@ fn ripple_track_automation(
 /// with `EditorialRequiresMedia`. Roll/slide relaxed to span-or-media under
 /// MO1 R9 and no longer call this.
 fn require_media(clip: &Clip) -> Result<(), OpError> {
+    clip.require_frame_edit()?;
     if clip.content.is_media() {
         Ok(())
     } else {
@@ -4133,6 +4177,7 @@ fn delete_clips(doc: &mut Document, gone: &HashSet<ClipId>, pasted: &HashSet<Cli
 fn ripple_delete_clip(doc: &mut Document, clip_id: ClipId) -> Result<(), OpError> {
     let (track_index, clip_index) = find_clip(doc, clip_id)?;
     let removed = doc.tracks[track_index].clips[clip_index].clone();
+    removed.require_frame_edit()?;
     let duration = doc.clip_duration(&removed)?;
     let ripple_point = removed
         .timeline_start
@@ -4309,7 +4354,9 @@ fn separate_linked_sound(doc: &mut Document, link: LinkId) {
         .iter()
         .filter(|track| track.kind == TrackKind::Audio)
         .flat_map(|track| &track.clips)
-        .filter(|clip| clip.link == Some(link) && clip.content.is_media())
+        .filter(|clip| {
+            clip.link == Some(link) && (clip.content.is_media() || clip.sample_audio().is_some())
+        })
         .map(|clip| clip.asset)
         .collect::<HashSet<_>>();
     for track in doc
@@ -5392,7 +5439,7 @@ fn set_clip_audio(
         ClipContent::Media if clip.picture_only => {
             return Err(OpError::PictureOnlyClipHasNoAudio(clip_id));
         }
-        ClipContent::Media | ClipContent::Composite(_) => {}
+        ClipContent::Media | ClipContent::SampleAudio(_) | ClipContent::Composite(_) => {}
     }
     let clip_duration = doc.clip_duration(clip)?;
     validate_clip_audio_values(
@@ -5941,7 +5988,7 @@ fn validate_clip_audio(clip: &Clip, clip_duration: TimeCode) -> Result<(), OpErr
             ClipContent::Adjustment => Err(OpError::AdjustmentClipHasNoAudio(clip.id)),
             ClipContent::Solid(_) => Err(OpError::SolidClipHasNoAudio(clip.id)),
             ClipContent::Shape(_) => Err(OpError::ShapeClipHasNoAudio(clip.id)),
-            ClipContent::Media | ClipContent::Composite(_) => Ok(()),
+            ClipContent::Media | ClipContent::SampleAudio(_) | ClipContent::Composite(_) => Ok(()),
         };
     }
     if let Some(curve) = &clip.audio_gain_curve {
@@ -6246,9 +6293,21 @@ pub(crate) fn validate_document(doc: &Document) -> Result<(), OpError> {
     let mut track_ids = HashSet::new();
     let mut clip_ids = HashSet::new();
     let mut link_ids = HashMap::new();
+    let mut decoded = HashMap::new();
     for timeline in doc.timelines() {
         validate_timeline(timeline, &mut track_ids, &mut clip_ids)?;
-        for link in (timeline.tracks.iter().flat_map(|track| &track.clips)).filter_map(|c| c.link) {
+        for clip in timeline.tracks.iter().flat_map(|track| &track.clips) {
+            if let Some(audio) = clip.sample_audio()
+                && decoded
+                    .insert(clip.asset, audio.decoded_frames)
+                    .is_some_and(|n| n != audio.decoded_frames)
+            {
+                return Err(crate::sample_audio::invalid(
+                    clip.id,
+                    "decoded lengths disagree for this recording",
+                ));
+            }
+            let Some(link) = clip.link else { continue };
             if *link_ids.entry(link).or_insert(timeline.id) != timeline.id {
                 return Err(OpError::LinkAcrossTimelines(link));
             }
@@ -6297,6 +6356,7 @@ fn validate_timeline(
                 return Err(OpError::NegativeTimelinePosition(clip.timeline_start));
             }
             match &clip.content {
+                ClipContent::SampleAudio(audio) => sample::validate(timeline, track, clip, audio)?,
                 ClipContent::Media => {
                     let asset = doc
                         .asset(clip.asset)
@@ -6415,20 +6475,7 @@ fn validate_timeline(
                 validate_clip_enabled_curve(clip.id, curve)?;
             }
             if let Some((previous_clip, previous_end)) = previous {
-                if clip.timeline_start < previous_clip.timeline_start {
-                    return Err(OpError::ClipsUnsorted {
-                        track: track.id,
-                        previous: previous_clip.id,
-                        next: clip.id,
-                    });
-                }
-                if clip.timeline_start < previous_end {
-                    return Err(OpError::ClipOverlap {
-                        track: track.id,
-                        clip: previous_clip.id,
-                        with: clip.id,
-                    });
-                }
+                sample::check_order(previous_clip, previous_end, clip, track.id, timeline.fps)?;
             }
             previous = Some((clip, clip_end));
             expected_duration = expected_duration.max(clip_end);
@@ -7043,6 +7090,7 @@ impl OpError {
             | Self::NestedInComposite { .. }
             | Self::UnsupportedProjectSize { .. }
             | Self::UnsupportedProjectRate { .. }
+            | Self::InvalidSampleAudio { .. }
             | Self::InvalidTimeRemap { .. }
             | Self::ShapeClipHasNoAudio { .. }
             | Self::NotShapeClip { .. }
@@ -7223,7 +7271,8 @@ impl Operation {
     pub fn incident_subject(&self) -> IncidentSubject {
         match self {
             // Clip: the narrowest id in the precedence.
-            Self::SplitClip { clip, .. }
+            Self::EditSampleAudio { clip, .. }
+            | Self::SplitClip { clip, .. }
             | Self::TrimClip { clip, .. }
             | Self::MoveClip { clip, .. }
             | Self::SlipClip { clip, .. }
@@ -7268,6 +7317,7 @@ impl Operation {
             Self::RelinkAsset { asset, .. }
             | Self::SetAssetColorDescription { asset, .. }
             | Self::SetAssetBin { asset, .. }
+            | Self::AddSampleAudio { asset, .. }
             | Self::AddClip { asset, .. }
             | Self::ThreePointEdit { asset, .. }
             | Self::PatchedThreePointEdit { asset, .. }
@@ -7448,7 +7498,7 @@ mod tests {
     /// another fails here instead of cancelling out against another move
     /// (review-2 S4, review-1 N2). It is transcribed from
     /// `docs/IN1B-ERROR-MIGRATION.md`'s Appendix A, not from the accessor.
-    const APPENDIX_A: [(&str, &str); 200] = [
+    const APPENDIX_A: [(&str, &str); 201] = [
         ("InvalidMotionTrack", "Malformed"),
         ("MissingMotionTrack", "Missing"),
         ("MotionTrackInUse", "Structure"),
@@ -7643,6 +7693,7 @@ mod tests {
         ("CompositeNotMakeable", "Structure"),
         ("LinkAcrossTimelines", "Structure"),
         ("ProjectRateInUse", "Structure"),
+        ("InvalidSampleAudio", "Malformed"),
         ("InvalidTimeRemap", "Malformed"),
         ("TrackIdExhausted", "Internal"),
         ("CompositeIdExhausted", "Internal"),
@@ -7658,7 +7709,7 @@ mod tests {
     /// Read off `Operation`'s own declaration — which id fields the variant
     /// carries — rather than off the accessor, so a variant that answers with
     /// the wrong kind fails here (review-2 S4).
-    const OPERATION_SUBJECTS: [(&str, &str); 87] = [
+    const OPERATION_SUBJECTS: [(&str, &str); 89] = [
         ("SetMotionTrack", "Project"),
         ("AddAsset", "Asset"),
         ("RelinkAsset", "Asset"),
@@ -7680,6 +7731,8 @@ mod tests {
         ("SetTrackSyncLock", "Track"),
         ("SetTrackMix", "Track"),
         ("SetTrackAutomation", "Track"),
+        ("AddSampleAudio", "Asset"),
+        ("EditSampleAudio", "Clip"),
         ("AddClip", "Asset"),
         ("AddTitle", "Track"),
         ("SplitClip", "Clip"),
@@ -7774,10 +7827,10 @@ mod tests {
             .collect();
         assert_eq!(
             declared.len(),
-            200,
-            "Appendix A names 200 distinct variants"
+            201,
+            "Appendix A names 201 distinct variants"
         );
-        assert_eq!(implemented.len(), 200, "the accessor names 200 variants");
+        assert_eq!(implemented.len(), 201, "the accessor names 201 variants");
         for (variant, family) in &declared {
             assert_eq!(
                 implemented.get(variant),
@@ -8005,8 +8058,8 @@ mod tests {
             .iter()
             .map(|(variant, kind)| ((*variant).to_owned(), (*kind).to_owned()))
             .collect();
-        assert_eq!(declared.len(), 87, "`Operation` has 87 distinct variants");
-        assert_eq!(implemented.len(), 87, "the accessor covers every variant");
+        assert_eq!(declared.len(), 89, "`Operation` has 89 distinct variants");
+        assert_eq!(implemented.len(), 89, "the accessor covers every variant");
         for (variant, kind) in &declared {
             assert_eq!(
                 implemented.get(variant),

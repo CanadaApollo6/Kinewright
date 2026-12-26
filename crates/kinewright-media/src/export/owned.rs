@@ -316,6 +316,7 @@ fn peak_generated_layers(
                 ClipContent::Shape(_)
                 | ClipContent::Adjustment
                 | ClipContent::Media
+                | ClipContent::SampleAudio(_)
                 | ClipContent::Freeze(_) => continue,
             };
             let layers = i64::try_from(layers).map_err(backend)?;
@@ -401,7 +402,7 @@ fn working_bytes(document: &Document, settings: &ExportSettings, staging: u64) -
         .tracks
         .iter()
         .flat_map(|track| &track.clips)
-        .filter(|clip| clip.content.is_media())
+        .filter(|clip| clip.content.is_media() || clip.sample_audio().is_some())
         .filter_map(|clip| document.asset(clip.asset).map(|asset| (asset, clip)))
         .filter(|(asset, _)| {
             matches!(

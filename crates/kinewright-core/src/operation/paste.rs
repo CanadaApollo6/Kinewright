@@ -123,9 +123,7 @@ fn place(doc: &mut Document, pasted: &[PastedClip]) -> Result<(), OpError> {
             .push(clip.clone());
     }
     for track in &mut doc.tracks {
-        track
-            .clips
-            .sort_by_key(|clip| (clip.timeline_start, clip.id));
+        track.clips.sort_by_key(Clip::placement_key);
     }
     Ok(())
 }

@@ -844,7 +844,12 @@ fn reference(
             let mut ordinal = 0;
             for operation in &command.operations {
                 let before = document.every_clip().map(|c| c.id).collect::<BTreeSet<_>>();
-                let parent = if let Operation::SplitClip { clip, .. } = operation.edit() {
+                let parent = if let Operation::SplitClip { clip, .. }
+                | Operation::EditSampleAudio {
+                    clip,
+                    edit: kinewright_core::AudioEdit::Split { .. },
+                } = operation.edit()
+                {
                     Some((*clip, lineage.current[clip].clone()))
                 } else {
                     None
