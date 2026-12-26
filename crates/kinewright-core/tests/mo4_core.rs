@@ -2578,7 +2578,18 @@ fn speed_prefix_unequal_divisors_fit_before_changing_the_shared_origin() {
     });
     assert_eq!(shown(&doc)[&(A1, 1)], before[&(A1, 1)]);
     let map = doc.clip(sound).unwrap().time_remap.as_ref().unwrap();
-    assert!(map.curve.keyframes.iter().any(|key| key.at == TimeCode(2)));
+    let i = map
+        .curve
+        .keyframes
+        .iter()
+        .position(|key| key.at == TimeCode(2))
+        .unwrap();
+    assert_eq!(map.curve.keyframes[i].value, 1501);
+    let parts = map.fractions.as_ref().unwrap();
+    assert_eq!(
+        u128::from(parts.remainders[i]) * u128::from(unit),
+        u128::from(parts.divisor)
+    );
 }
 
 #[test]
@@ -2628,4 +2639,70 @@ fn speed_prefix_beyond_a_saved_rounded_recording_stays_linked_after_reopening() 
     assert!(reopened.clip(sound).unwrap().plays_in_real_time());
     remove_speed_point(&mut doc, 980);
     assert_eq!(doc, original);
+}
+
+#[test]
+fn speed_prefix_a_shared_point_can_round_to_a_recordings_existing_end() {
+    let mut doc = project();
+    doc.fps = Rational::new(25, 1).unwrap();
+    doc.media_pool[0].fps = doc.fps;
+    doc.media_pool[0].duration = TimeCode(5000);
+    doc.media_pool[1].fps = Rational::new(1, 80).unwrap();
+    doc.media_pool[1].duration = TimeCode(2);
+    let picture = place(&mut doc, V1, 1, 0, 2100);
+    let sound = place(&mut doc, A1, 2, 0, 1);
+    edit_speed_line(&mut doc, |line| {
+        line.add_point(TimeCode(23)).unwrap();
+    });
+    ramp(
+        &mut doc,
+        sound,
+        &line(&[(-1, 0), (23, 12), (4001, 2001)], 4000),
+    );
+    apply(
+        &mut doc,
+        &Operation::LinkClips {
+            clips: vec![picture, sound],
+        },
+    );
+    let original = doc.clone();
+    let before = shown(&doc);
+    edit_speed_line(&mut doc, |line| {
+        line.add_point(TimeCode(4002)).unwrap();
+    });
+    let added = shown(&doc);
+    assert_eq!(added.len(), before.len());
+    for (at, moment) in before {
+        assert_eq!(added[&at], moment, "at {at:?}");
+    }
+    let after: Document = serde_json::from_slice(&serde_json::to_vec(&doc).unwrap()).unwrap();
+    let tail: Vec<_> = after
+        .clip(sound)
+        .unwrap()
+        .time_remap
+        .as_ref()
+        .unwrap()
+        .curve
+        .keyframes
+        .iter()
+        .map(|k| (k.at.0, k.value))
+        .collect();
+    assert!(tail.ends_with(&[(4001, 2001), (4002, 2001)]), "{tail:?}");
+    for (first, second) in [(4002, 23), (23, 4002)] {
+        let mut reopened = after.clone();
+        remove_speed_point(&mut reopened, first);
+        if first == 4002 {
+            assert_eq!(reopened.clip(sound), original.clip(sound));
+        }
+        assert!(!reopened.clip(sound).unwrap().plays_in_real_time());
+        remove_speed_point(&mut reopened, second);
+        assert!(
+            reopened.clip(sound).unwrap().plays_in_real_time(),
+            "removing {first}, {second}"
+        );
+        assert_eq!(
+            reopened.clip(sound).unwrap().source_range,
+            TimeCode(0)..TimeCode(2)
+        );
+    }
 }
