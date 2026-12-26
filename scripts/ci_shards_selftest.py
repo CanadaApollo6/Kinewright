@@ -41,7 +41,7 @@ def log(binary, names):
 class Sharding(unittest.TestCase):
     def test_project_slow_cases_have_own_processes_but_fast_keeps_one_batch(self):
         entries = [entry for entry in st.read_manifest() if entry[0] == "kinewright_project"]
-        self.assertEqual(len(entries), 16)
+        self.assertEqual(len(entries), 17)
         names = [entry[1] for entry in entries]
         compiled = {"rust-suites": {"kinewright_project": {
             "binary-path": "/target/debug/deps/kinewright_project-0123456789abcdef",
@@ -81,7 +81,10 @@ class Sharding(unittest.TestCase):
                 data = cs.plan({"rust-suites": suites}, "slow", 8)
                 project = [(i, unit) for i, shard in enumerate(data["shards"]) for unit in shard
                            if data["suites"][unit["suite"]]["label"] == "kinewright_project"]
-                self.assertEqual(len(project), 16)
+                self.assertCountEqual(
+                    (test for _, unit in project for test in unit["tests"]),
+                    (name for binary, name, _, _ in entries if binary == "kinewright_project"),
+                )
                 self.assertTrue(all(len(unit["tests"]) == 1 and not unit["full"] for _, unit in project))
                 self.assertGreater(len({index for index, _ in project}), 1, "PROJECT_CORPUS_USES_MULTIPLE_SHARDS")
                 self.assertTrue(all(0 < unit["estimate"] < 600 for _, unit in project))
