@@ -754,3 +754,31 @@ fn a_matte_that_follows_another_parent_is_looked_at() {
         assert_eq!(found.contains(&(1, FormatCheck::TrackMatte)), expected);
     }
 }
+
+#[test]
+fn the_size_report_keeps_a_shape_that_grows_from_zero_width() {
+    // The short side stays 1080. A square crop stretches a 432 px shape to
+    // 768 or 1024 pixels, although the widths match at the start of the clip.
+    let geometry = |values| {
+        let look = keyed(effect("shape", &[]), crate::SHAPE_WIDTH, values);
+        let square = effect("reframe", &[("target_aspect_basis_points", 10_000)]);
+        let clip = at_start(
+            1,
+            ClipContent::Shape(ShapeKind::Rectangle),
+            0,
+            vec![look, square],
+        );
+        let document = stack(vec![clip]);
+        document.validate().unwrap();
+        size_change(&document, (2560, 1080), false).placed
+    };
+
+    assert!(geometry([0, 0]).is_empty());
+    assert_eq!(geometry([4000, 4000])[0].size, [[768, 432], [1024, 432]]);
+    let report = geometry([0, 4000]);
+    let [placed] = report.as_slice() else {
+        panic!("missing growing shape");
+    };
+    assert_eq!(placed.size, [[0, 432]; 2]);
+    assert!(placed.moves);
+}
