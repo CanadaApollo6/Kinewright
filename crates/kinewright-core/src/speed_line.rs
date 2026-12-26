@@ -527,6 +527,13 @@ impl SpeedLine {
             return false;
         };
         if let Some(end) = clamped {
+            // Keep cover's held endpoint level so it needs no stored key.
+            if self.knots.len() == index + 2
+                && self.knots[index + 1].at == self.duration
+                && self.knots[index + 1].place == self.knots[index].place
+            {
+                self.knots[index + 1].place = end - 1;
+            }
             self.knots[index].place = end - 1;
         }
         let knot = self.knots[index];
@@ -986,9 +993,12 @@ fn freeze_prefix(original: [Keyframe; 2], at: i64) -> Vec<Keyframe> {
     let mut prefix = Vec::new();
     while let Some([mut start, end]) = pending.pop() {
         let span = end.at.0 - start.at.0;
+        // A trimmed curve may start millions of frames before this clip.
+        // Keep its original key, but only pin pictures the clip can show.
+        let first_visible = (start.at.0 + 1).max(0);
         if start.value == end.value
-            || (span <= i64::try_from(TIME_REMAP_KEYS_MAX).unwrap()
-                && (start.at.0 + 1..end.at.0).all(|frame| {
+            || (end.at.0 - first_visible < i64::try_from(TIME_REMAP_KEYS_MAX).unwrap()
+                && (first_visible..end.at.0).all(|frame| {
                     source_position(&original, frame) == source_position(&[start, end], frame)
                 }))
         {
@@ -998,8 +1008,13 @@ fn freeze_prefix(original: [Keyframe; 2], at: i64) -> Vec<Keyframe> {
                 break;
             }
         } else {
-            let mut middle = sample(start.at.0 + span / 2);
-            (start.interpolation, middle.interpolation) = cut(start.interpolation, span / 2, span);
+            let divide = if start.at.0 < 0 {
+                -start.at.0
+            } else {
+                span / 2
+            };
+            let mut middle = sample(start.at.0 + divide);
+            (start.interpolation, middle.interpolation) = cut(start.interpolation, divide, span);
             pending.push([middle, end]);
             pending.push([start, middle]);
         }

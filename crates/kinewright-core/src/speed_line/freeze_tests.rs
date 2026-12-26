@@ -184,5 +184,11 @@ fn freezing_a_deeply_trimmed_curve_only_pins_visible_frames() {
     let points = line.remap().curve.keyframes;
     assert_eq!(points[0].at, TimeCode(start));
     assert_eq!(points[0].value, start);
-    assert!(points.len() <= 4, "{} keys for two frames", points.len());
+    let frames = points.iter().map(|point| point.at.0).collect::<Vec<_>>();
+    assert_eq!(frames, [start, 0, 1, 31]);
+    check_freeze(
+        &[(start, start, Shape::EaseIn), (7, 100_000, Shape::Linear)],
+        7,
+        FrameSampling::Blend,
+    );
 }
