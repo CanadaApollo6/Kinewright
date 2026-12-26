@@ -819,7 +819,7 @@ impl Stages<'_, '_, '_> {
             source
                 .min(frame.saturating_mul(larger))
                 .max(frame)
-                .min(most)
+                .min(most.max(1))
         };
         let (width, height) = self.raster;
         (
@@ -1121,8 +1121,11 @@ impl Stages<'_, '_, '_> {
             origin,
             low: [0.0; 2],
             high: size,
-            // Its outermost texels already hold what is outside.
-            clear_outside: false,
+            // A texture at the device limit can have no guard texels
+            // on the axis that stayed at full size during a reduction.
+            clear_outside: source.clear_outside
+                && (size[0] < wanted[0] || size[1] < wanted[1])
+                && shift.iter().all(|&value| value == 0.0),
             ratio,
         }
     }

@@ -40,6 +40,7 @@ preview, playback, export, solo and every composite shot.
 4. **Glow** adds light around that shape.
 5. **Drop shadow** falls under it, from its transparency.
 6. A dip from black or white covers the finished clip, its glow and shadow included.
+   A dip on an adjustment fades the glow below it without making transparent pixels opaque.
 7. Opacity, the other transitions and the blend mode apply to all of it together.
 
 What follows from that:

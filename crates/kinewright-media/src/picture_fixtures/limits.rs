@@ -270,3 +270,56 @@ fn a_frame_of_one_pixel_is_drawn() {
         assert!(picture.at([0, 0]).iter().all(|value| value.is_finite()));
     }
 }
+
+#[test]
+fn a_fading_edge_stays_clear_when_only_the_height_is_halved() {
+    let Some(compositor) = compositor() else {
+        return;
+    };
+    let size = (8_192, 64);
+    let blur = |edge| {
+        blur(&[
+            ("radius_basis_points", 2_000),
+            ("horizontal_percent", 50),
+            ("edge_token", edge),
+        ])
+    };
+    let plate = flat(size, [0.8; 3]);
+    let black = flat(size, [0.0; 3]);
+    for edge in [0, 1] {
+        let layers = [
+            Layer::picture(&black, vec![]),
+            Layer::picture(&plate, vec![blur(edge)]),
+        ];
+        let frame = drawn(&compositor, size, &layers);
+        let red = |x: usize| frame.pixels[4 * (32 * 8192 + x)];
+        assert!((red(4096) - 0.8).abs() < super::TOLERANCE);
+        for x in [0, 8191] {
+            // At the centre of the first texel, half the Gaussian plus
+            // half its middle weight is on the opaque side of the edge.
+            let expected = if edge == 1 { 0.45 } else { 0.8 };
+            assert!(
+                (red(x) - expected).abs() < 0.01,
+                "edge {edge} at {x}: {} for {expected}",
+                red(x)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_tall_source_keeps_at_least_one_column_for_blur() {
+    let Some(compositor) = compositor() else {
+        return;
+    };
+    let source = flat((1, 8_100), [0.8; 3]);
+    let layer = Layer::picture(
+        &source,
+        vec![
+            transform(&[("scale_percent", 50)]),
+            blur(&[("radius_basis_points", 2_500), ("edge_token", 1)]),
+        ],
+    );
+    let picture = drawn(&compositor, (32, 64), &[layer]);
+    assert_eq!((picture.width, picture.height), (32, 64));
+}

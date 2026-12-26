@@ -489,3 +489,48 @@ fn a_dip_of_a_shot_shows_its_light_as_it_is() {
         }
     }
 }
+
+#[test]
+fn dipping_an_adjustment_preserves_the_coverage_of_the_glow_below_it() {
+    let Some(compositor) = compositor() else {
+        return;
+    };
+    let size = (64, 36);
+    let light = || Layer::picture(&block(size), vec![far_glow()]);
+    let plate = flat(size, [0.2; 3]);
+    let behind = || Layer::picture(&plate, vec![]);
+    let reference = drawn(
+        &compositor,
+        size,
+        &[behind(), Layer::shot(vec![light()], vec![])],
+    );
+    for mix in [0.5, 1.0] {
+        for white in [0.0, 1.0] {
+            let adjust = Layer::adjustment(&plate, vec![]).moving(dip(mix, white));
+            let shot = Layer::shot(vec![light(), adjust], vec![]);
+            let faded = drawn(&compositor, size, &[behind(), shot]);
+            let mut halo = 0;
+            for (i, (original, pixel)) in reference
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(faded.pixels.as_chunks::<4>().0)
+                .enumerate()
+            {
+                let (x, y) = (i % 64, i / 64);
+                if (20..44).contains(&x) && (10..26).contains(&y) || original[0] < 0.21 {
+                    continue;
+                }
+                let expected = 0.2 + (original[0] - 0.2) * (1.0 - mix);
+                assert!(
+                    (pixel[0] - expected).abs() < TOLERANCE,
+                    "dip {mix} to {white} at {x},{y}: {} for {expected}",
+                    pixel[0]
+                );
+                halo += 1;
+            }
+            assert!(halo > 10);
+        }
+    }
+}

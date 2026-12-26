@@ -1109,14 +1109,21 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
             output_linear.g = decode_bt709(suppressed);
         }
     }
-    if params.fade_mix > 0.0 && light > 0.0 {
-        // The fade fills the whole layer, so light counts as bright as it is.
-        output_linear *= mix(there, 1.0, 1.0 - light);
-    }
-    output_linear = mix(output_linear, vec3<f32>(params.fade_white), params.fade_mix);
     if params.fade_mix > 0.0 {
+        var dip = vec3<f32>(params.fade_white);
+        if replaces_below {
+            // An adjustment replaces a copy of the picture, including its
+            // coverage. Only the covered part can take the dip colour.
+            dip *= 1.0 - light;
+        } else {
+            // A picture dips over its whole rectangle, including the glow.
+            if light > 0.0 {
+                output_linear *= mix(there, 1.0, 1.0 - light);
+            }
+            light = 0.0;
+        }
+        output_linear = mix(output_linear, dip, params.fade_mix);
         alpha = 1.0;
-        light = 0.0;
     }
     // MO2 ME8: a rasterized centre on the quad edge interpolates uv a few
     // ulps outside [0, 1]; the crop tests the uv the rasterizer meant.
