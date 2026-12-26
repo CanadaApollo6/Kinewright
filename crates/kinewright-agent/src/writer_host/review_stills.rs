@@ -718,6 +718,10 @@ fn source_span(
         let second = 1_000_000 * u128::from(fps.denominator());
         let first = i64::try_from(ticks(span.0) / second).ok()?;
         let end = i64::try_from(ticks(span.1).div_ceil(second)).ok()?;
+        // The clip's own ends were rounded to a microsecond, which can reach
+        // into the frame after it.
+        let end = end.clamp(1, remap.duration.0);
+        let first = first.min(end - 1);
         let part = remap.trimmed(TimeCode(first), TimeCode(end - first));
         let shown = part.source_range(Some(clip.source_range.end)).ok()?;
         (at(shown.start)?, at(shown.end)?)
@@ -2039,3 +2043,7 @@ impl HostCommandOwner {
             .map_err(|error| refused(&error.to_string()))
     }
 }
+
+#[cfg(test)]
+#[path = "review_stills_speed_tests.rs"]
+mod speed_tests;

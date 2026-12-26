@@ -2,8 +2,8 @@ mod speed_ramps {
     use super::{CallToolRequestParams, ConfirmationBroker, KinewrightMcp, fixture};
     use crate::server::describe_speed;
     use kinewright_core::{
-        ClipId, CompositeId, Document, FrameSampling, LinkId, MediaKind, Operation, Track, TrackId,
-        TrackKind, TimeCode, apply_batch, clip_time_map,
+        ClipId, CompositeId, Document, FrameSampling, LinkId, MediaKind, Operation, TimeCode,
+        Track, TrackId, TrackKind, apply_batch, clip_time_map,
     };
     use serde_json::json;
 
@@ -68,7 +68,10 @@ mod speed_ramps {
         assert_eq!(planned.ramp.end.0, planned.slow.end.0 + 8);
         assert_eq!(
             planned.duration,
-            (TimeCode(60), TimeCode(i64::try_from(pictures.len()).unwrap()))
+            (
+                TimeCode(60),
+                TimeCode(i64::try_from(pictures.len()).unwrap())
+            )
         );
         let text = describe_speed(&after, after.clip(ClipId(1)).unwrap());
         assert!(text.starts_with(" speed=[0:100%,"), "{text}");
@@ -90,15 +93,23 @@ mod speed_ramps {
             (json!({"clip_id": 9}), "does not exist"),
             (json!({"moment": 60}), "not playing at that moment"),
             (json!({"moment": -1}), "not playing at that moment"),
-            (json!({"moment": 5}), "more frames of clip 1 before the moment"),
-            (json!({"moment": 55}), "more frames of clip 1 after the moment"),
+            (
+                json!({"moment": 5}),
+                "more frames of clip 1 before the moment",
+            ),
+            (
+                json!({"moment": 55}),
+                "more frames of clip 1 after the moment",
+            ),
             (json!({"slow_percent": 4}), "from 5 to 1000"),
             (json!({"slow_percent": 1_001}), "from 5 to 1000"),
             (json!({"slow_percent": 100}), "already plays at 100%"),
             (json!({"slow_frames": 0}), "at least 1"),
         ] {
             let refused = super::super::speed_ramps::plan(&document, &request(&change));
-            let text = refused.err().unwrap_or_else(|| panic!("{change} was planned"));
+            let text = refused
+                .err()
+                .unwrap_or_else(|| panic!("{change} was planned"));
             assert!(text.contains(wanted), "{change}: {text}");
         }
         let mut ramped = document;
@@ -107,6 +118,109 @@ mod speed_ramps {
         let on_the_ramp = request(&json!({"moment": planned.ramp.start.0 + 3}));
         let refused = super::super::speed_ramps::plan(&ramped, &on_the_ramp);
         assert!(refused.err().unwrap().contains("already changes speed"));
+    }
+
+    /// The same speed in the same place is no ramp, whichever way it plays.
+    #[test]
+    fn a_ramp_to_the_speed_it_has_is_refused() {
+        use kinewright_core::SpeedLine;
+        let document = filmed();
+        let changed = |document: &Document, change: &dyn Fn(&mut SpeedLine)| {
+            let mut line = SpeedLine::of(document, document.clip(ClipId(1)).unwrap()).unwrap();
+            change(&mut line);
+            let mut after = document.clone();
+            let edits = line.operations(document, ClipId(1), &[ClipId(2)]).unwrap();
+            apply_batch(&mut after, &edits).unwrap();
+            after
+        };
+        let backwards = changed(&document, &|line| line.reverse().unwrap());
+        let pointed = changed(&document, &|line| {
+            line.add_point(TimeCode(10)).unwrap();
+        });
+        let plan = |document: &Document, change: serde_json::Value| {
+            super::super::speed_ramps::plan(document, &request(&change))
+        };
+        let same = json!({"slow_percent": 100});
+        for (document, wanted) in [(&backwards, "at -100% there"), (&pointed, "at 100% there")] {
+            let refused = plan(document, same.clone()).err().unwrap();
+            assert!(refused.contains(wanted), "{refused}");
+        }
+        assert_eq!(plan(&backwards, json!({})).unwrap().speed, -2_500);
+        assert_eq!(plan(&pointed, json!({})).unwrap().speed, 2_500);
+    }
+
+    /// A Studio task may plan a ramp on the clips it may edit, and no others.
+    #[test]
+    fn a_scoped_editor_plans_and_commits_a_ramp_on_its_own_clip() {
+        use crate::orchestration::{
+            orchestration_records::Role, policy::TaskPolicy, tasks::TaskEndpoint,
+        };
+        let mut document = filmed();
+        for (index, id) in [(0, 3), (1, 4)] {
+            document.tracks[index].clips[0].link = None;
+            let mut other = document.tracks[index].clips[0].clone();
+            other.id = ClipId(id);
+            other.timeline_start = TimeCode(400);
+            document.tracks[index].clips.push(other);
+        }
+        document.duration = TimeCode(460);
+        let core = super::Core::for_test(document).unwrap();
+        let mut scope = super::s4_scope(kinewright_project::editing_session::BranchBinding {
+            branch: super::s4_id(10),
+            head: super::s4_id(11),
+            checkpoint: kinewright_project::bundle_records::ObjectRef {
+                sha256: "1".repeat(64),
+                byte_length: 1,
+                record_kind: kinewright_project::bundle_records::RecordKind::BranchCheckpoint,
+            },
+            document_hash: "2".repeat(64),
+        });
+        scope.operations.insert("set_clip_time_remap".to_owned());
+        scope.fields.insert("clip.time_remap".to_owned());
+        scope.objects.insert("asset:1".to_owned());
+        let policy = TaskPolicy {
+            role: Role::Editor,
+            scope,
+        };
+        let endpoint = TaskEndpoint::for_fixture(policy, super::s4_authority(), &core);
+        let handler = super::s4_handler(core.clone(), endpoint);
+        let ramp = |clip: u64, moment: i64| {
+            let arguments = json!({
+                "expected_revision": handler.snapshot().unwrap().0, "clip_id": clip,
+                "moment": moment, "slow_percent": 25, "slow_frames": 20
+            });
+            super::s4_call(
+                &handler,
+                "invoke_capability",
+                json!({"name": "plan_speed_ramp", "arguments": arguments}),
+            )
+        };
+        let before = core.export_history().unwrap();
+        let refused = ramp(3, 430);
+        assert_eq!(refused.is_error, Some(true), "{refused:?}");
+        let text = &refused.content[0].as_text().unwrap().text;
+        assert!(text.contains("object outside scope: clip:3"), "{text}");
+
+        let planned = ramp(1, 30);
+        assert_eq!(planned.is_error, Some(false), "{planned:?}");
+        assert_eq!(
+            core.export_history().unwrap(),
+            before,
+            "nothing is applied yet"
+        );
+        let plan = planned.structured_content.unwrap();
+        let committed = super::s4_call(
+            &handler,
+            "commit_edit_plan",
+            json!({
+                "plan_id": plan["prepared_edit_plan"]["plan_id"],
+                "expected_revision": plan["timeline_revision"]
+            }),
+        );
+        assert_eq!(committed.is_error, Some(false), "{committed:?}");
+        let after = handler.snapshot().unwrap().1;
+        assert!(after.clip(ClipId(1)).unwrap().time_remap.is_some());
+        assert!(after.clip(ClipId(3)).unwrap().time_remap.is_none());
     }
 
     /// The planner itself: nothing changes until the plan is committed, a stale

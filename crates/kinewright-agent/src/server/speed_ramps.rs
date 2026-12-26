@@ -42,6 +42,8 @@ pub(super) struct Request {
 /// The planned edits, in the clip's own timeline.
 pub(super) struct Planned {
     pub(super) operations: Vec<Operation>,
+    /// The speed of the slow part, below zero where the clip plays backwards.
+    pub(super) speed: i64,
     /// Where the picture that was at the moment is now.
     pub(super) moment: TimeCode,
     pub(super) slow: std::ops::Range<TimeCode>,
@@ -114,12 +116,6 @@ pub(super) fn plan(document: &Document, request: &Request) -> Result<Planned, St
     if request.slow_frames == 0 {
         return Err("slow_frames must be at least 1.".to_owned());
     }
-    if clip.time_remap.is_none() && clip.speed_percent == request.slow_percent {
-        return Err(format!(
-            "Clip {id} already plays at {}%.",
-            request.slow_percent
-        ));
-    }
     let mut line = SpeedLine::of(document, clip).map_err(|error| error.to_string())?;
     let third = document.fps.numerator() / document.fps.denominator().max(1) / 3;
     let lengths = [
@@ -129,6 +125,14 @@ pub(super) fn plan(document: &Document, request: &Request) -> Result<Planned, St
     ]
     .map(i64::from);
     let moment = TimeCode(request.moment.0.saturating_sub(clip.timeline_start.0));
+    let now = line.speed_at(moment);
+    let same = now.abs() == i64::from(request.slow_percent) * 100;
+    if (0..line.duration().0).contains(&moment.0) && line.is_level_at(moment) && same {
+        return Err(format!(
+            "Clip {id} already plays at {} there.",
+            percent(now)
+        ));
+    }
     let before = line.duration();
     let picture = line.frame_at(moment);
     let slow = line
@@ -141,12 +145,11 @@ pub(super) fn plan(document: &Document, request: &Request) -> Result<Planned, St
     let operations = line
         .operations(document, id, &linked)
         .map_err(|error| error.to_string())?;
-    let start = line
+    let slowest = line
         .points()
         .find(|point| point.index == slow)
-        .ok_or("The ramp could not be placed.")?
-        .at
-        .0;
+        .ok_or("The ramp could not be placed.")?;
+    let start = slowest.at.0;
     let on_timeline = |at: i64| TimeCode(clip.timeline_start.0 + at);
     // Fast clips skip frames, so take the nearest one that shows.
     let middle = (start..start + lengths[1])
@@ -157,6 +160,7 @@ pub(super) fn plan(document: &Document, request: &Request) -> Result<Planned, St
         .unwrap_or(start);
     Ok(Planned {
         operations,
+        speed: slowest.after,
         moment: on_timeline(middle),
         slow: on_timeline(start)..on_timeline(start + lengths[1]),
         ramp: on_timeline(start - lengths[0])..on_timeline(start + lengths[1] + lengths[2]),
@@ -195,8 +199,8 @@ impl KinewrightMcp {
         let (was, now) = planned.duration;
         Ok(success_structured(
             format!(
-                "Prepared clip {id} at {}% from frame {} to {}. The picture from frame {} is now at frame {}, and the clip lasts {now} frames instead of {was}. Its sound is muted. Review plan {} before committing.",
-                request.slow_percent,
+                "Prepared clip {id} at {} from frame {} to {}. The picture from frame {} is now at frame {}, and the clip lasts {now} frames instead of {was}. Its sound is muted. Review plan {} before committing.",
+                percent(planned.speed),
                 planned.slow.start,
                 planned.slow.end,
                 request.moment,
@@ -221,20 +225,22 @@ impl KinewrightMcp {
     }
 }
 
+/// A speed in hundredths of a percent, in words.
+fn percent(speed: i64) -> String {
+    let (whole, part) = (speed / 100, (speed % 100).abs());
+    let sign = if speed < 0 && whole == 0 { "-" } else { "" };
+    if part == 0 {
+        format!("{sign}{whole}%")
+    } else {
+        format!("{sign}{whole}.{part:02}%")
+    }
+}
+
 /// A clip's changing speed in a line of text: the speed it opens at, then each
 /// point as `frame:speed`, with both speeds where it jumps.
 pub(crate) fn describe(document: &Document, clip: &Clip) -> String {
     let Ok(line) = SpeedLine::of(document, clip) else {
         return " speed=unknown".to_owned();
-    };
-    let percent = |speed: i64| {
-        let (whole, part) = (speed / 100, (speed % 100).abs());
-        let sign = if speed < 0 && whole == 0 { "-" } else { "" };
-        if part == 0 {
-            format!("{sign}{whole}%")
-        } else {
-            format!("{sign}{whole}.{part:02}%")
-        }
     };
     let points = line.points().collect::<Vec<SpeedPoint>>();
     let mut text = Vec::new();
