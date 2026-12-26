@@ -151,10 +151,67 @@ fn a_late_aac_transition_does_not_replay_an_untrimmed_clip() {
         || playback(&doc, 760, 48_000),
     );
     let reads = packets.load(Ordering::Relaxed);
+    eprintln!("late AAC transition read {reads} packets");
     assert!(
         reads < 250,
         "{reads} packets for 1.6 seconds after the block restart"
     );
     check_pcm(&heard, &expected);
     check_pcm(&playback(&doc, 761, 48_000), &expected[2 * 1920..]);
+}
+
+#[test]
+fn simultaneous_dry_and_wet_tracks_keep_distinct_stereo_cursors() {
+    let (_file, mut doc) = recording(48_000);
+    let dry = delivered(&doc);
+    let repair = correction(8017..16_033);
+    let mut expected = reference(&dry, &repair);
+    set(&mut doc, 1, repair);
+    doc.tracks.push(Track {
+        id: TrackId(2),
+        kind: TrackKind::Audio,
+        name: None,
+        sync_lock: true,
+        clips: vec![],
+    });
+    Operation::AddSampleAudio {
+        track: TrackId(2),
+        asset: AssetId(1),
+        at: 3181,
+        source: 100..20_100,
+        decoded_frames: 24_000,
+    }
+    .apply(&mut doc)
+    .unwrap();
+    for (sample, other) in expected[2 * 3181..]
+        .iter_mut()
+        .zip(&dry[2 * 100..2 * 20_100])
+    {
+        *sample += other;
+    }
+    check_pcm(&delivered(&doc), &expected);
+    check_seeks(&doc, 48_000, &expected);
+}
+
+#[test]
+fn wide_devices_keep_the_repaired_stereo_pair_and_silent_extra_channels() {
+    let (_file, mut doc) = recording(48_000);
+    set(&mut doc, 1, correction(4001..20_003));
+    for rate in [8000, 44_100, 48_000, 96_000, 192_000] {
+        let stereo = playback(&doc, 0, rate);
+        let wide = AudioMixer::open(&doc, TimeCode::ZERO, rate, 16, None)
+            .unwrap()
+            .render_remaining()
+            .unwrap();
+        assert_eq!(wide.len(), stereo.len() * 8);
+        for (pair, channels) in stereo
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(wide.as_chunks::<16>().0)
+        {
+            check_pcm(&channels[..2], pair);
+            assert!(channels[2..].iter().all(|&v| v == 0.0));
+        }
+    }
 }
