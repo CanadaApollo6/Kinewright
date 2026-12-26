@@ -117,14 +117,8 @@ fn s4_prepare(handler: &KinewrightMcp, operations: serde_json::Value) -> CallToo
     )
 }
 
-#[test]
-fn cc8_colour_task_preserves_core_errors_after_scope_and_revision_checks() {
-    use crate::orchestration::{
-        orchestration_records::Role, policy::TaskPolicy, tasks::TaskEndpoint,
-    };
-    let (core, _, _) = fixture();
-    let before = core.export_history().unwrap();
-    let scope = s4_scope(kinewright_project::editing_session::BranchBinding {
+fn cc8_task_scope() -> crate::orchestration::orchestration_records::TaskScope {
+    s4_scope(kinewright_project::editing_session::BranchBinding {
         branch: s4_id(10),
         head: s4_id(11),
         checkpoint: kinewright_project::bundle_records::ObjectRef {
@@ -133,7 +127,113 @@ fn cc8_colour_task_preserves_core_errors_after_scope_and_revision_checks() {
             record_kind: kinewright_project::bundle_records::RecordKind::BranchCheckpoint,
         },
         document_hash: "2".repeat(64),
-    });
+    })
+}
+
+#[test]
+fn cc8_colour_task_only_offers_disables_within_its_scope() {
+    use crate::orchestration::{
+        orchestration_records::Role, policy::TaskPolicy, tasks::TaskEndpoint,
+    };
+    let (core, _, _) = fixture();
+    for id in [3, 4] {
+        let effect = Effect {
+            id: EffectId(id),
+            name: "primary_correction".into(),
+            enabled: true,
+            enabled_curve: None,
+            parameters: [
+                "matte_enabled",
+                "matte_qualifier_enabled",
+                "matte_domain_token",
+            ]
+            .map(|name| (name.to_owned(), ParamValue::Integer(1)))
+            .into(),
+            keyframes: BTreeMap::new(),
+        };
+        assert!(matches!(
+            core.request(Command::Do(Operation::AddEffect {
+                clip: ClipId(1),
+                effect
+            })),
+            Ok(Event::DocumentChanged { .. })
+        ));
+    }
+    let before = core.export_history().unwrap();
+    let handler = |scope| {
+        let policy = TaskPolicy {
+            role: Role::Colour,
+            scope,
+        };
+        s4_handler(
+            core.clone(),
+            TaskEndpoint::for_fixture(policy, s4_authority(), &core),
+        )
+    };
+    let hdr = json!({"op":"set_color_context", "color_context":kinewright_core::ColorContext::hdr_rec2020()});
+    let mut scope = cc8_task_scope();
+    scope.operations = ["set_color_context".into(), "set_effect_param".into()].into();
+    scope
+        .objects
+        .extend(["effect:1:3".into(), "effect:1:4".into()]);
+    let field = "effect.parameters.matte_qualifier_enabled";
+    scope.fields.insert(field.into());
+    let mut context_only = scope.clone();
+    context_only.operations.remove("set_effect_param");
+    let mut missing_effect = scope.clone();
+    missing_effect.objects.remove("effect:1:3");
+    let mut missing_field = scope.clone();
+    missing_field.fields.remove(field);
+    for narrow in [context_only, missing_effect, missing_field] {
+        let refused = s4_prepare(&handler(narrow), json!([hdr]));
+        assert_eq!(refused.is_error, Some(true));
+        let body = refused.structured_content.unwrap();
+        assert_eq!(body["code"], "color_node_domain_unsupported");
+        assert_eq!(body["clip"], 1);
+        assert_eq!(body["effect"], 3);
+        assert_eq!(body["recoveries"].as_array().unwrap().len(), 1, "{body}");
+        assert!(body["recoveries"][0]["kind"]["explain"].is_string());
+    }
+    let colour = handler(scope);
+    let enable = Operation::SetEffectParam {
+        clip: ClipId(1),
+        effect: EffectId(3),
+        name: "matte_qualifier_enabled".into(),
+        value: ParamValue::Integer(1),
+    };
+    let overwritten = s4_prepare(&colour, json!([enable, hdr]));
+    let body = overwritten.structured_content.unwrap();
+    assert_eq!(body["op_number"], 2);
+    assert_eq!(body["effect"], 3);
+    assert_eq!(body["recoveries"].as_array().unwrap().len(), 1, "{body}");
+    assert!(body["recoveries"][0]["kind"]["explain"].is_string());
+
+    let first = s4_prepare(&colour, json!([hdr]))
+        .structured_content
+        .unwrap();
+    let disable_first = &first["recoveries"][0]["kind"]["operation"];
+    let second = s4_prepare(&colour, json!([disable_first, hdr]));
+    assert_eq!(second.is_error, Some(true));
+    let body = second
+        .structured_content
+        .as_ref()
+        .unwrap_or_else(|| panic!("{second:?}"));
+    assert_eq!(body["op_number"], 2);
+    assert_eq!(body["effect"], 4);
+    let disable_next = &body["recoveries"][0]["kind"]["operation"];
+    let prepared = s4_prepare(&colour, json!([disable_first, disable_next, hdr]));
+    assert_eq!(prepared.is_error, Some(false), "{prepared:?}");
+    assert_eq!(core.export_history().unwrap(), before);
+}
+
+#[test]
+fn cc8_colour_task_preserves_core_errors_after_scope_and_revision_checks() {
+    use crate::orchestration::{
+        orchestration_records::Role, policy::TaskPolicy, tasks::TaskEndpoint,
+    };
+    let (core, _, _) = fixture();
+    let before = core.export_history().unwrap();
+    let scope = cc8_task_scope();
     let handler = |role, scope| {
         let policy = TaskPolicy { role, scope };
         s4_handler(

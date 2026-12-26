@@ -71,6 +71,50 @@ fn b20_start(f: &Fixture, run: &RunId, child: &TaskId) -> (ExecutionIdentity, Co
     );
     (attempt, core, C4Mcp::new(f, run, child))
 }
+
+#[test]
+fn cc8_colour_task_omits_reset_when_consent_refuses_context_changes() {
+    use kinewright_core::ColorContext;
+    use serde_json::json;
+    let f = b20_fixture();
+    let (run, parent, director) = c4_director(&f);
+    let task = b20_assign(&f, &run, &parent, &director, Role::Colour);
+    let (_, core, mcp) = b20_start(&f, &run, &task);
+    let before = core.export_history().unwrap();
+    let prepare = |context: ColorContext| {
+        mcp.raw(
+            "prepare_edit_plan",
+            json!({
+                "expected_revision": grant_test_revision(&core),
+                "operations": [{"op":"set_color_context","color_context":context}]
+            }),
+        )
+    };
+    let reset = prepare(ColorContext::sdr_rec709());
+    assert_eq!(reset.is_error, Some(true), "{reset:?}");
+    assert!(
+        reset.content[0]
+            .as_text()
+            .unwrap()
+            .text
+            .contains("consent_required"),
+        "{reset:?}"
+    );
+    let mut invalid = ColorContext::hdr_rec2020();
+    invalid.management.working_reference.peak_nits = 399;
+    let refused = prepare(invalid);
+    assert_eq!(refused.is_error, Some(true));
+    let body = refused.structured_content.as_ref().unwrap();
+    assert_eq!(body["code"], "color_context_invalid", "{refused:?}");
+    assert_eq!(body["field"], "peak_nits");
+    assert_eq!(body["observed"], "399");
+    assert_eq!(body["allowed"], "400..=10000");
+    assert_eq!(body["op_number"], 1);
+    assert_eq!(body["recoveries"].as_array().unwrap().len(), 1, "{body}");
+    assert!(body["recoveries"][0]["kind"]["explain"].is_string());
+    assert_eq!(core.export_history().unwrap(), before);
+}
+
 fn b20_edit(mcp: &C4Mcp, core: &Core, operations: &serde_json::Value) {
     let revision = grant_test_revision(core);
     let prepared = mcp.raw(
