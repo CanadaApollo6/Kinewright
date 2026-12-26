@@ -76,8 +76,7 @@ impl Work {
     }
 }
 
-#[test]
-fn nested_gates_bound_mixed_clock_work() {
+fn check_nested_work(effects: &[Effect]) {
     let mut excess = Vec::new();
     for (rate, edge, frame) in [CUT_44100, (48_000, 1601, 1601), CUT_96000] {
         let (_media, mut doc) = gated_shot(rate, false);
@@ -86,9 +85,8 @@ fn nested_gates_bound_mixed_clock_work() {
         for depth in 1..=COMPOSITE_DEPTH_MAX {
             if depth > 1 {
                 wrap_audio(&mut doc, depth as u64);
-                doc.composites.last_mut().unwrap().audio_mix.master.effects =
-                    vec![audio_effect(1, "audio_gate", &[])];
             }
+            doc.composites.last_mut().unwrap().audio_mix.master.effects = effects.to_vec();
             doc.validate().unwrap();
             assert_eq!(doc.duration, TimeCode(1));
             let mut mixer = AudioMixer::open(&doc, TimeCode::ZERO, rate, 2, None).unwrap();
@@ -110,6 +108,16 @@ fn nested_gates_bound_mixed_clock_work() {
         }
     }
     assert!(excess.is_empty(), "{excess:?}");
+}
+
+#[test]
+fn nested_gates_bound_mixed_clock_work() {
+    check_nested_work(&[audio_effect(1, "audio_gate", &[])]);
+}
+
+#[test]
+fn nested_limiters_bound_mixed_clock_work() {
+    check_nested_work(&limiter());
 }
 
 fn check_excluded_recording(rate: u32, frame: usize) {
