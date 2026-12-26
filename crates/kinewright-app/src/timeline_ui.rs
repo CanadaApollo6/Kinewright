@@ -2371,7 +2371,7 @@ impl KinewrightApp {
                                         pixels_per_frame,
                                         duration,
                                         document.fps,
-                                    )
+                                    );
                                 }
                                 (ClipContent::Title(title), _) => paint_title_clip(
                                     &painter,
