@@ -2259,7 +2259,7 @@ fn two_moved_tails_keep_their_origins_when_a_child_on_the_same_track_is_cut() {
                 .to_vec(),
         },
     );
-    assert!(slipped_layers(&before, &after).contains(&short));
+    assert_eq!(slipped_layers(&before, &after), [short]);
     apply(
         &mut after,
         &Operation::SplitClip {
@@ -2274,7 +2274,7 @@ fn two_moved_tails_keep_their_origins_when_a_child_on_the_same_track_is_cut() {
             at: TimeCode(190),
         },
     );
-    assert!(slipped_layers(&before, &after).contains(&short));
+    assert_eq!(slipped_layers(&before, &after), [short]);
 }
 
 fn check_two_moved_tails(split_before: Option<bool>) {
@@ -2346,6 +2346,117 @@ fn check_two_moved_tails(split_before: Option<bool>) {
             );
         }
     }
+}
+
+#[test]
+fn a_frozen_tail_cannot_borrow_the_frames_of_a_stationary_longer_cut() {
+    check_stationary_claim(false, false);
+}
+
+#[test]
+fn a_frozen_tail_still_belongs_to_a_moved_pair_after_the_pair_is_split() {
+    check_stationary_claim(true, false);
+}
+
+#[test]
+fn a_frozen_tail_keeps_its_own_clock_when_the_parent_was_split_between_siblings() {
+    check_stationary_claim(false, true);
+}
+
+fn check_stationary_claim(move_pair: bool, split_parent: bool) {
+    let (mut before, parent, [first, second]) = two_frozen_children(true, 90);
+    if split_parent {
+        apply(
+            &mut before,
+            &Operation::SplitClip {
+                clip: parent,
+                at: TimeCode(60),
+            },
+        );
+        assert_ne!(
+            before.clip(first).unwrap().parent_clip(),
+            before.clip(second).unwrap().parent_clip()
+        );
+    } else if !move_pair {
+        apply(
+            &mut before,
+            &Operation::AddEffect {
+                clip: first,
+                effect: Effect {
+                    id: EffectId(2),
+                    name: "transform".into(),
+                    parameters: BTreeMap::new(),
+                    keyframes: BTreeMap::new(),
+                    enabled: true,
+                    enabled_curve: None,
+                },
+            },
+        );
+    }
+    let trim = |end| Operation::TrimRemappedClip {
+        clip: first,
+        start: TimeCode::ZERO,
+        end: TimeCode(end),
+    };
+    apply(&mut before, &trim(50));
+    let mut after = before.clone();
+    let moved = after.next_clip_id().unwrap();
+    apply(
+        &mut after,
+        &Operation::SplitClip {
+            clip: first,
+            at: TimeCode(if move_pair { 20 } else { 30 }),
+        },
+    );
+    apply(
+        &mut after,
+        &Operation::MoveClip {
+            clip: moved,
+            to_track: A1,
+            to: TimeCode(if move_pair { 145 } else { 155 }),
+        },
+    );
+    let mut warned = vec![moved];
+    if move_pair {
+        warned.push(after.next_clip_id().unwrap());
+        apply(
+            &mut after,
+            &Operation::SplitClip {
+                clip: moved,
+                at: TimeCode(155),
+            },
+        );
+    } else {
+        apply(&mut after, &trim(20));
+    }
+    let stationary = after.next_clip_id().unwrap();
+    apply(
+        &mut after,
+        &Operation::SplitClip {
+            clip: second,
+            at: TimeCode(90),
+        },
+    );
+    for (id, duration, at) in [(stationary, 30, 90), (*warned.last().unwrap(), 20, 155)] {
+        let piece = after.clip(id).unwrap();
+        assert_eq!(piece.timeline_start, TimeCode(at));
+        assert_eq!(
+            piece.time_remap.as_deref(),
+            Some(&line(&[(-30, 47_000)], duration))
+        );
+    }
+    assert_eq!(slipped_layers(&before, &after), warned);
+    // A one-frame move of the long tail is still on the flat part of
+    // the parent's motion. Both pieces must keep their own clocks.
+    apply(
+        &mut after,
+        &Operation::MoveClip {
+            clip: stationary,
+            to_track: A1,
+            to: TimeCode(91),
+        },
+    );
+    assert_eq!(slipped_layers(&before, &after), warned);
 }
 
 #[test]
