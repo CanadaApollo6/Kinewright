@@ -278,16 +278,19 @@ impl SourceClock {
         let [first, .., last] = keys.as_slice() else {
             return false;
         };
+        // A recording-rate conversion may cancel common factors. The
+        // clock is determined by the positions, not the spelling of a fraction.
+        let unit = remap.fractions.as_ref().map_or(1, |parts| parts.divisor);
         first.at < TimeCode::ZERO
             && last.at >= remap.duration
             && first.value < last.value
-            && remap
-                .fractions
-                .as_ref()
-                .is_none_or(|parts| parts.divisor == self.divisor)
             && keys.iter().enumerate().all(|(index, key)| {
                 key.interpolation == KeyframeInterpolation::Linear
-                    && self.position(key.at.0) == Some((key.value, remap.remainder(index)))
+                    && self.position(key.at.0).is_some_and(|(place, part)| {
+                        place == key.value
+                            && u128::from(part) * u128::from(unit)
+                                == u128::from(remap.remainder(index)) * u128::from(self.divisor)
+                    })
             })
     }
 }

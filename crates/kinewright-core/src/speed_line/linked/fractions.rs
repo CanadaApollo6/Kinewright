@@ -57,6 +57,37 @@ impl Join {
         }
     }
 
+    // Matching interpolation remainders cancel in the relative offset,
+    // even if neither origin alone fits in the saved denominator. Compare
+    // the two products by cancelling factors to avoid multiplying spans.
+    fn shares_residue(&self, other: &Self, top: u64, bottom: u64) -> bool {
+        if self.residue == 0 || other.residue == 0 {
+            return false;
+        }
+        let mut right = [
+            other.residue,
+            self.span,
+            i128::from(self.unit),
+            i128::from(bottom),
+        ];
+        for mut left in [
+            self.residue,
+            other.span,
+            i128::from(other.unit),
+            i128::from(top),
+        ] {
+            for term in &mut right {
+                let factor = gcd_i128(left, *term);
+                left /= factor;
+                *term /= factor;
+            }
+            if left != 1 {
+                return false;
+            }
+        }
+        right == [1; 4]
+    }
+
     // Convert (distance * span - residue) / (unit * span) at top / bottom.
     // Cancel the origin shared by both keys and the join before multiplying
     // by the span. Only the remainder modulo the unit is needed to do so.
@@ -119,8 +150,14 @@ pub(super) fn carry(
     new.reduce_units();
     own.reduce_units();
     let unit_in = common(unit(&old), unit(&new))?;
-    let from = Join::at(leader.was, &old, meets, unit_in);
-    let here = Join::at(ours, &own, meets + later, unit(&own));
+    let mut from = Join::at(leader.was, &old, meets, unit_in);
+    let mut here = Join::at(ours, &own, meets + later, unit(&own));
+    if from.shares_residue(&here, top, bottom) {
+        from.residue = 0;
+        from.span = 1;
+        here.residue = 0;
+        here.span = 1;
+    }
     let (origin, original) = here.displacement(0, 1, 1)?;
     let mut divisor = common(unit(&own), original)?;
     let mut places = Vec::with_capacity(joined.curve.keyframes.len());

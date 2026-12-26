@@ -369,26 +369,28 @@ impl SpeedLine {
         let stretch = self.stretch_at(at)?;
         let speed = self.speed_at(TimeCode(at));
         let mut line = self.whole();
-        let (place, remainder) =
-            if let Some(clock) = self.clock.filter(|clock| clock.matches(&line)) {
-                self.divisor = clock.divisor;
-                clock.position(at)?
-            } else if line.fractions.is_some()
-                || self.stretches[stretch] == Stretch::Kept(KeyframeInterpolation::Linear)
-            {
-                let divisor = line.fractions.as_ref().map_or(1, |parts| parts.divisor);
-                let (place, remainder, factor, reduce) = line.inserted_position(TimeCode(at))?;
-                let new_unit = (divisor / reduce).checked_mul(factor)?;
-                if new_unit != self.divisor {
-                    for knot in &mut self.knots {
-                        knot.remainder = knot.remainder / reduce * factor;
-                    }
-                    self.divisor = new_unit;
+        let (place, remainder) = if let Some(clock) = self.clock.filter(|clock| {
+            // Keep reduced units on the exact insertion path below.
+            (line.fractions.is_none() || clock.divisor == self.divisor) && clock.matches(&line)
+        }) {
+            self.divisor = clock.divisor;
+            clock.position(at)?
+        } else if line.fractions.is_some()
+            || self.stretches[stretch] == Stretch::Kept(KeyframeInterpolation::Linear)
+        {
+            let divisor = line.fractions.as_ref().map_or(1, |parts| parts.divisor);
+            let (place, remainder, factor, reduce) = line.inserted_position(TimeCode(at))?;
+            let new_unit = (divisor / reduce).checked_mul(factor)?;
+            if new_unit != self.divisor {
+                for knot in &mut self.knots {
+                    knot.remainder = knot.remainder / reduce * factor;
                 }
-                (place, remainder)
-            } else {
-                (source_position_up(&self.keys(), at), 0)
-            };
+                self.divisor = new_unit;
+            }
+            (place, remainder)
+        } else {
+            (source_position_up(&self.keys(), at), 0)
+        };
         let (from, to) = (self.knots[stretch], self.knots[stretch + 1]);
         let (left, right) = match self.stretches[stretch] {
             Stretch::Kept(shape) => {
