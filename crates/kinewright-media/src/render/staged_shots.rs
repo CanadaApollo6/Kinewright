@@ -230,13 +230,7 @@ impl FrameRenderer {
         (document, at, resolution): FrameTarget<'_>,
         layers: &[&DecodedLayer],
     ) -> Result<DeliveryFrame, MediaError> {
-        self.compositor
-            .render_delivery_with_luts(
-                resolution,
-                &compositor_layers_from_refs(layers),
-                &document.color_context.delivery,
-                Some(&self.lut_library),
-            )
+        self.composite_delivery(document, resolution, &compositor_layers_from_refs(layers))
             .map_err(|error| attribute_layer_refs(layers, at, error))
     }
 }

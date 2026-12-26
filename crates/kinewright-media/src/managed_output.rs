@@ -121,6 +121,28 @@ fn validate_image(image: &LinearRgbaImage) -> Result<(), MediaError> {
     Ok(())
 }
 
+/// Fit display-linear Rec.2020 nits to a Rec.709 display after tone mapping.
+pub(crate) fn fit_rec709(
+    rgb: [f32; 3],
+    target_peak: f32,
+) -> Result<GamutOutput<f32>, Cc8KernelError> {
+    // Both spaces share D65. Rounded matrix coefficients can otherwise push
+    // exact neutral white just outside the cube and count a false warning.
+    let [v, g, b] = rgb;
+    if v.to_bits() == g.to_bits() && v.to_bits() == b.to_bits() && (0.0..=target_peak).contains(&v)
+    {
+        return Ok(GamutOutput {
+            value: rgb,
+            compressed: false,
+            y_clamped: false,
+        });
+    }
+    gamut_compress(
+        apply_matrix(BT2020_TO_BT709, rgb)?,
+        CompressDest::Sdr { target_peak },
+    )
+}
+
 impl Transform {
     #[allow(
         clippy::cast_precision_loss,
@@ -217,20 +239,15 @@ impl Transform {
             });
         }
 
-        let rgb = apply_matrix(BT2020_TO_BT709, rgb)?;
         let fit = if matches!(self.encoding, Encoding::Monitor { clip_gamut: true }) {
+            let rgb = apply_matrix(BT2020_TO_BT709, rgb)?;
             GamutOutput {
                 value: rgb.map(|c| c.clamp(0., self.target_peak)),
                 compressed: false,
                 y_clamped: false,
             }
         } else {
-            gamut_compress(
-                rgb,
-                CompressDest::Sdr {
-                    target_peak: self.target_peak,
-                },
-            )?
+            fit_rec709(rgb, self.target_peak)?
         };
         let signal = fit.value.map(|nits| {
             // Affine fit can leave float residue at a face of the cube.
@@ -254,7 +271,6 @@ impl Transform {
     }
 }
 
-#[allow(dead_code, reason = "CC8 S3 renderer wiring lands separately")]
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -282,7 +298,6 @@ pub(crate) fn render_monitor(
     })
 }
 
-#[allow(dead_code, reason = "CC8 S3 renderer wiring lands separately")]
 pub(crate) fn render_delivery(
     image: &LinearRgbaImage,
     management: &ColorManagement,
@@ -301,7 +316,6 @@ pub(crate) fn render_delivery(
     ))
 }
 
-#[allow(dead_code, reason = "CC8 S3 renderer wiring lands separately")]
 pub(crate) fn render_delivery_into(
     image: &LinearRgbaImage,
     management: &ColorManagement,

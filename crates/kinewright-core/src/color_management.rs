@@ -574,7 +574,11 @@ impl ColorContext {
         context
     }
 
-    pub(crate) fn validate_management(&self) -> Result<(), OpError> {
+    /// Validate the working reference, source interpretations and output targets.
+    ///
+    /// # Errors
+    /// Returns the offending colour field and its supported values.
+    pub fn validate_management(&self) -> Result<(), OpError> {
         let management = &self.management;
         let reference = management.working_reference;
         let expected = match reference.space {

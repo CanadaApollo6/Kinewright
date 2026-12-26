@@ -3,20 +3,20 @@
 
 use half::f16;
 use kinewright_core::{
-    AssetId, BT709_TO_BT2020, BT2020_TO_BT709, Cc8KernelError, ColorDescription, ColorFailureKind,
-    ColorManagement, ColorRenderLocation, ColorSourceProfile, ColorSourceProfileAssumption,
-    ColorTransfer, CompressDest, DeliveryLane, IntentId, IntentParams, MediaAsset, MediaError,
-    OpError, SourceInterpretation, WorkingReference, apply_matrix, classify_source_with_assumption,
-    display_to_scene, eetf_to_target, gamut_compress, hlg_inverse_oetf, normative_d65_assumption,
-    pq_eotf, s_white, scene_to_display, scene_to_working,
+    AssetId, BT709_TO_BT2020, Cc8KernelError, ColorDescription, ColorFailureKind, ColorManagement,
+    ColorRenderLocation, ColorSourceProfile, ColorSourceProfileAssumption, ColorTransfer, IntentId,
+    IntentParams, MediaAsset, MediaError, OpError, SourceInterpretation, WorkingReference,
+    apply_matrix, classify_source_with_assumption, display_to_scene, eetf_to_target,
+    hlg_inverse_oetf, normative_d65_assumption, pq_eotf, s_white, scene_to_display,
+    scene_to_working,
 };
 
 use crate::color_pipeline::decode_srgb;
 
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedInput {
-    pub(super) description: ColorDescription,
-    pub(super) assumption: Option<ColorSourceProfileAssumption>,
+    pub(crate) description: ColorDescription,
+    pub(crate) assumption: Option<ColorSourceProfileAssumption>,
     pub(super) transform: Option<InputTransform>,
 }
 
@@ -40,15 +40,8 @@ struct Reference {
 enum Light {
     Hlg,
     Pq,
-    Insert {
-        srgb: bool,
-        scene_matching: bool,
-    },
-    ToSdr {
-        hlg: bool,
-        ceiling: f32,
-        target: f32,
-    },
+    Insert { srgb: bool, scene_matching: bool },
+    ToSdr { hlg: bool, ceiling: f32 },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -155,10 +148,6 @@ impl ResolvedInput {
         clippy::cast_precision_loss,
         reason = "Core bounds resolved targets to 10000 nits"
     )]
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "S3 renderer wiring follows decoder admission")
-    )]
     pub(crate) fn new(
         management: &ColorManagement,
         asset: &MediaAsset,
@@ -181,13 +170,9 @@ impl ResolvedInput {
                 else {
                     unreachable!("Core resolves the input EETF ceiling")
                 };
-                let preview = management
-                    .resolve_output(DeliveryLane::PreviewSdr)
-                    .map_err(|error| settings_error(&error, asset.id))?;
                 Some(Light::ToSdr {
                     hlg: source.profile == ColorSourceProfile::HlgRec2020,
                     ceiling: ceiling as f32,
-                    target: preview.target_peak_nits.expect("resolved SDR target") as f32,
                 })
             }
             IntentId::GamutCompress | IntentId::HlgOutput | IntentId::HardClipInspect => {
@@ -258,7 +243,6 @@ impl InputTransform {
             light: Light::ToSdr {
                 hlg: profile == ColorSourceProfile::HlgRec2020,
                 ceiling: reference.peak,
-                target: 100.0,
             },
         }
     }
@@ -307,29 +291,25 @@ impl InputTransform {
             Light::ToSdr {
                 hlg: is_hlg,
                 ceiling,
-                target,
             } => {
+                // SDR working white is the BT.1886 reference, independent of the monitor.
+                const SDR_WHITE: f32 = 100.;
                 let [r, g, b] = if is_hlg {
                     scene_to_display(hlg(signal)?, peak, gamma)?
                 } else {
                     pq(signal, counts)?
                 };
                 let mut tone = |v| {
-                    eetf_to_target(v, ceiling, target).map(|mapped| {
+                    eetf_to_target(v, ceiling, SDR_WHITE).map(|mapped| {
                         counts.clipped_channels += u64::from(mapped.clipped);
                         mapped.value
                     })
                 };
-                let rgb = apply_matrix(BT2020_TO_BT709, [tone(r)?, tone(g)?, tone(b)?])?;
-                let fitted = gamut_compress(
-                    rgb,
-                    CompressDest::Sdr {
-                        target_peak: target,
-                    },
-                )?;
+                let fitted =
+                    crate::managed_output::fit_rec709([tone(r)?, tone(g)?, tone(b)?], SDR_WHITE)?;
                 counts.compressed_pixels += u64::from(fitted.compressed);
                 counts.clamped_luma_pixels += u64::from(fitted.y_clamped);
-                Ok(fitted.value.map(|v| v / target))
+                Ok(fitted.value.map(|v| v / SDR_WHITE))
             }
         }
     }

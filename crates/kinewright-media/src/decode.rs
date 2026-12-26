@@ -2611,6 +2611,7 @@ impl VideoDecoder {
     /// share; synchronous decoders keep min(P, 16)). Amendment R43 (RS-1):
     /// a reader passes its `stop` flag, which interrupts the open's IO and
     /// every later seek and read.
+    #[cfg(test)]
     pub(crate) fn open_managed_threads(
         path: &Path,
         fps: Rational,
