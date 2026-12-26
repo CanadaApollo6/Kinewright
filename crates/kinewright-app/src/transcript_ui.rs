@@ -469,31 +469,19 @@ impl KinewrightApp {
                                 .on_hover_text(tooltip)
                                 .clicked()
                             {
-                                clicked = Some(word.source_start);
+                                clicked = Some(index);
                             }
                         },
                     );
                 }
-                if let Some(source_start) = clicked {
-                    let mapped = self
-                        .focused()
-                        .analysis()
-                        .timeline_transcript(self.focused().view(), None)
-                        .unwrap_or_default();
-                    let selected_clip = self.focused().selected_clip;
-                    let seek = mapped
-                        .iter()
-                        .filter(|word| {
-                            word.asset == transcript.asset && word.source_start == source_start
-                        })
-                        .min_by_key(|word| {
-                            (
-                                word.clip != selected_clip.unwrap_or(word.clip),
-                                word.project_start,
-                            )
-                        })
-                        .map(|word| word.project_start);
-                    if let Some(position) = seek {
+                if let Some(index) = clicked {
+                    let project = self.focused();
+                    if let Ok(Some(position)) = project.analysis().selected_word(
+                        project.view(),
+                        &transcript,
+                        index,
+                        project.selected_clip,
+                    ) {
                         self.seek_to(position);
                     }
                 }
