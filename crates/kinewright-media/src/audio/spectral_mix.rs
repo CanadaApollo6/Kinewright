@@ -95,9 +95,14 @@ impl Repair {
         let required = edit
             .required_input(u64::MAX, output.clone())
             .map_err(backend)?;
-        let last = at(source.end - 1).saturating_add(guard + 1);
+        // Include the last projected frame's full guard in the decoder
+        // limit so an index dispute cannot slip through between chunks.
+        let last = at(source.end - 1);
         let until = edit
-            .required_input(u64::MAX, last.saturating_sub(guard + 2)..last)
+            .required_input(
+                u64::MAX,
+                last.saturating_sub(guard)..last.saturating_add(guard + 1),
+            )
             .map_err(backend)?
             .end
             .max(required.end);
@@ -108,9 +113,6 @@ impl Repair {
         }
         let wet = edit.apply(excerpt, output.clone()).map_err(backend)?;
         packet_index::check_wanted(options.cancel.as_ref())?;
-        if end == source.end {
-            self.reset();
-        }
         if direct {
             Ok(wet)
         } else {
@@ -125,6 +127,7 @@ struct Input {
     samples: Vec<f32>,
     eof: Option<u64>,
     stream: positioned::Stream,
+    reservation: Option<crate::owned_io::LifetimeGuard>,
 }
 
 impl Input {
@@ -135,6 +138,14 @@ impl Input {
         frames: Range<u64>,
         until: u64,
     ) -> Result<StereoExcerpt<'_>, MediaError> {
+        // Delivery carries its cancellation signal into every nested shot
+        // and reserves all runs up front. Playback and review pay as they go.
+        if options.cancel.is_none()
+            && self.reservation.is_none()
+            && let Some(source) = options.source
+        {
+            self.reservation = Some(source.charge(super::SPECTRAL_REPAIR_BYTES)?);
+        }
         let drop = usize::try_from(frames.start.saturating_sub(self.start)).unwrap_or(usize::MAX);
         let skip = self.samples.len().min(drop.saturating_mul(2));
         self.samples.drain(..skip);
@@ -175,10 +186,10 @@ fn project(
     channels: u16,
     guard: u64,
 ) -> Result<Vec<f32>, MediaError> {
-    let cycle = u64::from(AUDIO_EDIT_RATE / greatest_common_divisor(AUDIO_EDIT_RATE, rate));
+    let divisor = greatest_common_divisor(AUDIO_EDIT_RATE, rate);
+    let cycle = u64::from(AUDIO_EDIT_RATE / divisor);
     let lead = start % cycle;
-    let origin = u128::from((start - lead) / cycle)
-        * u128::from(rate / greatest_common_divisor(AUDIO_EDIT_RATE, rate));
+    let origin = u128::from((start - lead) / cycle) * u128::from(rate / divisor);
     let skip = usize::try_from(u128::from(device.start) - origin).map_err(backend)?;
     let count = usize::try_from(device.end - device.start).map_err(backend)?;
     let format = ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Planar);

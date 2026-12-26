@@ -1407,7 +1407,7 @@ pub(crate) fn mix_audio_stems(
     )
 }
 
-/// What one clip plays, before its own gain and fades.
+/// Audio for one segment. A mixer source applies its own clip shaping.
 enum ClipSound {
     Decoded(Vec<f32>),
     Repaired(Box<crate::audio::AudioMixSource>),
@@ -1506,8 +1506,11 @@ fn add_segment(
     let clip_duration = timeline
         .clip_duration(segment.clip)
         .map_err(|error| MediaError::Backend(error.to_string()))?;
-    let shaping = ClipAudioShaping::new(segment.clip, clip_duration, AUDIO_RATE, timeline.fps);
+    let mut shaping = None;
     let mut add = |samples: &[f32]| {
+        let shaping = shaping.get_or_insert_with(|| {
+            ClipAudioShaping::new(segment.clip, clip_duration, AUDIO_RATE, timeline.fps)
+        });
         for (sample, (index, destination)) in samples.iter().zip(wanted.by_ref()) {
             if checks.inputs.is_some() && index % 2_048 == 0 {
                 checks.check()?;

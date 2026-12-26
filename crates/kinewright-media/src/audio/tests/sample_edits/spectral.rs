@@ -305,6 +305,15 @@ fn aac_at_44100_uses_the_positioned_clock_across_thirty_seconds() {
         source,
     )
     .unwrap();
+    let dry = delivered(&doc);
+    let inside = repair.frames.start + 2003..repair.frames.end - 6005;
+    set(&mut doc, 1, correction(inside));
+    let partial = delivered(&doc);
+    check_pcm(&partial[..2003 * 2], &dry[..2003 * 2]);
+    let after = dry.len() - 6005 * 2;
+    check_pcm(&partial[after..], &dry[after..]);
+    check_pcm(&playback(&doc, 0, 48_000), &partial);
+
     set(&mut doc, 1, repair);
     let opens = Arc::new(AtomicU32::new(0));
     let count = opens.clone();
@@ -430,7 +439,7 @@ fn repair_places_delayed_audio_relative_to_picture() {
     let positioned = read_positioned_stereo(file.path(), None, 0..40_000, &cancel).unwrap();
     assert_eq!(positioned.source_frames, Some(33_600));
     assert!(positioned.samples[..9600 * 2].iter().all(|&x| x == 0.));
-    assert_eq!(positioned.samples[9600 * 2], 0.25);
+    assert_eq!(positioned.samples[9600 * 2].to_bits(), 0.25_f32.to_bits());
     let repair = correction(4001..20_003);
     let expected = reference(&positioned.samples, &repair);
     set(&mut doc, 1, repair);

@@ -3972,6 +3972,15 @@ impl AudioMixSource {
             return Ok(());
         }
         let _access = crate::locator::enter_retained(self.legacy_media.as_ref())?;
+        let mut from_origin = played == 0;
+        if let Some(repair) = &mut self.repair
+            && self.next_project_sample == repair.selection.project.end
+        {
+            // Restore the dry decoder's history after a planned handoff.
+            repair.reset();
+            self.pending = Vec::new();
+            from_origin = true;
+        }
         let (path, options, feed) = match &mut self.feed {
             SoundFeed::Shot { mixer, .. } => return mixer.preroll(),
             SoundFeed::Media {
@@ -3987,26 +3996,17 @@ impl AudioMixSource {
                     source: certified.as_ref(),
                     cancel: cancel.clone(),
                     live: live.as_deref(),
-                    // After an interruption playback cannot wait for all that
-                    // to be decoded again.
-                    run_origin: (played == 0 || self.repair.is_some()).then_some(*run_origin),
+                    run_origin: from_origin.then_some(*run_origin),
                     positioned: false,
                 };
                 (path, options, decoder)
             }
         };
-        let mut end = self.source_sample_end;
-        if let Some(repair) = &self.repair {
-            let first = repair.selection.project.start;
-            if self.next_project_sample < first {
-                end = source_start + (first - self.next_project_sample);
-            }
-        }
         let mut decoder = AudioDecoder::open_with(
             path,
             self.output_rate,
             self.output_channels,
-            source_start..end,
+            source_start..self.source_sample_end,
             &options,
         )?;
         let mut skip =
@@ -4031,7 +4031,7 @@ impl AudioMixSource {
 
     /// More samples: whatever the decoder has next, or from a shot no more
     /// than are wanted, so nothing mixed before a live edit is left waiting.
-    fn next_chunk(&mut self, wanted: usize) -> Result<Option<Vec<f32>>, MediaError> {
+    fn fill_pending(&mut self, wanted: usize) -> Result<bool, MediaError> {
         if let Some(repair) = &mut self.repair
             && repair.selection.project.contains(&self.next_project_sample)
             && let SoundFeed::Media {
@@ -4054,28 +4054,42 @@ impl AudioMixSource {
                 cancel: cancel.clone(),
                 ..ReadOptions::default()
             };
-            return repair
-                .render(
-                    path,
-                    &options,
-                    at..end,
-                    self.output_rate,
-                    self.output_channels,
-                )
-                .map(Some);
+            self.pending = repair.render(
+                path,
+                &options,
+                at..end,
+                self.output_rate,
+                self.output_channels,
+            )?;
+            return Ok(true);
         }
         self.open()?;
-        if self.pending_index < self.pending.len() {
-            return Ok(Some(std::mem::take(&mut self.pending)));
+        if self.pending_index == self.pending.len() {
+            let chunk = match &mut self.feed {
+                SoundFeed::Media { decoder, .. } => decoder
+                    .as_mut()
+                    .map_or(Ok(None), |decoder| decoder.next_chunk()),
+                SoundFeed::Shot { mixer, .. } => {
+                    mixer.mix_next(wanted.div_ceil(usize::from(self.output_channels).max(1)))
+                }
+            }?;
+            let Some(chunk) = chunk else {
+                return Ok(false);
+            };
+            self.pending = chunk;
         }
-        match &mut self.feed {
-            SoundFeed::Media { decoder, .. } => decoder
-                .as_mut()
-                .map_or(Ok(None), |decoder| decoder.next_chunk()),
-            SoundFeed::Shot { mixer, .. } => {
-                mixer.mix_next(wanted.div_ceil(usize::from(self.output_channels).max(1)))
-            }
+        // Packet timestamps can repeat. Count the dry prefix by the pairs
+        // actually played, even if the last packet straddles the selection.
+        if let Some(repair) = &self.repair
+            && self.next_project_sample < repair.selection.project.start
+        {
+            let frames = repair.selection.project.start - self.next_project_sample;
+            let samples = frames.saturating_mul(u64::from(self.output_channels));
+            let keep = usize::try_from(samples).unwrap_or(usize::MAX);
+            self.pending
+                .truncate(self.pending_index.saturating_add(keep));
         }
+        Ok(true)
     }
 
     pub(crate) fn add_samples(&mut self, destination: &mut [f32]) -> Result<(), MediaError> {
@@ -4135,9 +4149,7 @@ impl AudioMixSource {
             }
             self.pending.clear();
             self.pending_index = 0;
-            if let Some(chunk) = self.next_chunk(destination.len() - destination_index)? {
-                self.pending = chunk;
-            } else {
+            if !self.fill_pending(destination.len() - destination_index)? {
                 if self.exact {
                     return Err(short_recording());
                 }
