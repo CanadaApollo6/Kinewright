@@ -2562,3 +2562,115 @@ fn ja1_s5a_fix2_pan_law_and_enable_curves_are_modelled() {
         );
     }
 }
+
+#[test]
+fn hdr_picture_review_excludes_only_translucent_frames_over_a_backdrop() {
+    use kinewright_core::{
+        ColorContext, ColorMatrix, ColorPrimaries, ColorRange, ColorTransfer, SolidColor,
+    };
+    use picture::FrameState;
+
+    crate::initialize_ffmpeg().unwrap();
+    let directory = TempDirectory::new("cc8-review-backdrop");
+    let raw = directory.path("alpha.bgra");
+    let path = directory.path("white.mkv");
+    let pixels = [0_u8, 0, 128, 0, 255, 128].map(|a| [255, 255, 255, a].repeat(WIDTH * HEIGHT));
+    std::fs::write(&raw, pixels.concat()).unwrap();
+    run_ffmpeg(
+        &[
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "bgra",
+            "-s",
+            "128x72",
+            "-r",
+            "30",
+            "-i",
+            raw.to_str().unwrap(),
+            "-c:v",
+            "ffv1",
+            "-pix_fmt",
+            "bgra",
+        ],
+        &path,
+    );
+    let pinned = certify(&path);
+    let mut white = asset(&path, SPEECH, &pinned);
+    white.color_description.primaries = ColorPrimaries::Bt709;
+    white.color_description.transfer = ColorTransfer::Srgb;
+    white.color_description.matrix = ColorMatrix::Rgb;
+    white.color_description.range = ColorRange::Full;
+    let sources = Sources {
+        music: MediaAsset {
+            id: MUSIC,
+            ..white.clone()
+        },
+        speech: white,
+        pinned: Pinned(BTreeMap::from([(SPEECH, pinned)])),
+        directory,
+        look: Look::default(),
+        heads: Vec::new(),
+    };
+    let cut = Cut {
+        frames: 6,
+        parts: vec![Part {
+            source: 0..6,
+            at: 0,
+        }],
+        solid: Some(1..5),
+        ..standard_cut()
+    };
+    let (mut document, expectations) = frozen(&sources, &cut);
+    document.color_context = ColorContext::hdr_rec2020();
+    document.tracks.swap(0, 1);
+    document.tracks[0].clips[0].content = ClipContent::Solid(SolidColor {
+        r: 255,
+        g: 255,
+        b: 255,
+    });
+    let movie = encode(
+        &sources.directory,
+        "review",
+        &raw_frames(
+            [16, 224, 224, 224, 224, 191]
+                .into_iter()
+                .map(|code| vec![code; WIDTH * HEIGHT]),
+            false,
+        ),
+        &vec![0.0; sample_of_frame(6) * 2],
+        PLAIN,
+    );
+    let timing =
+        crate::inspect_review_output(File::open(&movie).unwrap(), &ExportCancellation::default())
+            .unwrap();
+    let settings = settings(&document, false);
+    let inputs = ReviewScanInputs {
+        timing: &timing,
+        expectations: &expectations,
+        document: &document,
+        settings: &settings,
+        sources: &sources.pinned,
+    };
+    let scan = picture::scan(
+        &File::open(movie).unwrap(),
+        &inputs,
+        &plan::Plan::new(&inputs),
+        &TechnicalScanConfig::default(),
+        &ExportCancellation::default(),
+    )
+    .unwrap();
+    let compared = FrameState::Compared;
+    let composite = FrameState::Excluded(ExclusionReason::Composited);
+    assert_eq!(
+        scan.frames.iter().map(|f| f.state).collect::<Vec<_>>(),
+        [
+            compared, composite, composite, composite, compared, compared
+        ],
+        "{:?}",
+        scan.reasons
+    );
+    assert!(scan.frames[0].mad < 0.01);
+    assert!(scan.frames[4].mad < 0.03);
+    assert!(scan.frames[5].src.mean > 0.4 && scan.frames[5].src.mean < scan.frames[4].src.mean);
+}
