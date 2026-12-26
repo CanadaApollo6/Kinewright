@@ -290,7 +290,7 @@ fn late_resampled_read_matches_the_decoder_clock_from_zero() {
     while let Some(chunk) = decoder.next_chunk().unwrap() {
         reference.extend(chunk);
     }
-    let length = (reference.len() / 2) as u64;
+    let length = (191_119_u64 * 48_000).div_ceil(44_100);
     // The last frame in the document can precede the last decoded sample.
     asset.duration = kinewright_core::TimeCode(1);
     let media = legacy(&engine, &asset);
@@ -301,10 +301,10 @@ fn late_resampled_read_matches_the_decoder_clock_from_zero() {
     assert_eq!(read.source_frames(), Some(length));
     assert_eq!(read.frames(), length - 1331..length);
     let excerpt = read.excerpt();
-    assert_eq!(
-        excerpt.samples,
-        &reference[2 * usize::try_from(excerpt.start).unwrap()..]
-    );
+    assert_eq!(excerpt.samples.len() as u64, 2 * (length - excerpt.start));
+    // Playback stops before the filter tail. Every sample it does return must match.
+    let start = 2 * usize::try_from(excerpt.start).unwrap();
+    assert!(excerpt.samples.starts_with(&reference[start..]));
     assert!(
         media
             .read_spectral_audio(&asset, length + 1..length + 100, &cancel)
@@ -554,9 +554,15 @@ fn primed_aac_seeks_keep_the_linear_resampling_phase() {
         ],
         "m4a",
     );
-    let expected = linear_stereo(&file);
+    let linear = linear_stereo(&file);
     let asset = asset(&file);
     let media = legacy(&engine, &asset);
+    let whole = media
+        .read_spectral_audio(&asset, 0..400_000, &ExportCancellation::default())
+        .unwrap();
+    let expected = whole.excerpt().samples;
+    assert!(expected.starts_with(&linear));
+    assert_eq!(whole.source_frames(), Some(8 * 48_000));
     for query in [0..2048, 240_123..242_123, 381_111..400_000] {
         let read = media
             .read_spectral_audio(&asset, query.clone(), &ExportCancellation::default())
@@ -598,14 +604,15 @@ fn resampling_across_a_gap_keeps_silence_and_seeks_in_phase() {
     let whole = read(0..400_000);
     let expected = linear_stereo(&source);
     let samples = whole.excerpt().samples;
-    assert_eq!(samples.len(), expected.len() + 2 * 72_000);
+    assert_eq!(whole.source_frames(), Some(360_000));
+    assert_eq!(samples.len(), 2 * 360_000);
     assert!(
         samples[2 * 95_992..2 * 96_000]
             .iter()
             .any(|v| v.abs() > 0.01)
     );
     assert!(samples[2 * 96_000..2 * 168_000].iter().all(|v| *v == 0.0));
-    assert_eq!(samples[2 * 168_100..], expected[2 * 96_100..]);
+    assert!(samples[2 * 168_100..].starts_with(&expected[2 * 96_100..]));
     for query in [164_001..171_000, 240_173..247_000, 358_111..365_000] {
         let read = read(query.clone());
         let start = usize::try_from(read.excerpt().start).unwrap();
@@ -677,7 +684,12 @@ fn physical_eof_includes_the_last_resampled_impulses() {
     assert_eq!(samples.len(), 2 * 48_000);
     assert!(samples[2 * 47_989] > 0.5);
     assert!(samples[2 * 47_999 + 1] < -0.5);
-    for query in [45_951..45_952, 45_952..45_954, 47_999..48_001] {
+    for query in [
+        45_951..45_952,
+        45_952..45_953,
+        45_952..45_954,
+        47_999..48_001,
+    ] {
         let part = read(query.clone()).unwrap();
         let first = usize::try_from(query.start - 2047).unwrap();
         let end = usize::try_from((query.end + 2047).min(48_000)).unwrap();
@@ -696,7 +708,10 @@ fn check_gap(at_ms: u64, gap_ms: u64, rate: u32) {
             "-f",
             "lavfi",
             "-i",
-            &format!("aevalsrc=0.25:s={rate}:n={}:d=33", rate / 50),
+            &format!(
+                "aevalsrc=0.25+0.05*(random(0)-0.5):s={rate}:n={}:d=33",
+                rate / 50
+            ),
             "-c:a",
             "pcm_s16le",
         ],
@@ -716,6 +731,7 @@ fn check_gap(at_ms: u64, gap_ms: u64, rate: u32) {
     );
     let asset = asset(&file);
     let media = legacy(&engine, &asset);
+    let steady = linear_stereo(&source);
     let hole = at_ms * 48..(at_ms + gap_ms) * 48;
     let eof = 33 * 48_000 + gap_ms * 48;
     for query in [
@@ -746,6 +762,12 @@ fn check_gap(at_ms: u64, gap_ms: u64, rate: u32) {
                 }),
                 "{query:?} at {at} with gap {hole:?} at {rate} Hz: {pair:?}"
             );
+            // Both gaps span complete resampling cycles. Away from the
+            // filter edges the following audio must match sample for sample.
+            if (hole.end + 100..eof - 100).contains(&at) {
+                let original = usize::try_from(at - gap_ms * 48).unwrap();
+                assert_eq!(pair, &steady.as_chunks::<2>().0[original], "{at}");
+            }
         }
     }
 }

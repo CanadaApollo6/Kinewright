@@ -278,12 +278,30 @@ fn aac_with_noise_synthesis_matches_on_both_sides_of_a_late_seek() {
         ],
         "m4a",
     );
+    // The encoder can spread a one-sample impulse across several frames.
+    // Decode continuously with the fixture CLI to locate the encoded peaks.
+    let reference = GeneratedMedia::ffmpeg(
+        "continuous-aac",
+        &[
+            "-i",
+            file.path().to_str().unwrap(),
+            "-ar",
+            "48000",
+            "-f",
+            "f32le",
+        ],
+        "f32",
+    );
+    let reference = std::fs::read(reference.path()).unwrap();
+    let linear = reference.as_chunks::<4>().0;
     let read = |range| {
         read_positioned_stereo(file.path(), None, range, &ExportCancellation::default()).unwrap()
     };
     let from = 28 * 48_000;
-    let end = 34 * 48_000;
-    let whole = read(from..end);
+    let end = 35 * 48_000;
+    let whole = read(from..end + 1024);
+    assert_eq!(linear.len() as u64, end);
+    assert_eq!(whole.source_frames, Some(end));
     assert_eq!(whole.samples.len() as u64, 2 * (end - from));
     for at in [30 * 48_000 - 480, 30 * 48_000 + 480] {
         let first = usize::try_from(at - from - 200).unwrap();
@@ -293,8 +311,16 @@ fn aac_with_noise_synthesis_matches_on_both_sides_of_a_late_seek() {
             .enumerate()
             .max_by(|(_, a), (_, b)| a[0].abs().total_cmp(&b[0].abs()))
             .unwrap();
+        let center = usize::try_from(at).unwrap();
+        let encoded_peak = (center - 4..=center + 4)
+            .max_by(|&a, &b| {
+                f32::from_le_bytes(linear[a])
+                    .abs()
+                    .total_cmp(&f32::from_le_bytes(linear[b]).abs())
+            })
+            .unwrap();
         assert!(pair[0].abs() > 0.15);
-        assert_eq!(peak, 200, "impulse at {at}");
+        assert_eq!(peak + center - 200, encoded_peak, "impulse at {at}");
     }
     for start in [from + 701, 30 * 48_000 - 509, 32 * 48_000 + 111] {
         let seek = read(start..start + 4_800);
@@ -366,7 +392,6 @@ fn gradual_timestamp_drift_does_not_break_a_continuous_run() {
         ],
         "mkv",
     );
-    let drifting = copied(steady.path(), &[], &["-bsf:a", "setts=ts=TS*1.0008"], "mkv");
     let read = |path: &Path| {
         read_positioned_stereo(
             path,
@@ -377,7 +402,36 @@ fn gradual_timestamp_drift_does_not_break_a_continuous_run() {
         .unwrap()
     };
     let expected = read(steady.path());
-    let actual = read(drifting.path());
-    assert_eq!(actual.source_frames, Some(135 * 48_000));
-    assert!(actual.samples == expected.samples);
+    for drift in ["1.0008", "0.9992"] {
+        let filter = format!("setts=ts=TS*{drift}");
+        let drifting = copied(steady.path(), &[], &["-bsf:a", &filter], "mkv");
+        let actual = read(drifting.path());
+        assert_eq!(actual.source_frames, Some(135 * 48_000));
+        assert!(actual.samples == expected.samples, "{drift}");
+    }
+}
+
+#[test]
+fn a_filter_tail_can_straddle_the_seek_boundary() {
+    crate::initialize_ffmpeg().unwrap();
+    let mut samples = vec![0.0; 30 * 44_100 + 9];
+    samples[30 * 44_100] = 1.0;
+    samples[30 * 44_100 + 8] = -1.0;
+    let file = GeneratedMedia::from_bytes(
+        "spectral-boundary",
+        "wav",
+        &crate::test_support::wav_f32(&samples, 44_100, 1),
+    );
+    let boundary = 30 * 48_000;
+    let read = |range| {
+        read_positioned_stereo(file.path(), None, range, &ExportCancellation::default()).unwrap()
+    };
+    let whole = read(0..boundary + 100);
+    assert_eq!(whole.source_frames, Some(boundary + 10));
+    let tail = read(boundary - 1..boundary + 100);
+    assert_eq!(tail.source_frames, whole.source_frames);
+    assert_eq!(tail.samples, whole.samples[2 * (30 * 48_000 - 1)..]);
+    assert!(tail.samples[2] > 0.5);
+    assert!(tail.samples[20] < -0.4);
+    assert_eq!(read(boundary..boundary + 1).samples, tail.samples[2..4]);
 }

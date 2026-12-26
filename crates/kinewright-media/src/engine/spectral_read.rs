@@ -33,7 +33,9 @@ impl SpectralAudio {
         self.frames.clone()
     }
 
-    /// Exact decoded length when the read reached EOF before filling its guards.
+    /// Decoded length when the reader reached physical EOF. Includes the
+    /// resampler tail and any padding the codec did not trim. The document's
+    /// video-frame duration can round either side of this sample count.
     #[must_use]
     pub fn source_frames(&self) -> Option<u64> {
         self.source_frames

@@ -5462,9 +5462,13 @@ impl OpenedStream {
             .positioned
             .then(|| positioned::picture_offset(&input, options.source, &stream))
             .transpose()?;
-        let seek = target
-            .saturating_sub_signed(edit_offset.unwrap_or(0))
-            .saturating_sub(preroll_samples(output_rate));
+        let seek = if options.positioned && target == 0 {
+            0
+        } else {
+            target
+                .saturating_sub_signed(edit_offset.unwrap_or(0))
+                .saturating_sub(preroll_samples(output_rate))
+        };
         let decoder = open_audio_decoder(&mut input, path, options.source, index, seek != 0)?;
         let rate = decoder.rate();
         let stream = input.stream(index).expect("selected audio stream exists");
