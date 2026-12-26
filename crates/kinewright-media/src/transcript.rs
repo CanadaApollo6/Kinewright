@@ -504,7 +504,10 @@ impl TranscriptService {
         let Some(live) = self.requests.timeline_words(&asset.path) else {
             return Ok(None);
         };
-        if !Arc::ptr_eq(transcript, &live.frames) || index >= live.frames.words.len() {
+        if !Arc::ptr_eq(transcript, &live.frames)
+            || !live.matches_source(asset)
+            || index >= live.frames.words.len()
+        {
             return Ok(None);
         }
         let requested = TimeCode::ZERO..document.duration;
@@ -954,6 +957,16 @@ fn source_frame(
 }
 
 impl TimelineWords {
+    fn matches_source(&self, asset: &MediaAsset) -> bool {
+        matches!(self.timing, WordTiming::Authored)
+            || (self.frames.source_fps == asset.fps
+                && asset
+                    .source_fingerprint
+                    .content_sha256
+                    .as_ref()
+                    .is_none_or(|digest| *digest == self.frames.content_sha256))
+    }
+
     fn project(
         &self,
         index: usize,
@@ -965,8 +978,9 @@ impl TimelineWords {
             (WordTiming::Recognized(Some(timing)), true) => {
                 Ok(projection.recorded(&timing.clock, timing.spans[index].clone(), requested))
             }
-            // A bounded recognition can end entirely before the first picture.
-            (WordTiming::Recognized(None), true) => Ok(None),
+            (WordTiming::Recognized(None), true) => Err(MediaError::Backend(
+                "The recording timing is unavailable for this transcript".into(),
+            )),
             _ => {
                 let word = &self.frames.words[index];
                 projection.span(&(word.source_start..word.source_end), requested)
@@ -1006,6 +1020,12 @@ where
             };
             if !projection.overlaps(&requested) {
                 continue;
+            }
+            if !transcript.matches_source(asset) {
+                return Err(MediaError::Backend(format!(
+                    "The transcript no longer matches {}",
+                    asset.name
+                )));
             }
             for (index, word) in transcript.frames.words.iter().enumerate() {
                 let span = transcript.project(

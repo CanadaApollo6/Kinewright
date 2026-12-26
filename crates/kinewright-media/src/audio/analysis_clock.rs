@@ -85,7 +85,7 @@ impl RecordingClock {
     // all coordinates and both origins before using holes as silence evidence.
     fn checksum(&self, content: &str) -> [u8; 32] {
         let mut hash = kinewright_hash::Sha256::new();
-        let header = serde_json::to_vec(&("recording-v1", content, self.audio, self.video))
+        let header = serde_json::to_vec(&("recording-v2", content, self.audio, self.video))
             .expect("recording clock header");
         hash.update(&header);
         for run in &self.runs {
@@ -106,7 +106,8 @@ impl RecordingClock {
     }
 
     fn well_formed(&self, limit: u64) -> bool {
-        !self.runs.is_empty()
+        (self.video.is_some() || !self.runs.is_empty())
+            && limit > 0
             && self.runs.len() <= MAX_RUNS
             && self.runs.iter().all(|run| {
                 !run.stream.is_empty()
@@ -188,8 +189,13 @@ impl AnalysisClock {
         let end = fed.checked_mul(u64::from(AUDIO_EDIT_RATE / builder.output_rate))?;
         let clock = &mut builder.clock;
         clock.runs.retain(|run| run.stream.start < end);
-        let last = clock.runs.last_mut()?;
-        last.stream.end = last.stream.end.min(end);
+        if let Some(last) = clock.runs.last_mut() {
+            last.stream.end = last.stream.end.min(end);
+        } else if builder.native == 0 || builder.offset >= 0 {
+            return None;
+        }
+        // A real decoded prefix can lie entirely before picture. Retain its
+        // empty run list so it cannot be confused with a failed read.
         clock.well_formed(end).then_some(builder.clock)
     }
 }
