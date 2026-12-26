@@ -603,16 +603,39 @@ impl<'a> Plan<'a> {
     /// A generated underlay has no video segment. When source alpha lets it
     /// show through, a comparison against the source over black is invalid.
     pub(super) fn has_backdrop(&self, part: &VideoPart<'_>, frame: u64) -> bool {
+        use crate::timeline::{TimelineVisualLayer as Layer, visual_layers_at};
+
         let project = self.project_frame(frame);
-        self.pictures.as_ref().is_none_or(|pictures| {
-            pictures.iter().any(|picture| {
-                picture.layer < part.layer
-                    && picture.draws()
-                    && !(self.titles_masked
-                        && matches!(picture.clip.content, ClipContent::Title(_)))
-                    && picture.shown_at(project)
-            })
-        })
+        if self.pictures.as_ref().is_some_and(|pictures| {
+            !pictures
+                .iter()
+                .any(|picture| picture.layer < part.layer && picture.shown_at(project))
+        }) {
+            return false;
+        }
+
+        // Reuse the renderer's ordered, enabled layers. An empty matte can
+        // remove a plate, and a live adjustment can lift black on its own.
+        let Ok(layers) = visual_layers_at(self.document, TimeCode(project)) else {
+            return true;
+        };
+        for layer in layers {
+            if layer.clip() == part.segment.id.clip {
+                return false;
+            }
+            if matches!(&layer, Layer::Matted(m) if m.matte.source.is_none()) {
+                // Push can move the layers below it without adding pixels.
+                continue;
+            }
+            match layer.unmatted() {
+                Layer::Title(_) if self.titles_masked => {}
+                Layer::Adjustment(a) if a.effects.is_empty() => {}
+                Layer::Composite(shot) if shot.layers.is_empty() && shot.effects.is_empty() => {}
+                _ => return true,
+            }
+        }
+        // The expected source was not among the layers the renderer resolved.
+        true
     }
 
     pub(super) fn document(&self) -> &'a Document {
