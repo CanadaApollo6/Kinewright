@@ -768,7 +768,9 @@ impl TranscriptWorker {
             };
             if let Some(clock) = clock.filter(|clock| clock.audio.0 == cached.audio_stream) {
                 cached.recording_v1 = Some(clock);
-                self.store.save(&cached, cancellation)?;
+                // A timing backfill is optional. Keep the verified words and
+                // in-memory timing even if the cache cannot be replaced.
+                let _ = self.store.save(&cached, cancellation);
             }
         }
         cancelled(cancellation)?;
