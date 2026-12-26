@@ -501,6 +501,39 @@ impl TranscriptService {
     pub(crate) fn clear_cache(&self) -> Result<crate::derived_cache::CacheStats, MediaError> {
         self.root.clear()
     }
+    /// Project this exact row from the currently displayed transcript. The
+    /// same text or source frame can identify a different word after a trim.
+    pub(crate) fn selected_word(
+        &self,
+        document: &Document,
+        transcript: &Arc<AssetTranscript>,
+        index: usize,
+        selected: Option<kinewright_core::ClipId>,
+    ) -> Result<Option<TimeCode>, MediaError> {
+        let Some(asset) = document.asset(transcript.asset) else {
+            return Ok(None);
+        };
+        let Some(live) = self.requests.timeline_words(&asset.path) else {
+            return Ok(None);
+        };
+        if !Arc::ptr_eq(transcript, &live.frames) || index >= live.frames.words.len() {
+            return Ok(None);
+        }
+        let requested = TimeCode::ZERO..document.duration;
+        let mut best = None;
+        for clip in document.tracks.iter().flat_map(|track| &track.clips)
+            .filter(|clip| clip.asset == transcript.asset) {
+            let Some(projection) = AudioProjection::new(document, clip)? else {
+                continue;
+            };
+            if let Some(span) = live.project(index, &projection, clip.sample_audio().is_some(), &requested)? {
+                let choice = (Some(clip.id) != selected, span.project.start);
+                best = Some(best.map_or(choice, |old| std::cmp::min(old, choice)));
+            }
+        }
+        Ok(best.map(|(_, at)| at))
+    }
+
     pub(crate) fn timeline_words(
         &self,
         document: &Document,
@@ -902,6 +935,27 @@ fn source_frame(
     .map_err(|e| MediaError::Backend(e.to_string()))
 }
 
+impl TimelineWords {
+    fn project(
+        &self,
+        index: usize,
+        projection: &AudioProjection<'_>,
+        sampled: bool,
+        requested: &Range<TimeCode>,
+    ) -> Result<Option<ProjectedSpan>, MediaError> {
+        match (&self.timing, sampled) {
+            (WordTiming::Recognized(Some(timing)), true) => {
+                Ok(projection.recorded(&timing.clock, timing.spans[index].clone(), requested))
+            }
+            (WordTiming::Recognized(None), true) => Err(MediaError::Backend("Recording transcript timing is unavailable".into())),
+            _ => {
+                let word = &self.frames.words[index];
+                projection.span(&(word.source_start..word.source_end), requested)
+            }
+        }
+    }
+}
+
 pub(crate) fn map_timeline_words<F, T: Into<TimelineWords>>(
     document: &Document,
     range: Option<Range<TimeCode>>,
@@ -935,17 +989,7 @@ where
                 continue;
             }
             for (index, word) in transcript.frames.words.iter().enumerate() {
-                let span = match (&transcript.timing, clip.sample_audio()) {
-                    (WordTiming::Recognized(Some(timing)), Some(_)) => {
-                        projection.recorded(&timing.clock, timing.spans[index].clone(), &requested)
-                    }
-                    (WordTiming::Recognized(None), Some(_)) => {
-                        return Err(MediaError::Backend(
-                            "Recording transcript timing is unavailable".into(),
-                        ));
-                    }
-                    _ => projection.span(&(word.source_start..word.source_end), &requested)?,
-                };
+                let span = transcript.project(index, &projection, clip.sample_audio().is_some(), &requested)?;
                 let Some(ProjectedSpan { source, project }) = span else {
                     continue;
                 };

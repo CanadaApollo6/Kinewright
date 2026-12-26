@@ -2,7 +2,7 @@ use super::*;
 use crate::test_support::GeneratedMedia;
 use kinewright_core::{AudioEdit, Operation, caption_cues, dialogue::Word};
 
-fn movie(early: bool) -> GeneratedMedia {
+pub(super) fn movie(early: bool) -> GeneratedMedia {
     crate::initialize_ffmpeg().unwrap();
     GeneratedMedia::ffmpeg(
         "speech-clock",
@@ -28,7 +28,7 @@ fn movie(early: bool) -> GeneratedMedia {
     )
 }
 
-fn mixed(file: &GeneratedMedia, source: Range<u64>) -> Document {
+pub(super) fn mixed(file: &GeneratedMedia, source: Range<u64>) -> Document {
     let fps = Rational::new(25, 1).unwrap();
     let mut doc = fixture_document(fps);
     doc.media_pool[0].path = file.path().into();
@@ -60,7 +60,7 @@ fn mixed(file: &GeneratedMedia, source: Range<u64>) -> Document {
     doc
 }
 
-fn cached_words(doc: &Document, words: &[Word]) -> Vec<TimelineTranscriptWord> {
+fn cached_service(doc: &Document, words: &[Word]) -> (TempDirectory, TranscriptService) {
     let data = TempDirectory::new("recording-transcript");
     let service = TranscriptService::new(data.root().into()).unwrap();
     let asset = &doc.media_pool[0];
@@ -94,6 +94,11 @@ fn cached_words(doc: &Document, words: &[Word]) -> Vec<TimelineTranscriptWord> {
     let stored = load();
     assert_eq!(stored.words, words);
     assert!(stored.recording.unwrap().runs().len() > 0);
+    (data, service)
+}
+
+fn cached_words(doc: &Document, words: &[Word]) -> Vec<TimelineTranscriptWord> {
+    let (_data, service) = cached_service(doc, words);
     let _deny = crate::locator::DenyLocatorOpens::enter();
     service.timeline_words(doc, None).unwrap()
 }
@@ -111,7 +116,7 @@ fn recording_clock_keeps_delayed_speech_after_trim_and_frame_captions() {
             .as_chunks::<2>()
             .0
             .iter()
-            .all(|p| p == &[0.25, -0.25])
+            .all(|p| p.map(f32::to_bits) == [0.25_f32, -0.25].map(f32::to_bits))
     );
     let words = cached_words(
         &doc,
@@ -274,4 +279,30 @@ fn invalid_recording_tables_do_not_certify_sample_speech_or_discard_frame_words(
         assert!(hit.recording_v1.is_none());
         assert_eq!(hit.recognition, entry.recognition);
     }
+}
+
+#[test]
+fn selected_word_projects_only_the_live_ordinal_even_for_repeated_text() {
+    let file = movie(false);
+    let doc = mixed(&file, 9_600..26_880);
+    let trimmed = mixed(&file, 19_200..26_880);
+    let (_data, service) = cached_service(&doc, &[spoken(0, 160_000), spoken(200_000, 360_000)]);
+    let _deny = crate::locator::DenyLocatorOpens::enter();
+    let TranscriptStatus::Ready(live) = service.status(file.path()) else {
+        panic!("missing fixture transcript");
+    };
+    let seek = |index, selected| service.selected_word(&doc, &live, index, selected).unwrap();
+    assert_eq!(seek(0, Some(ClipId(9))), Some(TimeCode(5)));
+    assert_eq!(seek(1, Some(ClipId(9))), Some(TimeCode(10)));
+    assert_eq!(seek(1, Some(ClipId(10))), Some(TimeCode(30)));
+    assert_eq!(seek(1, None), Some(TimeCode(10)));
+    assert_eq!(seek(2, None), None);
+    assert_eq!(
+        service
+            .selected_word(&trimmed, &live, 0, Some(ClipId(9)))
+            .unwrap(),
+        Some(TimeCode(25))
+    );
+    service.register(file.path(), live.as_ref().clone());
+    assert_eq!(seek(1, Some(ClipId(9))), None);
 }
