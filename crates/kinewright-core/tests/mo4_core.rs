@@ -947,3 +947,65 @@ fn removing_an_unchanged_speed_point_keeps_fractional_starts_and_fast_cuts() {
         assert_eq!(document, original);
     }
 }
+
+#[test]
+fn unchanged_points_keep_the_fractional_clock_in_either_removal_order() {
+    let original = mixed_rate_cut(Rational::new(30_000, 1_001).unwrap(), 220, true);
+    let frames = shown(&original);
+    for second in [80, 20] {
+        for order in [[79, second], [second, 79]] {
+            let mut document = original.clone();
+            for at in [79, second] {
+                edit_speed_line(&mut document, |line| {
+                    line.add_point(TimeCode(at)).unwrap();
+                });
+                assert_eq!(shown(&document), frames);
+            }
+            for at in order {
+                remove_speed_point(&mut document, at);
+                assert_eq!(document.duration, original.duration);
+                assert_eq!(shown(&document), frames);
+            }
+            assert!(document.clip(ClipId(2)).unwrap().plays_in_real_time());
+            assert_eq!(document, original);
+        }
+    }
+}
+
+#[test]
+fn unchanged_points_keep_linked_sound_on_its_own_clock() {
+    let mut document = project();
+    document.fps = Rational::new(24, 1).unwrap();
+    document.media_pool[0].fps = Rational::new(30, 1).unwrap();
+    document.media_pool[1].fps = Rational::new(25, 1).unwrap();
+    document.media_pool[1].duration = TimeCode(1_002);
+    for (track, asset, source) in [(V1, AssetId(1), 10..210), (A1, AssetId(2), 3..170)] {
+        apply(
+            &mut document,
+            &Operation::AddClip {
+                track,
+                asset,
+                at: TimeCode::ZERO,
+                source: TimeCode(source.start)..TimeCode(source.end),
+            },
+        );
+    }
+    apply(
+        &mut document,
+        &Operation::LinkClips {
+            clips: vec![ClipId(1), ClipId(2)],
+        },
+    );
+    let original = document.clone();
+    edit_speed_line(&mut document, |line| {
+        line.add_point(TimeCode(78)).unwrap();
+    });
+    assert_eq!(shown(&document), shown(&original));
+    assert!(!document.clip(ClipId(2)).unwrap().plays_in_real_time());
+    remove_speed_point(&mut document, 78);
+    let sound = document.clip(ClipId(2)).unwrap();
+    assert!(sound.plays_in_real_time());
+    assert_eq!(sound.source_range, TimeCode(3)..TimeCode(170));
+    assert_eq!(shown(&document), shown(&original));
+    assert_eq!(document, original);
+}
