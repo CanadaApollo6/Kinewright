@@ -4030,7 +4030,14 @@ impl AudioMixSource {
                 cancel: cancel.clone(),
                 ..ReadOptions::default()
             };
-            if self.output_channels > 2 || recording.positioned(path, &options, self.next_project_sample, self.output_rate)? {
+            if self.output_channels > 2
+                || recording.positioned(
+                    path,
+                    &options,
+                    self.next_project_sample,
+                    self.output_rate,
+                )?
+            {
                 *decoder = None;
                 self.opened = false;
                 let played = self.next_project_sample - self.project_sample_start;
@@ -4095,7 +4102,7 @@ impl AudioMixSource {
     /// interrupted one is of no more use. A shot's mixer goes on by itself.
     fn open_again(&mut self) {
         self.opened = false;
-        self.pending.clear();
+        self.pending = Vec::new();
         self.pending_index = 0;
         if let SoundFeed::Media { decoder, .. } = &mut self.feed {
             *decoder = None;
@@ -4156,8 +4163,8 @@ impl AudioMixSource {
     /// layout of what is left.
     fn retire(&mut self) {
         if let Some(recording) = &mut self.recording {
-            recording.reset();
             self.pending = Vec::new();
+            recording.reset();
         }
         match &mut self.feed {
             SoundFeed::Media { decoder, .. } => *decoder = None,

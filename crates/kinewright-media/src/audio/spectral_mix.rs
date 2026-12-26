@@ -12,7 +12,28 @@ use ffmpeg_next as ffmpeg;
 use kinewright_core::{AUDIO_EDIT_RATE, AudioSampleSpan, Clip, MediaError};
 use std::{ops::Range, path::Path};
 
-const CHUNK: u64 = 8192;
+const CHUNK: u64 = 2048;
+const DIRECT_CHUNK: u64 = 8192;
+const MAX_OUTPUT_SAMPLES: u64 = 16_384;
+const MAX_PROJECT_INPUT: usize = 4096;
+const MAX_PROJECT_OUTPUT: usize = 4096;
+
+fn chunk(rate: u32, channels: u16) -> Result<(u64, u64), MediaError> {
+    if rate == AUDIO_EDIT_RATE && channels == 2 {
+        return Ok((DIRECT_CHUNK, 0));
+    }
+    if !(8000..=384_000).contains(&rate) || !(1..=MAX_OUTPUT_SAMPLES).contains(&u64::from(channels))
+    {
+        return Err(MediaError::Backend(
+            "Unsupported recording output rate or channel count".into(),
+        ));
+    }
+    let frames = (CHUNK * u64::from(rate) / u64::from(AUDIO_EDIT_RATE))
+        .min(CHUNK)
+        .min(MAX_OUTPUT_SAMPLES / u64::from(channels));
+    let guard = 64 * u64::from(AUDIO_EDIT_RATE.div_ceil(rate));
+    Ok((frames, guard))
+}
 
 #[derive(PartialEq, Eq)]
 pub(super) struct Selection {
@@ -113,23 +134,27 @@ impl Recording {
         channels: u16,
     ) -> Result<Vec<f32>, MediaError> {
         packet_index::check_wanted(options.cancel.as_ref())?;
-        let direct = rate == AUDIO_EDIT_RATE && channels == 2;
-        let frames = (CHUNK * u64::from(rate) / u64::from(AUDIO_EDIT_RATE)).clamp(1, CHUNK);
+        let (frames, guard) = chunk(rate, channels)?;
+        let direct = guard == 0;
         let mut end = source.end.min(source.start.saturating_add(frames));
-        let selection = self.selection.as_ref().filter(|s| project_at < s.project.end);
-        let edit = selection.filter(|s| project_at >= s.project.start).map(|s| &s.edit);
+        let selection = self
+            .selection
+            .as_ref()
+            .filter(|s| project_at < s.project.end);
+        let edit = selection
+            .filter(|s| project_at >= s.project.start)
+            .map(|s| &s.edit);
         if let Some(s) = selection {
-            let edge = if edit.is_some() { s.project.end } else { s.project.start };
+            let edge = if edit.is_some() {
+                s.project.end
+            } else {
+                s.project.start
+            };
             end = end.min(source.start + (edge - project_at));
         }
         let at = |frame: u64| {
             u64::try_from(u128::from(frame) * u128::from(AUDIO_EDIT_RATE) / u128::from(rate.max(1)))
                 .unwrap_or(u64::MAX)
-        };
-        let guard = if direct {
-            0
-        } else {
-            64 * u64::from(AUDIO_EDIT_RATE.div_ceil(rate.max(1)))
         };
         let mut output =
             at(source.start).saturating_sub(guard)..at(end - 1).saturating_add(guard + 1);
@@ -144,20 +169,20 @@ impl Recording {
                 // Keep enough of the dry prefix to synthesize the first wet pair.
                 required.start = required.start.saturating_sub(2047);
             }
-                let last = at(source.start + (selection.project.end - project_at) - 1);
-                let tail = selection
-                    .edit
-                    .required_input(
-                        u64::MAX,
-                        last.saturating_sub(guard)..last.saturating_add(guard + 1),
-                    )
-                    .map_err(backend)?;
-                until = until.max(tail.end).max(required.end);
+            let last = at(source.start + (selection.project.end - project_at) - 1);
+            let tail = selection
+                .edit
+                .required_input(
+                    u64::MAX,
+                    last.saturating_sub(guard)..last.saturating_add(guard + 1),
+                )
+                .map_err(backend)?;
+            until = until.max(tail.end).max(required.end);
         }
         let excerpt = self
             .input
             .read(path, options, required, until, self.selection.is_some())?;
-        if direct && output.end > excerpt.source_frames {
+        if at(end - 1) >= excerpt.source_frames {
             return Err(short_recording());
         }
         output.end = output.end.min(excerpt.source_frames);
@@ -174,7 +199,14 @@ impl Recording {
         if direct {
             Ok(stereo)
         } else {
-            project(&stereo, output.start, source.start..end, rate, channels, guard)
+            project(
+                &stereo,
+                output.start,
+                source.start..end,
+                rate,
+                channels,
+                guard,
+            )
         }
     }
 }
@@ -250,22 +282,55 @@ fn project(
     let cycle = u64::from(AUDIO_EDIT_RATE / divisor);
     let lead = start % cycle;
     let origin = u128::from((start - lead) / cycle) * u128::from(rate / divisor);
-    let skip = usize::try_from(u128::from(device.start) - origin).map_err(backend)?;
+    let mut skip = usize::try_from(u128::from(device.start) - origin).map_err(backend)?;
     let count = usize::try_from(device.end - device.start).map_err(backend)?;
     let format = ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Planar);
     let stereo = ffmpeg::ChannelLayout::STEREO;
-    let layout = ffmpeg::ChannelLayout::default(i32::from(channels));
-    let mut resampler = ffmpeg::software::resampling::Context::get(
+    // Stereo occupies front left and right. Expand only the returned slice,
+    // so a wide device never needs a second wide buffer for the lead-in.
+    let layout = if channels == 1 {
+        ffmpeg::ChannelLayout::MONO
+    } else {
+        stereo
+    };
+    let mut settings = ffmpeg::Dictionary::new();
+    // Downsampling needs a longer filter for each phase.
+    settings.set("phase_shift", if rate < 24_000 { "7" } else { "8" });
+    let mut resampler = ffmpeg::software::resampling::Context::get_with(
         format,
         stereo,
         AUDIO_EDIT_RATE,
         format,
         layout,
         rate,
+        settings,
     )
     .map_err(backend)?;
-    let lead = usize::try_from(lead).map_err(backend)?;
+    let mut lead = usize::try_from(lead).map_err(backend)?;
+    // Relatively prime rates can require almost one second of phase
+    // alignment. Feed the silent prefix in small, disposable pieces.
+    if lead > 128 {
+        let mut silence = ffmpeg::frame::Audio::new(format, 256, stereo);
+        silence.set_rate(AUDIO_EDIT_RATE);
+        silence.plane_mut::<f32>(0).fill(0.);
+        silence.plane_mut::<f32>(1).fill(0.);
+        let mut discarded = ffmpeg::frame::Audio::new(format, MAX_PROJECT_OUTPUT, layout);
+        discarded.set_rate(rate);
+        while lead > 128 {
+            let n = lead.min(256);
+            silence.set_samples(n);
+            discarded.set_samples(MAX_PROJECT_OUTPUT);
+            resampler.run(&silence, &mut discarded).map_err(backend)?;
+            skip = skip
+                .checked_sub(discarded.samples())
+                .ok_or_else(positioned::uncertain)?;
+            lead -= n;
+        }
+    }
     let len = lead + samples.len() / 2 + usize::try_from(guard).map_err(backend)?;
+    if len > MAX_PROJECT_INPUT || skip + count > MAX_PROJECT_OUTPUT {
+        return Err(positioned::uncertain());
+    }
     let mut input = ffmpeg::frame::Audio::new(format, len, stereo);
     input.set_rate(AUDIO_EDIT_RATE);
     for channel in 0..2 {
@@ -281,10 +346,14 @@ fn project(
     if output.samples() < skip + count {
         return Err(positioned::uncertain());
     }
-    let mut pcm = Vec::with_capacity(count * usize::from(channels));
-    for at in skip..skip + count {
-        for channel in 0..usize::from(channels) {
-            pcm.push(output.plane::<f32>(channel)[at]);
+    let mut pcm = vec![0.; count * usize::from(channels)];
+    for channel in 0..usize::from(channels.min(2)) {
+        let plane = output.plane::<f32>(channel);
+        for (frame, &sample) in pcm
+            .chunks_exact_mut(usize::from(channels))
+            .zip(&plane[skip..skip + count])
+        {
+            frame[channel] = sample;
         }
     }
     Ok(pcm)
@@ -322,14 +391,33 @@ impl super::AudioMixSource {
     }
 }
 
-#[cfg(test)]
 #[test]
 fn sixteen_channel_projection_fits_the_repair_reservation() {
-    let projected = (CHUNK + 64) * 16 * 4;
-    let interleaved = CHUNK * 16 * 4;
-    let bytes = projected + interleaved;
-    assert!(
-        bytes <= super::SPECTRAL_REPAIR_BYTES,
-        "{bytes} projection bytes before scratch"
-    );
+    for rate in [
+        8000, 8001, 11025, 23_999, 24_000, 44_100, 47_999, 48_000, 96_000, 192_000, 383_999,
+        384_000,
+    ] {
+        for channels in [1, 2, 6, 8, 16, 32, 64, 16_384] {
+            let (count, guard) = chunk(rate, channels).unwrap();
+            let frames =
+                (count * u64::from(AUDIO_EDIT_RATE)).div_ceil(u64::from(rate)) + 1 + 2 * guard;
+            let retained = positioned::MAX_TAIL_BYTES;
+            let guarded = (frames + 2 * 2047) * 8;
+            let stereo = frames * 8;
+            // The FFT scratch drops before the stereo result is projected.
+            let synthesis = frames * 8 + 49_152 + 8200;
+            let device = if guard == 0 {
+                0
+            } else {
+                let planes = (MAX_PROJECT_INPUT + MAX_PROJECT_OUTPUT) as u64 * 8;
+                let resampler = 512 * 1024;
+                planes + count * u64::from(channels) * 4 + resampler
+            };
+            let bytes = retained + guarded + stereo + synthesis.max(device);
+            assert!(
+                bytes <= super::SPECTRAL_REPAIR_BYTES,
+                "{rate} Hz, {channels} channels, {bytes} bytes"
+            );
+        }
+    }
 }
