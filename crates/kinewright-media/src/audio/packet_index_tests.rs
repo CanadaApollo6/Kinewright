@@ -873,6 +873,68 @@ fn a_reader_lets_go_of_the_index_once_it_is_placed() {
     assert_eq!(held - after, index.bytes());
 }
 
+#[test]
+fn a_live_edit_releases_its_evicted_index_when_the_cursor_retires() {
+    use crate::audio::positioned::{Stream, uncertain};
+
+    let file = recording("live-edit-retirement", 6);
+    let room = Room::default();
+    let source = certify(file.path(), room.reserve());
+    let name = named(file.path(), Some(&source)).for_edits();
+    let run = LiveRun::default();
+    let options = ReadOptions {
+        source: Some(&source),
+        live: Some(&run),
+        ..ReadOptions::default()
+    };
+    let index = exact(file.path(), &name, &options).unwrap();
+    let held = Arc::downgrade(&index);
+    let bytes = index.bytes();
+    drop(index);
+    let at = 3 * 48_000 + 1;
+    let end = at + 2048;
+    let mut stream = Stream::default();
+    let mut pcm = [0.; 4096];
+    let baseline = room.now.load(Ordering::Acquire);
+    stream
+        .read(file.path(), &options, at..at + 1024, end, &mut pcm[..2048])
+        .unwrap();
+    INDEXES
+        .state()
+        .kept
+        .retain(|kept| !kept.recording.is(&name));
+    assert!(held.upgrade().is_some());
+    assert!(room.now.load(Ordering::Acquire) >= baseline + bytes);
+    stream
+        .read(file.path(), &options, at + 1024..end, end, &mut pcm[2048..])
+        .unwrap();
+    assert_eq!(room.now.load(Ordering::Acquire), baseline);
+    assert!(
+        held.upgrade().is_none(),
+        "playback kept the evicted packet array"
+    );
+    let counting = INDEXES.claim(&name).unwrap();
+    assert_eq!(
+        stream.read(file.path(), &options, at..end, end, &mut [0.; 4096]),
+        Err(uncertain())
+    );
+    drop(counting);
+    let mut expected = [0.; 4096];
+    let exact = ReadOptions {
+        source: Some(&source),
+        ..ReadOptions::default()
+    };
+    stream
+        .read(file.path(), &exact, at..end, end, &mut expected)
+        .unwrap();
+    assert_eq!(pcm, expected);
+    pcm.fill(0.);
+    stream
+        .read(file.path(), &options, at..end, end, &mut pcm)
+        .unwrap();
+    assert_eq!(pcm, expected);
+}
+
 fn stored(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/seek")
