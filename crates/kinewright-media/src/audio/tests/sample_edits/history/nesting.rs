@@ -54,7 +54,7 @@ fn gated_shot(rate: u32, missing: bool) -> (GeneratedMedia, Document) {
 struct Work {
     mixers: usize,
     leaves: usize,
-    decoders: usize,
+    opened_feeds: usize,
     edges: usize,
 }
 
@@ -68,11 +68,38 @@ impl Work {
                 SoundFeed::Shot { mixer, .. } => self.count(mixer),
                 SoundFeed::Media { .. } => {
                     leaf = true;
-                    self.decoders += usize::from(source.opened);
+                    self.opened_feeds += usize::from(source.opened);
                 }
             }
         }
         self.leaves += usize::from(leaf);
+    }
+}
+
+fn check_work(
+    doc: &Document,
+    expected: &[f32],
+    rate: u32,
+    depth: usize,
+    label: &str,
+    continuous: bool,
+    excess: &mut Vec<(u32, usize, Work)>,
+) {
+    let mut mixer = AudioMixer::open(doc, TimeCode::ZERO, rate, 2, None).unwrap();
+    check_pcm(&mixer.render_remaining().unwrap(), expected);
+    let mut work = Work::default();
+    work.count(&mixer);
+    eprintln!("{label} {rate} Hz depth {depth} {work:?}");
+    if rate == 48_000 || continuous {
+        assert_eq!(
+            (work.mixers, work.leaves, work.opened_feeds, work.edges),
+            (depth + 1, 1, 2, 0)
+        );
+    } else if work.leaves > depth + 1
+        || work.opened_feeds > 2 * (depth + 1)
+        || work.mixers > (depth + 1) * (depth + 2) / 2
+    {
+        excess.push((rate, depth, work));
     }
 }
 
@@ -91,7 +118,11 @@ fn check_nested_work(effects: &[Effect]) {
             doc.validate().unwrap();
             assert_eq!(doc.duration, TimeCode(1));
             let effect = &effects[0];
-            if effect.name == "audio_eq" {
+            let filtered = effect.name == "audio_eq";
+            let last = &effects.last().unwrap().name;
+            if filtered && last == "audio_true_peak_limiter" {
+                eq_reference(rate, edge, effects, &mut expected, &mut picture);
+            } else if filtered {
                 picture = process_buffer_static(effect, rate, 2, &picture).unwrap();
                 expected = process_buffer_static(effect, rate, 2, &expected).unwrap();
                 expected[2 * edge..].copy_from_slice(&picture[2 * edge..]);
@@ -99,22 +130,15 @@ fn check_nested_work(effects: &[Effect]) {
                 expected = process_buffer_static(effect, rate, 2, &expected).unwrap();
                 assert!(expected[0] < 0.26);
             }
-            let mut mixer = AudioMixer::open(&doc, TimeCode::ZERO, rate, 2, None).unwrap();
-            check_pcm(&mixer.render_remaining().unwrap(), &expected);
-            let mut work = Work::default();
-            work.count(&mixer);
-            eprintln!("{} {rate} Hz depth {depth} {work:?}", effect.name);
-            if rate == 48_000 {
-                assert_eq!(
-                    (work.mixers, work.leaves, work.decoders, work.edges),
-                    (depth + 1, 1, 2, 0)
-                );
-            } else if work.leaves > depth + 1
-                || work.decoders > 2 * (depth + 1)
-                || work.mixers > (depth + 1) * (depth + 2) / 2
-            {
-                excess.push((rate, depth, work));
-            }
+            check_work(
+                &doc,
+                &expected,
+                rate,
+                depth,
+                &format!("whole {} {last}", effect.name),
+                !filtered,
+                &mut excess,
+            );
         }
     }
     assert!(excess.is_empty(), "{excess:?}");
@@ -140,6 +164,149 @@ fn nested_gates_preserve_each_clocks_eq_history() {
         audio_effect(2, "audio_eq", &[("low_gain_tenth_db", -240)]),
         audio_effect(1, "audio_gate", &[]),
     ]);
+}
+
+// The extra channel stays below the ceiling. Scaling it back by a power
+// of two gives the exact gain the mixed stereo peak imposes on the frame bed.
+fn limited_picture(limit: &Effect, rate: u32, context: &[f32], picture: &mut [f32]) {
+    let probe: Vec<_> = context
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .flat_map(|&[left, right]| [left, right, 0.0625])
+        .collect();
+    let gains = process_buffer_static(limit, rate, 3, &probe).unwrap();
+    assert!(gains.chunks_exact(3).any(|frame| frame[2] < 0.0625));
+    for (pair, gain) in picture
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(gains.chunks_exact(3))
+    {
+        for sample in pair {
+            *sample *= gain[2] * 16.0;
+        }
+    }
+}
+
+fn eq_reference(
+    rate: u32,
+    edge: usize,
+    effects: &[Effect],
+    mixed: &mut Vec<f32>,
+    picture: &mut Vec<f32>,
+) {
+    let frames = picture.len() / 2;
+    let [filter, limit] = effects else {
+        unreachable!()
+    };
+    let delay = latency_offset(&chain_document(vec![limit.clone()]), rate);
+    let filter_tail = |samples: &mut Vec<f32>| {
+        samples.resize(2 * (frames + delay), 0.0);
+        process_buffer_static(filter, rate, 2, samples).unwrap()
+    };
+    let mut context = filter_tail(mixed);
+    *mixed = process_buffer_static(limit, rate, 2, &context).unwrap();
+    mixed.truncate(2 * frames);
+    if edge < frames {
+        *picture = filter_tail(picture);
+        picture.truncate(2 * frames);
+        context[2 * edge..2 * frames].copy_from_slice(&picture[2 * edge..]);
+        limited_picture(limit, rate, &context, picture);
+        mixed[2 * edge..].copy_from_slice(&picture[2 * edge..]);
+    }
+}
+
+#[test]
+fn nested_filtered_limiters_have_bounded_work() {
+    let mut effects = limiter();
+    effects[0]
+        .parameters
+        .insert("ceiling_tenth_db".into(), ParamValue::Integer(-120));
+    effects.insert(0, audio_effect(2, "audio_eq", &[("low_gain_tenth_db", 30)]));
+    check_nested_work(&effects);
+}
+
+fn check_crop(gain: bool, bus: bool) {
+    let mut excess = Vec::new();
+    for (rate, _, frame) in [CUT_44100, (48_000, 1601, 1601), CUT_96000] {
+        let loud = usize::try_from(1599 * rate / 48_000).unwrap();
+        let (_media, mut doc) = mixed_bed(rate, true, 0..loud);
+        trim(&mut doc, 0, 1);
+        let mut expected = [1.0, -0.5].repeat(loud);
+        expected.extend([0.25, -0.125].repeat(frame - loud));
+        for depth in 1..=COMPOSITE_DEPTH_MAX {
+            if depth > 1 {
+                wrap_audio(&mut doc, depth as u64);
+            }
+            let shot = doc.composites.last_mut().unwrap();
+            let mut effects = limiter();
+            expected = process_buffer_static(&effects[0], rate, 2, &expected).unwrap();
+            assert!((0.12..0.13).contains(&expected[2 * (frame - 1)]));
+            if gain {
+                effects.push(audio_effect(2, "audio_gain", &[("gain_tenth_db", 0)]));
+            }
+            if bus {
+                let tracks = shot.tracks.iter().map(|track| track.id.0).collect();
+                shot.audio_mix.buses.push(part_b_bus(1, tracks, Vec::new()));
+            }
+            shot.audio_mix.master.effects = effects;
+            doc.validate().unwrap();
+            assert_eq!(doc.duration, TimeCode(1));
+            check_work(
+                &doc,
+                &expected,
+                rate,
+                depth,
+                &format!("crop gain={gain} bus={bus}"),
+                false,
+                &mut excess,
+            );
+        }
+    }
+    assert!(excess.is_empty(), "{excess:?}");
+}
+
+#[test]
+fn cropped_limiter_lookahead_has_bounded_work() {
+    check_crop(false, false);
+}
+
+#[test]
+fn cropped_limiters_with_unity_gain_have_bounded_work() {
+    check_crop(true, false);
+}
+
+#[test]
+fn cropped_limiters_with_buses_have_bounded_work() {
+    check_crop(false, true);
+}
+
+#[test]
+fn leading_crop_preserves_the_mixed_release_on_seek() {
+    for (rate, edge, end) in [
+        (44_100, 1470, 2942),
+        (48_000, 1601, 3203),
+        (96_000, 3202, 6406),
+    ] {
+        let loud = usize::try_from(1599 * rate / 48_000).unwrap();
+        let (_media, mut doc) = mixed_bed(rate, false, 0..loud);
+        let mut expected = [1.0, -0.5].repeat(loud);
+        expected.extend([0.25, -0.125].repeat(end - loud));
+        for depth in 1..=COMPOSITE_DEPTH_MAX {
+            if depth > 1 {
+                wrap_audio(&mut doc, depth as u64);
+            }
+            let effects = limiter();
+            expected = process_buffer_static(&effects[0], rate, 2, &expected).unwrap();
+            doc.composites.last_mut().unwrap().audio_mix.master.effects = effects;
+        }
+        trim(&mut doc, 1, 2);
+        doc.validate().unwrap();
+        expected[..2 * edge].fill(0.0);
+        assert!((0.12..0.13).contains(&expected[2 * edge]));
+        check_seeks(&doc, rate, &expected, &[0, 1]);
+    }
 }
 
 fn check_excluded_recording(rate: u32, frame: usize) {
