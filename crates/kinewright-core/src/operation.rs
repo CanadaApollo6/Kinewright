@@ -7576,7 +7576,7 @@ mod tests {
     /// Read off `Operation`'s own declaration — which id fields the variant
     /// carries — rather than off the accessor, so a variant that answers with
     /// the wrong kind fails here (review-2 S4).
-    const OPERATION_SUBJECTS: [(&str, &str); 83] = [
+    const OPERATION_SUBJECTS: [(&str, &str); 85] = [
         ("SetMotionTrack", "Project"),
         ("AddAsset", "Asset"),
         ("RelinkAsset", "Asset"),
@@ -7921,8 +7921,8 @@ mod tests {
             .iter()
             .map(|(variant, kind)| ((*variant).to_owned(), (*kind).to_owned()))
             .collect();
-        assert_eq!(declared.len(), 83, "`Operation` has 83 distinct variants");
-        assert_eq!(implemented.len(), 83, "the accessor covers every variant");
+        assert_eq!(declared.len(), 85, "`Operation` has 85 distinct variants");
+        assert_eq!(implemented.len(), 85, "the accessor covers every variant");
         for (variant, kind) in &declared {
             assert_eq!(
                 implemented.get(variant),
