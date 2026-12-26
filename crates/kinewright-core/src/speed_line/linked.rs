@@ -134,6 +134,9 @@ impl SpeedLine {
         let mixes_only = constant.is_none()
             && (&self.knots, &self.stretches, self.duration)
                 == (&was.knots, &was.stretches, was.duration);
+        let plain_start = primary
+            .clip
+            .has_constant_clock(self.source_rate, document.fps);
         let mut spans = vec![(primary, Some(change))];
         for id in members.iter().copied().filter(|id| *id != clip) {
             let span = Span::of(document, id)?;
@@ -181,8 +184,8 @@ impl SpeedLine {
                 // Two plain clips starting together keep their exact first
                 // frames. Drawing the line can round one up a thousandth.
                 let first = if later == 0
-                    && primary.clip.time_remap.is_none()
-                    && span.clip.time_remap.is_none()
+                    && plain_start
+                    && span.clip.has_constant_clock(line.source_rate, document.fps)
                 {
                     span.clip.source_range.start.0.saturating_mul(MILLI_FRAMES)
                 } else {
@@ -230,7 +233,9 @@ impl SpeedLine {
             Timing::Follower { .. } if !fits(member, duration) => {
                 Some(self.plain_range(member, &remap)?)
             }
-            Timing::Primary if member.time_remap.is_some() => self.moved_range(member, &remap)?,
+            Timing::Primary if !member.has_constant_clock(self.source_rate, document.fps) => {
+                self.moved_range(member, &remap)?
+            }
             _ => None,
         };
         let mut operations = Vec::new();

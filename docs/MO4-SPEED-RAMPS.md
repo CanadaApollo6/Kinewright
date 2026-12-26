@@ -21,11 +21,12 @@ with a track matte does. An older build refuses that file instead of dropping th
 curve. Keys may lie before the clip's first frame or after its last. A trim
 keeps them there, so pulling the edge out again brings the same pictures back.
 
-`source_range` of a ramped clip is the span of source frames the curve shows, with
-the frame that blending mixes into the last one. The
-core works it out after every edit, and refuses a document where it does not
-match. `speed_percent` keeps its last value and is not used while there is a
-curve.
+`source_range` spans the frames the curve shows, including a frame blended
+into the last one. At a constant speed, the last picture can fall several
+source frames before the cut. Adding a point without changing speed keeps
+that exact cut. The core checks that the line follows the stored
+`speed_percent` and the cut gives the same duration. Removing the last point
+then brings back the original clip, including its sound at 100%.
 
 A curve has at most 4,096 points, and its points have no tangents. It must stay
 inside its source over the whole clip, and may not overshoot between two points.

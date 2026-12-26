@@ -1,8 +1,8 @@
 //! MO4: edits to a clip whose speed follows a curve.
 use super::{ClipId, Document, OpError, TimeCode, find_clip, survive_clip_edit};
 use crate::{
-    AssetId, Clip, ClipContent, FrameSampling, MILLI_FRAMES, MediaKind, TimeRemap, Timeline,
-    TrackKind, time_remap::refused,
+    AssetId, Clip, ClipContent, ClipSource, FrameSampling, MILLI_FRAMES, MediaKind, Rational,
+    TimeRemap, Timeline, TrackKind, time_remap::refused,
 };
 
 /// Give a clip a speed curve, replacing its constant speed or earlier curve.
@@ -76,13 +76,13 @@ pub(super) fn rebase(clip: &mut Clip, delta_local: TimeCode) {
     }
 }
 
-/// Bring `source_range` up to date with what a clip's curve shows.
+/// Bring `source_range` up to date after an edit to the curve.
 pub(super) fn refresh_source(
     doc: &mut Document,
     track: usize,
     index: usize,
 ) -> Result<(), OpError> {
-    if let Some(range) = shown_range(doc.timeline(), &doc.tracks[track].clips[index])? {
+    if let Some(range) = clip_range(doc.timeline(), &doc.tracks[track].clips[index])? {
         doc.tracks[track].clips[index].source_range = range;
     }
     Ok(())
@@ -91,22 +91,30 @@ pub(super) fn refresh_source(
 /// Bring the ranges of every clip of `asset` up to date with a new length of
 /// it, in shots too: a curve may end one frame past the old one.
 pub(super) fn refresh_sources_of(doc: &mut Document, asset: AssetId) -> Result<(), OpError> {
-    let end = doc
-        .asset(asset)
-        .ok_or(OpError::MissingAsset(asset))?
-        .duration;
-    let shots = (doc.composites.iter_mut()).flat_map(|shot| &mut shot.tracks);
-    let clips = (doc.tracks.iter_mut().chain(shots)).flat_map(|track| &mut track.clips);
-    for clip in clips.filter(|clip| clip.asset == asset && clip.content.is_media()) {
-        if let Some(remap) = &clip.time_remap {
-            let range = remap.source_range(Some(end));
-            clip.source_range = range.map_err(|reason| refused(clip, reason))?;
+    let media = doc.asset(asset).ok_or(OpError::MissingAsset(asset))?;
+    let source = ClipSource {
+        fps: media.fps,
+        end: Some(media.duration),
+    };
+    let main = std::iter::once((doc.fps, &mut doc.tracks));
+    let shots = doc
+        .composites
+        .iter_mut()
+        .map(|shot| (shot.fps, &mut shot.tracks));
+    for (fps, tracks) in main.chain(shots) {
+        for clip in tracks.iter_mut().flat_map(|track| &mut track.clips) {
+            if clip.asset == asset
+                && clip.content.is_media()
+                && let Some(remap) = &clip.time_remap
+            {
+                clip.source_range = source_range(clip, remap, source, fps)?;
+            }
         }
     }
     Ok(())
 }
 
-fn shown_range(
+fn clip_range(
     timeline: Timeline<'_>,
     clip: &Clip,
 ) -> Result<Option<std::ops::Range<TimeCode>>, OpError> {
@@ -116,10 +124,27 @@ fn shown_range(
     let Some(source) = timeline.project.clip_source(clip)? else {
         return Err(OpError::SpeedOnNonMediaClip(clip.id));
     };
-    remap
+    source_range(clip, remap, source, timeline.fps).map(Some)
+}
+
+fn source_range(
+    clip: &Clip,
+    remap: &TimeRemap,
+    source: ClipSource,
+    fps: Rational,
+) -> Result<std::ops::Range<TimeCode>, OpError> {
+    let shown = remap
         .source_range(source.end)
-        .map(Some)
-        .map_err(|reason| refused(clip, reason))
+        .map_err(|reason| refused(clip, reason))?;
+    // Several source cuts can map to the same timeline frame. Only the
+    // original cut records which unplayed frames belong to a straight line.
+    if shown.start == clip.source_range.start
+        && shown.end < clip.source_range.end
+        && clip.has_constant_clock(source.fps, fps)
+    {
+        return Ok(clip.source_range.clone());
+    }
+    Ok(shown)
 }
 
 /// Whether a clip plays a recording, and not a still, a shot or a title.
@@ -128,13 +153,13 @@ fn is_recording(document: &Document, clip: &Clip) -> bool {
         && (document.asset(clip.asset)).is_some_and(|asset| asset.kind != MediaKind::Image)
 }
 
-/// Check a clip's curve, and that `source_range` is what it shows.
+/// Check the curve and the source range it uses.
 pub(super) fn validate(
     timeline: Timeline<'_>,
     clip: &Clip,
     kind: TrackKind,
 ) -> Result<(), OpError> {
-    let Some(shown) = shown_range(timeline, clip)? else {
+    let Some(shown) = clip_range(timeline, clip)? else {
         return Ok(());
     };
     if shown != clip.source_range {

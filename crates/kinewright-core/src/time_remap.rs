@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AutomationCurve, Clip, FrameRounding, Keyframe, KeyframeInterpolation, OpError, Rational,
-    TimeCode, TimeMappingError, map_frames_with_rounding,
+    TimeCode, TimeMappingError, map_frames_with_rounding, map_source_range_to_project,
+    speed_scaled_fps,
 };
 
 /// Source positions are stored in thousandths of a source frame.
@@ -160,6 +161,53 @@ impl ClipTimeMap<'_> {
 }
 
 impl Clip {
+    /// Whether the curve only adds points to this clip's constant speed.
+    /// Multiple source cuts can give the same duration and the same pictures.
+    pub(crate) fn has_constant_clock(&self, source: Rational, fps: Rational) -> bool {
+        let Some(remap) = &self.time_remap else {
+            return true;
+        };
+        let [first, points @ .., last] = remap.curve.keyframes.as_slice() else {
+            return false;
+        };
+        if remap.sampling != FrameSampling::Nearest
+            || points.is_empty()
+            || first.at >= TimeCode::ZERO
+            || last.at < remap.duration
+            || remap
+                .curve
+                .keyframes
+                .iter()
+                .any(|key| key.interpolation != KeyframeInterpolation::Linear)
+        {
+            return false;
+        }
+        let Ok(rate) = speed_scaled_fps(source, self.speed_percent) else {
+            return false;
+        };
+        if map_source_range_to_project(self.source_range.clone(), rate, fps) != Ok(remap.duration) {
+            return false;
+        }
+        // SpeedLine rounds its outer positions up from the source clock,
+        // then rounds each point up from the line between them.
+        let position = |at: TimeCode, rounding| {
+            at.0.checked_abs()?
+                .checked_mul(MILLI_FRAMES)
+                .and_then(|at| map_frames_with_rounding(TimeCode(at), fps, rate, rounding).ok())
+                .map(|offset| offset.0)
+        };
+        let Some(start) = self.source_range.start.0.checked_mul(MILLI_FRAMES) else {
+            return false;
+        };
+        position(first.at, FrameRounding::Floor)
+            .is_some_and(|offset| start.checked_sub(offset) == Some(first.value))
+            && position(last.at, FrameRounding::Ceil)
+                .is_some_and(|offset| start.checked_add(offset) == Some(last.value))
+            && points
+                .iter()
+                .all(|key| key.value == source_position_up(&[*first, *last], key.at.0))
+    }
+
     /// Whether the clip plays its source at its natural speed throughout. One
     /// that does not is silent, and its words and cuts do not line up with it.
     #[must_use]
