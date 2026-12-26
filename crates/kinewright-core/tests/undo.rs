@@ -1258,6 +1258,12 @@ fn growing_witness(mut case: oracle::OperationCase) -> oracle::OperationCase {
     // shortens a value. Pure removals are checked by the bound invariant.
     match &mut case.operation {
         Operation::MoveMarker { to, .. } => *to = kinewright_core::TimeCode(1_000_000),
+        Operation::SetColorContext { color_context } => {
+            *color_context = kinewright_core::ColorContext::hdr_rec2020();
+            let lane = kinewright_core::DeliveryLane::YoutubeHlg;
+            let output = kinewright_core::OutputTarget::new(lane);
+            color_context.management.outputs.insert(lane, output);
+        }
         Operation::SetAudioMaster { master } => {
             case.document.audio_mix.master = kinewright_core::AudioMaster::default();
             master.gain_tenth_db = 100;
