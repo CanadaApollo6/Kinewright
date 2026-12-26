@@ -855,3 +855,52 @@ fn a_blurred_shape_moves_smoothly_across_its_unblurred_axis() {
     let top = frames.map(|image| alpha(&image, W / 2, 5));
     assert!(top.iter().all(|a| (0.49..0.51).contains(a)), "{top:?}");
 }
+
+#[test]
+fn a_blurred_rectangle_keeps_its_sharp_sides_at_the_texture_limit() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let width = gpu.device.limits().max_texture_dimension_2d;
+    let mut r = FrameRenderer::legacy_fixture(gpu);
+    // A 62-pixel rectangle has room for the filter on both sides, even
+    // after a move. At 1% the horizontal deviation is just 0.03 pixels.
+    let right_edge = |(edge, across, x, y)| {
+        let rectangle = look(&[
+            (SHAPE_WIDTH, 6_200),
+            (SHAPE_HEIGHT, 5_000),
+            (SHAPE_OUTLINE_WIDTH, 0),
+        ]);
+        let blur = effect(
+            2,
+            "gaussian_blur",
+            &[
+                ("radius_basis_points", 600),
+                ("horizontal_percent", across),
+                ("edge_token", edge),
+            ],
+        );
+        let moved = effect(
+            3,
+            "transform",
+            &[("x_basis_points", i64::from(x)), ("y_percent", y)],
+        );
+        let card = shape(1, ShapeKind::Rectangle, rectangle, vec![blur, moved]);
+        let id = card.id;
+        let frame = document_sized((width, 100), vec![card]);
+        let image = r
+            .render_isolated(&frame, id, TimeCode(4))
+            .unwrap()
+            .unwrap()
+            .image;
+        let centre = width / 2 + width * x / 10_000;
+        [30, 31].map(|dx| alpha(&image, centre + dx, 50))
+    };
+    let edges = [(0, 0, 0, 0), (0, 0, 0, 1), (1, 0, 625, 0), (0, 1, 0, 0)].map(right_edge);
+    println!(
+        "SHAPE_BLUR width {width}, right edge still, down, right and lightly blurred {edges:?}"
+    );
+    for edge in edges {
+        assert_r27(&edge, &[1.0, 0.0], "right edge");
+    }
+}
