@@ -2,6 +2,7 @@ use super::*;
 
 #[test]
 fn count_and_dry_playback_include_the_delay_to_picture() {
+    use packet_index::tests::{Point, hooked};
     let (file, mut doc) = delayed_recording();
     let cancel = ExportCancellation::default();
     assert_eq!(decoded_audio_frames(file.path(), &cancel).unwrap(), 33_600);
@@ -17,7 +18,18 @@ fn count_and_dry_playback_include_the_delay_to_picture() {
     let repair = correction(4001..20_003);
     let expected = reference(&dry, &repair);
     set(&mut doc, 1, repair);
-    check_pcm(&delivered(&doc), &expected);
+    let opens = Arc::new(AtomicU32::new(0));
+    let counter = opens.clone();
+    let mixed = hooked(
+        move |point| {
+            if point == Point::Opened {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+        },
+        || delivered(&doc),
+    );
+    assert_eq!(opens.load(Ordering::Relaxed), 1);
+    check_pcm(&mixed, &expected);
     check_seeks(&doc, 48_000, &expected);
     check_pcm(&playback(&doc, 20, 48_000), &expected[2 * 32_032..]);
 }
@@ -136,9 +148,10 @@ fn a_late_aac_transition_does_not_replay_an_untrimmed_clip() {
             start: start - 12_000,
             samples: &dry.samples,
         },
-        start..length,
+        start - 9600..length,
     )
     .unwrap();
+    check_pcm(&playback(&doc, 755, 48_000), &dry.samples[2 * 2400..]);
     set(&mut doc, 1, repair);
     let packets = Arc::new(AtomicU32::new(0));
     let count = packets.clone();
@@ -156,8 +169,9 @@ fn a_late_aac_transition_does_not_replay_an_untrimmed_clip() {
         reads < 250,
         "{reads} packets for 1.6 seconds after the block restart"
     );
-    check_pcm(&heard, &expected);
-    check_pcm(&playback(&doc, 761, 48_000), &expected[2 * 1920..]);
+    check_pcm(&playback(&doc, 755, 48_000), &expected);
+    check_pcm(&heard, &expected[2 * 9600..]);
+    check_pcm(&playback(&doc, 761, 48_000), &expected[2 * 11_520..]);
 }
 
 #[test]
@@ -213,5 +227,43 @@ fn wide_devices_keep_the_repaired_stereo_pair_and_silent_extra_channels() {
             check_pcm(&channels[..2], pair);
             assert!(channels[2..].iter().all(|&v| v == 0.0));
         }
+    }
+}
+
+#[test]
+fn counting_and_dry_export_honor_cancellation_during_a_packet_read() {
+    use packet_index::tests::{Point, hooked};
+    let (file, doc) = recording(44_100);
+    let stop_at_packet = |cancel: ExportCancellation| {
+        move |point| {
+            if point == Point::Packet {
+                cancel.cancel();
+            }
+        }
+    };
+    let cancel = ExportCancellation::default();
+    let counted = hooked(stop_at_packet(cancel.clone()), || {
+        decoded_audio_frames(file.path(), &cancel)
+    });
+    assert_eq!(counted, Err(MediaError::Cancelled));
+
+    let settings = parity_settings(doc.fps);
+    let delivered = hooked(stop_at_packet(settings.cancellation.clone()), || {
+        crate::export::mix_audio(&doc, &settings)
+    });
+    assert_eq!(delivered, Err(MediaError::Cancelled));
+}
+
+#[test]
+fn projection_phase_repeats_even_when_the_filter_cycle_is_a_second() {
+    let (_file, mut doc) = recording(48_000);
+    set(&mut doc, 1, correction(4001..20_003));
+    for rate in [8003, 47_999, 383_999] {
+        let wet = playback(&doc, 0, rate);
+        check_tones(&wet, rate);
+        check_seeks(&doc, rate, &wet);
+        let mut split = doc.clone();
+        edit(&mut split, 1, AudioEdit::Split { at: 11_127 });
+        check_seeks(&split, rate, &wet);
     }
 }

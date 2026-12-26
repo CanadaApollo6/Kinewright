@@ -446,9 +446,10 @@ fn repair_places_delayed_audio_relative_to_picture() {
     let expected = reference(&positioned.samples, &repair);
     set(&mut doc, 1, repair);
     let mixed = delivered(&doc);
-    check_pcm(&mixed[8002..40_006], &expected[8002..40_006]);
+    // An older stored length still clips the run, including the dry tail.
+    check_pcm(&mixed, &expected[..2 * 24_000]);
     let seek = playback(&doc, 3, 48_000);
-    check_pcm(&seek[..(20_003 - 4804) * 2], &expected[4804 * 2..40_006]);
+    check_pcm(&seek, &expected[4804 * 2..2 * 24_000]);
 }
 
 #[test]
