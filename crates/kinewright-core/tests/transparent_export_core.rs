@@ -362,6 +362,7 @@ fn nothing_kept_refers_to_what_was_left_out() {
     let named = |id, name: &str| TemplateField {
         clip: ClipId(id),
         name: name.to_owned(),
+        outline: false,
     };
     apply(
         &mut document,
