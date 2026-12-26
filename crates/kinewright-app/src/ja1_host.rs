@@ -83,6 +83,7 @@ pub(super) struct HostAttachment {
     switch_state: SwitchState,
     next_operation: u64,
     pending_operation: Option<(u64, HostCommand)>,
+    pending_voice: Option<kinewright_core::MediaSourceFingerprint>,
     executable: PathBuf,
     context: std::sync::Weak<std::sync::atomic::AtomicBool>,
     recovery: Option<JoinHandle<Result<recovery::RecoveredManual, BundleError>>>,
@@ -434,6 +435,7 @@ impl HostAttachment {
             unknown_operation: unknown,
             switch_state: SwitchState::Complete,
             next_operation: if unknown { 2 } else { 1 },
+            pending_voice: None,
             pending_operation: unknown.then_some((1, HostCommand::Attach)),
             installed_switch: None,
             prepared_switch: None,
@@ -507,6 +509,7 @@ impl HostAttachment {
             shutdown_accepted: false,
             switch_state: SwitchState::Complete,
             next_operation: 1,
+            pending_voice: None,
             pending_operation: None,
             installed_switch: None,
             prepared_switch: None,
@@ -782,9 +785,21 @@ impl HostAttachment {
             }
             _ => client,
         };
-        client
-            .request_operation(command, Some(operation))
-            .map_err(host_error)
+        let voice = matches!(command, HostCommand::PrepareVoiceTake { .. });
+        match client.request_operation(command, Some(operation)) {
+            // The client rejects these before sending a request. Retrying the
+            // same bytes cannot help, and the existing permit is still valid.
+            Err(HostError::Refused(error))
+                if voice && matches!(error.code.as_str(), "voice_take" | "snapshot_capacity") =>
+            {
+                Ok(HostReply {
+                    status: self.status.clone(),
+                    error: Some(error),
+                    ..HostReply::default()
+                })
+            }
+            result => result.map_err(host_error),
+        }
     }
 
     #[allow(
@@ -847,6 +862,7 @@ impl HostAttachment {
                 &action,
                 Action::ImportMedia(_)
                     | Action::ChangeMediaInterpretation(_)
+                    | Action::ApplyVoiceTake { .. }
                     | Action::Save
                     | Action::ConfirmSuccessorSave
                     | Action::SaveAs(_)
@@ -901,6 +917,14 @@ impl HostAttachment {
             | Action::StudioNotificationSelect(_)
             | Action::StudioEditCopy(_) => {
                 return Err(BundleError::HistoryChanged);
+            }
+            Action::ApplyVoiceTake { target, wav } => {
+                let snapshot = snapshot()?;
+                self.pending_voice = Some(kinewright_core::MediaSourceFingerprint {
+                    content_sha256: Some(kinewright_media::sha256_bytes(&wav)),
+                    byte_len: Some(wav.len() as u64),
+                });
+                HostCommand::prepare_voice_take(self.manual_client.clone(), target, &wav, snapshot)
             }
             Action::ChangeMediaInterpretation(operation) => {
                 HostCommand::PrepareMediaInterpretation {
@@ -999,6 +1023,11 @@ impl HostAttachment {
         };
         // Only this exact foreground result resolves its unknown operation.
         self.unknown_operation = false;
+        if self.pending_voice.is_some() && reply.error.is_none() {
+            // Keep the exact request for Retry until the grant is verified.
+            return Ok(reply);
+        }
+        self.pending_voice = None;
         self.pending_operation = None;
         if reply.activation.is_some() {
             self.switch_envelope = None;
@@ -1027,6 +1056,67 @@ impl HostAttachment {
             }
         }
         Ok(reply)
+    }
+
+    pub(super) fn voice_take_batch(
+        &self,
+        reply: &HostReply,
+        owner: &Ja1EditingSession,
+    ) -> Result<Option<kinewright_core::Command>, BundleError> {
+        if self.unknown_operation || self.pending_voice.is_none() {
+            return if reply.owned_voice_take.is_none() {
+                Ok(None)
+            } else {
+                Err(BundleError::HistoryChanged)
+            };
+        }
+        let Some((_, HostCommand::PrepareVoiceTake { target, .. })) = &self.pending_operation
+        else {
+            return Err(BundleError::HistoryChanged);
+        };
+        let asset = reply
+            .owned_media
+            .as_ref()
+            .ok_or(BundleError::HistoryChanged)?;
+        let lease = reply
+            .manual_lease
+            .as_ref()
+            .ok_or(BundleError::HistoryChanged)?;
+        let status = &reply.status;
+        if reply.owned_voice_take.as_ref() != Some(target)
+            || reply.owned_media_edit.is_some()
+            || self.pending_voice.as_ref() != Some(&asset.source_fingerprint)
+            || lease.client != self.manual_client
+            || self
+                .cut
+                .is_none_or(|cut| cut.change().revision != target.revision)
+            || status.project_id != self.status.project_id
+            || status.project_id.as_ref() != Some(&lease.state.seed().project)
+            || status
+                .playback_scope
+                .as_ref()
+                .is_none_or(|(epoch, inputs)| {
+                    *epoch != lease.owner_epoch || inputs != &lease.inputs
+                })
+            || status.association != self.status.association
+            || status.frozen
+            || status.choice.is_some()
+            || status.unresolved
+            || status.prepared_selection
+            || reply.unsaved_inputs_refreshed
+        {
+            return Err(BundleError::HistoryChanged);
+        }
+        let document = Self::owner_document(owner)?;
+        Ok(Some(kinewright_core::Command::DoBatchIfRevision {
+            expected: target.revision,
+            operations: target.operations(&document, asset)?,
+        }))
+    }
+
+    pub(super) fn complete_voice_take(&mut self) {
+        self.pending_operation = None;
+        self.pending_voice = None;
     }
 
     pub fn pending_count(&self) -> usize {
