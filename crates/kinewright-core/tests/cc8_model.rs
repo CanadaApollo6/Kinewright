@@ -525,6 +525,118 @@ fn open_skin_incident_tracks_whether_disable_can_unblock_hdr() {
 }
 
 #[test]
+fn skin_batch_recovery_disables_the_next_existing_qualifier_after_rollback() {
+    for owner in [MAIN_TIMELINE, CompositeId(7)] {
+        let (mut doc, clip, first) = skin_preset();
+        let mut second = doc.tracks[0].clips[0].effects[0].clone();
+        second.id = EffectId(88);
+        let next = second.id;
+        Operation::AddEffect {
+            clip,
+            effect: second,
+        }
+        .apply(&mut doc)
+        .unwrap();
+        if owner != MAIN_TIMELINE {
+            for composite in [owner, CompositeId(8)] {
+                Operation::MakeComposite {
+                    composite,
+                    name: format!("Shot {composite}"),
+                    clips: vec![doc.tracks[0].clips[0].id],
+                }
+                .apply(&mut doc)
+                .unwrap();
+            }
+        }
+        let disable = |effect| {
+            Operation::SetEffectParam {
+                clip,
+                effect,
+                name: "matte_qualifier_enabled".into(),
+                value: ParamValue::Integer(0),
+            }
+            .inside(owner)
+        };
+        let hdr = Operation::SetColorContext {
+            color_context: ColorContext::hdr_rec2020(),
+        };
+        let mut history =
+            History::new(doc.clone(), RetentionPolicy::NeverFold, RoleBounds::TASK).unwrap();
+        let plan = vec![disable(first), hdr.clone()];
+        let error = apply_batch(&mut doc, &plan).unwrap_err();
+        assert_eq!(
+            history.execute(Command::DoBatch(plan)),
+            Err(undo::Error::Batch(error.clone()))
+        );
+        assert_eq!(history.document().as_ref(), &doc);
+        let event = IncidentObservation::from_batch_error(
+            &error,
+            IncidentSubject::Project,
+            TimelineRevision(0),
+        );
+        assert!(matches!(event.evidence,
+            IncidentEvidence::ColorManagement { op_number: Some(2), effect: Some(id), .. } if id == next));
+        let actions = policy_recovery(event.code, event.subject, &event.evidence);
+        let RecoveryKind::Operation(recovery) = &actions[0].kind else {
+            panic!("expected a disable for {next} in {owner}, got {actions:?}");
+        };
+        assert_eq!(recovery, &disable(next));
+        history
+            .execute(Command::DoBatch(vec![
+                recovery.clone(),
+                disable(first),
+                hdr,
+            ]))
+            .unwrap();
+        assert_eq!(
+            history.document().color_context,
+            ColorContext::hdr_rec2020()
+        );
+        history.execute(Command::Undo).unwrap();
+        assert_eq!(history.document().as_ref(), &doc);
+    }
+}
+
+#[test]
+fn skin_batch_recovery_rejects_a_changed_or_recreated_target() {
+    let (mut doc, clip, effect) = skin_preset();
+    let original = doc.tracks[0].clips[0].effects[0].clone();
+    let hdr = Operation::SetColorContext {
+        color_context: ColorContext::hdr_rec2020(),
+    };
+    let mut keyed = doc.clone();
+    key_qualifier(clip, effect).apply(&mut keyed).unwrap();
+    let clear = Operation::ClearEffectKeyframes {
+        clip,
+        effect,
+        name: "matte_qualifier_enabled".into(),
+    };
+    let replace = vec![
+        Operation::RemoveEffect { clip, effect },
+        Operation::AddEffect {
+            clip,
+            effect: original,
+        },
+        hdr.clone(),
+    ];
+    for (target, plan) in [(&mut keyed, vec![clear, hdr]), (&mut doc, replace)] {
+        let error = apply_batch(target, &plan).unwrap_err();
+        let event = IncidentObservation::from_batch_error(
+            &error,
+            IncidentSubject::Project,
+            TimelineRevision(0),
+        );
+        assert_eq!(event.code, IncidentCode::ColorNodeDomainUnsupported);
+        assert!(
+            matches!(event.evidence, IncidentEvidence::ColorManagement { op_number: Some(n), .. } if n == plan.len())
+        );
+        let actions = policy_recovery(event.code, event.subject, &event.evidence);
+        assert_eq!(actions.len(), 1, "{actions:?}");
+        assert!(matches!(actions[0].kind, RecoveryKind::Explain(_)));
+    }
+}
+
+#[test]
 fn open_skin_incident_never_targets_an_effect_lost_to_rollback() {
     let (mut doc, clip, effect) = skin_preset();
     let add = Operation::AddEffect {
