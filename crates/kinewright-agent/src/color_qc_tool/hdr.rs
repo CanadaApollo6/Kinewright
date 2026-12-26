@@ -315,3 +315,24 @@ mod tests {
         );
     }
 }
+
+#[test]
+fn abandoning_qc_interrupts_the_matching_programme_lookup() {
+    let request = kinewright_core::AgentCancel::default();
+    let settings = request.scope(|| {
+        delivery_settings(
+            &Document::default(),
+            DeliveryLane::YoutubeHlg,
+            DeliveryEncodeDepth::Ten,
+        )
+    });
+    let unrelated = delivery_settings(
+        &Document::default(),
+        DeliveryLane::SdrFromHdr,
+        DeliveryEncodeDepth::Ten,
+    );
+    assert!(!settings.cancellation.is_cancelled());
+    request.cancel();
+    assert!(settings.cancellation.is_cancelled());
+    assert!(!unrelated.cancellation.is_cancelled());
+}

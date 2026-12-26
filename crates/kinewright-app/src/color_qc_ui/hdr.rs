@@ -119,7 +119,7 @@ pub(super) fn measure(
         return Err(MediaError::Cancelled.into());
     }
     let report = estimate(document, key, &proof, matte)?;
-    let programme = programme(analysis, document, key)?;
+    let programme = programme(analysis, document, key, cancelled)?;
     if cancelled.load(Ordering::Acquire) {
         return Err(MediaError::Cancelled.into());
     }
@@ -132,11 +132,11 @@ pub(super) fn measure(
     }))
 }
 
-fn programme(
-    analysis: &dyn Analysis,
-    document: &Arc<Document>,
+pub(super) fn programme_settings(
+    document: &Document,
     key: ColorQcKey,
-) -> Result<Option<kinewright_core::ProgrammeLight>, MediaError> {
+    _cancelled: &AtomicBool,
+) -> kinewright_core::ExportSettings {
     use kinewright_core::{ColorDescription, DeliveryProfile, ExportCancellation};
     let mut settings = DeliveryProfile::SourceMaster.export_settings(
         document,
@@ -146,6 +146,16 @@ fn programme(
     if key.lane == Some(DeliveryLane::YoutubeHlg) {
         settings.delivery_color = ColorDescription::youtube_hlg();
     }
+    settings
+}
+
+fn programme(
+    analysis: &dyn Analysis,
+    document: &Arc<Document>,
+    key: ColorQcKey,
+    cancelled: &AtomicBool,
+) -> Result<Option<kinewright_core::ProgrammeLight>, MediaError> {
+    let settings = programme_settings(document, key, cancelled);
     match analysis.programme_light_for_document(Arc::clone(document), &settings) {
         Err(MediaError::Backend(_) | MediaError::OwnedExportInputUnavailable { .. }) => Ok(None),
         other => other,

@@ -141,7 +141,7 @@ fn a_matching_hlg_review_does_not_admit_studio_colour_qc() {
     settings.delivery_color = ColorDescription::youtube_hlg();
     assert_ne!(
         settings,
-        kinewright_core::output_review_default_settings(&document, ExportCancellation::default())
+        kinewright_core::output_review_default_settings(&document, settings.cancellation.clone())
     );
     let queued = s5_review_call(
         &editor,

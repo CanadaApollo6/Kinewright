@@ -895,3 +895,36 @@ fn hdr_qc_displays_only_a_complete_matching_programme_after_export() {
     );
     in1_shutdown(&mut app);
 }
+
+#[test]
+fn switching_delivery_retires_the_inflight_source_fingerprint() {
+    let mut state = ColorQcState::default();
+    let (started, ack) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let key = ColorQcKey {
+        session_id: 1,
+        revision: 0,
+        frame: TimeCode(1),
+        roi: None,
+        matte: None,
+        per_node: false,
+        depth: DeliveryEncodeDepth::Ten,
+        lane: Some(DeliveryLane::YoutubeHlg),
+    };
+    state.enqueue(key, move |cancelled| {
+        let settings = hdr::programme_settings(&white(), key, cancelled);
+        started.send(settings.cancellation).unwrap();
+        let _ = gate.recv_timeout(Duration::from_secs(5));
+        Err(MediaError::Cancelled.into())
+    });
+    let lookup = ack.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(!lookup.is_cancelled());
+    let replacement = ColorQcKey {
+        lane: Some(DeliveryLane::SdrFromHdr),
+        ..key
+    };
+    state.enqueue(replacement, |_| Err(MediaError::NotImplemented.into()));
+    let stopped_before_worker_returned = lookup.is_cancelled();
+    release.send(()).unwrap();
+    assert!(stopped_before_worker_returned);
+}
