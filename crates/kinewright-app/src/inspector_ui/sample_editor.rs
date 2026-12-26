@@ -116,6 +116,21 @@ impl<T: Send + 'static> Job<T> {
         Ok(Self { cancel, reply })
     }
 
+    fn verify(
+        app: &mut KinewrightApp,
+        ctx: &egui::Context,
+        asset: &MediaAsset,
+        value: T,
+    ) -> Result<Self, String> {
+        let asset = asset.clone();
+        Self::start(app, ctx, move |media, cancel| {
+            media
+                .verify_sample_source(&asset, cancel)
+                .map_err(|e| e.to_string())?;
+            Ok(value)
+        })
+    }
+
     fn poll(&self, app: &mut KinewrightApp, asset: &MediaAsset) -> Option<Result<T, String>> {
         let result = match self.reply.try_recv() {
             Ok(result) => result,
@@ -418,13 +433,7 @@ impl KinewrightApp {
         action: Action,
     ) {
         view.error = None;
-        let asset = asset.clone();
-        match Job::start(self, ctx, move |media, cancel| {
-            media
-                .verify_sample_source(&asset, cancel)
-                .map_err(|e| e.to_string())?;
-            Ok(action)
-        }) {
+        match Job::verify(self, ctx, asset, action) {
             Ok(job) => {
                 view.dispatch = Dispatch::Checking {
                     job,
@@ -557,6 +566,13 @@ impl KinewrightApp {
         };
         let looping = self.edit_loop.is_some();
         let unavailable = reason.is_some() || looping;
+        let spectrum_access = if unavailable {
+            spectrum::Access::Unavailable
+        } else if refreshing {
+            spectrum::Access::Checking
+        } else {
+            spectrum::Access::Available
+        };
         let blocked = unavailable || refreshing || !matches!(view.dispatch, Dispatch::Idle);
         let action = ui
             .push_id(("sample", view.target, view.revision), |ui| {
@@ -599,7 +615,7 @@ impl KinewrightApp {
                                     asset,
                                     audio,
                                     panel,
-                                    refreshing || unavailable,
+                                    spectrum_access,
                                 );
                                 let shape = panel.shape(ui, audio);
                                 cut.or(repair).or(shape)

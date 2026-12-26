@@ -573,3 +573,57 @@ fn replacement_does_not_follow_a_toggle_into_undo_redo_or_another_selection() {
     ui.click("Spectral repair");
     assert_field(&mut ui, "spectral_db", "30.0");
 }
+
+#[test]
+fn queued_spectrum_waits_for_local_revalidation_and_still_needs_authority() {
+    for replace in [true, false] {
+        let mut ui = Inspector::new(whistle);
+        let asset = ui.doc().media_pool[0].clone();
+        ui.start_click("Spectral repair");
+        drop(std::mem::take(&mut ui.app.media_workers));
+        if replace {
+            ui.replace_wav(57_023);
+        }
+        ui.app.force_source_edit_media_revalidation(&asset).unwrap();
+        assert!(!plot_visible(&mut ui));
+        drop(std::mem::take(&mut ui.app.media_workers));
+        ui.settle();
+        if replace {
+            ui.assert_changed();
+        } else {
+            ui.app.focused().source_admission.revoke_legacy_media();
+        }
+        assert!(!plot_visible(&mut ui));
+        assert!(!texts(&ui.frame(vec![])).iter().any(|(s, _)| s == "Apply"));
+    }
+}
+
+#[test]
+fn queued_studio_spectrum_rechecks_the_admitted_object_after_refresh() {
+    use std::io::Write as _;
+
+    let mut fixtures = crate::studio::tests::fixtures();
+    let mut ui = studio_inspector(&mut fixtures);
+    ui.convert();
+    let asset = ui.doc().media_pool[0].clone();
+    ui.start_click("Spectral repair");
+    drop(std::mem::take(&mut ui.app.media_workers));
+    ui.app.force_source_edit_media_revalidation(&asset).unwrap();
+    assert!(!plot_visible(&mut ui));
+    let object = fixtures
+        .root
+        .path("c2-red.kinewright-assets/studio/objects")
+        .join(asset.source_fingerprint.content_sha256.as_deref().unwrap());
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(object)
+        .unwrap()
+        .write_all(&[0])
+        .unwrap();
+    drop(std::mem::take(&mut ui.app.media_workers));
+    ui.settle();
+    assert!(!plot_visible(&mut ui));
+    let rows = texts(&ui.finish_worker());
+    assert!(rows.iter().any(|(s, _)| s == "Retry spectrum"), "{rows:?}");
+    assert!(!plot_visible(&mut ui));
+}

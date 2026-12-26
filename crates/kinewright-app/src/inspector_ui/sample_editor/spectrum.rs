@@ -32,11 +32,32 @@ struct Editor {
     fields: Fields,
 }
 
+pub(super) enum Access {
+    Available,
+    Checking,
+    Unavailable,
+}
+
 enum Analysis {
     Idle,
-    Reading(Job<Spectrogram>),
+    Reading {
+        job: Job<Spectrogram>,
+        recheck_studio: bool,
+    },
     Ready(SpectralPlot),
     Failed(String),
+}
+
+impl Analysis {
+    fn reading(job: Result<Job<Spectrogram>, String>) -> Self {
+        match job {
+            Ok(job) => Self::Reading {
+                job,
+                recheck_studio: false,
+            },
+            Err(error) => Self::Failed(error),
+        }
+    }
 }
 
 fn read(
@@ -123,7 +144,7 @@ impl Section {
         asset: &MediaAsset,
         audio: &SampleAudio,
         panel: &mut Panel,
-        unavailable: bool,
+        access: Access,
     ) -> Option<Result<Action, &'static str>> {
         let mut action = None;
         ui.horizontal_wrapped(|ui| {
@@ -143,7 +164,14 @@ impl Section {
         });
         if !self.open {
             self.editor = None;
-        } else if unavailable {
+        } else if matches!(access, Access::Checking)
+            && let Some(editor) = &mut self.editor
+            && let Analysis::Reading { recheck_studio, .. } = &mut editor.analysis
+        {
+            // Local availability rehashes the file. Studio only checks the
+            // document, so verify the pinned recording again before display.
+            *recheck_studio = app.focused().studio.manual_inputs.is_some();
+        } else if !matches!(access, Access::Available) {
             self.discard_read();
         } else {
             let cursor = panel.source_position(audio);
@@ -212,23 +240,29 @@ impl Editor {
         audio: &SampleAudio,
     ) {
         if !ui.is_enabled() {
-            if matches!(self.analysis, Analysis::Reading(_)) {
+            if matches!(self.analysis, Analysis::Reading { .. }) {
                 self.analysis = Analysis::Idle;
             }
         } else if matches!(self.analysis, Analysis::Idle) {
             let asset = asset.clone();
             let frames = self.visible.clone();
             let decoded = audio.decoded_frames;
-            self.analysis = Job::start(app, ui.ctx(), move |media, cancel| {
+            self.analysis = Analysis::reading(Job::start(app, ui.ctx(), move |media, cancel| {
                 read(media, &asset, frames, decoded, cancel)
-            })
-            .map_or_else(Analysis::Failed, Analysis::Reading);
-        } else if let Analysis::Reading(job) = &self.analysis
+            }));
+        } else if let Analysis::Reading {
+            job,
+            recheck_studio,
+        } = &self.analysis
             && let Some(result) = job.poll(app, asset)
         {
-            self.analysis = result
-                .map(SpectralPlot::new)
-                .map_or_else(Analysis::Failed, Analysis::Ready);
+            self.analysis = match result {
+                Ok(graph) if *recheck_studio => {
+                    Analysis::reading(Job::verify(app, ui.ctx(), asset, graph))
+                }
+                Ok(graph) => Analysis::Ready(SpectralPlot::new(graph)),
+                Err(error) => Analysis::Failed(error),
+            };
         }
         match &mut self.analysis {
             Analysis::Ready(plot) => {
@@ -255,7 +289,7 @@ impl Editor {
                     ui.ctx().request_repaint();
                 }
             }
-            Analysis::Idle | Analysis::Reading(_) => {
+            Analysis::Idle | Analysis::Reading { .. } => {
                 let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), HEIGHT));
                 egui::Spinner::new().paint_at(
                     ui,
