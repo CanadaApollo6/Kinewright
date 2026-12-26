@@ -693,16 +693,7 @@ fn a_screen_key_retains_the_light_of_a_shot_as_it_dips() {
             .any(|p| p[0] > 0.02 && p[3] == 0.0)
     );
     for mix in [0.0, 0.001, 0.5, 1.0] {
-        let key = effect(
-            4,
-            "chroma_key",
-            &[
-                ("method_token", 1),
-                ("key_red", 0),
-                ("key_green", 255),
-                ("key_blue", 0),
-            ],
-        );
+        let key = green_screen();
         let keyed = draw(shot(vec![key.clone()]).moving(dip(mix, 1.0)));
         for (i, (base, pixel)) in plain
             .pixels
@@ -764,4 +755,157 @@ fn a_screen_key_retains_the_light_of_a_shot_as_it_dips() {
             }
         }
     }
+}
+
+fn green_screen() -> kinewright_core::Effect {
+    effect(
+        4,
+        "chroma_key",
+        &[
+            ("method_token", 1),
+            ("key_red", 0),
+            ("key_green", 255),
+            ("key_blue", 0),
+        ],
+    )
+}
+
+fn signed_halo() -> Layer {
+    let size = (64, 36);
+    let subject = sized(size, |[x, _]| {
+        if x < 32 {
+            [0.8, 0.0, 0.0, 1.0]
+        } else {
+            [0.0; 4]
+        }
+    });
+    let grade = effect(
+        7,
+        "color_wheels",
+        &[
+            ("gain_master_thousandths", 0),
+            ("lift_master_basis_points", -2000),
+        ],
+    );
+    Layer::shot(
+        vec![Layer::picture(&subject, vec![far_glow()])],
+        vec![grade],
+    )
+}
+
+#[test]
+fn keyed_shot_keeps_signed_light_on_normal() {
+    let Some(compositor) = compositor() else {
+        return;
+    };
+    let size = (64, 36);
+    let shot = |effects: Vec<kinewright_core::Effect>| {
+        let mut layer = signed_halo();
+        layer.effects.extend(effects);
+        layer
+    };
+    let over_white = |effects| {
+        drawn(
+            &compositor,
+            size,
+            &[Layer::picture(&flat(size, [1.0; 3]), vec![]), shot(effects)],
+        )
+    };
+    let graded = over_white(vec![]);
+    let keyed = over_white(vec![green_screen()]);
+    let staged = over_white(vec![
+        green_screen(),
+        shadow(&[("distance_basis_points", 0), ("softness_basis_points", 0)]),
+    ]);
+    let at = 4 * (18 * 64 + 32);
+    assert!(graded.pixels[at] < 0.999);
+    assert!(
+        (keyed.pixels[at] - graded.pixels[at]).abs() < ONE_STEP,
+        "signed light {} instead of {}",
+        keyed.pixels[at],
+        graded.pixels[at]
+    );
+    assert!(
+        (staged.pixels[at] - graded.pixels[at]).abs() < ONE_STEP,
+        "signed light through a shadow {} instead of {}",
+        staged.pixels[at],
+        graded.pixels[at]
+    );
+}
+
+#[test]
+fn keyed_shot_measures_the_brightened_colour_on_both_sides_of_coverage() {
+    let Some(compositor) = compositor() else {
+        return;
+    };
+    let size = (64, 36);
+    let red = sized(size, |[x, _]| {
+        [if x < 32 { 0.5 } else { 0.501 }, 0.0, 0.0, 0.5]
+    });
+    let shot = Layer::shot(
+        vec![Layer::picture(
+            &red,
+            vec![glow(&[("threshold_percent", 100)])],
+        )],
+        vec![
+            effect(7, "primary_correction", &[("exposure_milli_stops", 1_000)]),
+            green_screen(),
+        ],
+    )
+    .blend(BlendMode::Multiply);
+    let result = drawn(
+        &compositor,
+        size,
+        &[Layer::picture(&flat(size, [1.0; 3]), vec![]), shot],
+    );
+    let at = 4 * (18 * 64 + 31);
+    for pixel in result.pixels[at..at + 8].as_chunks::<4>().0 {
+        assert!(
+            (pixel[0] - 1.0).abs() < TOLERANCE
+                && pixel[1].abs() < TOLERANCE
+                && pixel[2].abs() < TOLERANCE
+                && (pixel[3] - 1.0).abs() < TOLERANCE,
+            "bright red over white: {pixel:?}"
+        );
+    }
+}
+
+#[test]
+fn keyed_shot_can_brighten_negative_light_from_a_nested_grade() {
+    let Some(compositor) = compositor() else {
+        return;
+    };
+    let size = (64, 36);
+    let pixel = |staged| {
+        let mut effects = vec![
+            effect(
+                11,
+                "primary_correction",
+                &[
+                    ("contrast_percent", -100),
+                    ("contrast_pivot_basis_points", 10_000),
+                ],
+            ),
+            green_screen(),
+        ];
+        if staged {
+            effects.push(shadow(&[
+                ("distance_basis_points", 0),
+                ("softness_basis_points", 0),
+            ]));
+        }
+        let shot = Layer::shot(vec![signed_halo()], effects).blend(BlendMode::Add);
+        let result = drawn(
+            &compositor,
+            size,
+            &[Layer::picture(&flat(size, [0.0; 3]), vec![]), shot],
+        );
+        result.pixels[4 * (18 * 64 + 32)]
+    };
+    let direct = pixel(false);
+    let staged = pixel(true);
+    assert!(
+        staged > 0.01 && (direct - staged).abs() < ONE_STEP,
+        "direct {direct}, through shadow {staged}"
+    );
 }

@@ -5012,6 +5012,8 @@ mod tracking_tests {
         assert_eq!(matte_track_box_percent(2_500, 0.5), 25);
         assert_eq!(matte_track_box_percent(1_300, 1.0), 26);
         assert_eq!(matte_track_box_percent(1_800, 0.5), 18);
+        assert_eq!(matte_track_box_percent(250, 1.4 * 1.5), 11);
+        assert_eq!(matte_track_box_percent(250, 2.099_999), 10);
     }
 
     /// CC5 §5.2's normative conversion, pinned against the *compositor*, not
@@ -10575,6 +10577,13 @@ mod tests {
             ..half_scale_transform()
         };
         let frames = [TimeCode(0), TimeCode(40)];
+        let stack: Vec<_> = (0..6)
+            .flat_map(|pair| [scaled(2 * pair + 1, 35, 55), scaled(2 * pair + 2, 253, 161)])
+            .collect();
+        let same = resolve_static_layer_transform(&stack, &frames).unwrap_or_else(|error| {
+            panic!("both axes scale by 0.8855 per pair: {}", error.observed)
+        });
+        assert!((same.scale - 0.8855_f64.powi(6)).abs() < 1.0e-12);
         let effects = [scaled(1, 140, 210), scaled(2, 150, 100)];
         let actual = resolve_static_layer_transform(&effects, &frames)
             .unwrap_or_else(|error| panic!("both axes scale to 210 percent: {}", error.observed));
@@ -10595,6 +10604,39 @@ mod tests {
             panic!("the sampled scale stays at 210 percent: {}", error.observed)
         });
         assert!((actual.scale - 2.1).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn static_layer_transform_rejects_unequal_axes_after_compensating_zoom() {
+        let mut effects: Vec<_> = (1..=12)
+            .map(|id| Effect {
+                id: EffectId(id),
+                parameters: BTreeMap::from([
+                    ("scale_percent".to_owned(), ParamValue::Integer(400)),
+                    (
+                        "scale_fine_hundredths".to_owned(),
+                        ParamValue::Integer(40_000),
+                    ),
+                    ("scale_x_percent".to_owned(), ParamValue::Integer(6)),
+                    (
+                        "scale_y_percent".to_owned(),
+                        ParamValue::Integer(if id == 12 { 10 } else { 6 }),
+                    ),
+                ]),
+                ..half_scale_transform()
+            })
+            .collect();
+        let error = resolve_static_layer_transform(&effects, &[TimeCode(0)])
+            .expect_err("the last vertical zoom differs");
+        assert_eq!(error.field, "scale_x_percent");
+        effects
+            .last_mut()
+            .unwrap()
+            .parameters
+            .insert("scale_y_percent".to_owned(), ParamValue::Integer(6));
+        let same = resolve_static_layer_transform(&effects, &[TimeCode(0)])
+            .unwrap_or_else(|error| panic!("matching zooms: {}", error.observed));
+        assert!((same.scale - 0.96_f64.powi(12)).abs() < 1.0e-12);
     }
 
     #[test]
