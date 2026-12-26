@@ -1056,6 +1056,16 @@ impl KinewrightMcp {
         document: &Document,
         operations: Vec<Operation>,
     ) -> Result<PreparedEditPlan, String> {
+        self.prepare_edit_plan(revision, document, operations)
+            .map_err(|error| error.to_string())
+    }
+
+    pub(super) fn prepare_edit_plan(
+        &self,
+        revision: TimelineRevision,
+        document: &Document,
+        operations: Vec<Operation>,
+    ) -> Result<PreparedEditPlan, crate::runtime::PreparePlanError> {
         if let Some(endpoint) = &self.task_endpoint {
             endpoint
                 .validate_batch(document, &operations)
@@ -1092,7 +1102,6 @@ impl KinewrightMcp {
             .lock()
             .map_err(|_| "prepared plan store stopped".to_owned())?
             .prepare_operations(revision, revision, document, operations)
-            .map_err(|error| error.to_string())
     }
 
     pub(super) fn ready_dialogue_analysis(

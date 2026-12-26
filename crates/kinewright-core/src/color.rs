@@ -755,6 +755,21 @@ pub struct ColorContext {
 
 impl<'de> Deserialize<'de> for ColorContext {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let context = Self::deserialize_for_edit(deserializer)?;
+        context.validate_management().map_err(D::Error::custom)?;
+        Ok(context)
+    }
+}
+
+impl ColorContext {
+    /// Decode a proposed edit. Core validates the candidate against the
+    /// document and returns a typed operation error to the caller.
+    ///
+    /// # Errors
+    /// Rejects malformed wire data. Use ordinary deserialization for saved data.
+    pub fn deserialize_for_edit<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct ColorContextWire {
@@ -766,15 +781,13 @@ impl<'de> Deserialize<'de> for ColorContext {
             management: crate::ColorManagement,
         }
         let wire = ColorContextWire::deserialize(deserializer)?;
-        let context = Self {
+        Ok(Self {
             pipeline_state: wire.pipeline_state,
             working: wire.working,
             monitoring: wire.monitoring,
             delivery: wire.delivery,
             management: wire.management,
-        };
-        context.validate_management().map_err(D::Error::custom)?;
-        Ok(context)
+        })
     }
 }
 

@@ -1413,46 +1413,7 @@ impl<'de> Deserialize<'de> for PlanOperation {
     }
 }
 
-pub(super) fn decode_plan_operation_value(value: serde_json::Value) -> Result<Operation, String> {
-    let value = crate::runtime::normalize_shot_edit(value)?;
-    if let Ok(operation) = serde_json::from_value::<Operation>(value.clone()) {
-        return Ok(operation);
-    }
-    let serde_json::Value::Object(mut object) = value else {
-        return Err("operation must be an object".to_owned());
-    };
-    if let Some(op) = object.remove("op") {
-        let op = op
-            .as_str()
-            .ok_or_else(|| "operation op must be a snake_case string".to_owned())?;
-        let variant = snake_to_pascal(op);
-        let tagged = serde_json::Value::Object(serde_json::Map::from_iter([(
-            variant,
-            serde_json::Value::Object(object),
-        )]));
-        return serde_json::from_value(tagged).map_err(|error| error.to_string());
-    }
-    if object.len() == 1 {
-        let (name, payload) = object.into_iter().next().expect("length checked");
-        let variant = snake_to_pascal(&name);
-        let tagged = serde_json::Value::Object(serde_json::Map::from_iter([(variant, payload)]));
-        return serde_json::from_value(tagged).map_err(|error| error.to_string());
-    }
-    Err("operation must use the generated enum envelope or include an op field".to_owned())
-}
-
-pub(super) fn snake_to_pascal(value: &str) -> String {
-    value
-        .split('_')
-        .filter(|part| !part.is_empty())
-        .map(|part| {
-            let mut characters = part.chars();
-            characters.next().map_or_else(String::new, |first| {
-                first.to_uppercase().chain(characters).collect()
-            })
-        })
-        .collect()
-}
+pub(super) use crate::runtime::decode_plan_operation_object as decode_plan_operation_value;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(super) struct TranscriptRangeArgs {

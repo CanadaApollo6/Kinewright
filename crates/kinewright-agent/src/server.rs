@@ -2049,20 +2049,15 @@ impl KinewrightMcp {
             "prepare_edit_plan" => {
                 let args: PrepareEditPlanArgs = decode_args("prepare_edit_plan", arguments)?;
                 let (actual_revision, document) = self.snapshot()?;
-                let plan: Result<PreparedEditPlan, String> = if args.expected_revision
-                    == actual_revision
-                {
-                    match decode_plan_operations(args.operations) {
-                        Ok(operations) => {
-                            self.prepare_operations(args.expected_revision, &document, operations)
-                        }
-                        Err(error) => Err(error.to_string()),
-                    }
+                let plan = if args.expected_revision == actual_revision {
+                    decode_plan_operations(args.operations).and_then(|operations| {
+                        self.prepare_edit_plan(args.expected_revision, &document, operations)
+                    })
                 } else {
-                    Err(format!(
-                        "timeline revision conflict: expected {}, actual {}",
-                        args.expected_revision, actual_revision
-                    ))
+                    Err(crate::runtime::PreparePlanError::RevisionConflict {
+                        expected: args.expected_revision,
+                        actual: actual_revision,
+                    })
                 };
                 Ok(match plan {
                     Ok(plan) => success_structured(
@@ -2075,7 +2070,12 @@ impl KinewrightMcp {
                             "preview": plan.preview,
                         }),
                     ),
-                    Err(error) => error_text(error),
+                    Err(error) => match &error {
+                        crate::runtime::PreparePlanError::InvalidPlan(batch) => {
+                            batch_refusal(batch, actual_revision, error.to_string())
+                        }
+                        _ => error_text(error.to_string()),
+                    },
                 })
             }
             "commit_edit_plan" => {
@@ -3208,10 +3208,19 @@ impl KinewrightMcp {
                     revision,
                 ))
             }
-            Ok(Event::OpRejected { error, .. }) => error_text(match hint {
-                Some(hint) => format!("{error}. {hint}"),
-                None => error.to_string(),
-            }),
+            Ok(Event::OpRejected { error, .. }) => {
+                let observation = kinewright_core::IncidentObservation::from_op_error(
+                    &error,
+                    kinewright_core::IncidentSubject::Project,
+                    expected_revision,
+                );
+                color_edit_refusal(&observation).unwrap_or_else(|| {
+                    error_text(match hint {
+                        Some(hint) => format!("{error}. {hint}"),
+                        None => error.to_string(),
+                    })
+                })
+            }
             Ok(Event::BatchRejected { error, .. }) => error_text(error.to_string()),
             Ok(Event::RevisionConflict {
                 expected, actual, ..
@@ -3378,9 +3387,11 @@ impl KinewrightMcp {
                     serde_json::json!({"revision":revision,"affected_scope":committed_scope(&before,&doc,operations)}),
                 )
             }
-            Event::BatchRejected { error, .. } => {
-                error_text(render_plan_outcomes(operations, Some(&error), None))
-            }
+            Event::BatchRejected { error, .. } => batch_refusal(
+                &error,
+                expected_revision,
+                render_plan_outcomes(operations, Some(&error), None),
+            ),
             Event::RevisionConflict {
                 expected, actual, ..
             } => revision_conflict_text(expected, actual),
@@ -4841,6 +4852,45 @@ fn error_structured(text: impl Into<String>, value: serde_json::Value) -> CallTo
     let mut result = error_text(text);
     result.structured_content = Some(value);
     result
+}
+
+fn batch_refusal(
+    error: &kinewright_core::BatchError,
+    revision: TimelineRevision,
+    text: String,
+) -> CallToolResult {
+    let observation = kinewright_core::IncidentObservation::from_batch_error(
+        error,
+        kinewright_core::IncidentSubject::Project,
+        revision,
+    );
+    color_edit_refusal(&observation).unwrap_or_else(|| error_text(text))
+}
+
+fn color_edit_refusal(event: &kinewright_core::IncidentObservation) -> Option<CallToolResult> {
+    let kinewright_core::IncidentEvidence::ColorManagement {
+        field,
+        observed,
+        allowed,
+        op_number,
+        asset,
+        clip,
+        effect,
+        ..
+    } = &event.evidence
+    else {
+        return None;
+    };
+    let recoveries = kinewright_core::policy_recovery(event.code, event.subject, &event.evidence);
+    let recovery = kinewright_core::explain_body(event.code);
+    Some(error_structured(
+        format!("{}: {}. {recovery}", event.code.code(), event.observed),
+        serde_json::json!({
+            "code": event.code.code(), "field": field, "observed": observed, "allowed": allowed,
+            "op_number": op_number, "asset": asset, "clip": clip, "effect": effect,
+            "recovery_action": recovery, "recoveries": recoveries,
+        }),
+    ))
 }
 
 /// Turn one export-queue refusal into the structured result the agent reads.

@@ -256,7 +256,7 @@ pub fn decode_operation(
             error,
         }
     })?;
-    serde_json::from_value(tagged)
+    crate::runtime::decode_edit(tagged)
         .map(|operation| RevisionedOperation {
             expected_revision,
             operation,

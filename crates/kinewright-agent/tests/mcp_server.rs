@@ -148,6 +148,19 @@ async fn cc8_invalid_colour_plan_returns_typed_recovery_over_mcp() {
     let mut saved = json!(original);
     saved["color_context"] = invalid.clone();
     assert!(serde_json::from_value::<Document>(saved).is_err());
+    let tagged = json!({"SetColorContext":{"color_context":invalid}});
+    assert!(serde_json::from_value::<Operation>(tagged.clone()).is_err());
+    let mut malformed = tagged.clone();
+    malformed["SetColorContext"]["color_context"]["extra"] = json!(true);
+    let malformed = prepare_plan(&client, 0, json!([malformed])).await;
+    assert_eq!(malformed.is_error, Some(true));
+    assert!(
+        malformed.content[0]
+            .as_text()
+            .unwrap()
+            .text
+            .contains("unknown field")
+    );
     let rejected = prepare_plan(
         &client,
         0,
@@ -165,7 +178,7 @@ async fn cc8_invalid_colour_plan_returns_typed_recovery_over_mcp() {
     assert_eq!(body["allowed"], "400..=10000");
     assert_eq!(body["op_number"], 1);
     assert!(body.get("plan_id").is_none());
-    let tagged = json!([{"SetColorContext":{"color_context":invalid}}]);
+    let tagged = json!([tagged]);
     let stale = prepare_plan(&client, 1, tagged.clone()).await;
     assert!(
         stale.content[0]
