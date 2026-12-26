@@ -2602,6 +2602,8 @@ struct AudioBusRuntime {
     /// AU2 §3.6: the alignment pad that brings this chain's own node delays up
     /// to the bus stage's latency, so every bus leaves the stage aligned.
     pad: DelayLine,
+    /// Interleaved range still to exclude from this bus before the master sum.
+    excluded_samples: std::ops::Range<usize>,
 }
 
 impl AudioBusRuntime {
@@ -2635,6 +2637,7 @@ impl AudioBusRuntime {
                 project_fps,
             ),
             pad: DelayLine::new(bus_stage_frames.saturating_sub(node_frames), channels),
+            excluded_samples: 0..0,
         }
     }
 
@@ -3774,6 +3777,13 @@ impl AudioMixProcessor {
             bus.gain
                 .apply(&mut signal, channels, ramp_frames, start_sample);
             bus.pad.process_buffer(&mut signal, channels);
+            if !bus.excluded_samples.is_empty() {
+                let start = bus.excluded_samples.start.min(sample_count);
+                let end = bus.excluded_samples.end.min(sample_count);
+                signal[start..end].fill(0.0);
+                bus.excluded_samples.start -= start;
+                bus.excluded_samples.end -= end;
+            }
             for effect in &mut bus.effects {
                 if let Some(reduction) = effect.take_gain_reduction()
                     && let Some(meters) = &self.meters
@@ -4611,6 +4621,9 @@ impl AudioMixer {
         }
         let end_sample = samples.end.saturating_add(latency);
         let runs = mixer_runs(timeline, shot, decode_from..end_sample, output_rate, clock)?;
+        let mut processor =
+            AudioMixProcessor::new(timeline, output_rate, usize::from(output_channels), None);
+        clock.prepare_buses(audio_mix, &mut processor, &runs, decode_from);
         let mut sources = Vec::with_capacity(runs.len());
         for run in runs {
             let samples = run.span.from_sample(decode_from);
@@ -4647,8 +4660,6 @@ impl AudioMixer {
                 finished: false,
             });
         }
-        let mut processor =
-            AudioMixProcessor::new(timeline, output_rate, usize::from(output_channels), None);
         if let Some(kind) = shot {
             [_, processor.key_tracks] = shot_track_roles(timeline, kind);
         }
@@ -4750,6 +4761,7 @@ impl AudioMixer {
                 segment,
                 span,
                 child,
+                ..
             },
             source,
         ) in segments.iter().zip(&mut self.sources)
