@@ -1,17 +1,21 @@
-//! CC8 §7. Only the two luma endpoints use the neutral reference scale.
-//! Keep the widget's value in selector codes so a drag can reach every code.
+//! CC8 §7 colour node controls and labels.
 use eframe::egui;
-use kinewright_core::{WorkingReference, WorkingSpace, s_white};
+use kinewright_core::{
+    Clip, ClipId, ColorNodeKind, Document, Effect, LutAssetId, LutNodeParams, MatteParams,
+    MatteQualifierParams, TimeCode, WorkingReference, WorkingSpace, s_white,
+};
 use kinewright_media::color_pipeline::{grade709_decode, grade709_encode};
 
 use super::{
-    ClipId, Effect, InspectorEdits, MATTE_ENABLED_PARAMETER, MATTE_QUALIFIER_PARAMETERS,
-    MatteParams, MatteQualifierParams, color, effect_param_operation, intent_drag_value,
-    matte_parameter_coalesce_key, matte_qualifier_operations, record_matte_edit,
+    InspectorEdits, MATTE_ENABLED_PARAMETER, MATTE_QUALIFIER_PARAMETERS, color,
+    effect_param_operation, input_encoding_label, intent_drag_value, matte_parameter_coalesce_key,
+    matte_qualifier_operations, record_matte_edit,
 };
 
 const DOMAIN: &str = "matte_domain_token";
 
+/// The two luma endpoints use the neutral reference scale. Keep the
+/// widget's value in selector codes so a drag can reach every code.
 #[derive(Clone, Copy)]
 struct Luma {
     peak: f32,
@@ -104,7 +108,34 @@ pub(super) fn skin_unavailable(space: WorkingSpace, effect: &Effect, params: &Ma
         )
 }
 
-pub(super) fn preset(
+pub(super) fn qualifier_actions(
+    ui: &mut egui::Ui,
+    space: WorkingSpace,
+    clip: ClipId,
+    effect: &Effect,
+    params: &MatteParams,
+    pending: &mut InspectorEdits,
+) {
+    ui.horizontal_wrapped(|ui| {
+        preset(ui, space, clip, effect, params, pending);
+        if ui
+            .small_button("Reset qualifier")
+            .on_hover_text("Return every qualifier control to its neutral.")
+            .clicked()
+        {
+            if params.domain_token != 0 {
+                pending.push(effect_param_operation(clip, effect.id, DOMAIN, 0));
+            }
+            pending.extend(matte_qualifier_operations(
+                clip,
+                effect.id,
+                &MatteQualifierParams::NEUTRAL,
+            ));
+        }
+    });
+}
+
+fn preset(
     ui: &mut egui::Ui,
     space: WorkingSpace,
     clip: ClipId,
@@ -147,6 +178,63 @@ pub(super) fn preset(
             MATTE_ENABLED_PARAMETER,
             1,
         ));
+    }
+}
+
+pub(crate) struct HdrLut {
+    pub(crate) asset: LutAssetId,
+    authored: String,
+    placement: String,
+}
+
+impl HdrLut {
+    pub(crate) fn for_node(
+        document: &Document,
+        clip: &Clip,
+        effect: &Effect,
+        at: TimeCode,
+    ) -> Option<Self> {
+        if document.color_context.management.working_reference.space != WorkingSpace::Hdr2020 {
+            return None;
+        }
+        let placement = match ColorNodeKind::from_effect_name(&effect.name)? {
+            ColorNodeKind::TechnicalLut => "Before corrections",
+            ColorNodeKind::CreativeLook => "After corrections",
+            _ => return None,
+        };
+        let evaluated = (!effect.keyframes.is_empty() || effect.enabled_curve.is_some())
+            .then(|| effect.evaluated_at(at));
+        let current = evaluated.as_ref().unwrap_or(effect);
+        let params = LutNodeParams::from_effect(current);
+        let asset = document.lut_asset(params.lut_asset_id)?;
+        let space = match asset.authored_space {
+            WorkingSpace::Sdr709 => "SDR Rec.709",
+            WorkingSpace::Hdr2020 => "HDR Rec.2020",
+        };
+        let encoding = input_encoding_label(params.input_encoding_token);
+        let state = if !clip.is_enabled_at(at) || !current.enabled {
+            "Disabled"
+        } else if params.bypass() {
+            "Bypassed"
+        } else if params.mix_basis_points == 0 {
+            "Zero mix"
+        } else if MatteParams::from_effect(current).node_excluded_by_matte() {
+            "Excluded by matte"
+        } else if asset.authored_space == WorkingSpace::Sdr709 {
+            "2020 → 709 → 2020"
+        } else {
+            "Native Rec.2020"
+        };
+        Some(Self {
+            asset: asset.id,
+            authored: format!("Authored in {space} · {encoding}"),
+            placement: format!("{placement} · {state}"),
+        })
+    }
+
+    pub(crate) fn show(&self, ui: &mut egui::Ui) {
+        ui.colored_label(color::TEXT_MUTED, &self.authored);
+        ui.colored_label(color::TEXT_MUTED, &self.placement);
     }
 }
 

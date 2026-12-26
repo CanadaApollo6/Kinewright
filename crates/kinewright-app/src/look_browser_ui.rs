@@ -18,8 +18,8 @@ use kinewright_media::BuiltinLook;
 use crate::{
     app::KinewrightApp,
     inspector_ui::{
-        builtin_look_operations, builtin_retarget_operations, insert_lut_node_operation,
-        lut_asset_param_operation, registered_builtin,
+        HdrLut, builtin_look_operations, builtin_retarget_operations, clip_playhead_local,
+        insert_lut_node_operation, lut_asset_param_operation, registered_builtin,
     },
     theme::{self, color, space, type_size},
 };
@@ -137,14 +137,25 @@ pub(crate) fn first_creative_look(clip: &Clip) -> Option<EffectId> {
         .map(|effect| effect.id)
 }
 
+fn target_node(clip: &Clip, effect: Option<EffectId>) -> Option<&kinewright_core::Effect> {
+    let target = effect.or_else(|| first_creative_look(clip))?;
+    clip.effects.iter().find(|candidate| candidate.id == target)
+}
+
+fn selected_lut(
+    document: &Document,
+    clip: &Clip,
+    effect: Option<EffectId>,
+    position: kinewright_core::TimeCode,
+) -> Option<HdrLut> {
+    let at = kinewright_core::TimeCode(clip_playhead_local(clip, position));
+    HdrLut::for_node(document, clip, target_node(clip, effect)?, at)
+}
+
 /// The asset one node is bound to, for the browser's selection highlight.
 #[must_use]
 pub(crate) fn bound_asset(clip: &Clip, effect: Option<EffectId>) -> Option<LutAssetId> {
-    let target = effect.or_else(|| first_creative_look(clip))?;
-    let effect = clip
-        .effects
-        .iter()
-        .find(|candidate| candidate.id == target)?;
+    let effect = target_node(clip, effect)?;
     let params = LutNodeParams::from_effect(effect);
     (!params.is_unbound()).then_some(params.lut_asset_id)
 }
@@ -228,10 +239,13 @@ impl KinewrightApp {
             return;
         };
         let effect = self.look_browser.effect;
+        let hdr = selected_lut(&document, &clip, effect, self.focused().position);
         let rows = look_rows(
             &document,
             &self.focused().lut_availability,
-            bound_asset(&clip, effect),
+            hdr.as_ref()
+                .map(|lut| lut.asset)
+                .or_else(|| bound_asset(&clip, effect)),
         );
         let store_unavailable = self.focused().lut_store_unavailable_reason();
         let mut open = true;
@@ -267,7 +281,7 @@ impl KinewrightApp {
                     .max_height(360.0)
                     .show(ui, |ui| {
                         for row in &rows {
-                            if let Some(request) = look_row(ui, row) {
+                            if let Some(request) = look_row(ui, row, hdr.as_ref()) {
                                 pending = Some(match request {
                                     RowAction::Select => {
                                         select_look_operations(&document, &clip, effect, &row.entry)
@@ -320,7 +334,7 @@ enum RowAction {
 }
 
 /// Draw one browser row and report the button that was pressed.
-fn look_row(ui: &mut egui::Ui, row: &LookRow) -> Option<RowAction> {
+fn look_row(ui: &mut egui::Ui, row: &LookRow, hdr: Option<&HdrLut>) -> Option<RowAction> {
     let mut action = None;
     ui.group(|ui| {
         ui.horizontal_wrapped(|ui| {
@@ -340,6 +354,9 @@ fn look_row(ui: &mut egui::Ui, row: &LookRow) -> Option<RowAction> {
             let (chip_text, chip_color) = chip_for(row.availability);
             ui.colored_label(chip_color, chip_text);
         });
+        if let Some(hdr) = hdr.filter(|_| row.selected) {
+            hdr.show(ui);
+        }
         ui.horizontal_wrapped(|ui| {
             if ui.small_button("Select").clicked() {
                 action = Some(RowAction::Select);
@@ -375,7 +392,7 @@ fn ix1_look_browser_bounds_imported_source_provenance_before_layout() {
     let ctx = egui::Context::default();
     theme::install(&ctx);
     let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-        look_row(ui, row);
+        look_row(ui, row, None);
     });
     crate::ix1_tests::assert_locator_layout(&output, 160);
 }
@@ -518,6 +535,56 @@ mod tests {
             rows.iter()
                 .find(|row| row.selected)
                 .is_some_and(|row| row.entry == LookEntry::Project(LutAssetId(1)))
+        );
+    }
+
+    #[test]
+    fn the_selected_hdr_browser_row_shows_the_current_imported_lut() {
+        let mut imported = BuiltinLook::Warm.to_lut_asset(LutAssetId(2));
+        imported.source = LutAssetSource::Imported {
+            source_path: "original.cube".into(),
+        };
+        imported.title = "Original".into();
+        let mut clip = clip_with(vec![look_effect(2, 1)]);
+        let key = |at, value| kinewright_core::Keyframe {
+            at: TimeCode(at),
+            value,
+            interpolation: kinewright_core::KeyframeInterpolation::Hold,
+            tangent_in: 0,
+            tangent_out: 0,
+        };
+        clip.effects[0].keyframes.insert(
+            LUT_ASSET_ID_PARAMETER.into(),
+            kinewright_core::AutomationCurve {
+                keyframes: vec![key(0, 1), key(4, 2)],
+                motion: None,
+            },
+        );
+        let mut doc = document_with(
+            clip.clone(),
+            vec![BuiltinLook::Cool.to_lut_asset(LutAssetId(1)), imported],
+        );
+        doc.color_context = kinewright_core::ColorContext::hdr_rec2020();
+        let labels = selected_lut(&doc, &clip, None, TimeCode(4)).unwrap();
+        assert_eq!(labels.asset, LutAssetId(2));
+        let rows = look_rows(&doc, &BTreeMap::new(), Some(labels.asset));
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for row in &rows {
+                assert!(look_row(ui, row, Some(&labels)).is_none());
+            }
+        });
+        let text = theme::painted_text(&output).join("\n");
+        assert_eq!(
+            text.matches("SDR Rec.709 · display709").count(),
+            1,
+            "{text}"
+        );
+        assert!(text.contains("After corrections · 2020 → 709 → 2020"));
+        assert_eq!(
+            selected_lut(&doc, &clip, None, TimeCode(3)).unwrap().asset,
+            LutAssetId(1)
         );
     }
 

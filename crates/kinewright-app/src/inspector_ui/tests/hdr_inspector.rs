@@ -44,6 +44,7 @@ fn frame(
     };
     let output = ctx.run_ui(input, |ui| {
         let looks = LookInspectorContext {
+            at: TimeCode::ZERO,
             document,
             availability: &BTreeMap::new(),
             qc_clipping: &crate::color_qc_ui::ColorQcNodeClipping::default(),
@@ -88,7 +89,18 @@ fn hdr_grades_name_their_domain_and_highlight_behavior() {
         ("color_curves", "grade709 · endpoint extrapolation"),
         ("color_wheels", "grade709 · unbounded signed CDL"),
     ] {
-        let text = labels(&hdr(name));
+        let mut doc = hdr(name);
+        doc.color_context
+            .management
+            .working_reference
+            .reference_white_nits = 250;
+        let text = labels(&doc);
+        if name == "primary_correction" {
+            assert!(
+                text.contains("Tone weights hold above reference white (250 nits)"),
+                "{text}"
+            );
+        }
         assert!(text.contains(expected), "{text}");
         assert!(!text.contains("Managed SDR"));
     }
@@ -100,7 +112,11 @@ fn hdr_lut_card_distinguishes_wrap_and_placement() {
     let text = labels(&doc);
     assert!(text.contains("SDR Rec.709 · display709"), "{text}");
     assert!(text.contains("2020 → 709 → 2020"), "{text}");
+    doc.lut_assets[0].source = LutAssetSource::Imported {
+        source_path: "native.cube".into(),
+    };
     doc.lut_assets[0].authored_space = WorkingSpace::Hdr2020;
+    doc.validate().unwrap();
     let text = labels(&doc);
     assert!(text.contains("HDR Rec.2020 · display709"), "{text}");
     assert!(!text.contains("2020 → 709 → 2020"));
@@ -362,4 +378,19 @@ fn reference_changes_relabel_the_same_codes_without_writing_them() {
         let value: f32 = text[i + 1].parse().unwrap();
         assert!((value - expected).abs() < 0.05, "{peak} {value}");
     }
+}
+
+#[test]
+fn pre_cc8_document_keeps_sdr_controls_and_integer_edits() {
+    let legacy = serde_json::to_value(matte_document("creative_look")).unwrap();
+    assert!(legacy["color_context"].get("management").is_none());
+    assert!(legacy["lut_assets"][0].get("authored_space").is_none());
+    let doc: Document = serde_json::from_value(legacy).unwrap();
+    let text = labels(&doc);
+    assert!(text.contains("Luma low (bp)") && !text.contains("Low (nits)"));
+    assert!(!text.contains("2020 → 709 → 2020"));
+    let core = Core::for_test(doc.clone()).unwrap();
+    let edited = route(&core, type_number(&doc, "Luma low (bp)", "203"));
+    assert_eq!(stored_matte(&edited).qualifier.luma_low_bp, 203);
+    assert_eq!(undo(&core), doc);
 }
