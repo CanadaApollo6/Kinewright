@@ -3,7 +3,10 @@ use kinewright_core::{
     MATTE_COVERAGE_ENCODING, MATTE_COVERAGE_SCALE, MATTE_SCOPE_THRESHOLD, MatteProof,
     MatteProofMetadata, MonitorProofMetadata, NormalizedRoi, PixelRoi, RgbaImage,
     WORKING_PROOF_ENCODING, WORKING_PROOF_STAGE, WorkingProof, WorkingProofMetadata, WorkingSpace,
-    hdr_scopes::{Accumulator, Request, bin_for_nits, measure, row_for_nits},
+    hdr_scopes::{
+        Accumulator, Error, Evidence, Request, bin_for_nits, compare, measure, row_for_nits,
+        scope_comparable,
+    },
     reference,
 };
 
@@ -75,6 +78,7 @@ fn display_nit_ticks_and_measured_columns_have_the_same_log_axis() {
         ],
     );
     let result = measure(&req, 2, &raster, None).unwrap();
+    scope_comparable(&result, &result).unwrap();
     // White is 203 nits. Four times scene white renders at 1071.44 nits.
     let grids = result.grids.unwrap();
     for density in [
@@ -401,4 +405,142 @@ fn white_and_peak_set_the_reference_rendering_on_both_gamma_branches() {
         let expected = f64::from(white) * 2.0f64.powf(gamma);
         assert!((result.statistics.luma.mean_nits - expected).abs() < 0.002);
     }
+}
+
+fn incomparable(reference: &Evidence, candidate: &Evidence, field: &'static str) {
+    let error = Error::Incomparable { field };
+    assert_eq!(error.code(), "scope_incomparable");
+    assert_eq!(scope_comparable(reference, candidate), Err(error));
+    assert_eq!(compare(candidate, reference), Err(error));
+}
+
+#[test]
+fn comparison_requires_the_same_light_domain_raster_region_and_shape() {
+    let mut req = request();
+    req.columns = Some(2);
+    let raster = proof(2, &[[1.0; 4]; 2]);
+    let base = measure(&req, 1, &raster, None).unwrap();
+    let mut changed = req;
+    changed.working_reference.peak_nits += 1;
+    incomparable(
+        &base,
+        &measure(&changed, 2, &raster, None).unwrap(),
+        "peak_nits",
+    );
+    changed = req;
+    changed.working_reference.reference_white_nits -= 1;
+    incomparable(
+        &base,
+        &measure(&changed, 2, &raster, None).unwrap(),
+        "reference_white_nits",
+    );
+    changed = req;
+    changed.roi = NormalizedRoi::new(1, 0, 9999, 10_000);
+    incomparable(&base, &measure(&changed, 2, &raster, None).unwrap(), "roi");
+    changed = req;
+    changed.columns = Some(3);
+    incomparable(
+        &base,
+        &measure(&changed, 2, &raster, None).unwrap(),
+        "waveform.columns",
+    );
+    changed.columns = None;
+    incomparable(
+        &base,
+        &measure(&changed, 2, &raster, None).unwrap(),
+        "grids",
+    );
+    incomparable(
+        &base,
+        &measure(&req, 2, &proof(1, &[[1.0; 4]; 2]), None).unwrap(),
+        "source_resolution",
+    );
+
+    let reject = |field, change: fn(&mut Evidence)| {
+        let mut corrupt = base.clone();
+        change(&mut corrupt);
+        incomparable(&base, &corrupt, field);
+        incomparable(&corrupt, &corrupt, field);
+    };
+    reject("working_space", |e| {
+        e.metadata.working_reference.space = WorkingSpace::Sdr709;
+    });
+    reject("stage", |e| {
+        e.metadata.stage = "monitoring_post_composite".into();
+    });
+    reject("units", |e| e.metadata.units = "code".into());
+    reject("active_area", |e| e.metadata.active_area.width -= 1);
+    reject("rendering_version", |e| e.metadata.rendering_version += 1);
+    reject("gamma_rule_version", |e| e.metadata.gamma_rule_version += 1);
+    reject("bin_definition", |e| e.metadata.bin_definition.clear());
+    reject("full_resolution", |e| e.metadata.full_resolution = false);
+    reject("project_frames", |e| e.metadata.project_frames.push(1));
+    reject("visible_pixel_count", |e| {
+        e.metadata.visible_pixel_count = 0;
+    });
+    reject("histograms.bins", |e| e.histograms.bins -= 1);
+    reject("histograms.red", |e| {
+        e.histograms.red.pop();
+    });
+    reject("histograms.green", |e| e.histograms.green[0] = u64::MAX);
+    reject("statistics.blue", |e| e.statistics.blue.min_nits = f64::NAN);
+    reject("waveform.density", |e| {
+        e.grids.as_mut().unwrap().waveform.density.clear();
+    });
+    reject("parade.rows", |e| {
+        e.grids.as_mut().unwrap().parade.rows -= 1;
+    });
+    reject("parade.blue.density", |e| {
+        e.grids.as_mut().unwrap().parade.blue.density[0] = 1;
+    });
+}
+
+#[test]
+fn matte_comparison_accepts_changed_coverage_for_the_same_target_and_reports_signed_deltas() {
+    let mut req = request();
+    req.matte_region = Some((ClipId(3), EffectId(9)));
+    let raster = proof(2, &[[1.0; 4], [0.0; 4]]);
+    let reference = measure(&req, 8, &raster, Some(&matte(&[1, 0]))).unwrap();
+    let candidate = measure(&req, 9, &raster, Some(&matte(&[1, 1]))).unwrap();
+    let delta = compare(&reference, &candidate).unwrap();
+    assert_eq!(delta.visible_pixel_count.delta, 1);
+    assert_eq!(delta.matte_covered_pixel_delta.unwrap().delta, 1);
+    assert!((delta.luma_mean_nits + 101.5).abs() < 0.001);
+    assert!((compare(&candidate, &reference).unwrap().red_mean_nits - 101.5).abs() < 0.001);
+    let mut other = candidate.clone();
+    other.metadata.matte_region.as_mut().unwrap().effect = EffectId(10);
+    incomparable(&reference, &other, "matte_region.effect");
+    other.metadata.matte_region = None;
+    incomparable(&reference, &other, "matte_region");
+    other = candidate;
+    other
+        .metadata
+        .matte_region
+        .as_mut()
+        .unwrap()
+        .threshold
+        .clear();
+    incomparable(&reference, &other, "matte_region.threshold");
+}
+
+#[test]
+fn summary_wire_evidence_is_closed_and_has_no_grid_or_sdr_stage() {
+    let summary = measure(&request(), 8, &proof(1, &[[1.0; 4]]), None).unwrap();
+    let mut value = serde_json::to_value(&summary).unwrap();
+    assert_eq!(value["metadata"]["stage"], "post_grade_scene_float");
+    assert_eq!(value["metadata"]["units"], "nits");
+    assert_eq!(value["histograms"]["luma"].as_array().unwrap().len(), 257);
+    assert!(value.get("grids").is_none());
+    let parsed = serde_json::from_value::<Evidence>(value.clone()).unwrap();
+    scope_comparable(&summary, &parsed).unwrap();
+    value["metadata"]["preview"] = true.into();
+    assert!(serde_json::from_value::<Evidence>(value).is_err());
+    assert!(
+        serde_json::from_str::<kinewright_core::ScopeStage>(r#""post_grade_scene_float""#).is_err()
+    );
+    let schema = serde_json::to_value(schemars::schema_for!(Evidence)).unwrap();
+    assert_eq!(schema["additionalProperties"], false);
+    let metadata = &schema["$defs"]["Metadata"]["properties"];
+    assert_eq!(metadata["stage"]["const"], "post_grade_scene_float");
+    assert_eq!(metadata["units"]["const"], "nits");
 }

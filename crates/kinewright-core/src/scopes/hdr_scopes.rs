@@ -14,7 +14,10 @@ use super::{
 };
 use crate::{ClipId, EffectId, MatteProof, WorkingProof, WorkingReference, WorkingSpace};
 
+mod compare;
 mod input;
+
+pub use compare::{Comparison, compare, scope_comparable};
 
 pub const STAGE: &str = "post_grade_scene_float";
 pub const UNITS: &str = "nits";
@@ -92,6 +95,8 @@ pub enum Error {
     NonFinite { field: &'static str },
     #[error("No visible samples in the requested HDR region")]
     EmptyPopulation,
+    #[error("HDR scopes cannot be compared on {field}")]
+    Incomparable { field: &'static str },
 }
 
 impl Error {
@@ -102,6 +107,7 @@ impl Error {
             Self::InvalidProof { .. } => "invalid_scope_proof",
             Self::NonFinite { .. } => "non_finite_scope_sample",
             Self::EmptyPopulation => "empty_scope_population",
+            Self::Incomparable { .. } => "scope_incomparable",
         }
     }
 
@@ -110,7 +116,8 @@ impl Error {
         match self {
             Self::InvalidRequest { field }
             | Self::InvalidProof { field }
-            | Self::NonFinite { field } => field,
+            | Self::NonFinite { field }
+            | Self::Incomparable { field } => field,
             Self::EmptyPopulation => "visible_pixel_count",
         }
     }
