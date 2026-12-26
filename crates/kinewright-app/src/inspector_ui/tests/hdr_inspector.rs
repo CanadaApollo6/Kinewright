@@ -478,9 +478,13 @@ fn pre_cc8_document_keeps_sdr_controls_and_integer_edits() {
 }
 
 fn look_action(doc: &Document, at: i64, labels: &[&str]) -> LookRequest {
+    stage_action(doc, ColorStage::Look, at, labels)
+}
+
+fn stage_action(doc: &Document, stage: ColorStage, at: i64, labels: &[&str]) -> LookRequest {
     let ctx = egui::Context::default();
     theme::install(&ctx);
-    let draw = |events| stage_frame(&ctx, doc, 360.0, ColorStage::Look, at, events);
+    let draw = |events| stage_frame(&ctx, doc, 360.0, stage, at, events);
     let mut requests = Vec::new();
     for label in labels {
         draw(vec![]);
@@ -575,7 +579,9 @@ fn replace_changes_only_the_displayed_hold_and_undo_restores_the_banner() {
         target,
         expected: kinewright_core::TimelineRevision(0),
     };
-    let batch = crate::media_workflow::lut_import_operations(&doc, cube(), &intent).unwrap();
+    let batch =
+        crate::media_workflow::lut_import_operations(&doc, cube(), WorkingSpace::Sdr709, &intent)
+            .unwrap();
     let changed = submit_look(&core, &intent, batch);
     let replaced = look_text(&changed, 15);
     assert!(
@@ -615,14 +621,14 @@ fn replace_will_not_change_a_different_binding_or_a_changed_revision() {
         expected: TimelineRevision(0),
     };
     let import = cube();
-    let batch = lut_import_operations(&doc, import.clone(), &intent).unwrap();
+    let batch = lut_import_operations(&doc, import.clone(), WorkingSpace::Sdr709, &intent).unwrap();
     let mut edited = doc.clone();
     edited.tracks[0].clips[0].effects[0]
         .keyframes
         .insert(LUT_ASSET_ID_PARAMETER.into(), step(1, 11, 2));
-    assert!(lut_import_operations(&edited, import.clone(), &intent).is_err());
+    assert!(lut_import_operations(&edited, import.clone(), WorkingSpace::Sdr709, &intent).is_err());
     edited.tracks[0].clips[0].effects[0].keyframes.clear();
-    assert!(lut_import_operations(&edited, import, &intent).is_err());
+    assert!(lut_import_operations(&edited, import, WorkingSpace::Sdr709, &intent).is_err());
 
     let core = Core::for_test(doc.clone()).unwrap();
     let event = core
@@ -655,7 +661,7 @@ fn replace_uses_the_held_key_before_the_first_key_and_after_the_last() {
             target,
             expected: kinewright_core::TimelineRevision(0),
         };
-        let batch = lut_import_operations(&doc, cube(), &intent).unwrap();
+        let batch = lut_import_operations(&doc, cube(), WorkingSpace::Sdr709, &intent).unwrap();
         let core = Core::for_test(doc.clone()).unwrap();
         let changed = submit_look(&core, &intent, batch);
         let mut expected = keys.clone();
@@ -666,4 +672,104 @@ fn replace_uses_the_held_key_before_the_first_key_and_after_the_last() {
         );
         assert_eq!(undo(&core), doc);
     }
+}
+
+#[test]
+fn hdr_import_same_cube_keeps_both_declared_spaces() {
+    let mut doc = hdr("creative_look");
+    doc.tracks[0].clips[0].effects.clear();
+    doc.lut_assets.clear();
+    let core = Core::for_test(doc.clone()).unwrap();
+    let import = cube();
+    for label in ["Authored in Rec.709", "Authored in Rec.2020"] {
+        let LookRequest::Import {
+            clip,
+            stage,
+            authored_space,
+        } = look_action(&doc, 0, &["+ Import look…", label])
+        else {
+            panic!("expected import")
+        };
+        let intent = crate::media_workflow::LutImportIntent::Apply {
+            clip: Some(clip),
+            stage,
+        };
+        let batch = crate::media_workflow::lut_import_operations(
+            &doc,
+            import.clone(),
+            authored_space,
+            &intent,
+        )
+        .unwrap();
+        doc = submit_look(&core, &intent, batch);
+    }
+    let saved = serde_json::to_vec(&doc).unwrap();
+    let restored: Document = serde_json::from_slice(&saved).unwrap();
+    restored.validate().unwrap();
+    let assets = &restored.lut_assets;
+    assert_eq!(assets.len(), 2);
+    assert_eq!(assets[0].sha256, assets[1].sha256);
+    assert_eq!(assets[0].authored_space, WorkingSpace::Sdr709);
+    assert_eq!(assets[1].authored_space, WorkingSpace::Hdr2020);
+    assert_ne!(assets[0].id, assets[1].id);
+    let effects = &restored.tracks[0].clips[0].effects;
+    assert_eq!(effects.len(), 2);
+    for (node, asset) in effects.iter().zip(assets) {
+        assert_eq!(LutNodeParams::from_effect(node).lut_asset_id, asset.id);
+    }
+    let text = look_text(&restored, 0);
+    assert!(
+        text.contains("Authored in SDR Rec.709") && text.contains("Authored in HDR Rec.2020"),
+        "{text}"
+    );
+    let one = undo(&core);
+    assert_eq!(one.lut_assets, assets[..1]);
+    assert!(!look_text(&one, 0).contains("Authored in HDR Rec.2020"));
+    assert_eq!(redo(&core), restored);
+}
+
+#[test]
+fn sdr_import_keeps_the_one_click_default_and_legacy_record() {
+    let mut doc = matte_document("creative_look");
+    doc.tracks[0].clips[0].effects.clear();
+    doc.lut_assets.clear();
+    let LookRequest::Import {
+        clip,
+        stage,
+        authored_space,
+    } = look_action(&doc, 0, &["+ Import look…"])
+    else {
+        panic!("expected import")
+    };
+    let intent = crate::media_workflow::LutImportIntent::Apply {
+        clip: Some(clip),
+        stage,
+    };
+    let batch = crate::media_workflow::lut_import_operations(&doc, cube(), authored_space, &intent)
+        .unwrap();
+    let core = Core::for_test(doc.clone()).unwrap();
+    let changed = submit_look(&core, &intent, batch);
+    assert_eq!(changed.lut_assets[0].authored_space, WorkingSpace::Sdr709);
+    let saved = serde_json::to_value(&changed).unwrap();
+    assert!(saved["lut_assets"][0].get("authored_space").is_none());
+    assert_eq!(undo(&core), doc);
+}
+
+#[test]
+fn hdr_technical_lut_import_preserves_the_selected_stage() {
+    let doc = hdr("primary_correction");
+    let request = stage_action(
+        &doc,
+        ColorStage::Input,
+        0,
+        &["+ Technical LUT…", "Authored in Rec.2020"],
+    );
+    assert_eq!(
+        request,
+        LookRequest::Import {
+            clip: ClipId(10),
+            stage: ColorStage::Input,
+            authored_space: WorkingSpace::Hdr2020,
+        }
+    );
 }

@@ -4209,7 +4209,7 @@ impl KinewrightApp {
                 // Both router decisions this event carries are made in
                 // `note_core_event_for_router` (review-final B1); only the
                 // LUT reservation is this arm's.
-                Event::OpRejected { .. } => {
+                Event::OpRejected { .. } | Event::RevisionConflict { token: None, .. } => {
                     self.release_lut_import_reservation(project_index);
                 }
                 // Appendix B row 25: the same for a plan, over the batch's
@@ -4242,9 +4242,6 @@ impl KinewrightApp {
                             || reason.to_string(),
                             |attachment| attachment.manual_refusal_reason().into(),
                         );
-                }
-                Event::RevisionConflict { token: None, .. } => {
-                    self.release_lut_import_reservation(project_index);
                 }
                 Event::RevisionConflict { token: Some(_), .. } | Event::QueryResult(_) => {}
             }

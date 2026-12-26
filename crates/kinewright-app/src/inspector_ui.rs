@@ -146,7 +146,11 @@ pub(crate) struct MirroredAbHold {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LookRequest {
     /// Import a `.cube` and bind a new node of this stage to it.
-    Import { clip: ClipId, stage: ColorStage },
+    Import {
+        clip: ClipId,
+        stage: ColorStage,
+        authored_space: WorkingSpace,
+    },
     /// `Locate file…`: hash-checked restore of an asset's store bytes.
     Locate { lut_asset: LutAssetId },
     /// `Replace…`: import a different LUT and retarget this node.
@@ -1179,12 +1183,17 @@ impl KinewrightApp {
     /// Perform one look action the inspector or the browser asked for.
     fn handle_look_request(&mut self, request: LookRequest) {
         match request {
-            LookRequest::Import { clip, stage } => {
+            LookRequest::Import {
+                clip,
+                stage,
+                authored_space,
+            } => {
                 let Some(path) = crate::media_workflow::choose_lut_file() else {
                     return;
                 };
-                self.start_lut_import(
+                self.start_lut_import_as(
                     path,
+                    authored_space,
                     crate::media_workflow::LutImportIntent::Apply {
                         clip: Some(clip),
                         stage,
@@ -2085,6 +2094,15 @@ fn effects_section(
             }
         });
     }
+    add_effect_menu(ui, clip, looks, pending);
+}
+
+fn add_effect_menu(
+    ui: &mut egui::Ui,
+    clip: &Clip,
+    looks: &LookInspectorContext<'_>,
+    pending: &mut InspectorEdits,
+) {
     ui.menu_button("+ Effect", |ui| {
         for descriptor in EFFECT_DESCRIPTORS {
             if !is_effect_insertable(descriptor.name) {
@@ -2097,17 +2115,19 @@ fn effects_section(
             {
                 continue;
             }
-            if ui.button(effect_display_name(descriptor.name)).clicked() {
-                if let Some(kind) =
-                    ColorNodeKind::from_effect_name(descriptor.name).filter(|kind| kind.is_lut())
-                {
+            let label = effect_display_name(descriptor.name);
+            if let Some(kind) =
+                ColorNodeKind::from_effect_name(descriptor.name).filter(|kind| kind.is_lut())
+            {
+                if let Some(authored_space) = lut_insert_button(ui, label, None, looks) {
                     pending.push_look(LookRequest::Import {
                         clip: clip.id,
                         stage: kind.stage(),
+                        authored_space,
                     });
-                } else {
-                    pending.push(add_effect_operation(clip, descriptor));
                 }
+            } else if ui.button(label).clicked() {
+                pending.push(add_effect_operation(clip, descriptor));
                 ui.close();
             }
         }
@@ -2166,27 +2186,26 @@ fn stage_insert_controls(
     looks: &LookInspectorContext<'_>,
     pending: &mut InspectorEdits,
 ) {
-    let index = color_stage_insert_index(&clip.effects, stage);
     match stage {
-        ColorStage::Input => {
-            if lut_insert_button(ui, "+ Technical LUT…", index, looks).clicked() {
+        ColorStage::Input | ColorStage::Look => {
+            let label = if stage == ColorStage::Input {
+                "+ Technical LUT…"
+            } else {
+                "+ Import look…"
+            };
+            let index = color_stage_insert_index(&clip.effects, stage);
+            if let Some(authored_space) = lut_insert_button(ui, label, Some(index), looks) {
                 pending.push_look(LookRequest::Import {
                     clip: clip.id,
                     stage,
+                    authored_space,
                 });
             }
-        }
-        ColorStage::Look => {
-            if lut_insert_button(ui, "+ Import look…", index, looks).clicked() {
-                pending.push_look(LookRequest::Import {
-                    clip: clip.id,
-                    stage,
-                });
-            }
-            if ui
-                .small_button("Browse looks…")
-                .on_hover_text("Built-in looks and this project's imported LUT assets")
-                .clicked()
+            if stage == ColorStage::Look
+                && ui
+                    .small_button("Browse looks…")
+                    .on_hover_text("Built-in looks and this project's imported LUT assets")
+                    .clicked()
             {
                 pending.push_look(LookRequest::Browse {
                     clip: clip.id,
@@ -2217,22 +2236,46 @@ fn stage_insert_controls(
     }
 }
 
-/// A stage's import button, disabled with the `project_not_saved` reason when
-/// the project cannot own LUT bytes yet (CC4 §2.2).
+/// The SDR stage buttons include an insertion hint. The + Effect menu omits it.
 fn lut_insert_button(
     ui: &mut egui::Ui,
     label: &str,
-    index: usize,
+    index: Option<usize>,
     looks: &LookInspectorContext<'_>,
-) -> egui::Response {
-    let button = ui.add_enabled(looks.has_store(), egui::Button::new(label).small());
-    if looks.has_store() {
-        button.on_hover_text(format!(
-            "Inserts at position {index} in this clip's effect stack"
-        ))
-    } else {
-        button.on_hover_text(looks.store_reason().to_owned())
+) -> Option<WorkingSpace> {
+    if !looks.has_store() {
+        ui.add_enabled(false, egui::Button::new(label).small())
+            .on_disabled_hover_text(looks.store_reason());
+        return None;
     }
+    if looks.is_hdr() {
+        let mut choice = None;
+        ui.menu_button(label, |ui| {
+            for (space, name) in [
+                (WorkingSpace::Sdr709, "Authored in Rec.709"),
+                (WorkingSpace::Hdr2020, "Authored in Rec.2020"),
+            ] {
+                if ui.button(name).clicked() {
+                    choice = Some(space);
+                    ui.close();
+                }
+            }
+        });
+        return choice;
+    }
+    let button = match index {
+        Some(index) => ui.small_button(label).on_hover_text(format!(
+            "Inserts at position {index} in this clip's effect stack"
+        )),
+        None => ui.button(label),
+    };
+    if !button.clicked() {
+        return None;
+    }
+    if index.is_none() {
+        ui.close();
+    }
+    Some(WorkingSpace::Sdr709)
 }
 
 /// One availability state rendered as the media card's warning treatment.
@@ -9711,6 +9754,7 @@ mod tests {
         pending.push_look(LookRequest::Import {
             clip: ClipId(10),
             stage: ColorStage::Look,
+            authored_space: WorkingSpace::Sdr709,
         });
         assert_eq!(pending.coalesce_key(), Some("look:10:2:mix"));
         assert_eq!(pending.operations().len(), 1);
@@ -9722,7 +9766,8 @@ mod tests {
                 },
                 LookRequest::Import {
                     clip: ClipId(10),
-                    stage: ColorStage::Look
+                    stage: ColorStage::Look,
+                    authored_space: WorkingSpace::Sdr709,
                 },
             ]
         );
@@ -11648,6 +11693,7 @@ mod tests {
         let batch = crate::media_workflow::lut_import_operations(
             &document,
             import,
+            WorkingSpace::Sdr709,
             &crate::media_workflow::LutImportIntent::Apply {
                 clip: Some(clip),
                 stage: ColorStage::Input,
