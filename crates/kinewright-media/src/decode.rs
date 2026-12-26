@@ -17,6 +17,8 @@ use crate::{
 };
 
 mod input;
+#[cfg(test)]
+mod input_tests;
 mod signal;
 pub(crate) use input::{InputCounts, InputTransform, ResolvedInput};
 
@@ -4870,7 +4872,7 @@ mod tests {
         !crc
     }
 
-    fn png_chunk(kind: [u8; 4], data: &[u8]) -> Vec<u8> {
+    pub(super) fn png_chunk(kind: [u8; 4], data: &[u8]) -> Vec<u8> {
         let mut chunk = u32::try_from(data.len()).unwrap().to_be_bytes().to_vec();
         chunk.extend_from_slice(&kind);
         chunk.extend_from_slice(data);
@@ -4881,7 +4883,7 @@ mod tests {
     }
 
     /// Insert `chunk` after IHDR in the PNG at `path`, in place.
-    fn insert_png_chunk_after_ihdr(path: &std::path::Path, chunk: &[u8]) {
+    pub(super) fn insert_png_chunk_after_ihdr(path: &std::path::Path, chunk: &[u8]) {
         let bytes = std::fs::read(path).expect("fixture PNG should read");
         assert_eq!(&bytes[12..16], b"IHDR", "fixture must be a PNG");
         let mut out = bytes[..33].to_vec();
@@ -4891,7 +4893,7 @@ mod tests {
     }
 
     /// Minimal little-endian TIFF header with IFD0 carrying Orientation.
-    fn tiff_orientation(orientation: u8) -> Vec<u8> {
+    pub(super) fn tiff_orientation(orientation: u8) -> Vec<u8> {
         let mut header = b"II*\0\x08\0\0\0".to_vec();
         header.extend_from_slice(&1_u16.to_le_bytes());
         header.extend_from_slice(&0x0112_u16.to_le_bytes());
