@@ -106,3 +106,288 @@ fn both_delivery_lanes_survive_the_next_export() {
         Some(original.as_ref())
     );
 }
+
+#[test]
+fn exact_job_and_grade_are_required_even_after_an_undo() {
+    use kinewright_core::{
+        DeliveryLane, Effect, EffectId, Operation, OutputTarget, ParamValue, Rational,
+    };
+    let dir = TempDirectory::new("light-binding");
+    let (engine, mut doc, job) = fixture(&dir);
+    let origin = MediaSourceOrigin::new_project();
+    let media = engine.legacy_media(origin.legacy_media().unwrap(), Arc::clone(&doc));
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let mut report = media
+        .export_document_reporting(Arc::clone(&doc), &dir.path("hlg.mp4"), job.clone(), tx)
+        .unwrap()
+        .programme_light
+        .unwrap();
+    let expected = report.as_ref().clone();
+    report.max_cll_nits = 999.;
+    report.frames_measured = 0;
+    let mut changed = job.clone();
+    changed.fps = Rational::new(25, 1).unwrap();
+    miss(&media, &doc, &changed);
+    changed = job.clone();
+    changed.resolution.0 *= 2;
+    miss(&media, &doc, &changed);
+    changed = job.clone();
+    changed.video_bitrate += 1;
+    miss(&media, &doc, &changed);
+    let mut target = OutputTarget::new(DeliveryLane::YoutubeHlg);
+    target.target_peak_nits = Some(600);
+    let mut other = doc.clone();
+    Arc::make_mut(&mut other)
+        .color_context
+        .management
+        .outputs
+        .insert(target.lane, target);
+    miss(&media, &other, &job);
+    other = doc.clone();
+    Arc::make_mut(&mut other).media_pool[0].source_fingerprint =
+        kinewright_core::MediaSourceFingerprint::unknown();
+    miss(&media, &other, &job);
+    other = doc.clone();
+    Arc::make_mut(&mut other).duration = TimeCode(1);
+    miss(&media, &other, &job);
+    let clip = doc.tracks[0].clips[0].id;
+    Operation::AddEffect {
+        clip,
+        effect: Effect {
+            enabled: true,
+            enabled_curve: None,
+            id: EffectId(1),
+            name: "primary_correction".into(),
+            parameters: [("exposure_milli_stops".into(), ParamValue::Integer(-1000))].into(),
+            keyframes: Default::default(),
+        },
+    }
+    .apply(Arc::make_mut(&mut doc))
+    .unwrap();
+    miss(&media, &doc, &job);
+    Operation::RemoveEffect {
+        clip,
+        effect: EffectId(1),
+    }
+    .apply(Arc::make_mut(&mut doc))
+    .unwrap();
+    assert_eq!(
+        media
+            .programme_light_for_document(Arc::clone(&doc), &job)
+            .unwrap(),
+        Some(expected)
+    );
+    let second = engine.legacy_media(
+        MediaSourceOrigin::new_project().legacy_media().unwrap(),
+        Arc::clone(&doc),
+    );
+    miss(&second, &doc, &job);
+    let path = &doc.media_pool[0].path;
+    let mut bytes = std::fs::read(path).unwrap();
+    bytes[0] ^= 1;
+    std::fs::write(path, bytes).unwrap();
+    miss(&media, &doc, &job);
+    std::fs::remove_file(path).unwrap();
+    assert!(
+        media
+            .programme_light_for_document(Arc::clone(&doc), &job)
+            .is_err()
+    );
+    origin.revoke_legacy_media();
+    assert!(matches!(
+        media.programme_light_for_document(doc, &job),
+        Err(kinewright_core::MediaError::MediaAdmissionRequired)
+    ));
+}
+
+#[test]
+fn cancelled_failed_and_ordinary_sdr_exports_do_not_publish() {
+    let dir = TempDirectory::new("light-failure");
+    let (engine, doc, job) = fixture(&dir);
+    let origin = MediaSourceOrigin::new_project();
+    let media = engine.legacy_media(origin.legacy_media().unwrap(), Arc::clone(&doc));
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let mut cancelled = job.clone();
+    cancelled.cancellation = ExportCancellation::default();
+    cancelled.cancellation.cancel();
+    assert!(matches!(
+        media.export(&dir.path("cancel.mp4"), cancelled.clone(), tx.clone()),
+        Err(kinewright_core::MediaError::Cancelled)
+    ));
+    assert!(matches!(
+        media.programme_light_for_document(Arc::clone(&doc), &cancelled),
+        Err(kinewright_core::MediaError::Cancelled)
+    ));
+    let busy = dir.path("busy.mp4");
+    std::fs::create_dir(&busy).unwrap();
+    assert!(media.export(&busy, job.clone(), tx.clone()).is_err());
+    miss(&media, &doc, &job);
+    let mut plain = doc.clone();
+    Arc::make_mut(&mut plain).color_context = ColorContext::sdr_rec709();
+    let sdr = DeliveryProfile::SourceMaster.export_settings(
+        &plain,
+        DeliveryEncodeDepth::Eight,
+        ExportCancellation::default(),
+    );
+    let report = media
+        .export_document_reporting(Arc::clone(&plain), &dir.path("plain.mp4"), sdr.clone(), tx)
+        .unwrap();
+    assert!(report.programme_light.is_none());
+    miss(&media, &plain, &sdr);
+    miss(&media, &doc, &sdr);
+}
+
+fn admit(
+    doc: &Arc<Document>,
+    path: &std::path::Path,
+    stream: usize,
+    origin: &MediaSourceOrigin,
+) -> Arc<crate::owned_io::PlaybackInputs> {
+    use crate::owned_io::{CertifiedSource, ManifestFonts, PlaybackInputs, ReadAuthority};
+    fn hash(bytes: &[u8]) -> [u8; 32] {
+        let mut digest = kinewright_hash::Sha256::new();
+        digest.update(bytes);
+        digest.finalize()
+    }
+    let bytes = std::fs::read(path).unwrap();
+    assert!(bytes.len() < crate::owned_io::CHUNK_BYTES);
+    let digest = hash(&bytes);
+    let source = CertifiedSource::verify(
+        std::fs::File::open(path).unwrap(),
+        digest,
+        bytes.len() as u64,
+        hash(&digest),
+        Arc::new([digest]),
+        Arc::new(()),
+        Arc::new(|_| Ok(Arc::new(()))),
+    )
+    .unwrap()
+    .with_selected_streams(Some(stream), None)
+    .unwrap()
+    .with_read_authority(ReadAuthority::new(
+        origin.legacy_media().unwrap(),
+        "source".into(),
+        Arc::new(|| Ok(())),
+    ))
+    .unwrap();
+    Arc::new(
+        PlaybackInputs::admit(
+            Arc::clone(doc),
+            [(AssetId(1), source)].into(),
+            Arc::default(),
+            Arc::new(()),
+            ManifestFonts::bind([]),
+        )
+        .unwrap(),
+    )
+}
+
+#[test]
+fn certified_hits_recheck_the_descriptor_stream_and_read_grants_without_opening_locators() {
+    use crate::{OwnedExport, OwnedExportTarget};
+    let dir = TempDirectory::new("light-certified");
+    let (engine, mut doc, job) = fixture(&dir);
+    let path = doc.media_pool[0].path.clone();
+    Arc::make_mut(&mut doc).media_pool[0].path = dir.path("never-open-this.mp4");
+    let _deny = crate::locator::DenyLocatorOpens::enter();
+    let origin = MediaSourceOrigin::new_project();
+    let inputs = admit(&doc, &path, 0, &origin);
+    let weak = Arc::downgrade(&inputs);
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let target = OwnedExportTarget {
+        destination: &dir.path("studio.mp4"),
+        staging_bytes: 1 << 20,
+        reserve_staging: &|_| Ok(Arc::new(())),
+        reserve_working: &|_| Ok(Arc::new(())),
+        commit: &|install| install(),
+    };
+    let rejected = OwnedExportTarget {
+        commit: &|_| Err(kinewright_core::MediaError::Cancelled),
+        ..target
+    };
+    assert!(
+        engine
+            .export_owned_document(&inputs, rejected, &job, &tx)
+            .is_err()
+    );
+    let media = engine.certified_media(Arc::clone(&inputs));
+    miss(&media, &doc, &job);
+    let OwnedExport::Clean(receipt) = engine
+        .export_owned_document(&inputs, target, &job, &tx)
+        .unwrap()
+    else {
+        panic!("unexpected cleanup")
+    };
+    let expected = receipt.report.programme_light.as_deref().unwrap();
+    assert_eq!(
+        media
+            .programme_light_for_document(Arc::clone(&doc), &job)
+            .unwrap()
+            .as_ref(),
+        Some(expected)
+    );
+    drop(inputs);
+    drop(media);
+    assert!(weak.upgrade().is_none());
+    let reopened = engine.certified_media(admit(&doc, &path, 0, &origin));
+    assert_eq!(
+        reopened
+            .programme_light_for_document(Arc::clone(&doc), &job)
+            .unwrap()
+            .as_ref(),
+        Some(expected)
+    );
+    let mut other_job = job.clone();
+    other_job.video_bitrate += 1;
+    miss(&reopened, &doc, &other_job);
+    miss(
+        &engine.certified_media(admit(&doc, &path, 1, &origin)),
+        &doc,
+        &job,
+    );
+    let duplicate = dir.path("copy.mp4");
+    std::fs::copy(&path, &duplicate).unwrap();
+    miss(
+        &engine.certified_media(admit(&doc, &duplicate, 0, &origin)),
+        &doc,
+        &job,
+    );
+    let other = MediaSourceOrigin::new_project();
+    let other_media = engine.certified_media(admit(&doc, &path, 0, &other));
+    origin.revoke_legacy_media();
+    assert!(matches!(
+        reopened.programme_light_for_document(Arc::clone(&doc), &job),
+        Err(kinewright_core::MediaError::MediaAdmissionRequired)
+    ));
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[0] ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    assert!(!matches!(
+        other_media.programme_light_for_document(doc, &job),
+        Ok(Some(_))
+    ));
+}
+
+#[test]
+fn frame_estimates_even_over_the_entire_timeline_do_not_populate_the_cache() {
+    use kinewright_core::{DeliveryLane, ProgrammeLight, hdr_qc};
+    let dir = TempDirectory::new("light-estimates");
+    let (engine, doc, job) = fixture(&dir);
+    let origin = MediaSourceOrigin::new_project();
+    let media = engine.legacy_media(origin.legacy_media().unwrap(), Arc::clone(&doc));
+    for at in 0..doc.duration.0 {
+        let proof = media
+            .working_proof_for_document(Arc::clone(&doc), TimeCode(at))
+            .unwrap();
+        let request = hdr_qc::Request::new(DeliveryLane::YoutubeHlg, DeliveryEncodeDepth::Ten, at);
+        let estimate = hdr_qc::measure(&proof, &doc.color_context, &request)
+            .unwrap()
+            .light_estimate;
+        assert_eq!(estimate.pixel_count, 64 * 64);
+        assert!(
+            serde_json::from_value::<ProgrammeLight>(serde_json::to_value(estimate).unwrap())
+                .is_err()
+        );
+    }
+    miss(&media, &doc, &job);
+}
