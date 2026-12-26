@@ -1917,35 +1917,7 @@ fn a_parent_keeps_time_with_a_cut_child_until_the_cut_piece_moves() {
             },
         );
         if keys.len() == 1 {
-            let mut rebased = start.clone();
-            apply(
-                &mut rebased,
-                &Operation::TrimRemappedClip {
-                    clip: child,
-                    start: TimeCode(10),
-                    end: TimeCode(70),
-                },
-            );
-            assert_eq!(rebased.clip(child).unwrap().timeline_start, TimeCode(10));
-            assert!(slipped_layers(&start, &rebased).is_empty());
-            assert!(CarriedLayers::between(&start, &rebased).moved.is_empty());
-            let mut held = start.clone();
-            ramp(&mut held, child, &line(&[(59, 47_000)], 60));
-            assert_eq!(shown(&start), shown(&held));
-            assert!(
-                slipped_layers(&start, &held).is_empty(),
-                "changing where the hold is written did not move it"
-            );
-            assert!(CarriedLayers::between(&start, &held).moved.is_empty());
-            apply(
-                &mut held,
-                &Operation::MoveClip {
-                    clip: child,
-                    to_track: A1,
-                    to: TimeCode(1),
-                },
-            );
-            assert_eq!(slipped_layers(&start, &held), [child]);
+            check_held_key_and_trim(&start, child);
         }
         let mut split = start.clone();
         let right = split.next_clip_id().unwrap();
@@ -1983,6 +1955,38 @@ fn a_parent_keeps_time_with_a_cut_child_until_the_cut_piece_moves() {
     }
 }
 
+fn check_held_key_and_trim(start: &Document, child: ClipId) {
+    let mut rebased = start.clone();
+    apply(
+        &mut rebased,
+        &Operation::TrimRemappedClip {
+            clip: child,
+            start: TimeCode(10),
+            end: TimeCode(70),
+        },
+    );
+    assert_eq!(rebased.clip(child).unwrap().timeline_start, TimeCode(10));
+    assert!(slipped_layers(start, &rebased).is_empty());
+    assert!(CarriedLayers::between(start, &rebased).moved.is_empty());
+    let mut held = start.clone();
+    ramp(&mut held, child, &line(&[(59, 47_000)], 60));
+    assert_eq!(shown(start), shown(&held));
+    assert!(
+        slipped_layers(start, &held).is_empty(),
+        "changing where the hold is written did not move it"
+    );
+    assert!(CarriedLayers::between(start, &held).moved.is_empty());
+    apply(
+        &mut held,
+        &Operation::MoveClip {
+            clip: child,
+            to_track: A1,
+            to: TimeCode(1),
+        },
+    );
+    assert_eq!(slipped_layers(start, &held), [child]);
+}
+
 #[test]
 fn overwriting_two_identical_freezes_keeps_the_second_tail_in_time_with_its_parent() {
     for both in [true, false] {
@@ -2000,7 +2004,7 @@ fn a_frozen_tail_moving_after_its_parent_stops_stays_in_step() {
     check_overwritten_tail(true, 90, 91);
 }
 
-fn check_overwritten_tail(both: bool, last_motion: i64, moved_to: i64) {
+fn two_frozen_children(both: bool, last_motion: i64) -> (Document, ClipId, [ClipId; 2]) {
     let mut before = project();
     before.tracks[1].kind = TrackKind::Video;
     let parent = place(&mut before, V1, 1, 0, 121);
@@ -2037,6 +2041,93 @@ fn check_overwritten_tail(both: bool, last_motion: i64, moved_to: i64) {
             },
         );
     }
+    let children = [0, 1].map(|index| before.tracks[1].clips[index].id);
+    (before, parent, children)
+}
+
+#[test]
+fn a_frozen_tail_still_belongs_to_the_first_freeze_after_it_moves_past_the_second() {
+    let (before, _, [first, second]) = two_frozen_children(true, 90);
+    let mut split = before.clone();
+    let tail = split.next_clip_id().unwrap();
+    apply(
+        &mut split,
+        &Operation::SplitClip {
+            clip: first,
+            at: TimeCode(30),
+        },
+    );
+    apply(
+        &mut split,
+        &Operation::TrimRemappedClip {
+            clip: second,
+            start: TimeCode(0),
+            end: TimeCode(20),
+        },
+    );
+    assert!(slipped_layers(&before, &split).is_empty());
+    for at in [91, 90] {
+        let mut after = split.clone();
+        apply(
+            &mut after,
+            &Operation::MoveClip {
+                clip: tail,
+                to_track: A1,
+                to: TimeCode(at),
+            },
+        );
+        // The first 30 frames still meet the tail exactly. The second
+        // freeze lost its last 40 and cannot complete that cut.
+        assert_eq!(slipped_layers(&before, &after), [tail], "at {at}");
+    }
+}
+
+#[test]
+fn a_frozen_tail_can_follow_the_next_piece_of_an_already_cut_parent() {
+    let (mut before, parent, [first, second]) = two_frozen_children(true, 120);
+    let right = before.next_clip_id().unwrap();
+    apply(
+        &mut before,
+        &Operation::SplitClip {
+            clip: parent,
+            at: TimeCode(30),
+        },
+    );
+    assert_eq!(before.clip(first).unwrap().parent_clip(), Some(parent));
+    assert_eq!(before.clip(second).unwrap().parent_clip(), Some(right));
+    let a = place(&mut before, A1, 3, 120, 10);
+    let b = place(&mut before, A1, 3, 130, 40);
+    let mut after = before.clone();
+    let tail = after.next_clip_id().unwrap();
+    apply(
+        &mut after,
+        &Operation::OverwriteMove {
+            moves: vec![
+                ClipMove {
+                    clip: a,
+                    to_track: A1,
+                    to: TimeCode(20),
+                },
+                ClipMove {
+                    clip: b,
+                    to_track: A1,
+                    to: TimeCode(80),
+                },
+            ],
+        },
+    );
+    let piece = after.clip(tail).unwrap();
+    assert_eq!(piece.timeline_start, TimeCode(30));
+    assert_eq!(piece.parent_clip(), Some(right));
+    assert_eq!(
+        piece.time_remap.as_deref(),
+        Some(&line(&[(-30, 47_000)], 30))
+    );
+    assert!(slipped_layers(&before, &after).is_empty());
+}
+
+fn check_overwritten_tail(both: bool, last_motion: i64, moved_to: i64) {
+    let (mut before, parent, _) = two_frozen_children(both, last_motion);
     let cover = place(&mut before, A1, 3, 120, 70);
     let mut after = before.clone();
     apply(
