@@ -22,6 +22,8 @@ fn isolation_is_opt_in_and_needs_a_saved_project_and_configured_model() {
     assert!(visible(&mut ui, "Save the project first."));
     save(&mut ui);
     assert!(visible(&mut ui, "Voice model unavailable."));
+    ui.app.sample_editor.voice_model = Some("deep-filter".into());
+    assert!(visible(&mut ui, "Voice model unavailable."));
     assert!(!visible(&mut ui, "Render"));
     assert_eq!(ui.doc(), &before);
 }
@@ -243,8 +245,12 @@ fn changing_the_recording_after_render_invalidates_apply() {
     let mut ui = saved();
     render(&mut ui);
     let before = ui.doc().clone();
+    let hold = ui.app.focused().legacy_media().unwrap().hold_work();
+    ui.start_click("Apply take");
+    hold.wait(1);
     ui.replace_wav(57_023);
-    ui.click("Apply take");
+    drop(hold);
+    ui.finish_worker();
     ui.assert_changed();
     assert_eq!(ui.doc(), &before);
 }
@@ -322,4 +328,46 @@ fn identical_takes_on_two_halves_share_one_asset_and_keep_the_split_fade() {
     ui.app.undo();
     ui.settle();
     assert_eq!(ui.doc(), &original);
+}
+
+#[test]
+fn cancelled_render_and_wrong_length_can_be_retried_without_a_write() {
+    let mut ui = saved();
+    ui.app.sample_editor.voice_render = None;
+    ui.click("Voice isolation");
+    let hold = ui.app.focused().legacy_media().unwrap().hold_work();
+    ui.start_click("Render");
+    hold.wait(1);
+    ui.start_click("Cancel");
+    drop(hold);
+    ui.finish_worker();
+    ui.app.sample_editor.voice_render = Some(|_, _, _, _, _, _| Ok(vec![0.25; 9_600]));
+    ui.click("Render");
+    ui.finish_worker();
+    assert!(visible(&mut ui, "Voice take length changed."));
+    ui.app.sample_editor.voice_render = Some(synthetic);
+    ui.click("Retry");
+    assert!(visible(&mut ui, "Apply take"));
+    assert!(!ui._root.path("edit.kinewright-assets/voice").exists());
+    assert_eq!(ui.doc().media_pool.len(), 1);
+}
+
+#[test]
+fn failed_storage_retries_the_rendered_samples() {
+    let mut ui = saved();
+    render(&mut ui);
+    let before = ui.doc().clone();
+    let directory = ui._root.path("edit.kinewright-assets");
+    std::fs::create_dir_all(&directory).unwrap();
+    let blocker = directory.join("voice");
+    std::fs::write(&blocker, b"keep").unwrap();
+    ui.click("Apply take");
+    ui.finish_worker();
+    assert_eq!(ui.doc(), &before);
+    assert_eq!(std::fs::read(&blocker).unwrap(), b"keep");
+    std::fs::remove_file(&blocker).unwrap();
+    ui.app.sample_editor.voice_render = None;
+    ui.click("Apply take");
+    assert_eq!(ui.doc().media_pool.len(), 2);
+    assert_ne!(ui.doc().clip(AUDIO).unwrap().asset, AssetId(1));
 }
