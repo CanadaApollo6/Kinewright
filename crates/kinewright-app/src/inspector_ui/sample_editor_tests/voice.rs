@@ -372,3 +372,95 @@ fn failed_storage_retries_the_rendered_samples() {
     assert_eq!(ui.doc().media_pool.len(), 2);
     assert_ne!(ui.doc().clip(AUDIO).unwrap().asset, AssetId(1));
 }
+
+#[test]
+fn eight_thousand_frame_take_relinks_at_its_probed_duration() {
+    use kinewright_core::Analysis as _;
+    let mut ui = saved();
+    ui.enter("sample_in", "4001");
+    ui.enter("sample_out", "12001");
+    ui.click("Trim");
+    assert_eq!(ui.audio(0).source, 4001..12001);
+    render(&mut ui);
+    ui.click("Apply take");
+    assert_eq!(ui.audio(0).source, 0..8000);
+    let mut doc = ui.doc().clone();
+    let take = &doc.media_pool[1];
+    let moved = ui.root.path("relocated.wav");
+    std::fs::rename(&take.path, &moved).unwrap();
+    let media = ui.app.focused().media().session.unwrap();
+    let probed = media.probe(&moved).unwrap();
+    assert_eq!(take.duration, probed.duration);
+    assert_eq!(take.fps, probed.fps);
+    Operation::RelinkAsset {
+        asset: take.id,
+        candidate: crate::media_workflow::build_relink_candidate(moved.clone(), &probed),
+        allow_unverified_source: false,
+    }
+    .apply(&mut doc)
+    .unwrap();
+    assert_eq!(doc.media_pool[1].path, moved);
+    assert_eq!(doc.tracks, ui.doc().tracks);
+}
+
+fn settle_voice_owner(ui: &mut Inspector) {
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        ui.app.poll_background(&ui.ctx);
+        if ui.app.focused().ja1_job.is_none() && ui.app.focused().ja1.is_some() {
+            ui.settle();
+            if ui.app.focused().ja1_job.is_none() {
+                return;
+            }
+        }
+        assert!(Instant::now() < until, "{}", ui.app.status);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn studio_isolation_applies_one_owned_take_and_restores_the_recording() {
+    let mut fixtures = crate::studio::tests::fixtures();
+    let mut ui = studio_inspector(&mut fixtures);
+    ui.convert();
+    settle_voice_owner(&mut ui);
+    ui.app.sample_editor.voice_model = Some(ui.root.path("deep-filter"));
+    ui.app.sample_editor.voice_render = Some(synthetic);
+    ui.finish_worker();
+    ui.finish_worker();
+    let before = ui.doc().clone();
+    let cut = ui.audio(0).clone();
+    let revision = ui.app.focused().revision;
+    render(&mut ui);
+    assert_eq!(ui.doc(), &before);
+    assert_eq!(ui.app.focused().revision, revision);
+    ui.click("Apply take");
+    settle_voice_owner(&mut ui);
+    let after = ui.doc().clone();
+    assert_eq!(
+        ui.app.focused().revision.0,
+        revision.0 + 1,
+        "{}",
+        ui.app.status
+    );
+    assert_eq!(after.tracks[0], before.tracks[0]);
+    assert_eq!(after.media_pool.len(), before.media_pool.len() + 1);
+    let replacement = after.asset(after.clip(AUDIO).unwrap().asset).unwrap();
+    assert_ne!(replacement.id, before.clip(AUDIO).unwrap().asset);
+    assert_eq!(ui.audio(0).source, 0..cut.source.end - cut.source.start);
+    assert_eq!(ui.audio(0).project(), cut.project());
+    let media = ui.app.focused().media().session.unwrap();
+    media
+        .verify_sample_source(replacement, &ExportCancellation::default())
+        .unwrap();
+    let (_, frames) = media
+        .measure_recording(replacement, &ExportCancellation::default())
+        .unwrap();
+    assert_eq!(frames, cut.source.end - cut.source.start);
+    ui.app.undo();
+    settle_voice_owner(&mut ui);
+    assert_eq!(ui.doc(), &before);
+    ui.app.redo();
+    settle_voice_owner(&mut ui);
+    assert_eq!(ui.doc(), &after);
+}
