@@ -631,6 +631,9 @@ fn check_later_overlap(codec: &str, filter: &str) {
         assert!(actual.samples == expected.samples, "{codec} at {second}");
         assert_eq!(actual.source_frames, None);
     }
+    let valid = read(reference.path(), 35).unwrap();
+    assert_eq!(valid.samples.len(), 96_000);
+    assert!(valid.samples.iter().any(|sample| sample.abs() > 0.1));
     let Err(MediaError::Backend(reason)) = read(damaged.path(), 35) else {
         panic!("the ambiguous edit must be refused for {codec}");
     };
@@ -653,4 +656,61 @@ fn later_timestamp_overlap_does_not_reject_an_earlier_pcm_edit() {
 #[test]
 fn later_timestamp_overlap_does_not_reject_an_earlier_compressed_edit() {
     check_later_overlap("aac", r"setts=ts=TS-max(0\,min(50\,(TS-35000)/2))");
+}
+
+#[test]
+fn a_backward_stamp_can_dispute_sound_inside_the_previous_packet() {
+    crate::initialize_ffmpeg().unwrap();
+    let clean = GeneratedMedia::ffmpeg(
+        "spectral-backward-stamp",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            r"aevalsrc=0.37*sin(2*PI*(150*t+3*t*t))|-0.21*sin(2*PI*230*t):s=48000:n=4800:d=37",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        "mkv",
+    );
+    for (overlap, stamps) in [
+        (35_000_u64, r"setts=ts=TS-90*gte(TS\,35000)"),
+        (500_u64, r"setts=ts=TS-90*gte(TS\,500)"),
+    ] {
+        let damaged = copied(
+            clean.path(),
+            &[],
+            &["-bsf:a", stamps, "-cluster_time_limit", "1"],
+            "mkv",
+        );
+        let read = |path: &Path, range| {
+            read_positioned_stereo(path, None, range, &ExportCancellation::default())
+        };
+        // The next packet contradicts the preceding one over 90 ms.
+        let boundary = (overlap - 90) * 48;
+        let safe = boundary - 480..boundary;
+        let original = read(clean.path(), safe.clone()).unwrap();
+        assert_eq!(original.samples.len(), 960);
+        assert!(original.samples.iter().any(|sample| sample.abs() > 0.1));
+        let actual = read(damaged.path(), safe).unwrap();
+        assert!(
+            actual.samples == original.samples,
+            "lost the unambiguous prefix"
+        );
+        for range in [
+            boundary + 10 * 48..boundary + 40 * 48 + 2047,
+            boundary..boundary + 1,
+            boundary - 1..boundary + 1,
+        ] {
+            let valid = read(clean.path(), range.clone()).unwrap();
+            assert_eq!(valid.samples.len() as u64, 2 * (range.end - range.start));
+            let Err(MediaError::Backend(reason)) = read(damaged.path(), range.clone()) else {
+                panic!("the conflicting samples must be refused at {range:?}");
+            };
+            assert!(
+                reason.contains("Cannot determine audio sample position"),
+                "{reason}"
+            );
+        }
+    }
 }
