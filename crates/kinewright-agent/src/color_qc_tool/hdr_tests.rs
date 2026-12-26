@@ -415,3 +415,60 @@ fn hdr_qc_only_publishes_programme_light_from_a_matching_completed_export() {
     let changed = inspect(&doc, &media, request).unwrap();
     assert!(changed["report"].get("programme_light").is_none());
 }
+
+#[test]
+fn missing_footage_elsewhere_does_not_erase_a_valid_hdr_frame_measurement() {
+    use kinewright_core::{AssetId, ColorDescription, DeliveryProfile, Export, ExportCancellation};
+
+    let root = TempDirectory::new("cc8-qc-unavailable");
+    let media = engine(&root);
+    let file = white_clip();
+    let later = root.path("second.mp4");
+    std::fs::copy(file.path(), &later).unwrap();
+    let mut doc = single_clip_document(media.probe(file.path()).unwrap());
+    doc.color_context = ColorContext::hdr_rec2020();
+    let mut second = media.probe(&later).unwrap();
+    second.id = AssetId(2);
+    let mut clip = doc.tracks[0].clips[0].clone();
+    clip.id = ClipId(2);
+    clip.timeline_start = doc.duration;
+    clip.asset = second.id;
+    doc.tracks[0].clips.push(clip);
+    doc.media_pool.push(second);
+    doc.duration = TimeCode(12);
+    doc.validate().unwrap();
+    let doc = Arc::new(doc);
+    let mut settings = DeliveryProfile::SourceMaster.export_settings(
+        &doc,
+        DeliveryEncodeDepth::Ten,
+        ExportCancellation::default(),
+    );
+    settings.delivery_color = ColorDescription::youtube_hlg();
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let movie = root.path("reference.mp4");
+    media
+        .export_document_reporting(Arc::clone(&doc), &movie, settings.clone(), tx)
+        .unwrap();
+    let args = json!({"frame":1,"delivery_lane":"youtube_hlg"});
+    let prior = inspect(&doc, &media, args.clone()).unwrap();
+    assert_eq!(prior["report"]["programme_light"]["frames_measured"], 12);
+    std::fs::remove_file(&later).unwrap();
+    assert!(!matches!(
+        media.programme_light_for_document(Arc::clone(&doc), &settings),
+        Ok(Some(_))
+    ));
+    let surviving = inspect(&doc, &media, args).unwrap();
+    assert!(surviving["report"].get("programme_light").is_none());
+    assert_eq!(
+        surviving["report"]["light_estimate"],
+        prior["report"]["light_estimate"]
+    );
+    assert!(
+        inspect(
+            &doc,
+            &media,
+            json!({"frame":8,"delivery_lane":"youtube_hlg"})
+        )
+        .is_err()
+    );
+}
