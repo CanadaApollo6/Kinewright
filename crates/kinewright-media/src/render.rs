@@ -9,11 +9,12 @@ use std::{
 };
 
 use kinewright_core::{
-    AssetId, BlendMode, ClipId, ColorBitDepth, ColorDescription, ColorMatrix, ColorPrimaries,
-    ColorProvenance, ColorRange, ColorSourceProfileAssumption, ColorTransfer, ColorWhitePoint,
-    Document, Effect, EffectId, EffectUniform, FrameTexture, LinearRgbaImage, MatteChannel,
-    MatteProofError, MediaError, MediaSourceFingerprint, Rational, ShapeKind, SourceColorRefusal,
-    TimeCode, Title, TrackId, classify_source_with_assumption, effect_descriptor,
+    AssetId, BlendMode, ClipId, ColorBitDepth, ColorDescription, ColorManagement, ColorMatrix,
+    ColorPrimaries, ColorProvenance, ColorRange, ColorSourceProfileAssumption, ColorTransfer,
+    ColorWhitePoint, Document, Effect, EffectId, EffectUniform, FrameTexture, LinearRgbaImage,
+    MatteChannel, MatteProofError, MediaError, MediaSourceFingerprint, Rational, ShapeKind,
+    SourceColorRefusal, SourceInterpretation, TimeCode, Title, TrackId, WorkingReference,
+    classify_source_with_assumption, effect_descriptor,
 };
 
 use crate::{
@@ -215,6 +216,7 @@ pub(crate) struct VideoSourceKey {
     /// fields, including confidence/provenance, so a same-id colour override
     /// always opens a decoder with the new interpretation.
     description: ColorDescriptionKey,
+    transform: InputSettings,
     assumption: Option<ColorSourceProfileAssumption>,
     fps: Rational,
     max_width: Option<u32>,
@@ -294,6 +296,7 @@ impl VideoSourceKey {
             path: path.to_path_buf(),
             fingerprint: fingerprint.into(),
             description: description.into(),
+            transform: InputSettings::default(),
             assumption,
             fps,
             max_width,
@@ -309,7 +312,21 @@ pub(crate) enum Generated {
     Solid([u8; 3]),
 }
 
-pub(crate) type TitleCacheKey = (ClipId, (u32, u32), Generated);
+pub(crate) type TitleCacheKey = (ClipId, (u32, u32), Generated, WorkingReference);
+
+fn generated_key(
+    document: &Document,
+    clip: ClipId,
+    resolution: (u32, u32),
+    content: Generated,
+) -> TitleCacheKey {
+    (
+        clip,
+        resolution,
+        content,
+        document.color_context.management.working_reference,
+    )
+}
 
 /// PF1 S2b-1: the readers' frames for one render, by (source, time).
 pub(crate) type SuppliedFrames = HashMap<(VideoSourceKey, i64), Result<WorkingFrame, MediaError>>;
@@ -323,7 +340,17 @@ enum Video<'a> {
     Supplied(&'a SuppliedFrames),
 }
 
+/// All project inputs to source resolution. Even an unsupported off-screen
+/// asset needs a stable key so reader retirement never opens a decoder.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+struct InputSettings {
+    working: WorkingReference,
+    interpretation: SourceInterpretation,
+    sdr_peak: Option<u32>,
+}
+
 fn source_key(
+    management: &ColorManagement,
     asset: &kinewright_core::MediaAsset,
     scale: RenderScale,
     inputs: Option<&crate::owned_io::PlaybackInputs>,
@@ -333,7 +360,7 @@ fn source_key(
     let assumption = d65_assumption(description);
     let (fingerprint, max_width) = (&asset.source_fingerprint, scale.max_width());
     let fps = asset.fps;
-    VideoSourceKey::new(
+    let mut key = VideoSourceKey::new(
         asset.id,
         &asset.path,
         fingerprint,
@@ -342,7 +369,17 @@ fn source_key(
         assumption,
         max_width,
     )
-    .with_authority(inputs, legacy)
+    .with_authority(inputs, legacy);
+    key.transform = InputSettings {
+        working: management.working_reference,
+        interpretation: management
+            .sources
+            .get(&asset.id)
+            .cloned()
+            .unwrap_or_default(),
+        sdr_peak: management.preview.target_peak_nits,
+    };
+    key
 }
 
 fn no_frame(asset: AssetId, at: TimeCode) -> MediaError {
@@ -572,7 +609,15 @@ pub(crate) fn document_source_keys(
     legacy: Option<&kinewright_core::LegacyMediaGrant>,
 ) -> HashSet<VideoSourceKey> {
     (document.media_pool.iter())
-        .map(|asset| source_key(asset, scale, inputs, legacy))
+        .map(|asset| {
+            source_key(
+                &document.color_context.management,
+                asset,
+                scale,
+                inputs,
+                legacy,
+            )
+        })
         .collect()
 }
 
@@ -653,7 +698,7 @@ pub(crate) fn reader_demand_with_inputs(
                     let content = Generated::Title(layer.title.clone().settled(resolution));
                     demand
                         .generated_keys
-                        .push((layer.clip, resolution, content));
+                        .push(generated_key(document, layer.clip, resolution, content));
                     generated = generated.saturating_add(working_bytes(resolution));
                     continue;
                 }
@@ -661,7 +706,7 @@ pub(crate) fn reader_demand_with_inputs(
                     let content = Generated::Solid([layer.color.r, layer.color.g, layer.color.b]);
                     demand
                         .generated_keys
-                        .push((layer.clip, resolution, content));
+                        .push(generated_key(document, layer.clip, resolution, content));
                     generated = generated.saturating_add(working_bytes(resolution));
                     continue;
                 }
@@ -670,7 +715,13 @@ pub(crate) fn reader_demand_with_inputs(
             let Some(asset) = document.asset(video.source.asset) else {
                 continue;
             };
-            let key = source_key(asset, scale, inputs, legacy_media);
+            let key = source_key(
+                &document.color_context.management,
+                asset,
+                scale,
+                inputs,
+                legacy_media,
+            );
             let max_width = key.max_width;
             if unmeasured.contains(&key) {
                 continue;
@@ -1721,6 +1772,7 @@ impl FrameRenderer {
                 continue;
             };
             let key = source_key(
+                &document.color_context.management,
                 asset,
                 scale,
                 self.inputs.as_deref(),
@@ -1850,6 +1902,7 @@ impl FrameRenderer {
                     ))
                 })?;
                 let key = source_key(
+                    &document.color_context.management,
                     asset,
                     scale,
                     self.inputs.as_deref(),
@@ -1911,13 +1964,11 @@ impl FrameRenderer {
             }
             TimelineVisualLayer::Title(layer) => {
                 let content = Generated::Title(layer.title.settled(resolution));
+                let key = generated_key(document, layer.clip, resolution, content);
                 Ok(DecodedLayer {
-                    identity: Some((
-                        ResidentContent::Generated((layer.clip, resolution, content.clone())),
-                        TimeCode::ZERO,
-                    )),
+                    identity: Some((ResidentContent::Generated(key.clone()), TimeCode::ZERO)),
                     clip: layer.clip,
-                    frame: self.generated_frame(layer.clip, resolution, content)?,
+                    frame: self.generated_frame(key)?,
                     effects: layer.effects,
                     transition: layer.transition,
                     mode: pixels(layer.blend_mode),
@@ -1929,13 +1980,11 @@ impl FrameRenderer {
             }
             TimelineVisualLayer::Solid(layer) => {
                 let content = Generated::Solid([layer.color.r, layer.color.g, layer.color.b]);
+                let key = generated_key(document, layer.clip, resolution, content);
                 Ok(DecodedLayer {
-                    identity: Some((
-                        ResidentContent::Generated((layer.clip, resolution, content.clone())),
-                        TimeCode::ZERO,
-                    )),
+                    identity: Some((ResidentContent::Generated(key.clone()), TimeCode::ZERO)),
                     clip: layer.clip,
-                    frame: self.generated_frame(layer.clip, resolution, content)?,
+                    frame: self.generated_frame(key)?,
                     effects: layer.effects,
                     transition: layer.transition,
                     mode: pixels(layer.blend_mode),
@@ -1982,13 +2031,8 @@ impl FrameRenderer {
 
     /// A title raster or (MO2 R3) an opaque solid fill, converted to working
     /// space by the shared generated-content path and cached.
-    fn generated_frame(
-        &mut self,
-        clip: ClipId,
-        resolution: (u32, u32),
-        content: Generated,
-    ) -> Result<WorkingFrame, MediaError> {
-        let key = (clip, resolution, content);
+    fn generated_frame(&mut self, key: TitleCacheKey) -> Result<WorkingFrame, MediaError> {
+        let resolution = key.1;
         if let Some(used) = &mut self.used_titles {
             used.insert(key.clone());
         }
@@ -2268,6 +2312,7 @@ impl FrameRenderer {
                             continue;
                         };
                         let key = source_key(
+                            &document.color_context.management,
                             asset,
                             scale,
                             self.inputs.as_deref(),
@@ -3089,6 +3134,7 @@ mod tests {
             ClipId(1),
             (1, 1),
             Generated::Title(Title::default()),
+            WorkingReference::default(),
         )));
         let changed = make(ResidentContent::Generated((
             ClipId(1),
@@ -3097,6 +3143,7 @@ mod tests {
                 text: "changed".into(),
                 ..Title::default()
             }),
+            WorkingReference::default(),
         )));
         assert_ne!(
             original, changed,
@@ -3212,7 +3259,12 @@ mod tests {
     }
 
     fn title_key(id: u64) -> TitleCacheKey {
-        (ClipId(id), (1, 1), Generated::Title(Title::default()))
+        (
+            ClipId(id),
+            (1, 1),
+            Generated::Title(Title::default()),
+            WorkingReference::default(),
+        )
     }
 
     /// A one-clip title timeline, so the LUT plumbing can be exercised without
