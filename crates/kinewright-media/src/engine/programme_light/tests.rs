@@ -136,18 +136,18 @@ fn exact_job_and_grade_are_required_even_after_an_undo() {
     miss(&media, &doc, &changed);
     let mut target = OutputTarget::new(DeliveryLane::YoutubeHlg);
     target.target_peak_nits = Some(600);
-    let mut other = doc.clone();
+    let mut other = Arc::clone(&doc);
     Arc::make_mut(&mut other)
         .color_context
         .management
         .outputs
         .insert(target.lane, target);
     miss(&media, &other, &job);
-    other = doc.clone();
+    other = Arc::clone(&doc);
     Arc::make_mut(&mut other).media_pool[0].source_fingerprint =
         kinewright_core::MediaSourceFingerprint::unknown();
     miss(&media, &other, &job);
-    other = doc.clone();
+    other = Arc::clone(&doc);
     Arc::make_mut(&mut other).duration = TimeCode(1);
     miss(&media, &other, &job);
     let clip = doc.tracks[0].clips[0].id;
@@ -159,7 +159,7 @@ fn exact_job_and_grade_are_required_even_after_an_undo() {
             id: EffectId(1),
             name: "primary_correction".into(),
             parameters: [("exposure_milli_stops".into(), ParamValue::Integer(-1000))].into(),
-            keyframes: Default::default(),
+            keyframes: std::collections::BTreeMap::new(),
         },
     }
     .apply(Arc::make_mut(&mut doc))
@@ -222,7 +222,7 @@ fn cancelled_failed_and_ordinary_sdr_exports_do_not_publish() {
     std::fs::create_dir(&busy).unwrap();
     assert!(media.export(&busy, job.clone(), tx.clone()).is_err());
     miss(&media, &doc, &job);
-    let mut plain = doc.clone();
+    let mut plain = Arc::clone(&doc);
     Arc::make_mut(&mut plain).color_context = ColorContext::sdr_rec709();
     let sdr = DeliveryProfile::SourceMaster.export_settings(
         &plain,
@@ -390,4 +390,34 @@ fn frame_estimates_even_over_the_entire_timeline_do_not_populate_the_cache() {
         );
     }
     miss(&media, &doc, &job);
+}
+
+#[test]
+fn repeat_exports_refresh_one_entry_and_the_oldest_distinct_job_expires() {
+    let dir = TempDirectory::new("light-eviction");
+    let (engine, doc, first) = fixture(&dir);
+    let origin = MediaSourceOrigin::new_project();
+    let media = engine.legacy_media(origin.legacy_media().unwrap(), Arc::clone(&doc));
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let mut job = first.clone();
+    for (index, offset) in [0, 1, 2, 2, 3, 4].into_iter().enumerate() {
+        job.video_bitrate = first.video_bitrate + offset;
+        media
+            .export(
+                &dir.path(&format!("job-{index}.mp4")),
+                job.clone(),
+                tx.clone(),
+            )
+            .unwrap();
+        assert!(
+            media
+                .programme_light_for_document(Arc::clone(&doc), &job)
+                .unwrap()
+                .is_some()
+        );
+        let oldest = media
+            .programme_light_for_document(Arc::clone(&doc), &first)
+            .unwrap();
+        assert_eq!(oldest.is_some(), offset < 4);
+    }
 }
