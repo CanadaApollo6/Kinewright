@@ -469,9 +469,24 @@ fn empty_hdr_roi_keeps_the_full_moving_matte_coverage() {
         coverage_by_frame: BTreeMap::from([
             (
                 TimeCode(0),
-                raster_4x2(|x, _| [u8::from(x == 3), 0, 0, 255]),
+                raster_4x2(|x, _| {
+                    if x == 3 {
+                        [1, 1, 1, 255]
+                    } else {
+                        [0, 0, 0, 255]
+                    }
+                }),
             ),
-            (TimeCode(1), raster_4x2(|x, _| [u8::from(x < 2), 0, 0, 255])),
+            (
+                TimeCode(1),
+                raster_4x2(|x, _| {
+                    if x < 2 {
+                        [1, 1, 1, 255]
+                    } else {
+                        [0, 0, 0, 255]
+                    }
+                }),
+            ),
         ]),
         ..Default::default()
     };
