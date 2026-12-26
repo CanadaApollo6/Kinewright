@@ -24,7 +24,9 @@ use kinewright_core::{
 
 mod hdr;
 mod matching;
+mod source;
 use matching::{MatchIntent, MatchPlan};
+use source::ScopeSource;
 
 use crate::{
     app::KinewrightApp,
@@ -173,41 +175,6 @@ enum Sample {
 }
 
 type ScopeResult = Result<Sample, WorkerError>;
-
-/// Compare session input identities without retaining an owned source or
-/// reading any media on the paint thread.
-#[derive(Debug, Default)]
-struct ScopeSource {
-    legacy: Option<kinewright_core::LegacyMediaIdentity>,
-    studio: std::sync::Weak<kinewright_media::owned_io::PlaybackInputs>,
-    space: WorkingSpace,
-}
-
-impl ScopeSource {
-    fn for_session(session: &crate::project::ProjectSession) -> Self {
-        Self {
-            legacy: session.legacy_media().map(|grant| grant.identity()),
-            studio: session
-                .studio
-                .manual_inputs
-                .as_ref()
-                .map(Arc::downgrade)
-                .unwrap_or_default(),
-            space: session
-                .view()
-                .color_context
-                .management
-                .working_reference
-                .space,
-        }
-    }
-
-    fn matches(&self, other: &Self) -> bool {
-        self.legacy == other.legacy
-            && self.studio.ptr_eq(&other.studio)
-            && self.space == other.space
-    }
-}
 
 #[derive(Debug)]
 struct ScopeResponse {
@@ -441,13 +408,6 @@ impl ColorScopesState {
         self.current.is_some() || self.hdr.current.is_some()
     }
 
-    fn observe_source(&mut self, source: ScopeSource) {
-        if !self.source.matches(&source) {
-            self.invalidate(false);
-            self.source = source;
-        }
-    }
-
     #[must_use]
     pub(crate) const fn is_pending(&self) -> bool {
         self.pending.is_some()
@@ -658,6 +618,7 @@ impl ColorScopesState {
         matching: Option<MatchIntent>,
         run: impl FnOnce() -> ScopeResult + Send + 'static,
     ) {
+        self.source.bind_media();
         self.current_context = Some(key);
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
@@ -896,7 +857,7 @@ impl KinewrightApp {
             .management
             .working_reference;
         self.color_scopes
-            .observe_source(ScopeSource::for_session(self.focused()));
+            .observe_source(&self.projects[self.focused_project]);
         self.color_scopes.observe_context(screen, revision, frame);
         let hdr = reference.space == WorkingSpace::Hdr2020;
         self.scope_view_controls(ui, hdr);
@@ -915,7 +876,7 @@ impl KinewrightApp {
         self.scope_matte_controls(ui);
         self.poll_scopes(ui);
 
-        let can_sample = !self.color_scopes.is_pending();
+        let can_sample = self.color_scopes.source.available() && !self.color_scopes.is_pending();
         let mut sample = false;
         ui.horizontal_wrapped(|ui| {
             if ui

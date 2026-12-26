@@ -75,6 +75,7 @@ impl KinewrightApp {
             .working_reference
             .space
             != WorkingSpace::Sdr709
+            || !scopes.source.available()
             || !self.scopes_paused()
             || session.ja1_read_only()
             || session
