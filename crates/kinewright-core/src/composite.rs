@@ -1204,34 +1204,62 @@ struct MovedTrack {
     inner: TrackId,
 }
 
-/// Frame zero can hold one sample less than the first selected frame.
-/// If a recording would spill past its last frame, start the shot at the
-/// preceding whole-sample boundary and show only the selected window.
+/// Rebase a recording directly when it fits. A nested shot also has
+/// internal frame boundaries, so preserve their 48 kHz phase together.
 fn shot_origin(
     doc: &Document,
     selected: &BTreeSet<ClipId>,
     start: TimeCode,
 ) -> Result<TimeCode, OpError> {
+    if !doc.fps.is_valid() {
+        return Err(OpError::TimeOverflow);
+    }
+    let frames = u64::from(doc.fps.numerator());
+    let samples = u64::from(doc.fps.denominator()) * u64::from(AUDIO_EDIT_RATE);
+    let period = i64::try_from(frames / crate::audible::gcd(frames, samples))
+        .map_err(|_| OpError::TimeOverflow)?;
+    let aligned = TimeCode(start.0 - start.0 % period);
+    if aligned == start {
+        return Ok(start);
+    }
     let sample = |frame| frame_to_samples(frame, AUDIO_EDIT_RATE, doc.fps);
     let first = sample(start);
+    let mut seen = BTreeSet::new();
     for clip in doc.tracks.iter().flat_map(|track| &track.clips) {
-        let Some(audio) = clip.sample_audio() else {
-            continue;
-        };
         if !selected.contains(&clip.id) {
             continue;
         }
-        let end = audio.frames(doc.fps)?.end;
-        let local_end = end.checked_sub(start).ok_or(OpError::TimeOverflow)?;
-        if audio.project()?.end > first.saturating_add(sample(local_end)) {
-            let frames = u64::from(doc.fps.numerator());
-            let samples = u64::from(doc.fps.denominator()) * u64::from(AUDIO_EDIT_RATE);
-            let period = i64::try_from(frames / crate::audible::gcd(frames, samples))
-                .map_err(|_| OpError::TimeOverflow)?;
-            return Ok(TimeCode(start.0 - start.0 % period));
+        if let Some(audio) = clip.sample_audio() {
+            let end = audio.frames(doc.fps)?.end;
+            let local_end = end.checked_sub(start).ok_or(OpError::TimeOverflow)?;
+            if audio.project()?.end > first.saturating_add(sample(local_end)) {
+                return Ok(aligned);
+            }
+        } else if let ClipContent::Composite(id) = clip.content
+            && contains_sample_audio(doc, id, &mut seen)
+        {
+            return Ok(aligned);
         }
     }
     Ok(start)
+}
+
+fn contains_sample_audio(
+    doc: &Document,
+    id: CompositeId,
+    seen: &mut BTreeSet<CompositeId>,
+) -> bool {
+    seen.insert(id)
+        && doc.composite_timeline(id).is_some_and(|shot| {
+            shot.tracks
+                .iter()
+                .flat_map(|track| &track.clips)
+                .any(|clip| match clip.content {
+                    ClipContent::SampleAudio(_) => true,
+                    ClipContent::Composite(child) => contains_sample_audio(doc, child, seen),
+                    _ => false,
+                })
+        })
 }
 
 /// Move the selected clips onto matching tracks of the last shot.

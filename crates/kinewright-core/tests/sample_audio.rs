@@ -675,9 +675,14 @@ fn nested_long_frame_keeps_linked_picture_and_sound_in_the_same_window() {
     }
     .apply(&mut doc)
     .unwrap();
-    edit(1, AudioEdit::Convert { decoded_frames: 8008 })
-        .apply(&mut doc)
-        .unwrap();
+    edit(
+        1,
+        AudioEdit::Convert {
+            decoded_frames: 8008,
+        },
+    )
+    .apply(&mut doc)
+    .unwrap();
     let original = doc.tracks[0].clips[0].sample_audio().unwrap().clone();
     assert_eq!(original.project().unwrap(), 9609..11211);
     let pair = |doc: &Document| doc.tracks.iter().map(|track| track.clips[0].id).collect();

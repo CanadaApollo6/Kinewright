@@ -242,11 +242,12 @@ impl AudioSampleSpan {
                 project_start.clamp(start, end)
             };
             let last = project_end.clamp(first, end);
-            // A cut advances both clocks equally. Scale their displacement
-            // once so both pieces read the same source at their shared edge.
-            let project_origin = scale(audio.at.saturating_sub(audio.source.start));
-            let source_origin = scale(audio.source.start.saturating_sub(audio.at));
-            let source_at = |sample: u64| source_origin.saturating_add(sample - project_origin);
+            // Fit the projected duration to the selection, then crop it.
+            // If only one partial edge fits, keep the last full source
+            // sample. An extra sample can only touch the trailing fraction.
+            let source_origin =
+                scale(audio.source.start).max(scale(audio.source.end).saturating_sub(end - start));
+            let source_at = |sample: u64| source_origin.saturating_add(sample - start);
             return Self {
                 project_start: first,
                 project_end: last,
