@@ -59,6 +59,8 @@ use crate::{
 };
 
 pub(crate) mod packet_index;
+mod positioned;
+pub(crate) use positioned::{MAX_SEEK_FRAME, read_positioned_stereo};
 mod sample_clock;
 use packet_index::{
     Counting, Found, INDEXES, LiveRun, PacketCount, PacketCursor, PacketIndex, Recording,
@@ -3878,6 +3880,7 @@ impl AudioMixSource {
                     // After an interruption playback cannot wait for all that
                     // to be decoded again.
                     run_origin: (played == 0).then_some(*run_origin),
+                    positioned: false,
                 };
                 (path, options, decoder)
             }
@@ -5406,6 +5409,7 @@ struct ReadOptions<'a> {
     live: Option<&'a LiveRun>,
     /// Where the clip this reads a part of begins, when that is not here.
     run_origin: Option<u64>,
+    positioned: bool,
 }
 
 /// One audio stream of a file, open but still at its start.
@@ -5418,6 +5422,7 @@ struct OpenedStream {
     /// The output sample to seek to first. At zero the read has to begin at
     /// the start of the file.
     seek: u64,
+    edit_offset: Option<i64>,
 }
 
 impl OpenedStream {
@@ -5453,7 +5458,13 @@ impl OpenedStream {
             // after overlap priming. Preserve this segment’s original decode.
             options.run_origin.unwrap_or(start_sample)
         };
-        let seek = target.saturating_sub(preroll_samples(output_rate));
+        let edit_offset = options
+            .positioned
+            .then(|| positioned::picture_offset(&input, options.source, &stream))
+            .transpose()?;
+        let seek = target
+            .saturating_sub_signed(edit_offset.unwrap_or(0))
+            .saturating_sub(preroll_samples(output_rate));
         let decoder = open_audio_decoder(&mut input, path, options.source, index, seek != 0)?;
         let rate = decoder.rate();
         let stream = input.stream(index).expect("selected audio stream exists");
@@ -5473,6 +5484,7 @@ impl OpenedStream {
             stream,
             target,
             seek,
+            edit_offset,
         })
     }
 
@@ -5485,7 +5497,7 @@ impl OpenedStream {
         options: &ReadOptions<'_>,
     ) -> Result<(Self, Option<Arc<PacketIndex>>), MediaError> {
         let latest = start_sample.max(options.run_origin.unwrap_or(0));
-        let may_seek = latest > preroll_samples(output_rate);
+        let may_seek = options.positioned || latest > preroll_samples(output_rate);
         // The second time is for a file that was replaced during the first.
         for _ in 0..2 {
             let recording = may_seek
@@ -5572,6 +5584,8 @@ pub(crate) struct AudioDecoder {
     target_sample: u64,
     end_sample: u64,
     begun: Begun,
+    /// Only precision edits require strict packet reads and a picture-relative clock.
+    edit_offset: Option<i64>,
     /// Counts output samples once the first frame is placed.
     clock: Option<SampleClock>,
     /// Counts the file's packets while a read from the start passes them.
@@ -5654,6 +5668,7 @@ impl AudioDecoder {
             stream,
             target: target_sample,
             seek: _,
+            edit_offset,
         } = opened;
         Ok(Self {
             legacy_media: crate::locator::capture(),
@@ -5667,6 +5682,7 @@ impl AudioDecoder {
             target_sample,
             end_sample: range.end,
             begun,
+            edit_offset,
             clock: None,
             count: None,
             cancel: options.cancel.clone(),
@@ -5805,23 +5821,28 @@ impl AudioDecoder {
             if self.finished || self.eof_sent {
                 return Ok(None);
             }
-            if let Some(packet) = self.read_packet()? {
-                if let Begun::Sought(Some(packets)) = &mut self.begun {
-                    packets.follow(packet.position());
-                }
-                if let Err(error) = self.decoder.send_packet(&packet) {
-                    if let Some(count) = &mut self.count {
-                        count.turned_down(error);
-                    }
-                    return Err(media_error(&self.path, "audio decode failed", error));
-                }
-            } else {
-                self.decoder.send_eof().map_err(|error| {
-                    media_error(&self.path, "audio decoder flush failed", error)
-                })?;
-                self.eof_sent = true;
-            }
+            self.send_next_packet()?;
         }
+    }
+
+    fn send_next_packet(&mut self) -> Result<(), MediaError> {
+        if let Some(packet) = self.read_packet()? {
+            if let Begun::Sought(Some(packets)) = &mut self.begun {
+                packets.follow(packet.position());
+            }
+            if let Err(error) = self.decoder.send_packet(&packet) {
+                if let Some(count) = &mut self.count {
+                    count.turned_down(error);
+                }
+                return Err(media_error(&self.path, "audio decode failed", error));
+            }
+        } else {
+            self.decoder
+                .send_eof()
+                .map_err(|error| media_error(&self.path, "audio decoder flush failed", error))?;
+            self.eof_sent = true;
+        }
+        Ok(())
     }
 
     /// The stream's next packet, or `None` at the end of the file. `FFmpeg` steps
@@ -5842,6 +5863,13 @@ impl AudioDecoder {
             }
             match read {
                 Ok(()) if packet.stream() == self.stream.index => {
+                    if self.edit_offset.is_some() && packet.is_corrupt() {
+                        return Err(media_error(
+                            &self.path,
+                            "audio read failed",
+                            ffmpeg::Error::InvalidData,
+                        ));
+                    }
                     if let Some(count) = &mut self.count {
                         count.packet(&packet)?;
                     }
@@ -5853,7 +5881,10 @@ impl AudioDecoder {
                     // Whatever is missing here, the count would miss too.
                     self.count = None;
                     damaged += 1;
-                    if error == OUT_OF_MEMORY || damaged == MAX_FAILED_READS {
+                    if self.edit_offset.is_some()
+                        || error == OUT_OF_MEMORY
+                        || damaged == MAX_FAILED_READS
+                    {
                         return Err(media_error(&self.path, "audio read failed", error));
                     }
                 }
@@ -5861,25 +5892,39 @@ impl AudioDecoder {
         }
     }
 
-    // FFmpeg frame receipt, resampling, and clipping form one ordered state transition.
-    fn receive_frame_with(
-        &mut self,
-        observe: &mut impl FnMut(&ffmpeg::frame::Audio) -> Result<(), MediaError>,
-    ) -> Result<Option<Vec<f32>>, MediaError> {
+    fn receive_decoded(&mut self) -> Result<Option<ffmpeg::frame::Audio>, MediaError> {
         let mut decoded = ffmpeg::frame::Audio::empty();
         if let Err(error) = self.decoder.receive_frame(&mut decoded) {
             self.input.check()?;
-            if error == OUT_OF_MEMORY {
+            let expected = if self.eof_sent {
+                ffmpeg::Error::Eof
+            } else {
+                ffmpeg::Error::Other {
+                    errno: ffmpeg::error::EAGAIN,
+                }
+            };
+            if error == OUT_OF_MEMORY || (self.edit_offset.is_some() && error != expected) {
                 return Err(media_error(&self.path, "audio decode failed", error));
             }
             return Ok(None);
         }
         self.input.audio(&decoded)?;
-        let pts = decoded.timestamp();
         if decoded.channel_layout().is_empty() {
             let layout = ffmpeg::ChannelLayout::default(i32::from(decoded.channels()));
             decoded.set_channel_layout(layout);
         }
+        Ok(Some(decoded))
+    }
+
+    // FFmpeg frame receipt, resampling, and clipping form one ordered state transition.
+    fn receive_frame_with(
+        &mut self,
+        observe: &mut impl FnMut(&ffmpeg::frame::Audio) -> Result<(), MediaError>,
+    ) -> Result<Option<Vec<f32>>, MediaError> {
+        let Some(decoded) = self.receive_decoded()? else {
+            return Ok(None);
+        };
+        let pts = decoded.timestamp();
         observe(&decoded)?;
         if self.resampler.is_none() {
             self.place_first_frame(&decoded, pts)?;
@@ -5951,13 +5996,7 @@ impl AudioDecoder {
         i64::try_from(samples).unwrap_or(i64::MAX)
     }
 
-    /// Set up the resampler, and number the first decoded frame so that a read
-    /// from the middle of the file numbers its samples as one from the start.
-    fn place_first_frame(
-        &mut self,
-        decoded: &ffmpeg::frame::Audio,
-        pts: Option<i64>,
-    ) -> Result<(), MediaError> {
+    fn start_resampler(&mut self, decoded: &ffmpeg::frame::Audio) -> Result<(), MediaError> {
         let output_layout =
             ffmpeg::ChannelLayout::default(i32::try_from(self.output_channels).unwrap_or(1));
         self.resampler = Some(
@@ -5971,6 +6010,17 @@ impl AudioDecoder {
             )
             .map_err(|error| media_error(&self.path, "could not create audio resampler", error))?,
         );
+        Ok(())
+    }
+
+    /// Set up the resampler, and number the first decoded frame so that a read
+    /// from the middle of the file numbers its samples as one from the start.
+    fn place_first_frame(
+        &mut self,
+        decoded: &ffmpeg::frame::Audio,
+        pts: Option<i64>,
+    ) -> Result<(), MediaError> {
+        self.start_resampler(decoded)?;
         let first = match &mut self.begun {
             Begun::AtStart => None,
             Begun::Sought(packets) => packets
@@ -5995,6 +6045,15 @@ impl AudioDecoder {
             self.clock = Some(SampleClock::starting_at(first, self.output_rate));
             return Ok(());
         };
+        self.clock = Some(self.aligned_clock(decoded, first)?.at_any_offset());
+        Ok(())
+    }
+
+    fn aligned_clock(
+        &mut self,
+        decoded: &ffmpeg::frame::Audio,
+        first: i64,
+    ) -> Result<SampleClock, MediaError> {
         // The resampler's filter repeats after this many samples in and out.
         // Start it where a read from the start of the file would be.
         let common = greatest_common_divisor(decoded.rate(), self.output_rate);
@@ -6006,6 +6065,9 @@ impl AudioDecoder {
         );
         let mut early = usize::try_from(first.rem_euclid(cycle)).unwrap_or(0);
         while early > 0 {
+            if self.edit_offset.is_some() {
+                packet_index::check_wanted(self.cancel.as_ref())?;
+            }
             // A cycle is a whole second between some rates.
             let part = early.min(LEAD_IN_SAMPLES);
             early -= part;
@@ -6022,8 +6084,7 @@ impl AudioDecoder {
             }
             clock.place(None, self.resample(&silence)?.samples());
         }
-        self.clock = Some(clock.at_any_offset());
-        Ok(())
+        Ok(clock)
     }
 
     fn resample(

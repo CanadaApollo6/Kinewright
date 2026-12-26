@@ -245,3 +245,76 @@ fn eight_bit_sound_is_led_in_by_silence() {
         assert!(chunk.iter().all(|sample| *sample == 0.0));
     }
 }
+
+#[test]
+fn ambiguous_packet_positions_are_rejected() {
+    crate::initialize_ffmpeg().unwrap();
+    let sound = encoded(48_000, &["-c:a", "pcm_s16le"], "mkv");
+    let repeated = copied(sound.path(), &[], &["-bsf:a", "setts=ts=0"], "mkv");
+    let read = read_positioned_stereo(
+        repeated.path(),
+        None,
+        0..144_000,
+        &ExportCancellation::default(),
+    );
+    assert!(matches!(read, Err(MediaError::Backend(_))));
+}
+
+#[test]
+fn aac_with_noise_synthesis_matches_on_both_sides_of_a_late_seek() {
+    crate::initialize_ffmpeg().unwrap();
+    let file = GeneratedMedia::ffmpeg(
+        "positioned-aac",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.3*sin(2*PI*451*t)+0.05*(random(0)-0.5):s=44100:d=35",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "64k",
+        ],
+        "m4a",
+    );
+    let read = |range| {
+        read_positioned_stereo(file.path(), None, range, &ExportCancellation::default()).unwrap()
+    };
+    let from = 28 * 48_000;
+    let end = 34 * 48_000;
+    let whole = read(from..end);
+    assert_eq!(whole.samples.len() as u64, 2 * (end - from));
+    assert!(whole.samples.iter().any(|s| s.abs() > 0.01));
+    for start in [from + 701, 30 * 48_000 - 509, 32 * 48_000 + 111] {
+        let seek = read(start..start + 4_800);
+        let offset = usize::try_from(2 * (start - from)).unwrap();
+        assert!(
+            seek.samples == whole.samples[offset..offset + 9_600],
+            "at {start}"
+        );
+    }
+}
+
+#[test]
+fn rounded_matroska_stamps_agree_across_the_gap() {
+    crate::initialize_ffmpeg().unwrap();
+    let source = encoded(48_000, &["-c:a", "pcm_s16le"], "mkv");
+    let file = with_hole(source.path());
+    let read = |range| {
+        read_positioned_stereo(file.path(), None, range, &ExportCancellation::default()).unwrap()
+    };
+    let whole = read(0..400_000);
+    let end = whole.source_frames.unwrap();
+    assert!(end.abs_diff(360_000) <= 48);
+    assert!(
+        whole.samples[2 * 97_000..2 * 167_000]
+            .iter()
+            .all(|s| *s == 0.0)
+    );
+    for start in [0, 95_000, 104_000, 165_000, 240_000, end - 321] {
+        let part = read(start..start + 6_000);
+        let first = usize::try_from(2 * start).unwrap();
+        let last = (first + 12_000).min(whole.samples.len());
+        assert!(part.samples == whole.samples[first..last], "at {start}");
+    }
+}

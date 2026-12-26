@@ -6,9 +6,8 @@ use kinewright_core::{ExportCancellation, MediaAsset, MediaError};
 
 use super::{MediaAuthority, SessionMedia};
 use crate::{
-    audio::AudioDecoder,
+    audio::{MAX_SEEK_FRAME, read_positioned_stereo},
     decode::backend,
-    export::AUDIO_RATE,
     owned_io::CertifiedSource,
     sha256::{FileStamp, open_regular_file},
     spectral::{BINS, MAX_QUERY_FRAMES, StereoExcerpt},
@@ -17,9 +16,6 @@ use crate::{
 // The widest synthesis window touching an output frame extends at most
 // one window minus one frame past it. BINS includes DC and Nyquist.
 const GUARD: u64 = 2 * (BINS as u64 - 1) - 1;
-
-// FFmpeg seeks in signed microseconds.
-const MAX_SEEK_FRAME: u64 = i64::MAX as u64 / 1_000_000 * AUDIO_RATE as u64;
 
 /// One bounded stereo decode, with context shared by analysis and repair.
 #[derive(Debug)]
@@ -60,6 +56,8 @@ impl SpectralAudio {
 impl SessionMedia {
     /// Read up to 30 seconds of absolute, half-open 48 kHz stereo frames.
     /// Run on a worker. The reader adds both FFT guards and checks the source.
+    /// Frame zero is the selected picture's origin, or the selected audio
+    /// stream's origin without picture. Packet gaps occupy silent frames.
     ///
     /// # Errors
     /// Rejects invalid or wholly out-of-source ranges, lost admission, changed
@@ -159,22 +157,10 @@ fn decode(
 ) -> Result<SpectralAudio, MediaError> {
     let start = frames.start.saturating_sub(GUARD);
     let end = frames.end + GUARD;
-    let mut decoder =
-        AudioDecoder::open_cancellable(path, AUDIO_RATE, 2, start..end, source, cancellation)?;
-    let limit = usize::try_from(2 * (end - start)).map_err(backend)?;
-    let mut samples = Vec::new();
-    samples.try_reserve_exact(limit).map_err(backend)?;
-    while samples.len() < limit {
-        check_cancel(cancellation)?;
-        let Some(chunk) = decoder.next_chunk()? else {
-            break;
-        };
-        let take = chunk.len().min(limit - samples.len());
-        samples.extend_from_slice(&chunk[..take]);
+    let read = read_positioned_stereo(path, source, start..end, cancellation)?;
+    if let Some(eof) = read.source_frames {
+        frames.end = frames.end.min(eof);
     }
-    check_cancel(cancellation)?;
-    let decoded_end = start + (samples.len() / 2) as u64;
-    frames.end = frames.end.min(decoded_end);
     if frames.is_empty() {
         return Err(MediaError::Backend(
             "No audio in the requested range".into(),
@@ -183,8 +169,8 @@ fn decode(
     Ok(SpectralAudio {
         frames,
         start,
-        source_frames: (decoded_end < end).then_some(decoded_end),
-        samples,
+        source_frames: read.source_frames,
+        samples: read.samples,
     })
 }
 

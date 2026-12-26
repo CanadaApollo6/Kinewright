@@ -418,7 +418,7 @@ fn a_guard_ending_inside_a_packet_gap_is_not_eof() {
         assert_eq!(read.source_frames(), None);
         let start = usize::try_from(query.start.saturating_sub(2047)).unwrap();
         let end = usize::try_from(query.end + 2047).unwrap();
-        assert!(read.excerpt().samples == &expected[2 * start..2 * end]);
+        assert_eq!(read.excerpt().samples, &expected[2 * start..2 * end]);
     }
 }
 
@@ -433,7 +433,7 @@ fn a_hole_keeps_later_sound_and_repairs_on_the_source_clock() {
         .read_spectral_audio(&asset, 0..400_000, &cancel)
         .unwrap();
     assert_eq!(whole.source_frames(), Some(360_000));
-    assert!(whole.excerpt().samples == expected);
+    assert_eq!(whole.excerpt().samples, expected);
     let repair = SpectralRepair {
         frames: 167_927..245_023,
         band_hz: 100..7800,
@@ -454,9 +454,9 @@ fn a_hole_keeps_later_sound_and_repairs_on_the_source_clock() {
         let start = usize::try_from(input.start).unwrap();
         let end = usize::try_from((query.end + 2047).min(360_000)).unwrap();
         assert!(input.samples == &expected[2 * start..2 * end], "{query:?}");
-        assert!(
-            repair.apply(input, output.clone()).unwrap()
-                == repair.apply(whole.excerpt(), output).unwrap()
+        assert_eq!(
+            repair.apply(input, output.clone()).unwrap(),
+            repair.apply(whole.excerpt(), output).unwrap()
         );
     }
     assert!(
@@ -492,17 +492,22 @@ fn delayed_sound_starts_at_its_position_relative_to_picture() {
     let asset = asset(&file);
     let media = legacy(&engine, &asset);
     let cancel = ExportCancellation::default();
-    for query in [0..144_000, 240_000..270_000, 300_000..361_000] {
+    for query in [
+        0..144_000,
+        240_000..255_000,
+        240_000..270_000,
+        300_000..361_000,
+    ] {
         let read = media
             .read_spectral_audio(&asset, query.clone(), &cancel)
-            .unwrap();
+            .unwrap_or_else(|error| panic!("read {query:?}: {error}"));
         assert_eq!(read.frames(), query.start..query.end.min(360_000));
         assert_eq!(
             read.source_frames(),
             (query.end > 360_000).then_some(360_000)
         );
         let input = read.excerpt();
-        for (offset, pair) in input.samples.chunks_exact(2).enumerate() {
+        for (offset, pair) in input.samples.as_chunks::<2>().0.iter().enumerate() {
             let at = input.start + offset as u64;
             assert!(
                 pair.iter()
@@ -529,7 +534,7 @@ fn thirty_seconds_with_both_guards_are_real_audio() {
     let start = usize::try_from(query.start - 2047).unwrap();
     let end = usize::try_from(query.end + 2047).unwrap();
     assert_eq!(read.excerpt().start, query.start - 2047);
-    assert!(read.excerpt().samples == &samples[2 * start..2 * end]);
+    assert_eq!(read.excerpt().samples, &samples[2 * start..2 * end]);
 }
 
 #[test]
@@ -562,6 +567,53 @@ fn primed_aac_seeks_keep_the_linear_resampling_phase() {
             .min(expected.len() / 2);
         assert!(
             read.excerpt().samples == &expected[2 * start..2 * end],
+            "{query:?}"
+        );
+    }
+}
+
+#[test]
+fn resampling_across_a_gap_keeps_silence_and_seeks_in_phase() {
+    let engine = engine();
+    let source = GeneratedMedia::ffmpeg(
+        "spectral-44100",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.3*sin(2*PI*(150*t+220*t*t)):s=44100:n=882:d=6",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        "mkv",
+    );
+    let file = crate::audio::seek_position_tests::with_hole(source.path());
+    let asset = asset(&file);
+    let media = legacy(&engine, &asset);
+    let read = |query| {
+        media
+            .read_spectral_audio(&asset, query, &ExportCancellation::default())
+            .unwrap()
+    };
+    let whole = read(0..400_000);
+    let expected = linear_stereo(&source);
+    let samples = whole.excerpt().samples;
+    assert_eq!(samples.len(), expected.len() + 2 * 72_000);
+    assert!(
+        samples[2 * 95_992..2 * 96_000]
+            .iter()
+            .any(|v| v.abs() > 0.01)
+    );
+    assert!(samples[2 * 96_000..2 * 168_000].iter().all(|v| *v == 0.0));
+    assert_eq!(samples[2 * 168_100..], expected[2 * 96_100..]);
+    for query in [164_001..171_000, 240_173..247_000, 358_111..365_000] {
+        let read = read(query.clone());
+        let start = usize::try_from(read.excerpt().start).unwrap();
+        let end = usize::try_from(query.end + 2047)
+            .unwrap()
+            .min(samples.len() / 2);
+        assert!(
+            read.excerpt().samples == &samples[2 * start..2 * end],
             "{query:?}"
         );
     }
