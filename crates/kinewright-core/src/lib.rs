@@ -141,7 +141,7 @@ pub use color::{
     COLOR_CONFIDENCE_MAX_BASIS_POINTS, ColorBitDepth, ColorContext, ColorDescription, ColorMatrix,
     ColorPipelineState, ColorPrimaries, ColorProvenance, ColorRange, ColorSourceError,
     ColorSourceProfile, ColorSourceProfileAssumption, ColorTransfer, ColorWhitePoint,
-    classify_source, classify_source_with_assumption,
+    classify_source, classify_source_with_assumption, normative_d65_assumption,
 };
 pub use color_qc::{
     BT709_CB_DENOMINATOR, BT709_CR_DENOMINATOR, BT709_KB, BT709_KR, COLOR_QC_ENGINE,

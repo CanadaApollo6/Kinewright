@@ -147,13 +147,15 @@ pub enum ColorPipelineState {
     ManagedSdrV1,
 }
 
-/// A managed SDR source profile accepted by the CC1 colour contract.
+/// A supported source interpretation. Renderer support is checked separately.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[serde(deny_unknown_fields)]
 pub enum ColorSourceProfile {
     Rec709Video,
     SrgbFull,
+    PqRec2020,
+    HlgRec2020,
 }
 
 impl ColorSourceProfile {
@@ -163,6 +165,8 @@ impl ColorSourceProfile {
         match self {
             Self::Rec709Video => "rec709_video",
             Self::SrgbFull => "srgb_full",
+            Self::PqRec2020 => "pq_rec2020",
+            Self::HlgRec2020 => "hlg_rec2020",
         }
     }
 }
@@ -281,20 +285,20 @@ impl ColorSourceError {
     pub const fn allowed_values(&self) -> &'static str {
         match self {
             Self::UnknownPrimaries | Self::UnsupportedPrimaries(_) => {
-                "bt709 or srgb in a supported CC1 profile"
+                "bt709, srgb or bt2020 in a supported profile"
             }
             Self::UnknownTransfer | Self::UnsupportedTransfer(_) => {
-                "bt709, bt1886, or srgb in a matching profile"
+                "bt709, bt1886, srgb, smpte2084 or arib_std_b67 in a matching profile"
             }
             Self::UnknownMatrix | Self::UnsupportedMatrix(_) => {
-                "bt709/rgb or rgb/identity in a matching profile"
+                "bt709/rgb, rgb/identity or bt2020_ncl/rgb in a matching profile"
             }
             Self::UnknownRange => "full or limited in a matching profile",
             Self::UnknownWhitePoint | Self::UnsupportedWhitePoint(_) => {
-                "d65, or an explicit D65 assumption for BT.709"
+                "d65, or an explicit D65 assumption for BT.709 or BT.2020"
             }
-            Self::UnknownBitDepth | Self::UnsupportedBitDepth(_) => "integer depth 8..=16",
-            Self::UnsupportedCombination { .. } => "rec709_video or srgb_full",
+            Self::UnknownBitDepth | Self::UnsupportedBitDepth(_) => "integer depth 8..=16 for SDR or 10..=16 for HDR",
+            Self::UnsupportedCombination { .. } => "rec709_video, srgb_full, pq_rec2020 or hlg_rec2020",
         }
     }
 
@@ -572,7 +576,7 @@ impl ColorDescription {
     }
 }
 
-/// Classify a source description against the bounded CC1 managed SDR input
+/// Classify a source description against the managed input
 /// profiles. Unknown white point is intentionally rejected; callers that
 /// have an explicit, inspectable D65 assumption may use
 /// [`classify_source_with_assumption`].
@@ -620,6 +624,14 @@ pub fn classify_source_with_assumption(
         return Err(error);
     }
 
+    if description.primaries == ColorPrimaries::Bt2020 {
+        return Ok(match description.transfer {
+            ColorTransfer::Smpte2084 => ColorSourceProfile::PqRec2020,
+            ColorTransfer::AribStdB67 => ColorSourceProfile::HlgRec2020,
+            _ => return Err(ColorSourceError::UnsupportedTransfer(description.transfer.clone())),
+        });
+    }
+
     let rec709_video = matches!(description.primaries, ColorPrimaries::Bt709)
         && matches!(
             description.transfer,
@@ -653,13 +665,17 @@ fn validate_source_fields(
     description: &ColorDescription,
     assumption: Option<ColorSourceProfileAssumption>,
 ) -> Result<(), ColorSourceError> {
+    let hdr = description.primaries == ColorPrimaries::Bt2020
+        && matches!(description.transfer, ColorTransfer::Smpte2084 | ColorTransfer::AribStdB67);
     match &description.primaries {
+        ColorPrimaries::Bt2020 if hdr => {}
         ColorPrimaries::Unknown => return Err(ColorSourceError::UnknownPrimaries),
         ColorPrimaries::Srgb | ColorPrimaries::Bt709 => {}
         value => return Err(ColorSourceError::UnsupportedPrimaries(value.clone())),
     }
 
     match &description.transfer {
+        ColorTransfer::Smpte2084 | ColorTransfer::AribStdB67 if hdr => {}
         ColorTransfer::Unknown => return Err(ColorSourceError::UnknownTransfer),
         ColorTransfer::Srgb | ColorTransfer::Bt709 | ColorTransfer::Bt1886 => {}
         value => return Err(ColorSourceError::UnsupportedTransfer(value.clone())),
@@ -667,7 +683,9 @@ fn validate_source_fields(
 
     match &description.matrix {
         ColorMatrix::Unknown => return Err(ColorSourceError::UnknownMatrix),
-        ColorMatrix::Identity | ColorMatrix::Rgb | ColorMatrix::Bt709 => {}
+        ColorMatrix::Bt2020Ncl if hdr => {}
+        ColorMatrix::Rgb => {}
+        ColorMatrix::Identity | ColorMatrix::Bt709 if !hdr => {}
         value => return Err(ColorSourceError::UnsupportedMatrix(value.clone())),
     }
 
@@ -680,7 +698,7 @@ fn validate_source_fields(
         ColorWhitePoint::D65 => {}
         ColorWhitePoint::Unknown
             if matches!(assumption, Some(ColorSourceProfileAssumption::D65))
-                && matches!(description.primaries, ColorPrimaries::Bt709) => {}
+                && (hdr || description.primaries == ColorPrimaries::Bt709) => {}
         ColorWhitePoint::Unknown => return Err(ColorSourceError::UnknownWhitePoint),
         value => return Err(ColorSourceError::UnsupportedWhitePoint(value.clone())),
     }
@@ -688,13 +706,21 @@ fn validate_source_fields(
     match &description.bit_depth {
         ColorBitDepth::Unknown => Err(ColorSourceError::UnknownBitDepth),
         value => match value.integer_bits() {
-            Some(bits) if (8..=16).contains(&bits) => Ok(()),
+            Some(bits) if (8..=16).contains(&bits) && (!hdr || bits >= 10) => Ok(()),
             _ => Err(ColorSourceError::UnsupportedBitDepth(value.clone())),
         },
     }
 }
 
-/// The colour descriptions used by the current application SDR pipeline.
+/// A supported source with unspecified white may use D65 without editing the probe.
+#[must_use]
+pub fn normative_d65_assumption(description: &ColorDescription) -> Option<ColorSourceProfileAssumption> {
+    let assumption = Some(ColorSourceProfileAssumption::D65);
+    assumption.filter(|_| description.white_point == ColorWhitePoint::Unknown
+        && classify_source_with_assumption(description, assumption).is_ok())
+}
+
+/// The project colour descriptions.
 ///
 /// The working, monitoring and delivery stages are explicit in every saved context.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
