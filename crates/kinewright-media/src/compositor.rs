@@ -3959,7 +3959,38 @@ impl Compositor {
     }
 }
 
+/// The interval of one source axis that fills the layer. The other axis
+/// stays whole.
+#[derive(Clone, Copy)]
+pub(crate) struct Reframe {
+    pub axis: usize,
+    pub start: f32,
+    pub visible: f32,
+}
+
 impl LayerParams {
+    /// The same cover crop as `fragment_main`, for sources drawn without a texture.
+    pub(crate) fn reframe(&self, source: (u32, u32)) -> Option<Reframe> {
+        let target = self.reframe_aspect;
+        if target <= 0.0 {
+            return None;
+        }
+        let aspect = raster_aspect_of(source);
+        let (axis, focus, visible) = if aspect > target {
+            (0, self.reframe_focus_x, target / aspect)
+        } else if aspect < target {
+            (1, self.reframe_focus_y, aspect / target)
+        } else {
+            return None;
+        };
+        let start = (focus - visible * 0.5).clamp(0.0, 1.0 - visible);
+        Some(Reframe {
+            axis,
+            start,
+            visible,
+        })
+    }
+
     /// The left, right, top and bottom crop, as fractions of the layer.
     pub(crate) const fn crop_insets(&self) -> [f32; 4] {
         [

@@ -1061,7 +1061,8 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
         return push_backdrop(input.position.xy, transparent_below);
     }
     var sample_uv = input.uv;
-    if params.reframe_aspect > 0.0 {
+    // Shapes already include the crop in their screen-to-source rows.
+    if params.reframe_aspect > 0.0 && !is_shape() {
         let dimensions = vec2<f32>(textureDimensions(layer_texture));
         let source_aspect = dimensions.x / max(dimensions.y, 1.0);
         if source_aspect > params.reframe_aspect {

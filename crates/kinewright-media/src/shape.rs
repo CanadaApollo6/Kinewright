@@ -64,7 +64,24 @@ impl ShapeParams {
         frame: (u32, u32),
     ) -> Self {
         let look = &ShapeLook::of(effects);
-        let rows = Inverse::of(layer, [frame.0, frame.1].map(f64::from));
+        let size = [frame.0, frame.1].map(f64::from);
+        let mut rows = Inverse::of(layer, size);
+        if let Some(crop) = layer.reframe(frame) {
+            // The inverse lands in centred layer pixels. Map those pixels
+            // and their footprints back into the selected source interval.
+            let visible = f64::from(crop.visible);
+            let centre = f64::from(crop.start) + visible * 0.5;
+            let row = &mut rows.0[crop.axis];
+            *row = row.map(|value| value * visible);
+            row[2] += (centre - 0.5) * size[crop.axis];
+
+            // The crop fills exactly the layer quad, even when a transform
+            // would bring discarded parts of the shape back into view.
+            let mut shape = Self::placed(kind, look, &rows, frame, 0.0);
+            shape.row_x[3] = 1.0;
+            shape.row_y[3] = 1.0;
+            return shape;
+        }
         // A dip to a colour covers the frame, as it does for a title.
         let least = if layer.fade_mix > 0.0 { 1.0 } else { 0.0 };
         Self::placed(kind, look, &rows, frame, least)
@@ -149,6 +166,10 @@ pub(crate) fn overhang(
     frame: (u32, u32),
     halo: [u32; 4],
 ) -> [Option<f64>; 2] {
+    if layer.reframe(frame).is_some() {
+        // Blur sees the cropped layer edge, just as it would on a title.
+        return [None; 2];
+    }
     let drawn = ShapeLook::of(effects).size_in(kind, frame);
     let size = [frame.0, frame.1].map(f64::from);
     let [left, right, top, bottom] = halo.map(f64::from);
