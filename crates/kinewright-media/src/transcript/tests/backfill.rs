@@ -19,6 +19,7 @@ fn gap(file: &GeneratedMedia) -> GeneratedMedia {
 struct Hit {
     _data: TempDirectory,
     job: TranscriptJob,
+    input: Input,
     worker: TranscriptWorker,
     path: PathBuf,
 }
@@ -32,7 +33,8 @@ impl Hit {
         let name = data.root().join("recording.mkv");
         fs::copy(file.path(), &name).unwrap();
         let job = worker_job(&requests, &name, 1);
-        let mut entry = stored(&job.content_sha256().unwrap());
+        let input = Input::open(&job).unwrap();
+        let mut entry = stored(&input.content);
         entry.source_fps = job.asset.fps;
         entry.source_frames = job.asset.duration;
         entry.identity = job.recipe.identity.clone();
@@ -50,6 +52,7 @@ impl Hit {
         worker.store.save(&entry, &job.cancellation).unwrap();
         Self {
             _data: data,
+            input,
             job,
             worker,
             path,
@@ -60,7 +63,7 @@ impl Hit {
         self.worker
             .store
             .load(
-                &self.job.content_sha256().unwrap(),
+                &self.input.content,
                 &self.job.recipe.identity,
                 self.job.asset.fps,
                 self.job.asset.duration,
@@ -81,30 +84,54 @@ fn replacement_after_hashing_cannot_supply_timing_for_the_old_digest() {
     let other = hit.job.asset.path.with_extension("replacement.mkv");
     fs::copy(replacement.path(), &other).unwrap();
     fs::rename(other, &hit.job.asset.path).unwrap();
-    let result = hit.worker.restore(&hit.job, cached, None);
+    // Even a temporary replacement between checks must not reach the decoder.
+    let replay = timing::replay(&hit.job, &hit.input, None).unwrap().unwrap();
+    assert_eq!(replay.runs.len(), 1);
+    let result = hit.worker.restore(&hit.job, &hit.input, cached, None);
     assert!(
         fs::read(&hit.path).unwrap() == old,
         "cached a different recording's gap"
     );
     assert!(result.is_err());
+    assert!(
+        hit.worker
+            .requests
+            .timeline_words(&hit.job.asset.path)
+            .is_none()
+    );
 }
 
 #[test]
 fn deleting_a_run_does_not_certify_a_prefix_as_silence() {
     let shifted = gap(&recording::movie(false));
     let hit = Hit::new(&shifted);
-    hit.worker.restore(&hit.job, hit.load(), None).unwrap();
+    hit.worker
+        .restore(&hit.job, &hit.input, hit.load(), None)
+        .unwrap();
     assert_eq!(hit.load().recording_v1.unwrap().runs.len(), 2);
-    let mut entry: serde_json::Value =
-        serde_json::from_slice(&fs::read(&hit.path).unwrap()).unwrap();
-    entry["recording_v1"]["runs"]
-        .as_array_mut()
-        .unwrap()
-        .remove(0);
-    fs::write(&hit.path, serde_json::to_vec(&entry).unwrap()).unwrap();
-    let loaded = hit.load();
-    assert_eq!(loaded.recognition.words.len(), 1);
-    assert!(loaded.recording_v1.is_none());
+    let intact: serde_json::Value = serde_json::from_slice(&fs::read(&hit.path).unwrap()).unwrap();
+    for change in 0..7 {
+        let mut entry = intact.clone();
+        let map = &mut entry["recording_v1"];
+        match change {
+            0 | 1 => {
+                map["runs"].as_array_mut().unwrap().remove(change);
+            }
+            2 => map["runs"][0]["start"] = 9_601.into(),
+            3 => map["audio"][2] = 201.into(),
+            4 => {
+                map.as_object_mut().unwrap().remove("checksum");
+            }
+            5 => {
+                map["runs"][0].as_object_mut().unwrap().remove("stream");
+            }
+            _ => map["checksum"] = "bad".into(),
+        }
+        fs::write(&hit.path, serde_json::to_vec(&entry).unwrap()).unwrap();
+        let loaded = hit.load();
+        assert_eq!(loaded.recognition.words.len(), 1);
+        assert!(loaded.recording_v1.is_none());
+    }
 }
 
 #[test]
@@ -114,13 +141,16 @@ fn an_optional_timing_write_failure_preserves_cached_words() {
     fs::rename(&hit.path, hit.path.with_extension("old")).unwrap();
     // Replacing a directory by a cache file fails even for a privileged user.
     fs::create_dir(&hit.path).unwrap();
-    hit.worker.restore(&hit.job, cached, None).unwrap();
+    hit.worker
+        .restore(&hit.job, &hit.input, cached, None)
+        .unwrap();
     let words = hit
         .worker
         .requests
         .timeline_words(&hit.job.asset.path)
         .unwrap();
     assert_eq!(words.frames.words[0].text, "Um,");
+    assert!(matches!(words.timing, WordTiming::Recognized(Some(_))));
 }
 
 #[test]
@@ -148,7 +178,9 @@ fn pre_picture_only_recognition_does_not_hide_other_placements() {
     );
     let hit = Hit::new(&file);
     let doc = recording::mixed(&file, 1..17_280);
-    hit.worker.restore(&hit.job, hit.load(), None).unwrap();
+    hit.worker
+        .restore(&hit.job, &hit.input, hit.load(), None)
+        .unwrap();
     assert!(hit.load().recording_v1.is_none());
     let words = map_timeline_words(&doc, None, |_| {
         hit.worker.requests.timeline_words(&hit.job.asset.path)
@@ -156,4 +188,60 @@ fn pre_picture_only_recognition_does_not_hide_other_placements() {
     .unwrap();
     assert_eq!(words.len(), 1);
     assert_eq!(words[0].clip, ClipId(10));
+}
+
+#[test]
+fn cancellation_and_revoked_authority_block_backfill_publication() {
+    let file = recording::movie(false);
+    let hit = Hit::new(&file);
+    let cached = hit.load();
+    hit.job.cancellation.cancel();
+    assert_eq!(
+        hit.worker.restore(&hit.job, &hit.input, cached, None),
+        Err(MediaError::Cancelled)
+    );
+    assert!(hit.load().recording_v1.is_none());
+    assert!(
+        hit.worker
+            .requests
+            .timeline_words(&hit.job.asset.path)
+            .is_none()
+    );
+
+    let mut hit = Hit::new(&file);
+    let origin = kinewright_core::MediaSourceOrigin::new_project();
+    let authority = crate::owned_io::ReadAuthority::new(
+        origin.legacy_media().unwrap(),
+        "transcript".into(),
+        Arc::new(|| Ok(())),
+    );
+    hit.job.source = Some(
+        crate::audio::packet_index::tests::certify(
+            file.path(),
+            Arc::new(|_| Ok(Arc::new(()) as crate::owned_io::LifetimeGuard)),
+        )
+        .with_read_authority(authority)
+        .unwrap()
+        .with_selected_streams(Some(0), Some(1))
+        .unwrap(),
+    );
+    hit.job.asset.source_fingerprint = crate::sha256::source_fingerprint(file.path()).unwrap();
+    let cached = hit.load();
+    let _deny = crate::locator::DenyLocatorOpens::enter();
+    let input = Input::open(&hit.job).unwrap();
+    hit.job.asset.source_fingerprint.content_sha256 = Some("0".repeat(64));
+    assert!(matches!(
+        Input::open(&hit.job),
+        Err(MediaError::MediaAdmissionRequired)
+    ));
+    hit.job.asset.source_fingerprint.content_sha256 = Some(input.content.clone());
+    origin.revoke_legacy_media();
+    assert!(hit.worker.restore(&hit.job, &input, cached, None).is_err());
+    assert!(hit.load().recording_v1.is_none());
+    assert!(
+        hit.worker
+            .requests
+            .timeline_words(&hit.job.asset.path)
+            .is_none()
+    );
 }

@@ -222,14 +222,19 @@ fn recording_clock_replay_uses_certified_streams_and_honors_cancellation() {
     .unwrap();
     let requests = Requests::new();
     let mut job = worker_job(&requests, Path::new("never-open-this.mkv"), 1);
+    job.asset.source_fingerprint = crate::sha256::source_fingerprint(file.path()).unwrap();
     job.source = Some(source);
     let _deny = crate::locator::DenyLocatorOpens::enter();
-    let timing = timing::replay(&job, None).unwrap().unwrap();
+    let input = Input::open(&job).unwrap();
+    let timing = timing::replay(&job, &input, None).unwrap().unwrap();
     assert_eq!(timing.audio, (1, (1, 1000), 200));
     assert_eq!(timing.video, Some((0, (1, 1000), 0)));
     assert_eq!(timing.runs[0].start, 9_600);
     job.cancellation.cancel();
-    assert_eq!(timing::replay(&job, None), Err(MediaError::Cancelled));
+    assert_eq!(
+        timing::replay(&job, &input, None),
+        Err(MediaError::Cancelled)
+    );
 }
 
 #[test]
@@ -260,12 +265,15 @@ fn invalid_recording_tables_do_not_certify_sample_speech_or_discard_frame_words(
             })
             .collect(),
     ] {
-        entry.recording_v1 = Some(RecordingClock {
-            audio: (entry.audio_stream, (1, 48_000), 0),
-            video: None,
-            runs,
-            checksum: [0; 32],
-        }.bound(&entry.content_sha256));
+        entry.recording_v1 = Some(
+            RecordingClock {
+                audio: (entry.audio_stream, (1, 48_000), 0),
+                video: None,
+                runs,
+                checksum: [0; 32],
+            }
+            .bound(&entry.content_sha256),
+        );
         store.save(&entry, &ExportCancellation::default()).unwrap();
         let hit = store
             .load(

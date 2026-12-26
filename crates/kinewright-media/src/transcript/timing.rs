@@ -105,16 +105,23 @@ pub(super) fn feed_limit(fps: Rational, frames: TimeCode) -> u64 {
 /// worker, without loading a model. A failed replay leaves frame words usable.
 pub(super) fn replay(
     job: &TranscriptJob,
+    input: &super::Input,
     profile: Option<ProfileTarget>,
 ) -> Result<Option<RecordingClock>, MediaError> {
-    read_clock(
-        &job.asset.path,
+    let mut measurement = profile.as_ref().map(|_| Measurement::new());
+    let clock = read_clock(
+        &input.path,
         job.asset.fps,
         job.asset.duration,
         job.source.as_ref(),
         &job.cancellation,
-        profile,
-    )
+        measurement.as_mut(),
+    )?;
+    if let (Some(target), Some(measurement)) = (profile, measurement) {
+        input.verify(job)?;
+        target.save(measurement.finish()?, &job.cancellation)?;
+    }
+    Ok(clock)
 }
 
 fn read_clock(
@@ -123,29 +130,25 @@ fn read_clock(
     frames: TimeCode,
     source: Option<&crate::owned_io::CertifiedSource>,
     cancel: &ExportCancellation,
-    profile: Option<ProfileTarget>,
+    mut measurement: Option<&mut Measurement>,
 ) -> Result<Option<RecordingClock>, MediaError> {
     super::cancelled(cancel)?;
     let end = feed_limit(fps, frames);
     // The profile pass covers the entire source. Count only the prefix the
     // frame-bounded recognizer would have consumed.
-    let limit = if profile.is_some() { u64::MAX } else { end };
+    let limit = if measurement.is_some() { u64::MAX } else { end };
     let mut decoder =
         AudioDecoder::open_cancellable(path, recognizer::SAMPLE_RATE, 1, 0..limit, source, cancel)?;
-    let mut measurement = profile.as_ref().map(|_| Measurement::new());
     let mut clock = AnalysisClock::new(&decoder, source);
     let mut fed = 0;
-    while let Some(chunk) = clock.next_chunk(&mut decoder, measurement.as_mut())? {
+    while let Some(chunk) = clock.next_chunk(&mut decoder, measurement.as_deref_mut())? {
         super::cancelled(cancel)?;
         fed += (chunk.len() as u64).min(end - fed);
-        if fed == end && profile.is_none() {
+        if fed == end && measurement.is_none() {
             break;
         }
     }
     super::cancelled(cancel)?;
-    if let (Some(target), Some(measurement)) = (profile, measurement) {
-        target.save(measurement.finish()?, cancel)?;
-    }
     Ok(clock.finish(fed))
 }
 
