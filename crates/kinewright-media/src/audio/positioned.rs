@@ -221,21 +221,7 @@ impl AudioDecoder {
         state: &mut Position,
     ) -> Result<BlockEnd, MediaError> {
         let offset = self.edit_offset.expect("positioned read");
-        let range = i64::try_from(range.start).map_err(backend)?
-            ..i64::try_from(range.end).map_err(backend)?;
-        let mut window = Window {
-            // An exact packet boundary may also be the physical end. A
-            // resumed decoder can report EOF without yielding another frame.
-            through: if state.previous_end.is_some() {
-                range.start
-            } else {
-                0
-            },
-            range,
-            output: output.as_chunks_mut::<2>().0,
-            run_start: state.run_start,
-            offset,
-        };
+        let mut window = Window::new(range, output, offset, state)?;
         // A backward seek can land on picture in the gap. The packet index
         // can still place the first sound beyond the requested start.
         let unindexed_seek = matches!(self.begun, Begun::Sought(None));
@@ -434,7 +420,30 @@ struct Window<'a> {
     offset: i64,
 }
 
-impl Window<'_> {
+impl<'a> Window<'a> {
+    fn new(
+        range: Range<u64>,
+        output: &'a mut [f32],
+        offset: i64,
+        state: &Position,
+    ) -> Result<Self, MediaError> {
+        let range = i64::try_from(range.start).map_err(backend)?
+            ..i64::try_from(range.end).map_err(backend)?;
+        Ok(Self {
+            // An exact packet boundary may also be the physical end. A
+            // resumed decoder can report EOF without yielding another frame.
+            through: if state.previous_end.is_some() {
+                range.start
+            } else {
+                0
+            },
+            range,
+            output: output.as_chunks_mut::<2>().0,
+            run_start: state.run_start,
+            offset,
+        })
+    }
+
     fn write(
         &mut self,
         frame: &ffmpeg::frame::Audio,
