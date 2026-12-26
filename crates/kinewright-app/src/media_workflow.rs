@@ -1852,12 +1852,30 @@ pub(crate) struct LutRestoreResponse {
 pub(crate) struct LutReplacement {
     clip: ClipId,
     effect: EffectId,
-    at: TimeCode,
+    at: Option<TimeCode>,
     pub(crate) asset: LutAssetId,
     key: Option<Keyframe>,
 }
 
 impl LutReplacement {
+    pub(crate) fn base(clip: ClipId, effect: &Effect) -> Self {
+        Self {
+            clip,
+            effect: effect.id,
+            at: None,
+            asset: LutNodeParams::from_effect(effect).lut_asset_id,
+            key: None,
+        }
+    }
+
+    fn matches(self, effect: &Effect) -> bool {
+        let binding = match self.at {
+            Some(at) => Self::sample(self.clip, effect, at),
+            None => Self::base(self.clip, effect),
+        };
+        self == binding
+    }
+
     pub(crate) fn sample(clip: ClipId, effect: &Effect, at: TimeCode) -> Self {
         // Hold curves extend the first key backwards and the last key forwards.
         let key = effect
@@ -1874,7 +1892,7 @@ impl LutReplacement {
         Self {
             clip,
             effect: effect.id,
-            at,
+            at: Some(at),
             asset,
             key,
         }
@@ -2002,8 +2020,7 @@ pub(crate) fn lut_import_operations(
                 .and_then(|clip| clip.effects.iter().find(|node| node.id == target.effect));
             match node {
                 Some(node)
-                    if kinewright_core::is_lut_color_node(&node.name)
-                        && LutReplacement::sample(target.clip, node, target.at) == *target =>
+                    if kinewright_core::is_lut_color_node(&node.name) && target.matches(node) =>
                 {
                     batch.operations.push(target.operation(id));
                 }

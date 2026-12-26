@@ -2418,6 +2418,23 @@ fn lut_node_section(
             }
         }
 
+        // Export still needs the base binding even when a Hold covers the entire clip.
+        if params.lut_asset_id != asset_id
+            && let Some(base) = looks.document.lut_asset(params.lut_asset_id)
+            && let Some(status) = looks.availability.get(&base.id)
+            && status.kind != LutAvailabilityKind::Verified
+        {
+            ui.label("Base LUT");
+            lut_recovery_banner(
+                ui,
+                LutReplacement::base(clip.id, effect),
+                base,
+                Some(status),
+                looks,
+                pending,
+            );
+        }
+
         if kind == ColorNodeKind::CreativeLook {
             look_mix_row(ui, clip, effect, params, pending);
             look_ab_row(ui, clip, effect, params, pending);
