@@ -21,9 +21,10 @@ fn select(app: &mut KinewrightApp, ctx: &egui::Context, label: &str) -> ExportSe
     )
 }
 
-#[test]
-fn hdr_project_can_select_high10_hlg_and_switch_back_to_sdr() {
-    let root = TempDirectory::new("hdr-export-dialog");
+fn white_document(
+    root: &TempDirectory,
+    frames: &str,
+) -> (Document, Arc<FfmpegMediaEngine>, GeneratedMedia) {
     let engine = Arc::new(
         FfmpegMediaEngine::new_with_paced_test_audio(
             FfmpegMediaEngine::test_gpu_context().unwrap(),
@@ -39,7 +40,7 @@ fn hdr_project_can_select_high10_hlg_and_switch_back_to_sdr() {
             "-i",
             "color=white:s=64x64:r=24",
             "-frames:v",
-            "4",
+            frames,
             "-c:v",
             "libx264",
             "-x264-params",
@@ -63,6 +64,79 @@ fn hdr_project_can_select_high10_hlg_and_switch_back_to_sdr() {
     );
     let mut document = single_clip_document(media.probe(source.path()).unwrap());
     document.color_context = ColorContext::hdr_rec2020();
+    (document, engine, source)
+}
+
+#[test]
+fn export_checks_the_pictures_the_selected_frame_rate_will_deliver() {
+    use kinewright_core::{AssetId, ClipId, ColorPrimaries, TrackId};
+    let root = TempDirectory::new("hdr-export-grid");
+    let (mut document, engine, _source) = white_document(&root, "8");
+    let mut insert = document.media_pool[0].clone();
+    insert.id = AssetId(2);
+    insert.name = "Unsupported insert".into();
+    insert.color_description.primaries = ColorPrimaries::DisplayP3;
+    let mut upper = document.tracks[0].clone();
+    upper.id = TrackId(2);
+    upper.clips[0].id = ClipId(2);
+    upper.clips[0].asset = insert.id;
+    upper.clips[0].timeline_start = TimeCode(1);
+    upper.clips[0].source_range = TimeCode(0)..TimeCode(1);
+    document.media_pool.push(insert);
+    document.tracks.push(upper);
+    document.validate().unwrap();
+    let (mut app, _engine) = in1_harness_with_engine(document.clone(), engine);
+    let ctx = egui::Context::default();
+    crate::theme::install(&ctx);
+    app.open_export_dialog();
+    select(&mut app, &ctx, "YouTube HLG · High 10");
+    for (rate, blocked) in [(24, true), (12, false), (24, true), (12, false)] {
+        app.export_dialog.fps_numerator = rate;
+        app.export_dialog.fps_denominator = 1;
+        let check = app.cached_export_conformance().unwrap();
+        assert_eq!(
+            check
+                .blocking
+                .iter()
+                .any(|issue| issue.code == "unsupported_source_color"
+                    && issue.asset == Some(AssetId(2))),
+            blocked,
+            "{rate} fps {check:?}"
+        );
+        assert_eq!(check.export_ready(), !blocked, "{rate} fps {check:?}");
+    }
+    let settings = dialog_export_settings(
+        &document,
+        &app.export_dialog,
+        Rational::new(12, 1).unwrap(),
+        ExportCancellation::default(),
+    );
+    deliver(&mut app, &ctx, &root.path("half-rate.mp4"), &settings);
+    let light = app
+        .export_dialog
+        .verification
+        .as_ref()
+        .unwrap()
+        .light
+        .as_ref()
+        .unwrap();
+    assert_eq!(light.binding.fps, settings.fps);
+    app.export_dialog.fps_numerator = 24;
+    assert!(
+        app.export_dialog
+            .current_review(app.focused().id, app.focused().revision.0)
+            .is_none()
+    );
+    app.start_export();
+    assert!(app.export_job.is_none());
+    assert!(app.export_dialog.verification.is_none());
+    in1_shutdown(&mut app);
+}
+
+#[test]
+fn hdr_project_can_select_high10_hlg_and_switch_back_to_sdr() {
+    let root = TempDirectory::new("hdr-export-dialog");
+    let (document, engine, source) = white_document(&root, "4");
     let before = serde_json::to_vec(&document).unwrap();
     let (mut app, _engine) = in1_harness_with_engine(document.clone(), engine);
     let ctx = egui::Context::default();
