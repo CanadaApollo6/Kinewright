@@ -143,3 +143,129 @@ fn cc8_input_proof_keeps_signed_hlg_distinct_from_pq() {
     );
     assert_eq!(measured(&session, &doc, 1), [row(1)]);
 }
+
+#[test]
+fn cc8_input_proof_follows_cached_pictures_across_seeks_and_interpretations() {
+    use crate::render::{DecodeStrategy, FrameRenderer, InputReports, RenderScale};
+    use kinewright_core::{
+        ColorPrimaries, ColorTransfer, ColorWhitePoint, Insertion, IntentId, IntentParams,
+        SourceInterpretation, VersionedIntent,
+    };
+
+    let dir = TempDirectory::new("cc8-input-prefetch");
+    let mut doc = footage(&dir, "smpte2084", &PQ);
+    let mut renderer = FrameRenderer::legacy_fixture(fallback_gpu().context());
+    // Prime all four pictures without measuring. The decoder ends on red.
+    renderer
+        .render_working(
+            &doc,
+            TimeCode::ZERO,
+            doc.resolution,
+            RenderScale::FullResolution,
+            DecodeStrategy::Sequential,
+        )
+        .unwrap();
+    let seeks = renderer.video_seek_count();
+    let mut read = |doc: &Document, at: i64| {
+        let mut rows = InputReports::new();
+        let (image, _) = renderer
+            .render_working_report(
+                doc,
+                TimeCode(at),
+                doc.resolution,
+                RenderScale::FullResolution,
+                DecodeStrategy::Seek,
+                Some(&mut rows),
+            )
+            .unwrap();
+        (
+            rows.into_values().collect::<Vec<_>>(),
+            image,
+            renderer.video_seek_count(),
+        )
+    };
+    let (bright, clipped, after) = read(&doc, 1);
+    assert_eq!(after, seeks);
+    assert_eq!(
+        bright,
+        [InputTransformReport {
+            clipped_channels: 3 * PIXELS,
+            ..row(1)
+        }]
+    );
+    assert_eq!(read(&doc, 0).0, [row(0)]);
+    assert_eq!(
+        read(&doc, 2).0,
+        [InputTransformReport {
+            below_black_channels: 3 * PIXELS,
+            ..row(2)
+        }]
+    );
+    let (repeat, image, after) = read(&doc, 1);
+    assert_eq!(after, seeks);
+    assert_eq!(repeat, bright);
+    assert_eq!(image, clipped);
+
+    doc.color_context.management.sources.insert(
+        AssetId(47),
+        SourceInterpretation::Explicit {
+            transfer: ColorTransfer::Smpte2084,
+            primaries: ColorPrimaries::Bt2020,
+            white: ColorWhitePoint::D65,
+            ref_white_nits: 203,
+            ref_peak_nits: 1000,
+            gamma_rule_version: 1,
+            insertion: Insertion::AppearancePreserving,
+            input_intent: VersionedIntent {
+                params: IntentParams::Eetf {
+                    source_ceiling_nits: Some(10_000),
+                },
+                ..VersionedIntent::new(IntentId::EetfToTarget)
+            },
+        },
+    );
+    let (wide, mapped, _) = read(&doc, 1);
+    assert_eq!(wide, [row(1)]);
+    assert_ne!(mapped, clipped);
+    doc.color_context.management.sources.clear();
+    assert_eq!(read(&doc, 1).0, bright);
+}
+
+#[test]
+fn cc8_input_proof_reports_both_blend_samples_and_distinct_assets() {
+    use kinewright_core::{ClipId, TrackId};
+
+    let dir = TempDirectory::new("cc8-input-blend");
+    let original = footage(&dir, "smpte2084", &PQ);
+    let mut doc = crate::mo4_fixtures::running_back(&original.media_pool[0], 100, true);
+    doc.resolution = original.resolution;
+    let mut other = original.media_pool[0].clone();
+    other.id = AssetId(48);
+    let mut track = original.tracks[0].clone();
+    track.id = TrackId(2);
+    track.clips[0].id = ClipId(2);
+    track.clips[0].asset = other.id;
+    track.clips[0].source_range.end = doc.duration;
+    doc.media_pool.push(other);
+    doc.tracks.push(track);
+    // At project frame 1, the reverse clip mixes source frames 1 and 2.
+    let bright = InputTransformReport {
+        clipped_channels: 3 * PIXELS,
+        ..row(1)
+    };
+    let dark = InputTransformReport {
+        below_black_channels: 3 * PIXELS,
+        ..row(2)
+    };
+    assert_eq!(
+        measured(&session(), &doc, 1),
+        [
+            bright.clone(),
+            dark,
+            InputTransformReport {
+                asset: AssetId(48),
+                ..bright
+            }
+        ]
+    );
+}
