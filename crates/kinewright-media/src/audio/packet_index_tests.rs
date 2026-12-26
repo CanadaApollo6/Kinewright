@@ -894,7 +894,7 @@ fn a_live_edit_releases_its_evicted_index_when_the_cursor_retires() {
     let at = 3 * 48_000 + 1;
     let end = at + 2048;
     let mut stream = Stream::default();
-    let mut pcm = [0.; 4096];
+    let mut pcm = vec![0.; 4096];
     let baseline = room.now.load(Ordering::Acquire);
     stream
         .read(file.path(), &options, at..at + 1024, end, &mut pcm[..2048])
@@ -919,14 +919,14 @@ fn a_live_edit_releases_its_evicted_index_when_the_cursor_retires() {
         Err(uncertain())
     );
     drop(counting);
-    let mut expected = [0.; 4096];
-    let exact = ReadOptions {
-        source: Some(&source),
-        ..ReadOptions::default()
-    };
-    stream
-        .read(file.path(), &exact, at..end, end, &mut expected)
-        .unwrap();
+    let expected = crate::audio::read_positioned_stereo(
+        file.path(),
+        Some(&source),
+        at..end,
+        &kinewright_core::ExportCancellation::default(),
+    )
+    .unwrap()
+    .samples;
     assert_eq!(pcm, expected);
     pcm.fill(0.);
     stream

@@ -643,7 +643,7 @@ fn a_cold_clock_checks_past_jitter_and_reuses_the_accepted_pairs() {
             "mkv",
         )
     };
-    let drift = shifted(r"setts=ts=TS-10*gte(TS\,200)");
+    let drift = shifted(r"setts=ts=TS-19*gte(TS\,200)");
     let overlap = shifted(r"setts=ts=TS-10*gte(TS\,200)-19*gte(TS\,220)");
     let boundary = 191 * 48;
     let pcm = (0_i16..24_000)
@@ -673,6 +673,7 @@ fn a_cold_clock_checks_past_jitter_and_reuses_the_accepted_pairs() {
         move |point| {
             if point == Point::Packet {
                 packets += 1;
+                // The 220 ms packet is the first stamp beyond 191 ms.
                 if packets == 12 {
                     stop.cancel();
                 }
@@ -682,6 +683,43 @@ fn a_cold_clock_checks_past_jitter_and_reuses_the_accepted_pairs() {
     );
     assert_eq!(result, Err(MediaError::Cancelled));
     check_pcm(&play(&drift, boundary).unwrap(), &pcm[..2 * 191 * 48]);
+}
+
+#[test]
+fn a_stalled_timestamp_cannot_turn_a_cold_pair_into_a_whole_file_read() {
+    use packet_index::tests::{Point, hooked, named};
+    crate::initialize_ffmpeg().unwrap();
+    let file = GeneratedMedia::ffmpeg(
+        "stalled-packet-clock",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.25|-0.25:s=48000:n=1:d=0.25",
+            "-c:a",
+            "pcm_s16le",
+            "-bsf:a",
+            "setts=ts=0",
+        ],
+        "mkv",
+    );
+    let name = named(file.path(), None).for_edits();
+    assert!(matches!(INDEXES.find(&name), Found::Missing));
+    let _counting = INDEXES.claim(&name).unwrap();
+    let mut doc = fixture(file.path(), false);
+    doc.media_pool[0].duration = TimeCode(7);
+    put_recording(&mut doc, 0, 0..1, 12_000);
+    let mut packets = 0;
+    let result = hooked(
+        move |point| {
+            if point == Point::Packet {
+                packets += 1;
+                assert!(packets < 12_000, "read the whole stalled recording");
+            }
+        },
+        || live_chunk(&doc, 0),
+    );
+    assert_eq!(result, Err(positioned::uncertain()));
 }
 
 #[test]
