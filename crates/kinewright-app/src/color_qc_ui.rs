@@ -3043,3 +3043,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod hdr_tests;
