@@ -134,3 +134,80 @@ fn studio_reports_malformed_first_frame_light_without_selecting_it() {
     assert_eq!(asset.hdr_source_metadata[0].fields["max_content"], "400");
     assert_eq!(asset.hdr_source_metadata[0].fields["max_average"], "600");
 }
+
+#[test]
+fn studio_attributes_hdr_only_to_the_selected_video() {
+    use crate::{bundle_copy::SessionStore, media_sandbox};
+    use kinewright_core::AssetId;
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    let plain = clip(&[], &[]);
+    let tagged = clip(
+        &["-content_light", "800,300"],
+        &["-x264-params", "cll=1000,400"],
+    );
+    let pair = GeneratedMedia::ffmpeg(
+        "studio-two-video-tracks",
+        &[
+            "-i",
+            plain.path().to_str().unwrap(),
+            "-i",
+            tagged.path().to_str().unwrap(),
+            "-map",
+            "0:v",
+            "-map",
+            "1:v",
+            "-c",
+            "copy",
+            "-disposition:v:0",
+            "default",
+            "-disposition:v:1",
+            "0",
+        ],
+        "mp4",
+    );
+    let root = TempDirectory::new_in(&workspace_target_dir(), "studio-hdr-selection");
+    let mut owner = SessionStore::create(root.root(), StorageLimits::default()).unwrap();
+    let mut input = std::fs::File::open(pair.path()).unwrap();
+    let size = input.metadata().unwrap().len();
+    let (asset, entry, _pins) = owner
+        .store_mut()
+        .import_media(&mut input, size, AssetId(7), pair.path(), None)
+        .unwrap();
+    assert_eq!(
+        entry.media_interpretation().unwrap().video.unwrap().index,
+        0
+    );
+    assert!(asset.hdr_source_metadata.is_empty());
+    assert!(
+        serde_json::to_value(&asset)
+            .unwrap()
+            .get("hdr_source_metadata")
+            .is_none()
+    );
+
+    let selected = owner
+        .store()
+        .certify_media_parts(
+            &entry.object,
+            entry.chunk_table_ref().unwrap(),
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .with_selected_streams(Some(1), None)
+        .unwrap();
+    let direct = selected
+        .probe_asset(asset.id, pair.path(), Arc::new(AtomicBool::new(false)))
+        .unwrap();
+    let confined = media_sandbox::probe(pair.path(), &selected, None).unwrap();
+    assert_eq!(confined.video_stream, Some(1));
+    assert_eq!(confined.hdr_source_metadata, direct.hdr_source_metadata);
+    let records = confined.hdr_source_metadata;
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].scope, Stream);
+    assert_eq!(records[0].fields["max_content"], "800");
+    assert_eq!(records[1].scope, Frame(0));
+    assert_eq!(records[1].fields["max_content"], "1000");
+}

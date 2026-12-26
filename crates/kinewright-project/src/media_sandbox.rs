@@ -273,6 +273,7 @@ mod linux {
             kind,
             resolution,
             color,
+            hdr_source_metadata,
         } = probe.into_metadata();
         let bad = || BundleError::Corrupt("media sandbox: invalid validated probe".into());
         let index = |value: u32| usize::try_from(value).map_err(|_| bad());
@@ -309,6 +310,7 @@ mod linux {
                 Kind::Image => MediaKind::Image,
             },
             resolution: resolution.map(|[w, h]| (w, h)),
+            hdr_source_metadata,
             color_description: ColorDescription {
                 primaries: color.primaries,
                 transfer: color.transfer,
