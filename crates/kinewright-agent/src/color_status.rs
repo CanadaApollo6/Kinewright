@@ -73,17 +73,22 @@ pub(crate) fn raw_only_conflict(args: &ColorContextArgs) -> Option<Value> {
     }))
 }
 
-/// Canonical CC1 stage names exposed to human and agent evidence surfaces.
-pub(crate) const CC1_STAGE_NAMES: [&str; 8] = [
-    "source_range_expansion",
-    "source_matrix_decode",
-    "source_transfer_decode",
-    "primaries_white_point_to_working_bt709",
-    "primary_correction_nodes",
-    "linear_light_layer_compositing",
-    "monitoring_or_delivery_transfer",
-    "final_clamp_quantization",
-];
+/// The source transform targets the project's working primaries.
+pub(crate) fn ordered_stage_names(space: kinewright_core::WorkingSpace) -> [&'static str; 8] {
+    [
+        "source_range_expansion",
+        "source_matrix_decode",
+        "source_transfer_decode",
+        match space {
+            kinewright_core::WorkingSpace::Sdr709 => "primaries_white_point_to_working_bt709",
+            kinewright_core::WorkingSpace::Hdr2020 => "primaries_white_point_to_working_bt2020",
+        },
+        "primary_correction_nodes",
+        "linear_light_layer_compositing",
+        "monitoring_or_delivery_transfer",
+        "final_clamp_quantization",
+    ]
+}
 
 /// Arguments for the evidence-only primary-correction planner.
 #[derive(Debug, Clone, serde::Deserialize, schemars::JsonSchema)]
@@ -1220,7 +1225,7 @@ pub(crate) fn color_context_value_with_options(
                 },
             },
         },
-        "ordered_stage_names": CC1_STAGE_NAMES,
+        "ordered_stage_names": ordered_stage_names(management.working_reference.space),
         "proof": {
             "status": "on_demand",
             "available": true,
@@ -1266,7 +1271,7 @@ pub(crate) fn color_context_value_with_options(
             .iter()
             .any(|lut| lut.authored_space == kinewright_core::WorkingSpace::Hdr2020)
     {
-        let active = active_video_luts(document);
+        let active = document.active_video_luts().ok();
         value["color_context"]["lut_spaces"] = json!(
             document
                 .lut_assets
@@ -1274,7 +1279,7 @@ pub(crate) fn color_context_value_with_options(
                 .map(|lut| json!({
                     "lut_asset_id": lut.id, "authored_space": lut.authored_space,
                     "requires_wrap": lut.authored_space != management.working_reference.space,
-                    "active_in_enabled_timeline": active.contains(&lut.id),
+                    "active_in_enabled_timeline": active.as_ref().map(|seen|seen.contains(&lut.id)),
                 }))
                 .collect::<Vec<_>>()
         );
@@ -1284,33 +1289,6 @@ pub(crate) fn color_context_value_with_options(
             json!({"status":"unavailable","available":false,"reason":"unsupported_color_pipeline"});
     }
     value
-}
-
-fn active_video_luts(document: &Document) -> BTreeSet<LutAssetId> {
-    let mut active = BTreeSet::new();
-    let mut pending = vec![document.timeline()];
-    let mut seen = BTreeSet::new();
-    while let Some(timeline) = pending.pop() {
-        for clip in timeline
-            .tracks
-            .iter()
-            .filter(|track| track.kind == TrackKind::Video)
-            .flat_map(|track| &track.clips)
-        {
-            let Ok(duration) = timeline.clip_duration(clip) else {
-                continue;
-            };
-            active.extend(clip.active_lut_assets(duration));
-            if let ClipContent::Composite(id) = clip.content
-                && !clip.enabled_runs(TimeCode::ZERO, duration).is_empty()
-                && seen.insert(id)
-                && let Some(shot) = document.composite_timeline(id)
-            {
-                pending.push(shot);
-            }
-        }
-    }
-    active
 }
 
 fn referenced_visual_assets(document: &Document) -> BTreeSet<AssetId> {
@@ -5768,7 +5746,7 @@ mod tests {
         };
         assert_eq!(active(&doc), false);
         doc.tracks[0].clips[0].effects[0].enabled_curve = Some(step(51, 1, 0));
-        assert_eq!(active(&doc), true);
+        assert!(active(&doc));
         apply_batch(
             &mut doc,
             &[Operation::MakeComposite {
@@ -5778,7 +5756,7 @@ mod tests {
             }],
         )
         .unwrap();
-        assert_eq!(active(&doc), true);
+        assert!(active(&doc));
         doc.tracks[0].clips[0].enabled = false;
         assert_eq!(active(&doc), false);
         doc.tracks[0].clips[0].enabled = true;
@@ -5794,7 +5772,7 @@ mod tests {
         replay.source_range = TimeCode(50)..TimeCode(51);
         doc.tracks[0].clips.push(replay);
         doc.duration.0 += 1;
-        assert_eq!(active(&doc), true);
+        assert!(active(&doc));
     }
 
     #[test]

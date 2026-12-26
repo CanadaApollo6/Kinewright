@@ -1,8 +1,8 @@
 //! Colour context, LUT store/import/conversion, look proofs, video scopes, colour QC, and shot matching.
 
 use super::{
-    AnalyzeColorShotArgs, Arc, AssetId, BASE64, CC1_STAGE_NAMES, CallToolResult, ClipContent,
-    ClipId, ColorContextArgs, ColorNodeKind, ColorNodePlan, ColorNodePlanError, ColorProofError,
+    AnalyzeColorShotArgs, Arc, AssetId, BASE64, CallToolResult, ClipContent, ClipId,
+    ColorContextArgs, ColorNodeKind, ColorNodePlan, ColorNodePlanError, ColorProofError,
     ColorQcArgs, ColorSourceError, Command, ContentBlock, ConvertLegacyLookArgs, Document, Effect,
     Event, ImportLutAssetArgs, KinewrightMcp, LegacyLookConversion, LookAssetContext,
     LookComparison, LutAsset, MAIN_TIMELINE, MATTE_INVERT_PARAMETER, MatteComparison, McpError,
@@ -1508,7 +1508,7 @@ impl KinewrightMcp {
             "full_resolution": before.metadata.full_resolution,
             "cpu_reference": false,
             "decoded_delivery": false,
-            "ordered_stage_names": CC1_STAGE_NAMES,
+            "ordered_stage_names": crate::color_status::ordered_stage_names(management.working_reference.space),
             "legacy_stage_warnings": legacy_stage_warnings(clip),
             "color_context": {
                 "pipeline_state": document.color_context.pipeline_state,

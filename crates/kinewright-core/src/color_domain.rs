@@ -73,6 +73,16 @@ impl Clip {
     /// of the Hold-only asset id, only crossings of zero affect activity.
     #[must_use]
     pub fn active_lut_assets(&self, duration: TimeCode) -> BTreeSet<crate::LutAssetId> {
+        self.active_lut_runs(duration)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    pub(crate) fn active_lut_runs(
+        &self,
+        duration: TimeCode,
+    ) -> Vec<(crate::LutAssetId, std::ops::Range<TimeCode>)> {
         #[derive(Clone, Copy)]
         enum Switch {
             ClipEnabled,
@@ -80,7 +90,7 @@ impl Clip {
             Parameter(&'static str),
         }
         use Switch::{ClipEnabled, EffectEnabled, Parameter};
-        let mut assets = BTreeSet::new();
+        let mut runs = Vec::new();
         for node in self
             .effects
             .iter()
@@ -122,7 +132,8 @@ impl Clip {
                     }
                 }
             }
-            for (_, updates) in changes.range(..duration) {
+            let mut changes = changes.range(..duration).peekable();
+            while let Some((&start, updates)) = changes.next() {
                 for &(switch, value) in updates {
                     match switch {
                         ClipEnabled => enabled = value > 0,
@@ -135,10 +146,14 @@ impl Clip {
                     }
                 }
                 if enabled && frame.enabled && crate::color_node_inactive_reason(&frame).is_none() {
-                    assets.insert(crate::LutNodeParams::from_effect(&frame).lut_asset_id);
+                    let end = changes.peek().map_or(duration, |(&next, _)| next);
+                    runs.push((
+                        crate::LutNodeParams::from_effect(&frame).lut_asset_id,
+                        start..end,
+                    ));
                 }
             }
         }
-        assets
+        runs
     }
 }
