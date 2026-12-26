@@ -76,6 +76,7 @@ impl SessionMedia {
             return Err(MediaError::Backend("Invalid spectral audio range".into()));
         }
         let read = if let MediaAuthority::Certified(inputs) = &self.authority {
+            self.check_spectral_asset(asset)?;
             let source = self.dialogue_source(asset)?;
             source.check_read_authority()?;
             source.verify_unchanged().map_err(backend)?;
@@ -83,6 +84,7 @@ impl SessionMedia {
             inputs.check_read_authority()?;
             source.check_read_authority()?;
             source.verify_unchanged().map_err(backend)?;
+            self.check_spectral_asset(asset)?;
             read
         } else {
             let _access = self.locator_access()?;
