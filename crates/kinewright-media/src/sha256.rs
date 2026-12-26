@@ -225,6 +225,31 @@ mod tests {
     }
 
     #[test]
+    fn a_replacement_during_hashing_does_not_verify_the_previous_recording() {
+        // Move the symlink so the opened file itself keeps all its metadata.
+        let dir = crate::test_support::TempDirectory::new("changed-source");
+        let original = dir.path("original.wav");
+        let replacement = dir.path("replacement.wav");
+        let link = dir.path("current.wav");
+        fs::write(&original, b"first").unwrap();
+        fs::write(&replacement, b"other").unwrap();
+        std::os::unix::fs::symlink(&original, &link).unwrap();
+        struct Replace<'a>(&'a Path, &'a Path);
+        impl ProbeObserver for Replace<'_> {
+            fn observe(&self, event: ProbeEvent) -> bool {
+                if matches!(event, ProbeEvent::HashedBytes(1..)) {
+                    fs::rename(self.0, self.1).unwrap();
+                }
+                true
+            }
+        }
+        let result = source_fingerprint_observed(&link, &Replace(&replacement, &link));
+        assert_eq!(fs::read(&link).unwrap(), b"other");
+        assert!(matches!(result, Err(MediaError::Backend(message)) if message.contains("changed")));
+        assert_eq!(source_fingerprint(&link).unwrap().byte_len, Some(5));
+    }
+
+    #[test]
     fn source_fingerprint_rejects_non_regular_paths() {
         let directory = crate::test_support::TempDirectory::new("source-fingerprint-directory");
         assert!(source_fingerprint(directory.root()).is_err());

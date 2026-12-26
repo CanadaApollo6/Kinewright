@@ -410,17 +410,17 @@ mod tests {
         let commit = json!({"expected_revision":0,"plan_id":id});
         for length in [128, 16_013] {
             std::fs::write(file.path(), wav_f32(&vec![0.25; length], 48_000, 1)).unwrap();
-            let review = review_plan(&service, &id, 0);
             let submit = call(&service, "commit_edit_plan", commit.clone());
-            assert_eq!(
-                review.is_error,
-                Some(true),
-                "review accepted {length} samples"
-            );
             assert_eq!(
                 submit.is_error,
                 Some(true),
                 "commit accepted {length} samples"
+            );
+            let review = review_plan(&service, &id, 0);
+            assert_eq!(
+                review.is_error,
+                Some(true),
+                "review accepted {length} samples"
             );
             assert_eq!(service.snapshot().unwrap().0, TimelineRevision(0));
             assert_eq!(*service.snapshot().unwrap().1, document);
