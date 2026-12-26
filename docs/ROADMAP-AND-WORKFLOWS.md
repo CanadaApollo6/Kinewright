@@ -8,8 +8,9 @@ below set the order of work. The milestone documents record what each change tes
 Two columns update the named fields of one copy. An agent can use those
 same names even after the copy gets new layer IDs.
 
-**Up next** · Letter-by-letter titles, transparent export, masks with several shapes,
-shape layers, layer parenting, blur and glow, and speed ramps.
+You can [animate a title](MO6-WORD-REVEAL.md#move-the-text-a-letter-word-or-line-at-a-time)
+and [export it as a transparent PNG sequence](MO6-TRANSPARENT-EXPORT.md)
+to use over footage in another edit.
 [Where each area stands](#where-each-area-stands) says what is already in the editor.
 
 A local check on one 118-frame FaceOcc2 camera clip followed two titles
@@ -76,15 +77,15 @@ should be able to pick up any proposed edit, inspect it, change it and undo it.
 
 ### Where each area stands
 
-As of 2026-12-25, in the same order. Each row still needs a real edit by Riel.
+As of 2026-12-26, in the same order. Each row still needs a real edit by Riel.
 
 | Area | In the editor now | Next |
 | --- | --- | --- |
-| Motion graphics | Moves, Bézier handles, word reveals, template fields, a spreadsheet paste and six [ready-made graphics](AGENT-EDITING-REVIEW.md#add-a-ready-made-graphic) | Letter-by-letter animation, transparent export |
-| Motion tracking | Shared tracks with corrections. A [lost subject can be found again](AGENT-EDITING-REVIEW.md#when-the-subject-disappears) | Masks that follow a track with several shapes |
+| Motion graphics | Moves, Bézier handles, [letter, word and line animation](MO6-WORD-REVEAL.md), template fields, spreadsheet paste, six [ready-made graphics](AGENT-EDITING-REVIEW.md#add-a-ready-made-graphic) and [transparent PNG sequences](MO6-TRANSPARENT-EXPORT.md) | — |
+| Motion tracking | Shared tracks with corrections for graphics, [individual mask windows](MO5-MATTES-AND-KEYS.md#following-a-track) and colour windows. A [lost subject can be found again](AGENT-EDITING-REVIEW.md#when-the-subject-disappears) | — |
 | Automated finishing | [Studio review](MO3-COMPOSITE-SHOTS.md#in-a-studio-version-review) checks captions, titles and image cards inside composite shots | Graphics with a mask, a key or a track matte |
-| Compositing | Composite shots and [track mattes](MO5-MATTES-AND-KEYS.md) | Several masks on one clip, better keying, shape layers, parenting, blur and glow |
-| Editorial depth | [Synced cameras](AGENT-EDITING-REVIEW.md#cut-between-synced-cameras), [copy and paste](M13-EDITING-ERGONOMICS.md#copy-cut-paste-and-duplicate), [picture size and frame rate](M13-EDITING-ERGONOMICS.md#picture-size-and-frame-rate), and [the same sound from any start point](AGENT-EDITING-REVIEW.md#hear-the-same-samples-from-any-start-point) | Speed ramps, long-sequence playback |
+| Compositing | Composite shots, [track mattes, multi-window masks and screen keying](MO5-MATTES-AND-KEYS.md), [shape layers](MO2-BLEND-ADJUSTMENT-TRANSITIONS-SOLIDS.md#16-shapes), [layer parenting](MO3-COMPOSITE-SHOTS.md#layer-parenting), [blur, glow and drop shadow](BLUR-GLOW-SHADOW.md) | — |
+| Editorial depth | [Synced cameras](AGENT-EDITING-REVIEW.md#cut-between-synced-cameras), [copy and paste](M13-EDITING-ERGONOMICS.md#copy-cut-paste-and-duplicate), [picture size and frame rate](M13-EDITING-ERGONOMICS.md#picture-size-and-frame-rate), [the same sound from any start point](AGENT-EDITING-REVIEW.md#hear-the-same-samples-from-any-start-point) and [speed ramps, freezes and reverse playback](MO4-SPEED-RAMPS.md) | Long-sequence playback |
 | Colour finishing | Managed SDR from import to delivery, scopes against a reference shot, shot matching by an agent, and colour windows that can follow a track | Matching shots with one click in the editor, HDR |
 | Audio post | Mixing, repair and loudness | Dialogue isolation, spectral repair, sample-accurate edits |
 | 3D and visual effects | A [design](BL1-3D-LAYERS.md) | Particles, then models drawn by Kinewright |
@@ -278,12 +279,12 @@ This table says what exists and what each track could do next. The
 
 | Track | Working today | Next, when it is needed |
 | --- | --- | --- |
-| Editorial and long-form | Three-point edits, slip/roll/slide, replace, fit-to-fill, bins, string-outs, sync groups, transcript editing, independent Source and Program viewers with track patching, selecting several clips at once, copy and paste, project size and frame-rate settings | Speed ramps |
-| Motion, compositing, and retiming | GPU compositor, keyframe editing, full transform, blend modes, adjustment and solid clips, composite shots, stills, transitions, masks, chroma key, tracked graphics, shared motion tracks, constant-speed controls, reusable title shots, ready-made graphics, track mattes | Several masks on one clip, shape layers, parenting, blur and glow, particles, 3D |
+| Editorial and long-form | Three-point edits, slip/roll/slide, replace, fit-to-fill, bins, string-outs, sync groups, transcript editing, independent Source and Program viewers with track patching, selecting several clips at once, copy and paste, project size and frame-rate settings, speed ramps | Long-sequence playback |
+| Motion, compositing, and retiming | GPU compositor, keyframe editing, full transform, blend modes, adjustment and solid clips, composite shots, stills, transitions, masks with up to four windows, screen keying, tracked graphics, shared motion tracks, speed controls, reusable title shots, ready-made graphics, track mattes, shape layers, parenting, blur, glow, drop shadow | Particles, then 3D models |
 | Colour | Managed SDR Rec.709 from import to delivery, primaries, wheels, curves, project-owned LUTs, windows and qualifiers, scopes, shot matching, QC, 8- and 10-bit H.264 | HDR (CC8, CC9) in the background lane |
 | Audio | Track, bus and master mixing, parametric EQ, dynamics, loudness metering and delivery, clip envelopes and automation, noise, hum and click repair, room tone | Riel's listening sessions, outdoor audio repair for job A |
 | Media and interchange | Verified source identity, relink, scoped cache clearing, hostile-media policy, sandboxed decoding, OTIO and FCPXML import | Proxies and hardware decoding. More formats are parked |
-| Delivery and performance | Shared preview/export path, H.264/AAC export queue and profiles, decoded checks of the written file | Talk-playback holds (PF1-H item H-T), other codecs when a video needs one |
+| Delivery and performance | Shared preview/export path, H.264/AAC export queue and profiles, decoded checks of the written file, single-clip transparent PNG sequences | Talk-playback holds (PF1-H item H-T), other codecs when a video needs one |
 | Creator workflows | Captions, titles, named template fields, two-column paste, transcript operations, reframing | Branded cards with Songbird data, publish kit |
 | Agent and Studio | Compact seven-tool runtime, plans bound to a revision, agent branches, typed incidents and investigator sessions, Studio with versions, pointing and sealed review (Linux), script takes (JA-4) | Person separation (JA-2), saved take choices (JA-4), code clips (AW2), task-scoped capability packs |
 | Multicam | Sync by sound, cut between synced cameras by hand or by agent | Clock drift between long recordings |
@@ -334,8 +335,8 @@ finds the subject again or you correct the path. Save the path to attach more gr
 mask centres and colour windows. Review a correction once for all linked
 targets or detach one to keep its keys.
 The [development priorities](#development-priorities) give the order after tracking.
-[Track mattes](MO5-MATTES-AND-KEYS.md) are built. Masks with several shapes come next and
-use the same corrected track.
+A [mask](MO5-MATTES-AND-KEYS.md#masks-with-several-windows) can combine up to
+four rectangles or ellipses. Each window’s centre can follow its own saved track.
 
 ### Job-driven order
 
@@ -822,13 +823,18 @@ Masks, colour windows, reframing and graphic layers can follow motion.
 Graphic tracking handles position, uniform scale and rotation. The editor
 and agent can both correct a path before applying it and edit the resulting
 keys. Named tracks keep the path and its linked targets in the project.
-Speed is constant per clip, and sound is muted under it. Titles support motion presets
-for the whole clip and [editable word reveals](MO6-WORD-REVEAL.md) that keep text in
-place. [Left and right alignment](MO6-WORD-REVEAL.md#keep-a-name-in-place)
+
+[Speed ramps](MO4-SPEED-RAMPS.md) let a clip change speed, freeze or run backwards.
+A clip with a speed curve stays silent for its full duration, even where it plays
+at 100%. Dialogue tools skip that clip.
+
+Apply a motion preset to the whole title, reveal words in place or
+[animate letters, words or lines](MO6-WORD-REVEAL.md).
+[Left and right alignment](MO6-WORD-REVEAL.md#keep-a-name-in-place)
 keep a lower third against the same safe margin when you change the name.
 A title shot can serve as a template for independent copies with new text
 and solid colours. Its author can name the fields that change with each use.
-Per-character animation, depth and cameras are still planned.
+Depth and cameras are still planned.
 
 ### Motion architecture principles
 
@@ -853,12 +859,12 @@ Per-character animation, depth and cameras are still planned.
   secondaries and MO5 mattes share the window vocabulary and the tracker,
   never an evaluation stage.
 - **Frame blending is mix-only;** optical flow is deferred but intended.
-  Audio under any remap stays muted, as under constant speed.
+  A speed curve mutes the clip, as does a constant speed other than 100%.
 - **Templates are nested sequences** with typed editable fields —
   vector and code-generated only, no raster, no model-generated pixels.
-- **Registry-only agent growth.** New operations and capabilities arrive
-  through `invoke_capability`; the served quad does not move by a byte,
-  and every planner answers inside a pinned byte budget.
+- **Registry-only agent growth.** Add operations and capabilities through
+  `invoke_capability`. Keep the served tool list stable and set a response
+  budget for each planner.
 
 ### Staged implementation
 
@@ -867,9 +873,9 @@ Per-character animation, depth and cameras are still planned.
 | MO1 — Keyframes, transform, stills, enable | Single-key upsert/remove; full `transform`; keep-outside video survival; per-effect `enabled` + clip enable; copy/paste attributes; keyframe editor with lanes and opacity rubber band; scale-to-frame; stills; motion planner; pure kernels with a stage-0 Kani probe | A push-in survives trim-in-then-out; split copies keys; Ken Burns renders (lavapipe); probe verdict recorded; served quad unchanged |
 | MO2 — Blend, adjustment, transitions, solids, solo | Per-clip blend modes through the sub-composite pass; adjustment clips; push/slide/wipe transitions; solids; `preview_solo` as an image-returning registry capability; CPU-reference twins; fps/VRAM budget | Normal bit-identical on both lanes; other modes match CPU twins; adjustment equals the hand-computed stack; transitions resolve midpoints; adjustment solo is a before/after pair; served quad unchanged |
 | **MO3 — Composite shots (built)**, designed as “compound clips” | `CompositeShot` table with unique IDs and cycle validation; opening a shot swaps its timeline into the document; nested frame mapping; audio mixdown; make/break with step in/out; multi-select on the timeline | No golden byte changes; a nest renders as its flat equivalent (both lanes); mixdown nulls; plays on the main timeline as smoothly as the flat equivalent, without a proxy; served quad unchanged |
-| MO4 — Speed ramps and time remap | `ClipTimeMap`; `Clip.time_remap` with keep-outside survival; Nearest/Blend sampling; rubber-band retime editor; budgeted `plan_speed_ramp` | Ramps hold endpoints across trims; reverse mirrors the source walk; Hold-vs-Hide differ at the boundary; pinned blend-vs-nearest diff; served quad unchanged |
-| MO5 — Mattes and keys | [Track mattes](MO5-MATTES-AND-KEYS.md) are built. Remaining are multi-window `mask`, `chroma_key` polish, tracker-driven mask planner with decimation and refusal | Matte containment on both lanes; track mattes match references; tracked mask holds with pinned occlusion behaviour; served quad unchanged |
-| MO6 — Behaviors, titles and templates | Built so far are ready-made graphics, behaviours, motion and effect presets, entrances and exits that survive trims, Bézier handles, a whole-word typewriter move, title alignment and independent copies of title shots with named fields. Letter-by-letter animation and transparent export remain. | Animated lower thirds render on both lanes. Templates preserve field bindings. Presets keep key values and fit timing on trims. Behaviours match their keyframed versions. Built-ins match pinned renders. The served tool list stays unchanged. |
+| MO4 — Speed ramps and time remap | [Speed curves](MO4-SPEED-RAMPS.md) on the timeline, freezes, reverse playback, nearest-frame and blended sampling, and `plan_speed_ramp` | Trims retain keys outside the cut. Reverse plays the source pictures in reverse order. Curves stay within the source. Compare blended and nearest-frame output against reference frames. The served tool list stays unchanged. |
+| MO5 — Mattes and keys | [Track mattes, multi-window masks and screen keying](MO5-MATTES-AND-KEYS.md). `track_mask_region` plans centre keys for an older single-shape mask or one named window. | Check matte boundaries on both render paths and compare track mattes against references. A window on a saved track holds its last trusted centre when the subject disappears. For a named window, the planner refuses a track with fewer than two reliable samples. The served tool list stays unchanged. |
+| MO6 — Behaviors, titles and templates | Ready-made graphics, behaviours, motion and effect presets, entrances and exits that survive trims, Bézier handles, a whole-word typewriter move, title alignment and independent copies of title shots with named fields. Animate by letter, word or line. Export a clip or composite shot as a transparent PNG sequence. | Animated lower thirds render on both lanes. Templates preserve field bindings. Presets keep key values and fit timing on trims. Behaviours match their keyframed versions. Built-ins match pinned renders. The served tool list stays unchanged. |
 | MO7 — Workflow evaluation | Scenario authority with synthetic sources, technical gates as ordinary tests on both CI operating systems, scripted agent and person paths, a motion-workflow eval suite with blinded review, the IN3 post-render cut-boundary self-check over every scenario output, and an adversarial critic pass with timecoded evidence | All gates green on both OSes with lanes named; every workflow completable by agent and by hand; budgets green; human reviewer left only creative questions |
 | MO8 — Attach to a track | Editable position, scale, rotation and path corrections. Named tracks link graphics, masks and colour windows. | A rendered callout follows its subject through a zoom and turn. A correction updates all linked targets after reopening. Detached targets keep their keys. One undo restores the shot. |
 | MO9 — Particles | Emitters placed in the scene, with a few presets | Set by its design |
@@ -896,17 +902,19 @@ out not to be enough).
 - `preview_solo`: one clip, compound, or adjustment rendered over its
   active window, returned as an image plus sampling-report JSON; an
   adjustment solo is a before/after pair (shipped in MO2).
-- `plan_motion`, `plan_speed_ramp`, `plan_track_mask`,
-  `plan_title_animation`: revision-gated, evidence-only proposals
-  returning exact operations within a pinned byte budget, never applying
-  them; key emitters decimate within tolerance and summarize curves.
-- Single-key upsert/remove and the retime/matte/template mutators arrive
-  as generated operations through the unchanged compact runtime.
+- `plan_motion`, `plan_speed_ramp` and `track_mask_region` propose edits
+  against a project revision. Review the proposal before applying it.
+- `track_mask_region` returns the centre curves and a `prepared_edit_plan`.
+  An older single-shape mask gets a key for every observation on each axis.
+  A named window gets keys only for samples that meet the confidence threshold.
+  Reducing the number of keys within a tracking tolerance remains future work.
+- `set_title_animation` edits an entrance, exit or letter spacing. Like edits
+  to individual keys, speed curves and masks, it goes through the existing
+  operation interface.
 
-Analysis tools do not mutate. Plan tools return the exact operations they
-intend to apply and require the project revision they analyzed. Proof
-tools identify the render stage and cannot substitute a proxy-only result
-for delivery verification.
+Analysis leaves the project unchanged. Apply a plan only at the revision
+it analyzed. Check which render stage a proof covers. Verify delivery
+against the exported file.
 
 ### Motion evaluation matrix
 
