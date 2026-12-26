@@ -899,7 +899,7 @@ fn interleaved_picture_keeps_every_pair_through_the_final_edit() {
     check_pcm(&delivered(&doc), &wet);
 }
 
-fn large_pictures(audio: &str, timestamps: &str) -> GeneratedMedia {
+fn large_pictures(audio: &str, timestamps: &str, order: [&str; 2]) -> GeneratedMedia {
     crate::initialize_ffmpeg().unwrap();
     GeneratedMedia::ffmpeg(
         "large-interleaved-picture",
@@ -912,6 +912,10 @@ fn large_pictures(audio: &str, timestamps: &str) -> GeneratedMedia {
             "lavfi",
             "-i",
             audio,
+            "-map",
+            order[0],
+            "-map",
+            order[1],
             "-c:v",
             "rawvideo",
             "-bsf:v",
@@ -926,32 +930,53 @@ fn large_pictures(audio: &str, timestamps: &str) -> GeneratedMedia {
 #[test]
 fn large_interleaved_pictures_keep_the_cold_cut_playing() {
     use packet_index::tests::{Point, hooked, named};
-    let file = large_pictures(
-        "aevalsrc=(n+1)/32768|-(9600-n)/32768:s=48000:n=4800:d=0.2",
-        "setts=ts=TS",
-    );
-    let name = named(file.path(), None).for_edits();
-    assert!(matches!(INDEXES.find(&name), Found::Missing));
-    let counting = INDEXES.claim(&name).unwrap();
-    let mut doc = fixture(file.path(), false);
-    put_recording(&mut doc, 0, 0..9600, 9600);
-    let dry = (0_i16..9600)
-        .flat_map(|n| [f32::from(n + 1) / 32768., f32::from(n - 9600) / 32768.])
-        .collect::<Vec<_>>();
-    let first = live_chunk(&doc, 0).unwrap();
-    check_pcm(&first, &dry[..2 * MIX_CHUNK_SAMPLE_FRAMES]);
-    let repair = correction(7600..9600);
-    let wet = reference(&dry, &repair);
-    hooked(
-        |point| assert_ne!(point, Point::Wait),
-        || {
-            check_pcm(&playback(&doc, 0, 48_000), &dry);
-            set(&mut doc, 1, repair);
-            check_pcm(&playback(&doc, 0, 48_000), &wet);
-        },
-    );
-    drop(counting);
-    check_pcm(&delivered(&doc), &wet);
+    for order in [["0:v", "1:a"], ["1:a", "0:v"]] {
+        let file = large_pictures(
+            "aevalsrc=(n+1)/32768|-(9600-n)/32768:s=48000:n=4800:d=0.2",
+            "setts=ts=TS",
+            order,
+        );
+        let name = named(file.path(), None).for_edits();
+        assert!(matches!(INDEXES.find(&name), Found::Missing));
+        let counting = INDEXES.claim(&name).unwrap();
+        let mut doc = fixture(file.path(), false);
+        put_recording(&mut doc, 0, 0..9600, 9600);
+        let dry = (0_i16..9600)
+            .flat_map(|n| [f32::from(n + 1) / 32768., f32::from(n - 9600) / 32768.])
+            .collect::<Vec<_>>();
+        let mut cut = doc.clone();
+        edit(&mut cut, 1, AudioEdit::Trim { source: 0..1 });
+        let cancel = kinewright_core::AgentCancel::default();
+        let stop = cancel.clone();
+        let mut reads = 0;
+        let cancelled = hooked(
+            move |point| {
+                if point == Point::Packet {
+                    reads += 1;
+                    if reads == 12 {
+                        stop.cancel();
+                    }
+                }
+            },
+            || cancel.scope(|| live_chunk(&cut, 0)),
+        );
+        assert_eq!(cancelled, Err(MediaError::Cancelled));
+        check_pcm(&live_chunk(&cut, 0).unwrap(), &dry[..2]);
+        let first = live_chunk(&doc, 0).unwrap();
+        check_pcm(&first, &dry[..2 * MIX_CHUNK_SAMPLE_FRAMES]);
+        let repair = correction(7600..9600);
+        let wet = reference(&dry, &repair);
+        hooked(
+            |point| assert_ne!(point, Point::Wait),
+            || {
+                check_pcm(&playback(&doc, 0, 48_000), &dry);
+                set(&mut doc, 1, repair);
+                check_pcm(&playback(&doc, 0, 48_000), &wet);
+            },
+        );
+        drop(counting);
+        check_pcm(&delivered(&doc), &wet);
+    }
 }
 
 #[test]
@@ -977,7 +1002,7 @@ fn stalled_picture_and_video_tails_bound_the_cold_read() {
             18,
         ),
     ] {
-        let file = large_pictures(audio, timestamps);
+        let file = large_pictures(audio, timestamps, ["0:v", "1:a"]);
         let name = named(file.path(), None).for_edits();
         let _counting = INDEXES.claim(&name).unwrap();
         let mut doc = fixture(file.path(), false);
