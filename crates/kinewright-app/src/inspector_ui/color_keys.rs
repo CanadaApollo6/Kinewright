@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 
 use eframe::egui;
 use kinewright_core::{
-    AutomationCurve, Clip, Effect, Keyframe, Operation, TimeCode, effect_descriptor,
+    AutomationCurve, Clip, Effect, Keyframe, KeyframeInterpolation, Operation, TimeCode,
+    effect_descriptor,
 };
 
 use super::{
@@ -128,12 +129,18 @@ impl ColorKeys<'_> {
                     name: (*name).to_owned(),
                     at: key.at,
                 }));
-            } else if let Some((edited, rgb)) = action.edited {
+            } else if let Some((at, rgb, easing)) = action.edited {
                 let mut values = rgb.into_iter();
                 let next = curves.clone().map(|curve| {
                     let value = values.next().map_or(0, i64::from);
+                    let held = curve.keyframes[index];
                     let action = KeyframeRowAction {
-                        edited: Some(Keyframe { value, ..edited }),
+                        edited: Some(Keyframe {
+                            at,
+                            value,
+                            interpolation: easing.unwrap_or(held.interpolation),
+                            ..held
+                        }),
                         ..KeyframeRowAction::default()
                     };
                     apply_keyframe_row_action(
@@ -198,7 +205,7 @@ impl ColorKeys<'_> {
                 action.gesture_started = frame.drag_started() || picker.clicked();
                 action.live = is_live_drag(&frame) || picker.changed();
                 if eased || relative_value_changed(&frame) || picker.changed() {
-                    action.edited = Some((key, rgb));
+                    action.edited = Some((key.at, rgb, eased.then_some(key.interpolation)));
                 }
             });
         });
@@ -212,7 +219,7 @@ impl ColorKeys<'_> {
 /// What one row asked for.
 #[derive(Default)]
 struct RowAction {
-    edited: Option<(Keyframe, [u8; 3])>,
+    edited: Option<(TimeCode, [u8; 3], Option<KeyframeInterpolation>)>,
     removed: bool,
     live: bool,
     gesture_started: bool,

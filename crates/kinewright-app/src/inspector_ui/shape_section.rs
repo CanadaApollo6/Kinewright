@@ -86,7 +86,9 @@ fn kind_rows(ui: &mut egui::Ui, clip: &Clip, kind: ShapeKind, pending: &mut Insp
     let name = (plain.iter()).find_map(|(name, other)| same(*other).then_some(*name));
     choice(ui, "Shape", clip, name.unwrap_or_default(), |ui| {
         for (name, other) in plain {
-            if ui.selectable_label(same(other), name).clicked() && !same(other) {
+            let option = ui.selectable_label(same(other), name);
+            record_strip_rect(name, option.rect);
+            if option.clicked() && !same(other) {
                 chosen = other;
             }
         }
@@ -101,7 +103,7 @@ fn kind_rows(ui: &mut egui::Ui, clip: &Clip, kind: ShapeKind, pending: &mut Insp
                 });
             }
         }
-        ShapeKind::Polygon { sides } => {
+        ShapeKind::Polygon { sides } if matches!(kind, ShapeKind::Polygon { .. }) => {
             ui.horizontal(|ui| {
                 ui.label("Sides");
                 let field = ui.add(intent_drag_value(sides, |field| {
@@ -112,7 +114,7 @@ fn kind_rows(ui: &mut egui::Ui, clip: &Clip, kind: ShapeKind, pending: &mut Insp
             });
             return;
         }
-        ShapeKind::Rectangle | ShapeKind::Ellipse => {}
+        ShapeKind::Rectangle | ShapeKind::Ellipse | ShapeKind::Polygon { .. } => {}
     }
     if chosen != kind {
         pending.push(Operation::SetShapeKind {

@@ -465,11 +465,17 @@ impl KinewrightApp {
 
 /// Where the button went down on this widget, in the frame it did.
 pub(crate) fn pressed_at(ui: &egui::Ui, response: &egui::Response) -> Option<egui::Pos2> {
-    let from = ui.input(|input| {
-        let pressed = input.pointer.primary_pressed();
-        pressed.then(|| input.pointer.press_origin()).flatten()
-    });
-    from.filter(|_| response.is_pointer_button_down_on() || response.clicked())
+    if !ui.input(|input| input.pointer.primary_pressed()) {
+        return None;
+    }
+    if response.clicked() {
+        // egui clears the press origin on release, even in the same frame.
+        return response.interact_pointer_pos();
+    }
+    if response.is_pointer_button_down_on() {
+        return ui.input(|input| input.pointer.press_origin());
+    }
+    None
 }
 
 /// Whether Escape was pressed, with any other key held, or the window left.

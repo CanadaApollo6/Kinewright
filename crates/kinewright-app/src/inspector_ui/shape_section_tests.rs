@@ -33,12 +33,21 @@ fn bench(kind: ShapeKind, look: &[(&str, i64)]) -> Bench {
 }
 
 fn key_channel(bench: &mut Bench, name: &str, keys: &[(i64, i64)]) {
+    key_channel_with_easing(bench, name, keys, KeyframeInterpolation::Linear);
+}
+
+fn key_channel_with_easing(
+    bench: &mut Bench,
+    name: &str,
+    keys: &[(i64, i64)],
+    interpolation: KeyframeInterpolation,
+) {
     let curve = AutomationCurve {
         keyframes: (keys.iter())
             .map(|(at, value)| Keyframe {
                 at: TimeCode(*at),
                 value: *value,
-                interpolation: KeyframeInterpolation::Linear,
+                interpolation,
                 tangent_in: 0,
                 tangent_out: 0,
             })
@@ -128,6 +137,22 @@ fn shares_read_and_parse_as_percentages() {
 }
 
 #[test]
+fn choosing_polygon_sets_six_sides_without_editing_the_number() {
+    let mut bench = bench(ShapeKind::Rectangle, &[]);
+    let before = bench.document();
+    bench.press("Shape", SECTION);
+    bench.press("Polygon", SECTION);
+    bench.settle();
+    assert_eq!(
+        bench.document().clip(SHAPE).unwrap().content,
+        ClipContent::Shape(ShapeKind::Polygon { sides: 6 })
+    );
+    bench.app.undo();
+    bench.settle();
+    assert_eq!(*bench.document(), *before);
+}
+
+#[test]
 fn a_drag_on_the_number_of_sides_is_one_step_to_undo() {
     let mut bench = bench(ShapeKind::Polygon { sides: 3 }, &[]);
     bench.frame(Vec::new(), SECTION);
@@ -169,6 +194,43 @@ fn a_colour_with_keys_on_one_channel_changes_at_the_playhead_only() {
     bench.app.undo();
     bench.settle();
     assert_eq!(*bench.document(), *document);
+}
+
+#[test]
+fn picking_a_key_colour_preserves_channel_easing_during_playback() {
+    let mut bench = bench(ShapeKind::Rectangle, &[("fill_blue", 30)]);
+    key_channel(&mut bench, SHAPE_FILL[0], &[(0, 250), (40, 0)]);
+    key_channel_with_easing(
+        &mut bench,
+        SHAPE_FILL[1],
+        &[(0, 10), (40, 250)],
+        KeyframeInterpolation::Hold,
+    );
+    let before = bench.document();
+    pick(&mut bench, "color_key_value");
+    let document = bench.document();
+    let clip = document.clip(SHAPE).unwrap();
+    let fill = |at| ShapeLook::at(clip, TimeCode(at)).fill;
+    let picked = fill(0);
+    assert_ne!(
+        picked,
+        ShapeLook::at(before.clip(SHAPE).unwrap(), TimeCode(0)).fill
+    );
+    assert_eq!(
+        fill(40),
+        SolidColor {
+            r: 0,
+            g: 250,
+            b: 30
+        }
+    );
+    let middle = fill(20);
+    assert_eq!(middle.g, picked.g, "green should hold until frame 40");
+    assert_eq!(middle.r, picked.r / 2, "red should interpolate linearly");
+    assert_eq!(key_frames(&bench), [(); 3].map(|()| vec![0, 40]));
+    bench.app.undo();
+    bench.settle();
+    assert_eq!(*bench.document(), *before);
 }
 
 /// The three channels of a colour move, ease and go together.
@@ -218,6 +280,8 @@ fn the_keys_of_a_colour_are_edited_as_one_for_each_frame() {
             "{name}"
         );
     }
+
+    assert_eq!(fills(&bench, &[25]), [[10, 20, 30]]);
 
     for left in [vec![0, 30, 40], vec![0, 40]] {
         let second = nth(&bench, "color_key_remove", 1);

@@ -366,6 +366,22 @@ fn a_shape_half_drawn_is_dropped() {
 }
 
 #[test]
+fn a_press_and_release_in_one_frame_places_one_shape() {
+    let (mut bench, image) = viewer();
+    choose(&mut bench, ShapeTool::Rectangle);
+    let at = image.center() + egui::vec2(image.width() / 4.0, 0.0);
+    bench.frame(vec![egui::Event::PointerMoved(at)], VIEWER);
+    bench.frame(vec![button(at, true), button(at, false)], VIEWER);
+    bench.frame(Vec::new(), VIEWER);
+    bench.settle();
+    assert_eq!(shapes_in(&bench.document()), 1);
+    assert!(!bench.app.drawing_a_shape());
+    let shape = drawn_shape(&bench);
+    assert_eq!(stored(&shape, "transform")["x_basis_points"], 2_500);
+    assert_eq!(stored(&shape, SHAPE_EFFECT)[SHAPE_WIDTH], PLACED);
+}
+
+#[test]
 fn a_drag_that_ends_where_it_began_is_a_click() {
     for tool in [ShapeTool::Rectangle, ShapeTool::Arrow] {
         let (mut bench, image) = viewer();
