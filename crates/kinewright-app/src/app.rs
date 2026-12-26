@@ -417,7 +417,7 @@ pub(crate) struct KinewrightApp {
     /// the document records it so a second import finishing in the same frame
     /// cannot be built against the same pre-import document (CC4 §7).
     pub(crate) lut_import_reservation: Option<crate::media_workflow::LutImportReservation>,
-    pub(crate) look_browser: crate::look_browser_ui::LookBrowserState,
+    pub(crate) look_browser: Option<crate::look_browser_ui::LookBrowserState>,
     pub(crate) media_status_tx: mpsc::Sender<crate::media_workflow::MediaStatusResponse>,
     pub(crate) media_status_rx: mpsc::Receiver<crate::media_workflow::MediaStatusResponse>,
     pub(crate) cache_clear_tx: mpsc::Sender<crate::media_workflow::CacheClearResponse>,
@@ -754,7 +754,7 @@ impl KinewrightApp {
             lut_restore_rx,
             lut_worker_pending: 0,
             lut_import_reservation: None,
-            look_browser: crate::look_browser_ui::LookBrowserState::default(),
+            look_browser: None,
             media_status_tx,
             media_status_rx,
             cache_clear_tx,
@@ -4627,7 +4627,7 @@ impl KinewrightApp {
             if browse.clicked() {
                 ui.close();
                 if let Some(clip) = selected_clip {
-                    self.look_browser.open_for(clip, None);
+                    self.open_look_browser(clip, None);
                 }
             }
         });
@@ -7623,7 +7623,7 @@ pub(crate) mod in1_tests {
             lut_restore_rx,
             lut_worker_pending: 0,
             lut_import_reservation: None,
-            look_browser: crate::look_browser_ui::LookBrowserState::default(),
+            look_browser: None,
             media_status_tx,
             media_status_rx,
             cache_clear_tx,
@@ -13028,7 +13028,7 @@ mod in2b_tests {
             lut_restore_rx,
             lut_worker_pending: 0,
             lut_import_reservation: None,
-            look_browser: crate::look_browser_ui::LookBrowserState::default(),
+            look_browser: None,
             media_status_tx,
             media_status_rx,
             cache_clear_tx,

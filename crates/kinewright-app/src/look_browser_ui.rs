@@ -10,8 +10,9 @@ use std::collections::BTreeMap;
 
 use eframe::egui;
 use kinewright_core::{
-    Clip, ClipId, ColorNodeKind, ColorStage, Document, EffectId, IncidentSubject, LabelIncident,
-    LutAsset, LutAssetId, LutAvailabilityKind, LutAvailabilityStatus, LutNodeParams, Operation,
+    Clip, ClipId, ColorNodeKind, ColorStage, Command, Document, EffectId, IncidentSubject,
+    LabelIncident, LutAsset, LutAssetId, LutAvailabilityKind, LutAvailabilityStatus, Operation,
+    TimeCode,
 };
 use kinewright_media::BuiltinLook;
 
@@ -19,8 +20,9 @@ use crate::{
     app::KinewrightApp,
     inspector_ui::{
         HdrLut, builtin_look_operations, builtin_retarget_operations, clip_playhead_local,
-        insert_lut_node_operation, lut_asset_param_operation, registered_builtin,
+        insert_lut_node_operation, registered_builtin,
     },
+    media_workflow::{LutEditContext, LutReplacement},
     theme::{self, color, space, type_size},
 };
 
@@ -48,30 +50,11 @@ pub(crate) struct LookRow {
     pub(crate) selected: bool,
 }
 
-/// The browser's window state.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct LookBrowserState {
-    pub(crate) open: bool,
-    /// The clip the browser acts on. `None` closes it: a look is always
-    /// applied to a specific clip.
-    pub(crate) clip: Option<ClipId>,
-    /// The node a selection retargets. `None` means "retarget the clip's first
-    /// `creative_look`, or insert one when it has none".
-    pub(crate) effect: Option<EffectId>,
-}
-
-impl LookBrowserState {
-    pub(crate) fn open_for(&mut self, clip: ClipId, effect: Option<EffectId>) {
-        self.open = true;
-        self.clip = Some(clip);
-        self.effect = effect;
-    }
-
-    fn close(&mut self) {
-        self.open = false;
-        self.clip = None;
-        self.effect = None;
-    }
+    context: LutEditContext,
+    clip: ClipId,
+    effect: Option<EffectId>,
 }
 
 /// Every row the browser shows for one clip, built-ins first (CC4 §7).
@@ -137,59 +120,41 @@ pub(crate) fn first_creative_look(clip: &Clip) -> Option<EffectId> {
         .map(|effect| effect.id)
 }
 
-fn target_node(clip: &Clip, effect: Option<EffectId>) -> Option<&kinewright_core::Effect> {
-    let target = effect.or_else(|| first_creative_look(clip))?;
-    clip.effects.iter().find(|candidate| candidate.id == target)
-}
-
 fn selected_lut(
     document: &Document,
     clip: &Clip,
     effect: Option<EffectId>,
-    position: kinewright_core::TimeCode,
-) -> Option<HdrLut> {
-    let at = kinewright_core::TimeCode(clip_playhead_local(clip, position));
-    HdrLut::for_node(document, clip, target_node(clip, effect)?, at)
+    position: TimeCode,
+) -> (Option<LutReplacement>, Option<HdrLut>) {
+    let target = effect.or_else(|| first_creative_look(clip));
+    let Some(node) = clip.effects.iter().find(|node| Some(node.id) == target) else {
+        return (None, None);
+    };
+    let at = TimeCode(clip_playhead_local(clip, position));
+    (
+        Some(LutReplacement::sample(clip.id, node, at)),
+        HdrLut::for_node(document, clip, node, at),
+    )
 }
 
-/// The asset one node is bound to, for the browser's selection highlight.
-#[must_use]
-pub(crate) fn bound_asset(clip: &Clip, effect: Option<EffectId>) -> Option<LutAssetId> {
-    let effect = target_node(clip, effect)?;
-    let params = LutNodeParams::from_effect(effect);
-    (!params.is_unbound()).then_some(params.lut_asset_id)
-}
-
-/// Selecting a look retargets the existing node (CC4 §7).
-///
-/// A built-in the project does not carry yet is registered first, so the batch
-/// is `[AddLutAsset, SetEffectParam]`; an asset already in the document is one
-/// `SetEffectParam`. When the clip carries no `creative_look` at all, the
-/// selection inserts one instead, because a look the operator picked must
-/// become visible.
-///
-/// # Errors
-///
-/// Returns the human reason when the clip is gone or the id space is
-/// exhausted.
-pub(crate) fn select_look_operations(
+/// Select updates the displayed Hold key or the static binding. Without
+/// a target, it adds the first look.
+fn select_look_operations(
     document: &Document,
     clip: &Clip,
-    effect: Option<EffectId>,
+    binding: Option<LutReplacement>,
     entry: &LookEntry,
 ) -> Result<Vec<Operation>, String> {
-    let Some(target) = effect.or_else(|| first_creative_look(clip)) else {
+    let Some(target) = binding else {
         return add_look_operations(document, clip, entry);
     };
     match entry {
-        LookEntry::Builtin(builtin) => {
-            builtin_retarget_operations(document, clip.id, target, *builtin)
-        }
+        LookEntry::Builtin(builtin) => builtin_retarget_operations(document, target, *builtin),
         LookEntry::Project(asset) => {
             if document.lut_asset(*asset).is_none() {
                 return Err(format!("LUT asset {asset} no longer exists"));
             }
-            Ok(vec![lut_asset_param_operation(clip.id, target, *asset)])
+            Ok(vec![target.operation(*asset)])
         }
     }
 }
@@ -224,28 +189,39 @@ pub(crate) fn add_look_operations(
 }
 
 impl KinewrightApp {
-    /// Draw the look browser window when it is open.
+    pub(crate) fn open_look_browser(&mut self, clip: ClipId, effect: Option<EffectId>) {
+        self.look_browser = Some(LookBrowserState {
+            context: self.lut_edit_context(),
+            clip,
+            effect,
+        });
+    }
+
     pub(crate) fn look_browser(&mut self, ctx: &egui::Context) {
-        if !self.look_browser.open {
+        let Some(browser) = &self.look_browser else {
+            return;
+        };
+        let clip_id = browser.clip;
+        if self.focused().selected_clip != Some(clip_id)
+            || browser.context != self.lut_edit_context()
+        {
+            self.look_browser = None;
             return;
         }
-        let Some(clip_id) = self.look_browser.clip else {
-            self.look_browser.close();
-            return;
-        };
         let document = std::sync::Arc::clone(self.focused().view());
-        let Some(clip) = document.clip(clip_id).cloned() else {
-            self.look_browser.close();
+        let Some(clip) = document.clip(clip_id) else {
+            self.look_browser = None;
             return;
         };
-        let effect = self.look_browser.effect;
-        let hdr = selected_lut(&document, &clip, effect, self.focused().position);
+        let (binding, hdr) = selected_lut(&document, clip, browser.effect, self.focused().position);
+        if browser.effect.is_some() && binding.is_none() {
+            self.look_browser = None;
+            return;
+        }
         let rows = look_rows(
             &document,
             &self.focused().lut_availability,
-            hdr.as_ref()
-                .map(|lut| lut.asset)
-                .or_else(|| bound_asset(&clip, effect)),
+            binding.map(|binding| binding.asset),
         );
         let store_unavailable = self.focused().lut_store_unavailable_reason();
         let mut open = true;
@@ -284,10 +260,10 @@ impl KinewrightApp {
                             if let Some(request) = look_row(ui, row, hdr.as_ref()) {
                                 pending = Some(match request {
                                     RowAction::Select => {
-                                        select_look_operations(&document, &clip, effect, &row.entry)
+                                        select_look_operations(&document, clip, binding, &row.entry)
                                     }
                                     RowAction::AddAsNew => {
-                                        add_look_operations(&document, &clip, &row.entry)
+                                        add_look_operations(&document, clip, &row.entry)
                                     }
                                 });
                             }
@@ -295,7 +271,7 @@ impl KinewrightApp {
                     });
             });
         if !open {
-            self.look_browser.close();
+            self.look_browser = None;
         }
         if import {
             if let Some(path) = crate::media_workflow::choose_lut_file() {
@@ -311,8 +287,21 @@ impl KinewrightApp {
         }
         match pending {
             Some(Ok(operations)) => {
-                self.send_operations(operations);
-                self.look_browser.close();
+                self.look_browser = None;
+                if self.refuse_ja1_manual_edit() {
+                    return;
+                }
+                let command = Command::DoBatchIfRevision {
+                    expected: self.focused().revision,
+                    operations,
+                };
+                if let Err(error) = self.focused_mut().send_manual_command(command) {
+                    self.note_manual_send_error(
+                        error,
+                        IncidentSubject::Clip(clip_id),
+                        "Core actor stopped while applying the look",
+                    );
+                }
             }
             // Appendix B row 73: a refused look plan names the store, not one
             // clip, so the subject is the project.
@@ -354,7 +343,7 @@ fn look_row(ui: &mut egui::Ui, row: &LookRow, hdr: Option<&HdrLut>) -> Option<Ro
             let (chip_text, chip_color) = chip_for(row.availability);
             ui.colored_label(chip_color, chip_text);
         });
-        if let Some(hdr) = hdr.filter(|_| row.selected) {
+        if let Some(hdr) = hdr.filter(|hdr| row.entry == LookEntry::Project(hdr.asset)) {
             hdr.show(ui);
         }
         ui.horizontal_wrapped(|ui| {
@@ -414,8 +403,8 @@ mod tests {
     use std::collections::BTreeMap;
 
     use kinewright_core::{
-        AssetId, ClipContent, Effect, LUT_ASSET_ID_PARAMETER, LutAssetSource, ParamValue, TimeCode,
-        Track, TrackId, TrackKind, apply_batch,
+        AssetId, ClipContent, Effect, LUT_ASSET_ID_PARAMETER, LutAssetSource, LutNodeParams,
+        ParamValue, TimeCode, Track, TrackId, TrackKind, apply_batch,
     };
 
     use super::*;
@@ -529,9 +518,14 @@ mod tests {
             clip.clone(),
             vec![BuiltinLook::Cool.to_lut_asset(LutAssetId(1))],
         );
-        assert_eq!(bound_asset(&clip, None), Some(LutAssetId(1)));
+        let (binding, _) = selected_lut(&document, &clip, None, TimeCode::ZERO);
+        assert_eq!(binding.unwrap().asset, LutAssetId(1));
         assert_eq!(first_creative_look(&clip), Some(EffectId(2)));
-        let rows = look_rows(&document, &BTreeMap::new(), bound_asset(&clip, None));
+        let rows = look_rows(
+            &document,
+            &BTreeMap::new(),
+            binding.map(|binding| binding.asset),
+        );
         assert_eq!(rows.iter().filter(|row| row.selected).count(), 1);
         assert!(
             rows.iter()
@@ -567,9 +561,14 @@ mod tests {
             vec![BuiltinLook::Cool.to_lut_asset(LutAssetId(1)), imported],
         );
         doc.color_context = kinewright_core::ColorContext::hdr_rec2020();
-        let labels = selected_lut(&doc, &clip, None, TimeCode(4)).unwrap();
+        let (binding, labels) = selected_lut(&doc, &clip, None, TimeCode(4));
+        let labels = labels.unwrap();
         assert_eq!(labels.asset, LutAssetId(2));
-        let rows = look_rows(&doc, &BTreeMap::new(), Some(labels.asset));
+        let rows = look_rows(&doc, &BTreeMap::new(), binding.map(|target| target.asset));
+        assert!(
+            rows.iter()
+                .any(|row| row.selected && row.entry == LookEntry::Project(labels.asset))
+        );
         let ctx = egui::Context::default();
         theme::install(&ctx);
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -585,7 +584,10 @@ mod tests {
         );
         assert!(text.contains("After corrections · 2020 → 709 → 2020"));
         assert_eq!(
-            selected_lut(&doc, &clip, None, TimeCode(3)).unwrap().asset,
+            selected_lut(&doc, &clip, None, TimeCode(3))
+                .1
+                .unwrap()
+                .asset,
             LutAssetId(1)
         );
     }
@@ -600,9 +602,13 @@ mod tests {
                 BuiltinLook::Cool.to_lut_asset(LutAssetId(2)),
             ],
         );
-        let operations =
-            select_look_operations(&document, &clip, None, &LookEntry::Project(LutAssetId(2)))
-                .expect("retarget builds");
+        let operations = select_look_operations(
+            &document,
+            &clip,
+            selected_lut(&document, &clip, None, TimeCode::ZERO).0,
+            &LookEntry::Project(LutAssetId(2)),
+        )
+        .expect("retarget builds");
         assert_eq!(
             operations,
             vec![Operation::SetEffectParam {
@@ -624,7 +630,7 @@ mod tests {
         let operations = select_look_operations(
             &document,
             &clip,
-            None,
+            selected_lut(&document, &clip, None, TimeCode::ZERO).0,
             &LookEntry::Builtin(BuiltinLook::Monochrome),
         )
         .expect("retarget builds");
@@ -643,8 +649,9 @@ mod tests {
             apply_batch(&mut document, std::slice::from_ref(operation))
                 .unwrap_or_else(|error| panic!("{operation:?} rejected: {error}"));
         }
-        let bound = bound_asset(document.clip(ClipId(10)).expect("clip"), None);
-        assert_eq!(bound, Some(LutAssetId(2)));
+        let clip = document.clip(ClipId(10)).expect("clip");
+        let (binding, _) = selected_lut(&document, clip, None, TimeCode::ZERO);
+        assert_eq!(binding.unwrap().asset, LutAssetId(2));
         document
             .validate()
             .expect("the retargeted document is valid");
@@ -692,9 +699,13 @@ mod tests {
             clip.clone(),
             vec![BuiltinLook::Warm.to_lut_asset(LutAssetId(1))],
         );
-        let operations =
-            select_look_operations(&document, &clip, None, &LookEntry::Project(LutAssetId(1)))
-                .expect("select builds");
+        let operations = select_look_operations(
+            &document,
+            &clip,
+            selected_lut(&document, &clip, None, TimeCode::ZERO).0,
+            &LookEntry::Project(LutAssetId(1)),
+        )
+        .expect("select builds");
         assert!(matches!(
             operations.as_slice(),
             [Operation::InsertEffect { index: 0, .. }]
@@ -706,9 +717,14 @@ mod tests {
         let clip = clip_with(vec![look_effect(2, 1)]);
         let document = document_with(clip.clone(), Vec::new());
         assert!(
-            select_look_operations(&document, &clip, None, &LookEntry::Project(LutAssetId(9)))
-                .expect_err("a dangling id is refused")
-                .contains('9')
+            select_look_operations(
+                &document,
+                &clip,
+                selected_lut(&document, &clip, None, TimeCode::ZERO).0,
+                &LookEntry::Project(LutAssetId(9))
+            )
+            .expect_err("a dangling id is refused")
+            .contains('9')
         );
         assert!(
             add_look_operations(&document, &clip, &LookEntry::Project(LutAssetId(9)))

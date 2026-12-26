@@ -13,8 +13,8 @@ fn keyed_document(project_first: bool) -> Document {
         at: TimeCode(at),
         value,
         interpolation: KeyframeInterpolation::Hold,
-        tangent_in: 0,
-        tangent_out: 0,
+        tangent_in: 17,
+        tangent_out: -23,
     };
     let mut node = look_effect(2, 1);
     node.keyframes.insert(
@@ -49,11 +49,11 @@ fn keyed_document(project_first: bool) -> Document {
         name: "Shot".into(),
         tracks: std::mem::take(&mut doc.tracks),
         markers: vec![],
-        audio_mix: Default::default(),
+        audio_mix: kinewright_core::AudioMix::default(),
         fps: doc.fps,
         resolution: doc.resolution,
         duration: TimeCode(64),
-        template_fields: Default::default(),
+        template_fields: kinewright_core::TemplateFields::All,
     });
     doc.duration = TimeCode::ZERO;
     doc.validate().unwrap();
@@ -69,10 +69,10 @@ fn click_first(project_first: bool, position: i64, action: &str, deselect: bool)
     app.take_timeline_step(&ctx);
     app.focused_mut().selected_clip = Some(ClipId(10));
     app.focused_mut().position = TimeCode(position);
-    app.look_browser.open_for(ClipId(10), Some(EffectId(2)));
+    app.open_look_browser(ClipId(10), Some(EffectId(2)));
     let mut draw = |ui: &mut egui::Ui| app.look_browser(ui.ctx());
-    let _ = ctx.run_ui(Default::default(), &mut draw);
-    let output = ctx.run_ui(Default::default(), draw);
+    let _ = ctx.run_ui(egui::RawInput::default(), &mut draw);
+    let output = ctx.run_ui(egui::RawInput::default(), draw);
     let text = theme::painted_text(&output).join("\n");
     assert!(text.contains("Authored in SDR Rec.709"), "{text}");
     let button = layout_text_position(&output, |text| text == action);

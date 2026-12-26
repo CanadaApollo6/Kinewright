@@ -749,13 +749,12 @@ pub(crate) fn builtin_look_operations(
 /// Returns the human reason when the LUT asset id space is exhausted.
 pub(crate) fn builtin_retarget_operations(
     document: &Document,
-    clip: ClipId,
-    effect: EffectId,
+    target: LutReplacement,
     builtin: BuiltinLook,
 ) -> Result<Vec<Operation>, String> {
     let mut operations = Vec::with_capacity(2);
     let asset = ensure_builtin_registered(document, builtin, &mut operations)?;
-    operations.push(lut_asset_param_operation(clip, effect, asset));
+    operations.push(target.operation(asset));
     Ok(operations)
 }
 
@@ -1202,7 +1201,7 @@ impl KinewrightApp {
             }
             LookRequest::Locate { lut_asset } => self.choose_lut_restore(lut_asset),
             LookRequest::Replace(target) => self.choose_lut_replacement(target),
-            LookRequest::Browse { clip, effect } => self.look_browser.open_for(clip, effect),
+            LookRequest::Browse { clip, effect } => self.open_look_browser(clip, effect),
             LookRequest::ConvertLegacyCube { clip, effect, path } => {
                 self.start_legacy_cube_conversion(clip, effect, path);
             }

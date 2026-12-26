@@ -1847,7 +1847,34 @@ pub(crate) struct LutRestoreResponse {
     pub(crate) result: Result<PathBuf, MediaError>,
 }
 
-/// The binding on the card when the person chose Replace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LutEditContext {
+    session_id: u64,
+    timeline: CompositeId,
+    revision: TimelineRevision,
+    selection: crate::selection::Selection,
+    space: WorkingSpace,
+}
+
+impl KinewrightApp {
+    pub(crate) fn lut_edit_context(&self) -> LutEditContext {
+        let session = self.focused();
+        LutEditContext {
+            session_id: session.id,
+            timeline: session.open_timeline(),
+            revision: session.revision,
+            selection: session.selection(),
+            space: session
+                .view()
+                .color_context
+                .management
+                .working_reference
+                .space,
+        }
+    }
+}
+
+/// A static binding or the Hold key that supplies the displayed look.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LutReplacement {
     clip: ClipId,
@@ -1898,7 +1925,7 @@ impl LutReplacement {
         }
     }
 
-    fn operation(self, id: LutAssetId) -> Operation {
+    pub(crate) fn operation(self, id: LutAssetId) -> Operation {
         match self.key {
             Some(key) => Operation::UpsertEffectKeyframe {
                 clip: self.clip,
