@@ -73,6 +73,10 @@ impl PacketIndex {
         self.ends.is_empty()
     }
 
+    pub(super) fn all_packets_read(&self, sent: usize) -> bool {
+        self.disputed_from.is_none() && !self.is_empty() && self.ends.len() == sent
+    }
+
     pub(super) fn bytes(&self) -> u64 {
         std::mem::size_of_val(self.ends.as_slice()) as u64
     }

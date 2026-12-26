@@ -139,6 +139,53 @@ struct Position {
     run_start: i64,
     tail: VecDeque<(i64, ffmpeg::frame::Audio)>,
     ahead: Option<ffmpeg::frame::Audio>,
+    cold: Option<Cold>,
+}
+
+struct Cold {
+    recording: Option<packet_index::Recording>,
+    source: Option<CertifiedSource>,
+    sent: usize,
+}
+
+impl Cold {
+    // Restart the allowance at each audio packet. A long interleaved
+    // recording can have many more video packets than a video-only tail.
+    fn next_packet(
+        &self,
+        decoder: &mut AudioDecoder,
+    ) -> Result<Option<ffmpeg::Packet>, MediaError> {
+        if self.sent == 0 {
+            return decoder.read_packet();
+        }
+        let mut skipped = 0;
+        let mut bytes = 0;
+        decoder.read_until_audio(|packet| {
+            skipped += 1;
+            bytes += packet.size();
+            skipped >= 128 || (skipped >= 8 && bytes >= 8 * 1024 * 1024)
+        })
+    }
+
+    fn check_tail(
+        &self,
+        decoder: &mut AudioDecoder,
+        window: &Window<'_>,
+    ) -> Result<bool, MediaError> {
+        let recording = self.recording.as_ref().ok_or_else(uncertain)?;
+        let index = packet_index::INDEXES.live(&decoder.path, recording, self.source.as_ref());
+        packet_index::check_wanted(decoder.cancel.as_ref())?;
+        decoder.input.check_reads(&decoder.path)?;
+        if index.is_empty() || !recording.unchanged() {
+            return Err(uncertain());
+        }
+        if let Some(first) = index.disputed_from
+            && window.at(first, decoder.stream.rate)? < window.range.end
+        {
+            return Err(uncertain());
+        }
+        Ok(index.all_packets_read(self.sent))
+    }
 }
 
 impl Position {
@@ -227,14 +274,26 @@ impl Stream {
             } else {
                 let mut decoder =
                     AudioDecoder::open_with(path, AUDIO_RATE, 2, from..limit, &options)?;
-                kinewright_media_input::packet_samples::read_only(
-                    &mut decoder.input,
-                    decoder.stream.index,
-                );
+                let mut state = Position::default();
+                if options.live.is_some()
+                    && let Begun::Uncounted(recording) = &mut decoder.begun
+                {
+                    // Discarding video inside FFmpeg can hide the whole tail in one read.
+                    state.cold = Some(Cold {
+                        recording: recording.take(),
+                        source: options.source.cloned(),
+                        sent: 0,
+                    });
+                } else {
+                    kinewright_media_input::packet_samples::read_only(
+                        &mut decoder.input,
+                        decoder.stream.index,
+                    );
+                }
                 Block {
                     decoder,
                     next: from,
-                    state: Position::default(),
+                    state,
                 }
             };
             let target = *origin.get_or_insert(block.decoder.target_sample);
@@ -371,7 +430,7 @@ impl AudioDecoder {
         window: &mut Window<'_>,
     ) -> Result<Option<(ffmpeg::frame::Audio, i64)>, MediaError> {
         let ready = window.through >= window.range.end;
-        if ready && !matches!(self.begun, Begun::Uncounted) {
+        if ready && !matches!(self.begun, Begun::Uncounted(_)) {
             return Ok(None);
         }
         let decoded = loop {
@@ -390,7 +449,27 @@ impl AudioDecoder {
                 window.lookahead_left =
                     window.lookahead_left.checked_sub(1).ok_or_else(uncertain)?;
             }
-            self.send_next_packet()?;
+            let Some(cold) = state.cold.as_mut() else {
+                self.send_next_packet()?;
+                continue;
+            };
+            let mut packet = cold.next_packet(self)?;
+            if packet
+                .as_ref()
+                .is_some_and(|p| p.stream() != self.stream.index)
+            {
+                // The complete index can clear a filled window. Only the
+                // last audio packet lets us drain a codec or its filter.
+                packet = if cold.check_tail(self, window)? {
+                    None
+                } else if ready {
+                    return Ok(None);
+                } else {
+                    self.read_packet()?
+                };
+            }
+            cold.sent += usize::from(packet.is_some());
+            self.send_audio_packet(packet)?;
         };
         let stamp = self.edit_timestamp(&decoded)?;
         // A stamp can dispute the preceding sound. Follow the clock
