@@ -170,12 +170,18 @@ impl Ja1EditingSession {
         target: &VoiceTakeTarget,
         wav: &[u8],
     ) -> Result<(), BundleError> {
-        // Local command publication freezes the saved cut. Check it before issuing
-        // durable authority so a pending manual edit leaves no issuer behind.
         let bundle = self.active_bundle()?;
         let checkpoint = bundle.checkpoint(bundle.manual_branch_id())?;
-        if checkpoint.revision != target.revision || checkpoint.input_manifest_ref != self.inputs {
+        let change = self.core.change_id().map_err(operation_error)?;
+        if change.revision != target.revision || checkpoint.input_manifest_ref != self.inputs {
             return Err(BundleError::HistoryChanged);
+        }
+        // The journal publisher freezes the saved position and revision. Refuse
+        // pending edits before probing the take or issuing durable authority.
+        if checkpoint.position != change.position || checkpoint.revision != change.revision {
+            return Err(BundleError::Unsupported(
+                "Save changes before applying the voice take.".into(),
+            ));
         }
         let (prepared, operations) = self.stage_voice_take(target, wav)?;
         self.publish_saved_media(

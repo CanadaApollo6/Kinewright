@@ -3,7 +3,7 @@ use crate::{
     bundle::BundleWriteAdmission, media_sandbox::observe_confined_probes, operation_actor::Core,
     owned_inputs::OwnedInputRef,
 };
-use kinewright_core::{Command, Event, MAIN_TIMELINE, Track, TrackId, TrackKind};
+use kinewright_core::{Command, Event, MAIN_TIMELINE, TimeCode, Track, TrackId, TrackKind};
 use kinewright_media::{
     test_support::{TempDirectory, workspace_target_dir},
     voice_take::wav,
@@ -15,7 +15,7 @@ fn edit(owner: &Ja1EditingSession, command: Command) {
     assert!(matches!(event, Event::DocumentChanged { .. }), "{event:?}");
 }
 
-fn fixture(timeline: CompositeId) -> (TempDirectory, Ja1EditingSession, VoiceTakeTarget) {
+fn recording() -> (TempDirectory, Ja1EditingSession, MediaAsset) {
     let dir = TempDirectory::new_in(&workspace_target_dir(), "studio-voice");
     let path = dir.path("sound.kinewright");
     let core = Core::for_test(Document::default()).unwrap();
@@ -27,6 +27,23 @@ fn fixture(timeline: CompositeId) -> (TempDirectory, Ja1EditingSession, VoiceTak
     std::fs::write(&source, wav(&vec![0.25; 19_200]).unwrap()).unwrap();
     let (asset, _) = owner.import_owned_media(&source).unwrap();
     std::fs::remove_file(source).unwrap();
+    (dir, owner, asset)
+}
+
+fn add_audio_track() -> Operation {
+    Operation::AddTrack {
+        track: Track {
+            id: TrackId(1),
+            kind: TrackKind::Audio,
+            clips: vec![],
+            name: None,
+            sync_lock: true,
+        },
+    }
+}
+
+fn fixture(timeline: CompositeId) -> (TempDirectory, Ja1EditingSession, VoiceTakeTarget) {
+    let (dir, mut owner, asset) = recording();
     if timeline != MAIN_TIMELINE {
         edit(
             &owner,
@@ -40,16 +57,7 @@ fn fixture(timeline: CompositeId) -> (TempDirectory, Ja1EditingSession, VoiceTak
     edit(
         &owner,
         Command::DoBatch(vec![
-            Operation::AddTrack {
-                track: Track {
-                    id: TrackId(1),
-                    kind: TrackKind::Audio,
-                    clips: vec![],
-                    name: None,
-                    sync_lock: true,
-                },
-            }
-            .inside(timeline),
+            add_audio_track().inside(timeline),
             Operation::AddSampleAudio {
                 track: TrackId(1),
                 asset: asset.id,
@@ -63,7 +71,7 @@ fn fixture(timeline: CompositeId) -> (TempDirectory, Ja1EditingSession, VoiceTak
     owner.save_active().unwrap();
     let target = VoiceTakeTarget {
         timeline,
-        revision: core.change_id().unwrap().revision,
+        revision: owner.core().change_id().unwrap().revision,
         clip: ClipId(1),
         source: asset.id,
         frames,
@@ -402,4 +410,85 @@ fn an_edit_during_import_survives_without_a_partial_take() {
     assert!(owner.apply_voice_take(&target, &take()).is_err());
     assert_eq!(owner.root_sha256().unwrap(), root);
     assert_eq!(owner.current_inputs_ref(), &inputs);
+}
+
+#[test]
+fn converted_clip_needs_explicit_save_before_apply_and_keeps_both_undo_steps() {
+    let (_dir, mut owner, asset) = recording();
+    edit(
+        &owner,
+        Command::DoBatch(vec![
+            add_audio_track(),
+            Operation::AddClip {
+                track: TrackId(1),
+                asset: asset.id,
+                at: TimeCode::ZERO,
+                source: TimeCode::ZERO..asset.duration,
+            },
+        ]),
+    );
+    owner.save_active().unwrap();
+    let original = owner.current_document().unwrap();
+    let clip = original.tracks[0].clips[0].id;
+    let root = owner.root_sha256().unwrap();
+    let inputs = owner.current_inputs_ref().clone();
+    edit(
+        &owner,
+        Command::Do(Operation::EditSampleAudio {
+            clip,
+            edit: AudioEdit::Convert {
+                decoded_frames: 9600,
+            },
+        }),
+    );
+    let converted = owner.current_document().unwrap();
+    let audio = converted.clip(clip).unwrap().sample_audio().unwrap();
+    let target = VoiceTakeTarget {
+        revision: owner.core().change_id().unwrap().revision,
+        timeline: MAIN_TIMELINE,
+        clip,
+        source: asset.id,
+        frames: audio.source.clone(),
+        fingerprint: asset.source_fingerprint,
+    };
+    let samples = usize::try_from(target.length().unwrap() * 2).unwrap();
+    let bytes = wav(&vec![-0.125; samples]).unwrap();
+    let (result, probes) = observe_confined_probes(|| owner.apply_voice_take(&target, &bytes));
+    assert!(
+        matches!(&result, Err(BundleError::Unsupported(reason)) if reason.contains("Save changes")),
+        "{result:?}"
+    );
+    assert_eq!(probes, 0);
+    assert_eq!(owner.current_document().unwrap(), converted);
+    assert_eq!(owner.current_inputs_ref(), &inputs);
+    assert_eq!(owner.root_sha256().unwrap(), root);
+    assert!(owner.dirty().unwrap());
+    owner.save_active().unwrap();
+    owner.apply_voice_take(&target, &bytes).unwrap();
+    let applied = owner.current_document().unwrap();
+    assert_ne!(applied.clip(clip).unwrap().asset, asset.id);
+    edit(&owner, Command::Undo);
+    assert_eq!(owner.current_document().unwrap(), converted);
+    edit(&owner, Command::Undo);
+    assert_eq!(owner.current_document().unwrap(), original);
+    edit(&owner, Command::Redo);
+    edit(&owner, Command::Redo);
+    assert_eq!(owner.current_document().unwrap(), applied);
+}
+
+#[test]
+fn closing_a_gesture_moves_the_history_position_without_changing_the_render_revision() {
+    let (_dir, mut owner, target) = fixture(MAIN_TIMELINE);
+    let before = owner.core().change_id().unwrap();
+    owner.core().close_gesture().unwrap();
+    let after = owner.core().change_id().unwrap();
+    assert_ne!(after.position, before.position);
+    assert_eq!(after.revision, target.revision);
+    let bytes = take();
+    assert!(matches!(
+        owner.apply_voice_take(&target, &bytes),
+        Err(BundleError::Unsupported(_))
+    ));
+    owner.save_active().unwrap();
+    owner.apply_voice_take(&target, &bytes).unwrap();
 }
