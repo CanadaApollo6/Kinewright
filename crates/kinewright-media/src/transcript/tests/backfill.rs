@@ -270,7 +270,7 @@ fn an_unavailable_recording_clock_cannot_authorize_partial_captions() {
 
 #[test]
 fn changed_wav_cannot_publish_a_profile_under_the_original_digest() {
-    use crate::sound_profile::{ProfileIdentity, SoundProfileCache};
+    use crate::sound_profile::{ProfileIdentity, SoundMeasurement, SoundProfileCache};
     use crate::test_support::wav_f32;
     crate::initialize_ffmpeg().unwrap();
     let data = TempDirectory::new("changed-wav");
@@ -299,17 +299,22 @@ fn changed_wav_cannot_publish_a_profile_under_the_original_digest() {
             .unwrap()
             .unwrap()
     };
+    let fresh_target = target();
     let replay_target = target();
     let recognized = recognizer::queue::measurement_tests::recognize_fixture(
         &input.path,
         &job.cancellation,
         &job.recipe.identity,
-        Some(target()),
         || fs::write(&path, &changed).unwrap(),
     )
     .unwrap();
     assert!(recognized.recording.is_some());
-    assert!(input.verify(&job).is_err());
+    assert!(recognized.profile.is_some());
+    assert!(
+        worker
+            .finish_recognition(&job, &input, 0, Some(fresh_target), Ok(recognized))
+            .is_err()
+    );
     assert!(
         cache.load(&key).unwrap().is_none(),
         "published before verifying the decoded WAV"
@@ -317,4 +322,41 @@ fn changed_wav_cannot_publish_a_profile_under_the_original_digest() {
     assert!(timing::replay(&job, &input, Some(replay_target)).is_err());
     fs::write(&path, &original).unwrap();
     assert!(cache.load(&key).unwrap().is_none());
+
+    let input = Input::open(&job).unwrap();
+    let recognize = || {
+        let target = worker
+            .profile_target(&job.asset, &input.content, &input.path, None)
+            .unwrap();
+        let recognized = recognizer::queue::measurement_tests::recognize_fixture(
+            &input.path,
+            &job.cancellation,
+            &job.recipe.identity,
+            || {},
+        )
+        .unwrap();
+        (target, recognized)
+    };
+    let (pending, recognized) = recognize();
+    let cancelled = worker_job(&Requests::new(), &path, 2);
+    cancelled.cancellation.cancel();
+    assert_eq!(
+        worker.finish_recognition(&cancelled, &input, 0, pending, Ok(recognized)),
+        Err(MediaError::Cancelled)
+    );
+    assert!(cache.load(&key).unwrap().is_none());
+    let (pending, recognized) = recognize();
+    worker
+        .finish_recognition(&job, &input, 0, pending, Ok(recognized))
+        .unwrap();
+    let Some(SoundMeasurement::Measured { profile }) = cache.load(&key).unwrap() else {
+        panic!("verified recognition must publish the profile")
+    };
+    assert_eq!(profile.duration_micros(), 200_000);
+    assert_eq!(profile.len(), 20);
+    assert!(
+        profile
+            .hops()
+            .all(|hop| (hop.rms_dbfs_hundredths + 1806).abs() <= 1)
+    );
 }

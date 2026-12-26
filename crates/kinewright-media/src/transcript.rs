@@ -673,7 +673,7 @@ impl TranscriptWorker {
             cancellation.clone(),
             identity.clone(),
             language.map(str::to_owned),
-            profile_target,
+            profile_target.is_some(),
             // Model work retains the certified descriptor until decoding finishes.
             job.source.clone(),
             move |processed| {
@@ -689,25 +689,41 @@ impl TranscriptWorker {
             },
         )
         .map_err(MediaError::from);
-        input.verify(job)?;
-        let completed = recognized.map(|recognized| StoredTranscript {
-            content_sha256: content_sha256.clone(),
-            identity: recognized.identity,
-            source_fps: asset.fps,
-            source_frames: asset.duration,
-            audio_stream,
-            language: language.map(str::to_owned),
-            recognition: recognized.recognition,
-            recording_v1: recognized
-                .recording
-                .filter(|clock| input.supports_timing() && clock.audio.0 == audio_stream)
-                .map(|clock| clock.bound(content_sha256)),
-        });
-        let stored = self.store.save_completed(completed, cancellation)?;
-        input.verify(job)?;
-        self.publish(job, stored)?;
-        Ok(())
+        self.finish_recognition(job, &input, audio_stream, profile_target, recognized)
     }
+
+    fn finish_recognition(
+        &self,
+        job: &TranscriptJob,
+        input: &Input,
+        audio_stream: u32,
+        profile_target: Option<crate::sound_profile::ProfileTarget>,
+        recognized: Result<recognizer::queue::Recognized, MediaError>,
+    ) -> Result<(), MediaError> {
+        input.verify(job)?;
+        let completed = recognized.and_then(|recognized| {
+            if let (Some(target), Some(profile)) = (profile_target, recognized.profile) {
+                target.save(profile, &job.cancellation)?;
+            }
+            Ok(StoredTranscript {
+                content_sha256: input.content.clone(),
+                identity: recognized.identity,
+                source_fps: job.asset.fps,
+                source_frames: job.asset.duration,
+                audio_stream,
+                language: job.recipe.language.clone(),
+                recognition: recognized.recognition,
+                recording_v1: recognized
+                    .recording
+                    .filter(|clock| input.supports_timing() && clock.audio.0 == audio_stream)
+                    .map(|clock| clock.bound(&input.content)),
+            })
+        });
+        let stored = self.store.save_completed(completed, &job.cancellation)?;
+        input.verify(job)?;
+        self.publish(job, stored)
+    }
+
     /// The job's verified weights, or `None` once it waits for the person to approve a download.
     fn model_root(&self, job: &TranscriptJob) -> Result<Option<PathBuf>, MediaError> {
         let model = job.model;
