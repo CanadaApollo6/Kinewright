@@ -88,8 +88,8 @@ mod linux {
         })
     }
 
-    /// The actor retains this capability until native cleanup, independently
-    /// of the caller; the clone shares the pinned source, it copies nothing.
+    /// The actor retains this capability until it answers, independently of
+    /// the caller; the clone shares the pinned source, it copies nothing.
     struct Pinned(CertifiedSource);
     impl Source for Pinned {
         fn file(&self) -> &File {

@@ -48,8 +48,9 @@ const REAP_BUDGET: Duration = Duration::from_secs(2);
 /// not delayed by it.
 const SCOPE_PROOF_ERRORS: Duration = Duration::from_millis(500);
 
-/// The actor owns this capability until native cleanup, independently of the
-/// caller's lifetime. Only a duplicate file descriptor reaches the I/O worker.
+/// The actor owns this capability until it answers, independently of the
+/// caller's lifetime. Only a duplicate file descriptor reaches the I/O worker,
+/// which may keep that one longer, until native cleanup.
 pub trait Source: Send {
     fn file(&self) -> &File;
     fn identity(&self) -> [u8; 32];

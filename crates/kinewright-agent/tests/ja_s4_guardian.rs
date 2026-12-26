@@ -2405,6 +2405,21 @@ impl Drop for ResumeGuardian {
     }
 }
 
+/// Wait until the kernel reports that no live process is left in `group`. The
+/// limit only ends a real hang: a loaded machine may be slow to run an exit.
+#[cfg(target_os = "linux")]
+fn wait_group_empty(group: &mut kinewright_job_sys::Cgroup) {
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while !group.empty().unwrap() {
+        assert!(
+            Instant::now() < deadline,
+            "{} still has a live process",
+            group.path().display()
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy)]
 enum ProofCaller {
@@ -2484,7 +2499,9 @@ fn service_proof_refused(caller: ProofCaller, zombie: bool, isolate_events: bool
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(1));
     }
-    assert!(leaf.empty().unwrap());
+    // The payload's parent is in the leaf too, and nothing above waits for it:
+    // it can reap the payload and still be exiting. Wait for the group itself.
+    wait_group_empty(&mut leaf);
     if isolate_events {
         session.fixture_alias_service(&mut observer).unwrap();
         let alias = service
@@ -2500,11 +2517,15 @@ fn service_proof_refused(caller: ProofCaller, zombie: bool, isolate_events: bool
             "the lexical alias scan must miss the live, inode-pinned service"
         );
     }
-    assert_eq!(
-        service.empty().unwrap(),
-        zombie,
-        "events must distinguish live descendants from zombies"
-    );
+    if zombie {
+        // Only the zombie is left, and events must not count it.
+        wait_group_empty(&mut service);
+    } else {
+        assert!(
+            !service.empty().unwrap(),
+            "events must keep counting the live descendant"
+        );
+    }
     if late {
         for group in [&leaf, &service] {
             if let Err(error) = group.try_remove() {

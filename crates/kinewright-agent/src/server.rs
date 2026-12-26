@@ -414,6 +414,11 @@ pub struct ConfirmationBroker {
     timeout: Duration,
     /// See [`ConfirmationRequest::incident`]. Set once, at construction.
     incident: Option<IncidentId>,
+    /// Every request raised, kept for tests: `pending_requests` drains, so a
+    /// test that polls it beside a session's own pump sees only what the pump
+    /// has not taken.
+    #[cfg(any(test, feature = "test-util"))]
+    raised: Arc<Mutex<Vec<ConfirmationRequest>>>,
 }
 
 impl Default for ConfirmationBroker {
@@ -456,7 +461,20 @@ impl ConfirmationBroker {
             next_id: Arc::new(AtomicU64::new(1)),
             timeout,
             incident,
+            #[cfg(any(test, feature = "test-util"))]
+            raised: Arc::default(),
         }
+    }
+
+    /// Every request this broker has raised, answered or not. Takes nothing
+    /// from the session that answers them.
+    #[cfg(any(test, feature = "test-util"))]
+    #[must_use]
+    pub fn raised_requests(&self) -> Vec<ConfirmationRequest> {
+        self.raised
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// The incident every request from this broker is attributed to.
@@ -539,16 +557,18 @@ impl ConfirmationBroker {
             .lock()
             .map_err(|_| "confirmation broker stopped".to_owned())?
             .insert(id, decision_tx);
-        if self
-            .requests_tx
-            .send(ConfirmationRequest {
-                id,
-                tool_name: tool_name.to_owned(),
-                description,
-                incident: self.incident,
-            })
-            .is_err()
-        {
+        let request = ConfirmationRequest {
+            id,
+            tool_name: tool_name.to_owned(),
+            description,
+            incident: self.incident,
+        };
+        #[cfg(any(test, feature = "test-util"))]
+        self.raised
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(request.clone());
+        if self.requests_tx.send(request).is_err() {
             if let Ok(mut pending) = self.pending.lock() {
                 pending.remove(&id);
             }
