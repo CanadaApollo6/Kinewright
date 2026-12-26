@@ -56,7 +56,8 @@ mod replay_budget;
 mod sample_audio;
 pub use sample_audio::{
     AUDIO_EDIT_RATE, AudioEdit, AudioSampleSpan, SampleAudio, SampleEnvelope, SampleGain,
-    SourceAudioSettings, frame_to_samples, frames_covering_samples, rescale_audio_sample,
+    SourceAudioSettings, SpectralCorrection, frame_to_samples, frames_covering_samples,
+    rescale_audio_sample,
 };
 mod scopes;
 mod screen_key;

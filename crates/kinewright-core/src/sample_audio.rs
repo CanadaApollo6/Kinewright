@@ -64,6 +64,21 @@ pub struct SampleAudio {
 pub struct SourceAudioSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub envelope: Option<SampleEnvelope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair: Option<SpectralCorrection>,
+}
+
+/// One reversible reduction in an absolute, half-open region of the recording.
+/// Keep the full region on every cut so synthesis sees the original edges.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpectralCorrection {
+    /// Stereo frames at 48 kHz, up to 30 seconds.
+    pub frames: Range<u64>,
+    pub band_hz: Range<u32>,
+    /// Positive reduction in tenths of a dB. Zero leaves samples unchanged.
+    pub attenuation_tenth_db: u16,
+    pub enabled: bool,
 }
 
 /// The original envelope survives a cut. Each piece reads its own part from
@@ -112,6 +127,13 @@ pub enum AudioEdit {
         track: TrackId,
         at: u64,
     },
+    /// Replace the source repair, or clear it with None.
+    SpectralRepair {
+        // Only explicit null clears a repair. Omission is a malformed edit.
+        #[serde(deserialize_with = "Option::deserialize")]
+        #[schemars(required, schema_with = "Option::<SpectralCorrection>::json_schema")]
+        repair: Option<SpectralCorrection>,
+    },
     /// Replace all sample fades and gain keys. Empty gain uses the clip scalar.
     Shape {
         fade_in: u64,
@@ -153,6 +175,12 @@ impl SampleAudio {
     #[must_use]
     pub fn envelope(&self) -> Option<&SampleEnvelope> {
         self.settings.as_deref()?.envelope.as_ref()
+    }
+
+    /// Includes bypassed repairs and regions outside the current cut.
+    #[must_use]
+    pub fn spectral_repair(&self) -> Option<&SpectralCorrection> {
+        self.settings.as_deref()?.repair.as_ref()
     }
 
     pub(crate) fn edit_settings(&mut self, edit: impl FnOnce(&mut SourceAudioSettings)) {

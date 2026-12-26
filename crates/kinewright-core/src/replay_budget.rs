@@ -229,6 +229,10 @@ pub(crate) fn operation_owned_bytes(operation: &crate::Operation) -> Result<u64,
             edit: crate::AudioEdit::Shape { gain, .. },
             ..
         } => remap_vector_bytes(gain)?,
+        Operation::EditSampleAudio {
+            edit: crate::AudioEdit::SpectralRepair { .. },
+            ..
+        } => 0,
         Operation::SetClipTimeRemap { clip, remap } => sum([
             inline_command_bytes((*clip, remap.duration, remap.sampling)),
             remap_vector_bytes(&remap.curve.keyframes)?,
