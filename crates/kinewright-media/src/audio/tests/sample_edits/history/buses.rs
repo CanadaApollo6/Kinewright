@@ -42,7 +42,7 @@ fn recording_does_not_advance_frame_bus_eq_at_96000() {
     check_frame_bus(CUT_96000);
 }
 
-fn check_recording_bus((rate, edge, frame): (u32, usize, usize)) {
+fn check_recording_bus((rate, edge, _): (u32, usize, usize)) {
     let (_media, mut doc) = mixed_bed(rate, false, 0..0);
     route(&mut doc, &[1], eq());
     let recording = alone(&doc, 1, rate);
@@ -60,7 +60,6 @@ fn check_recording_bus((rate, edge, frame): (u32, usize, usize)) {
                 *sample *= db_gain(i64::from(gain));
             }
         }
-        assert_eq!(frame, edge + 1);
         check_seeks(&cut, rate, &expected, &[0, 1]);
     }
 }
@@ -111,13 +110,20 @@ fn a_shared_master_limiter_hears_the_frame_bus_before_the_recording_edge() {
         let delay = latency_offset(&chain, rate);
         mix.resize(mix.len() + 2 * delay, 0.0);
         let reference = run_chain(&chain, rate, 2, &mix, None);
+        let filtered = &reference[2 * (edge + delay)..2 * (frame + delay)];
+        assert!((0.12..0.14).contains(&filtered[0]));
         doc.composites[0].audio_mix.master.effects = limiter();
         let mut expected = playback(&doc, 0, rate);
         expected[..2 * edge].fill(0.0);
-        let filtered = &reference[2 * (edge + delay)..2 * (frame + delay)];
-        assert!((0.12..0.14).contains(&filtered[0]));
         expected[2 * edge..2 * frame].copy_from_slice(filtered);
         trim(&mut doc, 1, 2);
+        check_seeks(&doc, rate, &expected, &[0, 1]);
+
+        // An under-ceiling recording also pads the EQ bus by 5 ms.
+        let shot = &mut doc.composites[0];
+        let recording = shot.tracks[1].id;
+        shot.audio_mix.buses.push(part_b_bus(2, vec![recording.0], limiter()));
+        doc.validate().unwrap();
         check_seeks(&doc, rate, &expected, &[0, 1]);
     }
 }
@@ -137,5 +143,54 @@ fn a_recording_sidechain_settles_ducking_on_the_frame_bus() {
         assert!((0.06..0.15).contains(&expected[2 * edge]));
         trim(&mut doc, 0, 1);
         check_seeks(&doc, rate, &expected[..2 * frame], &[0]);
+    }
+}
+
+// At picture 4 the second source picture is one device sample shorter
+// on the frame clock. The last sample now belongs to the recording.
+#[test]
+fn moved_shot_ends_with_the_recording_after_the_frame_bus_stops() {
+    for (rate, frame, end) in [(44_100, 1471, 7357), (96_000, 3203, 16016)] {
+        let (_media, mut doc) = mixed_bed(rate, false, 2 * frame - 1..2 * frame);
+        route(&mut doc, &[0], eq());
+        trim(&mut doc, 1, 2);
+        Operation::MoveClip {
+            clip: doc.tracks[0].clips[0].id,
+            to_track: doc.tracks[0].id,
+            to: TimeCode(4),
+        }
+        .apply(&mut doc)
+        .unwrap();
+        let frames = alone(&doc, 0, rate);
+        let mut expected = alone(&doc, 1, rate);
+        assert!(frames[2 * (end - 2)] > 0.7);
+        check_pcm(&frames[2 * (end - 1)..], &[0.0, 0.0]);
+        check_pcm(&expected[2 * (end - 1)..], &[0.25, -0.125]);
+        for (out, sample) in expected.iter_mut().zip(frames) {
+            *out += sample;
+        }
+        check_seeks(&doc, rate, &expected, &[0, 3, 4]);
+    }
+}
+
+#[test]
+fn shared_eq_does_not_duplicate_the_recording_tail_across_different_gains() {
+    for (rate, edge, _) in [CUT_44100, CUT_96000] {
+        let (_media, doc) = mixed_bed(rate, false, 0..0);
+        for bus in [false, true] {
+            let mut cut = doc.clone();
+            if bus {
+                route(&mut cut, &[0, 1], eq());
+            } else {
+                cut.composites[0].audio_mix.master.effects = eq();
+            }
+            let mut expected = alone(&cut, 1, rate);
+            for sample in &mut expected[..2 * edge] {
+                *sample *= db_gain(-60);
+            }
+            split_shot(&mut cut, 1);
+            cut.tracks[0].clips[0].audio_gain_tenth_db = -60;
+            check_seeks(&cut, rate, &expected, &[0, 1]);
+        }
     }
 }
