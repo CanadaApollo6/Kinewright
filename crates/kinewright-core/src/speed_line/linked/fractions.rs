@@ -57,35 +57,56 @@ impl Join {
         }
     }
 
-    // Matching interpolation remainders cancel in the relative offset,
-    // even if neither origin alone fits in the saved denominator. Compare
-    // the two products by cancelling factors to avoid multiplying spans.
-    fn shares_residue(&self, other: &Self, top: u64, bottom: u64) -> bool {
-        if self.residue == 0 || other.residue == 0 {
-            return false;
+    // Express the remainder in a common unit for both starts. The two
+    // factors fit u64 separately. The whole part of their product fits u128
+    // because the input is strictly below one.
+    fn scaled_residue(&self, rate: u64, other: u64) -> (u128, (i128, i128)) {
+        let (whole, part) = weighted_units(self.residue, rate, self.span);
+        let (more, rest) = weighted_units(part, other, self.span);
+        let reduce = gcd_i128(rest, self.span);
+        let places = whole.cast_unsigned() * u128::from(other) + more.cast_unsigned();
+        (places, (rest / reduce, self.span / reduce))
+    }
+
+    // Subtract the two origins before storing either one. In common units
+    // their fractional tails can cancel even if the rate leaves a whole
+    // unit between them. The common denominator is unit * here.unit * bottom.
+    fn cancel_origins(&mut self, here: &mut Self, top: u64, bottom: u64) {
+        if self.residue == 0 || here.residue == 0 {
+            return;
         }
-        let mut right = [
-            other.residue,
-            self.span,
-            i128::from(self.unit),
-            i128::from(bottom),
-        ];
-        for mut left in [
-            self.residue,
-            other.span,
-            i128::from(other.unit),
-            i128::from(top),
-        ] {
-            for term in &mut right {
-                let factor = gcd_i128(left, *term);
-                left /= factor;
-                *term /= factor;
-            }
-            if left != 1 {
-                return false;
-            }
+        let (from, a) = self.scaled_residue(top, here.unit);
+        let (to, b) = here.scaled_residue(bottom, self.unit);
+        if a != b {
+            return;
         }
-        right == [1; 4]
+        // Cancel the two factors separately before multiplying by here.unit.
+        let mut shift = from.abs_diff(to);
+        let mut unit = here.unit;
+        for factor in [self.unit, bottom] {
+            let reduce = gcd(
+                factor,
+                u64::try_from(shift % u128::from(factor)).expect("less than the factor"),
+            );
+            shift /= u128::from(reduce);
+            let Some(next) = unit.checked_mul(factor / reduce) else {
+                return;
+            };
+            unit = next;
+        }
+        let Ok(shift) = i128::try_from(shift) else {
+            return;
+        };
+        let pos = here.position * i128::from(unit / here.unit);
+        let Some(position) = pos.checked_add(if from > to { -shift } else { shift }) else {
+            return;
+        };
+        here.position = position;
+        here.unit = unit;
+        here.residue = 0;
+        here.span = 1;
+        self.residue = 0;
+        self.span = 1;
     }
 
     // Convert (distance * span - residue) / (unit * span) at top / bottom.
@@ -152,12 +173,7 @@ pub(super) fn carry(
     let unit_in = common(unit(&old), unit(&new))?;
     let mut from = Join::at(leader.was, &old, meets, unit_in);
     let mut here = Join::at(ours, &own, meets + later, unit(&own));
-    if from.shares_residue(&here, top, bottom) {
-        from.residue = 0;
-        from.span = 1;
-        here.residue = 0;
-        here.span = 1;
-    }
+    from.cancel_origins(&mut here, top / factor, bottom / factor);
     let (origin, original) = here.displacement(0, 1, 1)?;
     let mut divisor = common(unit(&own), original)?;
     let mut places = Vec::with_capacity(joined.curve.keyframes.len());

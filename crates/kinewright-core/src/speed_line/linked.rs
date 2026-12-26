@@ -347,6 +347,8 @@ impl SpeedLine {
     /// positions would round twice when the recordings have different rates.
     fn with_point_edits(&self, leader: &Leader<'_>, later: i64) -> Result<TimeRemap, OpError> {
         let mut remap = self.whole();
+        let clock = self.clock.expect("a constant clock for unchanged points");
+        let rounded = !clock.matches(&remap) && clock.matches_rounded(&remap);
         let keys = &mut remap.curve.keyframes;
         let [first, saved @ .., last] = keys.as_slice() else {
             return Ok(remap);
@@ -364,12 +366,29 @@ impl SpeedLine {
             times.remove(&(at + later));
         }
 
+        if rounded {
+            // These saved points are rounded up. A new point must divide
+            // their chord, exactly as if this recording were edited directly.
+            // The outer keys bound the part of that chord on file.
+            let mut line = self.clone();
+            for (index, key) in saved.iter().enumerate().rev() {
+                if !times.remove(&key.at.0) && !line.remove_point(index + 1) {
+                    return Err(OpError::TimeOverflow);
+                }
+            }
+            for at in times {
+                if first.at.0 < at && at < last.at.0 {
+                    line.add_point(TimeCode(at)).ok_or(OpError::TimeOverflow)?;
+                }
+            }
+            return Ok(line.whole());
+        }
+
         // The leader can have points beyond either end of this recording.
         let left = times
             .first()
             .map_or(first.at.0, |at| first.at.0.min(at - 1));
         let right = times.last().map_or(last.at.0, |at| last.at.0.max(at + 1));
-        let clock = self.clock.expect("a constant clock for unchanged points");
         let mut remainders = Vec::with_capacity(times.len() + 2);
         *keys = std::iter::once(left)
             .chain(times)
