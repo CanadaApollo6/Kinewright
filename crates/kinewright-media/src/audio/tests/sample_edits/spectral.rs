@@ -256,7 +256,7 @@ fn certified_interruption_restarts_at_the_next_pair_and_cancellation_stops_decod
     let result = hooked(
         move |point| {
             if point == Point::Packet {
-                stop.cancel()
+                stop.cancel();
             }
         },
         || crate::export::mix_audio(&doc, &settings),

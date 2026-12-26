@@ -1,0 +1,256 @@
+//! One repair per media run. The decoder and FFT use absolute 48 kHz stereo
+//! frames, including context outside the cut. Only the result goes to the device.
+
+use super::{
+    EditClock, ReadOptions, greatest_common_divisor, packet_index, positioned, short_recording,
+};
+use crate::{
+    decode::backend,
+    spectral::{SpectralRepair, StereoExcerpt},
+};
+use ffmpeg_next as ffmpeg;
+use kinewright_core::{AUDIO_EDIT_RATE, AudioSampleSpan, Clip, MediaError};
+use std::{ops::Range, path::Path};
+
+const CHUNK: u64 = 8192;
+
+#[derive(PartialEq, Eq)]
+pub(super) struct Selection {
+    edit: SpectralRepair,
+    pub(super) project: Range<u64>,
+}
+
+impl Selection {
+    pub(super) fn for_run(
+        clip: &Clip,
+        samples: AudioSampleSpan,
+        clock: EditClock,
+        rate: u32,
+    ) -> Option<Self> {
+        let audio = clip.sample_audio()?;
+        let repair = audio.spectral_repair()?;
+        if !repair.enabled || repair.attenuation_tenth_db == 0 {
+            return None;
+        }
+        let edge = |source: u64| {
+            let offset = source.clamp(audio.source.start, audio.source.end) - audio.source.start;
+            let (at, _) = clock.envelope(audio.at + offset, 0, rate);
+            u64::try_from(at)
+                .unwrap_or(0)
+                .clamp(samples.project_start, samples.project_end)
+        };
+        let project = edge(repair.frames.start)..edge(repair.frames.end);
+        (!project.is_empty()).then(|| Self {
+            edit: SpectralRepair {
+                frames: repair.frames.clone(),
+                band_hz: repair.band_hz.clone(),
+                attenuation_tenth_db: repair.attenuation_tenth_db,
+            },
+            project,
+        })
+    }
+}
+
+pub(super) struct Repair {
+    pub(super) selection: Selection,
+    input: Input,
+}
+
+impl Repair {
+    pub(super) fn new(selection: Selection) -> Box<Self> {
+        Box::new(Self {
+            selection,
+            input: Input::default(),
+        })
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.input = Input::default();
+    }
+
+    pub(super) fn render(
+        &mut self,
+        path: &Path,
+        options: &ReadOptions<'_>,
+        source: Range<u64>,
+        rate: u32,
+        channels: u16,
+    ) -> Result<Vec<f32>, MediaError> {
+        packet_index::check_wanted(options.cancel.as_ref())?;
+        let direct = rate == AUDIO_EDIT_RATE && channels == 2;
+        let frames = (CHUNK * u64::from(rate) / u64::from(AUDIO_EDIT_RATE)).clamp(1, CHUNK);
+        let end = source.end.min(source.start.saturating_add(frames));
+        let at = |frame: u64| {
+            u64::try_from(u128::from(frame) * u128::from(AUDIO_EDIT_RATE) / u128::from(rate.max(1)))
+                .unwrap_or(u64::MAX)
+        };
+        let guard = if direct {
+            0
+        } else {
+            64 * u64::from(AUDIO_EDIT_RATE.div_ceil(rate.max(1)))
+        };
+        let mut output =
+            at(source.start).saturating_sub(guard)..at(end - 1).saturating_add(guard + 1);
+        let edit = &self.selection.edit;
+        let required = edit
+            .required_input(u64::MAX, output.clone())
+            .map_err(backend)?;
+        let last = at(source.end - 1).saturating_add(guard + 1);
+        let until = edit
+            .required_input(u64::MAX, last.saturating_sub(guard + 2)..last)
+            .map_err(backend)?
+            .end
+            .max(required.end);
+        let excerpt = self.input.read(path, options, required, until)?;
+        output.end = output.end.min(excerpt.source_frames);
+        if output.is_empty() || edit.frames.end > excerpt.source_frames {
+            return Err(short_recording());
+        }
+        let wet = edit.apply(excerpt, output.clone()).map_err(backend)?;
+        packet_index::check_wanted(options.cancel.as_ref())?;
+        if end == source.end {
+            self.reset();
+        }
+        if direct {
+            Ok(wet)
+        } else {
+            project(&wet, output.start, source.start..end, rate, channels, guard)
+        }
+    }
+}
+
+#[derive(Default)]
+struct Input {
+    start: u64,
+    samples: Vec<f32>,
+    eof: Option<u64>,
+    stream: positioned::Stream,
+}
+
+impl Input {
+    fn read(
+        &mut self,
+        path: &Path,
+        options: &ReadOptions<'_>,
+        frames: Range<u64>,
+        until: u64,
+    ) -> Result<StereoExcerpt<'_>, MediaError> {
+        let drop = usize::try_from(frames.start.saturating_sub(self.start)).unwrap_or(usize::MAX);
+        let skip = self.samples.len().min(drop.saturating_mul(2));
+        self.samples.drain(..skip);
+        self.start = frames.start;
+        let old = self.samples.len();
+        let from = self.start + old as u64 / 2;
+        if self.eof.is_none() && from < frames.end {
+            let len = usize::try_from(2 * (frames.end - self.start)).map_err(backend)?;
+            self.samples.try_reserve_exact(len - old).map_err(backend)?;
+            self.samples.resize(len, 0.);
+            self.eof = self.stream.read(
+                path,
+                options,
+                from..frames.end,
+                until,
+                &mut self.samples[old..],
+            )?;
+            if let Some(eof) = self.eof {
+                self.samples
+                    .truncate(usize::try_from(2 * (eof - self.start)).map_err(backend)?);
+            }
+        }
+        Ok(StereoExcerpt {
+            start: self.start,
+            samples: &self.samples,
+            source_frames: self.eof.unwrap_or(u64::MAX),
+        })
+    }
+}
+
+// Start the resampler on a whole filter cycle and discard its lead-in.
+// Every device sample then has the same phase across seeks, chunks and cuts.
+fn project(
+    samples: &[f32],
+    start: u64,
+    device: Range<u64>,
+    rate: u32,
+    channels: u16,
+    guard: u64,
+) -> Result<Vec<f32>, MediaError> {
+    let cycle = u64::from(AUDIO_EDIT_RATE / greatest_common_divisor(AUDIO_EDIT_RATE, rate));
+    let lead = start % cycle;
+    let origin = u128::from((start - lead) / cycle)
+        * u128::from(rate / greatest_common_divisor(AUDIO_EDIT_RATE, rate));
+    let skip = usize::try_from(u128::from(device.start) - origin).map_err(backend)?;
+    let count = usize::try_from(device.end - device.start).map_err(backend)?;
+    let format = ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Planar);
+    let stereo = ffmpeg::ChannelLayout::STEREO;
+    let layout = ffmpeg::ChannelLayout::default(i32::from(channels));
+    let mut resampler = ffmpeg::software::resampling::Context::get(
+        format,
+        stereo,
+        AUDIO_EDIT_RATE,
+        format,
+        layout,
+        rate,
+    )
+    .map_err(backend)?;
+    let lead = usize::try_from(lead).map_err(backend)?;
+    let len = lead + samples.len() / 2 + usize::try_from(guard).map_err(backend)?;
+    let mut input = ffmpeg::frame::Audio::new(format, len, stereo);
+    input.set_rate(AUDIO_EDIT_RATE);
+    for channel in 0..2 {
+        let plane = input.plane_mut::<f32>(channel);
+        plane.fill(0.);
+        for (pair, slot) in samples.as_chunks::<2>().0.iter().zip(&mut plane[lead..]) {
+            *slot = pair[channel];
+        }
+    }
+    let mut output = ffmpeg::frame::Audio::new(format, skip + count, layout);
+    output.set_rate(rate);
+    resampler.run(&input, &mut output).map_err(backend)?;
+    if output.samples() < skip + count {
+        return Err(positioned::uncertain());
+    }
+    let mut pcm = Vec::with_capacity(count * usize::from(channels));
+    for at in skip..skip + count {
+        for channel in 0..usize::from(channels) {
+            pcm.push(output.plane::<f32>(channel)[at]);
+        }
+    }
+    Ok(pcm)
+}
+
+impl super::AudioMixSource {
+    pub(crate) fn repaired_export(
+        timeline: kinewright_core::Timeline<'_>,
+        segment: &super::SoundSegment<'_>,
+        inputs: Option<&crate::owned_io::PlaybackInputs>,
+        cancel: &kinewright_core::ExportCancellation,
+    ) -> Result<Option<Box<Self>>, MediaError> {
+        let span = segment.samples(timeline.fps, AUDIO_EDIT_RATE);
+        let clock = EditClock::default();
+        let Some(selection) = Selection::for_run(segment.clip, span, clock, AUDIO_EDIT_RATE) else {
+            return Ok(None);
+        };
+        let run = super::MixRun {
+            segment: segment.clone(),
+            span,
+            child: clock,
+        };
+        let setup = super::MixerSetup {
+            output_rate: AUDIO_EDIT_RATE,
+            output_channels: 2,
+            inputs,
+            cancel: Some(&cancel.shared_signal()),
+            has_effects: false,
+            live: None,
+            depth: 0,
+        };
+        Ok(Some(Box::new(run.mix_source(
+            timeline,
+            span,
+            setup,
+            clock,
+            Some(selection),
+        )?)))
+    }
+}

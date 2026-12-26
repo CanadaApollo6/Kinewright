@@ -65,6 +65,7 @@ mod positioned;
 pub(crate) use positioned::{MAX_SEEK_FRAME, read_positioned_stereo};
 mod sample_clock;
 mod sample_gain;
+mod spectral_mix;
 use edit_clock::{EditClock, MixRun};
 use packet_index::{
     Counting, Found, INDEXES, LiveRun, PacketCount, PacketCursor, PacketIndex, Recording,
@@ -3930,7 +3931,8 @@ fn check_cancel(cancel: Option<&Arc<AtomicBool>>) -> Result<(), MediaError> {
     }
 }
 
-struct AudioMixSource {
+pub(crate) struct AudioMixSource {
+    repair: Option<Box<spectral_mix::Repair>>,
     exact: bool,
     legacy_media: Option<kinewright_core::LegacyMediaGrant>,
     track: TrackId,
@@ -3983,17 +3985,24 @@ impl AudioMixSource {
                     live: live.as_deref(),
                     // After an interruption playback cannot wait for all that
                     // to be decoded again.
-                    run_origin: (played == 0).then_some(*run_origin),
+                    run_origin: (played == 0 || self.repair.is_some()).then_some(*run_origin),
                     positioned: false,
                 };
                 (path, options, decoder)
             }
         };
+        let mut end = self.source_sample_end;
+        if let Some(repair) = &self.repair {
+            let first = repair.selection.project.start;
+            if self.next_project_sample < first {
+                end = source_start + (first - self.next_project_sample);
+            }
+        }
         let mut decoder = AudioDecoder::open_with(
             path,
             self.output_rate,
             self.output_channels,
-            source_start..self.source_sample_end,
+            source_start..end,
             &options,
         )?;
         let mut skip =
@@ -4019,6 +4028,42 @@ impl AudioMixSource {
     /// More samples: whatever the decoder has next, or from a shot no more
     /// than are wanted, so nothing mixed before a live edit is left waiting.
     fn next_chunk(&mut self, wanted: usize) -> Result<Option<Vec<f32>>, MediaError> {
+        if let Some(repair) = &mut self.repair
+            && repair.selection.project.contains(&self.next_project_sample)
+            && let SoundFeed::Media {
+                path,
+                certified,
+                cancel,
+                decoder,
+                ..
+            } = &mut self.feed
+        {
+            // Keep a single source cursor. The positioned reader owns the
+            // recording between the two ordinary device-rate reads.
+            *decoder = None;
+            self.opened = false;
+            let at =
+                self.source_sample_start + (self.next_project_sample - self.project_sample_start);
+            let end = at + (repair.selection.project.end - self.next_project_sample);
+            let options = ReadOptions {
+                source: certified.as_ref(),
+                cancel: cancel.clone(),
+                ..ReadOptions::default()
+            };
+            return repair
+                .render(
+                    path,
+                    &options,
+                    at..end,
+                    self.output_rate,
+                    self.output_channels,
+                )
+                .map(Some);
+        }
+        self.open()?;
+        if self.pending_index < self.pending.len() {
+            return Ok(Some(std::mem::take(&mut self.pending)));
+        }
         match &mut self.feed {
             SoundFeed::Media { decoder, .. } => decoder
                 .as_mut()
@@ -4029,7 +4074,7 @@ impl AudioMixSource {
         }
     }
 
-    fn add_samples(&mut self, destination: &mut [f32]) -> Result<(), MediaError> {
+    pub(crate) fn add_samples(&mut self, destination: &mut [f32]) -> Result<(), MediaError> {
         let played = self.play_into(destination);
         if played == Err(MediaError::MediaReadTemporarilyUnavailable) {
             self.open_again();
@@ -4055,6 +4100,9 @@ impl AudioMixSource {
         if let SoundFeed::Media { decoder, .. } = &mut self.feed {
             *decoder = None;
         }
+        if let Some(repair) = &mut self.repair {
+            repair.reset();
+        }
     }
 
     fn play_into(&mut self, destination: &mut [f32]) -> Result<(), MediaError> {
@@ -4065,7 +4113,6 @@ impl AudioMixSource {
         if let SoundFeed::Media { cancel, .. } = &self.feed {
             check_cancel(cancel.as_ref())?;
         }
-        self.open()?;
         let mut destination_index = 0;
         while destination_index < destination.len() {
             while self.pending_index < self.pending.len() && destination_index < destination.len() {
@@ -4100,6 +4147,10 @@ impl AudioMixSource {
     /// Let go of everything that decodes. A live update still compares the
     /// layout of what is left.
     fn retire(&mut self) {
+        if let Some(repair) = &mut self.repair {
+            repair.reset();
+            self.pending = Vec::new();
+        }
         match &mut self.feed {
             SoundFeed::Media { decoder, .. } => *decoder = None,
             SoundFeed::Shot { mixer, .. } => {
@@ -4380,6 +4431,54 @@ fn mixer_runs(
 }
 
 impl MixRun<'_> {
+    fn mix_source(
+        self,
+        timeline: Timeline<'_>,
+        samples: AudioSampleSpan,
+        setup: MixerSetup<'_>,
+        clock: EditClock,
+        selection: Option<spectral_mix::Selection>,
+    ) -> Result<AudioMixSource, MediaError> {
+        let MixerSetup {
+            output_rate,
+            output_channels,
+            ..
+        } = setup;
+        let feed = self.feed(timeline, samples, setup)?;
+        let segment = self.segment;
+        let clip_duration = timeline
+            .clip_duration(segment.clip)
+            .map_err(|error| MediaError::Backend(error.to_string()))?;
+        Ok(AudioMixSource {
+            repair: selection.map(spectral_mix::Repair::new),
+            exact: segment.clip.sample_audio().is_some()
+                && output_rate == kinewright_core::AUDIO_EDIT_RATE,
+            legacy_media: crate::locator::capture(),
+            track: segment.track.id,
+            clip: segment.clip.id,
+            feed,
+            output_rate,
+            output_channels,
+            source_sample_start: samples.source_start,
+            source_sample_end: samples.source_end,
+            project_sample_start: samples.project_start,
+            project_sample_end: samples.project_end,
+            shaping: ClipAudioShaping::on_clock(
+                segment.clip,
+                clip_duration,
+                output_rate,
+                timeline.fps,
+                clock,
+            ),
+            next_project_sample: samples.project_start,
+            next_channel: 0,
+            opened: false,
+            pending: Vec::new(),
+            pending_index: 0,
+            finished: false,
+        })
+    }
+
     fn feed(
         &self,
         timeline: Timeline<'_>,
@@ -4617,38 +4716,9 @@ impl AudioMixer {
         let mut sources = Vec::with_capacity(runs.len());
         for run in runs {
             let samples = run.span.from_sample(decode_from);
-            let feed = run.feed(timeline, samples, setup)?;
-            let segment = run.segment;
-            let clip_duration = timeline
-                .clip_duration(segment.clip)
-                .map_err(|error| MediaError::Backend(error.to_string()))?;
-            sources.push(AudioMixSource {
-                exact: segment.clip.sample_audio().is_some()
-                    && output_rate == kinewright_core::AUDIO_EDIT_RATE,
-                legacy_media: crate::locator::capture(),
-                track: segment.track.id,
-                clip: segment.clip.id,
-                feed,
-                output_rate,
-                output_channels,
-                source_sample_start: samples.source_start,
-                source_sample_end: samples.source_end,
-                project_sample_start: samples.project_start,
-                project_sample_end: samples.project_end,
-                shaping: ClipAudioShaping::on_clock(
-                    segment.clip,
-                    clip_duration,
-                    output_rate,
-                    timeline.fps,
-                    clock,
-                ),
-                next_project_sample: samples.project_start,
-                next_channel: 0,
-                opened: false,
-                pending: Vec::new(),
-                pending_index: 0,
-                finished: false,
-            });
+            let selection =
+                spectral_mix::Selection::for_run(run.segment.clip, samples, clock, output_rate);
+            sources.push(run.mix_source(timeline, samples, setup, clock, selection)?);
         }
         let mut processor =
             AudioMixProcessor::new(timeline, output_rate, usize::from(output_channels), None);
@@ -4779,7 +4849,12 @@ impl AudioMixer {
                 }
                 _ => false,
             };
-            if samples != playing || !plays_the_same {
+            let selection =
+                spectral_mix::Selection::for_run(segment.clip, samples, self.clock, output_rate);
+            if samples != playing
+                || !plays_the_same
+                || source.repair.as_ref().map(|r| &r.selection) != selection.as_ref()
+            {
                 return false;
             }
             let Ok(clip_duration) = timeline.clip_duration(segment.clip) else {

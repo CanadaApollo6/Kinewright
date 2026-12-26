@@ -1410,6 +1410,7 @@ pub(crate) fn mix_audio_stems(
 /// What one clip plays, before its own gain and fades.
 enum ClipSound {
     Decoded(Vec<f32>),
+    Repaired(Box<crate::audio::AudioMixSource>),
     /// MO3: the live mixer's own code, so a shot sounds the same exported.
     Shot(Box<AudioMixer>),
 }
@@ -1422,6 +1423,14 @@ fn open_segment(
 ) -> Result<ClipSound, MediaError> {
     match segment.source {
         SoundSource::Media(id) => {
+            if let Some(source) = crate::audio::AudioMixSource::repaired_export(
+                timeline,
+                segment,
+                checks.inputs,
+                &checks.settings.cancellation,
+            )? {
+                return Ok(ClipSound::Repaired(source));
+            }
             let asset = timeline
                 .project
                 .asset(id)
@@ -1492,7 +1501,8 @@ fn add_segment(
     };
     let start = interleaved(start_frame)?.min(track_mix.len());
     let end = interleaved(end_frame)?.min(track_mix.len());
-    let mut wanted = track_mix[start..end.max(start)].iter_mut().enumerate();
+    let output = &mut track_mix[start..end.max(start)];
+    let mut wanted = output.iter_mut().enumerate();
     let clip_duration = timeline
         .clip_duration(segment.clip)
         .map_err(|error| MediaError::Backend(error.to_string()))?;
@@ -1509,6 +1519,13 @@ fn add_segment(
     };
     match sound {
         ClipSound::Decoded(samples) => add(&samples),
+        ClipSound::Repaired(mut source) => {
+            for chunk in output.chunks_mut(channels * MIX_CHUNK_SAMPLE_FRAMES) {
+                checks.check()?;
+                source.add_samples(chunk)?;
+            }
+            Ok(())
+        }
         ClipSound::Shot(mut shot) => {
             while let Some(chunk) = shot.mix_next(MIX_CHUNK_SAMPLE_FRAMES)? {
                 checks.check()?;
