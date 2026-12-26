@@ -2215,6 +2215,68 @@ fn two_moved_tails_still_have_separate_origins_when_the_parent_is_split_later() 
     check_two_moved_tails(Some(false));
 }
 
+#[test]
+fn two_moved_tails_keep_their_origins_when_a_child_on_the_same_track_is_cut() {
+    let (mut before, _, [first, _]) = two_frozen_children(true, 90);
+    apply(
+        &mut before,
+        &Operation::TrimRemappedClip {
+            clip: first,
+            start: TimeCode(0),
+            end: TimeCode(50),
+        },
+    );
+    let cover = place(&mut before, A1, 3, 155, 10);
+    let child = place(&mut before, A1, 2, 180, 20);
+    ramp(&mut before, child, &line(&[(0, 50_000)], 20));
+    apply(
+        &mut before,
+        &Operation::SetClipParent {
+            clip: child,
+            parent: Some(first),
+            keep_at: None,
+            offset: None,
+        },
+    );
+    let mut after = before.clone();
+    let short = after.next_clip_id().unwrap();
+    apply(
+        &mut after,
+        &Operation::SplitClip {
+            clip: first,
+            at: TimeCode(30),
+        },
+    );
+    apply(
+        &mut after,
+        &Operation::OverwriteMove {
+            moves: [(cover, 80), (short, 155)]
+                .map(|(clip, at)| ClipMove {
+                    clip,
+                    to_track: A1,
+                    to: TimeCode(at),
+                })
+                .to_vec(),
+        },
+    );
+    assert!(slipped_layers(&before, &after).contains(&short));
+    apply(
+        &mut after,
+        &Operation::SplitClip {
+            clip: first,
+            at: TimeCode(20),
+        },
+    );
+    apply(
+        &mut after,
+        &Operation::SplitClip {
+            clip: child,
+            at: TimeCode(190),
+        },
+    );
+    assert!(slipped_layers(&before, &after).contains(&short));
+}
+
 fn check_two_moved_tails(split_before: Option<bool>) {
     let (mut before, parent, [first, _]) = two_frozen_children(true, 90);
     let split = Operation::SplitClip {
@@ -2354,6 +2416,27 @@ fn copying_a_frozen_tail_does_not_move_the_original_away_from_its_parent() {
             !slipped_layers(&before, &after).contains(&tail),
             "copy at {start}, linked {linked}"
         );
+        if linked && start == 155 {
+            apply(
+                &mut after,
+                &Operation::SplitClip {
+                    clip: parent,
+                    at: TimeCode(90),
+                },
+            );
+            apply(
+                &mut after,
+                &Operation::MoveClip {
+                    clip: tail,
+                    to_track: A1,
+                    to: TimeCode(91),
+                },
+            );
+            assert!(
+                !slipped_layers(&before, &after).contains(&tail),
+                "a one-frame move after the parent stops"
+            );
+        }
     }
 }
 
