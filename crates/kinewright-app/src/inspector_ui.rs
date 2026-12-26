@@ -3371,20 +3371,16 @@ fn matte_section_body(
     pending: &mut InspectorEdits,
 ) {
     let linked_windows = document.has_linked_windows(clip.id, effect.id);
-    let reference = document.color_context.management.working_reference;
     ui.colored_label(
         color::TEXT_MUTED,
         "Gates this correction only. The layer Mask (layer alpha) is a compositing operation and \
          is not a secondary (CC5 §1).",
     );
     let mut enabled = params.is_enabled();
+    let blocked =
+        !enabled && hdr::skin_unavailable(ui, document, clip, effect, MATTE_ENABLED_PARAMETER);
     if ui
-        .add_enabled(
-            enabled
-                || !params.qualifier.is_enabled()
-                || !hdr::skin_unavailable(reference.space, effect, params),
-            egui::Checkbox::new(&mut enabled, "Enable matte"),
-        )
+        .add_enabled(!blocked, egui::Checkbox::new(&mut enabled, "Enable matte"))
         .on_hover_text(MATTE_HOLD_ONLY_NOTE)
         .changed()
     {
@@ -3396,6 +3392,9 @@ fn matte_section_body(
         ));
     }
 
+    if blocked {
+        ui.colored_label(color::STATUS_WARNING, "Skin preset · SDR only");
+    }
     let degenerate = params.degenerate_bands();
     if !degenerate.is_empty() {
         ui.colored_label(
@@ -3415,7 +3414,7 @@ fn matte_section_body(
         ));
         if ui
             .add_enabled(
-                params.window_count < MATTE_WINDOW_LIMIT,
+                !blocked && params.window_count < MATTE_WINDOW_LIMIT,
                 egui::Button::new("Add window"),
             )
             .on_hover_text("Add a centred rect window and enable the matte.")
@@ -3451,7 +3450,7 @@ fn matte_section_body(
         );
     }
 
-    matte_qualifier_rows(ui, clip, effect, params, reference, pending);
+    matte_qualifier_rows(ui, clip, effect, params, document, pending);
 
     let mut invert = params.is_inverted();
     if ui
@@ -3727,15 +3726,18 @@ fn matte_qualifier_rows(
     clip: &Clip,
     effect: &Effect,
     params: &MatteParams,
-    reference: WorkingReference,
+    document: &Document,
     pending: &mut InspectorEdits,
 ) {
+    let reference = document.color_context.management.working_reference;
     let qualifier = params.qualifier;
+    let blocked = !qualifier.is_enabled()
+        && hdr::skin_unavailable(ui, document, clip, effect, MATTE_QUALIFIER_PARAMETERS[0]);
     ui.horizontal_wrapped(|ui| {
         let mut enabled = qualifier.is_enabled();
         if ui
             .add_enabled(
-                enabled || !hdr::skin_unavailable(reference.space, effect, params),
+                !blocked,
                 egui::Checkbox::new(&mut enabled, "Qualifier (HSL)"),
             )
             .on_hover_text(
@@ -3757,6 +3759,9 @@ fn matte_qualifier_rows(
             );
         }
     });
+    if blocked {
+        ui.colored_label(color::STATUS_WARNING, "Skin preset · SDR only");
+    }
     hdr::qualifier_actions(ui, reference.space, clip.id, effect, params, pending);
     let mut labels = MATTE_QUALIFIER_LABELS;
     let mut groups = ["Hue", "Saturation", "Luma"];

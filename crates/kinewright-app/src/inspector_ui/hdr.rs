@@ -100,12 +100,45 @@ pub(super) fn endpoint(
     );
 }
 
-pub(super) fn skin_unavailable(space: WorkingSpace, effect: &Effect, params: &MatteParams) -> bool {
-    space == WorkingSpace::Hdr2020
-        && effect.keyframes.get(DOMAIN).map_or_else(
-            || params.domain_token == 1,
-            |curve| curve.keyframes.iter().any(|key| key.value == 1),
-        )
+pub(super) fn skin_unavailable(
+    ui: &egui::Ui,
+    document: &Document,
+    clip: &Clip,
+    effect: &Effect,
+    parameter: &str,
+) -> bool {
+    if document.color_context.management.working_reference.space != WorkingSpace::Hdr2020
+        || (!effect.keyframes.contains_key(DOMAIN)
+            && effect.static_integer_parameter(DOMAIN) != Some(1))
+    {
+        return false;
+    }
+
+    // Core checks coincident intervals. Reuse its answer across repaints
+    // while the node, clip enablement and evaluated duration are unchanged.
+    let id = ui.make_persistent_id(("skin-domain", clip.id, effect.id, parameter));
+    let span = egui::Id::new((
+        document.clip_duration(clip).ok(),
+        clip.enabled,
+        &clip.enabled_curve,
+    ));
+    if let Some((previous, node, blocked)) =
+        ui.data(|data| data.get_temp::<(egui::Id, std::sync::Arc<Effect>, bool)>(id))
+        && previous == span
+        && *node == *effect
+    {
+        return blocked;
+    }
+    let enable = effect_param_operation(clip.id, effect.id, parameter, 1);
+    let blocked = matches!(
+        enable.apply_to_unpublished(&mut document.clone()),
+        Err(kinewright_core::BatchError::OperationFailed {
+            error: kinewright_core::OpError::UnsupportedColorNodeDomain { .. },
+            ..
+        })
+    );
+    ui.data_mut(|data| data.insert_temp(id, (span, std::sync::Arc::new(effect.clone()), blocked)));
+    blocked
 }
 
 pub(super) fn qualifier_actions(
@@ -144,9 +177,6 @@ fn preset(
     pending: &mut InspectorEdits,
 ) {
     if space == WorkingSpace::Hdr2020 {
-        if skin_unavailable(space, effect, params) {
-            ui.colored_label(color::STATUS_WARNING, "Skin preset · SDR only");
-        }
         return;
     }
     let keyed = [DOMAIN, MATTE_ENABLED_PARAMETER]
