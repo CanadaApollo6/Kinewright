@@ -17,6 +17,7 @@ use kinewright_core::{
     AudioChain,
     AudioMaster,
     AudioMix,
+    AudioSampleSpan,
     AutomationCurve,
     COMPOSITE_DEPTH_MAX,
     ChainLookahead,
@@ -60,6 +61,7 @@ use crate::{
 
 pub(crate) mod packet_index;
 mod sample_clock;
+mod sample_gain;
 use packet_index::{
     Counting, Found, INDEXES, LiveRun, PacketCount, PacketCursor, PacketIndex, Recording,
 };
@@ -138,25 +140,73 @@ pub(crate) fn decode_audio_range_with_source(
     }
     let start_sample = frame_to_samples(source_range.start, output_rate, source_fps);
     let end_sample = frame_to_samples(source_range.end, output_rate, source_fps);
-    let expected = usize::try_from(end_sample.saturating_sub(start_sample))
+    decode_audio_samples_with_source(
+        path,
+        start_sample..end_sample,
+        false,
+        output_rate,
+        output_channels,
+        cancellation,
+        source,
+    )
+}
+
+/// Measure the decoder output on the editing clock, without padding to a
+/// picture boundary or keeping the whole recording in memory.
+///
+/// # Errors
+/// Returns the decoder error, cancellation or an unrepresentable duration.
+pub fn decoded_audio_frames(
+    path: &Path,
+    cancellation: &ExportCancellation,
+) -> Result<u64, MediaError> {
+    let mut decoder = AudioDecoder::open_cancellable(
+        path,
+        kinewright_core::AUDIO_EDIT_RATE,
+        2,
+        0..i64::MAX as u64,
+        None,
+        cancellation,
+    )?;
+    let mut frames = 0_u64;
+    while let Some(chunk) = decoder.next_chunk()? {
+        frames = frames
+            .checked_add(chunk.len() as u64 / 2)
+            .ok_or_else(|| MediaError::Backend("decoded recording is too long".into()))?;
+    }
+    Ok(frames)
+}
+
+pub(crate) fn decode_audio_samples_with_source(
+    path: &Path,
+    samples: std::ops::Range<u64>,
+    exact: bool,
+    output_rate: u32,
+    output_channels: u16,
+    cancellation: &ExportCancellation,
+    source: Option<&crate::owned_io::CertifiedSource>,
+) -> Result<Vec<f32>, MediaError> {
+    let expected = usize::try_from(samples.end.saturating_sub(samples.start))
         .unwrap_or(usize::MAX)
         .saturating_mul(usize::from(output_channels));
-    let mut decoder = AudioDecoder::open_with(
+    let mut decoder = AudioDecoder::open_cancellable(
         path,
         output_rate,
         output_channels,
-        start_sample..end_sample,
-        &ReadOptions {
-            source,
-            cancel: Some(cancellation.shared_signal()),
-            ..ReadOptions::default()
-        },
+        samples,
+        source,
+        cancellation,
     )?;
-    collect_pcm(expected, cancellation, || decoder.next_chunk())
+    collect_pcm(expected, exact, cancellation, || decoder.next_chunk())
+}
+
+fn short_recording() -> MediaError {
+    MediaError::Backend("recording ended before the selected sample".into())
 }
 
 fn collect_pcm(
     expected: usize,
+    exact: bool,
     cancellation: &ExportCancellation,
     mut next_chunk: impl FnMut() -> Result<Option<Vec<f32>>, MediaError>,
 ) -> Result<Vec<f32>, MediaError> {
@@ -173,6 +223,9 @@ fn collect_pcm(
         // the rest of the input for cancellation and read/decoder failures.
         let take = chunk.len().min(expected - samples.len());
         samples.extend_from_slice(&chunk[..take]);
+    }
+    if exact && samples.len() < expected {
+        return Err(short_recording());
     }
     samples.resize(expected, 0.0);
     Ok(samples)
@@ -561,6 +614,7 @@ fn audio_gain_ramp(
 /// per export, not per sample.
 #[derive(Debug, Clone)]
 pub(crate) struct ClipAudioShaping {
+    samples: Option<sample_gain::SampleGain>,
     constant_gain: f32,
     fade_in: Option<AudioGainRamp>,
     fade_out: Option<AudioGainRamp>,
@@ -598,13 +652,21 @@ impl ClipAudioShaping {
         let fade_out_start = clip_end
             .checked_sub(clip.audio_fade_out_frames)
             .unwrap_or(clip.timeline_start);
+        let samples = clip
+            .sample_audio()
+            .and_then(|audio| sample_gain::SampleGain::new(audio, sample_rate));
         #[allow(clippy::cast_precision_loss)]
-        let constant_gain = if clip.audio_gain_curve.is_some() {
+        let constant_gain = if clip.audio_gain_curve.is_some()
+            || samples
+                .as_ref()
+                .is_some_and(sample_gain::SampleGain::replaces_scalar)
+        {
             1.0
         } else {
             10.0_f32.powf(clip.audio_gain_tenth_db as f32 / 200.0)
         };
         Self {
+            samples,
             constant_gain,
             fade_in: audio_gain_ramp(
                 clip.timeline_start,
@@ -637,6 +699,9 @@ impl ClipAudioShaping {
     /// `AudioMixSource::add_samples` — and both already pass the same absolute
     /// project sample index, so identity is by construction, not by tolerance.
     pub(crate) fn gain_at(&self, project_sample: u64) -> f32 {
+        if let Some(samples) = &self.samples {
+            return self.constant_gain * samples.at(project_sample, self.sample_rate);
+        }
         let gain = self.envelope_at(project_sample);
         let gain = gain * self.constant_gain;
         let gain = gain
@@ -3826,6 +3891,7 @@ fn check_cancel(cancel: Option<&Arc<AtomicBool>>) -> Result<(), MediaError> {
 }
 
 struct AudioMixSource {
+    exact: bool,
     legacy_media: Option<kinewright_core::LegacyMediaGrant>,
     track: TrackId,
     /// AU4 §3.8 rule 73: the clip this segment came from, so a live shaping
@@ -3980,6 +4046,9 @@ impl AudioMixSource {
             if let Some(chunk) = self.next_chunk(destination.len() - destination_index)? {
                 self.pending = chunk;
             } else {
+                if self.exact {
+                    return Err(short_recording());
+                }
                 self.finished = true;
                 break;
             }
@@ -4192,29 +4261,15 @@ pub(crate) fn test_certified_mix_samples(
 
 /// Keep the full enabled run's clock while cueing inside it. A seek is a
 /// sample offset, not a new edit quantised onto a source-frame boundary.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct AudioSampleSpan {
-    project_start: u64,
-    project_end: u64,
-    source_start: u64,
-    source_end: u64,
-}
 fn audio_segment_samples(
     segment: &SoundSegment<'_>,
     project_rate: Rational,
     decode_from: u64,
     output_rate: u32,
 ) -> AudioSampleSpan {
-    let source_rate = segment.source_fps;
-    let run_start = frame_to_samples(segment.project.start, output_rate, project_rate);
-    let project_start = run_start.max(decode_from);
-    AudioSampleSpan {
-        project_start,
-        project_end: frame_to_samples(segment.project.end, output_rate, project_rate),
-        source_start: frame_to_samples(segment.source_range.start, output_rate, source_rate)
-            .saturating_add(project_start.saturating_sub(run_start)),
-        source_end: frame_to_samples(segment.source_range.end, output_rate, source_rate),
-    }
+    segment
+        .samples(project_rate, output_rate)
+        .from_sample(decode_from)
 }
 
 /// Whether a bus listens to the tracks that key it. It keeps their names after
@@ -4252,13 +4307,12 @@ fn mixer_segments(
     if timeline.duration <= TimeCode::ZERO {
         return Ok(Vec::new());
     }
-    let sample = |at| frame_to_samples(at, output_rate, timeline.fps);
     let mut segments = sound_segments(timeline, TimeCode::ZERO..timeline.duration)?;
-    segments.retain(|segment| sample(segment.project.end) > input.start);
+    segments.retain(|segment| segment.samples(timeline.fps, output_rate).project_end > input.start);
     if let Some(kind) = shot {
         let [heard, keys] = shot_track_roles(timeline, kind);
         segments.retain(|segment| {
-            sample(segment.project.start) < input.end
+            segment.samples(timeline.fps, output_rate).project_start < input.end
                 && (heard.contains(&segment.track.id) || keys.contains(&segment.track.id))
         });
         if !(segments.iter()).any(|segment| heard.contains(&segment.track.id)) {
@@ -4376,7 +4430,8 @@ impl AudioMixer {
         setup: MixerSetup<'_>,
     ) -> Result<Self, MediaError> {
         let sample = |at| frame_to_samples(at, setup.output_rate, document.fps);
-        let samples = sample(range.start)..sample(range.end);
+        let samples =
+            sample(range.start)..document.timeline().audio_end(range.end, setup.output_rate);
         let mut mixer = Self::on_timeline(document.timeline(), None, samples, setup)?;
         mixer.preroll()?;
         Ok(mixer)
@@ -4447,7 +4502,7 @@ impl AudioMixer {
                         cancel: setup.cancel.cloned(),
                         live: setup.live.cloned(),
                         run_origin: if setup.has_effects {
-                            frame_to_samples(segment.source_range.start, output_rate, asset.fps)
+                            segment.samples(timeline.fps, output_rate).source_start
                         } else {
                             samples.source_start
                         },
@@ -4469,6 +4524,8 @@ impl AudioMixer {
                 .clip_duration(segment.clip)
                 .map_err(|error| MediaError::Backend(error.to_string()))?;
             sources.push(AudioMixSource {
+                exact: segment.clip.sample_audio().is_some()
+                    && output_rate == kinewright_core::AUDIO_EDIT_RATE,
                 legacy_media: crate::locator::capture(),
                 track: segment.track.id,
                 clip: segment.clip.id,
@@ -4578,7 +4635,7 @@ impl AudioMixer {
     pub(crate) fn update_clip_shaping(&mut self, timeline: Timeline<'_>) -> bool {
         let output_rate = self.output_rate;
         if self.shot.is_none()
-            && frame_to_samples(timeline.duration, output_rate, timeline.fps) <= self.decode_from
+            && timeline.audio_end(timeline.duration, output_rate) <= self.decode_from
         {
             return false;
         }
@@ -5029,7 +5086,9 @@ impl AudioRuntime {
             .saturating_mul(BUFFER_SECONDS);
         let (producer, consumer) = RingBuffer::new(capacity.max(1));
         let start_sample = frame_to_samples(project_from, sample_rate, document.fps);
-        let end_sample = frame_to_samples(document.duration, sample_rate, document.fps);
+        let end_sample = document
+            .timeline()
+            .audio_end(document.duration, sample_rate);
         diagnostics.begin_programme(start_sample, end_sample);
         position_samples.store(start_sample, Ordering::Release);
         sample_rate_atomic.store(sample_rate, Ordering::Release);
@@ -6120,6 +6179,8 @@ mod tests {
 
     use super::*;
 
+    mod sample_edits;
+
     fn repeated_pcm_fixture() -> GeneratedMedia {
         GeneratedMedia::ffmpeg(
             "owned-export-repeated-pcm",
@@ -6149,7 +6210,7 @@ mod tests {
         let mut decoder =
             AudioDecoder::open(asset.path(), 48_000, 2, 0, expected as u64 / 2).unwrap();
         let mut delivered = 0;
-        let clipped = collect_pcm(expected, &ExportCancellation::default(), || {
+        let clipped = collect_pcm(expected, false, &ExportCancellation::default(), || {
             let chunk = decoder.next_chunk()?;
             delivered += chunk.as_ref().map_or(0, Vec::len);
             Ok(chunk)
@@ -6177,7 +6238,7 @@ mod tests {
         let cancellation = ExportCancellation::default();
         let mut decoder = AudioDecoder::open(asset.path(), 48_000, 2, 0, 2_400).unwrap();
         let mut reads = 0;
-        let result = collect_pcm(4_800, &cancellation, || {
+        let result = collect_pcm(4_800, false, &cancellation, || {
             let chunk = decoder.next_chunk()?;
             reads += 1;
             if reads == 1 {

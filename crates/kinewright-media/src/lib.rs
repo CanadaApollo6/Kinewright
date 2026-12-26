@@ -248,8 +248,9 @@ use kinewright_core::MediaError;
 
 pub use analysis::{MAX_THUMBNAIL_BYTES, MAX_THUMBNAIL_FILES, MAX_WAVEFORM_PEAKS};
 pub use audio::{
-    REVIEW_AUDIO_RATE, ReviewAudioSpan, decode_audio_range, hum_removal_magnitude_db,
-    parametric_eq_magnitude_db, review_audio_spans, review_shot_audio_spans,
+    REVIEW_AUDIO_RATE, ReviewAudioSpan, decode_audio_range, decoded_audio_frames,
+    hum_removal_magnitude_db, parametric_eq_magnitude_db, review_audio_spans,
+    review_shot_audio_spans,
 };
 pub use builtin_looks::{
     BUILTIN_IDENTITY_SIZE, BUILTIN_LOOK_DOMAIN_MAX, BUILTIN_LOOK_DOMAIN_MIN, BUILTIN_LOOK_SHA256,
