@@ -94,27 +94,44 @@ fn play(doc: &Document, from: TimeCode, expected: &[f32]) -> Work {
     let last = &actual[actual.len() - 4..];
     eprintln!("first={:?} last={last:?}", &actual[..2]);
     check_pcm(&actual, expected);
+    assert!(hist.anchors.len() <= COMPOSITE_DEPTH_MAX + 1, "{hist:?}");
+    let limit = if doc.duration == TimeCode(61) {
+        9_000_000
+    } else {
+        37_000_000
+    };
+    assert!(hist.input_frames <= limit, "{hist:?}");
     work
 }
 
-#[test]
-fn long_nested_filtered_limiters() {
-    let mut excess = Vec::new();
-    for frames in [601, 61] {
-        let (_media, doc) = filtered_shot(frames);
-        let end = usize::try_from(frame_to_samples(doc.duration, RATE, doc.fps)).unwrap();
-        assert_eq!(
-            end as u64,
-            2 * frame_to_samples(doc.duration, 48_000, doc.fps) + 1
+fn assert_nested_filtered_limiters(frames: i64) {
+    let (_media, doc) = filtered_shot(frames);
+    let end = usize::try_from(frame_to_samples(doc.duration, RATE, doc.fps)).unwrap();
+    assert_eq!(
+        end as u64,
+        2 * frame_to_samples(doc.duration, 48_000, doc.fps) + 1
+    );
+    let expected = reference(end);
+    for from in [TimeCode::ZERO, TimeCode(frames - 1)] {
+        let first = usize::try_from(frame_to_samples(from, RATE, doc.fps)).unwrap();
+        let work = play(&doc, from, &expected[2 * first..]);
+        assert!(
+            work.opened_feeds <= 2 * (COMPOSITE_DEPTH_MAX + 1),
+            "{frames} {from:?} {work:?}"
         );
-        let expected = reference(end);
-        for from in [TimeCode::ZERO, TimeCode(frames - 1)] {
-            let first = usize::try_from(frame_to_samples(from, RATE, doc.fps)).unwrap();
-            let work = play(&doc, from, &expected[2 * first..]);
-            if work.opened_feeds > 2 * (COMPOSITE_DEPTH_MAX + 1) {
-                excess.push((frames, from, work));
-            }
-        }
     }
-    assert!(excess.is_empty(), "{excess:?}");
+}
+
+#[test]
+fn nested_filtered_limiters_with_distinct_preroll() {
+    assert_nested_filtered_limiters(61);
+}
+
+#[test]
+#[cfg_attr(
+    not(feature = "slow-tests"),
+    ignore = "slow tier: cargo test --features slow-tests"
+)]
+fn long_nested_filtered_limiters() {
+    assert_nested_filtered_limiters(601);
 }

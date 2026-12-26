@@ -161,13 +161,17 @@ impl Cold {
             return decoder.read_packet();
         }
         let mut skipped = 0;
-        let mut bytes = 0;
+        let mut bytes = 0_usize;
         let mut span = self.audio_span;
+        let horizon = self
+            .audio_span
+            .map(|(start, _)| start.saturating_add(i64::from(AUDIO_RATE) / 10));
         decoder.read_until_audio(|packet, input| {
             skipped += 1;
-            bytes += packet.size();
-            // Allow one more byte budget while pictures advance through the
-            // last sound packet. A picture stamp never clears the window.
+            bytes = bytes.saturating_add(packet.size());
+            // Even uncompressed pictures can arrive between two adjacent
+            // audio packets. Follow up to 100 ms of advancing video within
+            // the known sound interval. Only audio can clear the window.
             span = span.and_then(|(previous, end)| {
                 let stream = input.stream(packet.stream())?;
                 let stamp = nearest_sample(packet.dts()?, stream.time_base(), AUDIO_RATE);
@@ -176,8 +180,10 @@ impl Cold {
                     && stamp <= end)
                     .then_some((stamp, end))
             });
-            let limit = if span.is_some() { 2 * BUDGET } else { BUDGET };
-            skipped >= 128 || (skipped >= 8 && bytes >= limit)
+            let advancing = span
+                .zip(horizon)
+                .is_some_and(|((stamp, _), until)| stamp <= until || bytes < 2 * BUDGET);
+            skipped >= 128 || (skipped >= 8 && bytes >= BUDGET && !advancing)
         })
     }
 

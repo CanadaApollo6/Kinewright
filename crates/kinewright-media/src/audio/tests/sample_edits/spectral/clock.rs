@@ -15,6 +15,7 @@ fn count_and_dry_playback_include_the_delay_to_picture() {
     for pair in dry[2 * 9600..].as_chunks::<2>().0 {
         assert_eq!(pair[0].to_bits(), 0.25_f32.to_bits());
     }
+    check_pcm(&playback(&doc, 20, 48_000), &dry[2 * 32_032..]);
     let repair = correction(4001..20_003);
     let expected = reference(&dry, &repair);
     set(&mut doc, 1, repair);
@@ -73,6 +74,7 @@ fn a_gap_across_a_repair_edge_keeps_every_stereo_pair_in_place() {
     check_pcm(&read.samples, &dry);
     assert_eq!(decoded_audio_frames(file.path(), &cancel).unwrap(), 25_440);
     check_pcm(&delivered(&doc), &dry);
+    check_seeks(&doc, 48_000, &dry);
     for frames in [4001..10_321, 10_321..19_003, 9177..11_352] {
         let repair = correction(frames);
         let expected = reference(&dry, &repair);
@@ -899,7 +901,7 @@ fn interleaved_picture_keeps_every_pair_through_the_final_edit() {
     check_pcm(&delivered(&doc), &wet);
 }
 
-fn large_pictures(audio: &str, timestamps: &str, order: [&str; 2]) -> GeneratedMedia {
+fn large_pictures(size: &str, audio: &str, timestamps: &str, order: [&str; 2]) -> GeneratedMedia {
     crate::initialize_ffmpeg().unwrap();
     GeneratedMedia::ffmpeg(
         "large-interleaved-picture",
@@ -907,7 +909,7 @@ fn large_pictures(audio: &str, timestamps: &str, order: [&str; 2]) -> GeneratedM
             "-f",
             "lavfi",
             "-i",
-            "color=black:s=1152x640:r=120:d=0.2",
+            &format!("color=black:s={size}:r=120:d=0.2"),
             "-f",
             "lavfi",
             "-i",
@@ -929,9 +931,19 @@ fn large_pictures(audio: &str, timestamps: &str, order: [&str; 2]) -> GeneratedM
 
 #[test]
 fn large_interleaved_pictures_keep_the_cold_cut_playing() {
+    check_interleaved("1152x640");
+}
+
+#[test]
+fn full_hd_pictures_keep_the_cold_cut_playing() {
+    check_interleaved("1920x1080");
+}
+
+fn check_interleaved(size: &str) {
     use packet_index::tests::{Point, hooked, named};
     for order in [["0:v", "1:a"], ["1:a", "0:v"]] {
         let file = large_pictures(
+            size,
             "aevalsrc=(n+1)/32768|-(9600-n)/32768:s=48000:n=4800:d=0.2",
             "setts=ts=TS",
             order,
@@ -1002,7 +1014,7 @@ fn stalled_picture_and_video_tails_bound_the_cold_read() {
             18,
         ),
     ] {
-        let file = large_pictures(audio, timestamps, ["0:v", "1:a"]);
+        let file = large_pictures("1152x640", audio, timestamps, ["0:v", "1:a"]);
         let name = named(file.path(), None).for_edits();
         let _counting = INDEXES.claim(&name).unwrap();
         let mut doc = fixture(file.path(), false);
