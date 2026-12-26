@@ -3,13 +3,21 @@
 use super::{
     AudioSampleSpan, COMPOSITE_DEPTH_MAX, CompositeId, HashMap, SoundSegment, SoundSource, Timeline,
 };
-use kinewright_core::AUDIO_EDIT_RATE;
+use kinewright_core::{AUDIO_EDIT_RATE, TimeCode, TrackKind};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct EditClock {
     origin: i128,
     frames: Window,
     samples: Window,
+    edge: Option<Edge>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Edge {
+    start: u64,
+    end: u64,
+    kind: TrackKind,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,7 +108,54 @@ impl EditClock {
         )
     }
 
+    fn within(mut self, start: u64, end: u64) -> Self {
+        for clock in [&mut self.frames, &mut self.samples] {
+            clock.start = clock.start.max(start);
+            clock.end = clock.end.min(end);
+        }
+        self
+    }
+
+    fn both_inputs(mut self) -> Self {
+        self.frames.end = u64::MAX;
+        self.samples.end = u64::MAX;
+        self.edge = None;
+        self
+    }
+
     pub(super) fn resolve<'a>(
+        self,
+        timeline: Timeline<'_>,
+        segments: Vec<SoundSegment<'a>>,
+        rate: u32,
+    ) -> Vec<MixRun<'a>> {
+        let Some(Edge { start, end, kind }) = self.edge else {
+            return self.runs(timeline, segments, rate);
+        };
+
+        // Only the clock that owns the edge can supply dry sound there.
+        // A nested shot must see that same restriction on its own output.
+        let edge = self.within(start, end);
+        if !has_effects(timeline) {
+            return edge.runs(timeline, segments, rate);
+        }
+        let mut runs = edge.runs(timeline, segments.clone(), rate);
+        if !runs
+            .iter()
+            .any(|run| run.has_input(timeline, kind, rate, 0))
+        {
+            // Keep any tail on its original clock, even across a gap.
+            return self.runs(timeline, segments, rate);
+        }
+
+        // The detector needs the complete mix on either side of the edge.
+        let both = self.both_inputs();
+        runs.extend(both.within(0, start).runs(timeline, segments.clone(), rate));
+        runs.extend(both.within(end, u64::MAX).runs(timeline, segments, rate));
+        runs
+    }
+
+    fn runs<'a>(
         self,
         timeline: Timeline<'_>,
         segments: Vec<SoundSegment<'a>>,
@@ -180,6 +235,11 @@ impl EditClock {
                 child: Self {
                     frames,
                     samples,
+                    edge: (has_frames && frames.end != samples.end).then_some(Edge {
+                        start,
+                        end,
+                        kind: segment.track.kind,
+                    }),
                     ..self
                 },
             };
@@ -188,8 +248,7 @@ impl EditClock {
             {
                 // The left frame and the right recording share a device sample.
                 // Nonlinear effects have to process their sum once.
-                left.child.frames.end = u64::MAX;
-                left.child.samples.end = u64::MAX;
+                left.child = left.child.both_inputs();
             } else {
                 runs.push(run);
             }
@@ -237,12 +296,41 @@ impl EditClock {
                 origin,
                 frames,
                 samples,
+                edge: None,
             },
         )
     }
 }
 
 impl MixRun<'_> {
+    // A shot can span the edge while all its audible clips miss it.
+    fn has_input(&self, timeline: Timeline<'_>, kind: TrackKind, rate: u32, depth: usize) -> bool {
+        let track = self.segment.track;
+        if track.kind != kind || !timeline.audio_mix.audible(track.id) {
+            return false;
+        }
+        let SoundSource::Shot(id) = self.segment.source else {
+            return self.span.source_start < self.span.source_end;
+        };
+        let Some(shot) = timeline.project.composite_timeline(id) else {
+            return false;
+        };
+        if depth >= COMPOSITE_DEPTH_MAX {
+            return false;
+        }
+        let Ok(segments) = super::sound_segments(shot, TimeCode::ZERO..shot.duration) else {
+            return false;
+        };
+        let start = self.span.source_start;
+        let duration = self.span.project_end - self.span.project_start;
+        let end = start.saturating_add(duration).min(self.span.source_end);
+        let child = self.child.within(start, end);
+        child
+            .runs(shot, segments, rate)
+            .iter()
+            .any(|run| run.has_input(shot, kind, rate, depth + 1))
+    }
+
     fn shares_cut(&self, next: &Self) -> bool {
         let flat = |run: &SoundSegment<'_>| {
             run.clip.audio_gain_curve.is_none()
@@ -274,6 +362,11 @@ struct ShotAudio {
     effects: bool,
 }
 
+fn has_effects(timeline: Timeline<'_>) -> bool {
+    let mix = timeline.audio_mix;
+    !mix.master.effects.is_empty() || mix.buses.iter().any(|bus| !bus.effects.is_empty())
+}
+
 fn shot_audio(
     timeline: Timeline<'_>,
     id: CompositeId,
@@ -287,9 +380,7 @@ fn shot_audio(
     if depth < COMPOSITE_DEPTH_MAX
         && let Some(shot) = timeline.project.composite_timeline(id)
     {
-        let mix = shot.audio_mix;
-        audio.effects =
-            !mix.master.effects.is_empty() || mix.buses.iter().any(|bus| !bus.effects.is_empty());
+        audio.effects = has_effects(shot);
         for clip in shot.tracks.iter().flat_map(|track| &track.clips) {
             if let Some(child) = clip.content.composite() {
                 let nested = shot_audio(shot, child, known, depth + 1);
