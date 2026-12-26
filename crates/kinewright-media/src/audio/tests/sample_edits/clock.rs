@@ -1043,3 +1043,51 @@ fn certified_matroska_keeps_admission_stamps_and_places_analysis_on_picture() {
     assert_eq!(timing.project(0..9_600, 0..48_000), None);
     assert_eq!(timing.project(9_600..9_601, 0..48_000), Some(0..1));
 }
+
+#[test]
+fn certified_matroska_refuses_to_guess_when_the_picture_is_out_of_reach() {
+    crate::initialize_ffmpeg().unwrap();
+    // One second of audio fits as 50 packets, but not as 1,000. A long
+    // lead in large packets reaches the byte limit first.
+    for (seconds, samples, fits) in [(1, 960, true), (1, 48, false), (46, 9_600, false)] {
+        let file = GeneratedMedia::ffmpeg(
+            "picture-preroll",
+            &[
+                "-itsoffset",
+                &seconds.to_string(),
+                "-f",
+                "lavfi",
+                "-i",
+                "color=black:s=32x32:r=30:d=0.5",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("aevalsrc=0.25|-0.25:s=48000:n={samples}:d={seconds}.5"),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-c:a",
+                "pcm_s16le",
+            ],
+            "mkv",
+        );
+        let path = file.path();
+        let pinned = interruption_tests::Lease::default()
+            .source(path)
+            .with_selected_streams(Some(0), Some(1))
+            .unwrap();
+        let _deny = crate::locator::DenyLocatorOpens::enter();
+        let cancel = ExportCancellation::default();
+        let count = count_audio_frames(path, Some(&pinned), &cancel);
+        if fits {
+            assert_eq!(count.unwrap(), 24_000);
+        } else {
+            assert!(matches!(count, Err(MediaError::Backend(_))), "{count:?}");
+        }
+        let clip =
+            decode_audio_samples_with_source(path, 0..1, true, 48_000, 2, &cancel, Some(&pinned))
+                .unwrap();
+        check_pcm(&clip, &[0.25, -0.25]);
+    }
+}

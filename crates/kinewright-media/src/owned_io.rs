@@ -161,6 +161,34 @@ impl DecodeInput {
             None => Ok(()),
         }
     }
+    pub(crate) fn picture_start(
+        &self,
+        video: &ffmpeg::Stream<'_>,
+        source: Option<&CertifiedSource>,
+    ) -> Result<i64, kinewright_core::MediaError> {
+        let start = crate::decode::normalized_start(video.start_time());
+        let Self::Certified(input) = self else {
+            return Ok(start);
+        };
+        // When the Matroska probe runs out of packets before establishing a
+        // start, FFmpeg fills in the container's start and duration together.
+        if !self
+            .format()
+            .name()
+            .split(',')
+            .any(|name| name == "matroska")
+            || (video.duration() == i64::MIN && video.start_time() != i64::MIN)
+        {
+            return Ok(start);
+        }
+        let cursor = input.avio.cursor();
+        let source = source
+            .filter(|source| Arc::ptr_eq(&source.0, &cursor.source))
+            .ok_or(kinewright_core::MediaError::OwnedMediaOperationUnavailable)?;
+        source
+            .first_picture(video, cursor.cancel.clone())
+            .map_err(media_io_error)
+    }
     pub(crate) fn video(
         &mut self,
         frame: &ffmpeg::frame::Video,
@@ -593,6 +621,7 @@ impl CertifiedSource {
             position: 0,
             failure: None,
             interrupted: false,
+            picture_budget: None,
             cancel,
             _charge: charge,
             #[cfg(any(test, feature = "test-util"))]
@@ -823,13 +852,52 @@ impl CertifiedSource {
         })
     }
 
+    // An independent cursor keeps the admitted stamps and queued audio intact.
+    fn first_picture(
+        &self,
+        video: &ffmpeg::Stream<'_>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<i64, OwnedIoError> {
+        let index = video.index();
+        self.check_selected(index, true)?;
+        let mut cursor = self.cursor_with_cancellation(cancel)?;
+        cursor.picture_budget = Some(PictureBudget {
+            bytes: 8 * CHUNK_BYTES,
+            packets: 512,
+        });
+        let (format, avio) = bridge::open(cursor)?;
+        let mut input = CertifiedInput::from_parts(format, avio);
+        input.check_uninterrupted()?;
+        bridge::prepare_stream_table(&mut input.format)?;
+        if input.format.stream(index).is_none_or(|stream| {
+            stream.time_base() != video.time_base()
+                || stream.parameters().id() != video.parameters().id()
+        }) {
+            return Err(decoder_error("selected picture changed"));
+        }
+        let mut decoder = self.video_decoder(index, input)?;
+        let frame = decoder.next_frame();
+        decoder.input.check_uninterrupted()?;
+        frame?
+            .filter(|frame| !frame.is_corrupt() && !frame.has_decode_errors())
+            .and_then(|frame| frame.timestamp())
+            .ok_or_else(|| decoder_error("missing first picture timestamp"))
+    }
+
     pub fn open_video(
         &self,
         stream_index: usize,
         cancel: Arc<AtomicBool>,
     ) -> Result<CertifiedVideoDecoder, OwnedIoError> {
         self.check_selected(stream_index, true)?;
-        let mut input = CertifiedInput::open(self, Some(cancel))?;
+        self.video_decoder(stream_index, CertifiedInput::open(self, Some(cancel))?)
+    }
+
+    fn video_decoder(
+        &self,
+        stream_index: usize,
+        mut input: CertifiedInput,
+    ) -> Result<CertifiedVideoDecoder, OwnedIoError> {
         let stream = input
             .format
             .stream(stream_index)
@@ -916,6 +984,11 @@ struct Slot {
     bytes: Vec<u8>,
 }
 
+struct PictureBudget {
+    bytes: usize,
+    packets: usize,
+}
+
 /// Four private slots, scoped to one complete source/table identity and logical cursor.
 pub struct VerifiedCursor {
     source: Arc<Source>,
@@ -926,6 +999,7 @@ pub struct VerifiedCursor {
     /// Whether a read was ever refused for a moment. `FFmpeg` may have taken
     /// that for the end of the file.
     interrupted: bool,
+    picture_budget: Option<PictureBudget>,
     cancel: Option<Arc<AtomicBool>>,
     _charge: LifetimeGuard,
     #[cfg(any(test, feature = "test-util"))]
@@ -1016,6 +1090,13 @@ impl VerifiedCursor {
         if output.is_empty() || self.position == self.source.identity.source_length {
             return Ok(0);
         }
+        let length = match &self.picture_budget {
+            Some(budget) if budget.bytes == 0 => {
+                return self.fail(decoder_error("first picture exceeds read limit"));
+            }
+            Some(budget) => output.len().min(budget.bytes),
+            None => output.len(),
+        };
         let index = self.position / CHUNK_BYTES as u64;
         let slot = if let Some(slot) = self.slots.iter().position(|slot| slot.index == Some(index))
         {
@@ -1029,7 +1110,10 @@ impl VerifiedCursor {
             (self.source.identity.source_length - self.position).min(CHUNK_BYTES as u64),
         )
         .expect("bounded remaining bytes");
-        let count = output.len().min(CHUNK_BYTES - offset).min(remaining);
+        let count = length.min(CHUNK_BYTES - offset).min(remaining);
+        if let Some(budget) = &mut self.picture_budget {
+            budget.bytes -= count;
+        }
         output[..count].copy_from_slice(&self.slots[slot].bytes[offset..offset + count]);
         if let Err(error) = self.check() {
             output[..count].fill(0);
@@ -1236,6 +1320,17 @@ impl CertifiedInput {
     fn packet(&mut self, stream_index: usize) -> Result<Option<ffmpeg::Packet>, OwnedIoError> {
         loop {
             self.check()?;
+            if let Some(budget) = &mut self.avio.cursor_mut().picture_budget {
+                if kinewright_core::AgentCancel::current()
+                    .is_some_and(|cancel| cancel.is_cancelled())
+                {
+                    return Err(OwnedIoError::Cancelled);
+                }
+                if budget.packets == 0 {
+                    return Err(decoder_error("first picture exceeds packet limit"));
+                }
+                budget.packets -= 1;
+            }
             let mut packet = ffmpeg::Packet::empty();
             let result = packet.read(&mut self.format);
             self.check()?;

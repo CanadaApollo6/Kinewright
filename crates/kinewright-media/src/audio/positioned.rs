@@ -34,7 +34,7 @@ pub(super) fn uncertain() -> MediaError {
 }
 
 pub(super) fn picture_offset(
-    input: &ffmpeg::format::context::Input,
+    input: &crate::owned_io::DecodeInput,
     source: Option<&CertifiedSource>,
     audio: &ffmpeg::Stream<'_>,
 ) -> Result<i64, MediaError> {
@@ -46,16 +46,14 @@ pub(super) fn picture_offset(
     let Some(video) = video else {
         return Ok(0);
     };
-    let start = |stream: &ffmpeg::Stream<'_>| {
-        nearest_sample(
-            normalized_start(stream.start_time()),
-            stream.time_base(),
-            AUDIO_RATE,
-        )
-    };
-    start(audio)
-        .checked_sub(start(&video))
-        .ok_or_else(uncertain)
+    let picture = input.picture_start(&video, source)?;
+    nearest_sample(
+        normalized_start(audio.start_time()),
+        audio.time_base(),
+        AUDIO_RATE,
+    )
+    .checked_sub(nearest_sample(picture, video.time_base(), AUDIO_RATE))
+    .ok_or_else(uncertain)
 }
 
 /// Walk once from the start, including picture offset, holes and filter tail.
