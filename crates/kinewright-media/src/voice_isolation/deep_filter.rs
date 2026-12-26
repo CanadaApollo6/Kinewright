@@ -3,7 +3,7 @@ use std::{
     io::{Read, Seek, Write},
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
@@ -82,7 +82,7 @@ pub(super) fn run(
     let input = scratch.0.join("input.wav");
     let output = scratch.0.join("output.wav");
     let padded = write_input(&mut File::create_new(&input).map_err(error)?, mono)?;
-    let result = File::create_new(&output).map_err(error)?;
+    let mut result = File::create_new(&output).map_err(error)?;
     check(stop)?;
     image.rewind().map_err(error)?;
     // Bubblewrap copies stdin from the sealed snapshot. No project directory
@@ -95,6 +95,7 @@ pub(super) fn run(
         .stderr(Stdio::null())
         .args([
             "--unshare-all",
+            "--unshare-net",
             "--die-with-parent",
             "--new-session",
             "--dev",
@@ -133,39 +134,50 @@ pub(super) fn run(
         ])
         .spawn()
         .map_err(|e| error(format!("Bubblewrap unavailable: {e}")))?;
-    let start = Instant::now();
     let limit = 44 + 2 * (padded - DELAY);
-    let outcome = loop {
-        if let Err(e) = check(stop) {
-            break Err(e);
-        }
-        if start.elapsed() >= Duration::from_secs(120) {
-            break Err(error("DeepFilterNet timed out"));
-        }
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => break Ok(()),
-            Ok(Some(status)) => {
-                break Err(error(format!("sandboxed DeepFilterNet failed ({status})")));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(e) => break Err(error(e)),
-        }
-    };
-    if outcome.is_err() {
+    if let Err(failure) = supervise(&mut child, &result, limit, stop) {
         let _ = child.kill();
         let _ = child.wait();
-        outcome?;
+        return Err(failure);
     }
     check(stop)?;
-    if result.metadata().map_err(error)?.len() != limit as u64 {
-        return Err(error("unexpected DeepFilterNet output length"));
+    if output_size(&result, limit)? != limit {
+        return Err(error("incomplete DeepFilterNet output"));
     }
-    let mut bytes = Vec::with_capacity(limit + 1);
-    result
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(error)?;
+    let mut bytes = vec![0; limit];
+    result.read_exact(&mut bytes).map_err(error)?;
     decode(&bytes, padded)
+}
+
+fn output_size(file: &File, limit: usize) -> Result<usize, MediaError> {
+    let size = usize::try_from(file.metadata().map_err(error)?.len()).map_err(error)?;
+    if size > limit {
+        return Err(error("oversized DeepFilterNet output"));
+    }
+    Ok(size)
+}
+
+fn supervise(
+    child: &mut Child,
+    output: &File,
+    limit: usize,
+    stop: &AtomicBool,
+) -> Result<(), MediaError> {
+    let start = Instant::now();
+    loop {
+        check(stop)?;
+        output_size(output, limit)?;
+        if start.elapsed() >= Duration::from_secs(120) {
+            return Err(error("DeepFilterNet timed out"));
+        }
+        if let Some(status) = child.try_wait().map_err(error)? {
+            if !status.success() {
+                return Err(error(format!("sandboxed DeepFilterNet failed ({status})")));
+            }
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn header(samples: usize, float: bool) -> Result<Vec<u8>, MediaError> {
@@ -250,5 +262,17 @@ mod tests {
             clipped[44..46].copy_from_slice(&rail.to_le_bytes());
             assert!(decode(&clipped, padded).is_err());
         }
+    }
+
+    #[test]
+    fn output_size_is_bounded_even_before_the_child_exits() {
+        let temp = crate::test_support::TempDirectory::new("voice-output");
+        let output = File::create_new(temp.path("result.wav")).unwrap();
+        let limit = 44 + 2 * (7200 - DELAY);
+        assert!(output_size(&output, limit).is_ok());
+        output.set_len(limit as u64).unwrap();
+        assert_eq!(output_size(&output, limit).unwrap(), limit);
+        output.set_len(limit as u64 + 1).unwrap();
+        assert!(output_size(&output, limit).is_err());
     }
 }
