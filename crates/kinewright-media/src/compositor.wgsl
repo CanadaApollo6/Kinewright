@@ -67,6 +67,16 @@ struct LayerParams {
     coverage_edge: f32,
     coverage_axis: f32,
     coverage_on: f32,
+    // What the layer's parents do to the placed quad, by rows, when
+    // `carrier_on` is not 0.
+    carrier_xx: f32,
+    carrier_xy: f32,
+    carrier_x: f32,
+    carrier_yx: f32,
+    carrier_yy: f32,
+    carrier_y: f32,
+    carrier_on: f32,
+    carrier_padding: f32,
 };
 
 // CC3 3.2: ONE read-only storage buffer carries the whole ordered managed
@@ -167,6 +177,14 @@ fn vertex_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
     }
     let translated = rotated + anchor + vec2<f32>(params.offset_x, -params.offset_y);
     output.position = vec4<f32>(translated, 0.0, 1.0);
+    if params.carrier_on != 0.0 {
+        output.position = vec4<f32>(
+            params.carrier_xx * translated.x + params.carrier_xy * translated.y + params.carrier_x,
+            params.carrier_yx * translated.x + params.carrier_yy * translated.y + params.carrier_y,
+            0.0,
+            1.0,
+        );
+    }
     output.uv = uvs[vertex_index];
     return output;
 }

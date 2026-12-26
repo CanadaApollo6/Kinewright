@@ -66,7 +66,7 @@ pub struct TrackMatte {
 }
 
 impl Clip {
-    fn matte_track(&self) -> Option<TrackId> {
+    pub(crate) fn matte_track(&self) -> Option<TrackId> {
         self.track_matte.map(|matte| matte.track)
     }
 }

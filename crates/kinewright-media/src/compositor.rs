@@ -47,7 +47,7 @@ const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 // pre-MO1 word keeps its offset. (The constant used to read 48 with only 46
 // words on either side — two trailing zero words from the CC4 reclaim era;
 // the `as_bytes` length assert below pins the constant to the layout now.)
-const UNIFORM_FLOATS: usize = 56;
+const UNIFORM_FLOATS: usize = 64;
 const UNIFORM_SIZE: u64 = UNIFORM_FLOATS as u64 * 4;
 const UNIFORM_BYTES: usize = UNIFORM_FLOATS * 4;
 /// `vec4<u32>` header of the CC3 grade buffer: active node count, curve
@@ -1273,6 +1273,8 @@ struct LayerResources {
 /// submitted, then recycled.
 #[derive(Default)]
 struct FrameResources {
+    /// Some of the frame's light can lie beyond the covered pixels.
+    has_glow: bool,
     upload_batch: Option<upload_ring::UploadLease>,
     layers: Vec<LayerResources>,
     /// MO2 R13: pooled accumulator snapshots A (and B), and MO3 composite
@@ -1291,6 +1293,12 @@ struct FrameResources {
     /// MO2 R28 (ME16): set when the readback wait ended without completion
     /// (a poll error, device loss); true once the submission completes.
     pending: Option<Arc<AtomicBool>>,
+}
+
+/// Linear colour and coverage. A glow can contribute colour at zero coverage.
+pub(crate) struct LayerImage {
+    pub image: LinearRgbaImage,
+    pub has_glow: bool,
 }
 
 /// One entry of a frame's schedule.
@@ -1335,6 +1343,25 @@ struct Raster {
     /// MO3: the validity slot of the layer showing this shot, which speaks
     /// for everything inside it. `None` for the frame: one slot per layer.
     shot_slot: Option<u64>,
+}
+
+impl Raster {
+    /// A frame of its own, not inside a shot.
+    const fn frame(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            shot_slot: None,
+        }
+    }
+}
+
+/// What a frame's layers are drawn onto.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ground {
+    Black,
+    /// Nothing, so the frame keeps its transparency.
+    Transparent,
 }
 
 /// MO3: what the layers below a draw have left.
@@ -1451,6 +1478,10 @@ pub(crate) struct LayerParams {
     pub(crate) coverage_edge: f32,
     pub(crate) coverage_axis: f32,
     pub(crate) coverage_on: f32,
+    /// [`Carrier::rows`](crate::carrier::Carrier), applied to the placed quad
+    /// when `carrier_on` is not 0.
+    pub(crate) carrier: [f32; 6],
+    pub(crate) carrier_on: f32,
 }
 
 impl Default for LayerParams {
@@ -1514,6 +1545,8 @@ impl Default for LayerParams {
             coverage_edge: 0.0,
             coverage_axis: 0.0,
             coverage_on: 0.0,
+            carrier: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            carrier_on: 0.0,
         }
     }
 }
@@ -2069,6 +2102,19 @@ impl Compositor {
         library: Option<&LutLibrary>,
         matte_debug: Option<MatteDebugSelection>,
     ) -> Result<(HeldTexture, FrameResources, wgpu::CommandEncoder), MediaError> {
+        self.composite_on(Ground::Black, width, height, layers, library, matte_debug)
+    }
+
+    /// [`Self::composite`] on a stated [`Ground`].
+    fn composite_on<F: CompositorInput>(
+        &self,
+        ground: Ground,
+        width: u32,
+        height: u32,
+        layers: &[CompositorLayer<'_, F>],
+        library: Option<&LutLibrary>,
+        matte_debug: Option<MatteDebugSelection>,
+    ) -> Result<(HeldTexture, FrameResources, wgpu::CommandEncoder), MediaError> {
         if width == 0 || height == 0 {
             return Err(MediaError::Backend(
                 "compositor output resolution must be non-zero".to_owned(),
@@ -2093,7 +2139,12 @@ impl Compositor {
         let output = self.gpu.charge_texture(output);
         self.sweep_retired();
         let mut frame = FrameResources::default();
-        let staged = self.stage_frame(width, height, layers, library, matte_debug, &mut frame);
+        // A transparent frame is drawn as a composite shot is.
+        let raster = Raster {
+            shot_slot: (ground == Ground::Transparent).then_some(0),
+            ..Raster::frame(width, height)
+        };
+        let staged = self.stage_frame(raster, layers, library, matte_debug, &mut frame);
         let (steps, shots) = match staged {
             Ok(staged) => staged,
             Err(error) => {
@@ -2128,7 +2179,11 @@ impl Compositor {
         } else {
             steps
         };
-        self.encode_raster(&mut encoder, &frame, &output, wgpu::Color::BLACK, steps);
+        let clear = match ground {
+            Ground::Black => wgpu::Color::BLACK,
+            Ground::Transparent => wgpu::Color::TRANSPARENT,
+        };
+        self.encode_raster(&mut encoder, &frame, &output, clear, steps);
         Ok((output, frame, encoder))
     }
 
@@ -2214,8 +2269,7 @@ impl Compositor {
     /// an all-`Normal` frame, drawn in order.
     fn stage_frame<F: CompositorInput>(
         &self,
-        width: u32,
-        height: u32,
+        raster: Raster,
         layers: &[CompositorLayer<'_, F>],
         library: Option<&LutLibrary>,
         matte_debug: Option<MatteDebugSelection>,
@@ -2249,12 +2303,9 @@ impl Compositor {
             buffers: &mut frame.buffers,
             scratch: Vec::new(),
         };
-        let raster = Raster {
-            width,
-            height,
-            shot_slot: None,
-        };
-        let (steps, _) = self.stage_layers(raster, layers, library, matte_debug, &mut staging)?;
+        let (steps, has_glow) =
+            self.stage_layers(raster, layers, library, matte_debug, &mut staging)?;
+        frame.has_glow = has_glow;
         let shots = staging.shots;
         frame.validity = validity;
         Ok((steps, shots))
@@ -2690,6 +2741,7 @@ impl Compositor {
             && params.scale_x == 1.0
             && params.scale_y == 1.0
             && params.rotation == 0.0
+            && params.carrier_on == 0.0
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3777,8 +3829,31 @@ impl Compositor {
         layers: &[CompositorLayer<'_, F>],
         library: Option<&LutLibrary>,
     ) -> Result<LinearRgbaImage, MediaError> {
+        self.render_linear(Ground::Black, resolution, layers, library)
+            .map(|frame| frame.image)
+    }
+
+    /// [`Self::render_working_with_luts`] on nothing instead of black.
+    /// Colour is multiplied by coverage, with any glow added on top.
+    pub(crate) fn render_transparent<F: CompositorInput>(
+        &self,
+        resolution: (u32, u32),
+        layers: &[CompositorLayer<'_, F>],
+        library: Option<&LutLibrary>,
+    ) -> Result<LayerImage, MediaError> {
+        self.render_linear(Ground::Transparent, resolution, layers, library)
+    }
+
+    fn render_linear<F: CompositorInput>(
+        &self,
+        ground: Ground,
+        resolution: (u32, u32),
+        layers: &[CompositorLayer<'_, F>],
+        library: Option<&LutLibrary>,
+    ) -> Result<LayerImage, MediaError> {
         let (width, height) = resolution;
-        let (output, mut frame, encoder) = self.composite(width, height, layers, library, None)?;
+        let (output, mut frame, encoder) =
+            self.composite_on(ground, width, height, layers, library, None)?;
         let mut values = Vec::with_capacity(
             usize::try_from(width)
                 .unwrap_or_default()
@@ -3790,10 +3865,13 @@ impl Compositor {
                 values.extend(linear);
                 Ok(())
             })
-            .map(|()| LinearRgbaImage {
-                width,
-                height,
-                pixels: values,
+            .map(|()| LayerImage {
+                image: LinearRgbaImage {
+                    width,
+                    height,
+                    pixels: values,
+                },
+                has_glow: frame.has_glow,
             });
         self.finish_frame(output, frame);
         readback
@@ -3869,6 +3947,15 @@ impl LayerParams {
             self.coverage_edge,
             self.coverage_axis,
             self.coverage_on,
+            self.carrier[0],
+            self.carrier[1],
+            self.carrier[2],
+            self.carrier[3],
+            self.carrier[4],
+            self.carrier[5],
+            self.carrier_on,
+            // A uniform block takes whole groups of four words.
+            0.0,
         ];
         // Compile-forced: the word list and the uniform size agree, so a
         // field added to one side cannot silently desync the other.
@@ -4808,8 +4895,14 @@ pub(crate) fn params_for_at(
     params.mask_feather = params.mask_feather.clamp(0.0, 1.0);
     // MO2 R20/R21: the entering offset is a screen fraction (y down), which
     // is two NDC units per raster; coverage keeps one side of the edge.
-    params.offset_x += 2.0 * transition.offset[0];
-    params.offset_y += 2.0 * transition.offset[1];
+    if let Some(carrier) = transition.carrier {
+        // The layer enters across the screen, however its parents turn it.
+        params.carrier = carrier.shifted(transition.offset).rows;
+        params.carrier_on = 1.0;
+    } else {
+        params.offset_x += 2.0 * transition.offset[0];
+        params.offset_y += 2.0 * transition.offset[1];
+    }
     if let Some(coverage) = transition.coverage {
         params.coverage_on = if coverage.below_edge { 1.0 } else { 2.0 };
         params.coverage_edge = coverage.edge;
@@ -6251,7 +6344,7 @@ mod tests {
             let layers = stack.map(layer);
             let mut staged = FrameResources::default();
             let (steps, _) = compositor
-                .stage_frame(4, 4, &layers, None, None, &mut staged)
+                .stage_frame(Raster::frame(4, 4), &layers, None, None, &mut staged)
                 .unwrap();
             assert_eq!(steps.capacity() > 0, scheduled, "{stack:?}: schedule");
             assert_eq!(staged.snapshots.capacity() > 0, scheduled);
@@ -6273,8 +6366,9 @@ mod tests {
             ..LayerParams::default()
         };
         let bytes = params.as_bytes();
-        assert_eq!((UNIFORM_BYTES, bytes.len()), (224, 224));
-        for (word, value) in bytes.as_chunks::<4>().0.iter().enumerate().skip(52) {
+        assert_eq!((UNIFORM_BYTES, bytes.len()), (256, 256));
+        let words = bytes.as_chunks::<4>().0.iter().enumerate();
+        for (word, value) in words.skip(52).take(4) {
             assert_eq!(
                 f32::from_le_bytes(*value).to_bits(),
                 f32::from(u16::try_from(word).unwrap()).to_bits()
@@ -6286,14 +6380,14 @@ mod tests {
         let fields: Vec<_> = lines
             .filter_map(|line| line.trim().strip_suffix(": f32,"))
             .collect();
-        assert_eq!(fields.len(), 56);
+        assert_eq!(fields.len(), 64);
         let tail = [
             "blend_mode",
             "coverage_edge",
             "coverage_axis",
             "coverage_on",
         ];
-        assert_eq!(fields[52..], tail);
+        assert_eq!(fields[52..56], tail);
     }
 
     #[test]

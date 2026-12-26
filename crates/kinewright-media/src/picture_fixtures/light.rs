@@ -519,16 +519,19 @@ fn dipping_an_adjustment_preserves_the_coverage_of_the_glow_below_it() {
                 .enumerate()
             {
                 let (x, y) = (i % 64, i / 64);
-                if (20..44).contains(&x) && (10..26).contains(&y) || original[0] < 0.21 {
+                let expected = if (20..44).contains(&x) && (10..26).contains(&y) {
+                    original[0] * (1.0 - mix) + white * mix
+                } else if original[0] >= 0.21 {
+                    halo += 1;
+                    0.2 + (original[0] - 0.2) * (1.0 - mix)
+                } else {
                     continue;
-                }
-                let expected = 0.2 + (original[0] - 0.2) * (1.0 - mix);
+                };
                 assert!(
                     (pixel[0] - expected).abs() < TOLERANCE,
                     "dip {mix} to {white} at {x},{y}: {} for {expected}",
                     pixel[0]
                 );
-                halo += 1;
             }
             assert!(halo > 10);
         }

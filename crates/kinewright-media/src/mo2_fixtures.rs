@@ -75,6 +75,7 @@ pub(crate) fn clip(
         audio_gain_curve: None,
         blend_mode,
         track_matte: None,
+        parent: None,
     }
 }
 

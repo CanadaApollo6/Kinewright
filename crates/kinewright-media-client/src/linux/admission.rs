@@ -51,6 +51,15 @@ impl Pending {
         debug_assert!(launched >= self.queued, "launched before it was queued");
         launched + INITIAL_DEADLINE
     }
+
+    /// Release the source, then answer. A caller that hears back may close the
+    /// store behind the source at once; if this thread still held it, the store
+    /// would outlive the caller and be cleaned up here, at some later time.
+    pub fn finish(self, result: Outcome) {
+        let Self { request, reply, .. } = self;
+        drop(request);
+        let _ = reply.send(result);
+    }
 }
 
 /// The launch outcome as the breaker sees it. Cancellation and lost source
@@ -295,7 +304,7 @@ impl Queue {
         if self.circuit.paused() {
             if let Some(left) = self.circuit.cooldown(now) {
                 refuse(
-                    &item,
+                    item,
                     Failure::Busy(Busy::Paused { retry_after: left }),
                     true,
                     status,
@@ -305,7 +314,7 @@ impl Queue {
             self.circuit.resume(now);
         }
         if self.pending.len() >= PENDING_PROBES {
-            refuse(&item, Failure::Busy(Busy::QueueFull), true, status);
+            refuse(item, Failure::Busy(Busy::QueueFull), true, status);
             return;
         }
         self.pending.push_back(item);
@@ -315,7 +324,7 @@ impl Queue {
     pub fn continue_with(&mut self, item: Pending, status: &Status, now: Instant) {
         if let Some(left) = self.circuit.cooldown(now) {
             refuse(
-                &item,
+                item,
                 Failure::Busy(Busy::Paused { retry_after: left }),
                 false,
                 status,
@@ -329,7 +338,7 @@ impl Queue {
         let left = self.circuit.cooldown(now).unwrap_or(COOLDOWN);
         for item in self.continued.drain(..) {
             refuse(
-                &item,
+                item,
                 Failure::Busy(Busy::Paused { retry_after: left }),
                 false,
                 status,
@@ -337,7 +346,7 @@ impl Queue {
         }
         for item in self.pending.drain(..) {
             refuse(
-                &item,
+                item,
                 Failure::Busy(Busy::Paused { retry_after: left }),
                 true,
                 status,
@@ -361,7 +370,7 @@ impl Queue {
                     } else {
                         Failure::Busy(Busy::QueueWait)
                     };
-                    refuse(&item, failure, fresh, status);
+                    refuse(item, failure, fresh, status);
                 } else {
                     index += 1;
                 }
@@ -385,18 +394,18 @@ impl Queue {
     }
     pub fn close(&mut self, status: &Status) {
         for item in self.continued.drain(..) {
-            refuse(&item, Failure::Sandbox(Error::Cancelled), false, status);
+            refuse(item, Failure::Sandbox(Error::Cancelled), false, status);
         }
         for item in self.pending.drain(..) {
-            refuse(&item, Failure::Sandbox(Error::Cancelled), true, status);
+            refuse(item, Failure::Sandbox(Error::Cancelled), true, status);
         }
     }
 }
-fn refuse(item: &Pending, failure: Failure, fresh: bool, status: &Status) {
+fn refuse(item: Pending, failure: Failure, fresh: bool, status: &Status) {
     if fresh {
         status.pending.fetch_sub(1, Ordering::AcqRel);
     }
-    let _ = item.reply.send(Err(failure));
+    item.finish(Err(failure));
 }
 
 #[cfg(test)]

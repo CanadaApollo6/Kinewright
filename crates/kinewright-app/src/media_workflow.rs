@@ -957,7 +957,7 @@ pub(crate) fn media_asset_requires_refresh(
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn format_bytes(bytes: u64) -> String {
+pub(crate) fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
     let mut value = bytes as f64;
     let mut unit = 0;
@@ -1256,16 +1256,29 @@ impl KinewrightApp {
                             .into();
                     return;
                 }
-                if let Err(error) =
-                    self.projects[project_index].send_manual_command(Command::DoIfRevision {
-                        expected: intent.expected_revision,
-                        operation: intent.operation,
+                let session = &mut self.projects[project_index];
+                let (expected, operation) = (intent.expected_revision, intent.operation);
+                let operations = crate::parent_ui::letting_go(
+                    session.view(),
+                    session.position,
+                    vec![operation.clone()],
+                );
+                let command = if operations.len() == 1 {
+                    Command::DoIfRevision {
+                        expected,
+                        operation,
                         // `IN1b` §4 rule 3: a foreign send, which does not
                         // correlate — the router's identity match leaves every
                         // outstanding apply alone when this one conflicts.
                         token: None,
-                    })
-                {
+                    }
+                } else {
+                    Command::DoBatchIfRevision {
+                        expected,
+                        operations,
+                    }
+                };
+                if let Err(error) = session.send_manual_command(command) {
                     // Appendix B row 84.
                     self.note_manual_send_error(
                         error,
@@ -2391,6 +2404,10 @@ impl KinewrightApp {
 }
 
 #[cfg(test)]
+#[path = "media_workflow_parent_tests.rs"]
+mod parent_tests;
+
+#[cfg(test)]
 mod tests {
     use std::{path::PathBuf, time::Duration};
 
@@ -3372,6 +3389,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 }],
             }],
             media_pool: vec![MediaAsset {

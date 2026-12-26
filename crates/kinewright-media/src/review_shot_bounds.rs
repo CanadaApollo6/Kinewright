@@ -6,8 +6,8 @@
 use std::collections::BTreeMap;
 
 use kinewright_core::{
-    AssetId, BlendMode, Clip, ClipId, Document, MediaKind, TimeCode, Title, TitlePixelBounds,
-    TrackKind, output_review::OverlayUnknown, title_layout,
+    AssetId, BlendMode, Clip, ClipId, Document, MediaKind, Parents, TimeCode, Title,
+    TitlePixelBounds, output_review::OverlayUnknown, title_layout,
 };
 
 use crate::compositor::{LayerParams, params_for};
@@ -28,6 +28,7 @@ pub(crate) struct ShotOverlayPlacer<'a> {
     document: &'a Document,
     raster: (u32, u32),
     main: BTreeMap<ClipId, &'a Clip>,
+    parents: Parents<'a>,
     /// The last layout of each title and the raster it was made for. A title
     /// keeps its layout for most of the frames it is on.
     layouts: BTreeMap<ClipId, Layout>,
@@ -38,15 +39,13 @@ type Layout = (Title, (u32, u32), Option<TitlePixelBounds>);
 
 impl<'a> ShotOverlayPlacer<'a> {
     pub(crate) fn new(document: &'a Document, raster: (u32, u32)) -> Self {
-        let main = (document.tracks.iter())
-            .filter(|track| track.kind == TrackKind::Video)
-            .flat_map(|track| &track.clips)
-            .map(|clip| (clip.id, clip))
-            .collect();
+        let timeline = document.timeline();
+        let main = (timeline.video_clips().map(|clip| (clip.id, clip))).collect();
         Self {
             document,
             raster,
             main,
+            parents: Parents::of(timeline, timeline.video_clips()),
             layouts: BTreeMap::new(),
         }
     }
@@ -129,7 +128,7 @@ impl<'a> ShotOverlayPlacer<'a> {
     ) -> Option<OverlayUnknown> {
         (above.iter())
             .filter_map(|layer| self.main.get(&layer.clip()))
-            .any(|clip| review_layer_disturbs_below_at(clip, at))
+            .any(|clip| review_layer_disturbs_below_at(&self.parents, clip, at))
             .then_some(OverlayUnknown::UpperLayerGeometry)
     }
 

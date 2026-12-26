@@ -1,9 +1,10 @@
 //! CPU-side projection of an authored overlay's bounds through the compositor.
+use crate::carrier::{Carrier, carried, uncarried};
 use crate::compositor::{LayerParams, params_for_at, pixel_coverage_edge};
-use crate::timeline::{title_alpha, transition_render_params};
+use crate::timeline::{placed_render_params, title_alpha};
 use kinewright_core::{
-    Clip, ClipContent, Document, Effect, EffectUniform as U, MediaError, PictureEffect, TimeCode,
-    TitlePixelBounds, TransitionShading, effect_descriptor, is_picture_effect,
+    Clip, ClipContent, Document, Effect, EffectUniform as U, MediaError, Parents, PictureEffect,
+    TimeCode, TitlePixelBounds, TransitionShading, effect_descriptor, is_picture_effect,
     transition_descriptor,
 };
 
@@ -18,6 +19,7 @@ pub enum OverlayGeometry {
 /// point and the returned layer point use normalised top-left coordinates.
 /// A zero raster or a non-invertible scale has no mapping.
 pub fn layer_coordinates_at(
+    document: &Document,
     clip: &Clip,
     at: TimeCode,
     raster: (u32, u32),
@@ -25,7 +27,7 @@ pub fn layer_coordinates_at(
     let local = at.checked_sub(clip.timeline_start)?;
     let params = params_for_at(
         &clip.effects,
-        transition_render_params(clip, at),
+        placed_render_params(&Parents::of(document.timeline(), [clip]), clip, at),
         Some(local),
     );
     let [width, height] = [raster.0, raster.1].map(f64::from);
@@ -39,7 +41,13 @@ pub fn layer_coordinates_at(
     let [ax, ay] = [params.anchor_x, params.anchor_y].map(f64::from);
     let [ox, oy] = [params.offset_x, params.offset_y].map(|v| f64::from(v) * 0.5);
     let (sin, cos) = f64::from(params.rotation).sin_cos();
-    Some(move |[x, y]: [f64; 2]| {
+    let carrier = (params.carrier_on != 0.0).then_some(params.carrier);
+    if let Some(carrier) = carrier {
+        uncarried(carrier, [0.0; 2])?;
+    }
+    Some(move |point: [f64; 2]| {
+        let own = |carrier| uncarried(carrier, clip_space(point)).map(from_clip_space);
+        let [x, y] = carrier.and_then(own).unwrap_or(point);
         let dx = (x - ax - ox) * width;
         let dy = (y - ay - oy) * height;
         [
@@ -49,40 +57,44 @@ pub fn layer_coordinates_at(
     })
 }
 
+/// From shares of the frame, top-left first, to what a carrier works in.
+fn clip_space([x, y]: [f64; 2]) -> [f64; 2] {
+    [2.0 * x - 1.0, 1.0 - 2.0 * y]
+}
+
+fn from_clip_space([x, y]: [f64; 2]) -> [f64; 2] {
+    [f64::midpoint(x, 1.0), (1.0 - y) / 2.0]
+}
+
 /// Project the title layout or the still's full quad at an active project frame.
-/// Pixel-dependent or unsupported geometry is marked unresolved.
+/// Pixel-dependent or unsupported geometry is marked unresolved. `parents` are
+/// those of the timeline the clip is on.
 ///
 /// # Errors
 /// Returns an error if the clip's project duration cannot be represented.
 pub fn review_overlay_geometry(
-    document: &Document,
+    parents: &Parents<'_>,
     clip: &Clip,
     at: TimeCode,
     bounds: TitlePixelBounds,
     raster: (u32, u32),
 ) -> Result<OverlayGeometry, MediaError> {
-    overlay_geometry(document, clip, at, bounds, raster, Extent::Review)
+    overlay_geometry(parents, clip, at, bounds, raster, Extent::Review)
 }
 
-/// Project the title's text box onto the document's pixel grid. Adjacent
+/// Project the title's text box onto the pixel grid of its timeline. Adjacent
 /// boxes share an edge even when the compositor filters the pixels there.
 ///
 /// # Errors
 /// Returns an error if the clip's project duration cannot be represented.
 pub fn project_text_box(
-    document: &Document,
+    parents: &Parents<'_>,
     clip: &Clip,
     at: TimeCode,
     bounds: TitlePixelBounds,
 ) -> Result<OverlayGeometry, MediaError> {
-    overlay_geometry(
-        document,
-        clip,
-        at,
-        bounds,
-        document.resolution,
-        Extent::Layout,
-    )
+    let raster = parents.timeline().resolution;
+    overlay_geometry(parents, clip, at, bounds, raster, Extent::Layout)
 }
 
 #[derive(Clone, Copy)]
@@ -92,16 +104,16 @@ pub(crate) enum Extent {
 }
 
 fn overlay_geometry(
-    document: &Document,
+    parents: &Parents<'_>,
     clip: &Clip,
     at: TimeCode,
     bounds: TitlePixelBounds,
     raster: (u32, u32),
     extent: Extent,
 ) -> Result<OverlayGeometry, MediaError> {
-    let mut transition = transition_render_params(clip, at);
+    let mut transition = placed_render_params(parents, clip, at);
     if let ClipContent::Title(title) = &clip.content {
-        transition.alpha *= title_alpha(document, clip, title, at)?;
+        transition.alpha *= title_alpha(parents.timeline(), clip, title, at)?;
     }
     let local = TimeCode(at.0 - clip.timeline_start.0);
     if clip.effects.iter().any(|effect| {
@@ -112,7 +124,7 @@ fn overlay_geometry(
     let params = params_for_at(&clip.effects, transition, Some(local));
     let spread = match extent {
         Extent::Review => {
-            let shape = shown_size(document, clip).unwrap_or(raster);
+            let shape = shown_size(parents.timeline().project, clip).unwrap_or(raster);
             Spread::of(&clip.effects, Some(local), (raster, shape), &params)
         }
         // The words stay where they are, whatever is around them.
@@ -163,6 +175,16 @@ impl Spread {
             f64::from(params.scale_y.abs()),
         ];
         let (sin, cos) = f64::from(params.rotation).sin_cos();
+        // Map the layer's axes into output pixels. Carrier rows are in
+        // clip space, where y points up and both axes span two units.
+        let axes = [[cos, -sin], [sin, cos]];
+        let axes = if params.carrier_on == 0.0 {
+            axes
+        } else {
+            let [xx, xy, _, yx, yy, _] = params.carrier.map(f64::from);
+            [[xx, -xy * ratio(raster)], [-yx / ratio(raster), yy]]
+                .map(|[x, y]| [x * cos + y * sin, y * cos - x * sin])
+        };
         let (mut blur, mut halo) = ([0.0_f64; 2], Self::default());
         for effect in effects {
             match PictureEffect::of(effect, at) {
@@ -170,8 +192,9 @@ impl Spread {
                     // The blur is as large as the layer makes it, and turns
                     // with it.
                     let [across, down] = [0, 1].map(|axis| it.deviation[axis] * scale[axis]);
-                    blur[0] += reach((across * cos).hypot(down * sin));
-                    blur[1] += reach((across * sin).hypot(down * cos));
+                    for (extent, [x, y]) in blur.iter_mut().zip(axes) {
+                        *extent += reach((across * x).hypot(down * y));
+                    }
                 }
                 Some(PictureEffect::Glow(glow)) => halo.include(reach(glow.deviation), [0.0; 2]),
                 Some(PictureEffect::Shadow(shadow)) => halo.include(
@@ -198,27 +221,32 @@ impl Spread {
 }
 
 /// Whether a layer can reshape the already-composited picture during its range.
+/// An adjustment does so when it follows a clip as well: what is below goes
+/// along with it.
 #[must_use]
 pub fn review_layer_can_reshape_below(clip: &Clip) -> bool {
     reshaping_transition_frames(clip).is_some()
         || (matches!(clip.content, ClipContent::Adjustment)
-            && clip.effects.iter().any(|effect| {
-                (effect.enabled || effect.enabled_curve.is_some())
-                    && effect_parameters_reshape(effect, None, true)
-            }))
+            && (clip.parent.is_some()
+                || clip.effects.iter().any(|effect| {
+                    (effect.enabled || effect.enabled_curve.is_some())
+                        && effect_parameters_reshape(effect, None, true)
+                })))
 }
 
-/// Whether this layer can reshape the backdrop at one project frame.
+/// Whether this layer can reshape the backdrop at one project frame. `parents`
+/// are those of the timeline the layer is on.
 #[must_use]
-pub fn review_layer_reshapes_below_at(clip: &Clip, at: TimeCode) -> bool {
+pub fn review_layer_reshapes_below_at(parents: &Parents<'_>, clip: &Clip, at: TimeCode) -> bool {
     let local = TimeCode(at.0 - clip.timeline_start.0);
     clip.is_enabled_at(local)
         && (reshaping_transition_frames(clip).is_some_and(|end| (0..end).contains(&local.0))
             || (matches!(clip.content, ClipContent::Adjustment)
-                && clip.effects.iter().any(|effect| {
-                    effect.is_enabled_at(local)
-                        && effect_parameters_reshape(effect, Some(local), true)
-                })))
+                && (Carrier::of(parents, clip, at).is_some()
+                    || clip.effects.iter().any(|effect| {
+                        effect.is_enabled_at(local)
+                            && effect_parameters_reshape(effect, Some(local), true)
+                    }))))
 }
 
 /// Whether a layer can change how the picture below it looks around a graphic,
@@ -238,7 +266,7 @@ pub fn review_layer_can_disturb_below(clip: &Clip) -> bool {
 /// One that only reaches a part of the frame has a crop, a mask or a transform,
 /// which count as reshaping.
 #[must_use]
-pub fn review_layer_disturbs_below_at(clip: &Clip, at: TimeCode) -> bool {
+pub fn review_layer_disturbs_below_at(parents: &Parents<'_>, clip: &Clip, at: TimeCode) -> bool {
     let local = TimeCode(at.0 - clip.timeline_start.0);
     let spreads = || {
         matches!(clip.content, ClipContent::Adjustment)
@@ -248,13 +276,13 @@ pub fn review_layer_disturbs_below_at(clip: &Clip, at: TimeCode) -> bool {
                 .any(|effect| !matches!(effect, PictureEffect::Shadow(_)))
             && params_for_at(
                 &clip.effects,
-                transition_render_params(clip, at),
+                placed_render_params(parents, clip, at),
                 Some(local),
             )
             .opacity
                 > 0.0
     };
-    review_layer_reshapes_below_at(clip, at) || spreads()
+    review_layer_reshapes_below_at(parents, clip, at) || spreads()
 }
 
 fn reshaping_transition_frames(clip: &Clip) -> Option<i64> {
@@ -364,6 +392,13 @@ pub(crate) fn project(
             let dy = (f64::from(y) - anchor_y) * f64::from(params.scale_y);
             let x = anchor_x + dx * cos - dy * sin + offset_x;
             let y = anchor_y + dx * sin + dy * cos + offset_y;
+            let [x, y] = if params.carrier_on == 0.0 {
+                [x, y]
+            } else {
+                let point = carried(params.carrier, clip_space([x / width, y / height]));
+                let [x, y] = from_clip_space(point);
+                [x * width, y * height]
+            };
             left = left.min(x);
             right = right.max(x);
             top = top.min(y);
@@ -416,7 +451,8 @@ pub(crate) fn project(
         || params.scale_y != 1.0
         || params.rotation != 0.0
         || offset_x != 0.0
-        || offset_y != 0.0;
+        || offset_y != 0.0
+        || params.carrier_on != 0.0;
     let margin = f64::from(u8::from(transformed));
     #[allow(clippy::cast_possible_truncation)]
     let pixels = TitlePixelBounds {
@@ -492,6 +528,20 @@ mod tests {
                                 params.coverage_on = on;
                                 params.coverage_axis = axis;
                                 params.coverage_edge = edge;
+                                // Half of them follow a turned parent.
+                                if (rotation > 0.0) == (offset_x > 0.0) {
+                                    let (sin, cos) = 0.3_f32.sin_cos();
+                                    let shape = params.frame_aspect;
+                                    params.carrier = [
+                                        0.9 * cos,
+                                        0.9 * sin * shape,
+                                        0.05,
+                                        -0.9 * sin / shape,
+                                        0.9 * cos,
+                                        -0.04,
+                                    ];
+                                    params.carrier_on = 1.0;
+                                }
                                 let actual =
                                     rasterized_bounds(raster, &params).expect("visible test quad");
                                 let OverlayGeometry::Visible(expected) = project(
@@ -513,8 +563,11 @@ mod tests {
                                     expected.right - actual.right,
                                     expected.bottom - actual.bottom,
                                 ];
+                                // A wipe can cut a corner off a leaning quad,
+                                // and the bounds do not follow it.
+                                let cut = params.carrier_on != 0.0 && on != 0.0;
                                 assert!(
-                                    excess.into_iter().all(|edge| edge <= 2),
+                                    cut || excess.into_iter().all(|edge| edge <= 2),
                                     "{params:?} {actual:?} vs {expected:?}"
                                 );
                             }
@@ -523,6 +576,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Tracking a layer asks where a point of the picture is on it.
+    #[test]
+    fn carried_blur_bounds_follow_the_parents_turn_and_scale() {
+        use crate::mo2_fixtures::effect;
+        let effects = [effect(
+            1,
+            "gaussian_blur",
+            &[("radius_basis_points", 1_000), ("vertical_percent", 0)],
+        )];
+        let size = (200, 100);
+        let spread = |params| Spread::of(&effects, None, (size, size), &params);
+        let plain = spread(LayerParams::default());
+        // A quarter turn clockwise after doubling the horizontal scale.
+        let mut params = LayerParams::default();
+        params.carrier = [0.0, 0.5, 0.0, -4.0, 0.0, 0.0];
+        params.carrier_on = 1.0;
+        let moved = spread(params);
+        assert!(moved.left <= plain.top && moved.right <= plain.bottom);
+        assert!(moved.top > 1.8 * plain.left && moved.bottom > 1.8 * plain.right);
+    }
+
+    #[test]
+    fn a_point_on_a_carried_layer_is_found_through_its_parent() {
+        use crate::mo2_fixtures::{BLUE, GREY, document, effect, solid};
+        let turn = effect(1, "transform", &[("rotation_centidegrees", 9_000)]);
+        let half = effect(1, "transform", &[("scale_percent", 50)]);
+        let normal = kinewright_core::BlendMode::Normal;
+        let mut child = solid(2, BLUE, normal, vec![half]);
+        child.parent = Some(Box::new(kinewright_core::ParentLink {
+            clip: Some(kinewright_core::ClipId(1)),
+            ..kinewright_core::ParentLink::default()
+        }));
+        let document = document(vec![solid(1, GREY, normal, vec![turn]), child.clone()]);
+        let raster = document.resolution;
+        let on_layer = layer_coordinates_at(&document, &child, TimeCode(0), raster).unwrap();
+        // A quarter turn clockwise puts the layer's right edge at the bottom.
+        let down = f64::from(raster.0) / 4.0 / f64::from(raster.1);
+        let [x, y] = on_layer([0.5, 0.5 + down]);
+        assert!((x - 1.0).abs() < 1e-5 && (y - 0.5).abs() < 1e-5, "{x} {y}");
     }
 
     #[test]
@@ -562,10 +656,14 @@ mod tests {
             enabled_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         };
         assert!(review_layer_can_reshape_below(&clip));
-        assert!(review_layer_reshapes_below_at(&clip, TimeCode(10)));
-        assert!(review_layer_reshapes_below_at(&clip, TimeCode(29)));
-        assert!(!review_layer_reshapes_below_at(&clip, TimeCode(30)));
+        let document = Document::default();
+        let parents = Parents::of(document.timeline(), []);
+        let reshapes = |at| review_layer_reshapes_below_at(&parents, &clip, TimeCode(at));
+        assert!(reshapes(10));
+        assert!(reshapes(29));
+        assert!(!reshapes(30));
     }
 }

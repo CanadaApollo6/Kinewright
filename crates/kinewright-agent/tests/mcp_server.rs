@@ -2186,6 +2186,7 @@ fn edit_plan_document() -> Document {
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
             }],
         }],
         media_pool: vec![asset],
@@ -2733,7 +2734,7 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
     let operations = kinewright_agent::operation_tools().unwrap();
     assert_eq!(
         registry.len(),
-        178,
+        180,
         "AU1 adds set_track_mix and get_audio_levels; AU2 Part A adds no tool; \
          AU2 Part B adds set_audio_master, set_pan_law and get_audio_spectrum; \
          AU3 Part A adds get_audio_qc; AU3 Part B adds none; \
@@ -2752,11 +2753,11 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
          MO3 generates seven composite shot operations and adds get_composite_shot, followed by get_review_range, track_graphic and motion_track; \
          MO6 adds set_title_reveal_curve, plan_graphic_copy, set_template_fields, list_graphics and plan_graphic; \
          angle switching adds plan_angle_cuts; \
-         MO5 adds set_clip_track_matte; pasting adds plan_paste_clips; the project format adds set_project_format; JA-4 adds get_script_takes"
+         MO5 adds set_clip_track_matte; pasting adds plan_paste_clips; the project format adds set_project_format; JA-4 adds get_script_takes; layer parenting adds set_clip_parent; exporting with transparency adds queue_transparent_export"
     );
     assert_eq!(
         operations.len(),
-        75,
+        76,
         "AU2 Part B generates two more mutators; neither part of AU3 generates one; \
          AU4 Part A generates two more; AU4 Part B generates none; \
          AU5 Part A generates none, because it adds no Operation variant; \
@@ -2767,7 +2768,7 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
          MO1 A4c adds CopyClipAttributes; \
          MO2 Part A adds SetClipBlendMode, AddAdjustmentClip, AddSolidClip and SetSolidColor; \
          MO3 adds the seven composite shot operations; MO6 adds SetTitleRevealCurve and SetTemplateFields; \
-         MO5 adds SetClipTrackMatte; the project format adds SetProjectFormat"
+         MO5 adds SetClipTrackMatte; the project format adds SetProjectFormat; layer parenting adds SetClipParent"
     );
     for name in [
         "set_track_mix",
@@ -2790,7 +2791,7 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
     }
     assert_eq!(
         registry.len() - operations.len(),
-        103,
+        104,
         "AU1 adds get_audio_levels; AU2 Part B adds get_audio_spectrum; \
          AU3 Part A adds get_audio_qc; AU3 Part B adds no inspector; \
          AU4 Part A adds no inspector; AU4 Part B adds the two planners; \
@@ -2884,7 +2885,7 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
             registry_metrics.input_schema_bytes,
             registry_metrics.description_bytes
         ),
-        (178, 525_073, 346_904, 148_970),
+        (180, 533_008, 352_625, 150_848),
         "registry={registry_metrics:?}"
     );
 
@@ -3037,6 +3038,7 @@ async fn au1_get_audio_levels_measures_the_real_mix() {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         }],
     });
     let duration = document.duration.0;
@@ -7763,6 +7765,7 @@ async fn au4_plan_audio_ducking_converges_through_the_real_engine() {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         }],
     });
     let core = Core::for_test(document).unwrap();
@@ -8101,6 +8104,7 @@ fn au5_audio_document(asset: MediaAsset) -> Document {
                 audio_gain_curve: None,
                 blend_mode: kinewright_core::BlendMode::Normal,
                 track_matte: None,
+                parent: None,
             }],
         }],
         media_pool: vec![asset],
@@ -8595,6 +8599,7 @@ async fn au5_capture_room_tone_and_fill_a_gap_through_the_real_store() {
         audio_gain_curve: None,
         blend_mode: kinewright_core::BlendMode::Normal,
         track_matte: None,
+        parent: None,
     };
     let document = Document {
         tracks: vec![Track {
@@ -8831,24 +8836,9 @@ async fn au5_plan_room_tone_fill_commits_a_covering_tile_at_25_fps() {
     let asset = media.probe(generated.path()).unwrap();
     assert_eq!(asset.fps, Rational::new(30, 1).unwrap());
     let clip = |id: u64, at: i64| Clip {
-        enabled: true,
-        enabled_curve: None,
-        id: ClipId(id),
         asset: asset.id,
-        source_range: TimeCode::ZERO..TimeCode(30),
-        content: kinewright_core::ClipContent::Media,
         timeline_start: TimeCode(at),
-        effects: Vec::new(),
-        transition_in: None,
-        link: None,
-        picture_only: false,
-        audio_gain_tenth_db: 0,
-        audio_fade_in_frames: TimeCode::ZERO,
-        audio_fade_out_frames: TimeCode::ZERO,
-        speed_percent: 100,
-        audio_gain_curve: None,
-        blend_mode: kinewright_core::BlendMode::Normal,
-        track_matte: None,
+        ..mo2_solo_clip(id, kinewright_core::ClipContent::Media, 30)
     };
     let document = Document {
         fps: Rational::new(25, 1).unwrap(),
@@ -9003,6 +8993,7 @@ async fn au5_plan_room_tone_fill_commits_a_covering_tile_at_29_97_fps() {
         audio_gain_curve: None,
         blend_mode: kinewright_core::BlendMode::Normal,
         track_matte: None,
+        parent: None,
     };
     let document = Document {
         fps: project_fps,
@@ -9145,6 +9136,7 @@ async fn au5_plan_room_tone_fill_tiles_a_1200_frame_asset_at_29_97_fps() {
         audio_gain_curve: None,
         blend_mode: kinewright_core::BlendMode::Normal,
         track_matte: None,
+        parent: None,
     };
     let document = Document {
         fps: project_fps,
@@ -9271,6 +9263,7 @@ fn au6_agent_scene(
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 })
                 .collect(),
         })
@@ -10820,18 +10813,18 @@ async fn mo2_the_served_quad_does_not_move_for_the_twenty_third_measurement() {
     let operations = kinewright_agent::operation_tools().unwrap();
     assert_eq!(
         registry.len(),
-        178,
+        180,
         "IN1 adds two capabilities, IN2 Part A adds propose_fix, MO1 A4a/b/c add six mutators, MO1 Part C adds plan_motion, MO2 Part A adds four mutators, MO2 Part B adds preview_solo; IX1 adds two inspectors; \
          MO3 generates seven composite shot operations and adds get_composite_shot, followed by get_review_range, track_graphic and motion_track; \
          MO6 adds set_title_reveal_curve, plan_graphic_copy, set_template_fields, list_graphics and plan_graphic; \
-         angle switching adds plan_angle_cuts; MO5 adds set_clip_track_matte; pasting adds plan_paste_clips; the project format adds set_project_format; JA-4 adds get_script_takes"
+         angle switching adds plan_angle_cuts; MO5 adds set_clip_track_matte; pasting adds plan_paste_clips; the project format adds set_project_format; JA-4 adds get_script_takes; layer parenting adds set_clip_parent; exporting with transparency adds queue_transparent_export"
     );
     assert_eq!(
         operations.len(),
-        75,
-        "MO2 Part A adds four Operation variants, MO3 seven, MO6 two, MO5 one and the project format one"
+        76,
+        "MO2 Part A adds four Operation variants, MO3 seven, MO6 two, MO5 one, the project format one and layer parenting one"
     );
-    assert_eq!(registry.len() - operations.len(), 103);
+    assert_eq!(registry.len() - operations.len(), 104);
     // MO2 R25/R30 (review 1 S1): the registry byte trio beside the counts.
     let registry_metrics = kinewright_agent::capability_tool_metrics().unwrap();
     assert_eq!(
@@ -10841,7 +10834,7 @@ async fn mo2_the_served_quad_does_not_move_for_the_twenty_third_measurement() {
             registry_metrics.input_schema_bytes,
             registry_metrics.description_bytes
         ),
-        (178, 525_073, 346_904, 148_970),
+        (180, 533_008, 352_625, 150_848),
         "registry={registry_metrics:?}"
     );
     let state = registry
@@ -11049,6 +11042,7 @@ fn mo2_solo_clip(id: u64, content: kinewright_core::ClipContent, span: i64) -> C
         audio_gain_curve: None,
         blend_mode: kinewright_core::BlendMode::Normal,
         track_matte: None,
+        parent: None,
     }
 }
 
@@ -13704,8 +13698,13 @@ mod script_takes;
 #[path = "mcp_server/track_mattes.rs"]
 mod track_mattes;
 
+#[path = "mcp_server/layer_parenting.rs"]
+mod layer_parenting;
 #[path = "mcp_server/picture_effects.rs"]
 mod picture_effects;
 
 #[path = "mcp_server/project_format.rs"]
 mod project_format;
+
+#[path = "mcp_server/transparent_export.rs"]
+mod transparent_export;

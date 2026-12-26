@@ -333,6 +333,7 @@ fn te14_fix2_media_wait(cold: bool, action: u8) {
         atomic::{AtomicBool, Ordering},
     };
     use std::time::{Duration, Instant};
+    const HANG: Duration = Duration::from_secs(45);
     let (f, run, child, core, mcp, _) = te14_media_fixture();
     f.host.runtime.stop();
     let owner = f.host.owner.upgrade().unwrap();
@@ -343,7 +344,8 @@ fn te14_fix2_media_wait(cold: bool, action: u8) {
         host.hooks.context_media_wait = Some(if action == 0 {
             Duration::from_millis(250)
         } else {
-            Duration::from_secs(30)
+            // Past the hang limit below: only Stop or Pause can end this read.
+            Duration::from_mins(10)
         });
         host.hooks.context_media_prepare_delay = Some(Duration::from_millis(80));
         let endpoint = host.hooks.runs[&run].tasks[&child].endpoint();
@@ -396,19 +398,24 @@ fn te14_fix2_media_wait(cold: bool, action: u8) {
                 0,
             ))
         });
-        let until = Instant::now() + Duration::from_secs(2);
+        // The decode stays held until every call has ended, so a call that waits
+        // for it cannot pass. The limit only ends a real hang.
+        let until = Instant::now() + HANG;
         while (!read.is_finished() || !control.is_finished()) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(5));
         }
         let timely = read.is_finished() && control.is_finished();
         let busy = scope.spawn(|| {
             if action == 0 {
+                // A second read is refused at once. One that waited out its own
+                // limit instead would outlast the hang limit.
+                owner.lock().unwrap().hooks.context_media_wait = Some(Duration::from_mins(10));
                 Some(mcp.wire("read_task_evidence", request.clone()))
             } else {
                 None
             }
         });
-        let until = Instant::now() + Duration::from_secs(2);
+        let until = Instant::now() + HANG;
         while !busy.is_finished() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -423,11 +430,15 @@ fn te14_fix2_media_wait(cold: bool, action: u8) {
         let during = f.projection(&run).tasks[1].progress.decisions.len();
         (timely, first, busy, during)
     });
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + HANG;
     while endpoint.media_read_pending_for_fixture() && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(timely, "TE14_FIX2_MEDIA_WAIT_ENDS");
+    assert!(
+        !endpoint.media_read_pending_for_fixture(),
+        "TE14_FIX2_MEDIA_READ_SETTLES"
+    );
     assert_eq!(during, before, "TE14_FIX2_MEDIA_REFUSAL_FREE");
     assert_eq!(first.is_error, Some(true));
     let words = serde_json::to_string(&first).unwrap();

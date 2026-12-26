@@ -59,6 +59,22 @@ impl Canvas {
         };
         let (across, right) = fit(self.picture.0, self.margin.0, self.size.0);
         let (down, below) = fit(self.picture.1, self.margin.1, self.size.1);
+        if params.carrier_on != 0.0 {
+            // The parent acts last. Fit the result of the parent transform
+            // into this canvas, leaving the child's own aspect unchanged.
+            let [xx, xy, x, yx, yy, y] = params.carrier.map(f64::from);
+            return LayerParams {
+                carrier: single([
+                    across * xx,
+                    across * xy,
+                    across * x + right,
+                    down * yx,
+                    down * yy,
+                    down * y - below,
+                ]),
+                ..params
+            };
+        }
         let anchor = params.anchor();
         // An anchor and an offset only move the draw together.
         let moved = |anchor: f64, offset: f32, scale: f64, by: f64| {
@@ -163,6 +179,7 @@ impl LayerParams {
             && self.rotation == 0.0
             && self.offset_x == 0.0
             && self.offset_y == 0.0
+            && self.carrier_on == 0.0
     }
 
     /// The stage that makes the layer's own picture. One whose edges fade is
@@ -177,6 +194,7 @@ impl LayerParams {
             scale_x: 1.0,
             scale_y: 1.0,
             rotation: 0.0,
+            carrier_on: 0.0,
             mask_shape: 0.0,
             coverage_on: 0.0,
             ..*self
@@ -221,6 +239,8 @@ impl LayerParams {
             mask_height: self.mask_height,
             mask_feather: self.mask_feather,
             mask_invert: self.mask_invert,
+            carrier: self.carrier,
+            carrier_on: self.carrier_on,
             scale: self.scale,
             offset_x: self.offset_x,
             offset_y: self.offset_y,
@@ -256,6 +276,12 @@ impl LayerParams {
             let y = (corner[1] - anchor[1]) * f64::from(self.scale_y) * aspect;
             let x_there = x * cos - y * sin + anchor[0] + f64::from(self.offset_x);
             let y_there = (x * sin + y * cos) / aspect + anchor[1] + f64::from(self.offset_y);
+            let (x_there, y_there) = if self.carrier_on == 0.0 {
+                (x_there, y_there)
+            } else {
+                let [x, up] = crate::carrier::carried(self.carrier, [x_there, -y_there]);
+                (x, -up)
+            };
             for (side, there) in past.iter_mut().zip([-x_there, x_there, -y_there, y_there]) {
                 *side = side.max(there - 1.0);
             }

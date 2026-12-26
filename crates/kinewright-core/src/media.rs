@@ -3103,6 +3103,25 @@ pub trait Export: Send + Sync {
         self.export_document(document, out, settings, progress)
             .map(|()| ExportReport::default())
     }
+
+    /// Write one clip as numbered PNG files with transparency into `folder`,
+    /// which appears only once every file is written and checked.
+    ///
+    /// # Errors
+    ///
+    /// Returns a media error when the folder has anything in it, or the export
+    /// fails or is cancelled.
+    fn export_transparent(
+        &self,
+        _clip: &crate::IsolatedClip,
+        _folder: &Path,
+        _cancellation: ExportCancellation,
+        _progress: ProgressSink,
+    ) -> Result<crate::TransparentExportReport, MediaError> {
+        Err(MediaError::Backend(
+            "this media backend cannot export with transparency".to_owned(),
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -3428,6 +3447,7 @@ mod tests {
             audio_gain_curve: None,
             blend_mode: crate::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         }
     }
 

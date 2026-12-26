@@ -322,4 +322,5 @@ fn a_tall_source_keeps_at_least_one_column_for_blur() {
     );
     let picture = drawn(&compositor, (32, 64), &[layer]);
     assert_eq!((picture.width, picture.height), (32, 64));
+    assert!(picture.pixels.iter().all(|value| value.is_finite()));
 }

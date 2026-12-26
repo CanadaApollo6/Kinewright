@@ -633,7 +633,7 @@ fn review_bounds_hold_all_that_a_graphic_draws() {
         let words = clip.content.title().expect("a title");
         let layout = kinewright_core::title_layout(words, (W, H)).expect("a layout");
         let geometry = crate::review_geometry::review_overlay_geometry(
-            &project,
+            &kinewright_core::Parents::of(project.timeline(), [&clip]),
             &clip,
             TimeCode(4),
             layout.visual_bounds,

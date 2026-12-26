@@ -1830,6 +1830,7 @@ pub(super) fn room_tone_fill_clip(
         audio_gain_curve: None,
         blend_mode: kinewright_core::BlendMode::Normal,
         track_matte: None,
+        parent: None,
     }
 }
 

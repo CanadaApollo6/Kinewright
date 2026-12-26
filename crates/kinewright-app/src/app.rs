@@ -3059,6 +3059,17 @@ impl KinewrightApp {
             ));
             return;
         }
+        let session = self.focused();
+        let mut planned =
+            crate::parent_ui::letting_go(session.view(), session.position, vec![operation]);
+        let Some(operation) = planned.pop() else {
+            return;
+        };
+        if !planned.is_empty() {
+            planned.push(operation);
+            self.send_planned_values(planned, false);
+            return;
+        }
         // The operation names the narrowest subject the refusal is about, but
         // a stopped actor is not that operation's problem — it is the whole
         // document's, and a second stopped send must not open a second
@@ -3702,6 +3713,19 @@ impl KinewrightApp {
         if self.refuse_ja1_manual_edit() {
             return;
         }
+        let session = self.focused();
+        let planned = crate::parent_ui::letting_go(session.view(), session.position, operations);
+        self.send_planned_values(planned, matches_document);
+    }
+
+    /// Send edits that already let go of the layers of what they take away.
+    pub(crate) fn send_planned_operations(&mut self, operations: Vec<Operation>) {
+        if !self.refuse_ja1_manual_edit() {
+            self.send_planned_values(operations, false);
+        }
+    }
+
+    fn send_planned_values(&mut self, operations: Vec<Operation>, matches_document: bool) {
         let count = operations.len();
         if count == 0 {
             return;
@@ -4136,6 +4160,9 @@ impl KinewrightApp {
                     }
                     self.queue_media_status_checks_for_project(project_index);
                     if project_index == self.focused_project {
+                        let edited = !stepped_out
+                            && (last_op.is_some()
+                                || matches!(journal_command, Some(JournalCommand::DoBatch(_))));
                         if stepped_out {
                             // Said above, and it matters more than the edit.
                         } else if let Some(operation) = last_op {
@@ -4160,6 +4187,11 @@ impl KinewrightApp {
                                 }
                                 _ => {}
                             }
+                        }
+                        if edited
+                            && let Some(notice) = crate::parent_ui::notice(&previous_document, &doc)
+                        {
+                            self.status = notice;
                         }
                     }
                 }
@@ -4520,6 +4552,8 @@ impl KinewrightApp {
                 ui.close();
                 self.open_export_dialog();
             }
+            let clip = self.focused().selected_clip;
+            self.transparent_export_menu_item(ui, clip);
         });
     }
 
@@ -4742,6 +4776,7 @@ impl eframe::App for KinewrightApp {
         self.show_sound_cue_dialog(ui.ctx());
         self.show_template_dialogs(ui.ctx());
         self.show_project_settings(ui.ctx());
+        self.show_transparent_export(ui.ctx());
         self.show_solo_dialog(ui.ctx());
         self.show_sync_dialog(ui.ctx());
         self.finish_edit_loop_frame(ui.ctx());
@@ -5482,6 +5517,10 @@ pub(crate) fn operation_status(operation: &Operation) -> String {
         Operation::SetClipTrackMatte { clip, matte } => match matte {
             Some(matte) => format!("Shaped clip {clip} by track {}", matte.track),
             None => format!("Removed the track matte from clip {clip}"),
+        },
+        Operation::SetClipParent { clip, parent, .. } => match parent {
+            Some(parent) => format!("Clip {clip} follows clip {parent}"),
+            None => format!("Clip {clip} follows no other"),
         },
     }
 }
@@ -6913,6 +6952,7 @@ mod tests {
                     audio_gain_curve: None,
                     blend_mode: kinewright_core::BlendMode::Normal,
                     track_matte: None,
+                    parent: None,
                 }],
             }],
             fps: Rational::new(30, 1).unwrap(),
@@ -12500,21 +12540,16 @@ pub(crate) mod in1_tests {
             vec!["commit".to_owned()],
             Vec::new(),
         );
-        let branch_operations_before = app
-            .investigator_branch_applied_operation_count(0)
-            .expect("S11 has a live branch before its confirmation");
-        let mut s11_requests = Vec::new();
-        let request_deadline = Instant::now() + IN1_APP_DEADLINE;
-        while s11_requests.is_empty() && Instant::now() < request_deadline {
-            s11_requests = app.investigator_take_and_reject_confirmation_requests(0);
-            if s11_requests.is_empty() {
-                assert!(
-                    app.investigator_running_count() > 0,
-                    "S11 remains alive until its confirmation is observed"
-                );
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        }
+        // The session's own pump takes and refuses the request, so the test
+        // reads the broker's record of it and never the queue: whoever polls
+        // the queue first gets the request, and the other sees none.
+        let (broker, branch) = app
+            .investigator_broker_and_branch_core(0)
+            .expect("S11 has a live session");
+        let branch_operations = || branch.operations(false).expect("the branch answers").len();
+        let branch_operations_before = branch_operations();
+        in2_pump_until_finished(&mut app);
+        let s11_requests = broker.raised_requests();
         assert_eq!(
             s11_requests.len(),
             1,
@@ -12525,12 +12560,13 @@ pub(crate) mod in1_tests {
             Some(id),
             "the confirmation request carries S11's incident id"
         );
-        in2_pump_until_finished(&mut app);
-        let branch_operations_after = app
-            .investigator_branch_applied_operation_count(0)
-            .unwrap_or(branch_operations_before);
+        assert!(
+            !broker.is_pending(s11_requests[0].id),
+            "the session answered S11's confirmation request"
+        );
         assert_eq!(
-            branch_operations_after, branch_operations_before,
+            branch_operations(),
+            branch_operations_before,
             "the rejected S11 confirmation leaves branch operations unchanged"
         );
         let s11 = in2_incident(&app, id);

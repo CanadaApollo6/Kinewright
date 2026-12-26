@@ -373,3 +373,54 @@ fn a_blurred_layer_blends_as_one_picture() {
         );
     }
 }
+
+#[test]
+fn a_parent_places_a_blurred_layer_once_before_its_glow_and_shadow() {
+    let Some(compositor) = compositor() else {
+        return;
+    };
+    // At 192 by 108, rotate clockwise by a quarter turn after scaling
+    // horizontally to 75% and vertically to 125%. Then offset the centre.
+    let position = transform(&[
+        ("scale_x_percent", 75),
+        ("scale_y_percent", 125),
+        ("rotation_centidegrees", 9_000),
+        ("x_percent", 30),
+        ("y_percent", -10),
+    ]);
+    let parent = crate::carrier::Carrier {
+        rows: [
+            0.0,
+            1.25 * 108.0 / 192.0,
+            0.6,
+            -0.75 * 192.0 / 108.0,
+            0.0,
+            0.2,
+        ],
+    };
+    let carried = TransitionRenderParams {
+        carrier: Some(parent),
+        ..TransitionRenderParams::default()
+    };
+    let feather = || {
+        blur(&[
+            ("radius_basis_points", 600),
+            ("edge_token", 1),
+            ("vertical_percent", 30),
+        ])
+    };
+    let ground = || Layer::picture(&flat(SIZE, BELOW), vec![]);
+    let subject = frame(badge);
+    for (label, stack) in [
+        ("blur", vec![feather()]),
+        ("glow and shadow", halos()),
+        ("all three", [vec![feather()], halos()].concat()),
+    ] {
+        let child = Layer::picture(&subject, stack.clone()).moving(carried);
+        let mut own = Layer::picture(&subject, stack);
+        own.effects.push(position.clone());
+        let reference = drawn(&compositor, SIZE, &[ground(), own]);
+        let actual = drawn(&compositor, SIZE, &[ground(), child]);
+        close(&actual, &reference, label);
+    }
+}

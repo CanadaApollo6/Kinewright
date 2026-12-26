@@ -4087,6 +4087,7 @@ fn add_and_remove_track_are_validated_and_atomic() {
             audio_gain_curve: None,
             blend_mode: kinewright_core::BlendMode::Normal,
             track_matte: None,
+            parent: None,
         }],
     };
     assert_eq!(
@@ -4373,6 +4374,7 @@ fn unsorted_input_document_is_rejected() {
         audio_gain_curve: None,
         blend_mode: kinewright_core::BlendMode::Normal,
         track_matte: None,
+        parent: None,
     };
     let earlier = Clip {
         enabled: true,

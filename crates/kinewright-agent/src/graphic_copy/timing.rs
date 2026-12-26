@@ -4,7 +4,10 @@
 //! shot, and everything after it keeps its distance from the end. The work grows
 //! with the number of layers and keys, never with the number of frames.
 
-use std::{collections::BTreeMap, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 use kinewright_core::{
     AutomationCurve, Clip, ClipContent, ClipId, CompositeShot, Effect, KeyframeInterpolation,
@@ -248,10 +251,21 @@ pub(super) fn still_part(
         return Err("This shot has no frames.".to_owned());
     }
     let mut busy = Vec::new();
+    let followed: BTreeSet<_> = layers(shot).filter_map(Clip::parent_clip).collect();
     for clip in layers(shot) {
         let layer = Layer::new(clip)?;
         if layer.end() > duration {
             return Err(format!("Layer {} ends after the shot.", clip.id));
+        }
+        // A parent also carries its layers while it is not on the timeline.
+        let inside = |curve: &AutomationCurve| {
+            (curve.keyframes.iter()).all(|key| (0..layer.length).contains(&key.at.0))
+        };
+        if followed.contains(&clip.id) && !curves(clip).all(inside) {
+            return Err(format!(
+                "Layer {} moves the layers that follow it before it starts or after it ends. Keep {duration} frames.",
+                clip.id
+            ));
         }
         let mut moves = layer.moves();
         if longest_gap(&mut moves, duration).is_none() {

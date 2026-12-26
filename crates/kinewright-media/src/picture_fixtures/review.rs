@@ -75,7 +75,13 @@ fn a_stretched_card_stays_inside_its_bounds() {
             right: 384,
             bottom: 108,
         };
-        let geometry = review_overlay_geometry(&project, &own, TimeCode(4), whole, size);
+        let geometry = review_overlay_geometry(
+            &kinewright_core::Parents::of(project.timeline(), [&own]),
+            &own,
+            TimeCode(4),
+            whole,
+            size,
+        );
         let OverlayGeometry::Visible(bounds) = geometry.expect("a geometry") else {
             panic!("{label}: the card is in view");
         };

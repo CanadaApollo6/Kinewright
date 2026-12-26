@@ -2272,6 +2272,18 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
             schema_object::<super::angle_cuts::Request>(),
         )
         .with_annotations(read_only()),
+        Tool::new(
+            "queue_transparent_export",
+            "Queue one clip as numbered 16-bit PNG files that keep its transparency (sRGB, straight alpha), one file per project frame at the full frame size, without sound. Works for titles, solids, stills, footage and composite shots, also for a clip inside a shot. output_folder must be new or empty, and appears only when every file is written and checked. The clip keeps its effects, title reveal, fades and track matte. Its blend mode, adjustments above it and the picture a push would move are left out, and the job's notes name them. A clip that is the track matte of others is exported as its own picture. Adjustment clips are refused. Follow it with get_export_jobs, whose report counts files, empty frames and clipped_frames, where see-through pixels were brighter than a PNG can hold. Stop it with cancel_export.",
+            schema_object::<super::transparent_export::Request>(),
+        )
+        .with_annotations(
+            ToolAnnotations::new()
+                .read_only(false)
+                .destructive(false)
+                .idempotent(false)
+                .open_world(true),
+        ),
     ]
 }
 
