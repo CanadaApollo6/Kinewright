@@ -38,10 +38,9 @@ fn certified_files(inputs: &PlaybackInputs) -> Result<Source, MediaError> {
         digest.update(&id.0.to_le_bytes());
         digest.update(&serde_json::to_vec(&stamp).map_err(crate::decode::backend)?);
     }
+    // A renewed lease has a new ID. Keep leased and local jobs separate
+    // and check the current owner on each read.
     digest.update(&[u8::from(inputs.read_authority.is_some())]);
-    if let Some(authority) = &inputs.read_authority {
-        digest.update(authority.binding().as_bytes());
-    }
     Ok(Source::Certified(digest.finalize()))
 }
 

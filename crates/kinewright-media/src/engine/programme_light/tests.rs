@@ -270,6 +270,8 @@ fn admit(
         Arc::new(|| Ok(())),
     ))
     .unwrap();
+    let lease = MediaSourceOrigin::new_project().legacy_media().unwrap();
+    let binding = format!("lease-{}", lease.identity());
     Arc::new(
         PlaybackInputs::admit(
             Arc::clone(doc),
@@ -278,6 +280,8 @@ fn admit(
             Arc::new(()),
             ManifestFonts::bind([]),
         )
+        .unwrap()
+        .with_read_authority(ReadAuthority::new(lease, binding, Arc::new(|| Ok(()))))
         .unwrap(),
     )
 }
@@ -337,6 +341,7 @@ fn certified_hits_recheck_the_descriptor_stream_and_read_grants_without_opening_
             .as_ref(),
         Some(expected)
     );
+    check_renewal(&engine, &doc, &job, &path, &origin, expected);
     let mut other_job = job.clone();
     other_job.video_bitrate += 1;
     miss(&reopened, &doc, &other_job);
@@ -420,4 +425,47 @@ fn repeat_exports_refresh_one_entry_and_the_oldest_distinct_job_expires() {
             .unwrap();
         assert_eq!(oldest.is_some(), offset < 4);
     }
+}
+
+fn check_renewal(
+    engine: &Arc<FfmpegMediaEngine>,
+    doc: &Arc<Document>,
+    job: &ExportSettings,
+    path: &std::path::Path,
+    origin: &MediaSourceOrigin,
+    expected: &kinewright_core::ProgrammeLight,
+) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let inputs = admit(doc, path, 0, origin);
+    let lease = inputs.read_authority.as_ref().unwrap().local_grant();
+    let mut inputs = Arc::into_inner(inputs).unwrap();
+    let available = Arc::new(AtomicBool::new(true));
+    let live = Arc::clone(&available);
+    inputs = inputs
+        .with_read_authority(crate::owned_io::ReadAuthority::new(
+            lease,
+            "renewed".into(),
+            Arc::new(move || {
+                if live.load(Ordering::Relaxed) {
+                    Ok(())
+                } else {
+                    Err(kinewright_core::MediaError::MediaReadTemporarilyUnavailable)
+                }
+            }),
+        ))
+        .unwrap();
+    let renewed = engine.certified_media(Arc::new(inputs));
+    available.store(false, Ordering::Relaxed);
+    assert!(matches!(
+        renewed.programme_light_for_document(Arc::clone(doc), job),
+        Err(kinewright_core::MediaError::MediaReadTemporarilyUnavailable)
+    ));
+    available.store(true, Ordering::Relaxed);
+    assert_eq!(
+        renewed
+            .programme_light_for_document(Arc::clone(doc), job)
+            .unwrap()
+            .as_ref(),
+        Some(expected)
+    );
 }
