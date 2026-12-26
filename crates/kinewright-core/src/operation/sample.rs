@@ -67,7 +67,9 @@ pub(super) fn validate(
                 .checked_add(length)
                 .is_some_and(|end| end <= shape.length)
         };
-        if shape.length > audio.decoded_frames
+        // The envelope belongs to the original cut. A replacement recording
+        // can be shorter, but its active window must still fit the envelope.
+        if i64::try_from(shape.length).is_err()
             || !fits(shape.offset, project.end - project.start)
             || !fits(shape.fade_in, shape.fade_out)
             || shape.gain.windows(2).any(|keys| keys[0].at >= keys[1].at)
@@ -227,6 +229,29 @@ pub(super) fn edit(doc: &mut Document, id: ClipId, edit: &AudioEdit) -> Result<(
     let length = audio.source.end - audio.source.start;
     match *edit {
         AudioEdit::Convert { .. } => unreachable!(),
+        AudioEdit::ReplaceTake {
+            asset,
+            decoded_frames,
+        } => {
+            let take = doc.asset(asset).ok_or(OpError::MissingAsset(asset))?;
+            if take.kind != crate::MediaKind::Audio {
+                return Err(invalid(id, "choose an audio-only recording"));
+            }
+            if decoded_frames != length
+                || (asset == clip.asset && decoded_frames != audio.decoded_frames)
+            {
+                return Err(invalid(id, "the replacement must match the cut length"));
+            }
+            if audio.spectral_repair().is_some() {
+                return Err(invalid(
+                    id,
+                    "clear the spectral repair before replacing this recording",
+                ));
+            }
+            clip.asset = asset;
+            audio.source = 0..decoded_frames;
+            audio.decoded_frames = decoded_frames;
+        }
         AudioEdit::Move { track, at } => {
             target = track;
             audio.at = at;
