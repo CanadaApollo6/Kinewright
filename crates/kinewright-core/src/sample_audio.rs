@@ -54,7 +54,16 @@ pub struct SampleAudio {
     pub source: Range<u64>,
     pub decoded_frames: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub envelope: Option<Box<SampleEnvelope>>,
+    pub settings: Option<Box<SourceAudioSettings>>,
+}
+
+/// Clip-local processing for a recording. The first non-default setting
+/// allocates one box and clearing the last setting releases it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SourceAudioSettings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope: Option<SampleEnvelope>,
 }
 
 /// The original envelope survives a cut. Each piece reads its own part from
@@ -141,6 +150,19 @@ pub(crate) const fn invalid(clip: ClipId, reason: &'static str) -> OpError {
 }
 
 impl SampleAudio {
+    #[must_use]
+    pub fn envelope(&self) -> Option<&SampleEnvelope> {
+        self.settings.as_deref()?.envelope.as_ref()
+    }
+
+    pub(crate) fn edit_settings(&mut self, edit: impl FnOnce(&mut SourceAudioSettings)) {
+        let settings = self.settings.get_or_insert_with(Box::default);
+        edit(settings);
+        if **settings == SourceAudioSettings::default() {
+            self.settings = None;
+        }
+    }
+
     /// The half-open project range in stereo sample frames.
     ///
     /// # Errors

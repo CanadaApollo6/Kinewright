@@ -14,7 +14,7 @@ pub(super) struct SampleGain {
 
 impl SampleGain {
     pub(super) fn new(audio: &SampleAudio, rate: u32) -> Option<Self> {
-        let shape = audio.envelope.as_deref()?;
+        let shape = audio.envelope()?;
         Some(Self {
             origin: rescale_audio_sample(audio.at, rate),
             length: shape.length,

@@ -1159,7 +1159,7 @@ fn sample_edits_survive_owner_history_and_project_open() {
     let ClipContent::SampleAudio(audio) = &mut reopened.tracks[0].clips[1].content else {
         panic!()
     };
-    assert_eq!(audio.envelope.as_ref().unwrap().offset, 33);
+    assert_eq!(audio.envelope().unwrap().offset, 33);
     audio.decoded_frames = audio.source.end - 1;
     std::fs::write(&path, serialize_project_document(&reopened).unwrap()).unwrap();
     assert!(load_document(&path).is_err());

@@ -98,7 +98,7 @@ fn split_trim_slip_move_and_paste_keep_the_original_envelope_clock() {
     let right = doc.tracks[0].clips[1].sample_audio().unwrap();
     assert_eq!(right.project().unwrap(), 3206..3247);
     assert_eq!(right.source, 7967..8008);
-    assert_eq!(right.envelope.as_ref().unwrap().offset, 7);
+    assert_eq!(right.envelope().unwrap().offset, 7);
     let copied = CopiedClips::copy(&doc, &[ClipId(1), ClipId(2)].into()).unwrap();
     let plan = copied
         .paste(&doc, TimeCode(5), ThreePointMode::Overwrite)
@@ -110,7 +110,7 @@ fn split_trim_slip_move_and_paste_keep_the_original_envelope_clock() {
     let pasted = clips[3].sample_audio().unwrap();
     assert_eq!(pasted.at, 8008 + 3206 - 1601);
     assert_eq!(pasted.at - clips[2].sample_audio().unwrap().at, 4);
-    assert_eq!(pasted.envelope, clips[1].sample_audio().unwrap().envelope);
+    assert_eq!(pasted.settings, clips[1].sample_audio().unwrap().settings);
 }
 
 #[test]
@@ -349,4 +349,37 @@ fn frame_ripple_respects_sound_track_sync_lock_without_rounding() {
     .unwrap();
     ripple.apply(&mut doc).unwrap();
     assert_eq!(doc.tracks[0].clips, before.tracks[0].clips);
+}
+
+#[test]
+fn clearing_the_last_processing_setting_releases_the_box_and_wire_data() {
+    let mut doc = project();
+    add(0, 0..100).apply(&mut doc).unwrap();
+    let plain = serde_json::to_string(&doc).unwrap();
+    assert!(
+        doc.tracks[0].clips[0]
+            .sample_audio()
+            .unwrap()
+            .settings
+            .is_none()
+    );
+    shape().apply_with_history_oracle(&mut doc).unwrap();
+    assert!(
+        doc.tracks[0].clips[0]
+            .sample_audio()
+            .unwrap()
+            .envelope()
+            .is_some()
+    );
+    edit(
+        1,
+        AudioEdit::Shape {
+            fade_in: 0,
+            fade_out: 0,
+            gain: Vec::new(),
+        },
+    )
+    .apply_with_history_oracle(&mut doc)
+    .unwrap();
+    assert_eq!(serde_json::to_string(&doc).unwrap(), plain);
 }

@@ -12,7 +12,7 @@ use crate::{
     SyncGroupMember, TemplateField, TemplateFields, TimeCode, TimeRemap, TimeRemapFractions, Title,
     Track, TrackId, TrackKind, TrackMix, Transition,
 };
-use crate::{AudioEdit, MotionTiming, SampleAudio, SampleEnvelope};
+use crate::{AudioEdit, MotionTiming, SampleAudio, SampleEnvelope, SourceAudioSettings};
 use std::{collections::BTreeMap, mem::size_of, path::PathBuf};
 /// Source capacity and canonical wire replay capacity are both admitted.
 #[derive(Clone, Copy)]
@@ -599,8 +599,9 @@ fields!(SampleAudio {
     at,
     source,
     decoded_frames,
-    envelope
+    settings
 });
+fields!(SourceAudioSettings { envelope });
 fields!(SampleEnvelope {
     offset,
     length,

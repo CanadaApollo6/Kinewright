@@ -46,7 +46,7 @@ pub(super) fn validate(
             "the frame bounds disagree with the sample edit",
         ));
     }
-    if let Some(shape) = audio.envelope.as_deref() {
+    if let Some(shape) = audio.envelope() {
         let fits = |start: u64, length| {
             start
                 .checked_add(length)
@@ -107,7 +107,7 @@ pub(super) fn add(
             at,
             source,
             decoded_frames,
-            envelope: None,
+            settings: None,
         }),
         TimeCode::ZERO..TimeCode::ZERO,
         TimeCode::ZERO,
@@ -133,7 +133,7 @@ fn convert(doc: &Document, clip: &mut Clip, decoded_frames: u64) -> Result<(), O
         at: span.project_start,
         source: span.source_start..end,
         decoded_frames,
-        envelope: None,
+        settings: None,
     });
     Ok(())
 }
@@ -144,7 +144,11 @@ fn trim(audio: &mut SampleAudio, source: Range<u64>) -> Result<(), OpError> {
             .map_err(|_| OpError::TimeOverflow)
     };
     audio.at = shift(audio.at)?;
-    if let Some(shape) = audio.envelope.as_deref_mut() {
+    if let Some(shape) = audio
+        .settings
+        .as_deref_mut()
+        .and_then(|settings| settings.envelope.as_mut())
+    {
         shape.offset = shift(shape.offset)?;
     }
     audio.source = source;
@@ -241,14 +245,15 @@ pub(super) fn edit(doc: &mut Document, id: ClipId, edit: &AudioEdit) -> Result<(
             fade_out,
             ref gain,
         } => {
-            audio.envelope = (fade_in != 0 || fade_out != 0 || !gain.is_empty()).then(|| {
-                Box::new(SampleEnvelope {
-                    offset: 0,
-                    length,
-                    fade_in,
-                    fade_out,
-                    gain: gain.clone(),
-                })
+            audio.edit_settings(|settings| {
+                settings.envelope =
+                    (fade_in != 0 || fade_out != 0 || !gain.is_empty()).then(|| SampleEnvelope {
+                        offset: 0,
+                        length,
+                        fade_in,
+                        fade_out,
+                        gain: gain.clone(),
+                    });
             });
         }
     }

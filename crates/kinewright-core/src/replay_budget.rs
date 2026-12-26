@@ -99,10 +99,13 @@ pub(crate) fn payload_memory_bound(bytes: &[u8]) -> Result<u64, BudgetError> {
 
 fn content_payload(content: &ClipContent) -> Result<u64, BudgetError> {
     Ok(match content {
-        ClipContent::SampleAudio(audio) => audio.envelope.as_ref().map_or(Ok(0), |shape| {
+        ClipContent::SampleAudio(audio) => audio.settings.as_ref().map_or(Ok(0), |settings| {
             sum([
-                size_of::<crate::SampleEnvelope>() as u64 + 16,
-                remap_vector_bytes(&shape.gain)?,
+                size_of::<crate::SourceAudioSettings>() as u64 + 16,
+                settings
+                    .envelope
+                    .as_ref()
+                    .map_or(Ok(0), |shape| remap_vector_bytes(&shape.gain))?,
             ])
         })?,
         ClipContent::Title(title) => {
