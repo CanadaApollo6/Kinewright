@@ -5394,8 +5394,8 @@ pub(crate) fn selected_audio_stream(
 /// Where a read began, which decides how its first frame is placed.
 enum Begun {
     AtStart,
-    /// After a seek. The cursor finds the frame where timestamps cannot, and
-    /// goes once it has.
+    /// Playback needs the cursor until its first frame. Edits use the
+    /// indexed position of each packet for the duration of the block.
     Sought(Option<PacketCursor>),
 }
 
@@ -5514,7 +5514,10 @@ impl OpenedStream {
             let Some(recording) = recording else {
                 return Ok((opened, Some(Arc::default())));
             };
-            let recording = recording.on_stream(opened.stream.index);
+            let mut recording = recording.on_stream(opened.stream.index);
+            if options.positioned {
+                recording = recording.for_edits();
+            }
             let (opened, index) =
                 opened.with_index(path, output_rate, start_sample, options, &recording)?;
             // One name before the first open and after the last, so the index

@@ -22,6 +22,7 @@ use kinewright_media_input::packet_samples::PacketSamples;
 
 use super::{
     AudioDecoder, ReadOptions, check_cancel,
+    positioned::Run,
     sample_clock::{IndexedStream, SampleClock, nearest_sample},
 };
 use crate::{
@@ -35,6 +36,8 @@ use crate::{
 // Bump for any change to how packets are counted or stored.
 const VERSION: u32 = 1;
 const MAGIC: &[u8; 8] = b"KWPKTS01";
+// Same encoding, different sample positions. The source names are hex digests.
+const EDIT_PREFIX: &str = "spectral-v1-";
 const MAX_FILES: usize = 512;
 const MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
 /// A day of 20 ms packets, or 64 MiB. A file with more is placed by its
@@ -127,7 +130,7 @@ const fn unzigzag(number: u64) -> i64 {
     (number >> 1).cast_signed() ^ -(number & 1).cast_signed()
 }
 
-/// Follows a read through the index until its first frame is placed.
+/// Follows a read through the index by packet position.
 pub(super) struct PacketCursor {
     index: Arc<PacketIndex>,
     at: Option<usize>,
@@ -212,13 +215,23 @@ impl Recording {
         Self { stream, ..self }
     }
 
+    pub(super) fn for_edits(mut self) -> Self {
+        for name in &mut self.names {
+            name.insert_str(0, EDIT_PREFIX);
+        }
+        self
+    }
+
     fn is(&self, other: &Self) -> bool {
         self.stream == other.stream && self.names.iter().any(|name| other.names.contains(name))
     }
 
     /// Whether the path still holds the file it held when this was made.
     pub(super) fn unchanged(&self) -> bool {
-        (self.path.as_deref()).is_none_or(|path| stamped_name(path).as_ref() == self.names.first())
+        self.path.as_deref().is_none_or(|path| {
+            let name = &self.names[0];
+            stamped_name(path).as_deref() == Some(name.strip_prefix(EDIT_PREFIX).unwrap_or(name))
+        })
     }
 }
 
@@ -689,6 +702,11 @@ struct Packet {
     samples: Option<u32>,
 }
 
+enum PacketClock {
+    Playback(SampleClock),
+    Edit(Run),
+}
+
 /// Numbers packets while a read from the start of the file passes them.
 pub(super) struct PacketCount {
     counting: Counting,
@@ -699,7 +717,7 @@ pub(super) struct PacketCount {
     /// Packets that passed before the first one decoded.
     silent: Vec<Packet>,
     /// Set by the first decoded frame, with its length.
-    clock: Option<(SampleClock, i64)>,
+    clock: Option<(PacketClock, i64)>,
     /// The decoder turned down a packet before the first frame.
     undecodable: bool,
     /// `None` once the packets turn out not to be countable.
@@ -798,7 +816,12 @@ impl PacketCount {
         let length = |packet: &Packet| packet.samples.map_or(decoded, i64::from);
         let before = silent.iter().map(length).sum::<i64>();
         let begin = start.saturating_add(decoded).saturating_sub(before);
-        self.clock = Some((SampleClock::starting_at(begin, self.stream.rate), decoded));
+        let clock = if self.counting.recording.names[0].starts_with(EDIT_PREFIX) {
+            PacketClock::Edit(Run::starting_at(begin, self.stream))
+        } else {
+            PacketClock::Playback(SampleClock::starting_at(begin, self.stream.rate))
+        };
+        self.clock = Some((clock, decoded));
         for mut packet in silent {
             // The frame has placed these, whatever their own stamps say.
             packet.stamp = None;
@@ -826,8 +849,14 @@ impl PacketCount {
         }
         // Packets that cannot say how long they are all match the first frame.
         let samples = packet.samples.map_or(*decoded, i64::from);
-        let start = clock.place(packet.stamp, usize::try_from(samples).unwrap_or(0));
-        ends.push((packet.position, start.saturating_add(samples)));
+        let end = match clock {
+            PacketClock::Playback(clock) => {
+                let start = clock.place(packet.stamp, usize::try_from(samples).unwrap_or(0));
+                start.saturating_add(samples)
+            }
+            PacketClock::Edit(run) => run.advance(packet.stamp, samples)?,
+        };
+        ends.push((packet.position, end));
         Ok(())
     }
 

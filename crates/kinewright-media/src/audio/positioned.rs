@@ -7,7 +7,8 @@ use ffmpeg_next as ffmpeg;
 use kinewright_core::{ExportCancellation, MediaError};
 
 use super::{
-    AudioDecoder, Begun, ReadOptions, SampleClock, nearest_sample, normalized_start, packet_index,
+    AudioDecoder, Begun, IndexedStream, ReadOptions, SampleClock, nearest_sample, normalized_start,
+    packet_index,
 };
 use crate::{decode::backend, export::AUDIO_RATE, owned_io::CertifiedSource};
 
@@ -124,9 +125,9 @@ fn read_block(
         match decoder.read_positioned(range.clone(), output)? {
             BlockEnd::Filled => return Ok(None),
             BlockEnd::Eof(end) => return Ok(Some(end)),
-            // Playback's index can have absorbed an earlier gap or followed
-            // drift. Count from the start before writing any output.
+            // A packet count disagreed with the decoded frame sizes.
             BlockEnd::Rewind if from != 0 => {
+                output.fill(0.0);
                 from = 0;
                 options.run_origin = Some(0);
             }
@@ -154,14 +155,8 @@ impl AudioDecoder {
         // A backward seek can land on picture in the gap. The packet index
         // can still place the first sound beyond the requested start.
         let unindexed_seek = matches!(self.begun, Begun::Sought(None));
-        let mut run: Option<Run> = None;
-        // WebM recordings can stamp several seconds of packets 20 ms late.
-        // Allow that plus one tick of rounding, even after remuxing to MP4.
-        let rate = i64::from(self.stream.rate);
-        let tick = nearest_sample(1, self.stream.time_base, self.stream.rate);
-        let jitter = (rate / 50)
-            .saturating_add(tick.max(rate / 1_000))
-            .unsigned_abs();
+        let mut run = None;
+        let mut previous_end = None;
         loop {
             packet_index::check_wanted(self.cancel.as_ref())?;
             self.input.check_reads(&self.path)?;
@@ -195,29 +190,23 @@ impl AudioDecoder {
                 return Err(uncertain());
             }
             let size = i64::try_from(decoded.samples()).map_err(backend)?;
-            let first = if let Some(previous) = &mut run {
-                previous.place(stamp, size, jitter)?
+            // The index has already followed drift from the first packet.
+            // Use every resulting position so a seek never resets that prediction.
+            let end = if let Begun::Sought(Some(cursor)) = &self.begun {
+                cursor.end().ok_or_else(uncertain)?
             } else {
-                let first = match &mut self.begun {
-                    Begun::AtStart => stamp.max(0),
-                    Begun::Sought(None) => stamp,
-                    Begun::Sought(cursor) => {
-                        let indexed = cursor
-                            .take()
-                            .and_then(|cursor| cursor.end())
-                            .and_then(|end| end.checked_sub(size))
-                            .ok_or_else(uncertain)?;
-                        if indexed.abs_diff(stamp) > jitter {
-                            return Ok(BlockEnd::Rewind);
-                        }
-                        indexed
-                    }
-                };
-                Some(first)
+                let clock = run.get_or_insert_with(|| {
+                    let start = if unindexed_seek { stamp } else { stamp.max(0) };
+                    Run::starting_at(start, self.stream)
+                });
+                clock.advance(previous_end.map(|_| stamp), size)?
             };
-            if let Some(first) = first {
+            let first = end.checked_sub(size).ok_or_else(uncertain)?;
+            if previous_end != Some(first) {
+                if previous_end.is_some_and(|previous| first < previous || first != stamp) {
+                    return Ok(BlockEnd::Rewind);
+                }
                 self.finish_run(&mut window)?;
-                run = Some(Run::new(first, size)?);
                 window.run_start = nearest_sample(
                     first,
                     ffmpeg::Rational(1, i32::try_from(rate).map_err(backend)?),
@@ -237,6 +226,7 @@ impl AudioDecoder {
                 self.start_resampler(&decoded)?;
                 self.clock = Some(self.aligned_clock(&decoded, first)?);
             }
+            previous_end = Some(end);
             let converted = self.resample(&decoded)?;
             window.write(&converted, self.clock.as_mut().expect("started run"))?;
             if window.through >= window.range.end {
@@ -267,37 +257,49 @@ impl AudioDecoder {
 
 /// Native samples advance by the decoded count. Only the prediction of
 /// the next timestamp tracks drift, so the filter stays continuous.
-struct Run {
+pub(super) struct Run {
     next: i64,
     predicted: i64,
+    jitter: u64,
 }
 
 impl Run {
-    fn new(first: i64, size: i64) -> Result<Self, MediaError> {
-        let next = first.checked_add(size).ok_or_else(uncertain)?;
-        Ok(Self {
-            next,
-            predicted: next,
-        })
+    pub(super) fn starting_at(first: i64, stream: IndexedStream) -> Self {
+        // WebM recordings can stamp several seconds of packets 20 ms late.
+        // Allow that plus one tick of rounding, even after remuxing to MP4.
+        let rate = i64::from(stream.rate);
+        let tick = nearest_sample(1, stream.time_base, stream.rate);
+        let jitter = (rate / 50)
+            .saturating_add(tick.max(rate / 1_000))
+            .unsigned_abs();
+        Self {
+            next: first,
+            predicted: first,
+            jitter,
+        }
     }
 
-    /// A new start means silence between two runs. Overlap is ambiguous.
-    fn place(&mut self, stamp: i64, size: i64, jitter: u64) -> Result<Option<i64>, MediaError> {
+    /// Native end of the packet. The first decoded frame places the
+    /// packets that precede it, so their timestamps are ignored.
+    pub(super) fn advance(&mut self, stamp: Option<i64>, size: i64) -> Result<i64, MediaError> {
+        let stamp = stamp.unwrap_or(self.predicted);
         let error = stamp.checked_sub(self.predicted).ok_or_else(uncertain)?;
-        if error.unsigned_abs() > jitter {
+        if error.unsigned_abs() > self.jitter {
             if error < 0 || stamp <= self.next {
                 return Err(uncertain());
             }
-            return Ok(Some(stamp));
+            self.next = stamp;
+            self.predicted = stamp;
+        } else {
+            let step = size / 1_000 + 1;
+            self.predicted = self
+                .predicted
+                .checked_add(error.clamp(-step, step))
+                .ok_or_else(uncertain)?;
         }
-        let step = size / 1_000 + 1;
-        self.predicted = self
-            .predicted
-            .checked_add(error.clamp(-step, step))
-            .and_then(|at| at.checked_add(size))
-            .ok_or_else(uncertain)?;
+        self.predicted = self.predicted.checked_add(size).ok_or_else(uncertain)?;
         self.next = self.next.checked_add(size).ok_or_else(uncertain)?;
-        Ok(None)
+        Ok(self.next)
     }
 }
 
