@@ -1,7 +1,7 @@
 //! CC6 §8.1: the read-only Colour QC window.
 //!
 //! The window measures a **cloned snapshot** of the focused project at one
-//! frame and renders integers. It holds no edit path, constructs no
+//! frame. It holds no edit path, constructs no
 //! [`kinewright_core::Operation`], and never marks the project dirty — the
 //! same contract the M41 media cache dialog states in the same voice.
 //!
@@ -9,6 +9,9 @@
 //! time, latest request wins, responses filtered by a monotonic generation
 //! and the exact editor context key, so a response that no longer describes
 //! the live editor is dropped before it can be painted.
+
+mod hdr;
+mod hdr_ui;
 
 use std::{
     sync::{
@@ -21,10 +24,11 @@ use std::{
 
 use eframe::egui;
 use kinewright_core::{
-    Analysis, ClipId, ColorQcCheck, ColorQcReport, ColorQcRequest, DeliveryEncodeDepth, Document,
-    EffectId, IncidentObservation, IncidentSubject, MatteRegionDescription, MatteRegionScope,
-    MediaError, QaSeverity, TimeCode, TimelineRevision, WorkingProof, WorkingProofMetadata,
-    delivery_color_for_depth, matte_coverage_statistics, measure_color_qc,
+    Analysis, ClipId, ColorQcCheck, ColorQcReport, ColorQcRequest, DeliveryEncodeDepth,
+    DeliveryLane, Document, EffectId, IncidentObservation, IncidentSubject, MatteRegionDescription,
+    MatteRegionScope, MediaError, QaSeverity, TimeCode, TimelineRevision, WorkingProof,
+    WorkingProofMetadata, WorkingSpace, delivery_color_for_depth, matte_coverage_statistics,
+    measure_color_qc,
 };
 
 use crate::{
@@ -85,7 +89,13 @@ pub(crate) struct WorkingProofKey {
 /// frame two surfaces ever want at once is the one under the playhead.
 #[derive(Default)]
 pub(crate) struct WorkingProofCache {
-    entry: Mutex<Option<(WorkingProofKey, Arc<WorkingProof>)>>,
+    entry: Mutex<Option<CachedProof>>,
+}
+
+struct CachedProof {
+    key: WorkingProofKey,
+    hdr_source: Option<hdr::Source>,
+    proof: Arc<WorkingProof>,
 }
 
 impl std::fmt::Debug for WorkingProofCache {
@@ -101,7 +111,7 @@ impl WorkingProofCache {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
-            .map(|(_, proof)| Arc::clone(proof))
+            .map(|entry| Arc::clone(&entry.proof))
     }
     /// The proof for `key`, rendered by `source` only if nobody has one.
     ///
@@ -115,7 +125,19 @@ impl WorkingProofCache {
         document: Arc<Document>,
         key: WorkingProofKey,
     ) -> Result<Arc<WorkingProof>, MediaError> {
-        self.proof_with(key, move || source.working_proof(document, key))
+        let binding =
+            if document.color_context.management.working_reference.space == WorkingSpace::Hdr2020 {
+                let Some(identity) = source.legacy_identity() else {
+                    // A mask request has no Studio input identity to match against.
+                    return source.working_proof(document, key).map(Arc::new);
+                };
+                Some(hdr::Source::legacy(&document, identity))
+            } else {
+                None
+            };
+        self.proof_with(key, binding.as_ref(), move || {
+            source.working_proof(document, key)
+        })
     }
 
     /// Drop the stored proof when it no longer describes the editor context.
@@ -134,7 +156,7 @@ impl WorkingProofCache {
             Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return,
         };
-        if entry.as_ref().is_some_and(|(stored, _)| *stored != live) {
+        if entry.as_ref().is_some_and(|stored| stored.key != live) {
             *entry = None;
         }
     }
@@ -143,16 +165,22 @@ impl WorkingProofCache {
     fn proof_with(
         &self,
         key: WorkingProofKey,
+        hdr_source: Option<&hdr::Source>,
         render: impl FnOnce() -> Result<WorkingProof, MediaError>,
     ) -> Result<Arc<WorkingProof>, MediaError> {
         let mut entry = self.entry.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((stored, proof)) = entry.as_ref()
-            && *stored == key
+        if let Some(stored) = entry.as_ref()
+            && stored.key == key
+            && stored.hdr_source.as_ref() == hdr_source
         {
-            return Ok(Arc::clone(proof));
+            return Ok(Arc::clone(&stored.proof));
         }
         let proof = Arc::new(render()?);
-        *entry = Some((key, Arc::clone(&proof)));
+        *entry = Some(CachedProof {
+            key,
+            hdr_source: hdr_source.cloned(),
+            proof: Arc::clone(&proof),
+        });
         Ok(proof)
     }
 }
@@ -164,6 +192,10 @@ impl WorkingProofCache {
 /// test can supply a source that blocks on command, counts the renders that
 /// actually started, and records every call it was asked for.
 pub(crate) trait ColorQcSource: Send + Sync + 'static {
+    fn legacy_identity(&self) -> Option<kinewright_core::LegacyMediaIdentity> {
+        None
+    }
+
     /// Render the full-resolution scene-linear working proof (CC6 §2.2).
     ///
     /// This **renders**; it never consults [`WorkingProofCache`]. Sharing is
@@ -204,6 +236,10 @@ impl AnalysisColorQcSource {
 }
 
 impl ColorQcSource for AnalysisColorQcSource {
+    fn legacy_identity(&self) -> Option<kinewright_core::LegacyMediaIdentity> {
+        self.analysis.visual_cache_identity()
+    }
+
     fn working_proof(
         &self,
         document: Arc<Document>,
@@ -291,7 +327,7 @@ impl Analysis for BaselineProofAnalysis {
     ) -> Result<WorkingProof, MediaError> {
         let proof = if at == self.key.frame && Arc::ptr_eq(&document, &self.document) {
             let inner = Arc::clone(&self.inner);
-            let shared = self.cache.proof_with(self.key, move || {
+            let shared = self.cache.proof_with(self.key, None, move || {
                 inner.working_proof_for_document(document, at)
             })?;
             (*shared).clone()
@@ -615,6 +651,7 @@ pub(crate) struct ColorQcKey {
     pub(crate) matte: Option<MatteTarget>,
     pub(crate) per_node: bool,
     pub(crate) depth: DeliveryEncodeDepth,
+    lane: Option<DeliveryLane>,
 }
 
 impl ColorQcKey {
@@ -637,10 +674,17 @@ pub(crate) struct ColorQcMeasurement {
     pub(crate) metadata: WorkingProofMetadata,
 }
 
+enum Measurement {
+    Sdr(Box<ColorQcMeasurement>),
+    Hdr(Box<hdr::Measurement>),
+}
+
+type MeasurementResult = Result<Measurement, WorkerError>;
+
 struct ColorQcResponse {
     generation: u64,
     key: ColorQcKey,
-    result: Result<Box<ColorQcMeasurement>, WorkerError>,
+    result: MeasurementResult,
 }
 
 /// Site 2's note (`IN2B` §7 rule 1): the QC drain's `WorkerError` over
@@ -657,11 +701,7 @@ pub(crate) fn qc_panel_observation(
 struct QueuedMeasurement {
     generation: u64,
     key: ColorQcKey,
-    source: Arc<dyn ColorQcSource>,
-    cache: Arc<WorkingProofCache>,
-    matte_source: Option<Arc<dyn MatteProofSource>>,
-    document: Arc<Document>,
-    request: ColorQcRequest,
+    run: Box<dyn FnOnce(&AtomicBool) -> MeasurementResult + Send>,
 }
 
 struct ActiveWorker {
@@ -694,7 +734,7 @@ impl WorkerCompletion {
         self.cancelled.load(Ordering::Acquire)
     }
 
-    fn deliver(&mut self, result: Result<Box<ColorQcMeasurement>, WorkerError>) {
+    fn deliver(&mut self, result: MeasurementResult) {
         if self.delivered {
             return;
         }
@@ -734,7 +774,9 @@ pub(crate) struct ColorQcState {
     /// and the lane are choices the next measurement makes, not facts about
     /// the editor that can go stale underneath one.
     current_context: Option<(u64, u64, TimeCode)>,
-    current: Option<ColorQcMeasurement>,
+    current: Option<Measurement>,
+    hdr_delivery: Option<hdr::Delivery>,
+    hdr_request: Option<(hdr::Source, ColorQcKey)>,
     pending: Option<(u64, ColorQcKey)>,
     active: Option<ActiveWorker>,
     queued: Option<QueuedMeasurement>,
@@ -767,6 +809,8 @@ impl Default for ColorQcState {
             depth: DeliveryEncodeDepth::Eight,
             current_context: None,
             current: None,
+            hdr_delivery: None,
+            hdr_request: None,
             pending: None,
             active: None,
             queued: None,
@@ -817,7 +861,32 @@ impl ColorQcState {
 
     #[must_use]
     pub(crate) const fn current(&self) -> Option<&ColorQcMeasurement> {
-        self.current.as_ref()
+        match &self.current {
+            Some(Measurement::Sdr(measurement)) => Some(measurement),
+            _ => None,
+        }
+    }
+
+    fn current_hdr(&self) -> Option<&hdr::Measurement> {
+        match &self.current {
+            Some(Measurement::Hdr(measurement)) => Some(measurement),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn hdr_settings(&self) -> (DeliveryLane, DeliveryEncodeDepth) {
+        self.hdr_choice().settings()
+    }
+
+    fn hdr_choice(&self) -> hdr::Delivery {
+        self.hdr_delivery.unwrap_or(hdr::Delivery::Sdr(self.depth))
+    }
+
+    fn select_hdr(&mut self, choice: hdr::Delivery) {
+        if self.hdr_choice() != choice {
+            self.hdr_delivery = Some(choice);
+            self.invalidate();
+        }
     }
 
     #[must_use]
@@ -829,7 +898,7 @@ impl ColorQcState {
     /// header line (CC6 §8.3).
     #[must_use]
     pub(crate) fn node_clipping(&self) -> ColorQcNodeClipping {
-        ColorQcNodeClipping::from_measurement(self.current.as_ref())
+        ColorQcNodeClipping::from_measurement(self.current())
     }
 
     /// Observe the editor context every frame, exactly as the scopes panel
@@ -838,6 +907,12 @@ impl ColorQcState {
     /// is looking at.
     pub(crate) fn observe_context(&mut self, session_id: u64, revision: u64, frame: TimeCode) {
         let context = (session_id, revision, frame);
+        if self
+            .current_context
+            .is_some_and(|prior| prior.0 != session_id)
+        {
+            self.hdr_delivery = None;
+        }
         if self
             .current_context
             .is_some_and(|previous| previous != context)
@@ -890,6 +965,24 @@ impl ColorQcState {
         key: ColorQcKey,
         request: ColorQcRequest,
     ) {
+        self.enqueue(key, move |_| {
+            measure_on_worker(
+                source.as_ref(),
+                cache.as_ref(),
+                matte_source.as_deref(),
+                document,
+                key,
+                request,
+            )
+            .map(Measurement::Sdr)
+        });
+    }
+
+    fn enqueue(
+        &mut self,
+        key: ColorQcKey,
+        run: impl FnOnce(&AtomicBool) -> MeasurementResult + Send + 'static,
+    ) {
         self.current_context = Some(Self::context_of(key));
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
@@ -899,11 +992,7 @@ impl ColorQcState {
         let measurement = QueuedMeasurement {
             generation,
             key,
-            source,
-            cache,
-            matte_source,
-            document,
-            request,
+            run: Box::new(run),
         };
         if self
             .active
@@ -916,6 +1005,7 @@ impl ColorQcState {
             self.queued = Some(measurement);
             return;
         }
+        self.queued = None;
         self.reap_finished_worker();
         self.spawn(measurement);
     }
@@ -924,11 +1014,7 @@ impl ColorQcState {
         let QueuedMeasurement {
             generation,
             key,
-            source,
-            cache,
-            matte_source,
-            document,
-            request,
+            run,
         } = measurement;
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = Arc::clone(&cancelled);
@@ -947,14 +1033,7 @@ impl ColorQcState {
                     completion.delivered = true;
                     return;
                 }
-                completion.deliver(measure_on_worker(
-                    source.as_ref(),
-                    cache.as_ref(),
-                    matte_source.as_deref(),
-                    document,
-                    key,
-                    request,
-                ));
+                completion.deliver(run(&completion.cancelled));
             });
         let Ok(handle) = spawn_result else {
             self.pending = None;
@@ -1000,7 +1079,7 @@ impl ColorQcState {
             self.pending = None;
             match response.result {
                 Ok(measurement) => {
-                    self.current = Some(*measurement);
+                    self.current = Some(measurement);
                     self.error = None;
                 }
                 Err(error) => {
@@ -1027,6 +1106,7 @@ impl ColorQcState {
         self.queued = None;
         self.pending = None;
         self.current = None;
+        self.hdr_request = None;
         self.error = None;
     }
 
@@ -1216,6 +1296,20 @@ impl KinewrightApp {
         let session_id = self.focused().screen_id();
         let revision = self.focused().revision.0;
         let frame = self.focused().position;
+        self.color_qc.observe_context(session_id, revision, frame);
+        if self
+            .focused()
+            .view()
+            .color_context
+            .management
+            .working_reference
+            .space
+            == WorkingSpace::Hdr2020
+        {
+            self.show_hdr_qc(ctx);
+            return;
+        }
+        self.color_qc.hdr_delivery = None;
         let mut open = self.color_qc.open;
         let (roi, matte) = self.color_qc_region();
         let mut measure = false;
@@ -1297,7 +1391,20 @@ impl KinewrightApp {
         roi: Option<ScopeRoi>,
         matte: Option<MatteTarget>,
     ) {
+        if self
+            .focused()
+            .view()
+            .color_context
+            .management
+            .working_reference
+            .space
+            == WorkingSpace::Hdr2020
+        {
+            self.request_hdr_qc(session_id, revision, frame, roi, matte);
+            return;
+        }
         let key = ColorQcKey {
+            lane: None,
             session_id,
             revision,
             frame,
@@ -1833,6 +1940,7 @@ mod tests {
 
     fn key() -> ColorQcKey {
         ColorQcKey {
+            lane: None,
             session_id: 1,
             revision: 7,
             frame: TimeCode(3),
