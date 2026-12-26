@@ -13,7 +13,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     AutomationCurve, Keyframe, KeyframeInterpolation, MAX_KEY_FRAME_OFFSET, Rational, TimeCode,
-    Title, ease_kernel,
+    Title, ease_kernel, title_layout,
 };
 
 /// Letter spacing in thousandths of the font size.
@@ -120,8 +120,9 @@ pub struct TextMove {
     pub easing: KeyframeInterpolation,
 }
 
-/// What a value of a move must stay within.
-const LIMITS: [(&str, RangeInclusive<i32>); 8] = [
+/// What each value of a move must stay within: its delay and length, then its
+/// offsets.
+pub const TEXT_MOVE_LIMITS: [(&str, RangeInclusive<i32>); 8] = [
     ("delay_hundredths", 0..=10_000),
     ("length_frames", 1..=10_000),
     ("x_hundredths", -2_000..=2_000),
@@ -154,7 +155,7 @@ impl TextMove {
             offsets.opacity_percent,
             offsets.spread_percent,
         ];
-        for ((name, range), actual) in LIMITS.into_iter().zip(values) {
+        for ((name, range), actual) in TEXT_MOVE_LIMITS.into_iter().zip(values) {
             if !range.contains(&actual) {
                 return Err(OutOfRange {
                     name,
@@ -314,6 +315,22 @@ impl Lettering {
                 });
             }
         }
+        // Only a move can have a part that a cut hid.
+        if !self.moves()
+            && let Some((name, frames)) = [
+                ("hidden_before", self.hidden_before),
+                ("hidden_after", self.hidden_after),
+            ]
+            .into_iter()
+            .find(|(_, frames)| !is_no_time(frames))
+        {
+            return Err(OutOfRange {
+                name,
+                min: 0,
+                max: 0,
+                actual: frames.0,
+            });
+        }
         Ok(())
     }
 
@@ -326,30 +343,40 @@ impl Lettering {
         keyed.map_or(self.spacing, spacing_value)
     }
 
-    /// The widest the letters ever stand, which the layout leaves room for.
-    fn widest_spacing(&self) -> i16 {
+    /// The tightest and the widest the letters ever stand, which the layout
+    /// leaves room for. Letters set tighter than their font can take up more
+    /// room, as a narrow one then lands before the one it follows.
+    fn spacing_range(&self) -> (i16, i16) {
         let keys = self.spacing_curve.iter().flat_map(|curve| &curve.keyframes);
-        let widest = keys.map(|key| key.value).max();
-        widest.map_or(self.spacing, spacing_value)
+        let mut values = keys.map(|key| spacing_value(key.value));
+        let Some(first) = values.next() else {
+            return (self.spacing, self.spacing);
+        };
+        values.fold((first, first), |(low, high), value| {
+            (low.min(value), high.max(value))
+        })
     }
 
     /// The lettering with its spacing fixed as it is at one frame, and without
     /// its moves.
     fn spacing_only(&self, at: TimeCode) -> Self {
         let spacing = self.spacing_at(at);
-        let widest = self.widest_spacing();
-        // A second key past the frame keeps the room for the widest spacing.
-        let spacing_curve = (spacing != widest).then(|| {
-            let key = |at, value: i16| Keyframe {
+        let (tightest, widest) = self.spacing_range();
+        // Keys past the frame keep the room for the other spacings.
+        let mut values = vec![spacing];
+        values.extend((spacing != widest).then_some(widest));
+        values.extend((tightest < spacing.min(0)).then_some(tightest));
+        let spacing_curve = (values.len() > 1).then(|| {
+            let keyframes = (0..).zip(values).map(|(at, value)| Keyframe {
                 at: TimeCode(at),
                 value: value.into(),
                 interpolation: KeyframeInterpolation::Hold,
                 tangent_in: 0,
                 tangent_out: 0,
-            };
+            });
             AutomationCurve {
                 motion: None,
-                keyframes: vec![key(0, spacing), key(1, widest)],
+                keyframes: keyframes.collect(),
             }
         });
         Self {
@@ -475,6 +502,7 @@ fn ranked_pieces(
             }
         }
         TextOrder::FromCenter => {
+            let ids: Vec<_> = pieces.iter().map(|(_, id)| *id).collect();
             let same_group = |a: &(TextPiece, i64), b: &(TextPiece, i64)| {
                 unit == TextUnit::Line || a.0.line == b.0.line
             };
@@ -484,6 +512,12 @@ fn ranked_pieces(
                     *rank = (2 * place - end).abs() / 2;
                 }
             }
+            // The rest of a word broken over lines goes with its first part.
+            for place in 1..pieces.len() {
+                if ids[place] == ids[place - 1] {
+                    pieces[place].1 = pieces[place - 1].1;
+                }
+            }
         }
     }
     let last_rank = pieces.iter().map(|(_, rank)| *rank).max().unwrap_or(0);
@@ -491,8 +525,9 @@ fn ranked_pieces(
 }
 
 impl Title {
-    /// The most places a move's order can have. The lines of a wrapped caption
-    /// are only known once it is laid out, so each letter counts for one.
+    /// The most places a move's order can have in a picture of any size. The
+    /// lines of a wrapped caption are only known once it is laid out, so each
+    /// letter counts for one. What an edit stores is decided with this.
     fn rank_bound(&self, text_move: &TextMove) -> i64 {
         let letters = || self.text.graphemes(true).filter(|g| !g.trim().is_empty());
         let units = match text_move.unit {
@@ -532,8 +567,9 @@ impl Title {
         kept(still)
     }
 
-    /// Whether a move may be playing. Moves that were sped up to fit only rest
-    /// where they meet, which depends on how the lines were wrapped.
+    /// Whether a move may be playing in a picture of some size. Moves that were
+    /// sped up to fit only rest where they meet, which depends on how the lines
+    /// were wrapped. [`Title::settled`] knows for one size.
     fn under_way(&self, lettering: &Lettering, at: TimeCode, duration: TimeCode) -> bool {
         if !lettering.moves() || self.text.trim().is_empty() {
             return false;
@@ -569,15 +605,41 @@ impl Title {
         )
     }
 
-    /// The clip-local frames where no move plays, from the first to the last.
-    /// `None` when the moves leave no such stretch.
+    /// This one-frame title without the moves that have ended once it is laid
+    /// out at a size. Every still frame is then the same title.
     #[must_use]
-    pub fn text_at_rest(&self, duration: TimeCode) -> Option<RangeInclusive<i64>> {
+    pub fn settled(mut self, resolution: (u32, u32)) -> Self {
+        if self.lettering.as_deref().is_some_and(Lettering::moves)
+            && title_layout(&self, resolution)
+                .is_some_and(|layout| self.text_pieces(&layout.lines).is_none())
+        {
+            self.set_lettering(|lettering| {
+                lettering.entrance = None;
+                lettering.exit = None;
+            });
+        }
+        self
+    }
+
+    /// The clip-local frames where no move plays in a picture of this size,
+    /// from the first to the last. `None` when the moves leave no such stretch.
+    #[must_use]
+    pub fn text_at_rest(
+        &self,
+        duration: TimeCode,
+        resolution: (u32, u32),
+    ) -> Option<RangeInclusive<i64>> {
         let last = duration.0.saturating_sub(1);
-        let Some(moves) = self.lettering.as_deref() else {
+        let Some(moves) = self.lettering.as_deref().filter(|held| held.moves()) else {
             return Some(0..=last);
         };
-        let spans = moves.spans(|text_move| self.rank_bound(text_move));
+        let layout = title_layout(self, resolution);
+        let spans = moves.spans(|text_move| match &layout {
+            Some(layout) => {
+                ranked_pieces(&self.text, &layout.lines, text_move.unit, text_move.order).1
+            }
+            None => self.rank_bound(text_move),
+        });
         match moves.pace(duration, spans) {
             None => Some(0..=last),
             Some((1, 1)) => {
@@ -644,8 +706,9 @@ impl Title {
         (self.lettering.as_ref()).map_or(0, |lettering| lettering.spacing_at(at))
     }
 
-    pub(crate) fn widest_letter_spacing(&self) -> i16 {
-        (self.lettering.as_ref()).map_or(0, |lettering| lettering.widest_spacing())
+    /// The tightest and the widest letter spacing of any frame.
+    pub(crate) fn letter_spacing_range(&self) -> (i16, i16) {
+        (self.lettering.as_ref()).map_or((0, 0), |lettering| lettering.spacing_range())
     }
 
     /// Replace one move. It plays whole from its own end of the clip, whatever

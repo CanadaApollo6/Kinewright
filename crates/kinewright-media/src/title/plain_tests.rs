@@ -1,7 +1,7 @@
 //! Titles without a move or letter spacing keep the pixels they had before
 //! either existed.
 
-use kinewright_core::{CaptionPreset, Title, TitleAlignment, TitlePosition};
+use kinewright_core::{CaptionPreset, Lettering, Title, TitleAlignment, TitlePosition};
 
 use super::TitleRasterizer;
 
@@ -41,5 +41,45 @@ fn plain_titles_keep_their_pixels() {
     assert_eq!(
         crate::sha256_bytes(&pixels),
         "779d6f95728be11b4d27479f1a87b9527d8375c111e51c7d6093877f99b7e6bc"
+    );
+}
+
+/// The dark edge of a caption and letter spacing, which `plain_titles` hardly
+/// covers.
+#[test]
+fn edged_and_spaced_titles_keep_their_pixels() {
+    let mut pixels = Vec::new();
+    for size in [(640, 360), (405, 720)] {
+        for font_size_token in 0..=6 {
+            for (alignment, caption_preset, spacing) in [
+                (TitleAlignment::Left, Some(CaptionPreset::Social), 0),
+                (TitleAlignment::Center, Some(CaptionPreset::Minimal), 0),
+                (TitleAlignment::Right, Some(CaptionPreset::Social), 120),
+                (TitleAlignment::Center, None, -40),
+                (TitleAlignment::Right, None, 300),
+            ] {
+                let title = Title {
+                    text: "AVATAR To We\ne\u{301}te\u{301}, fi 27%".to_owned(),
+                    font_size_token,
+                    alignment,
+                    caption_preset,
+                    background_scrim: false,
+                    lettering: (spacing != 0).then(|| {
+                        Box::new(Lettering {
+                            spacing,
+                            ..Lettering::default()
+                        })
+                    }),
+                    ..Title::default()
+                };
+                let frame = TitleRasterizer::new().rasterize(&title, size).unwrap();
+                pixels.extend(crate::sha256_bytes(&frame.rgba).into_bytes());
+            }
+        }
+    }
+    // Taken from the renderer at fcb3dd99, before each glyph was drawn once.
+    assert_eq!(
+        crate::sha256_bytes(&pixels),
+        "0de85fc3d86e5c32ef7932ad1243cd3c0b25b261cbb1ee642c18c9861df2469f"
     );
 }

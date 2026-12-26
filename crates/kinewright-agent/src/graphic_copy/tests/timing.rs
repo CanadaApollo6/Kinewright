@@ -169,6 +169,7 @@ pub(super) fn shown(shot: &CompositeShot, frame: i64) -> Vec<Option<Clip>> {
                     title.text = format!("{pieces:?}");
                     title.lettering = None;
                 }
+                *title = std::mem::take(title).settled((1_920, 1_080));
                 title.fade_in_frames = ramp(title.fade_in_frames, local);
                 title.fade_out_frames = ramp(title.fade_out_frames, length - 1 - local);
             }
@@ -726,6 +727,33 @@ fn a_longer_name_takes_its_own_time_to_arrive() {
     // Too many letters for 60 frames, so no part of the copy is still.
     let long = "a".repeat(80);
     assert!(hold_with_fields(shot, &[title_text(ClipId(1), &long)]).is_err());
+}
+
+/// A move by line counts the lines the picture really has, so a copy is not
+/// refused for lines that the text might have at another size.
+#[test]
+fn a_move_by_line_counts_the_lines_of_this_picture() {
+    let line = kinewright_core::TextMove {
+        unit: kinewright_core::TextUnit::Line,
+        order: kinewright_core::TextOrder::Forwards,
+        delay_hundredths: 200,
+        length_frames: 6,
+        offsets: kinewright_core::TextOffsets {
+            opacity_percent: 0,
+            ..kinewright_core::TextOffsets::REST
+        },
+        easing: KeyframeInterpolation::Linear,
+    };
+    let mut title = kinewright_core::CaptionPreset::Social.title("Hello world today");
+    title.lettering = Some(Box::new(kinewright_core::Lettering {
+        entrance: Some(line),
+        exit: Some(line),
+        ..kinewright_core::Lettering::default()
+    }));
+    let document = card(tracks(1).chain([words(2, 0, 30, title)]));
+    // One line: six frames in and six frames out.
+    assert_eq!(found(&document), Ok((6, 24, 13)));
+    checked(&document, 60);
 }
 
 #[test]

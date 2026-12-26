@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::text_move::{LETTER_SPACING_MAX, LETTER_SPACING_MIN, Lettering};
+use crate::title_drawing::place_line;
 use crate::{AutomationCurve, ParamValue, TimeCode};
 
 const INTER_BYTES: &[u8] = include_bytes!("../../kinewright-app/assets/fonts/Inter-Variable.ttf");
@@ -36,6 +37,40 @@ impl TitlePixelBounds {
             && other.top >= self.top
             && other.right <= self.right
             && other.bottom <= self.bottom
+    }
+
+    /// The rectangle with this many pixels more on every side.
+    #[must_use]
+    pub const fn grown(self, by: i32) -> Self {
+        Self {
+            left: self.left.saturating_sub(by),
+            top: self.top.saturating_sub(by),
+            right: self.right.saturating_add(by),
+            bottom: self.bottom.saturating_add(by),
+        }
+    }
+
+    /// What two rectangles share, if they share a pixel.
+    #[must_use]
+    pub fn shared(self, other: Self) -> Option<Self> {
+        let part = Self {
+            left: self.left.max(other.left),
+            top: self.top.max(other.top),
+            right: self.right.min(other.right),
+            bottom: self.bottom.min(other.bottom),
+        };
+        (part.left < part.right && part.top < part.bottom).then_some(part)
+    }
+
+    /// The smallest rectangle around both.
+    #[must_use]
+    pub fn joined(self, other: Self) -> Self {
+        Self {
+            left: self.left.min(other.left),
+            top: self.top.min(other.top),
+            right: self.right.max(other.right),
+            bottom: self.bottom.max(other.bottom),
+        }
     }
 }
 
@@ -589,12 +624,13 @@ pub fn title_layout(title: &Title, resolution: (u32, u32)) -> Option<TitleLayout
         safe_bounds
     };
     let font = title_font(descriptor.bold);
-    let letter_spacing = title.widest_letter_spacing();
+    let (tightest, widest) = title.letter_spacing_range();
 
     for font_pixels in (MINIMUM_FONT_PIXELS..=base_font_pixels).rev() {
         let scale = PxScale::from(font_pixels as f32);
         let scaled = font.as_scaled(scale);
-        let spacing = letter_spacing_pixels(letter_spacing, font_pixels);
+        let spacing = letter_spacing_pixels(widest, font_pixels);
+        let tight = letter_spacing_pixels(tightest, font_pixels);
         let line_height = title_line_height(&scaled);
         let horizontal_padding = if title.background_scrim {
             (font_pixels as f32 * 0.55).ceil() as i32
@@ -618,7 +654,7 @@ pub fn title_layout(title: &Title, resolution: (u32, u32)) -> Option<TitleLayout
         };
         let line_widths = lines
             .iter()
-            .map(|line| title_line_width(&scaled, line, spacing))
+            .map(|line| widest_line(&scaled, line, spacing, tight))
             .collect::<Vec<_>>();
         let block_width = line_widths.iter().copied().fold(0.0_f32, f32::max);
         let line_count = u32::try_from(lines.len().max(1)).unwrap_or(u32::MAX);
@@ -791,13 +827,14 @@ fn wrap_long_word(
 ) -> Vec<String> {
     let mut pieces = Vec::new();
     let mut piece = String::new();
-    for character in word.chars() {
+    // A letter keeps its marks, and an emoji its parts, on one line.
+    for letter in word.graphemes(true) {
         let mut candidate = piece.clone();
-        candidate.push(character);
+        candidate.push_str(letter);
         if !piece.is_empty() && title_line_width(font, &candidate, spacing) > maximum_width {
             pieces.push(std::mem::take(&mut piece));
         }
-        piece.push(character);
+        piece.push_str(letter);
     }
     pieces.push(piece);
     pieces
@@ -821,6 +858,28 @@ pub fn letter_spacing_pixels(letter_spacing: i16, font_pixels: u32) -> f32 {
 /// How wide a line is, with `spacing` pixels between its letters.
 #[must_use]
 pub fn title_line_width(font: &PxScaleFont<&FontArc>, text: &str, spacing: f32) -> f32 {
+    let (left, right) = title_line_span(font, text, spacing);
+    right - left
+}
+
+/// How wide a line gets while its letters open from `tight` to `spacing`.
+fn widest_line(font: &PxScaleFont<&FontArc>, text: &str, spacing: f32, tight: f32) -> f32 {
+    let width = title_line_width(font, text, spacing);
+    if tight < spacing.min(0.0) {
+        width.max(title_line_width(font, text, tight))
+    } else {
+        width
+    }
+}
+
+/// How far a line reaches to the left and right of where its first letter
+/// starts. Tight spacing sets a narrow letter back before the one it follows,
+/// so the first and last letters are not always the outermost.
+pub(crate) fn title_line_span(
+    font: &PxScaleFont<&FontArc>,
+    text: &str,
+    spacing: f32,
+) -> (f32, f32) {
     let mut width = 0.0;
     let mut previous = None;
     for character in text.chars() {
@@ -836,7 +895,16 @@ pub fn title_line_width(font: &PxScaleFont<&FontArc>, text: &str, spacing: f32) 
             width += spacing;
         }
     }
-    width
+    if spacing < 0.0 {
+        let placed = place_line(font, text, 0.0, spacing);
+        let left = placed.iter().map(|glyph| glyph.x).fold(0.0, f32::min);
+        let end = placed.last().map_or(0.0, |glyph| glyph.end);
+        let right = placed.iter().map(|glyph| glyph.end).fold(end, f32::max);
+        if left < 0.0 || right > end {
+            return (left, right);
+        }
+    }
+    (0.0, width)
 }
 
 /// Where each letter with its marks begins, counted in characters. Extra

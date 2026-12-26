@@ -639,7 +639,7 @@ pub(crate) fn reader_demand_with_inputs(
             let video = match layer {
                 TimelineVisualLayer::Video(video) => video,
                 TimelineVisualLayer::Title(layer) if frame == at.0 => {
-                    let content = Generated::Title(layer.title.clone());
+                    let content = Generated::Title(layer.title.clone().settled(resolution));
                     demand
                         .generated_keys
                         .push((layer.clip, resolution, content));
@@ -1851,7 +1851,7 @@ impl FrameRenderer {
                 })
             }
             TimelineVisualLayer::Title(layer) => {
-                let content = Generated::Title(layer.title);
+                let content = Generated::Title(layer.title.settled(resolution));
                 Ok(DecodedLayer {
                     identity: Some((
                         ResidentContent::Generated((layer.clip, resolution, content.clone())),
@@ -2448,6 +2448,8 @@ pub(crate) struct StagedDeliveryLayers {
 }
 
 mod staged_shots;
+#[cfg(test)]
+mod still_titles;
 pub(crate) use staged_shots::FrameTarget;
 
 /// One staged overlay clip layer with its document track order for outside-cue timing probes.

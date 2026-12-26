@@ -1,8 +1,10 @@
 //! What a title looks like while its letters move.
 
+use ab_glyph::{Font, PxScale, ScaleFont};
 use kinewright_core::{
     CaptionPreset, KeyframeInterpolation, Lettering, TextMove, TextMovePreset, TextOffsets,
-    TextOrder, TextUnit, TimeCode, Title, TitleAlignment, title_layout,
+    TextOrder, TextUnit, TimeCode, Title, TitleAlignment, TitlePixelBounds, title_drawing,
+    title_layout,
 };
 
 use super::*;
@@ -76,21 +78,26 @@ fn a_landed_letter_is_the_plain_letter() {
         assert_eq!(raster(&moved, 59, SIZE).rgba, full.rgba);
         assert_ne!(raster(&moved, 6, SIZE).rgba, full.rgba);
 
-        // After ten frames the first two letters are in and "HO" is not.
+        // After ten frames the first two letters are in and "HO" is not. The
+        // space keeps the edge of the next word away from them.
         let layout = title_layout(&title, SIZE).unwrap();
         let first_word = i32::try_from(layout.font_pixels).unwrap() * 3 / 5;
         let left = usize::try_from(layout.text_bounds.left).unwrap();
         let top = usize::try_from(layout.text_bounds.top).unwrap();
         let right = left + usize::try_from(first_word).unwrap();
         let bottom = top + usize::try_from(layout.line_height_pixels).unwrap();
-        if title.caption_preset.is_none() {
-            let halfway = raster(&moved, 10, SIZE);
-            for y in top..bottom {
-                for x in left..right {
-                    assert!((alpha(&halfway, x, y) - alpha(&full, x, y)).abs() < 0.5);
-                }
+        let halfway = raster(&moved, 10, SIZE);
+        let mut inked = 0;
+        for y in top..bottom {
+            for x in left..right {
+                let place = (y * 640 + x) * 4;
+                let pixel = place..place + 4;
+                assert_eq!(halfway.rgba[pixel.clone()], full.rgba[pixel], "{x} {y}");
+                inked += usize::from(full.rgba[place + 3] > 0);
             }
         }
+        assert!(inked > 50, "{inked}");
+        assert_ne!(halfway.rgba, full.rgba);
     }
 }
 
@@ -180,27 +187,185 @@ fn off_the_reference(
     (worst, total / lit)
 }
 
+/// Glyphs that overlap fade as one picture: letters set so tight that they
+/// cross, and captions whose dark edges run into each other.
 #[test]
-fn a_fading_caption_letter_shows_nothing_through_its_edge() {
-    let title = CaptionPreset::Social.title("O");
+fn overlapping_glyphs_fade_as_one() {
     let hidden = TextOffsets {
         opacity_percent: 0,
         ..TextOffsets::REST
     };
-    let full = raster(&title, 0, SIZE);
-    let half = raster(&moving(&title, entrance(TextUnit::Letter, hidden)), 4, SIZE);
-    for (full, half) in full
-        .rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(half.rgba.as_chunks::<4>().0)
-    {
-        assert!((i32::from(full[3]) - 2 * i32::from(half[3])).abs() <= 2);
-        if half[3] > 8 {
-            assert!(full[..3].iter().zip(half).all(|(a, b)| a.abs_diff(*b) <= 2));
+    let tight = |title: Title| Title {
+        lettering: Some(Box::new(Lettering {
+            spacing: -200,
+            ..Lettering::default()
+        })),
+        ..title
+    };
+    let caption = |text: &str| CaptionPreset::Social.title(text);
+    for (title, unit) in [
+        (caption("O"), TextUnit::Letter),
+        (caption("HI"), TextUnit::Word),
+        (tight(caption("HI")), TextUnit::Word),
+        (caption("e\u{301}"), TextUnit::Letter),
+        (plain("e\u{327}"), TextUnit::Letter),
+        (tight(plain("OOOO")), TextUnit::Line),
+    ] {
+        let full = raster(&title, 0, SIZE);
+        let mut fading = title.clone();
+        let lettering = fading.lettering.get_or_insert_default();
+        lettering.entrance = Some(entrance(unit, hidden));
+        let half = raster(&fading, 4, SIZE);
+        for (full, half) in full
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(half.rgba.as_chunks::<4>().0)
+        {
+            let off = (i32::from(full[3]) - 2 * i32::from(half[3])).abs();
+            assert!(off <= 2, "{:?} {full:?} {half:?}", title.text);
+            if half[3] > 8 {
+                assert!(full[..3].iter().zip(half).all(|(a, b)| a.abs_diff(*b) <= 2));
+            }
         }
     }
+}
+
+/// The dark edge of a letter covers the one before it, on its way as in its
+/// place.
+#[test]
+fn letters_of_a_moving_word_are_drawn_in_their_order() {
+    let title = CaptionPreset::Social.title("HI");
+    let shift = TextOffsets {
+        y_hundredths: 1,
+        ..TextOffsets::REST
+    };
+    let full = raster(&title, 0, SIZE);
+    // Too small a move to show, so every pixel is that of the still text.
+    let mut nearly = entrance(TextUnit::Word, shift);
+    nearly.length_frames = 10_000;
+    let mut moved = moving(&title, nearly);
+    moved.lettering.as_mut().unwrap().hidden_before = TimeCode(9_900);
+    let frame = raster(&moved, 0, SIZE);
+    let worst = full
+        .rgba
+        .iter()
+        .zip(&*frame.rgba)
+        .map(|(a, b)| a.abs_diff(*b))
+        .max();
+    assert!(worst < Some(4), "{worst:?}");
+}
+
+#[test]
+fn a_letter_off_the_frame_or_far_larger_than_it_takes_little_memory() {
+    for (offsets, drawn) in [
+        (
+            TextOffsets {
+                x_hundredths: 2_000,
+                y_hundredths: 2_000,
+                scale_percent: 1_000,
+                ..TextOffsets::REST
+            },
+            false,
+        ),
+        (
+            TextOffsets {
+                scale_percent: 1_000,
+                opacity_percent: 50,
+                ..TextOffsets::REST
+            },
+            true,
+        ),
+    ] {
+        let title = Title {
+            font_size_token: 6,
+            ..CaptionPreset::Social.title("WWWWWWWWWW")
+        };
+        let title =
+            moving(&title, entrance(TextUnit::Letter, offsets)).evaluated_at(TimeCode(0), LENGTH);
+        let layout = title_layout(&title, SIZE).unwrap();
+        let mut frame = vec![0; 640 * 360 * 4];
+        let mut canvas = Canvas {
+            rgba: &mut frame,
+            bounds: TitlePixelBounds {
+                left: 0,
+                top: 0,
+                right: 640,
+                bottom: 360,
+            },
+        };
+        let mut ink = Ink::new([255; 4], title_edge_pixels(&title, &layout));
+        for piece in title_pieces(&title, &layout, SIZE.0) {
+            let larger = |glyph: &kinewright_core::TitleGlyph| {
+                let bounds = glyph.bounds();
+                bounds.right - bounds.left > 640
+            };
+            assert!(piece.glyphs.iter().all(larger), "the whole letter is large");
+            ink.draw(&mut canvas, piece);
+        }
+        // The frame and the reach of the edge around it.
+        assert!(
+            ink.memory() <= 644 * 364 * 2 + 640 * 360 * 4,
+            "{}",
+            ink.memory()
+        );
+        assert_eq!(frame.iter().any(|value| *value > 0), drawn);
+    }
+}
+
+/// The version review looks for a title where `title_drawing` says it is.
+#[test]
+fn a_moving_title_draws_inside_the_place_it_reports() {
+    let fps = kinewright_core::Rational::new(30, 1).unwrap();
+    let swing = TextMove {
+        delay_hundredths: 100,
+        length_frames: 20,
+        ..entrance(
+            TextUnit::Letter,
+            TextOffsets {
+                x_hundredths: 300,
+                y_hundredths: -150,
+                scale_percent: 250,
+                rotation_centidegrees: 9_000,
+                spread_percent: 60,
+                ..TextOffsets::REST
+            },
+        )
+    };
+    let moves = TextMovePreset::ALL.map(|preset| preset.entrance(fps));
+    let mut tightest = 0;
+    for title in [plain("Hey you"), CaptionPreset::Social.title("Hey you")] {
+        for text_move in moves.into_iter().chain([swing]) {
+            for at in 0..30 {
+                let title = moving(&title, text_move).evaluated_at(TimeCode(at), LENGTH);
+                let frame = TitleRasterizer::new().rasterize(&title, SIZE).unwrap();
+                let mut ink: Option<TitlePixelBounds> = None;
+                for (place, pixel) in (0_i32..).zip(frame.rgba.as_chunks::<4>().0) {
+                    if pixel[3] > 0 {
+                        let (left, top) = (place % 640, place / 640);
+                        let here = TitlePixelBounds {
+                            left,
+                            top,
+                            right: left + 1,
+                            bottom: top + 1,
+                        };
+                        ink = Some(ink.map_or(here, |ink| ink.joined(here)));
+                    }
+                }
+                let drawing = title_drawing(&title, SIZE).unwrap();
+                let Some(ink) = ink else { continue };
+                let place = drawing.bounds.unwrap();
+                assert!(place.contains(ink), "frame {at}: {ink:?} in {place:?}");
+                if drawing.moving && drawing.shown > 0.9 {
+                    tightest += 1;
+                    let slack = (place.right - place.left) - (ink.right - ink.left);
+                    assert!(slack <= 6, "frame {at}: {ink:?} in {place:?}");
+                }
+            }
+        }
+    }
+    assert!(tightest > 20, "{tightest}");
 }
 
 #[test]
@@ -269,6 +434,7 @@ fn letter_spacing_opens_the_line_inside_the_same_block() {
     assert!(bounds.right - bounds.left > plain.right - plain.left + 15);
 }
 
+/// At rest every preset shows the plain title, and on the way it does not.
 /// One sheet for each preset, to look at. Set `KINEWRIGHT_TEXT_MOVE_STRIPS` to
 /// a directory to write them.
 #[test]
@@ -292,29 +458,44 @@ fn presets_draw_every_frame_of_a_name_and_a_two_line_title() {
     let frames: &[i64] = if directory.is_some() {
         &[0, 3, 6, 9, 13, 18, 24, 32, 45, 51, 56, 59]
     } else {
-        &[0, 9, 45, 56]
+        &[]
     };
+    // Long enough for the slowest preset to rest on both titles.
+    let length = TimeCode(150);
     for preset in TextMovePreset::ALL {
         let ready = preset.entrance(fps);
         let mut cells = Vec::new();
         for title in [&name, &two_lines] {
             let mut title = moving(title, ready);
             title.lettering.as_mut().unwrap().exit = Some(preset.exit(fps));
-            let full = raster(
-                &Title {
-                    lettering: None,
-                    ..title.clone()
-                },
-                0,
-                SIZE,
-            );
-            for &at in frames {
-                let frame = raster(&title, at, SIZE);
-                if at == 45 && title.text.len() < 12 && ready.length_frames < 14 {
-                    assert_eq!(frame.rgba, full.rgba, "{preset:?} rests");
-                }
-                cells.push(frame);
+            let plain = Title {
+                lettering: None,
+                ..title.clone()
+            };
+            let full = raster(&plain, 0, SIZE);
+            cells.extend(frames.iter().map(|&at| raster(&title, at, SIZE)));
+            let draw = |at| {
+                let shown = title.evaluated_at(TimeCode(at), length);
+                TitleRasterizer::new().rasterize(&shown, SIZE).unwrap()
+            };
+            let rest = title.text_at_rest(length, SIZE).unwrap();
+            assert!(rest.clone().count() > 10, "{preset:?} {rest:?}");
+            for at in [*rest.start(), (rest.start() + rest.end()) / 2, *rest.end()] {
+                assert_eq!(draw(at).rgba, full.rgba, "{preset:?} rests at {at}");
             }
+            let ink = |frame: &FrameTexture| -> u64 {
+                let pixels = frame.rgba.as_chunks::<4>().0.iter();
+                pixels.map(|pixel| u64::from(pixel[3])).sum()
+            };
+            for at in [rest.start() / 2, 149 - (149 - rest.end()) / 2] {
+                let (way, whole) = (ink(&draw(at)), ink(&full));
+                assert!(
+                    way > whole / 20,
+                    "{preset:?} draws at {at}: {way} of {whole}"
+                );
+                assert_ne!(draw(at).rgba, full.rgba, "{preset:?} moves at {at}");
+            }
+            assert_eq!(ink(&draw(0)), 0, "{preset:?} starts with nothing");
         }
         if let Some(directory) = &directory {
             write_sheet(std::path::Path::new(directory), preset, &cells);

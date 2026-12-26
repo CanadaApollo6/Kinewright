@@ -9,6 +9,9 @@ use kinewright_core::{
 mod history_oracle;
 use history_oracle::ApplyHistoryOracle;
 
+#[path = "title_moves/bounds.rs"]
+mod bounds;
+
 const TITLE: ClipId = ClipId(1);
 
 fn rise() -> TextMove {
@@ -148,7 +151,10 @@ fn letters_follow_one_another_in_and_out() {
             "frame {at} is the plain title"
         );
     }
-    assert_eq!(title.text_at_rest(TimeCode(40)), Some(9..=30));
+    assert_eq!(
+        title.text_at_rest(TimeCode(40), (1_920, 1_080)),
+        Some(9..=30)
+    );
     // The first letter leaves first and the last one is gone at the end.
     assert_eq!(opacities(title, 36, 40), [0.0, 0.25, 0.5]);
     assert_eq!(opacities(title, 39, 40), [0.0, 0.0, 0.0]);

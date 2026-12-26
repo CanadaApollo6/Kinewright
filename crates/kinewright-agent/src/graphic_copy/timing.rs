@@ -197,7 +197,7 @@ fn spare_frames<'a>(
         }
     }
     for clip in layers(shot) {
-        let layer = Layer::new(clip)?;
+        let layer = Layer::new(clip, shot.resolution)?;
         if layer.start >= still.end || layer.end() < still.end {
             continue;
         }
@@ -249,7 +249,7 @@ pub(super) fn still_part(
     }
     let mut busy = Vec::new();
     for clip in layers(shot) {
-        let layer = Layer::new(clip)?;
+        let layer = Layer::new(clip, shot.resolution)?;
         if layer.end() > duration {
             return Err(format!("Layer {} ends after the shot.", clip.id));
         }
@@ -297,12 +297,14 @@ fn longest_gap(spans: &mut [Range<i64>], end: i64) -> Option<Range<i64>> {
 /// A layer's place in the shot. Its own frames count from its start.
 struct Layer<'a> {
     clip: &'a Clip,
+    /// The picture size of the shot, which decides how its titles wrap.
+    resolution: (u32, u32),
     start: i64,
     length: i64,
 }
 
 impl<'a> Layer<'a> {
-    fn new(clip: &'a Clip) -> Result<Self, String> {
+    fn new(clip: &'a Clip, resolution: (u32, u32)) -> Result<Self, String> {
         check_layer(clip)?;
         let length = length(clip)?;
         let start = clip.timeline_start.0;
@@ -311,6 +313,7 @@ impl<'a> Layer<'a> {
         }
         Ok(Self {
             clip,
+            resolution,
             start,
             length,
         })
@@ -353,7 +356,7 @@ impl<'a> Layer<'a> {
                 ));
             }
             // More letters take longer to arrive and to leave.
-            match title.text_at_rest(TimeCode(self.length)) {
+            match title.text_at_rest(TimeCode(self.length), self.resolution) {
                 Some(rest) => {
                     spans.push(self.span(0, *rest.start()));
                     spans.push(self.span(rest.end() + 1, self.length));
