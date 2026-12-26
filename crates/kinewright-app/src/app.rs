@@ -9668,14 +9668,18 @@ pub(crate) mod in1_tests {
         engine.request_frame(TimeCode::ZERO);
         let events = engine.events();
         let mut errors = Vec::new();
-        let expiry = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < expiry {
-            while let Ok(event) = events.try_recv() {
-                if let MediaEvent::Error(error) | MediaEvent::StampedError(_, error) = event {
-                    errors.push(error);
+        let mut expiry = Instant::now() + IN1_APP_DEADLINE;
+        while let Some(left) = expiry.checked_duration_since(Instant::now()) {
+            let Ok(event) = events.recv_timeout(left) else {
+                break;
+            };
+            if let MediaEvent::Error(error) | MediaEvent::StampedError(_, error) = event {
+                if errors.is_empty() {
+                    // Observe repeat emissions for two seconds after the decoder responds.
+                    expiry = Instant::now() + Duration::from_secs(2);
                 }
+                errors.push(error);
             }
-            std::thread::sleep(Duration::from_millis(10));
         }
         assert!(
             !errors.is_empty(),
