@@ -122,6 +122,14 @@ impl CarriedLayers {
     }
 }
 
+/// A piece that fits just one original, though it may also be a copy.
+struct Claim {
+    cut: Range<TimeCode>,
+    moved: u64,
+    /// Farthest end among this claim and all those starting earlier.
+    through: TimeCode,
+}
+
 /// One timeline before and after an edit.
 struct Change<'a> {
     /// Additional work to prove equal placements between keys, shared by
@@ -134,7 +142,7 @@ struct Change<'a> {
     /// Several candidates can follow pieces of the same freshly cut parent.
     origins: RefCell<HashMap<ClipId, Option<&'a Clip>>>,
     /// Old timeline intervals that can only have gone to one of the new pieces.
-    taken: RefCell<HashMap<usize, Vec<Range<TimeCode>>>>,
+    taken: RefCell<HashMap<usize, Vec<Claim>>>,
     /// Which cut clip each clip of a track was a part of, for tracks asked about.
     runs: RefCell<HashMap<usize, HashMap<ClipId, usize>>>,
 }
@@ -227,15 +235,18 @@ impl<'a> Change<'a> {
             .min_by_key(|(whole, adjoining, cut)| {
                 let same_parent = self.same_parent(whole, layer);
                 let meets_cut = *adjoining || self.cover_ends_at_cut(track, cut.start, layer.id);
-                // A paste can duplicate a whole tail. It does not displace
-                // the original where the cut itself is still visible.
-                let stationary_cut = meets_cut && cut.start == layer.timeline_start;
+                // A paste can duplicate a whole tail. Give the frames to
+                // the piece that stayed nearer their cut. A more distant
+                // copy breaks ties where both cuts look alike.
+                let distance = cut.start.0.abs_diff(layer.timeline_start.0);
+                let claimed = self.claimed_by(track, originals, cut);
                 (
                     !same_parent,
-                    !stationary_cut,
+                    !(meets_cut && distance == 0),
+                    claimed.is_some_and(|other| other <= distance),
                     !meets_cut,
-                    self.taken(track, originals, cut),
-                    cut.start.0.abs_diff(layer.timeline_start.0),
+                    claimed.is_some(),
+                    distance,
                 )
             })
             .map(|(whole, _, _)| whole)
@@ -293,7 +304,12 @@ impl<'a> Change<'a> {
             }
     }
 
-    fn taken(&self, track: usize, originals: &[&'a Clip], cut: &Range<TimeCode>) -> bool {
+    fn claimed_by(
+        &self,
+        track: usize,
+        originals: &[&'a Clip],
+        cut: &Range<TimeCode>,
+    ) -> Option<u64> {
         let mut taken = self.taken.borrow_mut();
         let ranges = taken.entry(track).or_insert_with(|| {
             let mut unique = Vec::new();
@@ -308,20 +324,30 @@ impl<'a> Change<'a> {
                     && fits.next().is_none()
                     && self.possible_parent(whole, piece)
                 {
-                    unique.push(range);
+                    unique.push(Claim {
+                        moved: range.start.0.abs_diff(piece.timeline_start.0),
+                        through: range.end,
+                        cut: range,
+                    });
                 }
             }
             // Keep the farthest end up to each start, including copies.
-            unique.sort_unstable_by_key(|range| range.start);
+            unique.sort_unstable_by_key(|claim| claim.cut.start);
             let mut end = TimeCode::ZERO;
-            for range in &mut unique {
-                end = end.max(range.end);
-                range.end = end;
+            for claim in &mut unique {
+                end = end.max(claim.cut.end);
+                claim.through = end;
             }
             unique
         });
-        let past = ranges.partition_point(|range| range.start < cut.end);
-        past != 0 && ranges[past - 1].end > cut.start
+        let past = ranges.partition_point(|claim| claim.cut.start < cut.end);
+        ranges[..past]
+            .iter()
+            .rev()
+            .take_while(|claim| claim.through > cut.start)
+            .filter(|claim| claim.cut.end > cut.start)
+            .map(|claim| claim.moved)
+            .min()
     }
 
     fn cover_ends_at_cut(&self, track: usize, at: TimeCode, tail: ClipId) -> bool {
