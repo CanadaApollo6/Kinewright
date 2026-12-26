@@ -1,5 +1,5 @@
-//! A shot has one mixer, but two ways to address it. Frame clips keep their
-//! native device clock. Recordings inherit the project's 48 kHz phase.
+//! Frame clips use the native device clock. Recordings inherit the project's
+//! 48 kHz phase, even inside a shot.
 use super::{
     AudioSampleSpan, COMPOSITE_DEPTH_MAX, CompositeId, HashMap, SoundSegment, SoundSource, Timeline,
 };
@@ -34,6 +34,26 @@ impl Window {
         span.project_start = span.project_start.saturating_add(self.offset);
         span.project_end = span.project_end.saturating_add(self.offset).min(self.end);
         span.from_sample(self.start)
+    }
+
+    fn edges(self) -> [u64; 2] {
+        if self.start < self.end {
+            [self.start, self.end]
+        } else {
+            [0, 0]
+        }
+    }
+
+    fn input_at(self, at: u64) -> Self {
+        Self {
+            offset: self.offset,
+            start: 0,
+            end: if (self.start..self.end).contains(&at) {
+                u64::MAX
+            } else {
+                0
+            },
+        }
     }
 
     fn inside(span: AudioSampleSpan, offset: u64) -> Self {
@@ -87,31 +107,93 @@ impl EditClock {
         rate: u32,
     ) -> Vec<MixRun<'a>> {
         let mut shots = HashMap::new();
-        segments
-            .into_iter()
-            .filter_map(|segment| {
-                let native = || self.frames.place(segment.samples(timeline.fps, rate));
-                let (span, child) = if rate != AUDIO_EDIT_RATE
-                    && let SoundSource::Shot(id) = segment.source
-                    && has_sample_audio(timeline, id, &mut shots, 0)
-                {
-                    let (exact, origin) =
-                        self.project(segment.samples(timeline.fps, AUDIO_EDIT_RATE), rate);
-                    Self::shot(native(), exact, origin)
-                } else if rate != AUDIO_EDIT_RATE && segment.clip.sample_audio().is_some() {
-                    let (exact, _) =
-                        self.project(segment.samples(timeline.fps, AUDIO_EDIT_RATE), rate);
-                    (exact, Self::default())
-                } else {
-                    (native(), Self::default())
-                };
-                (span.project_start < span.project_end).then_some(MixRun {
+        let mut runs = Vec::with_capacity(segments.len());
+        for segment in segments {
+            let native = || self.frames.place(segment.samples(timeline.fps, rate));
+            let (span, child) = if rate != AUDIO_EDIT_RATE
+                && let SoundSource::Shot(id) = segment.source
+                && let audio @ ShotAudio {
+                    recordings: true, ..
+                } = shot_audio(timeline, id, &mut shots, 0)
+            {
+                let (exact, origin) =
+                    self.project(segment.samples(timeline.fps, AUDIO_EDIT_RATE), rate);
+                let (span, child) = Self::shot(native(), exact, origin);
+                if audio.effects {
+                    child.effect_runs(&segment, span, audio.frames, &mut runs);
+                    continue;
+                }
+                (span, child)
+            } else if rate != AUDIO_EDIT_RATE && segment.clip.sample_audio().is_some() {
+                let (exact, _) = self.project(segment.samples(timeline.fps, AUDIO_EDIT_RATE), rate);
+                (exact, Self::default())
+            } else {
+                (native(), Self::default())
+            };
+            if span.project_start < span.project_end {
+                runs.push(MixRun {
                     segment,
                     span,
                     child,
-                })
-            })
-            .collect()
+                });
+            }
+        }
+        runs
+    }
+
+    // Crop the result of the effects. Each active clock must still supply
+    // the child's preroll and lookahead, even for a clip outside the crop.
+    fn effect_runs<'a>(
+        self,
+        segment: &SoundSegment<'a>,
+        span: AudioSampleSpan,
+        has_frames: bool,
+        runs: &mut Vec<MixRun<'a>>,
+    ) {
+        let mut frames = self.frames;
+        if !has_frames {
+            frames.end = 0;
+        }
+        let [frame_start, frame_end] = frames.edges();
+        let [sample_start, sample_end] = self.samples.edges();
+        let mut edges = [frame_start, frame_end, sample_start, sample_end];
+        edges.sort_unstable();
+        for (&start, &end) in edges.iter().zip(&edges[1..]) {
+            if start == end {
+                continue;
+            }
+            let frames = frames.input_at(start);
+            let samples = self.samples.input_at(start);
+            if frames.end == 0 && samples.end == 0 {
+                continue;
+            }
+            let project = |at| span.project_start.saturating_add(at - span.source_start);
+            let part = AudioSampleSpan {
+                project_start: project(start),
+                project_end: project(end),
+                source_start: start,
+                source_end: end,
+            };
+            let run = MixRun {
+                segment: segment.clone(),
+                span: part,
+                child: Self {
+                    frames,
+                    samples,
+                    ..self
+                },
+            };
+            if let Some(left) = runs.last_mut()
+                && left.shares_cut(&run)
+            {
+                // The left frame and the right recording share a device sample.
+                // Nonlinear effects have to process their sum once.
+                left.child.frames.end = u64::MAX;
+                left.child.samples.end = u64::MAX;
+            } else {
+                runs.push(run);
+            }
+        }
     }
 
     fn project(self, edit: AudioSampleSpan, rate: u32) -> (AudioSampleSpan, i128) {
@@ -160,28 +242,69 @@ impl EditClock {
     }
 }
 
-fn has_sample_audio(
+impl MixRun<'_> {
+    fn shares_cut(&self, next: &Self) -> bool {
+        let flat = |run: &SoundSegment<'_>| {
+            run.clip.audio_gain_curve.is_none()
+                && run.clip.audio_fade_in_frames.0 == 0
+                && run.clip.audio_fade_out_frames.0 == 0
+                && run.clip.transition_in.is_none()
+        };
+        let (left, right) = (&self.segment, &next.segment);
+        self.span == next.span
+            && left.track.id == right.track.id
+            && left.source == right.source
+            && left.project.end == right.project.start
+            && left.source_range.end == right.source_range.start
+            && self.child.origin == next.child.origin
+            && self.child.frames.offset == next.child.frames.offset
+            && self.child.samples.offset == next.child.samples.offset
+            && self.child.frames.end != next.child.frames.end
+            && self.child.samples.end != next.child.samples.end
+            && left.clip.audio_gain_tenth_db == right.clip.audio_gain_tenth_db
+            && flat(left)
+            && flat(right)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ShotAudio {
+    frames: bool,
+    recordings: bool,
+    effects: bool,
+}
+
+fn shot_audio(
     timeline: Timeline<'_>,
     id: CompositeId,
-    known: &mut HashMap<CompositeId, bool>,
+    known: &mut HashMap<CompositeId, ShotAudio>,
     depth: usize,
-) -> bool {
-    if let Some(present) = known.get(&id) {
-        return *present;
+) -> ShotAudio {
+    if let Some(audio) = known.get(&id) {
+        return *audio;
     }
-    let present = depth < COMPOSITE_DEPTH_MAX
-        && timeline.project.composite_timeline(id).is_some_and(|shot| {
-            shot.tracks
-                .iter()
-                .flat_map(|track| &track.clips)
-                .any(|clip| {
-                    clip.sample_audio().is_some()
-                        || clip
-                            .content
-                            .composite()
-                            .is_some_and(|child| has_sample_audio(shot, child, known, depth + 1))
-                })
-        });
-    known.insert(id, present);
-    present
+    let mut audio = ShotAudio::default();
+    if depth < COMPOSITE_DEPTH_MAX
+        && let Some(shot) = timeline.project.composite_timeline(id)
+    {
+        let mix = shot.audio_mix;
+        audio.effects =
+            !mix.master.effects.is_empty() || mix.buses.iter().any(|bus| !bus.effects.is_empty());
+        for clip in shot.tracks.iter().flat_map(|track| &track.clips) {
+            if let Some(child) = clip.content.composite() {
+                let nested = shot_audio(shot, child, known, depth + 1);
+                audio.frames |= nested.frames;
+                audio.recordings |= nested.recordings;
+                audio.effects |= nested.effects;
+            } else {
+                audio.frames |= clip.content.is_media();
+                audio.recordings |= clip.sample_audio().is_some();
+            }
+            if audio.frames && audio.recordings && audio.effects {
+                break;
+            }
+        }
+    }
+    known.insert(id, audio);
+    audio
 }
