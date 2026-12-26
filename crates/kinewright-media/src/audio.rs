@@ -4516,6 +4516,18 @@ fn mixer_runs(
     output_rate: u32,
     clock: EditClock,
 ) -> Result<Vec<MixRun<'_>>, MediaError> {
+    let mut runs = resolved_runs(timeline, shot, input.clone(), output_rate, clock)?;
+    clock.pair_inputs(&mut runs, timeline, output_rate, &input)?;
+    Ok(runs)
+}
+
+fn resolved_runs(
+    timeline: Timeline<'_>,
+    shot: Option<TrackKind>,
+    input: std::ops::Range<u64>,
+    output_rate: u32,
+    clock: EditClock,
+) -> Result<Vec<MixRun<'_>>, MediaError> {
     if timeline.duration <= TimeCode::ZERO {
         return Ok(Vec::new());
     }
@@ -4534,18 +4546,8 @@ fn mixer_runs(
         {
             runs.clear();
         }
-        if clock.edge().is_some() {
-            // A child need only plan the part of its shot this processor reads.
-            // Its own lookahead is added by the nested mixer.
-            for run in &mut runs {
-                if let SoundSource::Shot(_) = run.segment.source {
-                    let span = &mut run.span;
-                    let length = input.end.min(span.project_end) - span.project_start;
-                    span.source_end = span
-                        .source_end
-                        .min(span.source_start.saturating_add(length));
-                }
-            }
+        if let Some(edge) = clock.edge() {
+            runs.retain_mut(|run| run.trim_for_edge(edge, &input));
         }
     }
     Ok(runs)
@@ -4629,17 +4631,24 @@ impl MixRun<'_> {
                     decoder: None,
                 }
             }
-            SoundSource::Shot(composite) => SoundFeed::Shot {
-                composite,
-                mixer: Box::new(AudioMixer::nested(
+            SoundSource::Shot(composite) => {
+                let mut mixer = Box::new(AudioMixer::nested(
                     timeline,
                     self.segment.track.kind,
                     composite,
                     samples.source_start..samples.source_end,
                     setup,
                     self.child,
-                )?),
-            },
+                )?);
+                if let Input::Paired(tap) | Input::Joined(tap) = self.input
+                    && let Some(child) = timeline.project.composite_timeline(composite)
+                    && let Some(edge) = &mut mixer.edge
+                {
+                    let delay = matches!(self.input, Input::Joined(_)).then_some(mixer.latency);
+                    edge.share_inputs(tap, child, delay);
+                }
+                SoundFeed::Shot { composite, mixer }
+            }
         })
     }
 }
@@ -4830,19 +4839,17 @@ impl AudioMixer {
             output_rate,
         ))
         .unwrap_or(0);
-        let offset = clock.frame_offset();
-        let mut decode_from =
-            seek_decode_start(timeline, samples.start.saturating_sub(offset), output_rate);
-        if decode_from > 0 {
-            decode_from += offset;
-        }
+        let decode_from = clock.decode_start(timeline, samples.start, output_rate);
         let end_sample = samples.end.saturating_add(latency);
         let runs = mixer_runs(timeline, shot, decode_from..end_sample, output_rate, clock)?;
         let mut processor =
             AudioMixProcessor::new(timeline, output_rate, usize::from(output_channels), None);
         let mut edge = clock
             .edge()
-            .filter(|_| runs.iter().any(|run| run.input == Input::Detector))
+            .filter(|_| {
+                runs.iter()
+                    .any(|run| matches!(run.input, Input::Detector | Input::Paired(_)))
+            })
             .map(|edge| {
                 Box::new(EdgeMix::new(
                     edge,
@@ -4920,7 +4927,7 @@ impl AudioMixer {
     pub(crate) fn update_audio_mix(&mut self, timeline: Timeline<'_>) {
         self.processor.update_audio_mix(timeline);
         if let Some(edge) = &mut self.edge {
-            edge.detector.update_audio_mix(timeline);
+            edge.update_audio_mix(timeline);
         }
         for source in &mut self.sources {
             if let SoundFeed::Shot { composite, mixer } = &mut source.feed
@@ -5112,15 +5119,19 @@ impl AudioMixer {
                 .unwrap_or(usize::MAX)
                 .saturating_mul(self.output_channels)
                 .min(sample_count);
-            let tracks = match (&mut self.edge, source.input) {
-                (Some(edge), Input::Detector) => &mut edge.context,
-                (Some(edge), Input::Program) => &mut edge.program,
-                _ => &mut *track_buffers,
-            };
-            let track = tracks
-                .entry(source.track)
-                .or_insert_with(|| vec![0.0; sample_count]);
-            source.add_samples(&mut track[start..end])?;
+            if let (Some(edge), Input::Paired(_)) = (&mut self.edge, source.input) {
+                edge.add_pair(source, sample_count, start..end)?;
+            } else {
+                let tracks = match (&mut self.edge, source.input) {
+                    (Some(edge), Input::Detector) => &mut edge.context,
+                    (Some(edge), Input::Program) => &mut edge.program,
+                    _ => &mut *track_buffers,
+                };
+                let track = tracks
+                    .entry(source.track)
+                    .or_insert_with(|| vec![0.0; sample_count]);
+                source.add_samples(&mut track[start..end])?;
+            }
             if overlap_end >= source.project_sample_end {
                 source.retire();
             }

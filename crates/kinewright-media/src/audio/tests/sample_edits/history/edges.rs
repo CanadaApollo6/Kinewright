@@ -295,18 +295,104 @@ fn denoise_uses_shared_bin_gains_on_the_recording_tail() {
     check_restoration(&denoise_effect(1, 240, Some(-300)), false);
 }
 
+fn declick() -> Effect {
+    audio_effect(
+        1,
+        "audio_declick",
+        &[
+            ("max_click_milliseconds", 1),
+            ("detector_threshold_tenth_db", 240),
+            ("lookahead_milliseconds", 3),
+        ],
+    )
+}
+
 #[test]
 fn click_repair_listens_to_the_whole_mix() {
-    check_restoration(
-        &audio_effect(
-            1,
-            "audio_declick",
-            &[
-                ("max_click_milliseconds", 1),
-                ("detector_threshold_tenth_db", 240),
-                ("lookahead_milliseconds", 3),
-            ],
-        ),
-        true,
-    );
+    check_restoration(&declick(), true);
+}
+
+#[test]
+fn an_earlier_trimmed_child_edge_still_drives_the_parent_limiter() {
+    for (rate, edge, _) in [CUT_44100, CUT_96000] {
+        let (_media, mut doc) = mixed_bed(rate, false, 0..0);
+        let start = usize::try_from(frame_to_samples(TimeCode(2), rate, doc.fps)).unwrap();
+        let end = usize::try_from(frame_to_samples(TimeCode(3), rate, doc.fps)).unwrap();
+        let half = usize::try_from(rate).unwrap();
+        let mut pcm = vec![0.0; 2 * half];
+        pcm[half + 2 * edge..half + 2 * edge + 2].copy_from_slice(&[1.0, -0.5]);
+        pcm[2 * start..2 * end]
+            .as_chunks_mut::<2>()
+            .0
+            .fill([0.25, 0.125]);
+        let fixture = GeneratedMedia::from_bytes("child-edge", "wav", &wav_f32(&pcm, rate, 2));
+        doc.media_pool[0].path = fixture.path().to_owned();
+        doc.composites[0].audio_mix.master.effects = vec![audio_effect(1, "audio_gate", &[])];
+        trim(&mut doc, 1, 2);
+        for at in [0, 2] {
+            Operation::AddClip {
+                track: TrackId(1),
+                asset: AssetId(1),
+                at: TimeCode(at),
+                source: TimeCode(at)..TimeCode(at + 1),
+            }
+            .apply(&mut doc)
+            .unwrap();
+        }
+        wrap_audio(&mut doc, 2);
+        doc.composites[1].audio_mix.master.effects = limiter();
+        doc.validate().unwrap();
+        let mut input = pcm[..2 * end].to_vec();
+        input[2 * edge..2 * edge + 2].copy_from_slice(&[1.0, -0.5]);
+        let expected = limited(rate, input);
+        assert!(expected[2 * end - 2] < 0.24);
+        check_seeks(&doc, rate, &expected, &[0, 1, 2]);
+    }
+}
+
+#[test]
+fn a_shared_click_uses_the_recordings_own_interpolation_neighbours() {
+    let click = declick();
+    for (rate, edge, frame) in [CUT_44100, CUT_96000] {
+        let (_media, mut doc) = mixed_bed(rate, false, 0..0);
+        let half = usize::try_from(rate).unwrap();
+        let mut pcm = vec![0.0; 2 * half];
+        let (picture, recording) = pcm.split_at_mut(half);
+        for (i, (other, signal)) in picture
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(recording.as_chunks_mut::<2>().0)
+            .enumerate()
+        {
+            let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+            *signal = match i.cmp(&edge) {
+                std::cmp::Ordering::Less => [0.0625, -0.125],
+                std::cmp::Ordering::Equal => [0.5, -0.25],
+                std::cmp::Ordering::Greater => [0.1875, 0.125],
+            };
+            if i + 2 < edge {
+                signal[0] += sign / 32.0;
+                signal[1] += sign / 16.0;
+            }
+            if i != edge {
+                *other = [sign / 1024.0 - signal[0], sign / 2048.0 - signal[1]];
+            }
+        }
+        let alone = process_buffer_static(&click, rate, 2, recording).unwrap();
+        check_pcm(&alone[2 * edge..2 * frame], &[0.5, -0.25]);
+        let fixture = GeneratedMedia::from_bytes("repaired-edge", "wav", &wav_f32(&pcm, rate, 2));
+        doc.media_pool[0].path = fixture.path().to_owned();
+        let dry = playback(&doc, 0, rate);
+        let report = detect_clicks(&dry, 2, rate, 240, 1);
+        assert_eq!(report.spans, [(edge as u64, edge as u64 + 2)]);
+        let mut expected = process_buffer_static(&click, rate, 2, &dry).unwrap();
+        doc.composites[0].audio_mix.master.effects = vec![click.clone()];
+        check_pcm(&playback(&doc, 0, rate), &expected);
+        expected[..2 * edge].fill(0.0);
+        // Both tangents are zero. At 1/4 the second endpoint has weight 5/32.
+        expected[2 * edge..2 * frame].copy_from_slice(&[0.082_031_25, -0.085_937_5]);
+        trim(&mut doc, 1, 2);
+        check_seeks(&doc, rate, &expected, &[0, 1]);
+    }
 }
