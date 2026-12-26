@@ -420,6 +420,7 @@ fn settle_voice_owner(ui: &mut Inspector) {
 
 #[test]
 fn studio_isolation_applies_one_owned_take_and_restores_the_recording() {
+    use kinewright_core::Analysis as _;
     let mut fixtures = crate::studio::tests::fixtures();
     let mut ui = studio_inspector(&mut fixtures);
     ui.convert();
