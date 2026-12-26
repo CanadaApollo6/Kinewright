@@ -2898,6 +2898,96 @@ mod tests {
     };
 
     #[test]
+    fn cc8_video_cache_includes_each_interpretation_input() {
+        use kinewright_core::{
+            ColorContext, Insertion, IntentId, SourceInterpretation, VersionedIntent,
+        };
+
+        let asset = MediaAsset {
+            id: AssetId(1),
+            path: "colour.mov".into(),
+            name: "colour".into(),
+            kind: kinewright_core::MediaKind::Video,
+            fps: Rational::new(30, 1).unwrap(),
+            duration: TimeCode(10),
+            color_description: pq_source(),
+            resolution: Some((320, 180)),
+            remote_locator: None,
+            source_fingerprint: MediaSourceFingerprint::unknown(),
+            assumed_from: None,
+            hdr_source_metadata: Vec::new(),
+        };
+        let mut doc = single_clip_document(asset);
+        let key = |doc: &Document| {
+            doc.validate().unwrap();
+            let mut keys = document_source_keys(doc, RenderScale::FullResolution, None, None);
+            assert_eq!(keys.len(), 1);
+            keys.drain().next().unwrap()
+        };
+        let sdr = key(&doc);
+        doc.color_context = ColorContext::hdr_rec2020();
+        let hdr = key(&doc);
+        assert_ne!(sdr, hdr, "project space");
+        doc.color_context
+            .management
+            .working_reference
+            .reference_white_nits = 160;
+        let white = key(&doc);
+        assert_ne!(hdr, white, "reference white");
+        doc.color_context.management.working_reference.peak_nits = 2000;
+        let peak = key(&doc);
+        assert_ne!(white, peak, "reference peak");
+        doc.color_context.management.sources.insert(
+            AssetId(1),
+            SourceInterpretation::Explicit {
+                transfer: ColorTransfer::AribStdB67,
+                primaries: ColorPrimaries::Bt2020,
+                white: ColorWhitePoint::D65,
+                ref_white_nits: 160,
+                ref_peak_nits: 2000,
+                gamma_rule_version: 1,
+                insertion: Insertion::AppearancePreserving,
+                input_intent: VersionedIntent::new(IntentId::None),
+            },
+        );
+        assert_ne!(
+            peak,
+            key(&doc),
+            "locked HLG interpretation of the same bytes"
+        );
+        doc.color_context.management.sources.clear();
+        assert_eq!(key(&doc), peak, "undo lock");
+        doc.color_context = ColorContext::sdr_rec709();
+        assert_eq!(key(&doc), sdr, "undo project space");
+    }
+
+    #[test]
+    fn cc8_generated_demand_drops_incompatible_rasters_and_reuses_undo() {
+        let mut doc = title_document(vec![]);
+        let keys = |doc: &Document| {
+            let demand = reader_demand(
+                doc,
+                TimeCode::ZERO,
+                doc.resolution,
+                RenderScale::FullResolution,
+                0,
+                &mut FrameSizes::default(),
+            )
+            .unwrap();
+            assert_eq!(demand.generated_keys.len(), 1);
+            demand.generated_keys
+        };
+        let original = keys(&doc);
+        doc.color_context = kinewright_core::ColorContext::hdr_rec2020();
+        let hdr = keys(&doc);
+        assert_ne!(original, hdr);
+        doc.color_context.management.working_reference.peak_nits = 2000;
+        assert_ne!(hdr, keys(&doc));
+        doc.color_context = kinewright_core::ColorContext::sdr_rec709();
+        assert_eq!(original, keys(&doc));
+    }
+
+    #[test]
     fn s3b_u2_second_paused_upload_moves_zero_bytes() {
         let mut renderer = test_renderer().expect("actual GPU required");
         let document = title_document(vec![]);
