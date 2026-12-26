@@ -429,8 +429,7 @@ fn actual_capacity_charges_metadata_spare_storage_and_maps() {
     );
 }
 
-#[test]
-fn skin_domain_refuses_only_coincident_active_frames_in_hdr() {
+fn skin_preset() -> (Document, ClipId, EffectId) {
     let case = history_oracle::operation_cases()
         .remove("AddEffect")
         .unwrap();
@@ -451,6 +450,58 @@ fn skin_domain_refuses_only_coincident_active_frames_in_hdr() {
     Operation::AddEffect { clip, effect }
         .apply(&mut doc)
         .unwrap();
+    (doc, clip, id)
+}
+
+#[test]
+fn skin_domain_recovery_allows_hdr_retry_without_discarding_automation() {
+    let choose = Operation::SetColorContext {
+        color_context: ColorContext::hdr_rec2020(),
+    };
+    for animated in [false, true] {
+        let (mut doc, clip, effect) = skin_preset();
+        if animated {
+            Operation::SetEffectKeyframes {
+                clip,
+                effect,
+                name: "matte_qualifier_enabled".into(),
+                curve: serde_json::from_value(json!({"keyframes":[
+                    {"at":0,"value":1,"interpolation":"hold"}
+                ]}))
+                .unwrap(),
+            }
+            .apply(&mut doc)
+            .unwrap();
+        }
+        let before = doc.clone();
+        let err = choose.apply(&mut doc).unwrap_err();
+        let event =
+            IncidentObservation::from_op_error(&err, IncidentSubject::Project, TimelineRevision(0));
+        assert_eq!(event.code, IncidentCode::ColorNodeDomainUnsupported);
+        assert_eq!(event.subject, IncidentSubject::Clip(clip));
+        let actions = policy_recovery(event.code, event.subject, &event.evidence);
+        for action in &actions {
+            if let RecoveryKind::Operation(operation) = &action.kind {
+                operation.apply(&mut doc).unwrap();
+                choose
+                    .apply(&mut doc)
+                    .expect("offered recovery must unblock HDR");
+            }
+        }
+        if animated {
+            assert_eq!(actions.len(), 1);
+            assert!(matches!(actions[0].kind, RecoveryKind::Explain(_)));
+            assert_eq!(doc, before);
+        } else {
+            assert_eq!(actions[0].label, "Disable qualifier");
+            assert_eq!(doc.color_context, ColorContext::hdr_rec2020());
+        }
+    }
+}
+
+#[test]
+fn skin_domain_refuses_only_coincident_active_frames_in_hdr() {
+    let (mut doc, clip, id) = skin_preset();
     let before = doc.clone();
     let choose = Operation::SetColorContext {
         color_context: ColorContext::hdr_rec2020(),
@@ -628,6 +679,37 @@ fn render_failures_record_location_and_only_settings_offer_reset() {
             }
         );
     }
+}
+
+#[test]
+fn metadata_conflicts_compare_shared_claims_without_a_selected_record() {
+    use HdrMetadataKind::{ContentLight, MasteringDisplay};
+    let mut asset = hdr_asset();
+    let claim = |kind, field: &str, value: &str| HdrMetadataRecord {
+        scope: HdrMetadataScope::Stream,
+        kind,
+        fields: [(field.into(), value.into())].into(),
+    };
+    asset.hdr_source_metadata = vec![
+        claim(ContentLight, "max_content", "800"),
+        claim(MasteringDisplay, "red_x", "35400/50000"),
+        claim(ContentLight, "max_average", "50"),
+        claim(MasteringDisplay, "red_x", "0.708"),
+        claim(ContentLight, "max_content", "0800"),
+    ];
+    for kind in [ContentLight, MasteringDisplay] {
+        let report = asset.hdr_metadata_report(kind);
+        assert_eq!(report.status, HdrMetadataStatus::Partial);
+        assert_eq!(report.selected, None);
+        assert!(report.conflicts.is_empty());
+    }
+    asset
+        .hdr_source_metadata
+        .push(claim(ContentLight, "max_content", "1000"));
+    let report = asset.hdr_metadata_report(ContentLight);
+    assert_eq!(report.status, HdrMetadataStatus::Partial);
+    assert_eq!(report.selected, None);
+    assert_eq!(report.conflicts, [0, 4, 5]);
 }
 
 #[test]
