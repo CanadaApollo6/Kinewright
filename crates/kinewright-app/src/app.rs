@@ -1029,6 +1029,10 @@ impl KinewrightApp {
                 "Wait for the export to finish, or cancel it, before turning on Studio".into();
             return;
         }
+        if self.focused().blender_busy() {
+            self.status = "Finish or cancel the Blender job before turning on Studio.".into();
+            return;
+        }
         if !self.focused().document.blender_scenes.is_empty() {
             self.status = "Studio does not support Blender scenes.".into();
             return;
@@ -1595,7 +1599,6 @@ impl KinewrightApp {
         self.focused().retire_media();
         self.visual_cache = crate::visual_cache::VisualCache::new(crossbeam_channel::never());
         self.focused_mut().studio.feedback.cancel_recovery_retry();
-        self.focused_mut().blender.leave_project();
         self.focused_project = index;
         self.show_project_tool();
         if let Some(context) = self.focused().studio.selection.clone() {

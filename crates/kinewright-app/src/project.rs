@@ -559,7 +559,7 @@ impl ProjectSession {
             viewer_tool: None,
             transparent_export: None,
         };
-        let ports = session.media();
+        let ports = session.branch_media();
         session.threads.push(AgentThread::new(
             &session.core,
             "Thread 1",

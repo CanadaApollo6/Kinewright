@@ -1,13 +1,14 @@
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::mpsc::TryRecvError,
+    sync::{Arc, Weak, mpsc::TryRecvError},
     time::{Duration, Instant},
 };
 
 use eframe::egui;
 use kinewright_core::{
-    AssetId, BlenderScene, BlenderSceneId, Command, LegacyMediaIdentity, MAIN_TIMELINE, Operation,
+    Analysis, AssetId, BlenderScene, BlenderSceneId, Command, LegacyMediaIdentity, MAIN_TIMELINE,
+    Operation,
 };
 use kinewright_project::blender::{self, Installation, Progress, RenderSettings};
 
@@ -29,10 +30,13 @@ pub(crate) struct Workflow {
     choices: BTreeMap<(BlenderSceneId, String), RenderSettings>,
     error: Option<String>,
     sources: Sources,
+    branches: Vec<Weak<dyn Analysis>>,
     #[cfg(test)]
     responder: Option<tests::Responder>,
     #[cfg(test)]
     refuse_spawn: bool,
+    #[cfg(test)]
+    active_job: Option<(LegacyMediaIdentity, Progress)>,
 }
 
 struct Pending {
@@ -51,11 +55,22 @@ enum Publication {
     Asset(AssetId, PathBuf),
 }
 
+type SourceResult = (blender::SourceChecks, Vec<BlenderScene>);
+
 #[derive(Default)]
 struct Sources {
-    checking: Option<(Access, Worker<Vec<BlenderScene>>)>,
+    checking: Option<(Access, Worker<SourceResult>)>,
+    checks: blender::SourceChecks,
     next: Option<Instant>,
     newer: Vec<BlenderScene>,
+}
+
+impl Sources {
+    fn defer(&mut self, ctx: &egui::Context) {
+        let delay = Duration::from_secs(5);
+        self.next = Some(Instant::now() + delay);
+        ctx.request_repaint_after(delay);
+    }
 }
 
 impl Workflow {
@@ -85,10 +100,21 @@ impl ProjectSession {
         }
     }
 
-    fn blender_progress(
-        &self,
-        lookup: impl Fn(LegacyMediaIdentity) -> Option<Progress>,
-    ) -> Option<(LegacyMediaIdentity, Progress)> {
+    // A retiring server can still be finishing a job under its pre-Save grant.
+    pub(crate) fn branch_media(&mut self) -> crate::media_access::MediaPorts {
+        let ports = self.media();
+        self.blender
+            .branches
+            .retain(|port| port.strong_count() != 0);
+        self.blender.branches.push(Arc::downgrade(&ports.analysis));
+        ports
+    }
+
+    pub(super) fn blender_busy(&self) -> bool {
+        self.blender.pending.is_some() || self.blender_progress().is_some()
+    }
+
+    fn blender_progress(&self) -> Option<(LegacyMediaIdentity, Progress)> {
         if self.project_path.is_none() || self.ja1_read_only() || self.is_owned() {
             return None;
         }
@@ -105,20 +131,27 @@ impl ProjectSession {
         std::iter::once(grant.identity())
             .chain(worker)
             .chain(
-                self.threads
+                self.blender
+                    .branches
                     .iter()
-                    .filter(|thread| thread.mcp_server.is_some())
-                    .filter_map(|thread| thread.blender_identity),
+                    .filter_map(Weak::upgrade)
+                    .filter_map(|port| port.visual_cache_identity()),
             )
-            .find_map(|id| lookup(id).map(|progress| (id, progress)))
+            .find_map(|id| {
+                #[cfg(test)]
+                if let Some(active) = self.blender.active_job.filter(|(owner, _)| *owner == id) {
+                    return Some(active);
+                }
+                blender::active_job(id).map(|progress| (id, progress))
+            })
     }
 
     pub(crate) fn stop_blender(&mut self) {
-        self.blender.pending = None;
-        self.blender.sources = Sources::default();
-        if let Some((id, progress)) = self.blender_progress(blender::active_job) {
+        if let Some((id, progress)) = self.blender_progress() {
             let _ = blender::cancel_job(id, progress.id);
         }
+        self.blender.pending = None;
+        self.blender.sources = Sources::default();
     }
 
     fn publish_blender(
@@ -144,9 +177,8 @@ impl ProjectSession {
     ) -> Result<Option<Stage>, String> {
         match output {
             Output::Setup(choice) => return Ok(Some(Stage::Setup(choice))),
-            Output::Dismiss => {}
             Output::Scene(scene, info, allowed) => {
-                let previous = request.action.scene();
+                let (_, previous) = request.action.input();
                 let choice = previous
                     .and_then(|old| self.blender.choices.get(&(old.id, old.sha256.clone())));
                 let scripts = match allowed {
@@ -170,6 +202,7 @@ impl ProjectSession {
             Output::Scripts(allow) => {
                 if let Some(panel) = &mut self.blender.panel {
                     panel.scripts = if allow {
+                        panel.blocked = false;
                         Scripts::Allowed
                     } else {
                         Scripts::Off
@@ -230,11 +263,15 @@ impl ProjectSession {
         let Some(mut pending) = self.blender.pending.take() else {
             return Ok(());
         };
-        if matches!(pending.stage, Stage::Publishing(_)) && self.media_placement_pending() {
+        // A dropped video advances the revision twice, for the asset and its placement.
+        if self.media_placement_pending() {
             self.blender.pending = Some(pending);
             return Ok(());
         }
         if let Stage::Publishing(publication) = pending.stage {
+            if !pending.request.access.current(self) {
+                return Err(STALE.into());
+            }
             match publication {
                 Publication::Scene(panel)
                     if self.document.blender_scenes.contains(&panel.scene) =>
@@ -296,18 +333,11 @@ impl KinewrightApp {
                 return;
             }
         };
-        if session.blender.pending.is_some()
-            || session.blender_progress(blender::active_job).is_some()
-        {
+        if session.blender_busy() {
             self.status = "Another Blender job is running.".into();
             return;
         }
-        let request = Request {
-            access,
-            revision: session.revision,
-            action,
-        };
-        self.launch_blender(request, Start::Discover);
+        self.launch_blender(Request { access, action }, Start::Discover(None));
     }
 
     fn launch_blender(&mut self, request: Request, start: Start) {
@@ -373,13 +403,17 @@ impl KinewrightApp {
                     ctx.request_repaint_after(Duration::from_millis(250));
                     return;
                 }
-                Ok(newer) if owner.project == access.project && owner.grant == access.grant => {
+                Ok((checks, newer))
+                    if owner.project == access.project && owner.grant == access.grant =>
+                {
+                    sources.checks = checks;
                     sources.newer = newer;
                 }
                 _ => sources.newer.clear(),
             }
             sources.checking = None;
-            sources.next = Some(Instant::now() + Duration::from_secs(5));
+            sources.defer(ctx);
+            return;
         }
         if let Some(delay) = sources
             .next
@@ -388,17 +422,24 @@ impl KinewrightApp {
             ctx.request_repaint_after(delay);
             return;
         }
+        let mut checks = std::mem::take(&mut sources.checks);
         let scenes = session.document.blender_scenes.clone();
         let project = access.project.clone();
         match self.blender_worker(access.clone(), move |cancelled| {
-            scenes
+            let newer = scenes
                 .into_iter()
-                .filter(|scene| blender::source_changed(&project, scene, cancelled))
-                .collect()
+                .filter(|scene| checks.changed(&project, scene, cancelled))
+                .collect();
+            (checks, newer)
         }) {
-            Ok(worker) => self.focused_mut().blender.sources.checking = Some((access, worker)),
-            Err(error) => self.status = error,
+            Ok(worker) => {
+                self.focused_mut().blender.sources.checking = Some((access, worker));
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+            Err(error) => {
+                self.status = error;
+                self.focused_mut().blender.sources.defer(ctx);
+            }
         }
-        ctx.request_repaint_after(Duration::from_millis(250));
     }
 }

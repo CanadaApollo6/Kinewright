@@ -7,9 +7,7 @@ use std::{
     },
 };
 
-use kinewright_core::{
-    Analysis, BlenderScene, BlenderSceneId, LegacyMediaGrant, MediaAsset, TimelineRevision,
-};
+use kinewright_core::{Analysis, BlenderScene, BlenderSceneId, LegacyMediaGrant, MediaAsset};
 use kinewright_project::blender::{self, Installation, Job, RenderSettings, SceneInfo};
 
 use crate::project::{ProjectPathHandle, ProjectSession};
@@ -131,13 +129,13 @@ pub(super) enum Action {
 }
 
 impl Action {
-    pub fn scene(&self) -> Option<&BlenderScene> {
+    pub fn input(&self) -> (BlenderSceneId, Option<&BlenderScene>) {
         match self {
-            Self::Import(..) => None,
+            Self::Import(_, id) => (*id, None),
             Self::Inspect(scene)
             | Self::Update(scene)
             | Self::Scripts(scene, _)
-            | Self::Render(scene, ..) => Some(scene),
+            | Self::Render(scene, ..) => (scene.id, Some(scene)),
         }
     }
 }
@@ -145,13 +143,11 @@ impl Action {
 #[derive(Clone)]
 pub(super) struct Request {
     pub access: Access,
-    pub revision: TimelineRevision,
     pub action: Action,
 }
 
 pub(super) enum Start {
-    Discover,
-    Choose,
+    Discover(Option<PathBuf>),
     Approve(Installation),
 }
 
@@ -161,7 +157,6 @@ pub(super) enum Output {
     Scripts(bool),
     Preview(eframe::egui::ColorImage, bool),
     Asset(Box<MediaAsset>, bool, bool),
-    Dismiss,
 }
 
 impl Output {
@@ -182,13 +177,11 @@ impl Output {
 
 impl Request {
     pub fn current(&self, session: &ProjectSession) -> bool {
+        let (id, previous) = self.action.input();
+        let scenes = &session.document.blender_scenes;
         self.access.current(session)
-            && self
-                .action
-                .scene()
-                .is_none_or(|scene| session.document.blender_scenes.contains(scene))
-            && (!matches!(self.action, Action::Update(_) | Action::Import(..))
-                || self.revision == session.revision)
+            && scenes.iter().find(|scene| scene.id == id) == previous
+            && (previous.is_some() || scenes.len() < BlenderScene::PROJECT_LIMIT)
     }
 
     pub fn execute(
@@ -207,18 +200,7 @@ impl Request {
                 installation.approve()?;
                 installation
             }
-            Start::Discover | Start::Choose => {
-                let candidate = if matches!(start, Start::Choose) {
-                    let Some(path) = rfd::FileDialog::new()
-                        .set_title("Choose Blender")
-                        .pick_file()
-                    else {
-                        return Ok(Output::Dismiss);
-                    };
-                    Some(path)
-                } else {
-                    None
-                };
+            Start::Discover(candidate) => {
                 match Installation::discover(candidate.as_deref(), cancelled) {
                     Ok(found) if found.approved() => found,
                     choice => return Ok(Output::Setup(choice)),

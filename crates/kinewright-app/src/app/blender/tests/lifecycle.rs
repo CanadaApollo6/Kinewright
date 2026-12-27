@@ -1,5 +1,5 @@
-use super::*;
 use super::super::{Progress, STALE};
+use super::*;
 
 #[test]
 fn tab_switch_keeps_setup_in_the_owning_project() {
@@ -110,12 +110,16 @@ fn simultaneous_video_probe_and_blender_import_keep_both_edits_and_place_only_vi
     bench.app.import_media_path(scene().source_path.into());
     drop(std::mem::take(&mut bench.app.media_workers));
     let path = dir.path("footage.mov");
-    bench.app.probe_tx.send((
-        bench.app.focused().id,
-        path.clone(),
-        Ok(*asset(&path)),
-        crate::app::ImportSource::External,
-    )).unwrap();
+    bench
+        .app
+        .probe_tx
+        .send((
+            bench.app.focused().id,
+            path.clone(),
+            Ok(*asset(&path)),
+            crate::app::ImportSource::External,
+        ))
+        .unwrap();
     for _ in 0..4 {
         bench.settle();
     }
@@ -137,11 +141,15 @@ fn moving_a_clip_does_not_invalidate_an_import_or_update() {
     changed.sha256 = "b".repeat(64);
     let replacement = changed.clone();
     bench.app.focused_mut().blender.responder = Some(Arc::new(move |request, _, _| {
-        Ok(Output::Scene(match request.action {
-            Action::Import(..) => scene(),
-            Action::Update(_) => replacement.clone(),
-            _ => panic!("Unexpected job"),
-        }, info(), None))
+        Ok(Output::Scene(
+            match request.action {
+                Action::Import(..) => scene(),
+                Action::Update(_) => replacement.clone(),
+                _ => panic!("Unexpected job"),
+            },
+            info(),
+            None,
+        ))
     }));
     for (to, expected) in [(5, scene()), (10, changed)] {
         if to == 5 {
@@ -157,27 +165,48 @@ fn moving_a_clip_does_not_invalidate_an_import_or_update() {
         drop(std::mem::take(&mut bench.app.media_workers));
         bench.settle();
         bench.settle();
-        assert_eq!(bench.document().tracks[0].clips[0].timeline_start, TimeCode(to));
+        assert_eq!(
+            bench.document().tracks[0].clips[0].timeline_start,
+            TimeCode(to)
+        );
         assert_eq!(bench.document().blender_scenes, [expected]);
     }
     bench.app.undo();
     bench.settle();
     assert_eq!(bench.document().blender_scenes, [scene()]);
-    assert_eq!(bench.document().tracks[0].clips[0].timeline_start, TimeCode(10));
+    assert_eq!(
+        bench.document().tracks[0].clips[0].timeline_start,
+        TimeCode(10)
+    );
 }
 
 #[test]
 fn replacing_a_branch_after_save_keeps_its_running_job_reachable() {
     let dir = TempDirectory::new("blender-retire");
     let mut bench = saved(&dir);
-    let owner = bench.app.focused().threads[0].blender_identity.unwrap();
-    let progress = Progress { id: 42, completed: 1, total: 9 };
+    let running = bench.app.focused().blender.branches[0].upgrade().unwrap();
+    let owner = running.visual_cache_identity().unwrap();
+    let progress = Progress {
+        id: 42,
+        completed: 1,
+        total: 9,
+    };
+    bench.app.focused_mut().blender.active_job = Some((owner, progress));
     bench.app.exit_fix1_branch_action("refresh");
-    assert_ne!(bench.app.focused().threads[0].blender_identity, Some(owner));
+    assert_ne!(
+        bench.app.focused().analysis().visual_cache_identity(),
+        Some(owner)
+    );
     assert_eq!(
-        bench.app.focused().blender_progress(|id| (id == owner).then_some(progress)),
+        bench.app.focused().blender_progress(),
         Some((owner, progress))
     );
+    crate::recovery::with_ja_directory(dir.path("recovery"), || bench.app.enable_ja1());
+    assert!(bench.app.studio_copy.is_none());
+    assert!(bench.app.status.contains("Blender"));
+    bench.press("Cancel", chat_job);
+    assert!(bench.shows("1 / 9"));
+    assert_eq!(bench.app.status, "cancel sent");
 }
 
 #[test]
@@ -239,7 +268,10 @@ fn closing_an_unfocused_project_stops_its_worker() {
 fn a_failed_source_check_waits_five_seconds_before_another_attempt() {
     let dir = TempDirectory::new("blender-sources");
     let mut bench = saved(&dir);
-    import(&mut bench, Arc::new(|_, _, _| Ok(Output::Scene(scene(), info(), None))));
+    import(
+        &mut bench,
+        Arc::new(|_, _, _| Ok(Output::Scene(scene(), info(), None))),
+    );
     bench.app.focused_mut().blender.refuse_spawn = true;
     let start = Instant::now();
     bench.frame(Vec::new(), KinewrightApp::media_bin);

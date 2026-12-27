@@ -75,8 +75,8 @@ impl Panel {
         Ok(Self {
             scene,
             settings,
+            blocked: info.blocked && scripts != Scripts::Allowed,
             scripts,
-            blocked: info.blocked,
             info,
             preview: None,
             cached: false,
@@ -241,7 +241,11 @@ impl Panel {
     }
 }
 
-fn setup(ui: &mut egui::Ui, installation: &Result<Installation, String>) -> Option<Start> {
+fn setup(
+    ui: &mut egui::Ui,
+    installation: &Result<Installation, String>,
+    choose: impl FnOnce() -> Option<std::path::PathBuf>,
+) -> Option<Start> {
     match installation {
         Ok(found) => {
             ui.label(format!(
@@ -257,7 +261,10 @@ fn setup(ui: &mut egui::Ui, installation: &Result<Installation, String>) -> Opti
             ui.colored_label(color::STATUS_DANGER, error);
         }
     }
-    button(ui, "Choose Blender…").then_some(Start::Choose)
+    if button(ui, "Choose Blender…") {
+        return choose().map(|path| Start::Discover(Some(path)));
+    }
+    None
 }
 
 fn progress(ui: &mut egui::Ui, active: Option<Progress>) -> bool {
@@ -327,16 +334,20 @@ impl KinewrightApp {
     }
 
     pub(crate) fn show_blender(&mut self, ctx: &egui::Context) {
-        self.show_blender_jobs(ctx, blender::active_job, blender::cancel_job);
+        self.show_blender_jobs(ctx, blender::cancel_job, || {
+            rfd::FileDialog::new()
+                .set_title("Choose Blender")
+                .pick_file()
+        });
     }
 
     pub(super) fn show_blender_jobs(
         &mut self,
         ctx: &egui::Context,
-        lookup: impl Fn(LegacyMediaIdentity) -> Option<Progress>,
         cancel_job: impl FnOnce(LegacyMediaIdentity, u64) -> bool,
+        choose: impl FnOnce() -> Option<std::path::PathBuf>,
     ) {
-        let active = self.focused().blender_progress(lookup);
+        let active = self.focused().blender_progress();
         let session = self.focused_mut();
         let workflow = &mut session.blender;
         if workflow.pending.is_none()
@@ -377,7 +388,7 @@ impl KinewrightApp {
                 } else if let Some(Stage::Setup(choice)) =
                     workflow.pending.as_ref().map(|p| &p.stage)
                 {
-                    start = setup(ui, choice);
+                    start = setup(ui, choice, choose);
                 } else if workflow.pending.is_some() {
                     ui.spinner();
                 } else if let Some(panel) = &mut workflow.panel {

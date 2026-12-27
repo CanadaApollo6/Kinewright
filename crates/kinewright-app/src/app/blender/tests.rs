@@ -14,6 +14,8 @@ use kinewright_project::blender::{Engine, SceneInfo};
 
 use crate::{graphic_copy_ui::tests::Bench, shapes_ui::tests::project};
 
+mod lifecycle;
+
 #[test]
 fn blend_import_requires_a_saved_local_project_before_probing() {
     let mut bench = Bench::on(project());
@@ -135,10 +137,13 @@ fn install_and_script_decisions_are_explicit_and_bound_to_the_original_request()
         assert_eq!(*id, scene().id);
         assert_eq!(path, Path::new(&scene().source_path));
         match start {
-            Start::Discover => Ok(Output::Setup(Err("Choose Blender".into()))),
-            Start::Choose => Ok(Output::Setup(Ok(
-                serde_json::from_value(selected.clone()).unwrap()
-            ))),
+            Start::Discover(None) => Ok(Output::Setup(Err("Choose Blender".into()))),
+            Start::Discover(Some(path)) => {
+                assert_eq!(path, Path::new("/synthetic/blender"));
+                Ok(Output::Setup(Ok(
+                    serde_json::from_value(selected.clone()).unwrap()
+                )))
+            }
             Start::Approve(installation) => {
                 assert_eq!(serde_json::to_value(installation).unwrap(), selected);
                 Ok(Output::Scene(
@@ -155,7 +160,23 @@ fn install_and_script_decisions_are_explicit_and_bound_to_the_original_request()
     }));
     bench.app.import_media_path(scene().source_path.into());
     until(&mut bench, "Choose Blender");
-    bench.press("Choose Blender…", dialog);
+    bench.press("Choose Blender…", |app, ui| {
+        app.show_blender_jobs(ui.ctx(), |_, _| unreachable!(), || None);
+    });
+    bench.frame(Vec::new(), dialog);
+    assert!(bench.shows("Choose Blender…"));
+    assert!(!bench.shows("Cancel"));
+    bench.press("Choose Blender…", |app, ui| {
+        let ui_thread = std::thread::current().id();
+        app.show_blender_jobs(
+            ui.ctx(),
+            |_, _| unreachable!(),
+            || {
+                assert_eq!(std::thread::current().id(), ui_thread);
+                Some("/synthetic/blender".into())
+            },
+        );
+    });
     until(&mut bench, "Use this Blender");
     for text in ["5.2.6", "abcdef012345", "/synthetic/blender"] {
         assert!(bench.shows(text));
@@ -448,36 +469,42 @@ fn a_revoked_grant_or_save_as_cannot_publish_a_late_scene() {
     }
 }
 
+fn chat_job(app: &mut KinewrightApp, ui: &mut egui::Ui) {
+    let (owner, progress) = app.focused().blender.active_job.unwrap();
+    assert_ne!(owner, app.focused().legacy_media().unwrap().identity());
+    let mut cancelled = None;
+    app.show_blender_jobs(
+        ui.ctx(),
+        |id, job| {
+            cancelled = Some((id, job));
+            true
+        },
+        || unreachable!(),
+    );
+    if let Some(cancelled) = cancelled {
+        assert_eq!(cancelled, (owner, progress.id));
+        app.status = "cancel sent".into();
+    }
+}
+
 #[test]
 fn a_chat_branch_started_before_save_reports_progress_and_cancels_the_exact_job() {
-    fn draw(app: &mut KinewrightApp, ui: &mut egui::Ui) {
-        let owner = app.focused().threads[0].blender_identity.unwrap();
-        let current = app.focused().legacy_media().unwrap().identity();
-        assert_ne!(owner, current);
-        let cancelled = std::cell::Cell::new(None);
-        app.show_blender_jobs(
-            ui.ctx(),
-            |id| {
-                (id == owner).then_some(super::Progress {
-                    id: 71,
-                    completed: 7,
-                    total: 48,
-                })
-            },
-            |id, job| {
-                cancelled.set(Some((id, job)));
-                true
-            },
-        );
-        if let Some(cancelled) = cancelled.get() {
-            assert_eq!(cancelled, (owner, 71));
-            app.status = "cancel sent".into();
-        }
-    }
-
     let dir = TempDirectory::new("blender-agent");
-    let mut bench = saved(&dir);
-    bench.press("Cancel", draw);
+    let mut bench = Bench::on(project());
+    let owner = bench.app.focused().legacy_media().unwrap().identity();
+    bench
+        .app
+        .write_project(&dir.path("test.kinewright"))
+        .unwrap();
+    bench.app.focused_mut().blender.active_job = Some((
+        owner,
+        super::Progress {
+            id: 71,
+            completed: 7,
+            total: 48,
+        },
+    ));
+    bench.press("Cancel", chat_job);
     assert!(bench.shows("7 / 48"));
     assert_eq!(bench.app.status, "cancel sent");
 }
@@ -550,24 +577,29 @@ fn a_bad_preview_leaves_the_scene_usable_and_the_bin_unchanged() {
     assert_eq!(bench.document(), before);
 }
 
-mod lifecycle;
-
 #[test]
 fn allowing_scripts_clears_inspection_warnings_but_keeps_actual_render_warnings() {
     let dir = TempDirectory::new("blender-warnings");
     let mut bench = saved(&dir);
-    import(&mut bench, Arc::new(|request, _, _| {
-        let blocked = SceneInfo { scripts: true, blocked: true, ..info() };
-        Ok(match request.action {
-            Action::Import(..) => Output::Scene(scene(), blocked, Some(true)),
-            Action::Inspect(_) => Output::Scene(scene(), blocked, Some(false)),
-            Action::Scripts(_, allow) => Output::Scripts(allow),
-            Action::Render(_, _, Render::Test, true) => Output::Preview(
-                egui::ColorImage::filled([2, 2], egui::Color32::BLACK), true,
-            ),
-            _ => panic!("Unexpected job"),
-        })
-    }));
+    import(
+        &mut bench,
+        Arc::new(|request, _, _| {
+            let blocked = SceneInfo {
+                scripts: true,
+                blocked: true,
+                ..info()
+            };
+            Ok(match request.action {
+                Action::Import(..) => Output::Scene(scene(), blocked, Some(true)),
+                Action::Inspect(_) => Output::Scene(scene(), blocked, Some(false)),
+                Action::Scripts(_, allow) => Output::Scripts(allow),
+                Action::Render(_, _, Render::Test, true) => {
+                    Output::Preview(egui::ColorImage::filled([2, 2], egui::Color32::BLACK), true)
+                }
+                _ => panic!("Unexpected job"),
+            })
+        }),
+    );
     assert!(bench.shows("Disable scripts"));
     assert!(!bench.shows("Scripts blocked"));
     bench.press("Disable scripts", dialog);
