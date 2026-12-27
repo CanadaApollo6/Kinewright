@@ -223,6 +223,17 @@ impl Request {
                 installation.approve()?;
                 installation
             }
+            Start::Discover(None)
+                if matches!(
+                    self.action,
+                    Action::Setup(Setup::Installation | Setup::Scripts)
+                ) =>
+            {
+                let Some(confirmed) = Installation::confirmed(cancelled)? else {
+                    return Ok(Output::Setup(Err("Choose Blender 5.2 LTS or 5.3.".into())));
+                };
+                confirmed
+            }
             Start::Discover(candidate) => {
                 match Installation::discover(candidate.as_deref(), cancelled) {
                     Ok(found) if found.approved() => found,

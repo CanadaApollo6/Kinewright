@@ -276,3 +276,33 @@ fn installation_alone_does_not_ask_for_scripts_and_a_stale_prompt_cannot_allow_t
     finish_setup(&mut bench);
     assert_eq!(blender::script_decision(&dir.path("test.kinewright")), None);
 }
+
+#[test]
+fn chat_setup_never_probes_a_replacement_executable_before_the_person_chooses_it() {
+    use super::super::{Access, Request, Setup};
+
+    if !isolated_settings() {
+        return;
+    }
+    let dir = TempDirectory::new("blender-setup-replacement");
+    let mut bench = saved(&dir);
+    let selected = synthetic_installation(&mut bench, &dir);
+    selected.approve().unwrap();
+    std::fs::set_permissions(&selected.path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let session = bench.app.focused();
+    for reason in [Setup::Scripts, Setup::Installation] {
+        let request = Request {
+            access: Access::capture(session).unwrap(),
+            action: Action::Setup(reason),
+        };
+        let output = request
+            .execute(Start::Discover(None), session.analysis().as_ref(), &|| {
+                false
+            })
+            .unwrap();
+        let Output::Setup(Err(message)) = output else {
+            panic!("The person must choose the replacement");
+        };
+        assert_eq!(message, "Choose Blender 5.2 LTS or 5.3.");
+    }
+}
