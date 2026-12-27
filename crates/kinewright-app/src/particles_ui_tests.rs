@@ -477,3 +477,24 @@ fn the_emitter_only_responds_on_the_active_selected_clip() {
     bench.frame(Vec::new(), viewer);
     assert!(bench.rect("particle_emitter").is_none());
 }
+
+#[test]
+fn typed_particle_key_rows_keep_the_units_of_the_control_above_them() {
+    for (name, input, expected) in [
+        ("direction_tenths", "90", 900),
+        ("spread_tenths", "14.5", 145),
+        ("size_basis_points", "1.25", 125),
+        ("speed_basis_points", "12.5", 1_250),
+        ("gravity_basis_points", "-20", -2_000),
+        ("x_basis_points", "55", 5_500),
+        ("seed", "73", 73),
+    ] {
+        let mut bench = sparks();
+        key(&mut bench, name);
+        type_value(&mut bench, "keyframe_row_value", input);
+        let keys = &particle_effect(selected(&bench)).unwrap().keyframes[name].keyframes;
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].at, TimeCode(10));
+        assert_eq!(keys[0].value, expected, "{name}");
+    }
+}
