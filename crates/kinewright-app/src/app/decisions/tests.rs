@@ -347,12 +347,12 @@ fn lookup_response(editor: &Bench, args: serde_json::Value) -> Result<serde_json
         .unwrap()
         .block_on(async {
             let client = ().serve(StreamableHttpClientTransport::from_uri(endpoint)).await.unwrap();
-            let request = serde_json::json!({"name":"get_project_decisions", "arguments":args});
+            let request = serde_json::Map::from_iter([
+                ("name".into(), "get_project_decisions".into()),
+                ("arguments".into(), args),
+            ]);
             let result = client
-                .call_tool(
-                    CallToolRequestParams::new("invoke_capability")
-                        .with_arguments(request.as_object().unwrap().clone()),
-                )
+                .call_tool(CallToolRequestParams::new("invoke_capability").with_arguments(request))
                 .await
                 .unwrap();
             client.cancel().await.unwrap();
