@@ -900,6 +900,27 @@ enum ClaimFor<'a> {
     Decisions(&'a Path),
 }
 
+// A crashed writer can leave both the notice and the project incomplete.
+// Even a project the decisions command cannot open may own this lock.
+fn possible_project(path: &Path) -> io::Result<bool> {
+    use std::io::Read as _;
+
+    if path.extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("kinewright") || extension.eq_ignore_ascii_case("json")
+    }) {
+        return Ok(true);
+    }
+    let Some(file) = open_regular(path, false)? else {
+        return Ok(false);
+    };
+    let mut prefix = Vec::new();
+    file.take(512).read_to_end(&mut prefix)?;
+    Ok(prefix
+        .into_iter()
+        .find(|byte| !byte.is_ascii_whitespace())
+        .is_none_or(|first| first == b'{'))
+}
+
 fn another_decision_project(parent: &Path, identity: &Path) -> io::Result<bool> {
     for entry in fs::read_dir(parent)? {
         let entry = entry?;
@@ -907,8 +928,7 @@ fn another_decision_project(parent: &Path, identity: &Path) -> io::Result<bool> 
         if path.file_name() != identity.file_name()
             && path.file_stem() == identity.file_stem()
             && entry.file_type()?.is_file()
-            && crate::decisions::read_candidate(&path, &identity.with_file_name(entry.file_name()))
-                .is_ok()
+            && possible_project(&path)?
         {
             return Ok(true);
         }
@@ -1090,7 +1110,7 @@ fn acquire_with_recovery_policy(
                 .map_err(|e| LockfileError::Io(e.to_string()))?
         {
             return Err(LockfileError::Identity(
-                "Two projects with the same name share an unreadable recovery notice. Open the intended project in the editor.".into(),
+                "Another file with the same name may own this recovery notice. Open the intended project in the editor.".into(),
             ));
         }
         claim.reclaimed_from.clone_from(&previous);

@@ -417,12 +417,20 @@ fn an_ambiguous_unreadable_claim_is_left_for_the_editor() {
     let discovery = discovery_path_for_project(Some(&fixture.project)).unwrap();
     fs::write(&discovery, b"partial notice").unwrap();
     let other = fixture.project.with_extension("json");
-    fs::write(&other, PROJECT).unwrap();
-    for path in [&other, &fixture.project] {
+    let custom = fixture.project.with_extension("cut");
+    for (candidate, sibling, bytes) in [
+        (&other, &fixture.project, PROJECT),
+        (&fixture.project, &other, PROJECT),
+        (&other, &fixture.project, b"{"),
+        (&fixture.project, &other, b""),
+        (&fixture.project, &custom, b"  {"),
+    ] {
+        fs::write(candidate, PROJECT).unwrap();
+        fs::write(sibling, bytes).unwrap();
         let result = fixture
             .command(BIN)
             .arg("decisions")
-            .arg(path)
+            .arg(candidate)
             .output()
             .unwrap();
         assert!(!result.status.success(), "{result:?}");
@@ -432,8 +440,9 @@ fn an_ambiguous_unreadable_claim_is_left_for_the_editor() {
         );
         assert_eq!(fs::read(&discovery).unwrap(), b"partial notice");
         assert!(!fixture.log.exists());
+        fs::remove_file(sibling).unwrap();
     }
-    fs::write(&other, b"unrelated text").unwrap();
+    fs::write(fixture.project.with_extension("txt"), b"unrelated text").unwrap();
     let result = fixture.run(&[]);
     assert!(result.status.success(), "{result:?}");
     assert_eq!(
