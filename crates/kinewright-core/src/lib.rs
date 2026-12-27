@@ -55,6 +55,7 @@ mod operation;
 pub mod output_review;
 mod parenting;
 mod particles;
+pub mod perspective;
 mod picture_effects;
 mod project_format;
 mod qa;
@@ -350,6 +351,7 @@ pub use parenting::{
     parents_taken_away, slipped_layers,
 };
 pub use particles::{PARTICLE_EFFECT, ParticleLook, ParticlePreset, particle_effect};
+pub use perspective::MatchedCamera;
 pub use picture_effects::{
     Blur, DROP_SHADOW_EFFECT_NAME, GAUSSIAN_BLUR_EFFECT_NAME, GLOW_EFFECT_NAME, Glow,
     PictureEffect, Shadow, is_picture_effect,
