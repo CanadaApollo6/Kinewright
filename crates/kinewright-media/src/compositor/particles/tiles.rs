@@ -31,19 +31,28 @@ impl Grid {
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn touched(&self, particle: &Instance) -> impl Iterator<Item = u32> {
-        let [x, y] = particle.center;
-        let [a, b] = particle.axis.map(f32::abs);
-        let [rx, ry] = particle.radii.map(|radius| radius + 1.0);
-        let dx = a * rx + b * ry;
-        let dy = b * rx + a * ry;
-        let span = |lo: f32, hi: f32, limit: u32| {
+        let [x, y] = particle.center.map(f64::from);
+        let [a, b] = particle.axis.map(f64::from);
+        let [rx, ry] = particle.radii.map(|radius| f64::from(radius) + 1.0);
+        let dx = a.abs() * rx + b.abs() * ry;
+        let dy = b.abs() * rx + a.abs() * ry;
+        let span = |lo: f64, hi: f64, limit: u32| {
             let start = (lo as u32) / self.edge;
             let end = (hi.ceil() as u32).div_ceil(self.edge).min(limit);
             start..end
         };
-        let cols = span(x - dx, x + dx, self.cols);
-        span(y - dy, y + dy, self.rows)
-            .flat_map(move |row| cols.clone().map(move |col| row * self.cols + col))
+        let edge = f64::from(self.edge);
+        span(y - dy, y + dy, self.rows).flat_map(move |row| {
+            let (mut left, mut right) = (x - dx, x + dx);
+            if b != 0.0 {
+                let mid_y = (f64::from(row) + 0.5) * edge;
+                let mid_x = x + (mid_y - y) * a / b;
+                let reach = (ry + 0.5 * edge * a.abs()) / b.abs();
+                left = left.max(mid_x - reach);
+                right = right.min(mid_x + reach);
+            }
+            span(left, right, self.cols).map(move |col| row * self.cols + col)
+        })
     }
 
     fn crowded(&self, particles: &[Instance]) -> bool {
