@@ -652,7 +652,7 @@ fn diagonal_sparks_visit_a_strip_of_tiles_at_the_particle_limit() {
     let overlaps = tiles
         .instances
         .iter()
-        .map(|tile| tile.population())
+        .map(super::tiles::Tile::population)
         .sum::<u32>();
     let visits = u64::from(overlaps) * u64::from(tiles.edge).pow(2);
     println!("diagonal sparks {overlaps} occupied particle tiles, {visits} candidate fragments");
