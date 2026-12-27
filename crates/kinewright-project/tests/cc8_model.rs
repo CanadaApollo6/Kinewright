@@ -8,7 +8,12 @@ fn legacy_sdr_saves_match_the_pre_cc8_writer() {
     ))
     .unwrap();
     let mut bytes = Vec::new();
-    for (name, case) in cases.as_object().unwrap() {
+    // Freeze the case names from 44435cd5 so new operations cannot change
+    // the inputs to the pre-CC8 byte comparison.
+    for name in include_str!("fixtures/pre_cc8_sdr_cases.txt").lines() {
+        let case = cases
+            .get(name)
+            .unwrap_or_else(|| panic!("missing legacy case {name}"));
         let mut doc: Document = serde_json::from_value(case["document"].clone()).unwrap();
         // The old reset fixture deliberately wrote an incompatible working depth.
         // Keep its exact pre-change bytes in this writer control.
