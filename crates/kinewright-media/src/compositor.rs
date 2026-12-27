@@ -5,7 +5,7 @@ use std::{
     ops::Deref,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime},
@@ -18,8 +18,9 @@ use kinewright_core::{
     ColorWheelsParams, CurvePoints, Effect, EffectId, EffectParameterDescriptor, EffectUniform,
     FrameTexture, LinearRgbaImage, LutNodeParams, MATTE_WINDOW_LIMIT, MatteChannel, MatteParams,
     MatteProofError, MediaError, MonitorProofMetadata, MonitorProofRenderKind, NodeDomainReport,
-    ParamValue, ResolvedCurves, ShapeKind, TrackId, TransitionAxis, WorkingReference, WorkingSpace,
-    classify_color_node, color_node_inactive_reason, effect_descriptor, managed_color_node_count,
+    ParamValue, ParticlePreset, Rational, ResolvedCurves, ShapeKind, TimeCode, TrackId,
+    TransitionAxis, WorkingReference, WorkingSpace, classify_color_node,
+    color_node_inactive_reason, effect_descriptor, managed_color_node_count,
 };
 
 use crate::{
@@ -751,6 +752,10 @@ pub trait CompositorInput {
     fn shape(&self) -> Option<ShapeKind> {
         None
     }
+    /// Particle preset, clip source frame and project frame rate.
+    fn particles(&self) -> Option<(ParticlePreset, TimeCode, Rational)> {
+        None
+    }
 
     fn write_upload(
         &self,
@@ -922,6 +927,7 @@ pub struct Compositor {
     domain_frame: Option<i64>,
     replace_pipeline: wgpu::RenderPipeline,
     picture_pipelines: picture_passes::PicturePipelines,
+    particle_pipeline: OnceLock<wgpu::RenderPipeline>,
     lut_cache: Mutex<HashMap<PathBuf, CachedCubeLut>>,
     /// The `S = 2` identity lattice bound in the legacy slot when no layer
     /// effect supplies one.  Held once, not rebuilt per frame, so its `Arc`
@@ -958,6 +964,7 @@ pub struct Compositor {
 #[path = "clip_matte.rs"]
 mod clip_matte;
 mod domains;
+mod particles;
 #[path = "upload_ring.rs"]
 mod upload_ring;
 
@@ -1314,6 +1321,7 @@ struct FrameResources {
     buffers: Vec<Ledgered<wgpu::Buffer>>,
     /// The stages of the layers with a blur, a glow or a shadow.
     pictures: Vec<picture_passes::PictureJob>,
+    particles: Vec<particles::Draw>,
     /// MO2 R28 (ME16): set when the readback wait ended without completion
     /// (a poll error, device loss); true once the submission completes.
     pending: Option<Arc<AtomicBool>>,
@@ -1356,6 +1364,7 @@ struct Staging<'f> {
     /// Every shot drawn for this frame, each after the shots it shows.
     shots: Vec<ShotPass>,
     pictures: &'f mut Vec<picture_passes::PictureJob>,
+    particles: &'f mut Vec<particles::Draw>,
     buffers: &'f mut Vec<Ledgered<wgpu::Buffer>>,
     scratch: picture_passes::Scratch,
 }
@@ -1407,8 +1416,7 @@ struct LayerBindings<'a> {
     domain: GradeDomain,
     /// Mask and original raster for the stage that places the layer.
     mask: Option<(&'a Effect, (u32, u32))>,
-    /// MO2 R18: an adjustment's source, the snapshot of the layers below it;
-    /// MO3: a composite shot's finished picture.
+    /// The snapshot below an adjustment, or a finished shot or particle layer.
     source: Option<&'a wgpu::TextureView>,
     /// MO3: `source` carries transparency, multiplied into its colour.
     premultiplied: bool,
@@ -1868,6 +1876,7 @@ impl Compositor {
             pipeline,
             replace_pipeline,
             picture_pipelines: picture_passes::PicturePipelines::default(),
+            particle_pipeline: OnceLock::new(),
             lut_cache: Mutex::new(HashMap::new()),
             identity_lut: Arc::new(CubeLut::identity()),
             lut_atlas_cache: Mutex::new(Vec::new()),
@@ -2302,6 +2311,7 @@ impl Compositor {
             encoder.clear_buffer(flags, 0, None);
         }
         copy_uploads(&mut encoder, &frame);
+        self.encode_particles(&mut encoder, &frame);
         // MO3: every shot's picture is finished before a layer samples it.
         for shot in shots {
             let raster = &frame.snapshots[shot.raster].1;
@@ -2456,6 +2466,7 @@ impl Compositor {
                 .unwrap_or(&self.dummy_validity),
             shots: Vec::new(),
             pictures: &mut frame.pictures,
+            particles: &mut frame.particles,
             buffers: &mut frame.buffers,
             scratch: Vec::new(),
         };
@@ -2536,9 +2547,18 @@ impl Compositor {
             let validity = raster
                 .shot_slot
                 .unwrap_or(self.validity_stride * index as u64);
-            let shot = shot_of(layer)
-                .map(|shot| self.stage_shot(&shot, library, validity, raster.domain, staging))
-                .transpose()?;
+            let source = if let Some(shot) = shot_of(layer) {
+                Some(self.stage_shot(&shot, library, validity, raster.domain, staging)?)
+            } else if !adjustment(layer)
+                && let Some(field) = layer.frame.particles()
+            {
+                Some((
+                    self.stage_particles(layer, field, raster.domain, staging)?,
+                    false,
+                ))
+            } else {
+                None
+            };
             let matte = (layer.frame.matte())
                 .map(|matte| {
                     self.stage_matte(matte, raster, library, validity, &mut mattes, staging)
@@ -2546,7 +2566,7 @@ impl Compositor {
                 .transpose()?;
             // Light adds to what is below, and the sum has to be checked.
             let lit = !adjustment(layer)
-                && (shot.as_ref().is_some_and(|(_, lit)| *lit)
+                && (source.as_ref().is_some_and(|(_, lit)| *lit)
                     || picture_passes::has_glow(layer.effects));
             // A graded HDR source can exceed f16 even when its contribution
             // fits. Only the first draw knows the backdrop without reading it.
@@ -2586,15 +2606,15 @@ impl Compositor {
                 } else if layer.frame.shape().is_some() {
                     Some(&self.dummy_accumulator.0)
                 } else {
-                    shot.as_ref().map(|(view, _)| view)
+                    source.as_ref().map(|(view, _)| view)
                 },
                 lit: if adjustment(layer) {
                     lit_below && inside_shot
                 } else {
-                    shot.as_ref().is_some_and(|(_, lit)| *lit)
+                    source.as_ref().is_some_and(|(_, lit)| *lit)
                 },
                 part: None,
-                premultiplied: shot.is_some() || (inside_shot && adjustment(layer)),
+                premultiplied: source.is_some() || (inside_shot && adjustment(layer)),
                 below: match (inside_shot, lit_below) {
                     (false, _) => Below::Opaque,
                     (true, false) => Below::Transparent,
@@ -5216,6 +5236,7 @@ pub(crate) fn params_for_at(
                 | EffectUniform::ColorNode
                 // `ShapeParams` carries a shape's look.
                 | EffectUniform::Shape
+                | EffectUniform::Particles
                 | EffectUniform::MaskWindow
                 | EffectUniform::PictureEffect => {}
                 EffectUniform::LutPreset => params.lut_preset = value,
