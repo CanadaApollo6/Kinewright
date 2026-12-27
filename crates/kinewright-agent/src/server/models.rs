@@ -10,7 +10,7 @@ use super::{KinewrightMcp, McpError, error_structured, lut_revision_conflict, su
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ImportModelArgs {
-    /// Exact revision from get_timeline_state.
+    /// The revision from `get_timeline_state`.
     expected_revision: TimelineRevision,
     /// Path to a self-contained .glb file.
     path: PathBuf,

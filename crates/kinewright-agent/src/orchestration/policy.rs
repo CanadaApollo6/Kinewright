@@ -338,7 +338,7 @@ impl TaskPolicy {
         self.track_value(track, tracks)?;
         match clip.content {
             kinewright_core::ClipContent::Adjustment => {
-                self.adjustment_targets(document, track.id, tracks)?
+                self.adjustment_targets(document, track.id, tracks)?;
             }
             kinewright_core::ClipContent::Model(id) => self.object(&format!("model:{id}"))?,
             _ => {}
