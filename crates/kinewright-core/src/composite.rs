@@ -44,6 +44,13 @@ pub const COMPOSITE_LAYERS_MAX: usize = 1024;
 /// otherwise come to a hundred million, and playback has to prepare each one.
 pub const COMPOSITE_CLIPS_MAX: usize = 100_000;
 
+#[derive(Clone, Copy)]
+pub(crate) enum ScreenTracks {
+    Omit,
+    Video,
+    All,
+}
+
 /// The most template fields one shot may expose.
 pub const TEMPLATE_FIELDS_MAX: usize = 128;
 
@@ -424,10 +431,18 @@ impl Document {
     /// own, and those of every shot it reaches.
     #[must_use]
     pub fn reachable_tracks(&self) -> Vec<&Track> {
-        self.dependency_tracks(false)
+        self.dependency_tracks(ScreenTracks::Video)
     }
 
-    pub(crate) fn dependency_tracks(&self, keep_whole_shots: bool) -> Vec<&Track> {
+    /// Tracks in the open timeline and its ordinary shot placements. This
+    /// excludes shots seen only on silent model screens. Like `reachable_tracks`,
+    /// this includes muted tracks and disabled clips.
+    #[must_use]
+    pub fn sound_reachable_tracks(&self) -> Vec<&Track> {
+        self.dependency_tracks(ScreenTracks::Omit)
+    }
+
+    pub(crate) fn dependency_tracks(&self, include: ScreenTracks) -> Vec<&Track> {
         let mut tracks: Vec<&Track> = self.tracks.iter().collect();
         let mut screens = Vec::new();
         let mut seen = BTreeSet::new();
@@ -436,7 +451,9 @@ impl Document {
             next += 1;
             for clip in &track.clips {
                 if let Some(screen) = clip.content.model_screen() {
-                    screens.push(screen.shot);
+                    if !matches!(include, ScreenTracks::Omit) {
+                        screens.push(screen.shot);
+                    }
                 } else if let Some(id) = clip.content.composite()
                     && seen.insert(id)
                     && let Some(shot) = self.composite(id)
@@ -452,7 +469,7 @@ impl Document {
                 && let Some(shot) = self.composite(id)
             {
                 for track in &shot.tracks {
-                    if keep_whole_shots || track.kind == TrackKind::Video {
+                    if matches!(include, ScreenTracks::All) || track.kind == TrackKind::Video {
                         tracks.push(track);
                         screens.extend(
                             track

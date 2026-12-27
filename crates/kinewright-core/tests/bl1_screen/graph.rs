@@ -291,6 +291,7 @@ fn screen_samples_the_trimmed_model_clock_and_ignores_shot_sound() {
         assert!(!doc.clip_has_sound(clip, TrackKind::Audio, heard));
     }
     assert_eq!(doc.clip_duration(clip).unwrap(), TimeCode(8));
+    assert_eq!(doc.sound_reachable_tracks(), [&doc.tracks[0]]);
     assert_eq!(
         doc.timeline_referenced_media_assets()
             .iter()
@@ -348,6 +349,7 @@ fn shared_shot_keeps_ordinary_sound_layout_and_nested_clipboard_dependencies() {
     apply_batch(&mut doc, &[track(4), show(SHOT, 4)]).unwrap();
     let ordinary = &doc.tracks[1].clips[0];
     assert!(doc.clip_has_sound(ordinary, TrackKind::Video, true));
+    assert_eq!(doc.sound_reachable_tracks(), doc.reachable_tracks());
     assert_eq!(doc.timeline_referenced_media_assets().len(), 3);
     let vertical = DeliveryVariant::centered(DeliveryAspect::Vertical);
     let shared = document_for_delivery_variant(&doc, vertical).unwrap();
