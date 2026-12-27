@@ -4,7 +4,7 @@ use kinewright_project::blender::{
     self, Engine, Installation, Progress, RenderSettings, SceneInfo,
 };
 
-use super::{Access, Action, KinewrightApp, Render, Stage, Start};
+use super::{Access, Action, KinewrightApp, Render, Setup, Stage, Start};
 use crate::{
     mixer_ui::record_strip_rect,
     theme::{self, color, space},
@@ -15,6 +15,33 @@ pub(super) enum Scripts {
     Ask,
     Off,
     Allowed,
+}
+
+impl Scripts {
+    fn controls(&mut self, ui: &mut egui::Ui) -> Option<bool> {
+        match self {
+            Self::Ask => {
+                ui.label("Run scripts in the sandbox for this project?");
+                ui.horizontal_wrapped(|ui| {
+                    if button(ui, "Allow scripts") {
+                        Some(true)
+                    } else if button(ui, "Render without them") {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                })
+                .inner
+            }
+            Self::Off => {
+                if button(ui, "Allow scripts…") {
+                    *self = Self::Ask;
+                }
+                None
+            }
+            Self::Allowed => button(ui, "Disable scripts").then_some(false),
+        }
+    }
 }
 
 pub(super) struct Panel {
@@ -166,32 +193,11 @@ impl Panel {
         if self.blocked {
             ui.colored_label(color::STATUS_WARNING, "Scripts blocked");
         }
-        match self.scripts {
-            Scripts::Ask => {
-                ui.label("Run scripts in the sandbox for this project?");
-                return ui
-                    .horizontal(|ui| {
-                        if button(ui, "Allow scripts") {
-                            Some(Action::Scripts(self.scene.clone(), true))
-                        } else if button(ui, "Render without them") {
-                            Some(Action::Scripts(self.scene.clone(), false))
-                        } else {
-                            None
-                        }
-                    })
-                    .inner;
-            }
-            Scripts::Off => {
-                if button(ui, "Allow scripts…") {
-                    self.scripts = Scripts::Ask;
-                    return None;
-                }
-            }
-            Scripts::Allowed => {
-                if button(ui, "Disable scripts") {
-                    return Some(Action::Scripts(self.scene.clone(), false));
-                }
-            }
+        if let Some(allow) = self.scripts.controls(ui) {
+            return Some(Action::Scripts(Some(self.scene.clone()), allow));
+        }
+        if self.scripts == Scripts::Ask {
+            return None;
         }
         if let Some(image) = &self.preview {
             ui.add(egui::Image::new(image).max_size(egui::vec2(ui.available_width(), 250.0)));
@@ -292,6 +298,20 @@ fn progress(ui: &mut egui::Ui, active: Option<Progress>) -> bool {
 }
 
 impl KinewrightApp {
+    pub(crate) fn blender_setup_button(&mut self, ui: &mut egui::Ui) {
+        let session = self.focused();
+        if session.studio.mode == crate::studio::Mode::Editor
+            && Access::capture(session).is_ok()
+            && ui
+                .add_enabled_ui(session.blender.pending.is_none(), |ui| {
+                    button(ui, "Set up Blender…")
+                })
+                .inner
+        {
+            self.start_blender(Action::Setup(Setup::Manual));
+        }
+    }
+
     pub(crate) fn blender_cards(&mut self, ui: &mut egui::Ui) {
         if self.focused().document.blender_scenes.is_empty() {
             return;
@@ -370,7 +390,7 @@ impl KinewrightApp {
             && workflow
                 .pending
                 .as_ref()
-                .is_none_or(|p| matches!(p.stage, Stage::Setup(_)))
+                .is_none_or(|p| p.stage.waiting_for_user())
         {
             window = window.open(&mut open);
         }
@@ -385,12 +405,19 @@ impl KinewrightApp {
                 }
                 if busy || active.is_some() {
                     cancel = progress(ui, active.map(|(_, p)| p));
-                } else if let Some(Stage::Setup(choice)) =
-                    workflow.pending.as_ref().map(|p| &p.stage)
-                {
-                    start = setup(ui, choice, choose);
-                } else if workflow.pending.is_some() {
-                    ui.spinner();
+                } else if let Some(pending) = &mut workflow.pending {
+                    match &mut pending.stage {
+                        Stage::Setup(choice) => start = setup(ui, choice, choose),
+                        Stage::Scripts(scripts) => {
+                            if let Some(allow) = scripts.controls(ui) {
+                                pending.request.action = Action::Scripts(None, allow);
+                                start = Some(Start::Discover(None));
+                            }
+                        }
+                        _ => {
+                            ui.spinner();
+                        }
+                    }
                 } else if let Some(panel) = &mut workflow.panel {
                     action = panel.show(ui);
                     workflow.choices.insert(
@@ -410,10 +437,11 @@ impl KinewrightApp {
         if !open {
             workflow.error = None;
             workflow.panel = None;
-            if matches!(
-                workflow.pending.as_ref().map(|p| &p.stage),
-                Some(Stage::Setup(_))
-            ) {
+            if workflow
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.stage.waiting_for_user())
+            {
                 workflow.pending = None;
             }
         } else if let Some(start) = start

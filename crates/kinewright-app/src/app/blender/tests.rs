@@ -15,6 +15,7 @@ use kinewright_project::blender::{Engine, SceneInfo};
 use crate::{graphic_copy_ui::tests::Bench, shapes_ui::tests::project};
 
 mod lifecycle;
+mod setup;
 
 #[test]
 fn blend_import_requires_a_saved_local_project_before_probing() {

@@ -326,7 +326,10 @@ impl KinewrightApp {
         ui.add_space(space::ONE);
         ui.separator();
         ui.add_space(space::ONE);
-        self.particle_menu(ui);
+        ui.horizontal_wrapped(|ui| {
+            self.particle_menu(ui);
+            self.blender_setup_button(ui);
+        });
         self.color_settings(ui, None);
         self.source_monitor_controls(ui);
         self.shot_list(ui);

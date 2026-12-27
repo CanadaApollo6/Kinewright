@@ -18,7 +18,7 @@ mod ui;
 mod worker;
 
 use ui::{Panel, Scripts};
-use worker::{Access, Action, Output, Render, Request, STALE, Start, Worker};
+use worker::{Access, Action, Output, Render, Request, STALE, Setup, Start, Worker};
 
 #[cfg(test)]
 mod tests;
@@ -47,7 +47,14 @@ struct Pending {
 enum Stage {
     Working(Worker<Result<Output, String>>),
     Setup(Result<Installation, String>),
+    Scripts(Scripts),
     Publishing(Publication),
+}
+
+impl Stage {
+    fn waiting_for_user(&self) -> bool {
+        matches!(self, Self::Setup(_) | Self::Scripts(_))
+    }
 }
 
 enum Publication {
@@ -112,6 +119,33 @@ impl ProjectSession {
         self.blender.pending.is_some() || self.blender_progress().is_some()
     }
 
+    fn take_blender_setup(&self) -> Option<Request> {
+        if self.blender_busy() {
+            return None;
+        }
+        let mut setup = None;
+        for thread in &self.threads {
+            if let Some(broker) = &thread.confirmations
+                && let Some((project, scripts)) = broker.take_blender_setup()
+                && let Ok(access) = Access::capture(self)
+                && access.project == project
+                && self.studio.mode == crate::studio::Mode::Editor
+                && (scripts || setup.is_none())
+            {
+                let need = if scripts {
+                    Setup::Scripts
+                } else {
+                    Setup::Installation
+                };
+                setup = Some(Request {
+                    access,
+                    action: Action::Setup(need),
+                });
+            }
+        }
+        setup
+    }
+
     fn blender_progress(&self) -> Option<(LegacyMediaIdentity, Progress)> {
         if self.project_path.is_none() || self.ja1_read_only() || self.is_owned() {
             return None;
@@ -165,8 +199,17 @@ impl ProjectSession {
     ) -> Result<Option<Stage>, String> {
         match output {
             Output::Setup(choice) => return Ok(Some(Stage::Setup(choice))),
+            Output::Configured(decision) => {
+                let scripts = match (&request.action, decision) {
+                    (Action::Setup(Setup::Manual), Some(true)) => Scripts::Allowed,
+                    (Action::Setup(Setup::Manual), Some(false)) => Scripts::Off,
+                    (Action::Setup(Setup::Manual | Setup::Scripts), None) => Scripts::Ask,
+                    _ => return Ok(None),
+                };
+                return Ok(Some(Stage::Scripts(scripts)));
+            }
             Output::Scene(scene, info, allowed) => {
-                let (_, previous) = request.action.input();
+                let previous = request.action.scene();
                 let choice = previous
                     .and_then(|old| self.blender.choices.get(&(old.id, old.sha256.clone())));
                 let scripts = match allowed {
@@ -370,15 +413,20 @@ impl KinewrightApp {
             if let Err(error) = session.poll_blender_work(ctx) {
                 session.blender.error = Some(error);
             }
-            if !matches!(
-                session.blender.pending.as_ref().map(|p| &p.stage),
-                Some(Stage::Setup(_))
-            ) {
+            if !session
+                .blender
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.stage.waiting_for_user())
+            {
                 ctx.request_repaint_after(Duration::from_millis(60));
             }
             if session.blender.panel.is_some() && session.blender.pending.is_none() {
                 self.show_media_rail = true;
             }
+        } else if let Some(request) = session.take_blender_setup() {
+            self.launch_blender(request, Start::Discover(None));
+            ctx.request_repaint();
         }
     }
 

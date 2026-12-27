@@ -119,23 +119,29 @@ pub(super) enum Render {
     Fresh,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Setup {
+    Installation,
+    Scripts,
+    Manual,
+}
+
 #[derive(Clone)]
 pub(super) enum Action {
+    Setup(Setup),
     Import(PathBuf, BlenderSceneId),
     Inspect(BlenderScene),
     Update(BlenderScene),
-    Scripts(BlenderScene, bool),
+    Scripts(Option<BlenderScene>, bool),
     Render(BlenderScene, RenderSettings, Render, bool),
 }
 
 impl Action {
-    pub fn input(&self) -> (BlenderSceneId, Option<&BlenderScene>) {
+    pub fn scene(&self) -> Option<&BlenderScene> {
         match self {
-            Self::Import(_, id) => (*id, None),
-            Self::Inspect(scene)
-            | Self::Update(scene)
-            | Self::Scripts(scene, _)
-            | Self::Render(scene, ..) => (scene.id, Some(scene)),
+            Self::Setup(_) | Self::Import(..) => None,
+            Self::Scripts(scene, _) => scene.as_ref(),
+            Self::Inspect(scene) | Self::Update(scene) | Self::Render(scene, ..) => Some(scene),
         }
     }
 }
@@ -153,6 +159,7 @@ pub(super) enum Start {
 
 pub(super) enum Output {
     Setup(Result<Installation, String>),
+    Configured(Option<bool>),
     Scene(BlenderScene, SceneInfo, Option<bool>),
     Scripts(bool),
     Preview(eframe::egui::ColorImage, bool),
@@ -177,11 +184,21 @@ impl Output {
 
 impl Request {
     pub fn current(&self, session: &ProjectSession) -> bool {
-        let (id, previous) = self.action.input();
         let scenes = &session.document.blender_scenes;
         self.access.current(session)
-            && scenes.iter().find(|scene| scene.id == id) == previous
-            && (previous.is_some() || scenes.len() < BlenderScene::PROJECT_LIMIT)
+            && match &self.action {
+                Action::Import(_, id) => {
+                    scenes.len() < BlenderScene::PROJECT_LIMIT
+                        && !scenes.iter().any(|scene| scene.id == *id)
+                }
+                Action::Setup(_) | Action::Scripts(None, _) => {
+                    session.studio.mode == crate::studio::Mode::Editor
+                }
+                _ => self
+                    .action
+                    .scene()
+                    .is_some_and(|scene| scenes.contains(scene)),
+            }
     }
 
     pub fn execute(
@@ -195,6 +212,12 @@ impl Request {
             blender::set_scripts_allowed(project, allow)?;
             return Ok(Output::Scripts(allow));
         }
+        if matches!(self.action, Action::Setup(Setup::Scripts))
+            && matches!(start, Start::Discover(None))
+            && let Some(allowed) = blender::script_decision(project)
+        {
+            return Ok(Output::Configured(Some(allowed)));
+        }
         let installation = match start {
             Start::Approve(installation) => {
                 installation.approve()?;
@@ -207,6 +230,9 @@ impl Request {
                 }
             }
         };
+        if matches!(self.action, Action::Setup(_)) {
+            return Ok(Output::Configured(blender::script_decision(project)));
+        }
         let job = Job::start(project, &installation, analysis, cancelled)?;
         let scripts = blender::script_decision(project);
         match &self.action {
@@ -239,7 +265,7 @@ impl Request {
                     ))
                 }
             }
-            Action::Scripts(..) => unreachable!(),
+            Action::Scripts(..) | Action::Setup(_) => unreachable!(),
         }
     }
 }
