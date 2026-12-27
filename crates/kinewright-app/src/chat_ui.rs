@@ -472,6 +472,7 @@ pub(crate) struct AgentThread {
     /// creation and after any success, `Some(m)` after noting `m`.
     pub(crate) branch_compare_noted: Option<String>,
     pub(crate) mcp_server: Option<McpServer>,
+    pub(crate) blender_identity: Option<kinewright_core::LegacyMediaIdentity>,
     pub(crate) confirmations: Option<ConfirmationBroker>,
     pub(crate) pending_confirmations: Vec<ConfirmationRequest>,
     pub(crate) selected_operations: BTreeSet<usize>,
@@ -661,6 +662,7 @@ impl AgentThread {
             chat,
             branch,
             mcp_server,
+            blender_identity: analysis.visual_cache_identity(),
             confirmations,
             pending_confirmations: Vec::new(),
             selected_operations: BTreeSet::new(),
@@ -701,6 +703,7 @@ impl AgentThread {
             self.branch = branch;
             return Ok(());
         }
+        let blender_identity = analysis.visual_cache_identity();
         let server = start_branch_server(
             branch.core(),
             playback,
@@ -711,6 +714,7 @@ impl AgentThread {
             exports,
             dialogue,
         )?;
+        self.blender_identity = blender_identity;
         self.confirmations = Some(server.confirmations());
         if let Some(old) = self.mcp_server.replace(server) {
             retirement.server(old);

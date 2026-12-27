@@ -52,6 +52,7 @@ impl KinewrightApp {
             .add_filter("Audio", AUDIO_EXTENSIONS)
             .add_filter("Stills", &["png", "jpg", "jpeg", "webp", "bmp", "tiff"])
             .add_filter("3D models", &["glb", "GLB"])
+            .add_filter("Blender", &["blend", "BLEND"])
             .pick_file()
         else {
             return;
@@ -61,6 +62,13 @@ impl KinewrightApp {
 
     /// File dialog, drop and /import all leave model placement to a card drag.
     pub(crate) fn import_media_path(&mut self, path: std::path::PathBuf) {
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("blend"))
+        {
+            self.import_blender(path);
+            return;
+        }
         if path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("glb"))
@@ -324,6 +332,7 @@ impl KinewrightApp {
         self.shot_list(ui);
         if self.focused().document.media_pool.is_empty()
             && self.focused().document.model_assets.is_empty()
+            && self.focused().document.blender_scenes.is_empty()
         {
             ui.vertical_centered(|ui| {
                 ui.add_space(space::EIGHT);
@@ -348,6 +357,7 @@ impl KinewrightApp {
             .show(ui, |ui| {
                 self.synced_cameras_list(ui);
                 self.model_cards(ui);
+                self.blender_cards(ui);
                 for (asset, status) in assets {
                     let source_state = source_display_state(status.as_ref());
                     let selected = self.focused_mut().selected_asset == Some(asset.id)

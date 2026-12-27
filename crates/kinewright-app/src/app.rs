@@ -47,6 +47,7 @@ use crate::{
     transcript_ui::TranscriptScope,
 };
 
+pub(crate) mod blender;
 pub(crate) mod model_workflow;
 mod motion_dialog;
 mod motion_library;
@@ -1594,6 +1595,7 @@ impl KinewrightApp {
         self.focused().retire_media();
         self.visual_cache = crate::visual_cache::VisualCache::new(crossbeam_channel::never());
         self.focused_mut().studio.feedback.cancel_recovery_retry();
+        self.focused_mut().blender.leave_project();
         self.focused_project = index;
         self.show_project_tool();
         if let Some(context) = self.focused().studio.selection.clone() {
@@ -1892,6 +1894,9 @@ impl KinewrightApp {
         );
         if !save_as && let Some(previous) = previous_grant {
             self.focused_mut().renew_model_imports(&previous);
+            self.focused_mut().renew_blender(&previous);
+        } else {
+            self.focused_mut().blender.leave_project();
         }
         report.path = path.to_path_buf();
         self.adopt_saved_path(path, &new_digest, document);
@@ -4323,6 +4328,7 @@ impl KinewrightApp {
             ctx.request_repaint();
         }
         self.poll_model_imports(ctx);
+        self.poll_blender(ctx);
         self.poll_model_pick(ctx);
         self.poll_model_cameras(ctx);
         self.forget_dropped_pastes();
@@ -4807,6 +4813,7 @@ impl eframe::App for KinewrightApp {
         }
         self.poll_background(ui.ctx());
         if self.show_comparison(ui) {
+            self.show_blender(ui.ctx());
             return;
         }
         self.take_timeline_step(ui.ctx());
@@ -4842,6 +4849,7 @@ impl eframe::App for KinewrightApp {
         self.show_record_dialog(ui.ctx());
         self.show_settings_dialog(ui.ctx());
         self.show_media_cache_dialog(ui.ctx());
+        self.show_blender(ui.ctx());
         self.show_color_qc_window(ui.ctx());
         self.look_browser(ui.ctx(), crate::media_workflow::choose_lut_file);
         self.show_lut_import_choice(ui.ctx());
