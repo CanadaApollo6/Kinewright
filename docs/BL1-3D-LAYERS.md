@@ -1,11 +1,11 @@
 # BL1: 3D models and particles beside footage
 
-Status: Direction agreed by Riel, 2026-12-25. Three questions are open and nothing is built
+Riel agreed on the order on 2026-12-25. [2D particles](MO9-PARTICLES.md) are available. Native models come next.
 
-This page proposes how to put 3D models and particles in an edit, and what to build first. It replaces the parts of
-[BL0](BL0-BLENDER-PROGRAMME.md) listed at the end. Nothing here is built. Code references are to `9f3da28c`. Links
+This plan covers 3D models and particles in an edit. It replaces the parts of
+[BL0](BL0-BLENDER-PROGRAMME.md) listed at the end. The original code references are to `9f3da28c`. Links
 were read, and tests run on Riel's laptop, on 2026-12-24 and 2026-12-25. Anything inferred or not yet measured
-says so. New names are proposals.
+says so. Names for the model operations are proposals.
 
 ## Recommendation
 
@@ -68,21 +68,21 @@ change merged on 2026-05-11 is unreleased, so pin that commit if damaged test fi
 
 ## Particles (MO9) can come first
 
-Yes. Simple emitters belong in the 2D compositor and need no 3D. A particle's position can be worked out from its
+The 2D compositor draws [particle clips](MO9-PARTICLES.md) directly. A particle's position can be worked out from its
 number, a seed and its age, with no stored simulation. Any frame can then be drawn on its own, so scrubbing, reversing
 and exporting give the same picture.
 
 - **You click** **Add particles** in the media bin and choose dust, sparks, snow, confetti or embers. Drag the emitter
   on the picture. The Inspector has amount, size, speed, spread, gravity, colour, lifetime and seed. Position, amount
   and size take keys.
-- **The agent calls** `prepare_edit_plan` with a new `AddParticleClip` operation, then the existing effect operations
+- **The agent calls** `prepare_edit_plan` with `add_particle_clip`, then the existing effect operations
   to change it.
 - Sparks use the existing **Add** blend. Streak length comes from speed and shutter time, so fast particles blur
   correctly.
-- An emitter should follow a tracked subject by reusing named motion tracks. That needs a new follower target, because
-  today's are graphics, masks and colour windows (`crates/kinewright-core/src/motion_track.rs:57`).
+- Attach a named motion track to **Transform · Position X / Y** to follow a subject with the whole layer.
+  The emitter keeps its own keys. Direct attachment to the emitter would need a separate target.
 
-Start with 4,096 live particles per clip and raise it after measuring. Particles that pass behind a model or bounce
+Each clip supports up to 4,096 live particles. Particles that pass behind a model or bounce
 come after slice 3. Smoke and fluid belong to Blender.
 
 ## The slices
