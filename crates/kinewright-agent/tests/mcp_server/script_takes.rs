@@ -209,3 +209,81 @@ async fn chosen_script_takes_become_a_cut_in_script_order() {
     client.cancel().await.unwrap();
     server.shutdown();
 }
+
+async fn assemble_take(
+    transcript: &str,
+    mut args: serde_json::Value,
+) -> (Vec<std::ops::Range<i64>>, serde_json::Value) {
+    let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
+    let (_recording, asset) = add(&media, 1, transcript).await;
+    let mut document = single_clip_document(asset);
+    document.tracks[0].clips.clear();
+    document.duration = TimeCode::ZERO;
+    args["target_track_id"] = json!(document.tracks[0].id);
+    let core = Core::for_test(document).unwrap();
+    let server = McpServer::start(core.clone(), media.clone(), media).unwrap();
+    let client =
+        ().serve(StreamableHttpClientTransport::from_uri(server.endpoint()))
+            .await
+            .unwrap();
+
+    let found = invoke_capability(
+        &client,
+        "get_script_takes",
+        json!({
+            "expected_revision": 0, "asset_ids": [1], "format": "markdown",
+            "script": "He waits then makes the pass.",
+        }),
+    )
+    .await;
+    assert_eq!(found.is_error, Some(false), "{found:?}");
+    let body = found.structured_content.unwrap();
+    let take = &body["lines"][0]["takes"][0];
+    assert_eq!(take["asset_id"], 1, "{body}");
+    args["asset_ids"] = json!([take["asset_id"]]);
+    args["source_ranges"] = json!([take["source_range"]]);
+    let plan = invoke_capability(&client, "plan_dialogue_assembly", args).await;
+    assert_eq!(plan.is_error, Some(false), "{plan:?}");
+    let body = plan.structured_content.unwrap();
+    au5_commit_prepared(&client, &body).await;
+    let placed: Vec<_> = query_document(&core).tracks[0]
+        .clips
+        .iter()
+        .map(|clip| clip.source_range.start.0..clip.source_range.end.0)
+        .collect();
+    client.cancel().await.unwrap();
+    server.shutdown();
+
+    let selection = &body["selections"][0];
+    assert_eq!(selection["kept_source_ranges"], json!(placed));
+    (placed, selection["filler_bridges"].clone())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dialogue_cleanup_keeps_the_word_between_two_fillers() {
+    let spoken = "He um waits uh then makes the pass.";
+    let (placed, _) = assemble_take(spoken, json!({"retained_pause_source_frames": 32})).await;
+    for word in words(spoken) {
+        let keep = !matches!(word.text.as_str(), "um" | "uh");
+        for frame in word.source_start.0..word.source_end.0 {
+            assert_eq!(
+                placed.iter().any(|range| range.contains(&frame)),
+                keep,
+                "{} at frame {frame}, kept {placed:?}",
+                word.text,
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dialogue_cleanup_ignores_filler_bridges_after_the_selected_take() {
+    let (placed, bridges) = assemble_take(
+        "He waits then makes the pass. <40> We um score.",
+        json!({"maximum_filler_bridge_pause_source_frames": 0}),
+    )
+    .await;
+    assert_eq!(placed.len(), 1, "{placed:?}");
+    assert_eq!(placed[0], 7..71, "bridges {bridges}");
+    assert_eq!(bridges, json!([]));
+}
