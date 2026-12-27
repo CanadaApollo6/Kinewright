@@ -42,6 +42,7 @@ fn count_orientation_bytes_read(bytes: u64) {
 /// A still's display transform: flip horizontally in stored-pixel space,
 /// then rotate right-angle. (EXIF 2/4/5/7 are the mirrored set; 5 and 7 are
 /// the transpose pair — flip-then-rotate composes them exactly.)
+#[derive(Clone, Copy)]
 pub(crate) struct StillOrientation {
     pub(crate) rotation: VideoRotation,
     pub(crate) flip_horizontal: bool,

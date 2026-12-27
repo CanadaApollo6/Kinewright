@@ -163,6 +163,15 @@ impl DecodeInput {
             None => Ok(()),
         }
     }
+    pub(crate) fn still_orientation(
+        &self,
+        path: &std::path::Path,
+    ) -> Option<crate::still_orientation::StillOrientation> {
+        match self {
+            Self::Legacy(_) => crate::still_orientation::still_file_orientation(path),
+            Self::Certified(input) => input.still_orientation,
+        }
+    }
     pub(crate) fn picture_start(
         &self,
         video: &ffmpeg::Stream<'_>,
@@ -399,17 +408,6 @@ impl CertifiedSource {
             .map_or(Ok(()), ReadAuthority::check)
     }
 
-    pub(crate) fn still_orientation(
-        &self,
-        stop: Option<&Arc<AtomicBool>>,
-    ) -> Result<Option<crate::still_orientation::StillOrientation>, OwnedIoError> {
-        let mut cursor = self.cursor_with_cancellation(stop.cloned())?;
-        let mut header = vec![0_u8; AVIO_BUFFER_BYTES];
-        let count = cursor.read(&mut header)?;
-        Ok(crate::still_orientation::still_bytes_orientation(
-            &header[..count],
-        ))
-    }
     /// Admit a descriptor by checking its complete fingerprint and every chunk.
     /// Project admission additionally binds these identities to its manifest.
     /// No public unchecked constructor can manufacture a certified source.
@@ -771,19 +769,7 @@ impl CertifiedSource {
                 .ok_or_else(|| decoder_error("video has no decoded frame"))?;
             hdr_metadata::append_first_frame(&mut result.hdr_source_metadata, &frame);
             if still {
-                let mut cursor =
-                    self.cursor_with_cancellation(video.input.avio.cursor().cancel.clone())?;
-                let _header_charge =
-                    (self.0.reserve)(AVIO_BUFFER_BYTES as u64).map_err(OwnedIoError::Capacity)?;
-                let mut header = Vec::new();
-                header
-                    .try_reserve_exact(AVIO_BUFFER_BYTES)
-                    .map_err(|error| OwnedIoError::Capacity(error.to_string()))?;
-                header.resize(AVIO_BUFFER_BYTES, 0);
-                let count = cursor.read(&mut header)?;
-                if let Some(orientation) =
-                    crate::still_orientation::still_bytes_orientation(&header[..count])
-                {
+                if let Some(orientation) = video.input.still_orientation {
                     rotation = orientation.rotation;
                 }
                 result.kind = MediaKind::Image;
@@ -1298,6 +1284,7 @@ pub(crate) struct CertifiedInput {
     avio: bridge::Avio,
     probe_charges: Vec<LifetimeGuard>,
     decoder_bound: Option<DecoderBound>,
+    still_orientation: Option<crate::still_orientation::StillOrientation>,
 }
 impl CertifiedInput {
     fn from_parts(format: ffmpeg::format::context::Input, avio: bridge::Avio) -> Self {
@@ -1306,6 +1293,7 @@ impl CertifiedInput {
             avio,
             probe_charges: Vec::new(),
             decoder_bound: None,
+            still_orientation: None,
         }
     }
     fn open(
@@ -1322,7 +1310,9 @@ impl CertifiedInput {
         // A stream nothing will decode gets none of them, and its decoder stays shut.
         let prepared = bridge::prepare_stream_table(&mut input.format);
         input.check_uninterrupted()?;
-        prepared?;
+        input.still_orientation = prepared?
+            .as_deref()
+            .and_then(crate::still_orientation::still_bytes_orientation);
         let mut bounds = Vec::new();
         let mut stream_kinds = Vec::new();
         for stream in input.format.streams() {
@@ -1889,7 +1879,7 @@ pub(crate) mod bridge {
     /// Image pipes are the sole exception, after the same bounded header check on every path.
     pub(super) fn prepare_stream_table(
         input: &mut ffmpeg::format::context::Input,
-    ) -> Result<(), OwnedIoError> {
+    ) -> Result<Option<Vec<u8>>, OwnedIoError> {
         let expected = match input.format().name() {
             "png_pipe" => Some(ffmpeg::codec::Id::PNG),
             "jpeg_pipe" => Some(ffmpeg::codec::Id::MJPEG),
@@ -1928,7 +1918,7 @@ pub(crate) mod bridge {
                 usize::try_from(count)
                     .map_err(|_| decoder_error("incomplete still-image header"))?
             };
-            let header = &header[..count];
+            header.truncate(count);
             let signature_matches = match codec {
                 ffmpeg::codec::Id::PNG => header.starts_with(b"\x89PNG\r\n\x1a\n"),
                 ffmpeg::codec::Id::MJPEG => header.starts_with(&[0xff, 0xd8]),
@@ -1937,15 +1927,17 @@ pub(crate) mod bridge {
             if !signature_matches {
                 return Err(decoder_error("still-image demuxer/header mismatch"));
             }
-            let dimensions = super::still_dimensions(header)
+            let dimensions = super::still_dimensions(&header)
                 .ok_or_else(|| decoder_error("unsupported or incomplete still header"))?;
             set_still_dimensions(input, dimensions)?;
-        } else if input.nb_streams() == 0 || dynamic_stream_table(input) {
+            return Ok(Some(header));
+        }
+        if input.nb_streams() == 0 || dynamic_stream_table(input) {
             return Err(decoder_error(
                 "incomplete or dynamic stream table unsupported",
             ));
         }
-        Ok(())
+        Ok(None)
     }
 
     #[cfg(test)]

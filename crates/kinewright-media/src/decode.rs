@@ -2838,14 +2838,6 @@ impl VideoDecoder {
         if let Some(source) = &managed_source {
             validate_managed_decoder_depth(path, &decoder, source)?;
         }
-        // MO1 R7/G4: EXIF orientation overrides the (absent, for stills)
-        // container rotation, and only for still-shaped inputs — a still
-        // codec with no audio stream, mirroring the probe's kind gate as
-        // closely as the open path can (it never counts packets). Whatever
-        // reaches `still_file_orientation` costs at most the 8-byte
-        // signature when the container is not a still at all.
-        let no_audio =
-            crate::codec_policy::best_stream(&input, ffmpeg::media::Type::Audio).is_none();
         // PF1 S2c S-2 rules 1 and 4, fixed by the file.
         let s2 = Continuation {
             pair: input.format().name().split(',').any(|name| name == "mov")
@@ -2855,19 +2847,12 @@ impl VideoDecoder {
             stream: selects_stream(&input, stream_index),
             ..Continuation::default()
         };
-        let flip_horizontal = if is_still_image_codec(decoder.id()) && no_audio {
-            if let Some(orientation) = if let Some(source) = certified {
-                source
-                    .still_orientation(stop)
-                    .map_err(|error| MediaError::Backend(error.to_string()))?
-            } else {
-                crate::still_orientation::still_file_orientation(path)
-            } {
-                rotation = orientation.rotation;
-                orientation.flip_horizontal
-            } else {
-                false
-            }
+        let flip_horizontal = if is_still_image_codec(decoder.id())
+            && crate::codec_policy::best_stream(&input, ffmpeg::media::Type::Audio).is_none()
+            && let Some(orientation) = input.still_orientation(path)
+        {
+            rotation = orientation.rotation;
+            orientation.flip_horizontal
         } else {
             false
         };
