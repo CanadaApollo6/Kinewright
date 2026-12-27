@@ -423,3 +423,77 @@ fn a_later_proposal_edit_cannot_resize_a_model_through_a_new_neighbor() {
     );
     assert_eq!(live_snapshot(&live), before);
 }
+
+#[test]
+fn overwriting_another_version_of_a_model_requires_a_fresh_choice() {
+    for paste in [false, true] {
+        let (live, _) = scene();
+        commit(&live, vec![import("a"), place(1), solid(1, 10)]);
+        let branch = TimelineBranch::fork("Cover", &live, false).unwrap();
+        let edit = if paste {
+            let mut clip = branch.base_document().clip(ClipId(2)).unwrap().clone();
+            clip.id = ClipId(3);
+            clip.timeline_start = TimeCode(0);
+            Operation::PasteClips {
+                mode: ThreePointMode::Overwrite,
+                clips: vec![PastedClip {
+                    track: TrackId(1),
+                    clip,
+                }],
+                remove: vec![],
+            }
+        } else {
+            Operation::OverwriteMove {
+                moves: vec![kinewright_core::ClipMove {
+                    clip: ClipId(2),
+                    to_track: TrackId(1),
+                    to: TimeCode(0),
+                }],
+            }
+        };
+        commit(&branch.core(), vec![edit]);
+        assert!(branch.compare().unwrap().document.clip(ClipId(1)).is_none());
+        refuse_after_change(&live, &branch);
+    }
+}
+
+#[test]
+fn rippling_a_changed_model_checks_the_tracks_that_follow_the_cut() {
+    for lock in [true, false] {
+        let (live, _) = scene();
+        commit(
+            &live,
+            vec![
+                import("a"),
+                place(1),
+                Operation::SetTrackSyncLock {
+                    track: TrackId(1),
+                    locked: lock,
+                },
+                Operation::AddTrack { track: track(3) },
+            ],
+        );
+        let branch = TimelineBranch::fork("Ripple", &live, false).unwrap();
+        commit(
+            &branch.core(),
+            vec![Operation::RippleInsertGap {
+                track: TrackId(3),
+                at: TimeCode(0),
+                duration: TimeCode(5),
+            }],
+        );
+        if lock {
+            refuse_after_change(&live, &branch);
+        } else {
+            commit(
+                &live,
+                vec![Operation::UpdateModelAsset { asset: asset("b") }],
+            );
+            let revision = live_snapshot(&live).0;
+            assert!(matches!(
+                branch.cherry_pick_into(&live, revision, &[1]),
+                Ok(BranchApplyOutcome::Applied { .. })
+            ));
+        }
+    }
+}
