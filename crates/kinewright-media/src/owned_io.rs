@@ -3063,7 +3063,10 @@ mod tests {
         };
         assert_eq!(local.kind, kind);
         assert_eq!(local.duration, TimeCode(count));
-        assert_eq!(probe.kind, local.kind, "{codec} {extension} {count} packets");
+        assert_eq!(
+            probe.kind, local.kind,
+            "{codec} {extension} {count} packets"
+        );
         assert_eq!(probe.fps, local.fps);
         assert_eq!(probe.duration, local.duration);
     }
