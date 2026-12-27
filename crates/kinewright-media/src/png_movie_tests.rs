@@ -443,7 +443,7 @@ fn certified_png_movie_matches_the_file_probe_and_seeks_to_the_last_frame() {
     use std::sync::{Arc, atomic::AtomicBool};
 
     let dir = TempDirectory::new("bl1-certified");
-    for count in [1, COUNT] {
+    for count in [COUNT, 1] {
         let path = dir.path(&format!("frames-{count}.mov"));
         mux_png_movie(
             File::create_new(&path).unwrap(),
@@ -455,7 +455,19 @@ fn certified_png_movie_matches_the_file_probe_and_seeks_to_the_last_frame() {
         )
         .unwrap();
         let asset = probe_path(&path, AssetId(1)).unwrap();
-        let source = certify(&path, Arc::new(|_| Ok(Arc::new(()))));
+        let cursor = Arc::new(());
+        let source = certify(
+            &path,
+            Arc::new(move |bytes| {
+                if bytes != crate::owned_io::CURSOR_RESERVATION_BYTES {
+                    return Ok(Arc::new(()));
+                }
+                if Arc::strong_count(&cursor) > 1 {
+                    return Err("one cursor budget".into());
+                }
+                Ok(cursor.clone())
+            }),
+        );
         let probe = source.probe(Arc::new(AtomicBool::new(false))).unwrap();
         assert_eq!(probe.kind, asset.kind, "{count} PNG packets");
         assert_eq!(probe.duration, asset.duration);
