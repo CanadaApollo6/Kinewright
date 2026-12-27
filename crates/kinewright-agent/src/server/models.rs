@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 use super::{KinewrightMcp, McpError, error_structured, lut_revision_conflict, success_structured};
 
-const DEFAULT_PART_LIMIT: usize = 50;
-const MAX_PART_LIMIT: usize = 200;
+const DEFAULT_PAGE: usize = 50;
+const MAX_PAGE: usize = 200;
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -20,22 +20,53 @@ pub(super) struct ImportModelArgs {
     /// Path to a self-contained .glb file. Send this or `model_asset`.
     #[serde(default)]
     path: Option<PathBuf>,
-    /// A model already in the project whose surfaces have not been read.
+    /// A model already in the project whose surfaces or cameras have not been read.
     #[serde(default)]
     model_asset: Option<ModelAssetId>,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ModelPartsArgs {
+pub(super) struct ModelCatalogArgs {
     /// The model id from `get_timeline_state` or `import_model`.
     model_asset: ModelAssetId,
     /// `next_cursor` from the last page.
     #[serde(default)]
     cursor: Option<String>,
-    /// Surfaces per page, 1 to 200. Default 50.
+    /// Rows per page, 1 to 200. Default 50.
     #[serde(default)]
     limit: Option<usize>,
+}
+
+/// What a model file offers by name, listed one page at a time.
+#[derive(Clone, Copy)]
+pub(super) enum Catalog {
+    Parts,
+    Cameras,
+}
+
+impl Catalog {
+    const fn tool(self) -> &'static str {
+        match self {
+            Self::Parts => "get_model_parts",
+            Self::Cameras => "get_model_cameras",
+        }
+    }
+
+    /// The word for one row, its list and what a person calls them.
+    const fn words(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Parts => ("part", "parts", "surfaces"),
+            Self::Cameras => ("camera", "cameras", "cameras"),
+        }
+    }
+
+    const fn keys(self, asset: &ModelAsset) -> Option<&Vec<String>> {
+        match self {
+            Self::Parts => asset.parts.as_ref(),
+            Self::Cameras => asset.cameras.as_ref(),
+        }
+    }
 }
 
 enum Source<'a> {
@@ -104,11 +135,11 @@ impl KinewrightMcp {
                 let Some(asset) = document.model_asset(id) else {
                     return Ok(unknown_model("import_model", id));
                 };
-                if asset.parts.is_some() {
+                if asset.parts.is_some() && asset.cameras.is_some() {
                     return Ok(imported(asset, revision, true));
                 }
                 format!(
-                    "Read the surfaces of “{}” in “{}”?",
+                    "Read the surfaces and cameras of “{}” in “{}”?",
                     asset.title.escape_debug(),
                     project.escape_debug()
                 )
@@ -138,7 +169,7 @@ impl KinewrightMcp {
         }
         match source {
             Source::File(file) => self.import_file(&path, file, expected, &document, identity),
-            Source::Registered(id) => self.read_parts(&path, id, expected, &document, identity),
+            Source::Registered(id) => self.read_catalogs(&path, id, expected, &document, identity),
         }
     }
 
@@ -170,15 +201,19 @@ impl KinewrightMcp {
             if current != expected {
                 return Ok(lut_revision_conflict("import_model", expected, current));
             }
-            let parts_differ = matches!(
-                (&existing.parts, &asset.parts),
-                (Some(registered), Some(read)) if registered != read
-            );
+            let catalogs_differ = [Catalog::Parts, Catalog::Cameras]
+                .into_iter()
+                .any(|catalog| {
+                    matches!(
+                        (catalog.keys(existing), catalog.keys(&asset)),
+                        (Some(registered), Some(read)) if registered != read
+                    )
+                });
             if existing.byte_len != asset.byte_len
                 || existing.triangles != asset.triangles
                 || existing.animation != asset.animation
                 || existing.ignored_extensions != asset.ignored_extensions
-                || parts_differ
+                || catalogs_differ
             {
                 return Ok(refused(
                     "model_metadata_mismatch",
@@ -193,9 +228,10 @@ impl KinewrightMcp {
         self.register(&asset, expected, edit)
     }
 
-    /// Record the surfaces of a model registered before they were kept. They
-    /// come from the project's own verified copy, never from the original path.
-    fn read_parts(
+    /// Record the surfaces and cameras of a model registered before they were
+    /// kept. They come from the project's own verified copy, never from the
+    /// original path. A list the project already has stays as it is.
+    fn read_catalogs(
         &self,
         project: &Path,
         id: ModelAssetId,
@@ -206,17 +242,23 @@ impl KinewrightMcp {
         let Some(asset) = document.model_asset(id) else {
             return Ok(unknown_model("import_model", id));
         };
-        let parts = match self.analysis.model_parts(project, asset) {
-            Ok(parts) => parts,
-            Err(error) => return Ok(refused("model_import_failed", &error.to_string())),
-        };
+        let mut read = asset.clone();
+        let found = (|| {
+            if read.parts.is_none() {
+                read.parts = Some(self.analysis.model_parts(project, asset)?);
+            }
+            if read.cameras.is_none() {
+                read.cameras = Some(self.analysis.model_cameras(project, asset)?);
+            }
+            Ok::<_, kinewright_core::MediaError>(())
+        })();
+        if let Err(error) = found {
+            return Ok(refused("model_import_failed", &error.to_string()));
+        }
         if self.model_authority() != Some(identity) {
             return Ok(unavailable());
         }
-        let asset = ModelAsset {
-            parts: Some(parts),
-            ..asset.clone()
-        };
+        let asset = read;
         let edit = Operation::UpdateModelAsset {
             asset: asset.clone(),
         };
@@ -237,25 +279,30 @@ impl KinewrightMcp {
         )
     }
 
-    pub(super) fn model_parts(&self, args: &ModelPartsArgs) -> Result<CallToolResult, McpError> {
-        const TOOL: &str = "get_model_parts";
+    pub(super) fn model_catalog(
+        &self,
+        catalog: Catalog,
+        args: &ModelCatalogArgs,
+    ) -> Result<CallToolResult, McpError> {
+        let tool = catalog.tool();
+        let (row, list, word) = catalog.words();
         let (revision, document) = self.snapshot()?;
         let id = args.model_asset;
         let Some(asset) = document.model_asset(id) else {
-            return Ok(unknown_model(TOOL, id));
+            return Ok(unknown_model(tool, id));
         };
-        let limit = args.limit.unwrap_or(DEFAULT_PART_LIMIT);
-        if !(1..=MAX_PART_LIMIT).contains(&limit) {
-            return Ok(rejected(TOOL, "invalid_limit", "limit must be 1 to 200."));
+        let limit = args.limit.unwrap_or(DEFAULT_PAGE);
+        if !(1..=MAX_PAGE).contains(&limit) {
+            return Ok(rejected(tool, "invalid_limit", "limit must be 1 to 200."));
         }
-        let Some(parts) = &asset.parts else {
+        let Some(keys) = catalog.keys(asset) else {
             return Ok(success_structured(
                 format!(
-                    "model_asset={id} surfaces not read yet; call import_model with model_asset={id}"
+                    "model_asset={id} {word} not read yet; call import_model with model_asset={id}"
                 ),
                 json!({
                     "timeline_revision":revision, "model_asset":id, "inspected":false,
-                    "total":null, "parts":[], "next_cursor":null,
+                    "total":null, list:[], "next_cursor":null,
                     "next":"Call import_model with model_asset instead of path to read them."
                 }),
             ));
@@ -263,27 +310,27 @@ impl KinewrightMcp {
         // Core keeps the keys sorted.
         let start = match &args.cursor {
             None => 0,
-            Some(cursor) => match parts.binary_search(cursor) {
+            Some(cursor) => match keys.binary_search(cursor) {
                 Ok(index) => index + 1,
                 Err(_) => {
                     return Ok(rejected(
-                        TOOL,
+                        tool,
                         "invalid_cursor",
                         "The model changed. Start again without a cursor.",
                     ));
                 }
             },
         };
-        let page = &parts[start..parts.len().min(start + limit)];
-        let next = page.last().filter(|_| start + page.len() < parts.len());
+        let page = &keys[start..keys.len().min(start + limit)];
+        let next = page.last().filter(|_| start + page.len() < keys.len());
         let mut text = format!(
-            "model_asset={id} {:?} surfaces={} timeline_revision={revision}",
+            "model_asset={id} {:?} {word}={} timeline_revision={revision}",
             asset.title,
-            parts.len()
+            keys.len()
         );
-        for part in page {
+        for key in page {
             text.push_str("\n  ");
-            text.push_str(part);
+            text.push_str(key);
         }
         if let Some(next) = next {
             text.push_str("\nnext_cursor=");
@@ -291,11 +338,11 @@ impl KinewrightMcp {
         }
         let rows: Vec<_> = page
             .iter()
-            .map(|part| {
+            .map(|key| {
                 json!({
-                    "part":part,
-                    "name":part.split(['#', '@']).next(),
-                    "file_specific":part.contains('@'),
+                    row:key,
+                    "name":key.split(['#', '@']).next(),
+                    "file_specific":key.contains('@'),
                 })
             })
             .collect();
@@ -303,17 +350,17 @@ impl KinewrightMcp {
             text,
             json!({
                 "timeline_revision":revision, "model_asset":id, "inspected":true,
-                "total":parts.len(), "parts":rows, "next_cursor":next,
+                "total":keys.len(), list:rows, "next_cursor":next,
             }),
         ))
     }
 }
 
 fn imported(asset: &ModelAsset, revision: TimelineRevision, reused: bool) -> CallToolResult {
-    let next = if asset.parts.is_some() {
-        "Use model_asset.id as model_asset in add_model_clip through prepare_edit_plan. get_model_parts lists the surfaces that can show a composite shot."
+    let next = if asset.parts.is_some() && asset.cameras.is_some() {
+        "Use model_asset.id as model_asset in add_model_clip through prepare_edit_plan. get_model_parts lists the surfaces that can show a composite shot, and get_model_cameras its own cameras."
     } else {
-        "Use model_asset.id as model_asset in add_model_clip through prepare_edit_plan. To show a composite shot on it, first call import_model with model_asset instead of path."
+        "Use model_asset.id as model_asset in add_model_clip through prepare_edit_plan. To show a composite shot on it or use its own camera, first call import_model with model_asset instead of path."
     };
     success_structured(
         format!(
@@ -327,6 +374,7 @@ fn imported(asset: &ModelAsset, revision: TimelineRevision, reused: bool) -> Cal
                 "byte_len":asset.byte_len, "triangles":asset.triangles, "animation":asset.animation,
                 "ignored_extensions":asset.ignored_extensions,
                 "screen_parts":asset.parts.as_ref().map(Vec::len),
+                "cameras":asset.cameras.as_ref().map(Vec::len),
             },
             "reused_existing_asset":reused,
             "applied":!reused,

@@ -978,6 +978,7 @@ mod tracked_graphic {
             animation: None,
             ignored_extensions: vec![],
             parts: None,
+            cameras: None,
         });
         Operation::AddModelClip {
             track: TrackId(3),
@@ -1720,14 +1721,16 @@ mod tracked_graphic {
         let (doc, media, args) = scene();
         let mut doc = saved(doc, &media, &args);
         let (clip, effect) = (ClipId(1), EffectId(83));
-        doc.tracks[0].clips[0].effects.push(kinewright_core::Effect {
-            id: effect,
-            name: "mask".into(),
-            parameters: [("window_count".to_owned(), ParamValue::Integer(2))].into(),
-            keyframes: std::collections::BTreeMap::new(),
-            enabled: true,
-            enabled_curve: None,
-        });
+        doc.tracks[0].clips[0]
+            .effects
+            .push(kinewright_core::Effect {
+                id: effect,
+                name: "mask".into(),
+                parameters: [("window_count".to_owned(), ParamValue::Integer(2))].into(),
+                keyframes: std::collections::BTreeMap::new(),
+                enabled: true,
+                enabled_curve: None,
+            });
         let target = Target::MaskWindow { effect, window: 1 };
         for wrong in [
             Target::Mask { effect },
@@ -1739,7 +1742,11 @@ mod tracked_graphic {
         assert!(shared::targets(&doc, &doc.motion_tracks["Runner"], clip).contains(&target));
         let ops = shared::attach(&doc, "Runner", clip, target, false).unwrap();
         apply_batch(&mut doc, &ops).unwrap();
-        let link = doc.motion_tracks["Runner"].followers.last().unwrap().clone();
+        let link = doc.motion_tracks["Runner"]
+            .followers
+            .last()
+            .unwrap()
+            .clone();
         assert_eq!(shared::target(&link), target);
         assert!(shared::follower_current(&doc, &link));
         let mask = &doc.tracks[0].clips[0].effects[0];

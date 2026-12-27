@@ -192,6 +192,10 @@ pub(crate) mod tests {
         format!("Display#{}", "a".repeat(32))
     }
 
+    pub(crate) fn camera() -> String {
+        format!("Dolly#{}", "c".repeat(32))
+    }
+
     pub(crate) fn model_with_a_screen() -> ModelAsset {
         ModelAsset {
             id: ModelAssetId(1),
@@ -203,6 +207,7 @@ pub(crate) mod tests {
             animation: None,
             ignored_extensions: vec![],
             parts: Some(vec![surface()]),
+            cameras: Some(vec![camera()]),
         }
     }
 
@@ -211,6 +216,22 @@ pub(crate) mod tests {
             part: surface(),
             shot,
         }
+    }
+
+    /// The model's own camera, then one matched to footage.
+    pub(crate) fn cameras() -> [kinewright_core::ModelCamera; 2] {
+        use kinewright_core::{MatchedCamera, ModelCamera};
+        [
+            ModelCamera::File { key: camera() },
+            ModelCamera::Matched(MatchedCamera {
+                lens_um: 36_504,
+                tilt_mdeg: 23_049,
+                yaw_mdeg: -3_000,
+                roll_mdeg: 8_049,
+                center_x_ppm: 750_000,
+                center_y_ppm: 500_000,
+            }),
+        ]
     }
 
     /// One model clip on the main timeline, and nothing else, shows the shot

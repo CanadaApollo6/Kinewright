@@ -2544,7 +2544,14 @@ impl KinewrightMcp {
                 self.apply_edit_plan(args.expected_revision, &operations)
             }
             "import_model" => self.import_model(&decode_args("import_model", arguments)?),
-            "get_model_parts" => self.model_parts(&decode_args("get_model_parts", arguments)?),
+            "get_model_parts" => self.model_catalog(
+                models::Catalog::Parts,
+                &decode_args("get_model_parts", arguments)?,
+            ),
+            "get_model_cameras" => self.model_catalog(
+                models::Catalog::Cameras,
+                &decode_args("get_model_cameras", arguments)?,
+            ),
             "import_media" => {
                 let args: ImportMediaArgs = decode_args("import_media", arguments)?;
                 Ok(self.import_media(args.expected_revision, &args.path))
@@ -13094,7 +13101,7 @@ mod tests {
         }
         // IN1 §6.6: get_incidents and resolve_incident join the registry;
         // IN2 §4.1 rule 2 adds propose_fix beside them.
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 105);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 106);
 
         for name in [
             "plan_primary_correction",
@@ -17295,7 +17302,7 @@ mod tests {
             }
         }
 
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 105);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 106);
         // IN1 §6.1 rule 3: nothing the dispatcher accepted before is now
         // refused, and no generated operation tool became invocable.
         let stranded = crate::schema::INSPECTOR_TOOL_NAMES
@@ -18489,6 +18496,10 @@ mod tests {
     ///   `model_floor` effect and an existing-model form of `import_model`.
     ///   The registry moves from 605,465 to 611,866 bytes (+2,963 schema,
     ///   +3,111 descriptions). The served tools stay unchanged.
+    /// - BL1 model cameras add `set_model_camera`, `get_model_cameras` and the
+    ///   `model_shutter` effect. The registry moves from 611,866 to 618,666
+    ///   bytes (+4,524 schema, +1,939 descriptions). The served tools stay
+    ///   unchanged.
     #[test]
     fn served_surface_is_small_and_keeps_the_internal_registry_discoverable() {
         let registry = KinewrightMcp::capability_tools().unwrap();
@@ -18516,15 +18527,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (611_866, 5_660),
+            (618_666, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 423_580,
+            registry_metrics.input_schema_bytes, 428_104,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 156_826,
+            registry_metrics.description_bytes, 158_765,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
@@ -24840,14 +24851,15 @@ mod tests {
     /// MO9 generates `add_particle_clip`.
     /// Layer parenting generates `set_clip_parent`.
     /// `queue_transparent_export` adds one more.
-    /// BL1 generates `add_model_clip` and `set_model_screen`, and adds
-    /// `import_model` and `get_model_parts`.
+    /// BL1 generates `add_model_clip`, `set_model_screen` and
+    /// `set_model_camera`, and adds `import_model`, `get_model_parts` and
+    /// `get_model_cameras`.
     #[test]
     fn in2_the_registry_grows_by_one_capability() {
         let registry = KinewrightMcp::capability_tools().unwrap();
-        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 191);
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 105);
-        assert_eq!(operation_tools().unwrap().len(), 84);
+        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 193);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 106);
+        assert_eq!(operation_tools().unwrap().len(), 85);
         let generated = operation_tools().unwrap();
         for name in [
             "upsert_effect_keyframe",

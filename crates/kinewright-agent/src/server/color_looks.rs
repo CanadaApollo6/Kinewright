@@ -2002,14 +2002,17 @@ fn placed_layer(
         entry["composite_id"] = serde_json::json!(shot.composite.0);
         entry["composite_frame"] = serde_json::json!(shot.at.0);
     }
-    if let kinewright_media::TimelineVisualLayer::Model(model) = layer
-        && let Some(screen) = &model.screen
-    {
-        entry["model_screen"] = serde_json::json!({
-            "part": screen.part,
-            "composite_id": screen.shot.0,
-            "composite_frame": screen.at.0,
-        });
+    if let kinewright_media::TimelineVisualLayer::Model(model) = layer {
+        if let Some(screen) = &model.screen {
+            entry["model_screen"] = serde_json::json!({
+                "part": screen.part,
+                "composite_id": screen.shot.0,
+                "composite_frame": screen.at.0,
+            });
+        }
+        if let Some(camera) = &model.camera {
+            entry["model_camera"] = serde_json::json!(camera);
+        }
     }
     entry
 }
@@ -2238,7 +2241,13 @@ mod screen_tests {
 
     #[test]
     fn a_proof_lists_the_layers_on_a_model_screen_inside_the_model() {
-        let (document, model, inner) = crate::shots::tests::screen_document();
+        let (mut document, model, inner) = crate::shots::tests::screen_document();
+        let [camera, _] = crate::shots::tests::cameras();
+        let set = kinewright_core::Operation::SetModelCamera {
+            clip: model,
+            camera: Some(camera.clone()),
+        };
+        kinewright_core::apply_batch(&mut document, &[set]).unwrap();
         let layers =
             kinewright_media::visual_layers_at(&document, kinewright_core::TimeCode(4)).unwrap();
         let listed: Vec<_> = with_shot_layers(layers)
@@ -2255,7 +2264,8 @@ mod screen_tests {
                 (
                     model,
                     serde_json::json!({
-                        "model_screen": {"part": part, "composite_id": 1, "composite_frame": 4}
+                        "model_screen": {"part": part, "composite_id": 1, "composite_frame": 4},
+                        "model_camera": camera,
                     })
                 ),
                 (inner, serde_json::json!({"inside_clip_id": model.0})),
