@@ -74,7 +74,7 @@ impl<'row> Graph<'row> {
         Self(curve.filter(|_| graphable).map(|curve| Target {
             clip,
             effect: effect.id,
-            unit: if effect.name == kinewright_core::PARTICLE_EFFECT {
+            unit: if super::generated_section::uses_display_units(&effect.name) {
                 DisplayUnit::for_control(name)
             } else {
                 DisplayUnit::Integer
@@ -1636,6 +1636,34 @@ mod tests {
     }
 
     #[test]
+    fn model_graph_labels_and_selected_keys_use_inspector_units() {
+        for (name, from, to, low, high, caption) in [
+            (
+                "rotation_y_tenths",
+                -120,
+                -40,
+                "-13.1°",
+                "-2.9°",
+                "5 f · -12.0°",
+            ),
+            (
+                "scale_basis_points",
+                10125,
+                10205,
+                "101.14 %",
+                "102.16 %",
+                "5 f · 101.25 %",
+            ),
+            ("lens_mm", 50, 130, "39 mm", "141 mm", "5 f · 50 mm"),
+        ] {
+            let mut effect = motion_opacity_effect();
+            effect.name = kinewright_core::MODEL_EFFECT.to_owned();
+            effect.parameters = kinewright_core::ModelLook::default().parameters();
+            check_graph_units(effect, name, from, to, [caption, low, high]);
+        }
+    }
+
+    #[test]
     fn particle_graph_labels_and_selected_keys_use_inspector_units() {
         use kinewright_core::{PARTICLE_EFFECT, ParticlePreset};
         for (name, from, to, low, high, caption) in [
@@ -1672,33 +1700,43 @@ mod tests {
                 "5 f · 1000 ms",
             ),
         ] {
-            let mut bench = Bench {
-                param: name,
-                ..Bench::new()
-            };
             let mut effect = motion_opacity_effect();
             effect.name = PARTICLE_EFFECT.to_owned();
             effect.parameters = ParticlePreset::Sparks.look().parameters();
-            effect.keyframes = [(
-                name.to_owned(),
-                curve(&[
-                    key(5, from, KeyframeInterpolation::Linear),
-                    key(15, to, KeyframeInterpolation::Linear),
-                ]),
-            )]
-            .into();
-            let plot = bench.open(&effect);
-            let view = GraphView::fit(&effect.keyframes[name], &(-40_000..=40_000), TimeCode(30));
-            let frame = bench.click(&effect, view.point(plot, 5, from));
-            let painted = theme::painted_text(&frame.output);
-            for label in [caption, low, high] {
-                assert!(
-                    painted.iter().any(|text| text == label),
-                    "missing {label} for {name}: {painted:?}"
-                );
-            }
-            assert!(frame.pending.operations.is_empty());
+            check_graph_units(effect, name, from, to, [caption, low, high]);
         }
+    }
+
+    fn check_graph_units(
+        mut effect: Effect,
+        name: &'static str,
+        from: i64,
+        to: i64,
+        labels: [&str; 3],
+    ) {
+        let mut bench = Bench {
+            param: name,
+            ..Bench::new()
+        };
+        effect.keyframes = [(
+            name.to_owned(),
+            curve(&[
+                key(5, from, KeyframeInterpolation::Linear),
+                key(15, to, KeyframeInterpolation::Linear),
+            ]),
+        )]
+        .into();
+        let plot = bench.open(&effect);
+        let view = GraphView::fit(&effect.keyframes[name], &(-40_000..=40_000), TimeCode(30));
+        let frame = bench.click(&effect, view.point(plot, 5, from));
+        let painted = theme::painted_text(&frame.output);
+        for label in labels {
+            assert!(
+                painted.iter().any(|text| text == label),
+                "missing {label} for {name}: {painted:?}"
+            );
+        }
+        assert!(frame.pending.operations.is_empty());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Keyable controls for shape and particle clips.
+//! Keyable controls for generated clips.
 
 use eframe::egui::{self, emath::Numeric};
 use kinewright_core::{
@@ -21,7 +21,9 @@ use crate::{
 pub(super) fn owns(name: &str) -> bool {
     matches!(
         name,
-        kinewright_core::SHAPE_EFFECT | kinewright_core::PARTICLE_EFFECT
+        kinewright_core::SHAPE_EFFECT
+            | kinewright_core::PARTICLE_EFFECT
+            | kinewright_core::MODEL_EFFECT
     )
 }
 
@@ -31,6 +33,50 @@ struct Row<'a> {
     effect: &'a Effect,
     at: TimeCode,
     duration: TimeCode,
+}
+
+pub(super) fn model_section(
+    ui: &mut egui::Ui,
+    clip: &Clip,
+    playhead_local: i64,
+    duration: TimeCode,
+    pending: &mut InspectorEdits,
+) {
+    let Some(effect) = kinewright_core::model_effect(clip) else {
+        return;
+    };
+    let row = Row::new(clip, effect, playhead_local, duration);
+    for (heading, controls) in [
+        (
+            "MODEL",
+            &[
+                ("Position X", "x_basis_points"),
+                ("Position Y", "y_basis_points"),
+                ("Rotation X", "rotation_x_tenths"),
+                ("Rotation Y", "rotation_y_tenths"),
+                ("Rotation Z", "rotation_z_tenths"),
+                ("Scale", "scale_basis_points"),
+                ("Lens", "lens_mm"),
+            ][..],
+        ),
+        (
+            "LIGHTING",
+            &[
+                ("Azimuth", "light_azimuth_tenths"),
+                ("Elevation", "light_elevation_tenths"),
+                ("Light", "light_basis_points"),
+                ("Surround", "surround_basis_points"),
+            ][..],
+        ),
+    ] {
+        ui.add_space(space::TWO);
+        ui.label(theme::caps_label(heading, color::TEXT_MUTED));
+        for &(label, name) in controls {
+            ui.push_id((clip.id, effect.id, name), |ui| {
+                row.value(ui, label, name, pending);
+            });
+        }
+    }
 }
 
 pub(super) fn particle_section(
@@ -275,12 +321,24 @@ impl<'a> Row<'a> {
             .integer_parameter_at(name, self.at)
             .unwrap_or(parameter.neutral);
         let field = ui.horizontal(|ui| {
-            ui.label(label);
+            let model = self.effect.name == kinewright_core::MODEL_EFFECT;
+            if model {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(78.0, 0.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| ui.label(label),
+                );
+            } else {
+                ui.label(label);
+            }
             let editable = self.on_clip() || !self.keyed(name);
             let field = ui.add_enabled(
                 editable,
                 intent_drag_value(&mut value, |field| {
-                    display_units(field.range(range.clone()), name)
+                    display_units(
+                        field.range(range.clone()).update_while_editing(!model),
+                        name,
+                    )
                 }),
             );
             badge(ui, self.keyed(name));
@@ -393,8 +451,16 @@ fn badge(ui: &mut egui::Ui, keyed: bool) {
     }
 }
 
+pub(super) fn uses_display_units(effect: &str) -> bool {
+    matches!(
+        effect,
+        kinewright_core::PARTICLE_EFFECT | kinewright_core::MODEL_EFFECT
+    )
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum DisplayUnit {
+    Millimetres,
     Integer,
     Milliseconds,
     Degrees,
@@ -408,7 +474,8 @@ impl DisplayUnit {
             "amount" | "seed" | "red" | "green" | "blue" => Self::Integer,
             "lifetime_ms" => Self::Milliseconds,
             "shutter_degrees" => Self::Degrees,
-            "direction_tenths" | "spread_tenths" => Self::Tenths,
+            "lens_mm" => Self::Millimetres,
+            name if name.ends_with("_tenths") => Self::Tenths,
             "speed_basis_points" => Self::Percent("/s"),
             "gravity_basis_points" => Self::Percent("/s²"),
             _ => Self::Percent(""),
@@ -419,6 +486,7 @@ impl DisplayUnit {
         match self {
             Self::Integer | Self::Tenths => "",
             Self::Milliseconds => " ms",
+            Self::Millimetres => " mm",
             Self::Degrees => "°",
             Self::Percent(suffix) => suffix,
         }
@@ -441,6 +509,14 @@ pub(super) fn display_units<'a>(field: egui::DragValue<'a>, name: &str) -> egui:
     match unit {
         DisplayUnit::Integer | DisplayUnit::Degrees => field.speed(1.0),
         DisplayUnit::Milliseconds => field.speed(10.0),
+        DisplayUnit::Millimetres => field.speed(1.0).custom_parser(|text| {
+            text.trim()
+                .trim_end_matches("mm")
+                .trim()
+                .parse::<i64>()
+                .ok()
+                .map(Numeric::to_f64)
+        }),
         DisplayUnit::Tenths => field
             .speed(5.0)
             .custom_formatter(|value, _| degrees(value))
