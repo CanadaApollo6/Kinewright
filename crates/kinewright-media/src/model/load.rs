@@ -150,7 +150,7 @@ impl Rig {
         let mut world = Vec::with_capacity(self.nodes.len());
         for node in &self.nodes {
             let parent = node.parent.map_or(DMat4::IDENTITY, |index| world[index]);
-            let matrix = parent * node.local.matrix(time)?.as_dmat4();
+            let matrix = parent * node.local.matrix(time)?;
             if !matrix.is_finite() {
                 return Err(invalid("GLB node transform exceeds the supported range."));
             }
@@ -191,15 +191,21 @@ impl Rig {
                         }
                         let [a, b, c] = face.map(|index| {
                             let vertex = Vec3::from(part.vertices[index as usize].position);
-                            transform.transform_point3(vertex.as_dvec3())
+                            vertex.as_dvec3()
                         });
-                        if !(a.is_finite() && b.is_finite() && c.is_finite()) {
-                            return Err(invalid("Invalid GLB vertex transform."));
+                        // Test transformed edges before a large world translation can
+                        // perturb a collinear face. Allow for the two matrix products.
+                        let u = transform.transform_vector3(b - a);
+                        let v = transform.transform_vector3(c - a);
+                        if u.cross(v).length() <= 16. * f64::EPSILON * u.length() * v.length() {
+                            continue;
                         }
-                        if (b - a).cross(c - a) != DVec3::ZERO {
-                            point(a);
-                            point(b);
-                            point(c);
+                        for vertex in [a, b, c] {
+                            let p = transform.transform_point3(vertex);
+                            if !p.is_finite() {
+                                return Err(invalid("Invalid GLB vertex transform."));
+                            }
+                            point(p);
                         }
                     }
                 }

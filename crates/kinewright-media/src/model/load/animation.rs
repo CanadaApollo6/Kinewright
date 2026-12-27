@@ -1,5 +1,5 @@
 use super::{check_cancel, invalid, storage, valid_name};
-use glam::{DQuat, Mat4, Quat, Vec3, Vec4};
+use glam::{DMat4, DQuat, DVec4, Mat4, Quat, Vec3, Vec4};
 use gltf::{
     accessor::{DataType, Dimensions},
     animation::{Channel, Interpolation, Property, util::ReadOutputs},
@@ -146,38 +146,36 @@ impl Track {
         })
     }
 
-    fn sample(&self, seconds: f64) -> Vec4 {
+    fn sample(&self, seconds: f64) -> DVec4 {
         let end = self.times.partition_point(|&t| f64::from(t) <= seconds);
         let start = end.saturating_sub(1);
         let cubic = self.interpolation == Interpolation::CubicSpline;
         let key = if cubic { 3 * start + 1 } else { start };
-        let a = self.values[key];
+        let a = self.values[key].as_dvec4();
         if end == 0 || end == self.times.len() || self.interpolation == Interpolation::Step {
             return a;
         }
         let first = f64::from(self.times[start]);
         let dt = f64::from(self.times[end]) - first;
         let t = (seconds - first) / dt;
-        let a = a.as_dvec4();
         if cubic {
             let b = self.values[key + 3].as_dvec4();
             let out_tangent = self.values[key + 1].as_dvec4();
             let in_tangent = self.values[key + 2].as_dvec4();
             let u = 1. - t;
-            return (a * ((1. + 2. * t) * u * u)
+            return a * ((1. + 2. * t) * u * u)
                 + out_tangent * (dt * t * u * u)
                 + b * ((1. + 2. * u) * t * t)
-                - in_tangent * (dt * t * t * u))
-                .as_vec4();
+                - in_tangent * (dt * t * t * u);
         }
         let b = self.values[end].as_dvec4();
         if self.target == Property::Rotation {
             let q = DQuat::from_vec4(a)
                 .normalize()
                 .slerp(DQuat::from_vec4(b).normalize(), t);
-            Vec4::from_array(q.as_quat().to_array())
+            DVec4::from_array(q.to_array())
         } else {
-            a.lerp(b, t).as_vec4()
+            a.lerp(b, t)
         }
     }
 }
@@ -228,15 +226,20 @@ impl Local {
         })
     }
 
-    pub fn matrix(&self, time: Option<f64>) -> Result<Mat4, MediaError> {
+    pub fn matrix(&self, time: Option<f64>) -> Result<DMat4, MediaError> {
         let (mut t, mut r, mut s, tracks) = match self {
-            Self::Static(m) => return Ok(*m),
+            Self::Static(m) => return Ok(m.as_dmat4()),
             Self::Animated {
                 translation,
                 rotation,
                 scale,
                 tracks,
-            } => (*translation, *rotation, *scale, tracks),
+            } => (
+                translation.as_dvec3(),
+                rotation.as_dquat(),
+                scale.as_dvec3(),
+                tracks,
+            ),
         };
         if let Some(seconds) = time {
             for track in tracks {
@@ -245,7 +248,7 @@ impl Local {
                     Property::Translation => t = value.truncate(),
                     Property::Scale => s = value.truncate(),
                     Property::Rotation => {
-                        r = Quat::from_vec4(
+                        r = DQuat::from_vec4(
                             value
                                 .try_normalize()
                                 .ok_or_else(|| invalid("Invalid interpolated GLB rotation."))?,
@@ -255,7 +258,7 @@ impl Local {
                 }
             }
         }
-        Ok(Mat4::from_scale_rotation_translation(s, r, t))
+        Ok(DMat4::from_scale_rotation_translation(s, r, t))
     }
 
     pub fn heap_bytes(&self) -> usize {
