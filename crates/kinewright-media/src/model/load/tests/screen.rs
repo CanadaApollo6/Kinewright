@@ -186,6 +186,7 @@ fn anonymous_overlong_and_duplicate_paths_are_pinned_to_the_file() {
     for nodes in [
         json!([{"mesh":0}]),
         json!([{"name":"", "mesh":0}]),
+        json!([{"name":" 　", "mesh":0}]),
         json!([{"name":long, "mesh":0}]),
         json!([{"name":"two\nlines", "mesh":0}]),
         json!([{"children":[1]}, {"name":"Display", "mesh":0}]),
@@ -263,6 +264,9 @@ fn an_unnamed_material_only_identifies_the_sole_primitive() {
     let scene = file.load().unwrap();
     assert!(stable(&scene, 1));
     assert!(scene.screen_draw(key(&alone, 0)).is_none());
+    file.root["materials"][1]["name"] = json!("   ");
+    pinned(&mut file, 1);
+    file.root["materials"][1]["name"] = json!("Bezel");
     // Further parts leave a named one alone.
     let parts = file.root["meshes"][0]["primitives"].as_array_mut().unwrap();
     parts.remove(0);

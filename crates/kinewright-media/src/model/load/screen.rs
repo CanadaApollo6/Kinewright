@@ -1,7 +1,7 @@
 //! Names the drawn surfaces that can show a shot. A stable key depends only on
 //! the file's own names. Every other surface is tied to the exact file bytes.
 
-use super::{Primitive, Scene, check_cancel, invalid, valid_name};
+use super::{Primitive, Scene, check_cancel, valid_name};
 use glam::Vec2;
 use kinewright_core::MediaError;
 use std::collections::HashMap;
@@ -36,7 +36,7 @@ pub(super) fn read(
         let parent = node
             .parent
             .map_or(Some(""), |index| paths[index].as_deref());
-        let name = root.nodes[source].name.as_deref().filter(|s| valid_name(s));
+        let name = root.nodes[source].name.as_deref().filter(|s| named(s));
         let path = parent.zip(name).map(|(parent, name)| {
             let fields = ["kinewright model path 1", parent, name];
             digest(&fields.map(str::as_bytes))
@@ -62,7 +62,7 @@ pub(super) fn read(
                 .filter(|name| !name.is_empty())
         });
         let mut parts_with = HashMap::new();
-        for name in materials.clone().flatten().filter(|s| valid_name(s)) {
+        for name in materials.clone().flatten().filter(|s| named(s)) {
             *parts_with.entry(name).or_insert(0) += 1;
         }
         for (primitive, material) in node.parts.clone().zip(materials) {
@@ -73,7 +73,7 @@ pub(super) fn read(
             };
             let part = match material {
                 None if node.parts.len() == 1 => Some(""),
-                Some(name) if valid_name(name) && parts_with[name] == 1 => Some(name),
+                Some(name) if named(name) && parts_with[name] == 1 => Some(name),
                 _ => None,
             };
             let label = [material, source.name.as_deref()]
@@ -113,12 +113,22 @@ pub(super) fn read(
     Ok(parts)
 }
 
+fn named(name: &str) -> bool {
+    valid_name(name) && !name.trim().is_empty()
+}
+
 fn file_digest(bytes: &[u8], cancelled: &dyn Fn() -> bool) -> Result<String, MediaError> {
-    kinewright_hash::sha256_reader_observed(
-        &mut &*bytes,
-        |_| check_cancel(cancelled),
-        |error| invalid(&error.to_string()),
-    )
+    use std::fmt::Write as _;
+    let mut hash = kinewright_hash::Sha256::new();
+    for chunk in bytes.chunks(1024 * 1024) {
+        check_cancel(cancelled)?;
+        hash.update(chunk);
+    }
+    let mut encoded = String::with_capacity(64);
+    for byte in hash.finalize() {
+        let _ = write!(encoded, "{byte:02x}");
+    }
+    Ok(encoded)
 }
 
 fn digest(fields: &[&[u8]]) -> String {
