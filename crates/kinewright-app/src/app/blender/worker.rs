@@ -244,10 +244,7 @@ impl Request {
                 Ok(Output::Scene(scene.clone(), job.inspect(scene)?, scripts))
             }
             Action::Update(scene) => {
-                if !blender::source_changed(project, scene, cancelled) {
-                    return Err("The original Blender file is unavailable or unchanged.".into());
-                }
-                let imported = job.import(scene.source_path.as_ref(), scene.id)?;
+                let imported = job.update(scene)?;
                 Ok(Output::Scene(imported.scene, imported.info, scripts))
             }
             Action::Render(scene, settings, purpose, allowed) => {
