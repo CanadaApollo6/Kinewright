@@ -32,11 +32,17 @@ tints the preset, so white keeps the different colours of the confetti.
 
 ## Edit with the agent
 
-Use `prepare_edit_plan` with `AddParticleClip` on a video track. Supply `track`,
-`timeline_start`, `duration` and one of `dust`, `sparks`, `snow`, `confetti` or
-`embers` as `preset`. Omit `effects` for the defaults. The operation fills missing
-controls on the clip's single `particles` effect. Read its ID from the timeline,
-then use the existing parameter and keyframe operations. Key times are local to the clip.
+Use `add_particle_clip` in the operations list of `prepare_edit_plan`. For example,
+on a video track with ID 1 and room for 30 frames at the start, this adds Sparks.
+
+```json
+{"op":"add_particle_clip","track":1,"timeline_start":0,"duration":30,"preset":"sparks"}
+```
+
+The other presets are `dust`, `snow`, `confetti` and `embers`. Omit `effects` for the
+defaults. If you supply a `particles` effect with just a few overrides, the other
+controls inherit the preset values. Read the effect ID with `get_timeline_state`,
+then use `set_effect_param` or `set_effect_keyframes`. Key times are local to the clip.
 Disable the clip to hide the layer.
 
 | Integer parameter | Range | Meaning |
