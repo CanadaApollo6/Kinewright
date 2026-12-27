@@ -24,6 +24,10 @@ mod locator;
 mod loudness;
 mod lut;
 mod lut_store;
+pub(crate) mod model;
+#[cfg(any(test, feature = "test-util"))]
+pub use model::fixture::model_fixture;
+pub use model::{ModelFrame, ModelStore};
 mod managed_output;
 pub mod nemo;
 pub mod owned_io;
