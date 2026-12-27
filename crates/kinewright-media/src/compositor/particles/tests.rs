@@ -557,3 +557,43 @@ fn nested_particles_and_particle_mattes_follow_the_picture_pipeline() {
         );
     }
 }
+
+#[test]
+fn faint_overlaps_still_build_up_coverage_at_the_particle_limit() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let compositor = Compositor::new(gpu);
+    let size = (73, 61);
+    let preset = ParticlePreset::Snow;
+    let look = ParticleLook {
+        size_basis_points: 9,
+        ..centered(preset, 4096)
+    };
+    let input = field(size, preset);
+    for working in references() {
+        let mut expected = [0.0; 4];
+        for particle in instances(preset, look, AT, rate(), size).unwrap() {
+            let [r, g, b] = linear_tint(particle, working);
+            let alpha = f64::from(particle.tint[3]) * coverage(preset, particle, 36.5, 30.5);
+            for (below, value) in expected.iter_mut().zip([r, g, b, 1.0]) {
+                *below = *below * (1.0 - alpha) + value * alpha;
+            }
+        }
+        assert!(expected[3] > 0.8);
+        let actual = compositor
+            .render_transparent_with_reference(
+                size,
+                &[layer(&input, &[emitter(look)])],
+                None,
+                working,
+            )
+            .unwrap();
+        let center = actual.image.pixels.as_chunks::<4>().0[30 * 73 + 36];
+        let worst = compare(&center, &[expected], 0.004);
+        println!(
+            "dense snow {:?} {center:?} vs {expected:?} max_abs={worst:.8}",
+            working.space
+        );
+    }
+}
