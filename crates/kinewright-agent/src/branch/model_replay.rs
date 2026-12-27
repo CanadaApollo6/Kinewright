@@ -234,7 +234,7 @@ fn visit_sources<'a>(
     loop {
         if let Some(clip) = clips.pop() {
             match clip.content {
-                ClipContent::Model(id) => bind(Some(clip.id), id),
+                ClipContent::Model(ref model) => bind(Some(clip.id), model.asset()),
                 ClipContent::Composite(id) => shots.push(id),
                 _ => {}
             }

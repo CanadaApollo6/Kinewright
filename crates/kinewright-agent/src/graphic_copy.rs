@@ -609,11 +609,11 @@ fn copy_animated_layer(
         }
     }
     operations.push(match clip.content {
-        ClipContent::Model(model_asset) => Operation::AddModelClip {
+        ClipContent::Model(ref model) => Operation::AddModelClip {
             track,
             timeline_start: clip.timeline_start,
             duration,
-            model_asset,
+            model_asset: model.asset(),
             effects,
         },
         ClipContent::Particles(preset) => Operation::AddParticleClip {
