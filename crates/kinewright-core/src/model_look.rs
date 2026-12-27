@@ -1,4 +1,4 @@
-//! The intrinsic placement, lens and lighting controls of one model clip.
+//! Placement, lens, lighting and an optional floor for one model clip.
 
 use std::collections::BTreeMap;
 
@@ -8,15 +8,16 @@ use crate::{
 };
 
 pub const MODEL_EFFECT: &str = "model";
+pub const MODEL_FLOOR_EFFECT: &str = "model_floor";
 
 macro_rules! model_controls {
-    ($($field:ident: ($default:expr, $min:expr, $max:expr)),+ $(,)?) => {
+    ($look:ident, $parameters:ident, $($field:ident: ($default:expr, $min:expr, $max:expr)),+ $(,)?) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        pub struct ModelLook {
+        pub struct $look {
             $(pub $field: i64,)+
         }
 
-        pub(crate) const MODEL_PARAMETERS: &[EffectParameterDescriptor] = &[
+        pub(crate) const $parameters: &[EffectParameterDescriptor] = &[
             $(EffectParameterDescriptor {
                 name: stringify!($field),
                 min: $min,
@@ -26,13 +27,13 @@ macro_rules! model_controls {
             },)+
         ];
 
-        impl Default for ModelLook {
+        impl Default for $look {
             fn default() -> Self {
                 Self { $($field: $default,)+ }
             }
         }
 
-        impl ModelLook {
+        impl $look {
             fn read(stored: impl Fn(&str) -> Option<i64>) -> Self {
                 Self {
                     $($field: stored(stringify!($field)).unwrap_or($default).clamp($min, $max),)+
@@ -50,6 +51,7 @@ macro_rules! model_controls {
 }
 
 model_controls! {
+    ModelLook, MODEL_PARAMETERS,
     x_basis_points: (5_000, -20_000, 30_000),
     y_basis_points: (5_000, -20_000, 30_000),
     rotation_x_tenths: (0, -36_000, 36_000),
@@ -61,6 +63,25 @@ model_controls! {
     light_elevation_tenths: (450, -900, 900),
     light_basis_points: (10_000, 0, 100_000),
     surround_basis_points: (10_000, 0, 100_000),
+}
+
+model_controls! {
+    ModelFloorLook, MODEL_FLOOR_PARAMETERS,
+    height_basis_points: (0, -30_000, 30_000),
+    tilt_tenths: (0, -800, 800),
+    opacity_basis_points: (4_500, 0, 10_000),
+    softness_basis_points: (600, 0, 5_000),
+}
+
+impl ModelFloorLook {
+    /// Read the floor after the controls and visibility have been evaluated.
+    #[must_use]
+    pub fn of(effects: &[Effect]) -> Option<Self> {
+        let floor = effects
+            .iter()
+            .find(|effect| effect.name == MODEL_FLOOR_EFFECT && effect.enabled)?;
+        Some(Self::read(|name| floor.static_integer_parameter(name)))
+    }
 }
 
 impl ModelLook {
@@ -124,11 +145,20 @@ pub(crate) fn validate(clip: &Clip) -> Result<(), OpError> {
         .iter()
         .filter(|effect| effect.name == MODEL_EFFECT);
     let model = effects.next();
+    let floors = clip
+        .effects
+        .iter()
+        .filter(|effect| effect.name == MODEL_FLOOR_EFFECT)
+        .count();
     if !matches!(clip.content, ClipContent::Model(_)) {
         return match model {
             Some(_) => refuse("only a model clip can have a model effect"),
+            None if floors > 0 => refuse("only a model clip can have a floor"),
             None => Ok(()),
         };
+    }
+    if floors > 1 {
+        return refuse("it already has a floor");
     }
     let Some(model) = model else {
         return refuse("its model effect cannot be removed");

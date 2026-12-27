@@ -5384,14 +5384,16 @@ fn copy_clip_attributes(
             }
         }
     }
-    // By default, copy an intrinsic look only to clips that can carry it.
+    // By default, copy a look only to clips that can carry it.
     let destination = &doc.tracks[to_track].clips[to_index].content;
     let in_scope = |effect_name: &str| match names {
         Some(list) => list.iter().any(|name| name == effect_name),
         None => match effect_name {
             crate::SHAPE_EFFECT => matches!(destination, ClipContent::Shape(_)),
             crate::PARTICLE_EFFECT => matches!(destination, ClipContent::Particles(_)),
-            crate::MODEL_EFFECT => matches!(destination, ClipContent::Model(_)),
+            crate::MODEL_EFFECT | crate::MODEL_FLOOR_EFFECT => {
+                matches!(destination, ClipContent::Model(_))
+            }
             _ => true,
         },
     };

@@ -331,7 +331,7 @@ pub use model_assets::{
     MODEL_ASSET_ID_MAX, MODEL_BYTE_LIMIT, MODEL_TRIANGLE_LIMIT, ModelAsset, ModelClip, ModelScreen,
     validate_model_asset,
 };
-pub use model_look::{MODEL_EFFECT, ModelLook, model_effect};
+pub use model_look::{MODEL_EFFECT, MODEL_FLOOR_EFFECT, ModelFloorLook, ModelLook, model_effect};
 pub use motion_timing::{MOTION_EFFECT_NAMES, MotionTiming, ProtectedFrames};
 pub use multicam::{
     ReframeFocusBounds, SpeakerAngleAssignment, SpeakerMulticamCut, SpeakerMulticamError,

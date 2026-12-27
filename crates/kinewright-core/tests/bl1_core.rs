@@ -2,10 +2,10 @@ use kinewright_core::{
     AutomationCurve, BlendMode, ClipContent, ClipId, ColorContext, Command, CompositeId,
     CopiedClips, Document, Effect, EffectId, EffectUniform, FrameSampling, JournalCommand,
     Keyframe, KeyframeInterpolation, MODEL_ASSET_ID_MAX, MODEL_BYTE_LIMIT, MODEL_EFFECT,
-    MODEL_TRIANGLE_LIMIT, ModelAsset, ModelAssetId, ModelLook, OpError, Operation, ParamValue,
-    ProtectedFrames, ThreePointMode, TimeCode, TimeRemap, Track, TrackId, TrackKind, apply_batch,
-    clip_time_map, document_support_fields, effect_descriptor, isolate_clip, model_effect,
-    operation_support_fields,
+    MODEL_FLOOR_EFFECT, MODEL_TRIANGLE_LIMIT, ModelAsset, ModelAssetId, ModelFloorLook, ModelLook,
+    OpError, Operation, ParamValue, ProtectedFrames, ThreePointMode, TimeCode, TimeRemap, Track,
+    TrackId, TrackKind, apply_batch, clip_time_map, document_support_fields, effect_descriptor,
+    isolate_clip, model_effect, operation_support_fields,
     undo::{History, RetentionPolicy, RoleBounds},
     validate_model_asset,
 };
@@ -846,5 +846,153 @@ fn rolling_a_split_preserves_the_model_pose_on_both_sides() {
             ModelLook::at(right, TimeCode(39 - (at - 10))).rotation_y_tenths,
             390
         );
+    }
+}
+
+const FLOOR: EffectId = EffectId(2);
+
+fn shadow() -> Effect {
+    control(FLOOR.0, MODEL_FLOOR_EFFECT, "height_basis_points", -250)
+}
+
+#[test]
+fn a_model_can_add_disable_copy_and_remove_one_optional_floor() {
+    let mut doc = project();
+    let read = |doc: &Document, id| ModelFloorLook::of(&doc.clip(ClipId(id)).unwrap().effects);
+    let copy = |to, names| Operation::CopyClipAttributes {
+        from_clip: CLIP,
+        to_clip: ClipId(to),
+        names,
+        include_keyframes: true,
+    };
+    place(0, vec![]).apply(&mut doc).unwrap();
+    assert_eq!(read(&doc, 1), None);
+    apply_batch(
+        &mut doc,
+        &[
+            Operation::AddEffect {
+                clip: CLIP,
+                effect: shadow(),
+            },
+            place(40, vec![]),
+            Operation::AddSolidClip {
+                track: VIDEO,
+                timeline_start: TimeCode(80),
+                duration: TimeCode(40),
+                color: kinewright_core::SolidColor::default(),
+            },
+            copy(2, Some(vec![MODEL_FLOOR_EFFECT.into()])),
+            copy(3, None),
+        ],
+    )
+    .unwrap();
+    let sparse = ModelFloorLook {
+        height_basis_points: -250,
+        ..ModelFloorLook::default()
+    };
+    assert_eq!(read(&doc, 1), Some(sparse));
+    assert_eq!(read(&doc, 2), Some(sparse));
+    assert!(doc.clip(ClipId(3)).unwrap().effects.is_empty());
+    Operation::SetEffectEnabled {
+        clip: CLIP,
+        effect: FLOOR,
+        enabled: false,
+    }
+    .apply(&mut doc)
+    .unwrap();
+    assert_eq!(read(&doc, 1), None);
+    let before = doc.clone();
+    for invalid in [
+        Operation::AddEffect {
+            clip: CLIP,
+            effect: Effect {
+                id: EffectId(3),
+                ..shadow()
+            },
+        },
+        Operation::AddEffect {
+            clip: ClipId(3),
+            effect: Effect {
+                enabled: false,
+                ..shadow()
+            },
+        },
+        copy(3, Some(vec![MODEL_FLOOR_EFFECT.into()])),
+    ] {
+        assert!(matches!(
+            invalid.apply(&mut doc),
+            Err(OpError::InvalidModel { .. })
+        ));
+        assert_eq!(doc, before);
+    }
+    Operation::RemoveEffect {
+        clip: CLIP,
+        effect: FLOOR,
+    }
+    .apply(&mut doc)
+    .unwrap();
+    assert_eq!(read(&doc, 1), None);
+    assert_eq!(doc.clip(CLIP).unwrap().effects.len(), 1);
+    assert_eq!(read(&doc, 2), Some(sparse));
+}
+
+#[test]
+fn all_floor_controls_use_model_uniforms_and_accept_sdr_and_hdr_keys() {
+    let controls = [
+        ("height_basis_points", 0, -30_000, 30_000),
+        ("tilt_tenths", 0, -800, 800),
+        ("opacity_basis_points", 4500, 0, 10_000),
+        ("softness_basis_points", 600, 0, 5000),
+    ];
+    assert_eq!(MODEL_FLOOR_EFFECT, "model_floor");
+    let descriptor = effect_descriptor(MODEL_FLOOR_EFFECT).unwrap();
+    assert_eq!(descriptor.parameters.len(), controls.len());
+    for context in [ColorContext::default(), ColorContext::hdr_rec2020()] {
+        let mut doc = project();
+        doc.color_context = context;
+        place(0, vec![shadow()]).apply(&mut doc).unwrap();
+        for (param, (name, default, min, max)) in descriptor.parameters.iter().zip(controls) {
+            assert_eq!(param.uniform, EffectUniform::Model);
+            assert_eq!(
+                (param.name, param.neutral, param.min, param.max),
+                (name, default, min, max)
+            );
+            assert_eq!(
+                ModelFloorLook::default().parameters()[name],
+                ParamValue::Integer(default)
+            );
+            let set = |value| Operation::SetEffectParam {
+                clip: CLIP,
+                effect: FLOOR,
+                name: name.into(),
+                value: ParamValue::Integer(value),
+            };
+            let upsert = |value| Operation::UpsertEffectKeyframe {
+                clip: CLIP,
+                effect: FLOOR,
+                name: name.into(),
+                key: key(20, value),
+            };
+            for value in [min, max] {
+                apply_batch(&mut doc, &[set(value), upsert(value)]).unwrap();
+                let effects = &doc.clip(CLIP).unwrap().effects;
+                let frame = effects
+                    .iter()
+                    .map(|effect| effect.evaluated_at(TimeCode(20)))
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    ModelFloorLook::of(&frame).unwrap().parameters()[name],
+                    ParamValue::Integer(value)
+                );
+            }
+            for value in [min - 1, max + 1] {
+                for change in [set(value), upsert(value)] {
+                    assert!(matches!(
+                        change.apply(&mut doc),
+                        Err(OpError::EffectParamOutOfRange { .. })
+                    ));
+                }
+            }
+        }
     }
 }
