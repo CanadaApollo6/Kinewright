@@ -1200,6 +1200,9 @@ pub(crate) fn color_context_value_with_options(
                                 "composite_id": screen.shot.0,
                             });
                         }
+                        if let Some(camera) = clip.content.model_camera() {
+                            status["model_camera"] = json!(camera);
+                        }
                         if timeline.id != MAIN_TIMELINE {
                             status["inside_composite"] = json!(timeline.id.0);
                         }

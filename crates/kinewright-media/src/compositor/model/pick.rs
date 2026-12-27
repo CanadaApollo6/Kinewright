@@ -39,7 +39,7 @@ fn prepare_pick_draws(
     pixel: (u32, u32),
     max_buffer_size: u64,
 ) -> Result<Option<PreparedDraws>, MediaError> {
-    let camera = Camera::for_pick(model.look, size, pixel);
+    let camera = Camera::for_pick(model, size, pixel)?;
     let mut primitives = Vec::new();
     let mut records = Vec::new();
     for (slot, draw) in model.draws.iter().enumerate() {
@@ -60,17 +60,7 @@ fn prepare_pick_draws(
     if records.is_empty() {
         return Ok(None);
     }
-    let bytes = u64::try_from(records.len())
-        .ok()
-        .and_then(|count| count.checked_mul(STRIDE))
-        .filter(|&bytes| {
-            bytes <= max_buffer_size && u32::try_from(bytes.saturating_sub(STRIDE)).is_ok()
-        })
-        .ok_or_else(|| MediaError::Backend("Model draws exceed device limits".into()))?;
-    debug_assert_eq!(
-        u64::try_from(size_of_val(records.as_slice())).ok(),
-        Some(bytes)
-    );
+    super::check_draw_count(records.len(), max_buffer_size)?;
     Ok(Some(PreparedDraws {
         primitives,
         records,

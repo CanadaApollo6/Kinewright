@@ -398,6 +398,7 @@ fn model_hashes_follow_the_baseline_and_reachable_undo_and_redo() {
         animation: None,
         ignored_extensions: vec![],
         parts: None,
+        cameras: None,
     };
     let mut owner = make(
         document(),
@@ -475,6 +476,7 @@ fn screen_registration_splits_and_large_part_catalog_fold_cleanly() {
         animation: None,
         ignored_extensions: vec![],
         parts: None,
+        cameras: None,
     };
     let registered = ModelAsset {
         parts: Some(parts),
@@ -634,4 +636,336 @@ fn screen_registration_splits_and_large_part_catalog_fold_cleanly() {
     check(&owner);
     assert!(hashes(&owner).is_empty());
     assert!(owner.seeds.split_ancestry.is_empty());
+}
+
+fn model_hashes(owner: &OwnerHistory) -> Vec<String> {
+    owner
+        .resources()
+        .values()
+        .map(|resource| match resource {
+            Resource::Model { sha256, .. } => sha256.clone(),
+            other => panic!("unexpected resource {other:?}"),
+        })
+        .collect()
+}
+
+fn shutter_effect(id: u64, degrees: i64) -> kinewright_core::Effect {
+    kinewright_core::Effect {
+        id: kinewright_core::EffectId(id),
+        name: kinewright_core::MODEL_SHUTTER_EFFECT.into(),
+        parameters: kinewright_core::ModelShutterLook {
+            shutter_degrees: degrees,
+        }
+        .parameters(),
+        keyframes: std::collections::BTreeMap::new(),
+        enabled: true,
+        enabled_curve: None,
+    }
+}
+
+fn setup_max_camera_fold_owner() -> (
+    OwnerHistory,
+    kinewright_core::ClipId,
+    kinewright_core::ModelAsset,
+    kinewright_core::ModelAsset,
+    kinewright_core::ModelAsset,
+    kinewright_core::ModelScreen,
+    kinewright_core::ModelCamera,
+) {
+    use kinewright_core::{CompositeId, ModelAsset, ModelAssetId, ModelCamera, ModelScreen};
+
+    let parts: Vec<String> = (0..2048).map(|i| format!("{i:031}#{i:032x}")).collect();
+    let cameras: Vec<String> = (0..64).map(|i| format!("Camera{i:025}#{i:032x}")).collect();
+    let screen = ModelScreen {
+        part: parts[2047].clone(),
+        shot: CompositeId(1),
+    };
+    let camera = ModelCamera::File {
+        key: cameras[63].clone(),
+    };
+    let legacy = ModelAsset {
+        id: ModelAssetId(1),
+        sha256: format!("{:064x}", 1_u64),
+        title: "Rig".into(),
+        byte_len: 152,
+        source_path: "rig.glb".into(),
+        triangles: 2,
+        animation: Some("Move".into()),
+        ignored_extensions: vec![],
+        parts: None,
+        cameras: None,
+    };
+    let registered = ModelAsset {
+        parts: Some(parts),
+        cameras: Some(cameras),
+        ..legacy.clone()
+    };
+    let updated = ModelAsset {
+        sha256: format!("{:064x}", 2_u64),
+        ..registered.clone()
+    };
+
+    let mut base = document();
+    let track = base.tracks[0].id;
+    kinewright_core::apply_batch(
+        &mut base,
+        &[
+            Operation::AddModelAsset {
+                asset: legacy.clone(),
+            },
+            Operation::AddComposite {
+                composite: CompositeId(1),
+                name: "Feed".into(),
+            },
+            Operation::AddModelClip {
+                model_asset: legacy.id,
+                track,
+                timeline_start: TimeCode(0),
+                duration: TimeCode(40),
+                effects: vec![],
+            },
+        ],
+    )
+    .unwrap();
+    let clip = base.tracks[0].clips[0].id;
+    let owner = make(
+        base,
+        RoleBounds {
+            step_cap: 1,
+            ..Role::Ordinary.bounds()
+        },
+    );
+    (owner, clip, legacy, registered, updated, screen, camera)
+}
+
+fn assert_camera_teardown_releases_model(owner: &mut OwnerHistory, updated_hash: String) {
+    use kinewright_core::ModelAssetId;
+
+    let halves: Vec<_> = owner.history().document().tracks[0]
+        .clips
+        .iter()
+        .map(|c| c.id)
+        .collect();
+    let mut teardown = Vec::new();
+    for half in &halves {
+        teardown.push(Operation::SetModelCamera {
+            clip: *half,
+            camera: None,
+        });
+        teardown.push(Operation::SetModelScreen {
+            clip: *half,
+            screen: None,
+        });
+        teardown.push(Operation::DeleteClip { clip: *half });
+    }
+    teardown.push(Operation::RemoveModelAsset {
+        model_asset: ModelAssetId(1),
+    });
+    owner
+        .execute(Command::DoBatch(teardown), origin(5), vec![], None)
+        .unwrap();
+    check(owner);
+    assert_eq!(model_hashes(owner), vec![updated_hash]);
+    owner.execute(marker(1), origin(6), vec![], None).unwrap();
+    check(owner);
+    assert!(model_hashes(owner).is_empty());
+    assert!(owner.seeds.split_ancestry.is_empty());
+}
+
+fn assert_camera_transport_roundtrip(owner: &OwnerHistory, expected: &kinewright_core::ModelAsset) {
+    let transport = owner.capture().unwrap().into_transport().unwrap();
+    let wire = serde_json::to_vec(&transport).unwrap();
+    let received: SnapshotTransport = serde_json::from_slice(&wire).unwrap();
+    let reopened = received
+        .validate(&super::tests::story_pool(), Role::Ordinary)
+        .unwrap()
+        .open()
+        .unwrap();
+    assert_eq!(reopened.identity().unwrap(), owner.identity().unwrap());
+    assert_eq!(
+        reopened.history().document().model_assets[0].cameras,
+        expected.cameras
+    );
+}
+
+#[test]
+fn camera_registration_splits_max_catalog_and_shutter_fold_cleanly() {
+    use kinewright_core::{EffectId, Keyframe, KeyframeInterpolation, ModelShutterLook};
+
+    let (mut owner, clip, legacy, registered, updated, screen, camera) =
+        setup_max_camera_fold_owner();
+    owner
+        .execute(
+            Command::DoBatch(vec![
+                Operation::UpdateModelAsset {
+                    asset: registered.clone(),
+                },
+                Operation::SetModelScreen {
+                    clip,
+                    screen: Some(screen.clone()),
+                },
+                Operation::SetModelCamera {
+                    clip,
+                    camera: Some(camera.clone()),
+                },
+                Operation::AddEffect {
+                    clip,
+                    effect: shutter_effect(2, 180),
+                },
+                Operation::UpsertEffectKeyframe {
+                    clip,
+                    effect: EffectId(2),
+                    name: "shutter_degrees".into(),
+                    key: Keyframe {
+                        at: TimeCode(20),
+                        value: 360,
+                        interpolation: KeyframeInterpolation::Linear,
+                        tangent_in: 0,
+                        tangent_out: 0,
+                    },
+                },
+            ]),
+            origin(2),
+            vec![],
+            None,
+        )
+        .unwrap();
+    check(&owner);
+    assert_eq!(model_hashes(&owner), vec![legacy.sha256.clone()]);
+    assert_camera_transport_roundtrip(&owner, &registered);
+
+    owner
+        .execute(
+            Command::Do(Operation::SplitClip {
+                clip,
+                at: TimeCode(20),
+            }),
+            origin(3),
+            vec![],
+            None,
+        )
+        .unwrap();
+    check(&owner);
+    let baseline_model = &owner.history().baseline().model_assets[0];
+    assert_eq!(baseline_model.cameras.as_ref().map(Vec::len), Some(64));
+    assert_eq!(baseline_model.parts.as_ref().map(Vec::len), Some(2048));
+
+    owner
+        .execute(
+            Command::Do(Operation::UpdateModelAsset {
+                asset: updated.clone(),
+            }),
+            origin(4),
+            vec![],
+            None,
+        )
+        .unwrap();
+    check(&owner);
+    assert_eq!(owner.seeds.split_ancestry.len(), 2);
+    for (_, _, half) in &owner.seeds.split_ancestry {
+        assert_eq!(half.content.model_camera(), Some(&camera));
+        assert_eq!(half.content.model_screen(), Some(&screen));
+        assert_eq!(
+            ModelShutterLook::of(&half.effects),
+            Some(ModelShutterLook {
+                shutter_degrees: 180
+            })
+        );
+    }
+    assert_eq!(
+        model_hashes(&owner),
+        vec![legacy.sha256, updated.sha256.clone()]
+    );
+    assert_camera_teardown_releases_model(&mut owner, updated.sha256);
+}
+
+#[test]
+fn owner_history_charges_camera_and_shutter_against_live_document_limit() {
+    use kinewright_core::{ModelAsset, ModelAssetId, ModelCamera};
+
+    let key = "Camera0000000000000000000000001#0123456789abcdef0123456789abcdef";
+    let asset = ModelAsset {
+        id: ModelAssetId(1),
+        sha256: format!("{:064x}", 7_u64),
+        title: "Rig".into(),
+        byte_len: 152,
+        source_path: "rig.glb".into(),
+        triangles: 2,
+        animation: None,
+        ignored_extensions: vec![],
+        parts: None,
+        cameras: Some(vec![key.into()]),
+    };
+    let mut base = document();
+    let track = base.tracks[0].id;
+    kinewright_core::apply_batch(
+        &mut base,
+        &[
+            Operation::AddModelAsset { asset },
+            Operation::AddModelClip {
+                model_asset: ModelAssetId(1),
+                track,
+                timeline_start: TimeCode(0),
+                duration: TimeCode(40),
+                effects: vec![],
+            },
+        ],
+    )
+    .unwrap();
+    let clip = base.tracks[0].clips[0].id;
+    let edit = vec![
+        Operation::SetModelCamera {
+            clip,
+            camera: Some(ModelCamera::File { key: key.into() }),
+        },
+        Operation::AddEffect {
+            clip,
+            effect: shutter_effect(2, 180),
+        },
+    ];
+    let mut bound_doc = base.clone();
+    kinewright_core::apply_batch(&mut bound_doc, &edit).unwrap();
+    let needed = kinewright_core::undo::initial_document_charge(&bound_doc)
+        .unwrap()
+        .decoded;
+    let initial = kinewright_core::undo::initial_document_charge(&base)
+        .unwrap()
+        .decoded;
+    assert!(needed > initial);
+
+    let mut tight = make(
+        base.clone(),
+        RoleBounds {
+            document_live_bytes: needed - 1,
+            ..Role::Ordinary.bounds()
+        },
+    );
+    let before = tight.identity().unwrap();
+    assert_eq!(
+        tight.execute(Command::DoBatch(edit.clone()), origin(2), vec![], None),
+        Err(Error::History(
+            kinewright_core::undo::Error::DocumentCapacity
+        ))
+    );
+    assert_eq!(tight.identity().unwrap(), before);
+
+    let mut exact = make(
+        base,
+        RoleBounds {
+            document_live_bytes: needed,
+            ..Role::Ordinary.bounds()
+        },
+    );
+    exact
+        .execute(Command::DoBatch(edit), origin(2), vec![], None)
+        .unwrap();
+    check(&exact);
+    assert_eq!(exact.history().document().as_ref(), &bound_doc);
+    exact
+        .execute(Command::Undo, origin(3), vec![], None)
+        .unwrap();
+    exact
+        .execute(Command::Redo, origin(4), vec![], None)
+        .unwrap();
+    assert_eq!(exact.history().document().as_ref(), &bound_doc);
 }

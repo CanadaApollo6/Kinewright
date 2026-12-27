@@ -73,7 +73,7 @@ pub struct CopiedClips {
     timeline: CompositeId,
     /// Tracks with a copied clip, bottom to top.
     tracks: Vec<CopiedTrack>,
-    /// A copied file-specific surface can outlive its original clip.
+    /// A copied file-specific surface or camera can outlive its original clip.
     pinned_models: BTreeMap<ModelAssetId, String>,
     /// Where the first clip started.
     start: TimeCode,
@@ -157,9 +157,7 @@ impl CopiedClips {
                     *members.entry(link).or_default() += 1;
                 }
                 if let ClipContent::Model(model) = &clip.content
-                    && model
-                        .screen()
-                        .is_some_and(crate::ModelScreen::file_specific)
+                    && model.file_specific()
                 {
                     let id = model.asset();
                     let asset = document
@@ -268,11 +266,8 @@ impl CopiedClips {
             if let ClipContent::Model(model) = &clip.content {
                 let asset = document.model_asset(model.asset());
                 model.validate(clip.id, asset)?;
-                if let Some(screen) = model.screen()
-                    && screen.file_specific()
-                    && self.pinned_models.get(&model.asset()) != asset.map(|asset| &asset.sha256)
-                {
-                    return Err(screen.missing(clip.id).into());
+                if self.pinned_models.get(&model.asset()) != asset.map(|asset| &asset.sha256) {
+                    model.check_file_change(clip.id)?;
                 }
             }
             if let Some(shot) = clip.content.pictured_shot()

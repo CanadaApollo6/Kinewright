@@ -1,12 +1,16 @@
 use super::{Draw, Material, Primitive, Scene, Texture, Vertex, Wrap};
+use animation::Clock;
+pub(crate) use camera::CameraPose;
 use glam::{DMat4, DVec3, Vec3};
 use kinewright_core::MediaError;
 pub(crate) use screen::ScreenPart;
 use std::ops::Range;
 
 mod animation;
+mod camera;
 mod document;
 mod geometry;
+mod identity;
 mod screen;
 mod surface;
 #[cfg(test)]
@@ -23,6 +27,7 @@ pub(crate) struct Rig {
     /// Eligible draw slots in catalog order. Comparing a saved list on a cache
     /// hit takes no string allocations or sorting.
     catalog: Vec<usize>,
+    cameras: Vec<camera::Camera>,
 }
 
 #[derive(Debug)]
@@ -62,7 +67,7 @@ pub(crate) fn decode(bytes: &[u8], cancelled: &dyn Fn() -> bool) -> Result<Scene
         return Err(invalid("The default scene has no visible triangles."));
     }
     (rig.normalize, rig.floor) = rig.normalization(&geometry.primitives, cancelled)?;
-    rig.draws(0.)?;
+    rig.draws(Clock::new(0., 0.)?)?;
     let images = surface::images(&doc, &bin, &mut geometry.primitives, cancelled)?;
     let mut root = doc.into_json();
     let mut scene = Scene {
@@ -75,11 +80,15 @@ pub(crate) fn decode(bytes: &[u8], cancelled: &dyn Fn() -> bool) -> Result<Scene
         byte_cost: 0,
     };
     scene.byte_cost = scene.resident_bytes();
-    if scene.byte_cost > 256 * 1024 * 1024 {
+    // Models were admitted before they had a camera list, so its empty header is free.
+    if scene.byte_cost - size_of_val(&scene.rig.cameras) as u64 > 256 * 1024 * 1024 {
         return Err(invalid("Reduce the decoded model to 256 MiB or less."));
     }
     // Added after the limit, so that it cannot turn away a model that fits.
-    scene.rig.parts = screen::read(&root, &sources, &scene, bytes, cancelled)?;
+    let paths = identity::paths(&root, &scene.rig.nodes, &sources, cancelled)?;
+    let mut file = identity::FileDigest::new(bytes);
+    scene.rig.parts = screen::read(&root, &sources, &scene, &paths, &mut file, cancelled)?;
+    scene.rig.cameras = camera::read(&root, &sources, &scene.rig, &paths, &mut file, cancelled)?;
     let rig = &mut scene.rig;
     rig.catalog = (0..rig.parts.len())
         .filter(|&i| rig.parts[i].is_some())
@@ -167,17 +176,18 @@ impl Rig {
             floor: 0.,
             parts: Vec::new(),
             catalog: Vec::new(),
+            cameras: Vec::new(),
         };
         Ok((rig, sources))
     }
 
-    fn transforms(&self, time: Option<f64>) -> Result<Vec<(DMat4, f64)>, MediaError> {
+    fn transforms(&self, clock: Option<Clock>) -> Result<Vec<(DMat4, f64)>, MediaError> {
         let mut world = Vec::with_capacity(self.nodes.len());
         for node in &self.nodes {
             let (parent, winding) = node
                 .parent
                 .map_or((DMat4::IDENTITY, 1.0), |index| world[index]);
-            let local = node.local.matrix(time)?;
+            let local = node.local.matrix(clock)?;
             let matrix = parent * local;
             if !matrix.is_finite() {
                 return Err(invalid("GLB node transform exceeds the supported range."));
@@ -195,9 +205,9 @@ impl Rig {
         Ok(world)
     }
 
-    fn draws(&self, seconds: f64) -> Result<Vec<Draw>, MediaError> {
+    fn draws(&self, clock: Clock) -> Result<Vec<Draw>, MediaError> {
         let mut draws = Vec::new();
-        for (node, (world, winding)) in self.nodes.iter().zip(self.transforms(Some(seconds))?) {
+        for (node, (world, winding)) in self.nodes.iter().zip(self.transforms(Some(clock))?) {
             let transform = (self.normalize * world).as_mat4();
             if !transform.is_finite() {
                 return Err(invalid("GLB node transform exceeds the supported range."));
@@ -272,10 +282,37 @@ impl Rig {
 
 impl Scene {
     pub(crate) fn pose(&self, seconds: f64) -> Result<Vec<Draw>, MediaError> {
-        if !seconds.is_finite() {
-            return Err(invalid("Invalid model animation time."));
-        }
-        self.rig.draws(seconds)
+        self.exposure_pose(seconds, seconds)
+    }
+
+    /// One sample of an exposure around `center_seconds`. Stepped channels keep
+    /// their value at the center.
+    pub(crate) fn exposure_pose(
+        &self,
+        seconds: f64,
+        center_seconds: f64,
+    ) -> Result<Vec<Draw>, MediaError> {
+        self.rig.draws(Clock::new(seconds, center_seconds)?)
+    }
+
+    /// Every usable camera, sorted and without repeats.
+    pub(crate) fn camera_keys(&self) -> Vec<String> {
+        self.camera_catalog().cloned().collect()
+    }
+
+    fn camera_catalog(&self) -> impl Iterator<Item = &String> {
+        self.rig.cameras.iter().map(|camera| &camera.key)
+    }
+
+    /// The view of one camera on the clock of `exposure_pose`.
+    pub(crate) fn camera_pose(
+        &self,
+        key: &str,
+        seconds: f64,
+        center_seconds: f64,
+    ) -> Result<CameraPose, MediaError> {
+        self.rig
+            .camera_pose(key, Clock::new(seconds, center_seconds)?)
     }
 
     /// The surface of one draw from `pose`, if it can show a shot.
@@ -298,6 +335,10 @@ impl Scene {
                 .parts
                 .as_ref()
                 .is_none_or(|keys| self.catalog().eq(keys))
+            && asset
+                .cameras
+                .as_ref()
+                .is_none_or(|keys| self.camera_catalog().eq(keys))
     }
 
     /// Every surface key, sorted and without repeats.
@@ -327,6 +368,7 @@ impl Scene {
             + storage(&self.rig.nodes)
             + storage(&self.rig.parts)
             + storage(&self.rig.catalog)
+            + storage(&self.rig.cameras)
             + storage(&self.ignored_extensions)
             + self.animation.as_ref().map_or(0, String::capacity);
         for p in &self.primitives {
@@ -337,6 +379,9 @@ impl Scene {
         }
         for part in self.rig.parts.iter().flatten() {
             bytes += part.key.capacity();
+        }
+        for camera in &self.rig.cameras {
+            bytes += camera.key.capacity();
         }
         for image in &self.images {
             bytes += image.as_raw().capacity();

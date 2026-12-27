@@ -405,6 +405,9 @@ fn layer_map(layers: &[TimelineVisualLayer], remaining: &mut usize) -> Result<Ve
                             "layers": layer_map(&screen.layers, remaining)?,
                         });
                     }
+                    if let Some(camera) = &model.camera {
+                        entry["camera"] = json!(camera);
+                    }
                     entry
                 }
                 TimelineVisualLayer::Composite(shot) => json!({
@@ -452,5 +455,26 @@ mod tests {
                 "layers": [{"clip_id": inner.0}],
             })
         );
+        assert!(layer.get("camera").is_none());
+    }
+
+    #[test]
+    fn a_landmark_and_the_color_context_name_the_model_camera() {
+        let (mut document, clip, _) = crate::shots::tests::screen_document();
+        for camera in crate::shots::tests::cameras() {
+            let set = kinewright_core::Operation::SetModelCamera {
+                clip,
+                camera: Some(camera.clone()),
+            };
+            kinewright_core::apply_batch(&mut document, &[set]).unwrap();
+            let found = landmarks(&document, &[TimeCode(4)], false).unwrap();
+            assert_eq!(found[0]["layers"][0]["camera"], json!(camera));
+            assert_eq!(found[0]["layers"][0]["screen"]["shot_id"], 1);
+            let status = crate::color_status::color_context_value(
+                kinewright_core::TimelineRevision(1),
+                &document,
+            );
+            assert_eq!(status["clips"][0]["model_camera"], json!(camera));
+        }
     }
 }

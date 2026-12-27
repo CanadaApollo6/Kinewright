@@ -5,6 +5,7 @@ use kinewright_core::{
 
 use super::{tests::live_snapshot, *};
 
+mod cameras;
 mod screens;
 
 const SHOT: CompositeId = CompositeId(1);
@@ -21,6 +22,7 @@ fn asset(digest: &str) -> ModelAsset {
         animation: None,
         ignored_extensions: vec![],
         parts: None,
+        cameras: None,
     }
 }
 

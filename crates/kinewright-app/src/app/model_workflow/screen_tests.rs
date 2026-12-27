@@ -67,7 +67,7 @@ fn display(dir: &TempDirectory, legacy: bool, nested: bool) -> (Bench, String) {
     (bench, part)
 }
 
-fn bind_picture(bench: &mut Bench) {
+pub(super) fn bind_picture(bench: &mut Bench) {
     bench.show_picture([640, 360]);
     let stamp = bench.app.playback.stamp();
     let at = bench.app.focused().position;
@@ -85,12 +85,12 @@ fn bind_picture(bench: &mut Bench) {
     assert!(presenter.finalize(|| (stamp, None), |_| ()).is_some());
 }
 
-fn viewer(app: &mut KinewrightApp, ui: &mut egui::Ui) {
+pub(super) fn viewer(app: &mut KinewrightApp, ui: &mut egui::Ui) {
     app.end_shape_gestures(ui.ctx());
     app.program_viewer(ui, 420.);
 }
 
-fn picture(bench: &mut Bench) -> egui::Rect {
+pub(super) fn picture(bench: &mut Bench) -> egui::Rect {
     bench.frame(Vec::new(), viewer);
     bench.rect("program_picture").unwrap()
 }

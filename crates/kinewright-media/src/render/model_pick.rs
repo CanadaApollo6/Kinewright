@@ -52,7 +52,13 @@ impl FrameRenderer {
             || model.effects.iter().any(|effect| {
                 !matches!(
                     effect.name.as_str(),
-                    "model" | "model_floor" | "transform" | "reframe" | "opacity" | "crop"
+                    "model"
+                        | "model_floor"
+                        | "model_shutter"
+                        | "transform"
+                        | "reframe"
+                        | "opacity"
+                        | "crop"
                 )
             });
         if shaped && !self.model_covers_pixel(document, layer, pixel)? {
@@ -79,6 +85,7 @@ impl FrameRenderer {
         };
         // Coverage belongs to the surface, not to what spills out of its mask.
         // Leave the matte source intact, including its colour for luma mattes.
+        model.shutter = None;
         model.effects.retain(|effect| {
             !matches!(effect.name.as_str(), "drop_shadow" | "glow" | "model_floor")
         });

@@ -103,6 +103,7 @@ operation_names! {
     SetClipParent => "set_clip_parent",
     AddShapeClip => "add_shape_clip", SetShapeKind => "set_shape_kind",
     AddModelClip => "add_model_clip", SetModelScreen => "set_model_screen",
+    SetModelCamera => "set_model_camera",
     AddParticleClip => "add_particle_clip",
 }
 
@@ -867,7 +868,9 @@ impl TaskPolicy {
                             kinewright_core::SHAPE_EFFECT => {
                                 matches!(target.content, kinewright_core::ClipContent::Shape(_))
                             }
-                            kinewright_core::MODEL_EFFECT | kinewright_core::MODEL_FLOOR_EFFECT => {
+                            kinewright_core::MODEL_EFFECT
+                            | kinewright_core::MODEL_FLOOR_EFFECT
+                            | kinewright_core::MODEL_SHUTTER_EFFECT => {
                                 matches!(target.content, kinewright_core::ClipContent::Model(_))
                             }
                             kinewright_core::PARTICLE_EFFECT => {
@@ -924,7 +927,8 @@ impl TaskPolicy {
             | Operation::SetTitleRevealCurve { clip, .. }
             | Operation::SetTitleAnimation { clip, .. }
             | Operation::SetSolidColor { clip, .. }
-            | Operation::SetShapeKind { clip, .. } => {
+            | Operation::SetShapeKind { clip, .. }
+            | Operation::SetModelCamera { clip, .. } => {
                 self.allow(Domain::Motion)?;
                 self.clip(document, *clip, tracks)?;
                 self.fields(&["clip.content"])?;
@@ -1700,6 +1704,7 @@ fn effect_domain(name: &str) -> Result<Domain, String> {
         | kinewright_core::SHAPE_EFFECT
         | kinewright_core::MODEL_EFFECT
         | kinewright_core::MODEL_FLOOR_EFFECT
+        | kinewright_core::MODEL_SHUTTER_EFFECT
         | kinewright_core::PARTICLE_EFFECT => Ok(Domain::Motion),
         _ => Err(format!("unclassified effect: {name}")),
     }
@@ -2518,6 +2523,7 @@ mod tests {
             animation: None,
             ignored_extensions: vec![],
             parts: None,
+            cameras: None,
         };
         let add = Operation::AddModelClip {
             model_asset: asset.id,
@@ -2584,6 +2590,7 @@ mod tests {
             animation: None,
             ignored_extensions: vec![],
             parts: Some(vec![format!("Display#{}", "a".repeat(32))]),
+            cameras: Some(vec![format!("Dolly#{}", "c".repeat(32))]),
         }
     }
 
@@ -2778,7 +2785,75 @@ mod tests {
     }
 
     #[test]
-    fn a_copied_floor_stays_on_models() {
+    fn a_model_camera_needs_motion_the_operation_and_the_model_anywhere() {
+        let (mut document, mut motion, clip) = model_fixture(Role::Motion);
+        let key = monitor().cameras.unwrap().remove(0);
+        let matched = kinewright_core::MatchedCamera {
+            lens_um: 36_504,
+            tilt_mdeg: 23_049,
+            yaw_mdeg: -3_000,
+            roll_mdeg: 8_049,
+            center_x_ppm: 750_000,
+            center_y_ppm: 500_000,
+        };
+        let desk = CompositeId(2);
+        for nested in [false, true] {
+            let place = |edit: Operation| if nested { edit.inside(desk) } else { edit };
+            if nested {
+                let make = Operation::MakeComposite {
+                    composite: desk,
+                    name: "desk".into(),
+                    clips: vec![clip],
+                };
+                apply_batch(&mut document, &[make]).unwrap();
+                let track = document.composite(desk).unwrap().tracks[0].id;
+                let shown = document
+                    .tracks
+                    .iter()
+                    .flat_map(|track| &track.clips)
+                    .find(|clip| clip.content.composite() == Some(desk))
+                    .unwrap()
+                    .id;
+                for object in [
+                    format!("track:{track}"),
+                    format!("clip:{shown}"),
+                    format!("composite:{desk}"),
+                ] {
+                    motion.scope.objects.insert(object);
+                }
+                motion.scope.tracks.insert(format!("track:{track}"));
+            }
+            let set = |camera| [place(Operation::SetModelCamera { clip, camera })];
+            for camera in [
+                Some(kinewright_core::ModelCamera::File { key: key.clone() }),
+                Some(kinewright_core::ModelCamera::Matched(matched)),
+                None,
+            ] {
+                let edit = set(camera);
+                motion.validate_batch(&document, &edit).unwrap();
+                let mut edited = document.clone();
+                apply_batch(&mut edited, &edit).unwrap();
+                motion.validate_history_change(&edited, &document).unwrap();
+                for object in ["model:1", &format!("clip:{clip}")] {
+                    let mut narrowed = motion.clone();
+                    assert!(narrowed.scope.objects.remove(object));
+                    let refused = narrowed.validate_batch(&document, &edit).unwrap_err();
+                    assert!(refused.contains(object), "{object}: {refused}");
+                }
+                for role in [Role::Audio, Role::Colour, Role::Editor, Role::Reviewer] {
+                    let mut other = motion.clone();
+                    other.role = role;
+                    assert!(other.validate_batch(&document, &edit).is_err(), "{role:?}");
+                }
+                let mut unlisted = motion.clone();
+                assert!(unlisted.scope.operations.remove("set_model_camera"));
+                assert!(unlisted.validate_batch(&document, &edit).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn a_copied_floor_or_shutter_stays_on_models() {
         let (mut document, mut motion, model) = model_fixture(Role::Motion);
         let second = document.next_clip_id().unwrap();
         let floor = kinewright_core::Effect {
@@ -2789,18 +2864,35 @@ mod tests {
             enabled: true,
             enabled_curve: None,
         };
-        let add = Operation::AddEffect {
-            clip: model,
-            effect: floor,
+        let shutter = kinewright_core::Effect {
+            id: EffectId(10),
+            name: kinewright_core::MODEL_SHUTTER_EFFECT.into(),
+            parameters: kinewright_core::ModelShutterLook {
+                shutter_degrees: 180,
+            }
+            .parameters(),
+            ..floor.clone()
         };
-        motion.scope.objects.insert(format!("effect:{model}:9"));
-        motion
-            .validate_batch(&document, std::slice::from_ref(&add))
-            .unwrap();
+        let [add_floor, add_shutter] = [floor, shutter].map(|effect| Operation::AddEffect {
+            clip: model,
+            effect,
+        });
+        for (id, add) in [(9, &add_floor), (10, &add_shutter)] {
+            motion.scope.objects.insert(format!("effect:{model}:{id}"));
+            motion
+                .validate_batch(&document, std::slice::from_ref(add))
+                .unwrap();
+            let mut colour = motion.clone();
+            colour.role = Role::Colour;
+            colour
+                .validate_batch(&document, std::slice::from_ref(add))
+                .unwrap_err();
+        }
         apply_batch(
             &mut document,
             &[
-                add,
+                add_floor,
+                add_shutter,
                 Operation::AddSolidClip {
                     track: TrackId(20),
                     timeline_start: TimeCode(30),

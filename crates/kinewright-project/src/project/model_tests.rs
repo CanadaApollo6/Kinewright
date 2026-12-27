@@ -480,9 +480,10 @@ fn legacy_plain_model_saves_exact_bytes_and_registers_screen_in_one_reversible_s
     assert!(part.starts_with("Display#"));
     let legacy = ModelAsset {
         parts: None,
+        cameras: None,
         ..registered.clone()
     };
-    // Real Media store accepts a legacy parts=None record for the stored GLB.
+    // Real Media store accepts a legacy parts=None, cameras=None record for the stored GLB.
     store.verify(&legacy).unwrap();
 
     let mut doc = Document {
@@ -518,6 +519,10 @@ fn legacy_plain_model_saves_exact_bytes_and_registers_screen_in_one_reversible_s
     assert!(
         !legacy_bytes.contains("\"parts\""),
         "legacy model save omits parts"
+    );
+    assert!(
+        !legacy_bytes.contains("\"cameras\""),
+        "legacy model save omits cameras"
     );
     let legacy_json: serde_json::Value = serde_json::from_str(&legacy_bytes).unwrap();
     assert_eq!(
@@ -1129,3 +1134,5 @@ fn damaged_model_screen_and_floor_saves_are_refused_on_load() {
         assert_eq!(fs::read_to_string(&path).unwrap(), saved, "{label}");
     }
 }
+
+mod camera;

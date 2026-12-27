@@ -2,26 +2,21 @@ use std::sync::{Arc, mpsc};
 
 use eframe::egui::{self, emath::Numeric};
 use kinewright_core::{
-    Clip, Command, CompositeId, Document, IncidentSubject, LabelIncident, LegacyMediaGrant,
-    MAIN_TIMELINE, MediaError, ModelScreen, Operation, TimeCode, TimelineRevision,
+    Clip, Command, CompositeId, IncidentSubject, LabelIncident, MAIN_TIMELINE, MediaError,
+    ModelScreen, Operation,
 };
 use kinewright_media::ModelPartPick;
 
+use super::ModelView;
 use crate::{
     app::KinewrightApp,
     mixer_ui::{record_keyed_rect, record_strip_rect},
     project::ProjectSession,
-    selection::Selection,
     shapes_ui::pressed_at,
 };
 
 pub(super) struct Pick {
-    session: u64,
-    grant: LegacyMediaGrant,
-    revision: TimelineRevision,
-    view: Arc<Document>,
-    selection: Selection,
-    at: TimeCode,
+    target: ModelView,
     image: egui::Rect,
     state: State,
 }
@@ -37,31 +32,11 @@ enum State {
 
 impl Pick {
     fn press(session: &ProjectSession, image: egui::Rect) -> Option<Self> {
-        let (_, grant) = session.model_access().ok()?;
         Some(Self {
-            session: session.id,
-            grant,
-            revision: session.revision,
-            view: Arc::clone(session.view()),
-            selection: session.selection(),
-            at: session.position,
+            target: ModelView::capture(session)?,
             image,
             state: State::Pressed,
         })
-    }
-
-    fn current(&self, session: &ProjectSession) -> bool {
-        // The immutable open view also fixes the timeline, resolution and model digest.
-        self.session == session.id
-            && self.revision == session.revision
-            && Arc::ptr_eq(&self.view, session.view())
-            && self.selection == session.selection()
-            && self.at == session.position
-            && !session.history_pending()
-            && self.grant.check().is_ok()
-            && session
-                .model_access()
-                .is_ok_and(|(_, grant)| grant == self.grant)
     }
 
     fn pixel(&self, pointer: egui::Pos2) -> Option<(u32, u32)> {
@@ -73,13 +48,13 @@ impl Pick {
             u32::from_f64((f64::from(fraction) * f64::from(span)).floor())
                 .min(span.saturating_sub(1))
         };
-        let (width, height) = self.view.resolution;
+        let (width, height) = self.target.view.resolution;
         Some((pixel(relative.x, width), pixel(relative.y, height)))
     }
 }
 
 impl KinewrightApp {
-    fn current_model_picture(&self) -> bool {
+    pub(super) fn current_model_picture(&self) -> bool {
         self.presenter.bound().is_some_and(|cell| {
             !cell.stale
                 && cell.context.is_none()
@@ -88,7 +63,7 @@ impl KinewrightApp {
         })
     }
 
-    pub(crate) fn model_part_gesture(
+    pub(crate) fn queue_model_part_pick(
         &mut self,
         ui: &egui::Ui,
         response: &egui::Response,
@@ -129,7 +104,7 @@ impl KinewrightApp {
         let Some(mut pick) = self.focused_mut().models.pick.take() else {
             return;
         };
-        if !matches!(pick.state, State::Pressed) || !pick.current(self.focused()) {
+        if !matches!(pick.state, State::Pressed) || !pick.target.current(self.focused()) {
             return;
         }
         let Some(pixel) = response
@@ -141,16 +116,15 @@ impl KinewrightApp {
         self.hold_the_picture();
         pick.state = State::Queued(pixel);
         self.focused_mut().models.pick = Some(pick);
-        self.poll_model_pick(ui.ctx());
     }
 
-    pub(in crate::app) fn poll_model_pick(&mut self, ctx: &egui::Context) {
+    pub(crate) fn poll_model_pick(&mut self, ctx: &egui::Context) {
         let session = self.focused_mut();
         if session
             .models
             .pick
             .as_ref()
-            .is_some_and(|pick| !pick.current(session))
+            .is_some_and(|pick| !pick.target.current(session))
         {
             session.models.cancel_pick();
         }
@@ -190,11 +164,11 @@ impl KinewrightApp {
         let State::Queued(pixel) = pick.state else {
             return;
         };
-        let Some(clip) = pick.selection.main else {
+        let Some(clip) = pick.target.selection.main else {
             return;
         };
-        let view = Arc::clone(&pick.view);
-        let at = pick.at;
+        let view = Arc::clone(&pick.target.view);
+        let at = pick.target.at;
         pick.state = State::Waiting;
         let Some(media) = session.media().session else {
             session.models.cancel_pick();
@@ -223,7 +197,7 @@ impl KinewrightApp {
                     .document
                     .composite_name(screen.shot)
                     .unwrap_or_default();
-                ui.label(format!("{} · {name}", super::part_name(&screen.part)));
+                ui.label(format!("{} · {name}", super::key_label(&screen.part)));
                 let clear = ui.add_enabled(
                     session.model_access().is_ok(),
                     egui::Button::new("Clear screen").small(),
@@ -240,7 +214,7 @@ impl KinewrightApp {
             .models
             .pick
             .as_ref()
-            .filter(|pick| pick.current(session))
+            .filter(|pick| pick.target.current(session))
         else {
             return;
         };
@@ -259,7 +233,7 @@ impl KinewrightApp {
         let mut chosen = None;
         ui.horizontal_wrapped(|ui| {
             if current.is_none_or(|screen| screen.part != part.part) {
-                ui.label(super::part_name(&part.part));
+                ui.label(super::key_label(&part.part));
             }
             ui.add_enabled_ui(choices.peek().is_some(), |ui| {
                 let combo =
@@ -289,7 +263,7 @@ impl KinewrightApp {
         let mut operations = Vec::new();
         let picked = session.models.pick.take();
         let screen = if let Some(shot) = shot {
-            let Some(pick) = picked.filter(|pick| pick.current(session)) else {
+            let Some(pick) = picked.filter(|pick| pick.target.current(session)) else {
                 return;
             };
             let State::Selected(part) = pick.state else {
@@ -299,7 +273,7 @@ impl KinewrightApp {
                 let Some(mut asset) = clip
                     .content
                     .model_asset()
-                    .and_then(|id| pick.view.model_asset(id))
+                    .and_then(|id| pick.target.view.model_asset(id))
                     .cloned()
                 else {
                     return;

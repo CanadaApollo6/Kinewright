@@ -110,7 +110,7 @@ struct DecodedLayer {
 
 enum Drawing {
     Model {
-        frame: crate::ModelFrame,
+        frame: Box<crate::ModelFrame>,
         screen: Option<Box<(String, DecodedShot)>>,
         resolution: (u32, u32),
     },
@@ -1025,6 +1025,10 @@ pub(crate) struct FrameRenderer {
     /// Generated rasters made (cache misses), for review B S2's witness.
     #[cfg(test)]
     pub(crate) rasterized: usize,
+    /// Count calls even on cache hits. A playing screen requests each source
+    /// once, independently of the number of poses that sample its texture.
+    #[cfg(test)]
+    pub(crate) video_requests: usize,
     cache_budget: usize,
     /// PF1 K-6: `Some` for the preview renderer (window cap and eviction by
     /// distance); `None` keeps today's policy for proofs and benches.
@@ -1129,6 +1133,8 @@ impl FrameRenderer {
             used_titles: None,
             #[cfg(test)]
             rasterized: 0,
+            #[cfg(test)]
+            video_requests: 0,
             cache_budget: FRAME_CACHE_BYTE_BUDGET,
             preview: None,
             sequential_export: false,
@@ -2267,7 +2273,7 @@ impl FrameRenderer {
                     shot: None,
                     matte: None,
                     drawing: Some(Drawing::Model {
-                        frame,
+                        frame: Box::new(frame),
                         resolution,
                         screen,
                     }),
@@ -2386,6 +2392,10 @@ impl FrameRenderer {
         active_streams: usize,
         reports: Option<&mut InputReports>,
     ) -> Result<WorkingFrame, MediaError> {
+        #[cfg(test)]
+        {
+            self.video_requests += 1;
+        }
         let _access = if self.inputs.is_none() {
             Some(crate::locator::LocatorAccess::enter(
                 self.legacy_media

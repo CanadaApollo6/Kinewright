@@ -521,3 +521,6 @@ fn pasted_screens_require_current_parts_and_file_specific_keys_require_the_origi
 
 #[path = "bl1_screen/graph.rs"]
 mod graph;
+
+#[path = "bl1_screen/camera.rs"]
+mod camera;

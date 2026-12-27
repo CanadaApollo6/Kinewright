@@ -387,6 +387,7 @@ impl KinewrightApp {
     /// The one place that gives up drawing a shape or dragging a handle before
     /// the button is released.
     pub(crate) fn end_shape_gestures(&mut self, ctx: &egui::Context) {
+        self.check_camera_match(ctx);
         let focused = self.focused_project;
         for (index, project) in self.projects.iter_mut().enumerate() {
             if index != focused {
@@ -560,7 +561,7 @@ pub(crate) fn pressed_at(ui: &egui::Ui, response: &egui::Response) -> Option<egu
 }
 
 /// Whether Escape was pressed, with any other key held, or the window left.
-fn escaped_or_left(ctx: &egui::Context) -> bool {
+pub(crate) fn escaped_or_left(ctx: &egui::Context) -> bool {
     ctx.input_mut(|input| {
         let before = input.events.len();
         input.events.retain(|event| {

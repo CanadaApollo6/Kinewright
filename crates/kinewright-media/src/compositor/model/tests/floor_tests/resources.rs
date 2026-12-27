@@ -60,7 +60,7 @@ fn masks_are_shared_per_frame_and_stay_charged_until_failed_readback_retires() {
     let hard_bytes = failed_frame(&compositor, [&hard; 3]) - off;
     let mixed_bytes = failed_frame(&compositor, [&hard, &soft, &soft]) - off;
     let texels = 1024 * 1024;
-    let parameters = 3 * 2 * (5 + 12) * 16;
+    let parameters = 3 * 2 * (7 + 12) * 16;
     println!("3 layers hard={hard_bytes} mixed={mixed_bytes} uniform_and_staging={parameters}");
     assert_eq!(hard_bytes, texels + parameters);
     assert_eq!(mixed_bytes, 2 * texels + parameters);

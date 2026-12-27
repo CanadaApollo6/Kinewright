@@ -55,6 +55,7 @@ mod operation;
 pub mod output_review;
 mod parenting;
 mod particles;
+pub mod perspective;
 mod picture_effects;
 mod project_format;
 mod qa;
@@ -328,10 +329,13 @@ pub use model::{
 };
 pub use model::{clip_support_fields, document_support_fields, operation_support_fields};
 pub use model_assets::{
-    MODEL_ASSET_ID_MAX, MODEL_BYTE_LIMIT, MODEL_TRIANGLE_LIMIT, ModelAsset, ModelClip, ModelScreen,
-    validate_model_asset,
+    MODEL_ASSET_ID_MAX, MODEL_BYTE_LIMIT, MODEL_TRIANGLE_LIMIT, ModelAsset, ModelCamera, ModelClip,
+    ModelScreen, validate_model_asset,
 };
-pub use model_look::{MODEL_EFFECT, MODEL_FLOOR_EFFECT, ModelFloorLook, ModelLook, model_effect};
+pub use model_look::{
+    MODEL_EFFECT, MODEL_FLOOR_EFFECT, MODEL_SHUTTER_EFFECT, ModelFloorLook, ModelLook,
+    ModelShutterLook, model_effect,
+};
 pub use motion_timing::{MOTION_EFFECT_NAMES, MotionTiming, ProtectedFrames};
 pub use multicam::{
     ReframeFocusBounds, SpeakerAngleAssignment, SpeakerMulticamCut, SpeakerMulticamError,
@@ -350,6 +354,7 @@ pub use parenting::{
     parents_taken_away, slipped_layers,
 };
 pub use particles::{PARTICLE_EFFECT, ParticleLook, ParticlePreset, particle_effect};
+pub use perspective::MatchedCamera;
 pub use picture_effects::{
     Blur, DROP_SHADOW_EFFECT_NAME, GAUSSIAN_BLUR_EFFECT_NAME, GLOW_EFFECT_NAME, Glow,
     PictureEffect, Shadow, is_picture_effect,

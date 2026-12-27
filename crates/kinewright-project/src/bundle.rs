@@ -5,11 +5,28 @@ use std::{fmt, io};
 pub(crate) const STUDIO_MODELS_UNSUPPORTED: &str =
     "Studio does not support 3D models. Keep this project local.";
 
+fn audio_mix_uses_model_effect(mix: &kinewright_core::AudioMix) -> bool {
+    mix.buses.iter().any(|bus| {
+        bus.effects
+            .iter()
+            .any(|effect| crate::operation_inputs::is_model_effect(&effect.name))
+    }) || mix
+        .master
+        .effects
+        .iter()
+        .any(|effect| crate::operation_inputs::is_model_effect(&effect.name))
+}
+
 pub(crate) fn require_studio_document(document: &Document) -> Result<(), BundleError> {
     if !document.model_assets.is_empty()
         || document
             .every_clip()
-            .any(|clip| clip.content.model_asset().is_some())
+            .any(crate::operation_inputs::clip_uses_model_store)
+        || audio_mix_uses_model_effect(&document.audio_mix)
+        || document
+            .composites
+            .iter()
+            .any(|composite| audio_mix_uses_model_effect(&composite.audio_mix))
     {
         return Err(BundleError::Unsupported(STUDIO_MODELS_UNSUPPORTED.into()));
     }
@@ -479,12 +496,9 @@ impl BundleWriteAdmission {
         }
         let document: Option<Document> = serde_json::from_value(raw).ok();
         if studio_key
-            && document.as_ref().is_some_and(|doc| {
-                !doc.model_assets.is_empty()
-                    || doc
-                        .every_clip()
-                        .any(|clip| clip.content.model_asset().is_some())
-            })
+            && document
+                .as_ref()
+                .is_some_and(|doc| require_studio_document(doc).is_err())
         {
             refusal.get_or_insert(STUDIO_MODELS_UNSUPPORTED.into());
         }

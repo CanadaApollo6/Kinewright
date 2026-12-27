@@ -14,7 +14,7 @@ use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
-pub const INSPECTOR_TOOL_NAMES: [&str; 105] = [
+pub const INSPECTOR_TOOL_NAMES: [&str; 107] = [
     "get_timeline_state",
     // IN1 §6.1 rule 1: two internal capabilities, reached only through
     // `invoke_capability` and never added to `COMPACT_TOOL_NAMES`.
@@ -60,6 +60,7 @@ pub const INSPECTOR_TOOL_NAMES: [&str; 105] = [
     "plan_graphic",
     // MO4: registry-only, slow motion around one moment.
     "plan_speed_ramp",
+    "plan_camera_match",
     "get_source_info",
     "plan_source_program_edit",
     "get_review_range",
@@ -129,6 +130,7 @@ pub const INSPECTOR_TOOL_NAMES: [&str; 105] = [
     "import_media",
     "import_model",
     "get_model_parts",
+    "get_model_cameras",
     "plan_angle_cuts",
     "queue_transparent_export",
 ];
@@ -397,6 +399,7 @@ pub fn operation_tool_name(operation: &Operation) -> &'static str {
         Operation::RemoveModelAsset { .. } => "remove_model_asset",
         Operation::AddModelClip { .. } => "add_model_clip",
         Operation::SetModelScreen { .. } => "set_model_screen",
+        Operation::SetModelCamera { .. } => "set_model_camera",
         Operation::AddParticleClip { .. } => "add_particle_clip",
     }
 }
@@ -485,6 +488,9 @@ pub(crate) fn describe_task_shot_operation(name: &str, variant: &mut Value) {
         }
         "set_model_screen" => {
             "Show a shot on a model clip using the exact part key for that model. To change shots, reuse the part in the clip’s content. Set screen to null to clear it."
+        }
+        "set_model_camera" => {
+            "View a model clip through a camera from its file, by exact key, or through a matched camera. Set camera to null to return to the fitted view. Screen, shutter and placement stay."
         }
         _ => return,
     };
@@ -677,6 +683,7 @@ fn operation_tool(
         "SetShapeKind" => ", changing what a shape clip draws while its size and look stay".to_owned(),
         "AddModelClip" => ", placing an imported GLB 3D model on a video track".to_owned(),
         "SetModelScreen" => ", showing a composite shot on a surface of a 3D model, such as footage on a monitor screen. A null screen is the only clear, and an omitted one is an error".to_owned(),
+        "SetModelCamera" => ", viewing a 3D model through a camera from its GLB file or one matched to footage. A null camera is the only clear, and an omitted one is an error".to_owned(),
         "AddParticleClip" => ", adding particles (dust, sparks, snow, confetti or embers) from a point or line emitter on a video track".to_owned(),
         _ => String::new(),
     };
@@ -885,6 +892,9 @@ fn operation_tool(
         "SetModelScreen" => description.push_str(
             " clip is a model clip. part is an exact key from get_model_parts, and shot is a composite shot. When its parts are not inspected, call import_model with model_asset first. The picture fills the surface and follows the model. It has no sound: place the shot on an audio track for that. It starts at the shot's first frame with the model clip, and the surface is black once the shot ends. A model clip has one screen, and null gives the surface its own material back. A shot cannot show itself, directly or through others.",
         ),
+        "SetModelCamera" => description.push_str(
+            " clip is a model clip. {\"file\":{\"key\":\"...\"}} takes an exact key from get_model_cameras and follows that camera's own animation. {\"matched\":{...}} is a still camera: lens_um is micrometres on a 24 mm high sensor, 10000 to 300000. Angles are thousandths of a degree: tilt -85000 to 85000, yaw -45000 to 45000, roll -180000 to 180000. center_x_ppm and center_y_ppm place the optical centre in millionths of the frame from top left, -8000000 to 9000000, with 500000 in the middle. plan_camera_match works it out from lines in the picture. Null returns to the fitted view. The model effect's position, scale, rotation and light still apply, but lens_mm does not, and a matched camera also replaces the floor's tilt. Screen, floor and model_shutter are kept.",
+        ),
         _ => {}
     }
     let tool =
@@ -907,6 +917,9 @@ fn picture_effect_note(name: &str) -> Option<&'static str> {
         }
         kinewright_core::MODEL_FLOOR_EFFECT => Some(
             "only on model clips; a soft shadow on a floor under the model; height is from its lowest point in basis points of its radius; positive tilt raises the far side towards the camera",
+        ),
+        kinewright_core::MODEL_SHUTTER_EFFECT => Some(
+            "only on model clips; motion blur of the model and its camera; 180 is a normal film shutter",
         ),
         _ => None,
     }
@@ -1014,7 +1027,8 @@ fn model_documentation() -> String {
          XYZ rotation is right-handed with the camera at +Z. Positive Z turns counterclockwise. \
          Light at zero faces the model, positive azimuth moves right, positive elevation moves up. \
          Light and surround at 10000 give full brightness. \
-         For a floor shadow, add a model_floor effect. To show a shot on a surface, use set_model_screen."
+         For a floor shadow, add a model_floor effect. To show a shot on a surface, use set_model_screen. \
+         For motion blur, add a model_shutter effect. For a camera from the file or matched to footage, use set_model_camera."
     )
 }
 
@@ -1491,6 +1505,7 @@ mod tests {
                 "set_shape_kind",
                 "add_model_clip",
                 "set_model_screen",
+                "set_model_camera",
                 "add_particle_clip",
             ]
         );
@@ -1603,6 +1618,76 @@ mod tests {
                 && effects.contains("only on model clips; a soft shadow"),
             "{effects}"
         );
+    }
+
+    #[test]
+    fn a_model_camera_says_what_it_takes_and_clears_only_with_null() {
+        let tools = operation_tools().unwrap();
+        let tool = |name: &str| {
+            &tools
+                .iter()
+                .find(|definition| definition.tool.name == name)
+                .unwrap()
+                .tool
+        };
+        let camera = tool("set_model_camera");
+        assert_eq!(
+            camera.input_schema["allOf"][0]["required"],
+            serde_json::json!(["clip", "camera"])
+        );
+        let said = camera.description.as_deref().unwrap();
+        for words in [
+            "get_model_cameras",
+            "plan_camera_match",
+            "Null returns",
+            "model_shutter are kept",
+        ] {
+            assert!(said.contains(words), "{words}: {said}");
+        }
+        // The ranges in the text are the ones Core accepts, to the unit.
+        let middle = kinewright_core::MatchedCamera {
+            lens_um: 36_000,
+            tilt_mdeg: 0,
+            yaw_mdeg: 0,
+            roll_mdeg: 0,
+            center_x_ppm: 500_000,
+            center_y_ppm: 500_000,
+        };
+        assert!(middle.is_valid());
+        for (name, low, high) in [
+            ("lens_um", 10_000, 300_000),
+            ("tilt_mdeg", -85_000, 85_000),
+            ("yaw_mdeg", -45_000, 45_000),
+            ("roll_mdeg", -180_000, 180_000),
+            ("center_x_ppm", -8_000_000, 9_000_000),
+            ("center_y_ppm", -8_000_000, 9_000_000),
+        ] {
+            assert!(said.contains(&format!("{low} to {high}")), "{name}: {said}");
+            for (value, valid) in [
+                (low - 1, false),
+                (low, true),
+                (high, true),
+                (high + 1, false),
+            ] {
+                let mut camera = serde_json::json!(middle);
+                camera[name] = value.into();
+                let camera: kinewright_core::MatchedCamera =
+                    serde_json::from_value(camera).unwrap();
+                assert_eq!(camera.is_valid(), valid, "{name} {value}");
+            }
+        }
+        let effects = tool("add_effect").description.as_deref().unwrap();
+        assert!(
+            effects.contains("model_shutter(shutter_degrees=0..=360, neutral 0"),
+            "{effects}"
+        );
+        let decode = |value| crate::runtime::decode_plan_operation_value(value);
+        assert!(decode(serde_json::json!({"op":"set_model_camera","clip":1})).is_err());
+        let clear = serde_json::json!({"op":"set_model_camera","clip":1,"camera":null});
+        assert!(matches!(
+            decode(clear).unwrap(),
+            Operation::SetModelCamera { camera: None, .. }
+        ));
     }
 
     #[test]

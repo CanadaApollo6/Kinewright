@@ -631,6 +631,12 @@ fn copy_animated_layer(
             screen: Some(screen.clone()),
         });
     }
+    if let Some(camera) = clip.content.model_camera() {
+        operations.push(Operation::SetModelCamera {
+            clip: id,
+            camera: Some(camera.clone()),
+        });
+    }
     if start != TimeCode::ZERO {
         operations.push(Operation::TrimClip {
             clip: id,

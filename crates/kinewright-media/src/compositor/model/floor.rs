@@ -1,6 +1,6 @@
 use std::sync::{Arc, OnceLock};
 
-use super::{Camera, Compositor, HeldTexture, Ledgered, MediaError, ModelFrame, STRIDE};
+use super::{Camera, Compositor, HeldTexture, Ledgered, MediaError, ModelFrame};
 use pipeline::Graphics;
 use projection::{BoundsCache, Plane};
 
@@ -91,28 +91,42 @@ pub(super) struct Pass {
     uniforms: wgpu::BindGroup,
 }
 
-pub(super) fn stage(
+pub(super) struct Receiver {
+    parameters: projection::Parameters,
+    soft: bool,
+}
+
+pub(super) fn receiver(
     compositor: &Compositor,
     model: &ModelFrame,
     camera: &Camera,
-    earlier: &[super::Pass],
-) -> Result<Option<Pass>, MediaError> {
-    let Some(plane) = Plane::new(model, camera) else {
-        return Ok(None);
-    };
+) -> Option<Receiver> {
+    let plane = Plane::new(model, camera)?;
     let cache = compositor
         .model_pipelines
         .floor
         .get_or_init(Pipelines::default);
-    let Some(parameters) = plane.parameters(model, camera, &cache.bounds) else {
-        return Ok(None);
-    };
-    let gpu = &compositor.gpu;
-    if u32::from(SIDE) > gpu.device.limits().max_texture_dimension_2d {
+    Some(Receiver {
+        parameters: plane.parameters(model, camera, &cache.bounds)?,
+        soft: plane.sigma > 0.,
+    })
+}
+
+pub(super) fn check_size(compositor: &Compositor) -> Result<(), MediaError> {
+    if u32::from(SIDE) > compositor.gpu.device.limits().max_texture_dimension_2d {
         return Err(MediaError::Backend(
             "Model floor exceeds device limits".into(),
         ));
     }
+    Ok(())
+}
+
+pub(super) fn stage(compositor: &Compositor, receiver: &Receiver, earlier: &[super::Pass]) -> Pass {
+    let cache = compositor
+        .model_pipelines
+        .floor
+        .get_or_init(Pipelines::default);
+    let gpu = &compositor.gpu;
     let graphics = cache
         .graphics
         .get_or_init(|| Arc::new(Graphics::new(compositor)));
@@ -123,15 +137,12 @@ pub(super) fn stage(
         .clone()
         .next()
         .map_or_else(target, |p| p.mask.clone());
-    let scratch = model
-        .floor
-        .filter(|f| f.softness_basis_points > 0)
-        .map(|_| {
-            floors
-                .find_map(|p| p.scratch.clone())
-                .unwrap_or_else(target)
-        });
-    let bytes = bytemuck::bytes_of(&parameters);
+    let scratch = receiver.soft.then(|| {
+        floors
+            .find_map(|p| p.scratch.clone())
+            .unwrap_or_else(target)
+    });
+    let bytes = bytemuck::bytes_of(&receiver.parameters);
     let buffer = gpu.charge_buffer(gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("Floor parameters"),
         size: bytes.len() as u64,
@@ -147,14 +158,14 @@ pub(super) fn stage(
             resource: buffer.as_entire_binding(),
         }],
     });
-    Ok(Some(Pass {
+    Pass {
         graphics: Arc::clone(graphics),
         mask,
         scratch,
         _staging: gpu.ledger.charge((), buffer.size()),
         _parameters: buffer,
         uniforms,
-    }))
+    }
 }
 
 impl Pass {
@@ -164,7 +175,7 @@ impl Pass {
             pass.set_pipeline(&self.graphics.cast);
             pass.set_bind_group(2, &self.uniforms, &[]);
             for (index, &primitive) in model.primitives.iter().enumerate() {
-                let offset = u32::try_from(index as u64 * STRIDE).expect("bounded model draws");
+                let offset = model.offset(index);
                 pass.set_bind_group(0, &model.uniforms, &[offset]);
                 model.geometry.draw(&mut pass, primitive);
             }

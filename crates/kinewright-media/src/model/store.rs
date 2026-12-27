@@ -99,6 +99,7 @@ impl ModelStore {
             byte_len: bytes.len() as u64,
             source_path: source_path.to_owned(),
             parts: Some(scene.screen_parts()),
+            cameras: Some(scene.camera_keys()),
             triangles: scene.triangles,
             animation: scene.animation,
             ignored_extensions: scene.ignored_extensions,

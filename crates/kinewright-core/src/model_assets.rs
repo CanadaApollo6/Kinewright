@@ -5,7 +5,9 @@ use std::collections::{HashMap, HashSet};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{ClipId, CompositeId, Document, ModelAssetId, OpError, model::is_canonical_sha256};
+use crate::{
+    ClipId, CompositeId, Document, MatchedCamera, ModelAssetId, OpError, model::is_canonical_sha256,
+};
 
 pub const MODEL_BYTE_LIMIT: u64 = 64 * 1024 * 1024;
 pub const MODEL_TRIANGLE_LIMIT: u32 = 500_000;
@@ -21,6 +23,19 @@ pub enum ModelClip {
         asset: ModelAssetId,
         screen: Box<ModelScreen>,
     },
+    Camera {
+        asset: ModelAssetId,
+        camera: Box<ModelCamera>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        screen: Option<Box<ModelScreen>>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ModelCamera {
+    Matched(MatchedCamera),
+    File { key: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -37,10 +52,37 @@ impl From<ModelAssetId> for ModelClip {
 }
 
 impl ModelClip {
+    pub(crate) fn assigned(
+        asset: ModelAssetId,
+        camera: Option<&ModelCamera>,
+        screen: Option<&ModelScreen>,
+    ) -> Self {
+        match (camera, screen) {
+            (Some(camera), screen) => Self::Camera {
+                asset,
+                camera: Box::new(camera.clone()),
+                screen: screen.cloned().map(Box::new),
+            },
+            (None, Some(screen)) => Self::Screen {
+                asset,
+                screen: Box::new(screen.clone()),
+            },
+            (None, None) => Self::Plain(asset),
+        }
+    }
+
     #[must_use]
     pub const fn asset(&self) -> ModelAssetId {
         match self {
-            Self::Plain(asset) | Self::Screen { asset, .. } => *asset,
+            Self::Plain(asset) | Self::Screen { asset, .. } | Self::Camera { asset, .. } => *asset,
+        }
+    }
+
+    #[must_use]
+    pub fn camera(&self) -> Option<&ModelCamera> {
+        match self {
+            Self::Plain(_) | Self::Screen { .. } => None,
+            Self::Camera { camera, .. } => Some(camera),
         }
     }
 
@@ -49,6 +91,7 @@ impl ModelClip {
         match self {
             Self::Plain(_) => None,
             Self::Screen { screen, .. } => Some(screen),
+            Self::Camera { screen, .. } => screen.as_deref(),
         }
     }
 
@@ -62,16 +105,60 @@ impl ModelClip {
         {
             return Err(screen.missing(clip));
         }
+        match self.camera() {
+            Some(ModelCamera::Matched(camera)) if !camera.is_valid() => {
+                return Err(OpError::InvalidModel {
+                    clip,
+                    reason: "the matched camera is out of range",
+                });
+            }
+            Some(ModelCamera::File { key })
+                if asset
+                    .cameras
+                    .as_ref()
+                    .is_none_or(|keys| keys.binary_search(key).is_err()) =>
+            {
+                return Err(OpError::ModelCameraMissing {
+                    clip,
+                    key: key.clone(),
+                });
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn pinned_screen(&self) -> Option<&ModelScreen> {
+        self.screen().filter(|screen| screen.part.contains('@'))
+    }
+
+    fn pinned_camera(&self) -> Option<&str> {
+        match self.camera() {
+            Some(ModelCamera::File { key }) if key.contains('@') => Some(key),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn file_specific(&self) -> bool {
+        self.pinned_screen().is_some() || self.pinned_camera().is_some()
+    }
+
+    pub(crate) fn check_file_change(&self, clip: ClipId) -> Result<(), OpError> {
+        if let Some(screen) = self.pinned_screen() {
+            return Err(screen.missing(clip));
+        }
+        if let Some(key) = self.pinned_camera() {
+            return Err(OpError::ModelCameraMissing {
+                clip,
+                key: key.to_owned(),
+            });
+        }
         Ok(())
     }
 }
 
 impl ModelScreen {
-    pub(crate) fn file_specific(&self) -> bool {
-        self.part.contains('@')
-    }
-
-    pub(crate) fn missing(&self, clip: ClipId) -> OpError {
+    fn missing(&self, clip: ClipId) -> OpError {
         OpError::ModelPartMissing {
             clip,
             part: self.part.clone(),
@@ -94,9 +181,18 @@ pub struct ModelAsset {
     /// Absent until inspected. An empty list means no surface can show a shot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parts: Option<Vec<String>>,
+    /// Absent until inspected. An empty list means no eligible perspective camera.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cameras: Option<Vec<String>>,
 }
 
-fn valid_part(key: &str) -> bool {
+fn valid_catalog(keys: &[String], limit: usize) -> bool {
+    keys.len() <= limit
+        && keys.iter().all(|key| valid_key(key))
+        && keys.windows(2).all(|pair| pair[0] < pair[1])
+}
+
+fn valid_key(key: &str) -> bool {
     let Some((label, suffix)) = key.split_once(['#', '@']) else {
         return false;
     };
@@ -144,12 +240,19 @@ pub fn validate_model_asset(asset: &ModelAsset) -> Result<(), OpError> {
     if asset.animation.as_ref().is_some_and(|value| !name(value)) {
         return refuse("the animation name needs 1 to 256 bytes without control characters");
     }
-    if let Some(parts) = &asset.parts
-        && (parts.len() > 2048
-            || !parts.iter().all(|key| valid_part(key))
-            || !parts.windows(2).all(|pair| pair[0] < pair[1]))
+    if asset
+        .parts
+        .as_ref()
+        .is_some_and(|keys| !valid_catalog(keys, 2048))
     {
         return refuse("expected up to 2048 valid, distinct model parts in sorted order");
+    }
+    if asset
+        .cameras
+        .as_ref()
+        .is_some_and(|keys| !valid_catalog(keys, 64))
+    {
+        return refuse("expected up to 64 valid, distinct model cameras in sorted order");
     }
     let extensions = &asset.ignored_extensions;
     if extensions.len() > 64
@@ -226,14 +329,11 @@ impl Document {
             });
         }
         if previous.sha256 != asset.sha256 {
-            for clip in self
-                .every_clip()
-                .filter(|clip| clip.content.model_asset() == Some(asset.id))
-            {
-                if let Some(screen) = clip.content.model_screen()
-                    && screen.file_specific()
+            for clip in self.every_clip() {
+                if let crate::ClipContent::Model(model) = &clip.content
+                    && model.asset() == asset.id
                 {
-                    return Err(screen.missing(clip.id));
+                    model.check_file_change(clip.id)?;
                 }
             }
         }

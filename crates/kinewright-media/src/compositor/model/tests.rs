@@ -52,6 +52,8 @@ impl Input {
         Self {
             size: (101, 81),
             frame: ModelFrame {
+                camera: None,
+                exposure: None,
                 floor: None,
                 scene: Arc::new(scene),
                 draws,
@@ -1479,6 +1481,8 @@ fn pick_handles_corners_4k_and_animated_glb_poses() {
         crate::model::decode(&crate::model::fixture::animated_triangle(), &|| false).unwrap(),
     );
     let pose = |seconds| ModelFrame {
+        camera: None,
+        exposure: None,
         floor: None,
         scene: Arc::clone(&animated),
         draws: Arc::from(animated.pose(seconds).unwrap()),
@@ -1781,3 +1785,32 @@ fn pick_concurrent_workers_share_compositor_and_retire_cleanly() {
 mod floor_tests;
 
 mod screen;
+
+#[test]
+fn pick_cannot_zoom_beyond_the_projection_range() {
+    use crate::model::{CameraPose, View};
+    let mut frame = Input::new(Vec::new(), Vec::new()).frame;
+    frame.camera = Some(View::File(CameraPose {
+        eye: DVec3::Z,
+        camera_to_world: glam::DMat3::IDENTITY,
+        yfov: 1e-37,
+        aspect: None,
+        near: 0.1,
+        far: None,
+    }));
+    let size = (1920, 1080);
+    super::Camera::new(&frame, size, super::GradeDomain::Sdr709).unwrap();
+    assert!(super::Camera::for_pick(&frame, size, (960, 540)).is_err());
+}
+
+#[test]
+fn model_draws_fit_the_device_and_the_last_dynamic_offset() {
+    use super::{STRIDE, check_draw_count};
+
+    assert!(check_draw_count(2, STRIDE * 2).is_ok());
+    assert!(check_draw_count(2, STRIDE * 2 - 1).is_err());
+    let count = usize::try_from(u64::from(u32::MAX) / STRIDE + 1).unwrap();
+    assert!(check_draw_count(count, u64::MAX).is_ok());
+    assert!(check_draw_count(count + 1, u64::MAX).is_err());
+    assert!(check_draw_count(usize::MAX, u64::MAX).is_err());
+}

@@ -1,4 +1,4 @@
-//! Placement, lens, lighting and an optional floor for one model clip.
+//! Placement, lens, lighting, floor and shutter for one model clip.
 
 use std::collections::BTreeMap;
 
@@ -9,6 +9,7 @@ use crate::{
 
 pub const MODEL_EFFECT: &str = "model";
 pub const MODEL_FLOOR_EFFECT: &str = "model_floor";
+pub const MODEL_SHUTTER_EFFECT: &str = "model_shutter";
 
 macro_rules! model_controls {
     ($look:ident, $parameters:ident, $($field:ident: ($default:expr, $min:expr, $max:expr)),+ $(,)?) => {
@@ -71,6 +72,22 @@ model_controls! {
     tilt_tenths: (0, -800, 800),
     opacity_basis_points: (4_500, 0, 10_000),
     softness_basis_points: (600, 0, 5_000),
+}
+
+model_controls! {
+    ModelShutterLook, MODEL_SHUTTER_PARAMETERS,
+    shutter_degrees: (0, 0, 360),
+}
+
+impl ModelShutterLook {
+    /// Read the shutter after the angle and visibility have been evaluated.
+    #[must_use]
+    pub fn of(effects: &[Effect]) -> Option<Self> {
+        let shutter = effects
+            .iter()
+            .find(|effect| effect.name == MODEL_SHUTTER_EFFECT && effect.enabled)?;
+        Some(Self::read(|name| shutter.static_integer_parameter(name)))
+    }
 }
 
 impl ModelFloorLook {
@@ -145,20 +162,27 @@ pub(crate) fn validate(clip: &Clip) -> Result<(), OpError> {
         .iter()
         .filter(|effect| effect.name == MODEL_EFFECT);
     let model = effects.next();
-    let floors = clip
-        .effects
-        .iter()
-        .filter(|effect| effect.name == MODEL_FLOOR_EFFECT)
-        .count();
+    let count = |name: &str| {
+        clip.effects
+            .iter()
+            .filter(|effect| effect.name == name)
+            .count()
+    };
+    let floors = count(MODEL_FLOOR_EFFECT);
+    let shutters = count(MODEL_SHUTTER_EFFECT);
     if !matches!(clip.content, ClipContent::Model(_)) {
         return match model {
             Some(_) => refuse("only a model clip can have a model effect"),
             None if floors > 0 => refuse("only a model clip can have a floor"),
+            None if shutters > 0 => refuse("only a model clip can have a shutter"),
             None => Ok(()),
         };
     }
     if floors > 1 {
         return refuse("it already has a floor");
+    }
+    if shutters > 1 {
+        return refuse("it already has a shutter");
     }
     let Some(model) = model else {
         return refuse("its model effect cannot be removed");

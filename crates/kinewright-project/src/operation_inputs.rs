@@ -12,24 +12,58 @@ use crate::{
 };
 use kinewright_core::{MediaSourceFingerprint, Operation};
 
+pub(crate) fn is_model_effect(name: &str) -> bool {
+    matches!(
+        name,
+        kinewright_core::MODEL_EFFECT
+            | kinewright_core::MODEL_FLOOR_EFFECT
+            | kinewright_core::MODEL_SHUTTER_EFFECT
+    )
+}
+
+pub(crate) fn clip_uses_model_store(clip: &kinewright_core::Clip) -> bool {
+    clip.content.model_asset().is_some()
+        || clip
+            .effects
+            .iter()
+            .any(|effect| is_model_effect(&effect.name))
+}
+
 /// Whether this edit explicitly introduces or uses local 3D model data.
 /// Studio checks the same operations when planning and recording an edit.
 #[must_use]
 pub fn requires_model_store(operation: &Operation) -> bool {
-    match operation.edit() {
+    match operation {
+        Operation::InComposite { operation, .. } => requires_model_store(operation),
         Operation::AddModelAsset { .. }
         | Operation::UpdateModelAsset { .. }
         | Operation::RemoveModelAsset { .. }
         | Operation::AddModelClip { .. }
-        | Operation::SetModelScreen { .. } => true,
-        Operation::AddEffect { effect, .. } | Operation::InsertEffect { effect, .. } => matches!(
-            effect.name.as_str(),
-            kinewright_core::MODEL_EFFECT | kinewright_core::MODEL_FLOOR_EFFECT
-        ),
-        Operation::AddTrack { track } => track
-            .clips
+        | Operation::SetModelScreen { .. }
+        | Operation::SetModelCamera { .. } => true,
+        Operation::AddEffect { effect, .. } | Operation::InsertEffect { effect, .. } => {
+            is_model_effect(&effect.name)
+        }
+        Operation::AddAdjustmentClip { effects, .. }
+        | Operation::AddShapeClip { effects, .. }
+        | Operation::AddParticleClip { effects, .. } => {
+            effects.iter().any(|effect| is_model_effect(&effect.name))
+        }
+        Operation::UpsertAudioBus { bus } => bus
+            .effects
             .iter()
-            .any(|clip| clip.content.model_asset().is_some()),
+            .any(|effect| is_model_effect(&effect.name)),
+        Operation::SetAudioMaster { master } => master
+            .effects
+            .iter()
+            .any(|effect| is_model_effect(&effect.name)),
+        Operation::AddTrack { track } => track.clips.iter().any(clip_uses_model_store),
+        Operation::PasteClips { clips, .. } => clips
+            .iter()
+            .any(|pasted| clip_uses_model_store(&pasted.clip)),
+        Operation::CopyClipAttributes {
+            names: Some(names), ..
+        } => names.iter().any(|name| is_model_effect(name)),
         _ => false,
     }
 }

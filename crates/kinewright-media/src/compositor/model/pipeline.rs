@@ -1,12 +1,12 @@
 use std::{num::NonZeroU64, sync::OnceLock};
 
-use glam::{DMat3, DVec3, DVec4, Mat3, Mat4, Vec3};
-use kinewright_core::ModelLook;
+use glam::{DMat3, DQuat, DVec3, DVec4, Mat3, Mat4, Quat, Vec3};
+use kinewright_core::MediaError;
 
 use super::super::OUTPUT_FORMAT;
 use crate::{
     color_pipeline::GradeDomain,
-    model::{Material, Texture, Vertex},
+    model::{CameraPose, Material, ModelFrame, Texture, Vertex, View, exposure::Endpoint},
 };
 
 pub(super) const SAMPLES: u32 = 4;
@@ -17,7 +17,9 @@ pub(super) const PICK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint
 #[repr(C)]
 pub(super) struct Uniform {
     world: [[f32; 4]; 4],
-    normal: [[f32; 4]; 4],
+    // Three normal columns. The fourth lane of each carries the eye in room space.
+    normal: [[f32; 4]; 3],
+    rotation: [f32; 4],
     projection: [f32; 4],
     camera: [f32; 4],
     key: [f32; 4],
@@ -42,53 +44,145 @@ const _: () = assert!(STRIDE == 256);
 pub(super) struct Camera {
     pub(super) placement: Mat4,
     pub(super) projection: [f32; 4],
-    pub(super) distance: f32,
+    pub(super) eye: Vec3,
+    pub(super) rotation: Quat,
+    pub(super) depth: [f32; 2],
     pub(super) key: [f32; 4],
+    pub(super) floor_motion: Option<(kinewright_core::ModelFloorLook, f32)>,
     surround: f32,
     hdr: f32,
 }
 
 impl Camera {
+    pub(super) fn new(
+        model: &ModelFrame,
+        size: (u32, u32),
+        domain: GradeDomain,
+    ) -> Result<Self, MediaError> {
+        Self::at(model, size, domain, None)
+    }
+
     #[allow(
         clippy::cast_precision_loss,
         reason = "frame dimensions and validated controls fit in 24 bits"
     )]
-    pub(super) fn new(look: ModelLook, size: (u32, u32), domain: GradeDomain) -> Self {
-        let angle = |tenths: i64| (tenths as f32 / 10.0).to_radians();
-        let fraction = |points: i64| points as f32 / 10_000.0;
+    pub(super) fn at(
+        model: &ModelFrame,
+        size: (u32, u32),
+        domain: GradeDomain,
+        motion: Option<(Endpoint, f32)>,
+    ) -> Result<Self, MediaError> {
+        let value = |get: fn(kinewright_core::ModelLook) -> i64| {
+            let a = get(model.look) as f32;
+            motion.map_or(a, |(other, t)| a + (get(other.look) as f32 - a) * t)
+        };
+        let angle = |get| (value(get) / 10.0).to_radians();
+        let fraction = |get| value(get) / 10_000.0;
         let aspect = size.0 as f32 / size.1 as f32;
-        let focal = look.lens_mm as f32 / 12.0;
+        let focal = value(|l| l.lens_mm) / 12.0;
         let fit = 50.0 / (12.0 * 0.75 * aspect.min(1.0));
-        let (az_sin, az_cos) = angle(look.light_azimuth_tenths).sin_cos();
-        let (el_sin, el_cos) = angle(look.light_elevation_tenths).sin_cos();
-        Self {
-            placement: Mat4::from_scale(Vec3::splat(fraction(look.scale_basis_points)))
-                * Mat4::from_rotation_z(angle(look.rotation_z_tenths))
-                * Mat4::from_rotation_y(angle(look.rotation_y_tenths))
-                * Mat4::from_rotation_x(angle(look.rotation_x_tenths)),
+        let (az_sin, az_cos) = angle(|l| l.light_azimuth_tenths).sin_cos();
+        let (el_sin, el_cos) = angle(|l| l.light_elevation_tenths).sin_cos();
+        let mut camera = Self {
+            placement: Mat4::from_scale(Vec3::splat(fraction(|l| l.scale_basis_points)))
+                * Mat4::from_rotation_z(angle(|l| l.rotation_z_tenths))
+                * Mat4::from_rotation_y(angle(|l| l.rotation_y_tenths))
+                * Mat4::from_rotation_x(angle(|l| l.rotation_x_tenths)),
             projection: [
                 focal / aspect,
                 focal,
-                2.0 * fraction(look.x_basis_points) - 1.0,
-                1.0 - 2.0 * fraction(look.y_basis_points),
+                2.0 * fraction(|l| l.x_basis_points) - 1.0,
+                1.0 - 2.0 * fraction(|l| l.y_basis_points),
             ],
-            distance: fit.hypot(1.0),
+            eye: Vec3::Z * fit.hypot(1.0),
+            rotation: Quat::IDENTITY,
+            depth: [0.01, 0.],
             key: [
                 az_sin * el_cos,
                 el_sin,
                 az_cos * el_cos,
-                fraction(look.light_basis_points),
+                fraction(|l| l.light_basis_points),
             ],
-            surround: fraction(look.surround_basis_points),
+            floor_motion: motion.and_then(|(other, t)| Some((other.floor?, t))),
+            surround: fraction(|l| l.surround_basis_points),
             hdr: match domain {
                 GradeDomain::Sdr709 => 0.0,
                 GradeDomain::Hdr2020 { gamma, .. } => gamma.recip() - 1.0,
             },
+        };
+        match model.camera {
+            None => {}
+            Some(View::File(pose)) => camera.use_file(pose, size)?,
+            Some(View::Matched(calibration)) => {
+                let view = calibration
+                    .view(size)
+                    .map_err(|reason| MediaError::Backend(reason.to_string()))?;
+                let anchor = [
+                    f64::from(value(|l| l.x_basis_points)) * f64::from(size.0) / 10_000.,
+                    f64::from(value(|l| l.y_basis_points)) * f64::from(size.1) / 10_000.,
+                ];
+                camera.use_match(&view, anchor, model.scene.floor_y());
+            }
         }
+        Ok(camera)
     }
 
-    pub(super) fn for_pick(look: ModelLook, size: (u32, u32), pixel: (u32, u32)) -> Self {
-        let mut camera = Self::new(look, size, GradeDomain::Sdr709);
+    fn use_match(
+        &mut self,
+        view: &kinewright_core::perspective::ReconstructedView,
+        anchor: [f64; 2],
+        foot: f32,
+    ) {
+        let basis = DMat3::from_cols_array_2d(&view.basis().room_to_eye_cols());
+        self.rotation = DQuat::from_mat3(&basis).as_quat();
+        self.projection = DVec4::from_array(view.projection_params())
+            .as_vec4()
+            .to_array();
+        self.eye = Vec3::ZERO;
+        // The eye sits one unit above the reference plane. Rotate and scale
+        // about the bind foot before moving it to the anchor ray's hit.
+        self.placement = match view.floor_contact_px(anchor) {
+            Ok(hit) => {
+                let [x, z] = hit.room_xz;
+                Mat4::from_translation(DVec3::new(x, -1., z).as_vec3())
+                    * self.placement
+                    * Mat4::from_translation(-Vec3::Y * foot)
+            }
+            // The ray can miss while the anchor is animated across the horizon.
+            // An empty pose contributes transparent black during an exposure.
+            Err(_) => Mat4::ZERO,
+        };
+    }
+
+    fn use_file(&mut self, pose: CameraPose, size: (u32, u32)) -> Result<(), MediaError> {
+        let aspect = f64::from(size.0) / f64::from(size.1);
+        // Keep both film axes at the same pixel scale. A narrower authored
+        // frame fills the width and crops top and bottom.
+        let focal = (pose.yfov * 0.5).tan().recip();
+        let width = focal / pose.aspect.unwrap_or(aspect).min(aspect);
+        let axes = glam::DVec2::new(width, width * aspect).as_vec2();
+        // Reversed Z maps the near plane to 1 and the far plane to 0.
+        // Keep the difference of the normalized planes in f64.
+        let slope = pose.far.map_or(0., |far| -pose.near / (far - pose.near));
+        let depth = glam::DVec2::new(pose.near * (1. - slope), slope).as_vec2();
+        if !axes.is_finite() || !depth.is_finite() || axes.min_element() <= 0. {
+            return Err(MediaError::Backend(
+                "The model camera is outside the projection range.".into(),
+            ));
+        }
+        self.projection[..2].copy_from_slice(&axes.to_array());
+        self.eye = pose.eye.as_vec3();
+        self.rotation = DQuat::from_mat3(&pose.camera_to_world.transpose()).as_quat();
+        self.depth = depth.to_array();
+        Ok(())
+    }
+
+    pub(super) fn for_pick(
+        model: &ModelFrame,
+        size: (u32, u32),
+        pixel: (u32, u32),
+    ) -> Result<Self, MediaError> {
+        let mut camera = Self::new(model, size, GradeDomain::Sdr709)?;
         let (w, h) = (f64::from(size.0), f64::from(size.1));
         let (px, py) = (f64::from(pixel.0) + 0.5, f64::from(pixel.1) + 0.5);
         let [sx, sy, tx, ty] = camera.projection.map(f64::from);
@@ -96,7 +190,12 @@ impl Camera {
             DVec4::new(sx * w, sy * h, tx * w + w - 2.0 * px, ty * h - h + 2.0 * py)
                 .as_vec4()
                 .to_array();
-        camera
+        if !camera.projection.into_iter().all(f32::is_finite) {
+            return Err(MediaError::Backend(
+                "The model camera is outside the projection range.".into(),
+            ));
+        }
+        Ok(camera)
     }
 
     pub(super) fn uniform(
@@ -139,14 +238,19 @@ impl Camera {
             return None;
         }
         let orientation = if mirrored { -1.0 } else { 1.0 };
-        let normal = (cofactors * (f64::from(orientation) / scale)).as_mat3();
+        let normal = (cofactors * (orientation / scale)).as_mat3();
         let uv = |map: Option<Texture>| map.map_or(0, |map| map.uv + 1);
         let [r, g, b] = material.emissive;
         Some(Uniform {
             world: world.to_cols_array_2d(),
-            normal: Mat4::from_mat3(normal).to_cols_array_2d(),
+            normal: [
+                normal.x_axis.extend(self.eye.x).to_array(),
+                normal.y_axis.extend(self.eye.y).to_array(),
+                normal.z_axis.extend(self.eye.z).to_array(),
+            ],
+            rotation: self.rotation.to_array(),
             projection: self.projection,
-            camera: [self.distance, self.hdr, self.surround, orientation],
+            camera: [self.depth[0], self.hdr, self.surround, self.depth[1]],
             key: self.key,
             base: material.base_color,
             emission_cutoff: [r, g, b, material.alpha_cutoff.unwrap_or(-1.0)],
@@ -164,7 +268,7 @@ impl Camera {
             ],
             flags: [
                 uv(material.occlusion_map),
-                u32::from(material.double_sided),
+                u32::from(material.double_sided) | (u32::from(mirrored) << 1),
                 pick_id,
                 0,
             ],
@@ -175,6 +279,7 @@ impl Camera {
 #[derive(Default)]
 pub(in crate::compositor) struct Pipelines {
     pub(super) floor: OnceLock<super::floor::Pipelines>,
+    pub(super) shutter: OnceLock<wgpu::RenderPipeline>,
     parts: OnceLock<PipelineParts>,
     render: OnceLock<wgpu::RenderPipeline>,
     pick: OnceLock<wgpu::RenderPipeline>,
@@ -225,7 +330,12 @@ impl PipelineParts {
             bind_group_layouts: &[Some(&uniforms), Some(&maps)],
             immediate_size: 0,
         });
-        let shader = device.create_shader_module(wgpu::include_wgsl!("../model.wgsl"));
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Model"),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(include_str!("view.wgsl"), include_str!("../model.wgsl"),).into(),
+            ),
+        });
         Self {
             uniforms,
             maps,

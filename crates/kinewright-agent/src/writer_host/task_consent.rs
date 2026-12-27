@@ -220,6 +220,7 @@ fn class_name(name: &str) -> Option<&'static str> {
         | "add_shape_clip"
         | "add_model_clip"
         | "set_model_screen"
+        | "set_model_camera"
         | "add_particle_clip"
         | "set_shape_kind"
         | "set_track_sync_lock"

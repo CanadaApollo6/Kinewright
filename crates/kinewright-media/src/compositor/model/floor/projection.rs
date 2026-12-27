@@ -13,27 +13,37 @@ pub(super) struct Plane {
     sin: f32,
     cos: f32,
     ray: Vec3,
-    sigma: f32,
+    pub(super) sigma: f32,
     opacity: f32,
-}
-
-fn fraction(points: i64) -> f32 {
-    f32::from(i16::try_from(points).expect("validated floor control")) / 10_000.0
 }
 
 impl Plane {
     pub(super) fn new(model: &ModelFrame, camera: &Camera) -> Option<Self> {
         let floor = model.floor?;
-        if floor.opacity_basis_points == 0 || camera.key[3] <= 0.0 {
+        let value = |get: fn(kinewright_core::ModelFloorLook) -> i64| {
+            let read = |f| f32::from(i16::try_from(get(f)).expect("validated floor control"));
+            let a = read(floor);
+            camera
+                .floor_motion
+                .map_or(a, |(other, t)| a + (read(other) - a) * t)
+        };
+        let opacity = value(|f| f.opacity_basis_points) / 10_000.;
+        if opacity <= 0. || camera.key[3] <= 0.0 {
             return None;
         }
         let scale = camera.placement.x_axis.truncate().length();
-        let height = scale * (model.scene.floor_y() + fraction(floor.height_basis_points));
-        let angle = f32::from(i16::try_from(floor.tilt_tenths).ok()?) / 10.0;
+        let offset = value(|f| f.height_basis_points) / 10_000.;
+        let (height, angle) = match model.camera {
+            Some(crate::model::View::Matched(_)) => (-1. + scale * offset, 0.),
+            _ => (
+                scale * (model.scene.floor_y() + offset),
+                value(|f| f.tilt_tenths) / 10.,
+            ),
+        };
         let (sin, cos) = angle.to_radians().sin_cos();
         let light = Vec3::from_slice(&camera.key);
         let incidence = cos * light.y - sin * light.z;
-        let eye_height = -height * cos - camera.distance * sin;
+        let eye_height = (camera.eye.y - height) * cos - camera.eye.z * sin;
         if incidence <= 0.001 || eye_height <= 0.0 {
             return None;
         }
@@ -42,8 +52,8 @@ impl Plane {
             sin,
             cos,
             ray: light / incidence,
-            sigma: scale * fraction(floor.softness_basis_points),
-            opacity: fraction(floor.opacity_basis_points),
+            sigma: scale * (value(|f| f.softness_basis_points) / 10_000.),
+            opacity,
         })
     }
 
@@ -104,7 +114,9 @@ impl Plane {
         let (center, pairs) = gaussian(self.sigma / pitch);
         Some(Parameters {
             projection: camera.projection,
-            plane: [self.sin, self.cos, self.height, camera.distance],
+            plane: [self.sin, self.cos, self.height, camera.depth[0]],
+            eye: camera.eye.extend(camera.depth[1]).to_array(),
+            rotation: camera.rotation.to_array(),
             light: self.ray.extend(self.opacity).to_array(),
             mask: [origin.x, origin.y, extent, center],
             region: [region.x, region.y, 0.0, 0.0],
@@ -118,6 +130,8 @@ impl Plane {
 pub(super) struct Parameters {
     projection: [f32; 4],
     plane: [f32; 4],
+    eye: [f32; 4],
+    rotation: [f32; 4],
     light: [f32; 4],
     mask: [f32; 4],
     region: [f32; 4],

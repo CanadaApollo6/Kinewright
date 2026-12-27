@@ -6752,7 +6752,7 @@ fn model_screen_and_floor_contracts_match_schema_descriptors_and_actor() {
 
     let schema = serde_json::to_value(schema_for!(Operation)).unwrap();
     let variants = schema["oneOf"].as_array().expect("a oneOf of variants");
-    assert_eq!(variants.len(), 95, "Operation schema publishes 95 variants");
+    assert_eq!(variants.len(), 96, "Operation schema publishes 96 variants");
     let set_screen = variants
         .iter()
         .find(|variant| variant["properties"].get("SetModelScreen").is_some())
@@ -6770,7 +6770,7 @@ fn model_screen_and_floor_contracts_match_schema_descriptors_and_actor() {
         "SetModelScreen.screen keeps its explicit null branch"
     );
 
-    assert_eq!(EFFECT_DESCRIPTORS.len(), 34);
+    assert_eq!(EFFECT_DESCRIPTORS.len(), 35);
     assert!(!is_audio_effect(MODEL_FLOOR_EFFECT));
     let floor_descriptor =
         effect_descriptor(MODEL_FLOOR_EFFECT).expect("model_floor must be registered");
@@ -6828,6 +6828,7 @@ fn model_screen_and_floor_contracts_match_schema_descriptors_and_actor() {
         animation: None,
         ignored_extensions: Vec::new(),
         parts: Some(vec![part.to_owned()]),
+        cameras: None,
     };
     let core = super::spawn_actor(empty_timeline(Rational::new(30, 1).unwrap())).unwrap();
     let Event::DocumentChanged { doc, revision, .. } = core
@@ -7054,6 +7055,483 @@ fn model_screen_and_floor_contracts_match_schema_descriptors_and_actor() {
     assert_eq!(
         set_main.incident_subject(),
         IncidentSubject::Clip(main_model)
+    );
+}
+
+fn assert_model_camera_schema_and_shutter_descriptor() {
+    use kinewright_core::{
+        IncidentFamily, IncidentSubject, MODEL_SHUTTER_EFFECT, MatchedCamera, ModelCamera,
+        ModelShutterLook, is_audio_effect,
+    };
+
+    let schema = serde_json::to_value(schema_for!(Operation)).unwrap();
+    let variants = schema["oneOf"].as_array().expect("a oneOf of variants");
+    assert_eq!(variants.len(), 96, "Operation schema publishes 96 variants");
+    let set_camera = variants
+        .iter()
+        .find(|variant| variant["properties"].get("SetModelCamera").is_some())
+        .expect("SetModelCamera is a variant")["properties"]["SetModelCamera"]
+        .clone();
+    let required = set_camera["required"]
+        .as_array()
+        .expect("SetModelCamera publishes required fields");
+    assert!(required.iter().any(|field| field == "clip"));
+    assert!(required.iter().any(|field| field == "camera"));
+    assert!(
+        set_camera["properties"]["camera"]
+            .to_string()
+            .contains("null"),
+        "SetModelCamera.camera keeps its explicit null branch"
+    );
+    assert!(
+        serde_json::from_value::<Operation>(serde_json::json!({"SetModelCamera": {"clip": 1}}))
+            .is_err()
+    );
+
+    assert_eq!(EFFECT_DESCRIPTORS.len(), 35);
+    assert!(!is_audio_effect(MODEL_SHUTTER_EFFECT));
+    let shutter_descriptor =
+        effect_descriptor(MODEL_SHUTTER_EFFECT).expect("model_shutter must be registered");
+    assert_eq!(shutter_descriptor.parameters.len(), 1);
+    let row = &shutter_descriptor.parameters[0];
+    assert_eq!(
+        (row.name, row.min, row.max, row.neutral, row.uniform),
+        ("shutter_degrees", 0, 360, 0, EffectUniform::Model)
+    );
+    let defaults = ModelShutterLook::default().parameters();
+    assert_eq!(defaults.len(), 1);
+    assert_eq!(
+        defaults.get("shutter_degrees"),
+        Some(&ParamValue::Integer(0))
+    );
+
+    let key = "Dolly#123456789abcdef0123456789abcdef0";
+    assert_eq!(
+        OpError::ModelCameraMissing {
+            clip: ClipId(1),
+            key: key.to_owned(),
+        }
+        .incident_family(),
+        IncidentFamily::Missing
+    );
+    let matched = MatchedCamera {
+        lens_um: 35_000,
+        tilt_mdeg: -8_500,
+        yaw_mdeg: -2_250,
+        roll_mdeg: 150,
+        center_x_ppm: 500_000,
+        center_y_ppm: 500_000,
+    };
+    for candidate in [
+        Some(ModelCamera::Matched(matched)),
+        Some(ModelCamera::File {
+            key: key.to_owned(),
+        }),
+        None,
+    ] {
+        let op = Operation::SetModelCamera {
+            clip: ClipId(1),
+            camera: candidate,
+        };
+        assert_eq!(op.incident_subject(), IncidentSubject::Clip(ClipId(1)));
+        let encoded = serde_json::to_string(&JournalCommand::Do(op.clone())).unwrap();
+        let parsed: JournalCommand = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(parsed, JournalCommand::Do(op));
+    }
+}
+
+fn setup_camera_contract_actor(
+    part: &str,
+    camera_key: &str,
+) -> (
+    Core,
+    kinewright_core::TimelineRevision,
+    ClipId,
+    ClipId,
+    ClipId,
+    ClipId,
+) {
+    use kinewright_core::{CompositeId, ModelAsset, ModelAssetId, SolidColor};
+
+    let asset = ModelAsset {
+        id: ModelAssetId(1),
+        sha256: "b".repeat(64),
+        title: "CameraRig".to_owned(),
+        byte_len: 152,
+        source_path: "rig.glb".to_owned(),
+        triangles: 2,
+        animation: Some("Move".to_owned()),
+        ignored_extensions: Vec::new(),
+        parts: Some(vec![part.to_owned()]),
+        cameras: Some(vec![camera_key.to_owned()]),
+    };
+    let core = super::spawn_actor(empty_timeline(Rational::new(24, 1).unwrap())).unwrap();
+    let Event::DocumentChanged { doc, revision, .. } = core
+        .request(Command::DoBatch(vec![
+            Operation::AddModelAsset { asset },
+            Operation::AddComposite {
+                composite: CompositeId(1),
+                name: "Screen".to_owned(),
+            },
+            Operation::AddComposite {
+                composite: CompositeId(2),
+                name: "Stage".to_owned(),
+            },
+            Operation::AddTrack {
+                track: Track {
+                    id: TrackId(2),
+                    kind: TrackKind::Video,
+                    name: None,
+                    sync_lock: true,
+                    clips: Vec::new(),
+                },
+            }
+            .inside(CompositeId(2)),
+            Operation::AddModelClip {
+                model_asset: ModelAssetId(1),
+                track: TrackId(1),
+                timeline_start: TimeCode(0),
+                duration: TimeCode(40),
+                effects: Vec::new(),
+            },
+            Operation::AddModelClip {
+                model_asset: ModelAssetId(1),
+                track: TrackId(1),
+                timeline_start: TimeCode(50),
+                duration: TimeCode(40),
+                effects: Vec::new(),
+            },
+            Operation::AddSolidClip {
+                track: TrackId(1),
+                timeline_start: TimeCode(100),
+                duration: TimeCode(20),
+                color: SolidColor { r: 8, g: 16, b: 24 },
+            },
+            Operation::AddModelClip {
+                model_asset: ModelAssetId(1),
+                track: TrackId(2),
+                timeline_start: TimeCode(0),
+                duration: TimeCode(40),
+                effects: Vec::new(),
+            }
+            .inside(CompositeId(2)),
+        ]))
+        .unwrap()
+    else {
+        panic!("camera setup batch must succeed");
+    };
+    let main_model = doc.tracks[0].clips[0].id;
+    let second_model = doc.tracks[0].clips[1].id;
+    let solid_clip = doc.tracks[0].clips[2].id;
+    let nested_model = doc.composite(CompositeId(2)).unwrap().tracks[0].clips[0].id;
+    (
+        core,
+        revision,
+        main_model,
+        second_model,
+        solid_clip,
+        nested_model,
+    )
+}
+
+fn assert_camera_refusals_keep_snapshot(
+    core: &Core,
+    revision: kinewright_core::TimelineRevision,
+    before: &Document,
+    main_model: ClipId,
+    solid_clip: ClipId,
+    matched: &kinewright_core::ModelCamera,
+) {
+    use kinewright_core::{MatchedCamera, ModelCamera};
+
+    let missing_cam = Operation::SetModelCamera {
+        clip: main_model,
+        camera: Some(ModelCamera::File {
+            key: "Ghost#123456789abcdef0123456789abcdef0".to_owned(),
+        }),
+    };
+    assert!(matches!(
+        core.request(Command::Do(missing_cam)).unwrap(),
+        Event::OpRejected {
+            error: OpError::ModelCameraMissing { clip, .. },
+            ..
+        } if clip == main_model
+    ));
+    let bad_bounds = Operation::SetModelCamera {
+        clip: main_model,
+        camera: Some(ModelCamera::Matched(MatchedCamera {
+            lens_um: 9_999,
+            tilt_mdeg: 0,
+            yaw_mdeg: 0,
+            roll_mdeg: 0,
+            center_x_ppm: 500_000,
+            center_y_ppm: 500_000,
+        })),
+    };
+    assert!(matches!(
+        core.request(Command::Do(bad_bounds)).unwrap(),
+        Event::OpRejected {
+            error: OpError::InvalidModel { clip, .. },
+            ..
+        } if clip == main_model
+    ));
+    assert!(matches!(
+        core.request(Command::Do(Operation::SetModelCamera {
+            clip: solid_clip,
+            camera: Some(matched.clone()),
+        }))
+        .unwrap(),
+        Event::OpRejected {
+            error: OpError::InvalidModel { clip, .. },
+            ..
+        } if clip == solid_clip
+    ));
+    let Event::QueryResult(QueryResult::Snapshot {
+        revision: unchanged_rev,
+        document: unchanged_doc,
+    }) = core.request(Command::Query(Query::Snapshot)).unwrap()
+    else {
+        panic!("snapshot query");
+    };
+    assert_eq!(unchanged_rev, revision);
+    assert_eq!(unchanged_doc.as_ref(), before);
+}
+
+fn apply_shutter_and_screen_batch(
+    core: &Core,
+    clips: [ClipId; 3],
+    file_cam: &kinewright_core::ModelCamera,
+    matched: &kinewright_core::ModelCamera,
+    screen: &kinewright_core::ModelScreen,
+) -> Vec<Operation> {
+    use kinewright_core::{MODEL_SHUTTER_EFFECT, ModelShutterLook};
+
+    let [main_model, second_model, solid_clip] = clips;
+    let shutter_and_screen = vec![
+        Operation::SetModelScreen {
+            clip: main_model,
+            screen: Some(screen.clone()),
+        },
+        Operation::InsertEffect {
+            clip: main_model,
+            index: 1,
+            effect: Effect {
+                id: EffectId(2),
+                name: MODEL_SHUTTER_EFFECT.to_owned(),
+                parameters: ModelShutterLook {
+                    shutter_degrees: 180,
+                }
+                .parameters(),
+                keyframes: BTreeMap::new(),
+                enabled: true,
+                enabled_curve: None,
+            },
+        },
+        Operation::UpsertEffectKeyframe {
+            clip: main_model,
+            effect: EffectId(2),
+            name: "shutter_degrees".to_owned(),
+            key: Keyframe {
+                at: TimeCode(12),
+                value: 270,
+                interpolation: KeyframeInterpolation::Linear,
+                tangent_in: 0,
+                tangent_out: 0,
+            },
+        },
+        Operation::SetModelCamera {
+            clip: second_model,
+            camera: Some(matched.clone()),
+        },
+        Operation::CopyClipAttributes {
+            from_clip: main_model,
+            to_clip: second_model,
+            names: Some(vec![MODEL_SHUTTER_EFFECT.to_owned()]),
+            include_keyframes: true,
+        },
+    ];
+    let Event::DocumentChanged { doc, .. } = core
+        .request(Command::DoBatch(shutter_and_screen.clone()))
+        .unwrap()
+    else {
+        panic!("shutter and screen batch must succeed");
+    };
+    let main = doc.clip(main_model).unwrap();
+    assert_eq!(main.content.model_camera(), Some(file_cam));
+    assert_eq!(main.content.model_screen(), Some(screen));
+    assert_eq!(
+        ModelShutterLook::of(&main.effects),
+        Some(ModelShutterLook {
+            shutter_degrees: 180
+        })
+    );
+    let second = doc.clip(second_model).unwrap();
+    assert_eq!(second.content.model_camera(), Some(matched));
+    assert_eq!(
+        ModelShutterLook::of(&second.effects),
+        Some(ModelShutterLook {
+            shutter_degrees: 180
+        })
+    );
+    assert!(matches!(
+        core.request(Command::Do(Operation::CopyClipAttributes {
+            from_clip: main_model,
+            to_clip: solid_clip,
+            names: Some(vec![MODEL_SHUTTER_EFFECT.to_owned()]),
+            include_keyframes: true,
+        }))
+        .unwrap(),
+        Event::OpRejected {
+            error: OpError::InvalidModel { .. },
+            ..
+        }
+    ));
+    shutter_and_screen
+}
+
+fn assert_camera_undo_redo_replay(
+    core: &Core,
+    main_model: ClipId,
+    scoped_set: &Operation,
+    shutter_and_screen: &[Operation],
+    expected: (
+        &kinewright_core::ModelCamera,
+        &kinewright_core::ModelCamera,
+        &kinewright_core::ModelScreen,
+    ),
+) {
+    use kinewright_core::CompositeId;
+
+    let (file_cam, matched, screen) = expected;
+    let Event::DocumentChanged { replayed, .. } = core.request(Command::Undo).unwrap() else {
+        panic!("undo shutter batch");
+    };
+    assert_eq!(replayed.as_deref(), Some(shutter_and_screen));
+    let Event::DocumentChanged { replayed, .. } = core.request(Command::Undo).unwrap() else {
+        panic!("undo scoped camera");
+    };
+    assert_eq!(replayed.as_deref(), Some(std::slice::from_ref(scoped_set)));
+    let Event::DocumentChanged { doc, replayed, .. } = core.request(Command::Redo).unwrap() else {
+        panic!("redo scoped camera");
+    };
+    assert_eq!(replayed.as_deref(), Some(std::slice::from_ref(scoped_set)));
+    assert_eq!(
+        doc.composite(CompositeId(2)).unwrap().tracks[0].clips[0]
+            .content
+            .model_camera(),
+        Some(matched)
+    );
+    let Event::DocumentChanged { doc, replayed, .. } = core.request(Command::Redo).unwrap() else {
+        panic!("redo shutter batch");
+    };
+    assert_eq!(replayed.as_deref(), Some(shutter_and_screen));
+    assert_eq!(
+        doc.clip(main_model).unwrap().content.model_camera(),
+        Some(file_cam)
+    );
+    assert_eq!(
+        doc.clip(main_model).unwrap().content.model_screen(),
+        Some(screen)
+    );
+}
+
+#[test]
+fn model_camera_and_shutter_contracts_match_schema_descriptors_and_actor() {
+    use kinewright_core::{
+        CompositeId, MatchedCamera, ModelAssetId, ModelCamera, ModelClip, ModelScreen,
+        TimelineRevision,
+    };
+
+    assert_model_camera_schema_and_shutter_descriptor();
+    let part = "Display#abcdabcdabcdabcdabcdabcdabcdabcd";
+    let key = "Dolly#123456789abcdef0123456789abcdef0";
+    let (core, revision, main_model, second_model, solid_clip, nested_model) =
+        setup_camera_contract_actor(part, key);
+
+    let file_cam = ModelCamera::File {
+        key: key.to_owned(),
+    };
+    let matched = ModelCamera::Matched(MatchedCamera {
+        lens_um: 45_500,
+        tilt_mdeg: -12_000,
+        yaw_mdeg: -3_500,
+        roll_mdeg: 250,
+        center_x_ppm: -100_000,
+        center_y_ppm: 500_000,
+    });
+    let screen = ModelScreen {
+        part: part.to_owned(),
+        shot: CompositeId(1),
+    };
+
+    let set_main = Operation::SetModelCamera {
+        clip: main_model,
+        camera: Some(file_cam.clone()),
+    };
+    assert!(matches!(
+        core.request(Command::DoIfRevision {
+            expected: TimelineRevision(revision.0 + 1),
+            operation: set_main.clone(),
+            token: None,
+        })
+        .unwrap(),
+        Event::RevisionConflict { .. }
+    ));
+    let Event::DocumentChanged { doc, revision, .. } = core
+        .request(Command::DoIfRevision {
+            expected: revision,
+            operation: set_main,
+            token: None,
+        })
+        .unwrap()
+    else {
+        panic!("current revision SetModelCamera must succeed");
+    };
+    assert_eq!(
+        doc.clip(main_model).unwrap().content,
+        ClipContent::Model(ModelClip::Camera {
+            asset: ModelAssetId(1),
+            camera: Box::new(file_cam.clone()),
+            screen: None,
+        })
+    );
+
+    let scoped_set = Operation::SetModelCamera {
+        clip: nested_model,
+        camera: Some(matched.clone()),
+    }
+    .inside(CompositeId(2));
+    let Event::DocumentChanged { doc, revision, .. } = core
+        .request(Command::DoIfRevision {
+            expected: revision,
+            operation: scoped_set.clone(),
+            token: None,
+        })
+        .unwrap()
+    else {
+        panic!("scoped SetModelCamera inside composite must succeed");
+    };
+    assert_eq!(
+        doc.composite(CompositeId(2)).unwrap().tracks[0].clips[0]
+            .content
+            .model_camera(),
+        Some(&matched)
+    );
+
+    assert_camera_refusals_keep_snapshot(&core, revision, &doc, main_model, solid_clip, &matched);
+    let shutter_and_screen = apply_shutter_and_screen_batch(
+        &core,
+        [main_model, second_model, solid_clip],
+        &file_cam,
+        &matched,
+        &screen,
+    );
+    assert_camera_undo_redo_replay(
+        &core,
+        main_model,
+        &scoped_set,
+        &shutter_and_screen,
+        (&file_cam, &matched, &screen),
     );
 }
 

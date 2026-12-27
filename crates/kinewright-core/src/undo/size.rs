@@ -254,6 +254,7 @@ pub(super) fn reservation(
         O::SetMotionTrack { .. }
         | O::UpdateModelAsset { .. }
         | O::SetModelScreen { .. }
+        | O::SetModelCamera { .. }
         | O::SetColorContext { .. }
         | O::SetEffectParam { .. }
         | O::SetEffectKeyframes { .. }

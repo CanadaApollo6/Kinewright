@@ -2553,6 +2553,18 @@ pub trait Analysis: Send + Sync {
         Err(MediaError::MediaAdmissionRequired)
     }
 
+    /// List eligible perspective cameras in the verified project copy.
+    ///
+    /// # Errors
+    /// Refuses a missing grant or an unavailable or invalid stored model.
+    fn model_cameras(
+        &self,
+        _project_path: &std::path::Path,
+        _asset: &crate::ModelAsset,
+    ) -> Result<Vec<String>, MediaError> {
+        Err(MediaError::MediaAdmissionRequired)
+    }
+
     /// Give previews the store of the saved project these models belong to.
     fn publish_model_store(&self, _document: &Document, _project_path: &std::path::Path) {}
 
@@ -3877,6 +3889,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             analysis.model_parts(path, &asset),
+            Err(MediaError::MediaAdmissionRequired)
+        );
+        assert_eq!(
+            analysis.model_cameras(path, &asset),
             Err(MediaError::MediaAdmissionRequired)
         );
     }

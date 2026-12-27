@@ -51,6 +51,7 @@ fn asset(digest: &str) -> ModelAsset {
         animation: Some("Spin".into()),
         ignored_extensions: vec!["EXAMPLE_material".into()],
         parts: None,
+        cameras: None,
     }
 }
 
@@ -998,3 +999,6 @@ fn all_floor_controls_use_model_uniforms_and_accept_sdr_and_hdr_keys() {
         }
     }
 }
+
+#[path = "bl1_core/shutter.rs"]
+mod shutter;

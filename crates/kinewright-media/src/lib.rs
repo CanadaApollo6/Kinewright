@@ -26,7 +26,7 @@ mod lut;
 mod lut_store;
 pub(crate) mod model;
 #[cfg(any(test, feature = "test-util"))]
-pub use model::fixture::{model_fixture, model_screen_fixture};
+pub use model::fixture::{model_camera_fixture, model_fixture, model_screen_fixture};
 pub use model::{ModelFrame, ModelStore};
 mod managed_output;
 pub mod nemo;
@@ -333,6 +333,8 @@ pub use timeline::{
     TimelineVisualLayer, TransitionCoverage, TransitionRenderParams, enabled_clip_runs,
     timeline_audio_segments, timeline_source_at, video_layers_at, visual_layers_at,
 };
+mod camera_match;
+pub use camera_match::{match_model_camera, model_camera_grid};
 mod carrier;
 pub use carrier::Carrier;
 mod data_dir;

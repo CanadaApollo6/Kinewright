@@ -3,14 +3,14 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
 use eframe::egui;
 use kinewright_core::{
-    Command, CompositeId, IncidentSubject, LabelIncident, LegacyMediaGrant, MAIN_TIMELINE,
-    MediaError, ModelAsset, ModelAssetId, Operation, TimeCode, TimelineRevision,
+    Command, CompositeId, Document, IncidentSubject, LabelIncident, LegacyMediaGrant,
+    MAIN_TIMELINE, MediaError, ModelAsset, ModelAssetId, Operation, TimeCode, TimelineRevision,
 };
 use kinewright_media::ModelStore;
 
@@ -18,26 +18,75 @@ use crate::{
     app::KinewrightApp,
     mixer_ui::record_strip_rect,
     project::ProjectSession,
+    selection::Selection,
     theme::{self, color, radius, space, type_size},
 };
 
+mod camera;
+mod guides;
 mod screen;
 
-pub(super) fn missing_part(error: &kinewright_core::OpError) -> Option<String> {
-    let kinewright_core::OpError::ModelPartMissing { clip, part } = error else {
-        return None;
+pub(super) fn missing_assignment(error: &kinewright_core::OpError) -> Option<String> {
+    use kinewright_core::OpError;
+    let (what, clip, key) = match error {
+        OpError::ModelPartMissing { clip, part } => ("part", clip, part),
+        OpError::ModelCameraMissing { clip, key } => ("camera", clip, key),
+        _ => return None,
     };
-    let name = part_name(part);
-    Some(format!("Missing model part “{name}” on clip {clip}."))
+    let name = key_label(key);
+    Some(format!("Missing model {what} “{name}” on clip {clip}."))
 }
 
-fn part_name(part: &str) -> &str {
-    part.split_once(['#', '@']).map_or(part, |(name, _)| name)
+fn key_label(key: &str) -> &str {
+    key.split_once(['#', '@']).map_or(key, |(name, _)| name)
+}
+
+struct ModelView {
+    session: u64,
+    grant: LegacyMediaGrant,
+    revision: TimelineRevision,
+    view: Arc<Document>,
+    selection: Selection,
+    at: TimeCode,
+    project: PathBuf,
+}
+
+impl ModelView {
+    fn capture(session: &ProjectSession) -> Option<Self> {
+        let (_, grant) = session.model_access().ok()?;
+        Some(Self {
+            session: session.id,
+            grant,
+            revision: session.revision,
+            view: Arc::clone(session.view()),
+            selection: session.selection(),
+            at: session.position,
+            project: session.project_io_path()?,
+        })
+    }
+
+    fn current(&self, session: &ProjectSession) -> bool {
+        // The immutable open view also fixes the timeline, resolution and model digest.
+        self.session == session.id
+            && self.revision == session.revision
+            && Arc::ptr_eq(&self.view, session.view())
+            && self.selection == session.selection()
+            && self.at == session.position
+            && session.project_io_path().as_ref() == Some(&self.project)
+            && !session.history_pending()
+            && self.grant.check().is_ok()
+            && session
+                .model_access()
+                .is_ok_and(|(_, grant)| grant == self.grant)
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct ModelWorkflow {
     pick: Option<screen::Pick>,
+    cameras: Option<camera::Catalog>,
+    matching: Option<guides::Match>,
+    discovering: Option<camera::Worker>,
     picking: Option<screen::Worker>,
     queue: VecDeque<Import>,
     importing: Option<mpsc::Receiver<Result<ModelAsset, MediaError>>>,
@@ -110,7 +159,13 @@ impl Import {
 }
 
 impl ModelWorkflow {
-    pub(super) fn cancel_pick(&mut self) {
+    pub(super) fn clear_view(&mut self) {
+        self.cancel_pick();
+        self.cameras = None;
+        self.matching = None;
+    }
+
+    pub(crate) fn cancel_pick(&mut self) {
         self.pick = None;
     }
 
@@ -573,6 +628,10 @@ impl KinewrightApp {
     }
 }
 
+#[cfg(test)]
+mod camera_tests;
+#[cfg(test)]
+mod guide_tests;
 #[cfg(test)]
 mod screen_tests;
 #[cfg(test)]

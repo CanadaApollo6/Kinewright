@@ -538,7 +538,7 @@ fn an_enormous_shared_name_is_not_copied_for_each_draw() {
 }
 
 /// The outcome, and how often the load asked whether to stop.
-fn polled(bytes: &[u8], limit: usize) -> (Result<Scene, MediaError>, usize) {
+pub(super) fn polled(bytes: &[u8], limit: usize) -> (Result<Scene, MediaError>, usize) {
     let polls = std::cell::Cell::new(0);
     let result = decode(bytes, &|| {
         polls.set(polls.get() + 1);

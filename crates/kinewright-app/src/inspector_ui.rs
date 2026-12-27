@@ -1655,6 +1655,9 @@ impl KinewrightApp {
             _ => "Adjustment",
         };
         ui.label(egui::RichText::new(kind).font(theme::semibold(type_size::BODY)));
+        if clip.content.model_asset().is_some() && self.camera_match_controls(ui, clip) {
+            return;
+        }
         let duration = document.clip_duration(clip).unwrap_or(TimeCode::ZERO);
         data_row(ui, "Duration", &frame_readout(duration, document.fps));
         let mut pending = InspectorEdits::default();
@@ -1676,6 +1679,7 @@ impl KinewrightApp {
                 particle_section(ui, clip, playhead_local, duration, &mut pending);
             }
             ClipContent::Model(_) => {
+                self.model_camera_controls(ui, clip);
                 self.model_screen_controls(ui, clip);
                 model_section(ui, clip, playhead_local, duration, &mut pending);
             }
@@ -5617,18 +5621,22 @@ fn motion_enabled_row(
         // parked flag — clicking writes the opposite of what is shown.
         let mut enabled =
             enabled_toggle_displayed(effect.enabled, effect.enabled_curve.as_ref(), at);
-        let floor = effect.name == kinewright_core::MODEL_FLOOR_EFFECT;
-        if !floor {
+        let model_control = match effect.name.as_str() {
+            kinewright_core::MODEL_FLOOR_EFFECT => Some(kinewright_core::MODEL_FLOOR_EFFECT),
+            kinewright_core::MODEL_SHUTTER_EFFECT => Some(kinewright_core::MODEL_SHUTTER_EFFECT),
+            _ => None,
+        };
+        if model_control.is_none() {
             ui.monospace(egui::RichText::new("enabled").size(type_size::CAPTION));
         }
         // N5 K4: a keyed toggle auto-keys, so it disables outside the clip;
         // a static toggle is not keying and stays live.
         let keyable = frame_in_clip(at, clip_duration) || effect.enabled_curve.is_none();
-        let label = if floor { "Floor" } else { "" };
+        let label = model_control.map_or("", effect_display_name);
         let toggle = ui.add_enabled(keyable, egui::Checkbox::new(&mut enabled, label));
         crate::mixer_ui::record_strip_rect("motion_toggle", toggle.rect);
-        if floor {
-            crate::mixer_ui::record_strip_rect("model_floor", toggle.rect);
+        if let Some(kind) = model_control {
+            crate::mixer_ui::record_strip_rect(kind, toggle.rect);
             let remove = ui.small_button("Remove");
             crate::mixer_ui::record_strip_rect("motion_remove", remove.rect);
             if remove.clicked() {
@@ -6254,6 +6262,7 @@ pub(crate) fn effect_display_name(name: &str) -> &str {
         "chroma_key" => "Chroma key",
         kinewright_core::MODEL_EFFECT => "Model",
         kinewright_core::MODEL_FLOOR_EFFECT => "Floor",
+        kinewright_core::MODEL_SHUTTER_EFFECT => "Shutter",
         "gaussian_blur" => "Gaussian blur",
         "glow" => "Glow",
         "drop_shadow" => "Drop shadow",

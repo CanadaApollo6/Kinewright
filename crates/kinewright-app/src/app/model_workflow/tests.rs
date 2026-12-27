@@ -633,3 +633,82 @@ fn model_screen_update_names_a_missing_part_and_preserves_a_compatible_screen() 
     bench.settle();
     assert_eq!(bench.document(), before);
 }
+
+#[test]
+fn model_camera_update_keeps_shutter_and_screen_and_names_a_missing_camera() {
+    let dir = TempDirectory::new("camera-update");
+    let mut doc = project();
+    let shot = CompositeId(1);
+    Operation::MakeComposite {
+        composite: shot,
+        name: "Demo".into(),
+        clips: vec![PLATE],
+    }
+    .apply(&mut doc)
+    .unwrap();
+    let mut bench = saved(&dir, doc);
+    let path = dir.path("Triangle.glb");
+    let glb = kinewright_media::model_camera_fixture();
+    std::fs::write(&path, &glb).unwrap();
+    import(&mut bench, &path);
+    let (from, to) = endpoints(&mut bench);
+    bench.drag(from, to, editor);
+    bench.settle();
+    let clip = bench.app.focused().selected_clip.unwrap();
+    let part = bench.document().model_assets[0].parts.as_ref().unwrap()[0].clone();
+    bench.app.send_operation(Operation::SetModelScreen {
+        clip,
+        screen: Some(kinewright_core::ModelScreen { part, shot }),
+    });
+    bench.settle();
+    bench.screen.y = 2400.;
+    bench.press("model_shutter", KinewrightApp::inspector);
+    bench.settle();
+    crate::inspector_ui::model_tests::enter(&mut bench, "shutter_degrees", "180");
+    crate::inspector_ui::model_tests::key(&mut bench, "shutter_degrees");
+    super::camera_tests::choose_dolly(&mut bench);
+    let shown = bench.document();
+    assert!(shown.clip(clip).unwrap().content.model_camera().is_some());
+    let mut renamed = glb.clone();
+    let name = renamed
+        .windows(5)
+        .position(|chunk| chunk == b"Dolly")
+        .unwrap();
+    // The node, not just the optional camera title, identifies the camera.
+    for chunk in [
+        name,
+        glb.windows(5).rposition(|chunk| chunk == b"Dolly").unwrap(),
+    ] {
+        renamed[chunk..chunk + 5].copy_from_slice(b"Crane");
+    }
+    std::fs::write(&path, renamed).unwrap();
+    until(&mut bench, |b| b.shows("Newer file found"));
+    bench.press("Update", KinewrightApp::media_bin);
+    until(&mut bench, |b| {
+        b.app
+            .focused()
+            .incidents
+            .read()
+            .unwrap()
+            .all()
+            .any(|incident| {
+                incident.observed == format!("Missing model camera “Dolly” on clip {clip}.")
+            })
+    });
+    assert_eq!(bench.document(), shown);
+
+    let mut replacement = glb;
+    let z = replacement.len() - 4;
+    replacement[z..].copy_from_slice(&5_f32.to_le_bytes());
+    std::fs::write(&path, replacement).unwrap();
+    bench.app.focused_mut().models.refresh();
+    until(&mut bench, |b| b.shows("Newer file found"));
+    bench.press("Update", KinewrightApp::media_bin);
+    until(&mut bench, |b| {
+        b.document().model_assets[0].sha256 != shown.model_assets[0].sha256
+    });
+    assert_eq!(bench.document().clip(clip), shown.clip(clip));
+    bench.app.undo();
+    bench.settle();
+    assert_eq!(bench.document(), shown);
+}

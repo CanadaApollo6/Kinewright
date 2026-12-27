@@ -1,14 +1,15 @@
 struct Draw {
     world: mat4x4f,
-    normal: mat4x4f,
+    normal: mat3x4f, // normal matrix with the eye in its fourth row
+    rotation: vec4f,
     projection: vec4f,
-    camera: vec4f, // distance, inverse HLG exponent, surround, orientation
+    camera: vec4f, // depth intercept, inverse HLG exponent, surround, depth slope
     key: vec4f,
     base: vec4f,
     emission_cutoff: vec4f,
     surface: vec4f, // metallic, roughness, normal scale, occlusion strength
     maps: vec4u, // zero when absent, otherwise UV index + 1
-    flags: vec4u, // occlusion map, double sided, pick id, screen UV + 1
+    flags: vec4u, // occlusion map, double sided | mirrored << 1, pick id, screen UV + 1
 }
 
 @group(0) @binding(0) var<uniform> draw: Draw;
@@ -42,16 +43,21 @@ struct Surface {
     @location(5) center_uv: vec4f,
 }
 
+fn eye_position() -> vec3f {
+    return vec3f(draw.normal[0].w, draw.normal[1].w, draw.normal[2].w);
+}
+
+fn mirrored() -> bool {
+    return (draw.flags.y & 2u) != 0u;
+}
+
 @vertex
 fn vertex_main(v: Vertex) -> Surface {
     let point = (draw.world * vec4f(v.position, 1.0)).xyz;
-    let distance = draw.camera.x - point.z;
-    let xy = point.xy * draw.projection.xy + distance * draw.projection.zw;
-    // Reversed depth, infinite far plane. Placement is a shift of the film plane.
-    let clip = vec4f(xy, 0.01, distance);
-    let normal = (draw.normal * vec4f(v.normal, 0.0)).xyz;
+    let clip = project_point(point, eye_position(), draw.rotation, draw.projection, draw.camera.xw);
+    let normal = (draw.normal * v.normal).xyz;
     let tangent = (draw.world * vec4f(v.tangent.xyz, 0.0)).xyz;
-    return Surface(clip, point, normal, vec4f(tangent, v.tangent.w * draw.camera.w),
+    return Surface(clip, point, normal, vec4f(tangent, select(v.tangent.w, -v.tangent.w, mirrored())),
                    vec4f(v.uv0, v.uv1), v.color, vec4f(v.uv0, v.uv1));
 }
 
@@ -160,8 +166,8 @@ fn sample_base(v: Surface) -> vec4f {
 @fragment
 fn fragment_main(v: Surface, @builtin(front_facing) ccw: bool) -> @location(0) vec4f {
     let normal = mapped_normal(v);
-    let front = ccw == (draw.camera.w > 0.0);
-    if !front && draw.flags.y == 0u {
+    let front = ccw != mirrored();
+    if !front && (draw.flags.y & 1u) == 0u {
         discard;
     }
     let base = sample_base(v);
@@ -181,7 +187,7 @@ fn fragment_main(v: Surface, @builtin(front_facing) ccw: bool) -> @location(0) v
         let texel = textureSampleLevel(occlusion_map, occlusion_sampler, uv(v.uv, draw.flags.x), 0.0);
         ao = mix(1.0, texel.r, draw.surface.w);
     }
-    let eye = unit(vec3f(0.0, 0.0, draw.camera.x) - v.position);
+    let eye = unit(eye_position() - v.position);
     let light = shade(select(-normal, normal, front), eye, base.rgb, mr.x, mr.y, ao);
     return vec4f(min(working(light + emission), vec3f(65504.0)), 1.0);
 }
@@ -191,8 +197,8 @@ fn fragment_main(v: Surface, @builtin(front_facing) ccw: bool) -> @location(0) v
 
 @fragment
 fn screen_main(v: Surface, @builtin(front_facing) ccw: bool) -> @location(0) vec4f {
-    let front = ccw == (draw.camera.w > 0.0);
-    if !front && draw.flags.y == 0u {
+    let front = ccw != mirrored();
+    if !front && (draw.flags.y & 1u) == 0u {
         discard;
     }
     if sample_base(v).a < draw.emission_cutoff.a {
@@ -209,8 +215,8 @@ fn screen_main(v: Surface, @builtin(front_facing) ccw: bool) -> @location(0) vec
 
 @fragment
 fn pick_fragment_main(v: Surface, @builtin(front_facing) ccw: bool) -> @location(0) u32 {
-    let front = ccw == (draw.camera.w > 0.0);
-    if !front && draw.flags.y == 0u {
+    let front = ccw != mirrored();
+    if !front && (draw.flags.y & 1u) == 0u {
         discard;
     }
     if sample_base(v).a < draw.emission_cutoff.a {

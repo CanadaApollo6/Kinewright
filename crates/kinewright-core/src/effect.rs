@@ -2399,6 +2399,10 @@ pub const EFFECT_DESCRIPTORS: &[EffectDescriptor] = &[
         name: crate::MODEL_FLOOR_EFFECT,
         parameters: crate::model_look::MODEL_FLOOR_PARAMETERS,
     },
+    EffectDescriptor {
+        name: crate::MODEL_SHUTTER_EFFECT,
+        parameters: crate::model_look::MODEL_SHUTTER_PARAMETERS,
+    },
 ];
 
 /// The managed colour node kinds, in CC4 §3.2 stage order.

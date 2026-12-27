@@ -1,10 +1,35 @@
-use super::{check_cancel, invalid, storage, valid_name};
-use glam::{DMat4, DQuat, DVec4, Mat4, Quat, Vec3, Vec4};
+use super::{camera::Uniform, check_cancel, invalid, storage, valid_name};
+use glam::{DMat3, DMat4, DQuat, DVec3, DVec4, Mat4, Quat, Vec3, Vec4};
 use gltf::{
     accessor::{DataType, Dimensions},
     animation::{Channel, Interpolation, Property, util::ReadOutputs},
 };
 use kinewright_core::MediaError;
+
+/// The moment to pose. Stepped channels hold their value at the center of an
+/// exposure, and the others move with each sample.
+#[derive(Clone, Copy)]
+pub(super) struct Clock {
+    seconds: f64,
+    center: f64,
+}
+
+impl Clock {
+    pub fn new(seconds: f64, center: f64) -> Result<Self, MediaError> {
+        if !seconds.is_finite() || !center.is_finite() {
+            return Err(invalid("Invalid model animation time."));
+        }
+        Ok(Self { seconds, center })
+    }
+
+    fn of(self, interpolation: Interpolation) -> f64 {
+        if interpolation == Interpolation::Step {
+            self.center
+        } else {
+            self.seconds
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct Track {
@@ -146,6 +171,28 @@ impl Track {
         })
     }
 
+    /// Every value of the track is a weighted average of these. A cubic segment
+    /// stays inside its Bezier control points.
+    fn hull(&self) -> impl Iterator<Item = DVec3> {
+        let cubic = self.interpolation == Interpolation::CubicSpline;
+        (0..self.times.len()).flat_map(move |i| {
+            let value = |key: usize| self.values[key].truncate().as_dvec3();
+            if !cubic {
+                return [value(i); 3];
+            }
+            let third = |from: usize, to: usize| {
+                let to = to.min(self.times.len() - 1);
+                (f64::from(self.times[to]) - f64::from(self.times[from])) / 3.
+            };
+            let key = value(3 * i + 1);
+            [
+                key - value(3 * i) * third(i.saturating_sub(1), i),
+                key,
+                key + value(3 * i + 2) * third(i, i + 1),
+            ]
+        })
+    }
+
     fn sample(&self, seconds: f64) -> DVec4 {
         let end = self.times.partition_point(|&t| f64::from(t) <= seconds);
         let start = end.saturating_sub(1);
@@ -226,7 +273,7 @@ impl Local {
         })
     }
 
-    pub fn matrix(&self, time: Option<f64>) -> Result<DMat4, MediaError> {
+    pub fn matrix(&self, clock: Option<Clock>) -> Result<DMat4, MediaError> {
         let (mut t, mut r, mut s, tracks) = match self {
             Self::Static(m) => return Ok(m.as_dmat4()),
             Self::Animated {
@@ -241,9 +288,9 @@ impl Local {
                 tracks,
             ),
         };
-        if let Some(seconds) = time {
+        if let Some(clock) = clock {
             for track in tracks {
-                let value = track.sample(seconds);
+                let value = track.sample(clock.of(track.interpolation));
                 match track.target {
                     Property::Translation => t = value.truncate(),
                     Property::Scale => s = value.truncate(),
@@ -259,6 +306,19 @@ impl Local {
             }
         }
         Ok(DMat4::from_scale_rotation_translation(s, r, t))
+    }
+
+    /// Bounds the scale over every pose. `None` if one of them could be flat or reflected.
+    pub fn uniform(&self) -> Option<Uniform> {
+        match self {
+            Self::Static(m) => Uniform::of_matrix(DMat3::from_mat4(m.as_dmat4())),
+            Self::Animated { scale, tracks, .. } => {
+                match tracks.iter().find(|track| track.target == Property::Scale) {
+                    Some(track) => Uniform::of_scales(track.hull()),
+                    None => Uniform::of_matrix(DMat3::from_diagonal(scale.as_dvec3())),
+                }
+            }
+        }
     }
 
     pub fn heap_bytes(&self) -> usize {

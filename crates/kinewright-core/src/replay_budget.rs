@@ -509,6 +509,7 @@ pub(crate) fn operation_workspace_bytes(
         | Operation::RemoveModelAsset { .. }
         | Operation::AddModelClip { .. }
         | Operation::SetModelScreen { .. }
+        | Operation::SetModelCamera { .. }
         | Operation::AddParticleClip { .. }
         | Operation::SetShapeKind { .. }
         | Operation::SetClipParent { .. } => Ok(0),

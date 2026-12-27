@@ -2091,6 +2091,12 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         )
         .with_annotations(read_only()),
         Tool::new(
+            "plan_camera_match",
+            "Match a 3D model clip's still camera to footage from two pairs of lines read off one frame, so the model stands on the surface they follow. The two lines of a pair follow parallel edges and the pairs run at right angles, like the four sides of a table. Long lines far apart match best. Returns the exact set_model_camera operation, the camera, how far the lines miss, and the proposed frame with the matched surface drawn as a grid. Works on the main timeline and in a composite shot. Changes nothing and holds no plan. Check that the grid lies on the surface, then pass operations to prepare_edit_plan. Use center when several pictures overlap or the picture was cropped off centre.",
+            schema_object::<super::camera_match::Request>(),
+        )
+        .with_annotations(read_only()),
+        Tool::new(
             "get_source_info",
             "Inspect one asset as source media with optional exact source-frame in/out marks. Returns the evidence snapshot's timeline_revision, typed compatible video/audio destinations with track ids and sync-lock state, technical metadata, cached transcript words, speaker labels, scene boundaries, beats, and analysis lifecycle for that range.",
             schema_object::<SourceInfoArgs>(),
@@ -2233,7 +2239,7 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         .with_annotations(read_only()),
         Tool::new(
             "import_model",
-            "Import a self-contained GLB 3D model into a saved local project after confirmation. Returns model_asset.id for add_model_clip in prepare_edit_plan. The project keeps a copy. Identical files reuse the same id. Check placement with preview_solo. For a model whose surfaces get_model_parts reports as not inspected, send model_asset instead of path: it reads them from the project's copy and changes nothing else.",
+            "Import a self-contained GLB 3D model into a saved local project after confirmation. Returns model_asset.id for add_model_clip in prepare_edit_plan. The project keeps a copy. Identical files reuse the same id. Check placement with preview_solo. For a model whose surfaces or cameras are reported as not inspected, send model_asset instead of path: it reads both from the project's copy and changes nothing else.",
             schema_object::<super::models::ImportModelArgs>(),
         )
         .with_annotations(
@@ -2246,7 +2252,13 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         Tool::new(
             "get_model_parts",
             "List the surfaces of an imported 3D model that can show a composite shot, for set_model_screen. Each row has part, the exact key to send, and name, its readable label. A file_specific part is lost when the model file changes. Pass next_cursor to continue.",
-            schema_object::<super::models::ModelPartsArgs>(),
+            schema_object::<super::models::ModelCatalogArgs>(),
+        )
+        .with_annotations(read_only()),
+        Tool::new(
+            "get_model_cameras",
+            "List the perspective cameras inside an imported 3D model, for set_model_camera. Each row has camera, the exact key to send, and name, its readable label. A file_specific camera is lost when the model file changes. Pass next_cursor to continue.",
+            schema_object::<super::models::ModelCatalogArgs>(),
         )
         .with_annotations(read_only()),
         Tool::new(

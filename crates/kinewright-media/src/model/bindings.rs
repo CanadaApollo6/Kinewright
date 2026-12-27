@@ -239,10 +239,28 @@ impl ModelCache {
         let seconds =
             layer.at.frames() as f64 * f64::from(fps.denominator()) / f64::from(fps.numerator());
         let draws = scene.pose(seconds)?.into();
+        let camera = match &layer.camera {
+            Some(kinewright_core::ModelCamera::File { key }) => {
+                Some(super::View::File(scene.camera_pose(key, seconds, seconds)?))
+            }
+            Some(kinewright_core::ModelCamera::Matched(camera)) => {
+                Some(super::View::Matched(*camera))
+            }
+            None => None,
+        };
         check(grant, cancelled())?;
         Ok(ModelFrame {
             scene,
             draws,
+            camera,
+            exposure: layer.shutter.as_ref().map(|shutter| {
+                Arc::new(super::exposure::Exposure {
+                    shutter: Arc::clone(shutter),
+                    seconds,
+                    frame_duration: f64::from(fps.denominator()) / f64::from(fps.numerator()),
+                    camera: layer.camera.clone(),
+                })
+            }),
             look: ModelLook::of(&layer.effects),
             floor: kinewright_core::ModelFloorLook::of(&layer.effects),
         })
@@ -263,11 +281,11 @@ mod tests {
     use kinewright_core::{MediaSourceOrigin, ModelAssetId};
 
     #[test]
-    fn a_cached_model_must_still_match_the_requested_parts() {
+    fn a_cached_model_must_still_match_the_requested_parts_and_cameras() {
         let dir = crate::test_support::TempDirectory::new("model-cache-parts");
         let store = ModelStore::for_project(&dir.path("saved.kinewright")).unwrap();
         let source = dir.path("display.glb");
-        std::fs::write(&source, crate::model_screen_fixture()).unwrap();
+        std::fs::write(&source, crate::model_camera_fixture()).unwrap();
         let mut asset = store.import(&source, ModelAssetId(1)).unwrap();
         let mut cache = ModelCache::default();
         let scene = cache.resolve(&store, &asset, &|| false).unwrap();
@@ -282,6 +300,16 @@ mod tests {
             assert!(Arc::ptr_eq(&scene, &valid));
         }
         asset.parts = Some(vec![]);
+        assert!(cache.resolve(&store, &asset, &|| false).is_err());
+        asset.parts = Some(scene.screen_parts());
+        asset.cameras = None;
+        let legacy = cache.resolve(&store, &asset, &|| false).unwrap();
+        if store.stamp(&asset).unwrap().supports_digest_reuse() {
+            assert!(Arc::ptr_eq(&scene, &legacy));
+        }
+        asset.cameras = Some(vec![]);
+        assert!(cache.resolve(&store, &asset, &|| false).is_err());
+        asset.cameras = Some(vec![format!("Other#{}", "0".repeat(32))]);
         assert!(cache.resolve(&store, &asset, &|| false).is_err());
     }
 
@@ -299,6 +327,7 @@ mod tests {
                 byte_len: 100,
                 title: "A".into(),
                 source_path: "/example.glb".into(),
+                cameras: None,
                 parts: None,
                 triangles: 1,
                 animation: None,

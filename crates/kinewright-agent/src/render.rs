@@ -61,14 +61,12 @@ pub fn render_timeline_state(document: &Document) -> String {
     for model in &document.model_assets {
         let _ = writeln!(
             output,
-            "model {} {:?} triangles={} screen_parts={} animation={:?} ignored_extensions={:?}",
+            "model {} {:?} triangles={} screen_parts={} cameras={} animation={:?} ignored_extensions={:?}",
             model.id,
             model.title,
             model.triangles,
-            (model.parts.as_ref()).map_or_else(
-                || "not_inspected".to_owned(),
-                |parts| parts.len().to_string()
-            ),
+            catalog_size(model.parts.as_deref()),
+            catalog_size(model.cameras.as_deref()),
             model.animation,
             model.ignored_extensions
         );
@@ -851,15 +849,7 @@ fn render_generated_kind(content: &ClipContent) -> Option<String> {
             color.r, color.g, color.b
         )),
         ClipContent::Shape(shape) => Some(render_shape(*shape)),
-        ClipContent::Model(model) => Some(match model.screen() {
-            Some(screen) => format!(
-                "model={} screen=composite:{} part={:?}",
-                model.asset(),
-                screen.shot,
-                screen.part
-            ),
-            None => format!("model={}", model.asset()),
-        }),
+        ClipContent::Model(model) => Some(render_model(model)),
         ClipContent::Particles(preset) => {
             Some(format!("particles={}", preset.label().to_ascii_lowercase()))
         }
@@ -872,6 +862,27 @@ fn render_generated_kind(content: &ClipContent) -> Option<String> {
         | ClipContent::Freeze(_)
         | ClipContent::Composite(_) => None,
     }
+}
+
+/// The number of surfaces or cameras found in a model, if it was read for them.
+fn catalog_size(keys: Option<&[String]>) -> String {
+    keys.map_or_else(|| "not_inspected".to_owned(), |keys| keys.len().to_string())
+}
+
+/// A model with its screen, then its camera as `set_model_camera` takes it.
+fn render_model(model: &kinewright_core::ModelClip) -> String {
+    let mut shown = format!("model={}", model.asset());
+    if let Some(screen) = model.screen() {
+        let _ = write!(
+            shown,
+            " screen=composite:{} part={:?}",
+            screen.shot, screen.part
+        );
+    }
+    if let Some(camera) = model.camera() {
+        let _ = write!(shown, " camera={}", serde_json::json!(camera));
+    }
+    shown
 }
 
 /// A shape's kind. Its look is on the line of its `shape` effect.
@@ -2901,7 +2912,7 @@ assets:
             (state.lines()).any(|line| line.ends_with(&format!(" shown_by=clip {model}"))),
             "{state}"
         );
-        assert!(state.contains("model 1 \"Monitor\" triangles=2 screen_parts=1 "));
+        assert!(state.contains("model 1 \"Monitor\" triangles=2 screen_parts=1 cameras=1 "));
         let info = render_clip_info(&document, model).unwrap();
         assert!(info.contains(&shown), "{info}");
 
@@ -2912,12 +2923,38 @@ assets:
         .apply(&mut document)
         .unwrap();
         document.model_assets[0].parts = None;
+        document.model_assets[0].cameras = None;
         let state = render_timeline_state(&document);
         assert!(!state.contains("screen="), "{state}");
+        assert!(!state.contains("camera="), "{state}");
         assert!(
-            state.contains("model 1 \"Monitor\" triangles=2 screen_parts=not_inspected "),
+            state.contains(
+                "model 1 \"Monitor\" triangles=2 screen_parts=not_inspected cameras=not_inspected "
+            ),
             "{state}"
         );
+    }
+
+    #[test]
+    fn a_model_camera_reads_back_as_the_edit_that_sets_it() {
+        let (mut document, clip, _) = crate::shots::tests::screen_document();
+        for camera in crate::shots::tests::cameras() {
+            let set = kinewright_core::Operation::SetModelCamera {
+                clip,
+                camera: Some(camera.clone()),
+            };
+            kinewright_core::apply_batch(&mut document, &[set]).unwrap();
+            for shown in [
+                render_timeline_state(&document),
+                render_clip_info(&document, clip).unwrap(),
+            ] {
+                assert!(shown.contains(" screen=composite:1 part="), "{shown}");
+                let said = shown.split_once(" camera=").unwrap().1;
+                let mut values = serde_json::Deserializer::from_str(said).into_iter();
+                let read: kinewright_core::ModelCamera = values.next().unwrap().unwrap();
+                assert_eq!(read, camera, "{shown}");
+            }
+        }
     }
 
     /// A name is the person's text, so it cannot add a field of its own.
