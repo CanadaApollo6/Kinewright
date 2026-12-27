@@ -187,6 +187,8 @@ mod mo1_fixtures;
 
 #[cfg(test)]
 mod bl1_fixtures;
+#[cfg(test)]
+mod png_movie_tests;
 /// MO6: the built-in graphics in each frame shape.
 #[cfg(test)]
 mod built_in_graphics_fixtures;
