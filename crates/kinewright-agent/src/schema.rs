@@ -14,7 +14,7 @@ use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
-pub const INSPECTOR_TOOL_NAMES: [&str; 104] = [
+pub const INSPECTOR_TOOL_NAMES: [&str; 105] = [
     "get_timeline_state",
     // IN1 §6.1 rule 1: two internal capabilities, reached only through
     // `invoke_capability` and never added to `COMPACT_TOOL_NAMES`.
@@ -128,6 +128,7 @@ pub const INSPECTOR_TOOL_NAMES: [&str; 104] = [
     "apply_edit_plan",
     "import_media",
     "import_model",
+    "get_model_parts",
     "plan_angle_cuts",
     "queue_transparent_export",
 ];
@@ -395,6 +396,7 @@ pub fn operation_tool_name(operation: &Operation) -> &'static str {
         Operation::UpdateModelAsset { .. } => "update_model_asset",
         Operation::RemoveModelAsset { .. } => "remove_model_asset",
         Operation::AddModelClip { .. } => "add_model_clip",
+        Operation::SetModelScreen { .. } => "set_model_screen",
         Operation::AddParticleClip { .. } => "add_particle_clip",
     }
 }
@@ -480,6 +482,9 @@ pub(crate) fn describe_task_shot_operation(name: &str, variant: &mut Value) {
         }
         "in_composite" => {
             "Edit inside a composite shot. Frames are the shot's own, and track and clip ids are those listed for that shot in the timeline evidence. Use one in_composite per edit."
+        }
+        "set_model_screen" => {
+            "Show a composite shot on a surface of a model clip that already shows one, or take it off with a null screen. Repeat the part named in the clip's content."
         }
         _ => return,
     };
@@ -671,6 +676,7 @@ fn operation_tool(
         "AddShapeClip" => ", drawing a rectangle, rounded rectangle, ellipse, line, arrow or polygon on a video track".to_owned(),
         "SetShapeKind" => ", changing what a shape clip draws while its size and look stay".to_owned(),
         "AddModelClip" => ", placing an imported GLB 3D model on a video track".to_owned(),
+        "SetModelScreen" => ", showing a composite shot on a surface of a 3D model, such as footage on a monitor screen. A null screen is the only clear, and an omitted one is an error".to_owned(),
         "AddParticleClip" => ", adding particles (dust, sparks, snow, confetti or embers) from a point or line emitter on a video track".to_owned(),
         _ => String::new(),
     };
@@ -852,7 +858,7 @@ fn operation_tool(
             " matte.track is another video track of the same timeline. At each frame the clip shows where that track's picture is opaque (channel alpha, the default) or bright (luma), or the opposite with invert. The track's own effects, transform, keys and mask count. Where the track is empty the clip is hidden, or whole when inverted. The track is not drawn on its own while a visible clip uses it; its sound still plays. A track cannot shape itself, directly or through other mattes, and cannot be removed while in use.",
         ),
         "SetProjectFormat" => description.push_str(
-            " get_timeline_state shows the current size and fps. Send both, repeating the one that stays. Sides are even, from 16 to 8192. Composite shots that had the old size follow; others keep theirs. Positions and scales stay the same share of the frame. Footage is stretched over a frame of another shape unless keep_shapes is true, which crops it. preview.size_change of the prepared plan lists the clips this stretches or crops, the layers that move, and what to check afterwards. The rate changes only while the project has no clips, markers, motion tracks or synced cameras. The person is asked before the format of a project with clips changes.",
+            " get_timeline_state shows the current size and fps. Send both, repeating the one that stays. Sides are even, from 16 to 8192. Composite shots that had the old size follow; others keep theirs, and so do shots seen only on model screens. Positions and scales stay the same share of the frame. Footage is stretched over a frame of another shape unless keep_shapes is true, which crops it. preview.size_change of the prepared plan lists the clips this stretches or crops, the layers that move, and what to check afterwards. The rate changes only while the project has no clips, markers, motion tracks or synced cameras. The person is asked before the format of a project with clips changes.",
         ),
         // MO4: what the numbers mean, then what else changes.
         "SetClipTimeRemap" => description.push_str(
@@ -876,6 +882,9 @@ fn operation_tool(
         "SetShapeKind" => description.push_str(
             " Only shape clips accept it. shape is written as in add_shape_clip. Change size, corner radius, colors, outline and how much of it is drawn with set_effect_param or keys on the clip's shape effect, which cannot be removed or turned off.",
         ),
+        "SetModelScreen" => description.push_str(
+            " clip is a model clip. part is an exact key from get_model_parts, and shot is a composite shot. When its parts are not inspected, call import_model with model_asset first. The picture fills the surface and follows the model. It has no sound: place the shot on an audio track for that. It starts at the shot's first frame with the model clip, and the surface is black once the shot ends. A model clip has one screen, and null gives the surface its own material back. A shot cannot show itself, directly or through others.",
+        ),
         _ => {}
     }
     let tool =
@@ -896,6 +905,9 @@ fn picture_effect_note(name: &str) -> Option<&'static str> {
         kinewright_core::DROP_SHADOW_EFFECT_NAME => {
             Some("angle is clockwise from up; falls from what crop, mask and matte leave")
         }
+        kinewright_core::MODEL_FLOOR_EFFECT => Some(
+            "only on model clips; a soft shadow on a floor under the model; height is from its lowest point in basis points of its radius; positive tilt raises the far side towards the camera",
+        ),
         _ => None,
     }
 }
@@ -1001,7 +1013,8 @@ fn model_documentation() -> String {
          Scale 10000 is the initial fit. Lens uses millimetres. Rotation and light angles use tenths of a degree. \
          XYZ rotation is right-handed with the camera at +Z. Positive Z turns counterclockwise. \
          Light at zero faces the model, positive azimuth moves right, positive elevation moves up. \
-         Light and surround at 10000 give full brightness."
+         Light and surround at 10000 give full brightness. \
+         For a floor shadow, add a model_floor effect. To show a shot on a surface, use set_model_screen."
     )
 }
 
@@ -1477,6 +1490,7 @@ mod tests {
                 "add_shape_clip",
                 "set_shape_kind",
                 "add_model_clip",
+                "set_model_screen",
                 "add_particle_clip",
             ]
         );
@@ -1554,6 +1568,40 @@ mod tests {
         assert!(
             !schema.contains("\"InComposite\"") && !schema.contains("RelinkAsset"),
             "what the operation refuses is not offered"
+        );
+    }
+
+    #[test]
+    fn a_model_screen_says_what_it_takes_and_clears_only_with_null() {
+        let tools = operation_tools().unwrap();
+        let tool = |name: &str| {
+            &tools
+                .iter()
+                .find(|definition| definition.tool.name == name)
+                .unwrap()
+                .tool
+        };
+        let screen = tool("set_model_screen");
+        assert_eq!(
+            screen.input_schema["allOf"][0]["required"],
+            serde_json::json!(["clip", "screen"])
+        );
+        let said = screen.description.as_deref().unwrap();
+        for words in [
+            "showing a composite shot on a surface of a 3D model",
+            "get_model_parts",
+            "null",
+            "no sound",
+        ] {
+            assert!(said.contains(words), "{words}: {said}");
+        }
+        let format = tool("set_project_format").description.as_deref().unwrap();
+        assert!(format.contains("model screens"), "{format}");
+        let effects = tool("add_effect").description.as_deref().unwrap();
+        assert!(
+            effects.contains("model_floor(height_basis_points=-30000..=30000, neutral 0")
+                && effects.contains("only on model clips; a soft shadow"),
+            "{effects}"
         );
     }
 

@@ -452,3 +452,479 @@ async fn model_inside_a_shot_keeps_its_id_controls_and_preview() {
     assert!(pixel.unwrap()[0] > 80);
     project.finish().await;
 }
+
+/// A saved project with the fixture's one surface, "Display", registered.
+/// `legacy` clears its surface list, as a project saved before there was one.
+async fn screen_project(legacy: bool) -> (Project, String) {
+    let root = Project::start(false).await;
+    root.save();
+    let source = root.root.join("Triangle.glb");
+    std::fs::write(&source, kinewright_media::model_screen_fixture()).unwrap();
+    let approvals = cc7_approve_confirmations(root.server.confirmations(), "import_model");
+    let imported = root.import(0).await;
+    approvals.assert_approved_and_stop("import_model");
+    assert_eq!(imported["model_asset"]["screen_parts"], 1, "{imported}");
+    std::fs::remove_file(source).unwrap();
+    let mut asset = query_document(&root.core).model_assets.remove(0);
+    let part = asset.parts.clone().unwrap().remove(0);
+    assert!(part.starts_with("Display"), "{part}");
+    if legacy {
+        asset.parts = None;
+        for command in [
+            Command::Undo,
+            Command::Do(kinewright_core::Operation::AddModelAsset { asset }),
+        ] {
+            root.core.request(command).unwrap();
+        }
+        assert_eq!(query_document(&root.core).model_assets[0].parts, None);
+    }
+    (root, part)
+}
+
+async fn revision(project: &Project) -> u64 {
+    let list =
+        invoke_capability(&project.client, "get_model_parts", json!({"model_asset":1})).await;
+    list.structured_content.unwrap()["timeline_revision"]
+        .as_u64()
+        .unwrap()
+}
+
+async fn inspect(project: &Project, revision: u64) -> Value {
+    let args = json!({"model_asset":1,"expected_revision":revision});
+    let result = invoke_capability(&project.client, "import_model", args).await;
+    result
+        .structured_content
+        .unwrap_or_else(|| panic!("{:?}", result.content))
+}
+
+/// Answer the one question asked while `ask` runs, after doing `first`.
+async fn answering<T>(
+    project: &Project,
+    ask: impl Future<Output = T>,
+    first: impl FnOnce(),
+    approve: bool,
+) -> T {
+    let broker = project.server.confirmations();
+    let answer = async {
+        loop {
+            if let Some(request) = broker.pending_requests().first() {
+                assert_eq!(request.tool_name, "import_model");
+                assert!(request.description.contains("Triangle"), "{request:?}");
+                assert!(request.description.contains("edit.kinewright"));
+                first();
+                if approve {
+                    assert!(broker.approve(request.id));
+                } else {
+                    assert!(broker.reject(request.id, "cancel"));
+                }
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    };
+    let both = async { tokio::join!(ask, answer) };
+    tokio::time::timeout(Duration::from_secs(10), both)
+        .await
+        .unwrap()
+        .0
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn model_parts_are_listed_in_pages_with_the_keys_a_plan_takes() {
+    let project = Project::start(false).await;
+    let key = |name: &str, mark: char, n: usize| format!("{name}{mark}{n:032x}");
+    let mut parts: Vec<_> = (0..70).map(|n| key("Screen", '#', n)).collect();
+    parts.push(key("Part 3", '@', 7));
+    parts.sort();
+    let asset = |id: u64, parts: Option<Vec<String>>| kinewright_core::ModelAsset {
+        id: kinewright_core::ModelAssetId(id),
+        title: "Wall".into(),
+        sha256: format!("{id:064x}"),
+        byte_len: 24,
+        source_path: "/private/Wall.glb".into(),
+        triangles: 2,
+        animation: None,
+        ignored_extensions: vec![],
+        parts,
+    };
+    for asset in [
+        asset(1, Some(parts.clone())),
+        asset(2, None),
+        asset(3, Some(vec![])),
+    ] {
+        let add = kinewright_core::Operation::AddModelAsset { asset };
+        project.core.request(Command::Do(add)).unwrap();
+    }
+    let list = async |args: Value| {
+        let result = invoke_capability(&project.client, "get_model_parts", args).await;
+        assert!(!format!("{result:?}").contains("/private"), "{result:?}");
+        result
+    };
+    let mut found = Vec::new();
+    let mut args = json!({"model_asset":1,"limit":30});
+    for size in [30, 30, 11] {
+        let page = list(args.clone()).await.structured_content.unwrap();
+        assert_eq!(
+            (&page["timeline_revision"], &page["total"]),
+            (&json!(3), &json!(71))
+        );
+        let rows = page["parts"].as_array().unwrap();
+        assert_eq!(rows.len(), size, "{page}");
+        for row in rows {
+            let part = row["part"].as_str().unwrap().to_owned();
+            assert_eq!(row["file_specific"], part.contains('@'), "{row}");
+            assert_eq!(row["name"], part.split(['#', '@']).next().unwrap());
+            found.push(part);
+        }
+        args["cursor"] = page["next_cursor"].clone();
+    }
+    assert_eq!(found, parts);
+    assert!(args["cursor"].is_null());
+    assert_eq!(
+        list(json!({"model_asset":1}))
+            .await
+            .structured_content
+            .unwrap()["parts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        50
+    );
+    for (args, code) in [
+        (json!({"model_asset":9}), "unknown_model_asset"),
+        (
+            json!({"model_asset":1,"cursor":key("Gone", '#', 1)}),
+            "invalid_cursor",
+        ),
+        (json!({"model_asset":1,"limit":0}), "invalid_limit"),
+        (json!({"model_asset":1,"limit":201}), "invalid_limit"),
+    ] {
+        let refused = list(args).await;
+        assert_eq!(refused.is_error, Some(true));
+        assert_eq!(refused.structured_content.unwrap()["code"], code);
+    }
+    // Not looked at yet is not the same as nothing to show a shot on.
+    let unknown = list(json!({"model_asset":2}))
+        .await
+        .structured_content
+        .unwrap();
+    assert_eq!(unknown["inspected"], false);
+    assert!(unknown["total"].is_null());
+    assert!(unknown["next"].as_str().unwrap().contains("import_model"));
+    let none = list(json!({"model_asset":3}))
+        .await
+        .structured_content
+        .unwrap();
+    assert_eq!(
+        (&none["inspected"], &none["total"]),
+        (&json!(true), &json!(0))
+    );
+    project.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_finds_the_screen_capabilities_outside_the_served_tools() {
+    let project = Project::start(false).await;
+    let served = project.client.list_tools(None).await.unwrap().tools;
+    assert_eq!(served.len(), 7);
+    for query in ["model screen", "surface"] {
+        let args = json!({"query":query});
+        let results = project
+            .client
+            .call_tool(
+                CallToolRequestParams::new("search_capabilities")
+                    .with_arguments(args.as_object().unwrap().clone()),
+            )
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        let rows = results["capabilities"].as_array().unwrap();
+        for name in ["get_model_parts", "set_model_screen"] {
+            assert!(
+                rows.iter().any(|row| row["name"] == name),
+                "{query}: {results}"
+            );
+        }
+    }
+    project.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_model_gains_its_surfaces_once_with_approval() {
+    let (project, part) = screen_project(true).await;
+    let before = query_document(&project.core);
+    let start = revision(&project).await;
+    let list = json!({"model_asset":1});
+    let listed = invoke_capability(&project.client, "get_model_parts", list.clone()).await;
+    assert_eq!(listed.structured_content.unwrap()["inspected"], false);
+
+    // The person's own copy is gone, so only the stored file can be read.
+    assert!(!std::path::Path::new(&before.model_assets[0].source_path).exists());
+    let done = answering(&project, inspect(&project, start), || {}, true).await;
+    assert_eq!(done["applied"], true, "{done}");
+    assert_eq!(done["timeline_revision"], start + 1);
+    assert_eq!(done["model_asset"]["id"], 1);
+    assert_eq!(done["model_asset"]["screen_parts"], 1);
+    let mut expected = before.clone();
+    expected.model_assets[0].parts = Some(vec![part.clone()]);
+    assert_eq!(query_document(&project.core), expected);
+    let listed = invoke_capability(&project.client, "get_model_parts", list).await;
+    let listed = listed.structured_content.unwrap();
+    assert_eq!(listed["parts"][0]["part"], part);
+    assert_eq!(listed["parts"][0]["name"], "Display");
+
+    // Asking again reads nothing, writes nothing and asks nobody.
+    let again = inspect(&project, start + 1).await;
+    assert_eq!(again["applied"], false, "{again}");
+    assert_eq!(again["timeline_revision"], start + 1);
+    let broker = project.server.confirmations();
+    assert!(broker.pending_requests().is_empty());
+    project.core.request(Command::Undo).unwrap();
+    assert_eq!(query_document(&project.core), before);
+    project.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reading_an_old_model_keeps_every_import_guard() {
+    for args in [
+        json!({"expected_revision":0}),
+        json!({"expected_revision":0,"path":"/x.glb","model_asset":1}),
+    ] {
+        let project = Project::start(false).await;
+        project.save();
+        let refused = invoke_capability(&project.client, "import_model", args).await;
+        assert_eq!(refused.is_error, Some(true));
+        assert_eq!(
+            refused.structured_content.unwrap()["code"],
+            "invalid_source"
+        );
+        project.finish().await;
+    }
+    let restricted = Project::start(true).await;
+    restricted.save();
+    assert_eq!(
+        inspect(&restricted, 0).await["code"],
+        "model_store_unavailable"
+    );
+    restricted.finish().await;
+
+    let (project, _) = screen_project(true).await;
+    let broker = project.server.confirmations();
+    let now = revision(&project).await;
+    let before = query_document(&project.core);
+    let saved = project.root.join("edit.kinewright");
+    assert_eq!(
+        inspect(&project, now + 1).await["code"],
+        "revision_conflict"
+    );
+    let unknown = json!({"model_asset":7,"expected_revision":now});
+    let unknown = invoke_capability(&project.client, "import_model", unknown).await;
+    assert_eq!(
+        unknown.structured_content.unwrap()["code"],
+        "unknown_model_asset"
+    );
+    project.server.set_project_path(None);
+    assert_eq!(inspect(&project, now).await["code"], "project_not_saved");
+    project.server.set_project_path(Some(saved.clone()));
+    assert!(broker.pending_requests().is_empty());
+
+    let refused = answering(&project, inspect(&project, now), || {}, false).await;
+    assert_eq!(refused["code"], "import_refused", "{refused}");
+    let elsewhere = || {
+        let other = project.root.join("other.kinewright");
+        project.server.set_project_path(Some(other));
+    };
+    let refused = answering(&project, inspect(&project, now), elsewhere, true).await;
+    assert_eq!(refused["code"], "project_changed", "{refused}");
+    project.server.set_project_path(Some(saved));
+
+    // A stored file that is not the one registered is never read for surfaces.
+    let store = project.root.join("edit.kinewright-assets/models");
+    let file = store.join(format!("{}.glb", before.model_assets[0].sha256));
+    let bytes = std::fs::read(&file).unwrap();
+    let writable = |on: bool| {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = if on { 0o644 } else { 0o444 };
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    writable(true);
+    std::fs::write(&file, kinewright_media::model_fixture()).unwrap();
+    let refused = answering(&project, inspect(&project, now), || {}, true).await;
+    assert_eq!(refused["code"], "model_import_failed", "{refused}");
+    std::fs::write(&file, bytes).unwrap();
+    writable(false);
+    assert_eq!(query_document(&project.core), before);
+
+    let edit = || {
+        let shot = kinewright_core::Operation::AddComposite {
+            composite: kinewright_core::CompositeId(1),
+            name: "Later".into(),
+        };
+        project.core.request(Command::Do(shot)).unwrap();
+    };
+    let refused = answering(&project, inspect(&project, now), edit, true).await;
+    assert_eq!(refused["code"], "revision_conflict", "{refused}");
+    let revoke = || project.origin.revoke_legacy_media();
+    let refused = answering(&project, inspect(&project, now + 1), revoke, true).await;
+    assert_eq!(refused["code"], "model_store_unavailable", "{refused}");
+    assert_eq!(
+        query_document(&project.core).model_assets,
+        before.model_assets
+    );
+    project.finish().await;
+}
+
+fn show(part: &str, shot: u64) -> Value {
+    json!({"op":"set_model_screen","clip":1,"screen":{"part":part,"shot":shot}})
+}
+
+/// A shot of one red solid, "Panel", and the fixture model on track 1.
+async fn panel_and_model(project: &Project) {
+    let inside = |op: Value| json!({"op":"in_composite","composite":1,"operation":op});
+    let solid = json!({"op":"add_solid_clip","track":2,"timeline_start":0,"duration":30,
+        "color":{"r":255,"g":0,"b":0}});
+    let inner = json!({"op":"add_track","track":{"id":2,"kind":"Video","clips":[]}});
+    let start = revision(project).await;
+    mo3_commit(
+        &project.client,
+        start,
+        json!([
+            track(), add(),
+            {"op":"add_composite","composite":1,"name":"Panel"},
+            inside(inner), inside(solid)
+        ]),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_puts_a_shot_on_a_model_screen_and_takes_it_off() {
+    let (project, part) = screen_project(false).await;
+    let client = &project.client;
+    panel_and_model(&project).await;
+    let plain = query_document(&project.core);
+    assert_eq!(plain.tracks[0].clips[0].content.model_screen(), None);
+
+    let edits = json!([show(&part, 1), {"op":"add_effect","clip":1,
+        "effect":{"id":5,"name":"model_floor","parameters":{"tilt_tenths":100}}}]);
+    mo3_commit(client, 2, edits).await;
+    let shown = query_document(&project.core);
+    let screen = shown.tracks[0].clips[0].content.model_screen().unwrap();
+    assert_eq!((screen.part.as_str(), screen.shot.0), (part.as_str(), 1));
+
+    let state = client
+        .call_tool(CallToolRequestParams::new("get_timeline_state"))
+        .await
+        .unwrap();
+    let info = invoke_capability(client, "get_clip_info", json!({"clip_id":1})).await;
+    for reply in [state, info] {
+        let text = &reply.content[0].as_text().unwrap().text;
+        let screen = format!("model=1 screen=composite:1 part={part:?}");
+        for words in [screen.as_str(), "5:model_floor(", "tilt_tenths=100"] {
+            assert!(text.contains(words), "{words}: {text}");
+        }
+    }
+    let status = invoke_capability(client, "get_color_context", json!({})).await;
+    let row = &status.structured_content.unwrap()["clips"][0];
+    assert_eq!(row["model_screen"], json!({"part":part,"composite_id":1}));
+
+    let review = invoke_capability(
+        client,
+        "get_review_range",
+        json!({"expected_revision":3,"range":{"start":0,"end":3},"format":"frames_and_audio"}),
+    )
+    .await;
+    assert_eq!(review.is_error, Some(false), "{review:?}");
+    let layer = &review.structured_content.unwrap()["landmarks"][0]["layers"][0];
+    assert_eq!(layer["model_asset_id"], 1);
+    assert_eq!(layer["screen"]["shot_id"], 1);
+    assert_eq!(layer["screen"]["layers"][0]["clip_id"], 2);
+
+    let floor = json!([{"op":"set_effect_keyframes","clip":1,"effect":5,
+        "name":"opacity_basis_points","curve":{"keyframes":[
+            {"at":0,"value":0,"interpolation":"linear"},
+            {"at":29,"value":8000,"interpolation":"linear"}]}}]);
+    mo3_commit(client, 3, floor).await;
+
+    // A clear is spelled out: leaving the screen out is an error, not a clear.
+    let omitted = json!([{"op":"set_model_screen","clip":1}]);
+    assert!(
+        client
+            .call_tool(
+                CallToolRequestParams::new("prepare_edit_plan").with_arguments(
+                    json!({"expected_revision":4,"operations":omitted})
+                        .as_object()
+                        .unwrap()
+                        .clone(),
+                ),
+            )
+            .await
+            .map_or(true, |reply| reply.is_error == Some(true))
+    );
+    let keyed = query_document(&project.core);
+    mo3_commit(
+        client,
+        4,
+        json!([{"op":"set_model_screen","clip":1,"screen":null}]),
+    )
+    .await;
+    let cleared = query_document(&project.core);
+    assert_eq!(
+        cleared.tracks[0].clips[0].content,
+        plain.tracks[0].clips[0].content
+    );
+    assert_eq!(cleared.composites, plain.composites);
+    for expected in [cleared.clone(), keyed, shown, plain] {
+        assert_eq!(query_document(&project.core), expected);
+        project.core.request(Command::Undo).unwrap();
+    }
+    project.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_cannot_put_a_shot_on_a_surface_that_is_not_there() {
+    let (project, part) = screen_project(true).await;
+    let client = &project.client;
+    panel_and_model(&project).await;
+    let start = revision(&project).await;
+    let before = query_document(&project.core);
+    let refusal = async |start: u64, edit: Value| {
+        let reply = prepare_plan(client, start, json!([edit])).await;
+        assert_eq!(reply.is_error, Some(true), "{reply:?}");
+        reply.content[0].as_text().unwrap().text.clone()
+    };
+    let unread = refusal(start, show(&part, 1)).await;
+    assert!(unread.contains("clip 1 needs model part"), "{unread}");
+    assert_eq!(query_document(&project.core), before);
+    let read = answering(&project, inspect(&project, start), || {}, true).await;
+    assert_eq!(read["applied"], true, "{read}");
+    let start = start + 1;
+    let other = format!("Display#{}", "0".repeat(32));
+    for edit in [
+        show(&other, 1),
+        show("Display", 1),
+        show(&part, 9),
+        json!({"op":"in_composite","composite":1,"operation":show(&part, 1)}),
+    ] {
+        refusal(start, edit).await;
+    }
+
+    // Inside a shot it works the same, and a shot cannot hold itself.
+    let inside = |op: Value| json!({"op":"in_composite","composite":2,"operation":op});
+    let nested = json!([
+        {"op":"make_composite","composite":2,"name":"Desk","clips":[1]},
+        inside(show(&part, 1))
+    ]);
+    mo3_commit(client, start, nested).await;
+    let status = invoke_capability(client, "get_color_context", json!({})).await;
+    let status = status.structured_content.unwrap();
+    let row = (status["clips"].as_array().unwrap().iter())
+        .find(|row| row["model_screen"]["composite_id"] == 1)
+        .unwrap();
+    assert_eq!(row["inside_composite"], 2);
+    let placed = query_document(&project.core);
+    refusal(start + 1, inside(show(&part, 2))).await;
+    assert_eq!(query_document(&project.core), placed);
+    project.finish().await;
+}

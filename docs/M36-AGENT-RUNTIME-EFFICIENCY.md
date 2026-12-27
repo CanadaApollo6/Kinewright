@@ -600,6 +600,14 @@ occupy 605,465 B, including 420,617 B of input schemas and 153,715 B of
 descriptions. The seven served tools still occupy 5,660 B, including
 3,510 B of input schemas and 998 B of descriptions.
 
+Model screens add `set_model_screen` and `get_model_parts`. The 191 internal
+capabilities occupy 611,866 B, including 423,580 B of input schemas and
+156,826 B of descriptions. The seven served tools still occupy 5,660 B,
+including 3,510 B of input schemas and 998 B of descriptions.
+`get_model_parts` returns 50 surfaces a page by default and at most 200, so a
+model with the full 2,048 is never listed in one reply. `import_model` and
+`get_timeline_state` give only the number of surfaces.
+
 ## Token telemetry
 
 `AgentEvent::Cost`, the chat UI, JSONL eval records, suite totals, and the

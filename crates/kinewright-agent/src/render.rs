@@ -61,8 +61,16 @@ pub fn render_timeline_state(document: &Document) -> String {
     for model in &document.model_assets {
         let _ = writeln!(
             output,
-            "model {} {:?} triangles={} animation={:?} ignored_extensions={:?}",
-            model.id, model.title, model.triangles, model.animation, model.ignored_extensions
+            "model {} {:?} triangles={} screen_parts={} animation={:?} ignored_extensions={:?}",
+            model.id,
+            model.title,
+            model.triangles,
+            (model.parts.as_ref()).map_or_else(
+                || "not_inspected".to_owned(),
+                |parts| parts.len().to_string()
+            ),
+            model.animation,
+            model.ignored_extensions
         );
     }
     for track in &document.tracks {
@@ -356,7 +364,7 @@ fn render_composite_shots(output: &mut String, document: &Document) {
         let mut shown_by = Vec::new();
         for timeline in document.timelines() {
             for clip in timeline.tracks.iter().flat_map(|track| &track.clips) {
-                if clip.content.composite() == Some(id) {
+                if clip.content.pictured_shot() == Some(id) {
                     shown_by.push(if timeline.id == MAIN_TIMELINE {
                         format!("clip {}", clip.id)
                     } else {
@@ -843,7 +851,15 @@ fn render_generated_kind(content: &ClipContent) -> Option<String> {
             color.r, color.g, color.b
         )),
         ClipContent::Shape(shape) => Some(render_shape(*shape)),
-        ClipContent::Model(id) => Some(format!("model={id}")),
+        ClipContent::Model(model) => Some(match model.screen() {
+            Some(screen) => format!(
+                "model={} screen=composite:{} part={:?}",
+                model.asset(),
+                screen.shot,
+                screen.part
+            ),
+            None => format!("model={}", model.asset()),
+        }),
         ClipContent::Particles(preset) => {
             Some(format!("particles={}", preset.label().to_ascii_lowercase()))
         }
@@ -2870,6 +2886,38 @@ assets:
         let shown = render_title(&title);
         let cut = "} frames_cut_before=4 frames_cut_after=7";
         assert!(shown.ends_with(cut), "{shown}");
+    }
+
+    #[test]
+    fn a_model_screen_reads_back_its_part_and_shot() {
+        let (mut document, model, _) = crate::shots::tests::screen_document();
+        let shown = format!(
+            "model=1 screen=composite:1 part={:?}",
+            crate::shots::tests::surface()
+        );
+        let state = render_timeline_state(&document);
+        assert!(state.contains(&shown), "{state}");
+        assert!(
+            (state.lines()).any(|line| line.ends_with(&format!(" shown_by=clip {model}"))),
+            "{state}"
+        );
+        assert!(state.contains("model 1 \"Monitor\" triangles=2 screen_parts=1 "));
+        let info = render_clip_info(&document, model).unwrap();
+        assert!(info.contains(&shown), "{info}");
+
+        kinewright_core::Operation::SetModelScreen {
+            clip: model,
+            screen: None,
+        }
+        .apply(&mut document)
+        .unwrap();
+        document.model_assets[0].parts = None;
+        let state = render_timeline_state(&document);
+        assert!(!state.contains("screen="), "{state}");
+        assert!(
+            state.contains("model 1 \"Monitor\" triangles=2 screen_parts=not_inspected "),
+            "{state}"
+        );
     }
 
     /// A name is the person's text, so it cannot add a field of its own.

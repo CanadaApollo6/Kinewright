@@ -1945,7 +1945,7 @@ pub(super) fn proof_color_node_manifest(
 }
 
 /// Every layer of the picture in drawing order, each with the composite-shot
-/// clip it sits inside. A shot comes first, then its own layers, so the footage
+/// or model clip it sits inside. A shot comes first, then its own layers, so the footage
 /// a shot shows is classified and reported like any other.
 fn with_shot_layers(
     layers: Vec<kinewright_media::TimelineVisualLayer>,
@@ -1973,6 +1973,8 @@ fn with_shot_layers(
                 kinewright_media::TimelineVisualLayer::Composite(shot) => {
                     Some((shot.clip, std::mem::take(&mut shot.layers)))
                 }
+                kinewright_media::TimelineVisualLayer::Model(model) => (model.screen.as_mut())
+                    .map(|screen| (model.clip, std::mem::take(&mut screen.layers))),
                 _ => None,
             };
             all.push((inside, layer));
@@ -1999,6 +2001,15 @@ fn placed_layer(
     if let kinewright_media::TimelineVisualLayer::Composite(shot) = layer {
         entry["composite_id"] = serde_json::json!(shot.composite.0);
         entry["composite_frame"] = serde_json::json!(shot.at.0);
+    }
+    if let kinewright_media::TimelineVisualLayer::Model(model) = layer
+        && let Some(screen) = &model.screen
+    {
+        entry["model_screen"] = serde_json::json!({
+            "part": screen.part,
+            "composite_id": screen.shot.0,
+            "composite_frame": screen.at.0,
+        });
     }
     entry
 }
@@ -2219,4 +2230,36 @@ pub(super) fn scope_data(image: &kinewright_core::RgbaImage, bins: usize) -> ser
         },
         "waveform_luma": waveform,
     })
+}
+
+#[cfg(test)]
+mod screen_tests {
+    use super::*;
+
+    #[test]
+    fn a_proof_lists_the_layers_on_a_model_screen_inside_the_model() {
+        let (document, model, inner) = crate::shots::tests::screen_document();
+        let layers =
+            kinewright_media::visual_layers_at(&document, kinewright_core::TimeCode(4)).unwrap();
+        let listed: Vec<_> = with_shot_layers(layers)
+            .into_iter()
+            .map(|(inside, layer)| {
+                let entry = placed_layer(inside, &layer, serde_json::json!({}));
+                (layer.clip(), entry)
+            })
+            .collect();
+        let part = crate::shots::tests::surface();
+        assert_eq!(
+            listed,
+            [
+                (
+                    model,
+                    serde_json::json!({
+                        "model_screen": {"part": part, "composite_id": 1, "composite_frame": 4}
+                    })
+                ),
+                (inner, serde_json::json!({"inside_clip_id": model.0})),
+            ]
+        );
+    }
 }

@@ -142,6 +142,71 @@ fn match_rejects_monitor_corrections_for_hdr() {
     }
 }
 
+#[test]
+fn match_rejects_hdr_footage_on_a_model_screen() {
+    use kinewright_core::{CompositeId, Operation, Track, TrackId, TrackKind};
+    let mut document = two_shot_document();
+    let mut footage = document.media_pool[0].clone();
+    footage.id = AssetId(3);
+    footage.color_description = kinewright_core::ColorDescription::youtube_hlg();
+    document.media_pool.push(footage);
+    let model = crate::shots::tests::model_with_a_screen();
+    document.model_assets.push(model.clone());
+    let track = |id| Operation::AddTrack {
+        track: Track {
+            id: TrackId(id),
+            kind: TrackKind::Video,
+            name: None,
+            sync_lock: false,
+            clips: vec![],
+        },
+    };
+    let clip = document.next_clip_id().unwrap();
+    let shot = CompositeId(1);
+    kinewright_core::apply_batch(
+        &mut document,
+        &[
+            track(90),
+            Operation::AddModelClip {
+                model_asset: model.id,
+                track: TrackId(90),
+                timeline_start: TimeCode(0),
+                duration: TimeCode(30),
+                effects: vec![],
+            },
+            Operation::AddComposite {
+                composite: shot,
+                name: "footage".into(),
+            },
+            track(91).inside(shot),
+            Operation::AddClip {
+                track: TrackId(91),
+                asset: AssetId(3),
+                at: TimeCode(0),
+                source: TimeCode(0)..TimeCode(30),
+            }
+            .inside(shot),
+            Operation::SetModelScreen {
+                clip,
+                screen: Some(crate::shots::tests::screen(shot)),
+            },
+        ],
+    )
+    .unwrap();
+    let analysis = StubAnalysis {
+        frames: BTreeMap::from([(TimeCode(0), image())]),
+        ..Default::default()
+    };
+    let args = serde_json::from_value(
+        json!({"expected_revision":7,"reference_clip_id":1,"candidate_clip_ids":[2]}),
+    )
+    .unwrap();
+    let error =
+        plan_shot_match(&Arc::new(document), TimelineRevision(7), &analysis, &args).unwrap_err();
+    assert_eq!(error.code(), "scope_incomparable");
+    assert_eq!(error.details()["asset_id"], 3);
+}
+
 fn working(light: f32) -> kinewright_core::WorkingProof {
     kinewright_core::WorkingProof {
         image: kinewright_core::LinearRgbaImage {

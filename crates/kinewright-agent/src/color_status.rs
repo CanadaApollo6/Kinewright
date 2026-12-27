@@ -1191,8 +1191,14 @@ pub(crate) fn color_context_value_with_options(
                         {
                             status["authored_signal"] = json!("sdr709");
                         }
-                        if let ClipContent::Model(id) = clip.content {
+                        if let Some(id) = clip.content.model_asset() {
                             status["model_asset_id"] = json!(id.0);
+                        }
+                        if let Some(screen) = clip.content.model_screen() {
+                            status["model_screen"] = json!({
+                                "part": screen.part,
+                                "composite_id": screen.shot.0,
+                            });
                         }
                         if timeline.id != MAIN_TIMELINE {
                             status["inside_composite"] = json!(timeline.id.0);
