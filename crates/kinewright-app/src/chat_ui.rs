@@ -980,7 +980,8 @@ impl KinewrightApp {
         }
 
         let project = &self.projects[project_index];
-        let context = project.decision_context(project.threads[thread_index].received_decisions);
+        let (context, has_decisions) =
+            project.decision_context(project.threads[thread_index].received_decisions);
         let result = self.projects[project_index].threads[thread_index]
             .session
             .as_mut()
@@ -989,7 +990,7 @@ impl KinewrightApp {
         match result {
             Ok(()) => {
                 let thread = &mut self.projects[project_index].threads[thread_index];
-                thread.received_decisions = !context.is_empty();
+                thread.received_decisions = has_decisions;
                 let first_user_message = !thread
                     .chat
                     .iter()

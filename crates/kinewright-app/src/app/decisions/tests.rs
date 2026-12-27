@@ -320,10 +320,16 @@ fn the_project_brief_tracks_each_local_turn_without_entering_the_chat() {
     let clear = turn(&mut editor, &rx);
     assert!(clear.contains("\n[]\n"));
     assert!(!clear.contains("Breaks the rhythm"));
+    assert_eq!(
+        turn(&mut editor, &rx),
+        "",
+        "the session has already cleared its list"
+    );
     record(&mut editor, "style Lower case");
     assert!(turn(&mut editor, &rx).contains("Lower case"));
     std::fs::remove_file(dir.path("cut.kinewright-decisions.jsonl")).unwrap();
     assert_eq!(turn(&mut editor, &rx), clear);
+    assert_eq!(turn(&mut editor, &rx), "");
 }
 
 fn lookup(editor: &Bench, args: serde_json::Value) -> serde_json::Value {
@@ -423,7 +429,7 @@ fn a_new_chat_can_read_the_history_and_never_another_projects_page() {
 }
 
 #[test]
-fn replacing_a_project_view_drains_lookups_before_the_last_claim_retires() {
+fn replacing_a_project_view_invalidates_readers_even_if_a_lookup_owns_the_old_view() {
     let dir = TempDirectory::new("decisions-late-read");
     let original = dir.path("cut.kinewright");
     let copy = dir.path("copy.kinewright");
@@ -457,4 +463,36 @@ fn replacing_a_project_view_drains_lookups_before_the_last_claim_retires() {
     );
     assert!(old.owner.lock().unwrap().is_none());
     assert!(revised.owner.lock().unwrap().is_none());
+}
+
+#[test]
+fn an_interrupted_close_restores_decisions_to_new_threads_only() {
+    let dir = TempDirectory::new("decisions-close-retry");
+    let mut editor = Bench::on(project());
+    editor
+        .app
+        .write_project(&dir.path("match.kinewright"))
+        .unwrap();
+    record(&mut editor, "goal Follow the pass");
+    let session = editor.app.focused_mut();
+    let previous = std::sync::Arc::clone(session.decision_view.as_ref().unwrap());
+    let old_reader = previous.reader();
+    assert_eq!(
+        old_reader(None, None).unwrap().1[0]["text"],
+        "Follow the pass"
+    );
+
+    let pause = session.core.pause_unowned().unwrap();
+    let prepared = session.request_close("closing the project");
+    assert!(prepared == crate::project::ClosePreparation::Ready);
+    assert!(old_reader(None, None).is_none());
+    assert!(!session.finish_close(prepared, None));
+    pause.resume().unwrap();
+
+    editor.app.exit_fix1_branch_action("close");
+    assert_eq!(
+        lookup(&editor, serde_json::json!({}))["standing"][0]["text"],
+        "Follow the pass"
+    );
+    assert!(old_reader(None, None).is_none());
 }

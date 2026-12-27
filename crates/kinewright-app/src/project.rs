@@ -1119,7 +1119,7 @@ impl ProjectSession {
         // the very next frame. Retire before acknowledging Close, after the
         // journal and incident flushes, so those handles cannot hold the room.
         if self.ja1.is_none() && prepared == ClosePreparation::Ready {
-            return (|| -> Result<bool, kinewright_project::operation_actor::Error> {
+            let closed = (|| -> Result<bool, kinewright_project::operation_actor::Error> {
                 if matches!(
                     self.core.change_id(),
                     Err(kinewright_project::operation_actor::Error::Retired)
@@ -1142,6 +1142,10 @@ impl ProjectSession {
                 Ok(true)
             })()
             .unwrap_or(false);
+            if !closed {
+                self.refresh_decisions();
+            }
+            return closed;
         }
         if !self.recovery.close_legacy(false) {
             return false;

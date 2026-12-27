@@ -88,7 +88,10 @@ the file even when there are no editorial decisions.
 
 ## What a chat can see
 
-Each local turn includes the current list as quoted editorial data.
+Each local request includes the active choices as quoted editorial data.
+When you retire the last one, the next request in a chat that received
+those choices clears the list. Later requests omit it until you record
+another choice.
 The agent can look up earlier reasons with `get_project_decisions`.
 The Kinewright agent tools provide read access only. A harness with
 separate shell or file access may still be able to change local files.
