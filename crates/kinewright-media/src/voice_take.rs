@@ -188,6 +188,7 @@ pub fn store(
             byte_len: Some(bytes.len() as u64),
         },
         color_description: ColorDescription::unknown(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
         remote_locator: None,
     })
