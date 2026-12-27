@@ -1649,6 +1649,86 @@ fn cc8_s4_owned_hlg_retains_audio_and_matches_ordinary() {
     assert_ne!(audio[0], audio[1]);
 }
 
+#[test]
+fn sample_split_retains_aac_across_sdr_and_owned_hlg_delivery() {
+    let mut fixture = Fixture::new();
+    let gpu = fallback_gpu().context();
+    let mut settings = fixture.settings();
+    settings.loudness_normalization = None;
+    let ordinary_audio = |doc: &Document, name: &str| {
+        let path = fixture.dir.path(name);
+        ordinary(doc, &fixture.library, &settings, &path, &gpu);
+        aac_packets(&path)
+    };
+
+    let mut doc = (*fixture.document).clone();
+    let track = TrackId(4);
+    doc.tracks.push(Track {
+        id: track,
+        kind: TrackKind::Audio,
+        name: None,
+        sync_lock: true,
+        clips: Vec::new(),
+    });
+    let cue = |at| Operation::AddSampleAudio {
+        track,
+        asset: AssetId(1),
+        at,
+        source: 37..24_037,
+        decoded_frames: 36_000,
+    };
+    let mut shifted = doc.clone();
+    cue(3204).apply(&mut shifted).unwrap();
+    cue(3203).apply(&mut doc).unwrap();
+    let reference = ordinary_audio(&doc, "unsplit.mp4");
+    let moved = ordinary_audio(&shifted, "one-sample-late.mp4");
+    assert!(moved != reference, "one sample must change the encoded mix");
+
+    Operation::EditSampleAudio {
+        clip: last_track_clip_ids(&doc)[0],
+        edit: kinewright_core::AudioEdit::Split { at: 8008 },
+    }
+    .apply(&mut doc)
+    .unwrap();
+    let pieces: Vec<_> = doc
+        .tracks
+        .last()
+        .unwrap()
+        .clips
+        .iter()
+        .map(|clip| {
+            let audio = clip.sample_audio().unwrap();
+            (audio.at, audio.source.clone())
+        })
+        .collect();
+    assert_eq!(pieces, [(3203, 37..4842), (8008, 4842..24_037)]);
+    doc.color_context = kinewright_core::ColorContext::hdr_rec2020();
+    let still = &mut doc.media_pool[1].color_description;
+    still.matrix = kinewright_core::ColorMatrix::Rgb;
+    still.transfer = kinewright_core::ColorTransfer::Srgb;
+    fixture.document = Arc::new(doc);
+    settings.delivery_color = kinewright_core::ColorDescription::youtube_hlg();
+    let out = fixture.dir.path("split.mp4");
+    let (progress, _) = crossbeam_channel::bounded(0);
+    let inputs = Arc::new(fixture.inputs());
+    let OwnedExport::Clean(_) =
+        export_owned_document(&inputs, target(&out), &settings, &progress, gpu).unwrap()
+    else {
+        panic!("expected a clean owned export")
+    };
+    assert_eq!(
+        probe_path(&out, AssetId(90))
+            .unwrap()
+            .color_description
+            .transfer,
+        kinewright_core::ColorTransfer::AribStdB67
+    );
+    assert!(
+        aac_packets(&out) == reference,
+        "the split changed the encoded mix"
+    );
+}
+
 fn last_track_clip_ids(timeline: &Document) -> Vec<ClipId> {
     timeline
         .tracks
