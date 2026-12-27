@@ -546,7 +546,7 @@ pub fn write_project_bytes(
     path: &Path,
     previous_store: Option<&LutStore>,
 ) -> Result<ProjectSaveReport, ProjectSaveError> {
-    write_project_bytes_at(json, document, path, previous_store, None, None)
+    write_project_bytes_at(json, document, path, previous_store, None, &[])
 }
 
 /// Write through the real lock's pinned parent, including sidecar/asset siblings.
@@ -558,10 +558,10 @@ pub fn write_project_bytes_owned(
     writer: &crate::LockfileHandle,
     previous_store: Option<&LutStore>,
 ) -> Result<ProjectSaveReport, ProjectSaveError> {
-    write_pinned(json, document, writer, previous_store, None)
+    write_pinned(json, document, writer, previous_store, &[])
 }
 
-/// Save a local session, including model files reachable through Undo and Redo.
+/// Save a local session, including models retained by Undo, Redo and open agent branches.
 ///
 /// # Errors
 /// Refuses a lost writer or any failed model transfer before publishing the document.
@@ -570,9 +570,9 @@ pub fn write_project_bytes_with_history(
     document: &Document,
     writer: &crate::LockfileHandle,
     previous_store: Option<&LutStore>,
-    core: &crate::operation_actor::Core,
+    cores: &[crate::operation_actor::Core],
 ) -> Result<ProjectSaveReport, ProjectSaveError> {
-    write_pinned(json, document, writer, previous_store, Some(core))
+    write_pinned(json, document, writer, previous_store, cores)
 }
 
 fn write_pinned(
@@ -580,7 +580,7 @@ fn write_pinned(
     document: &Document,
     writer: &crate::LockfileHandle,
     previous_store: Option<&LutStore>,
-    core: Option<&crate::operation_actor::Core>,
+    cores: &[crate::operation_actor::Core],
 ) -> Result<ProjectSaveReport, ProjectSaveError> {
     writer.verify().map_err(|_| ProjectSaveError::LockLost {
         path: writer.project_path().to_path_buf(),
@@ -593,7 +593,7 @@ fn write_pinned(
         &writer.io_path(),
         previous_store,
         Some(writer.resolved_identity()),
-        core,
+        cores,
     )?;
     report.path = writer.project_path().to_path_buf();
     report.lut_store_root = report.lut_store_root.map(|_| {
@@ -606,15 +606,17 @@ fn write_pinned(
 
 fn transfer_models(
     document: &Document,
-    core: Option<&crate::operation_actor::Core>,
+    cores: &[crate::operation_actor::Core],
     previous: Option<&LutStore>,
     next: Option<&LutStore>,
 ) -> Result<(), ProjectSaveError> {
-    let mut files = core
-        .map(crate::operation_actor::Core::model_files)
-        .transpose()
-        .map_err(|error| ProjectSaveError::Write(error.to_string()))?
-        .unwrap_or_default();
+    let mut files = crate::operation_history::ModelFiles::new();
+    for core in cores {
+        files.extend(
+            core.model_files()
+                .map_err(|error| ProjectSaveError::Write(error.to_string()))?,
+        );
+    }
     files.extend(
         document
             .model_assets
@@ -644,7 +646,7 @@ fn write_project_bytes_at(
     path: &Path,
     previous_store: Option<&LutStore>,
     pinned_identity: Option<&Path>,
-    core: Option<&crate::operation_actor::Core>,
+    cores: &[crate::operation_actor::Core],
 ) -> Result<ProjectSaveReport, ProjectSaveError> {
     let pinned = pinned_identity.is_some();
     let incoming = crate::bundle::BundleWriteAdmission::from_bytes(None, json.as_bytes().to_vec())
@@ -657,21 +659,21 @@ fn write_project_bytes_at(
         Err(reason) => (None, Some(reason)),
     };
     let store_root_changed = match (previous_store, next_store.as_ref()) {
-        (Some(previous), Some(next)) => !crate::namespace::paths_match(
-            previous.root(),
-            &pinned_identity.map_or_else(
+        (Some(previous), Some(next)) => {
+            let intended = pinned_identity.map_or_else(
                 || next.root().to_path_buf(),
                 |path| path.with_extension("kinewright-assets"),
-            ),
-        )
-        .unwrap_or(false),
+            );
+            previous.root() != intended
+                && !crate::namespace::paths_match(previous.root(), &intended).unwrap_or(false)
+        }
         (None, Some(_)) => true,
         _ => false,
     };
     if store_root_changed || next_store.is_none() {
         transfer_models(
             incoming.inspection_document().unwrap_or(document),
-            core,
+            cores,
             previous_store,
             next_store.as_ref(),
         )?;

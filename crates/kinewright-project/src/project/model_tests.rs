@@ -34,7 +34,7 @@ fn save(
         &document,
         &writer,
         Some(previous),
-        core,
+        std::slice::from_ref(core),
     )
 }
 
@@ -266,4 +266,47 @@ fn save_in_place_with_missing_model_directory_preserves_the_edits() {
     let target = dir.path("elsewhere.kinewright");
     assert!(save(&core, &target, &old).is_err());
     assert!(!target.exists());
+}
+
+#[test]
+fn save_as_copies_branch_documents_and_undone_imports_without_changing_the_live_cut() {
+    let dir = TempDirectory::new("bl1-save-branches");
+    let before = dir.path("before.kinewright");
+    let target = dir.path("after.kinewright");
+    let old = LutStore::for_project(&before).unwrap();
+    let store = ModelStore::from_lut_store(&old);
+    let source = dir.path("branch.glb");
+    let first = import(&store, &source, 0.0);
+    let second = import(&store, &source, 0.25);
+    let unused = import(&store, &source, -0.25);
+    let document = Document::default();
+    let live = Core::for_test(document.clone()).unwrap();
+    let branch = Core::for_test(Document {
+        model_assets: vec![first.clone()],
+        ..Document::default()
+    })
+    .unwrap();
+    branch
+        .request(Command::Do(Operation::UpdateModelAsset {
+            asset: second.clone(),
+        }))
+        .unwrap();
+    branch.request(Command::Undo).unwrap();
+    let writer = crate::lockfile::acquire_gui_project_lock(&target)
+        .unwrap()
+        .handle;
+    write_project_bytes_with_history(
+        &serialize_project_document(&document).unwrap(),
+        &document,
+        &writer,
+        Some(&old),
+        &[live, branch],
+    )
+    .unwrap();
+    fs::rename(old.root(), dir.path("offline")).unwrap();
+    let copy = ModelStore::for_project(&target).unwrap();
+    copy.verify(&first).unwrap();
+    copy.verify(&second).unwrap();
+    assert!(!copy.path_for(&unused.sha256).unwrap().exists());
+    assert_eq!(load_document(&target).unwrap().0, document);
 }

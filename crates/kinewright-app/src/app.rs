@@ -1828,13 +1828,31 @@ impl KinewrightApp {
             }
             Ok(_) => {}
         }
-        let mut report = match kinewright_project::project::write_project_bytes_with_history(
-            &json,
-            to_write,
-            &writer,
-            previous_store.as_ref(),
-            &self.focused().core,
-        ) {
+        let write = || {
+            let session = self.focused();
+            let path_update = save_as
+                .then(|| {
+                    session.agent_project_path.try_write().map_err(|_| {
+                        ProjectSaveError::Write("The project is busy. Try Save As again.".into())
+                    })
+                })
+                .transpose()?;
+            let histories: Vec<_> = std::iter::once(session.core.clone())
+                .chain(session.threads.iter().map(|thread| thread.branch.core()))
+                .collect();
+            let report = kinewright_project::project::write_project_bytes_with_history(
+                &json,
+                to_write,
+                &writer,
+                previous_store.as_ref(),
+                &histories,
+            )?;
+            if let Some(mut slot) = path_update {
+                *slot = Some(writer.resolved_identity().to_path_buf());
+            }
+            Ok(report)
+        };
+        let mut report = match write() {
             Ok(report) => report,
             Err(error) => {
                 rollback_sidecar_write(rollback_snapshot, self.focused_mut());
