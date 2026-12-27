@@ -590,6 +590,11 @@ shrank by 28 B and its description by 30 B. The served surface stays at
 The planner measures the recording before it proposes a sample edit.
 Generic edit plans cannot supply their own decoded length.
 
+MO9 adds `add_particle_clip` to `prepare_edit_plan`. The 187 internal
+capabilities occupy 596,684 B, including 412,949 B of input schemas and
+152,923 B of descriptions. The seven served tools still occupy 5,660 B,
+including 3,510 B of input schemas and 998 B of descriptions.
+
 ## Token telemetry
 
 `AgentEvent::Cost`, the chat UI, JSONL eval records, suite totals, and the

@@ -836,6 +836,9 @@ fn render_generated_kind(content: &ClipContent) -> Option<String> {
             color.r, color.g, color.b
         )),
         ClipContent::Shape(shape) => Some(render_shape(*shape)),
+        ClipContent::Particles(preset) => {
+            Some(format!("particles={}", preset.label().to_ascii_lowercase()))
+        }
         ClipContent::SampleAudio(audio) => Some(format!(
             "audio_at={} source_samples={}..{} rate=48000",
             audio.at, audio.source.start, audio.source.end

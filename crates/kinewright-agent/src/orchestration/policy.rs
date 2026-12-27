@@ -99,6 +99,7 @@ operation_names! {
     SetClipTimeRemap => "set_clip_time_remap", TrimRemappedClip => "trim_remapped_clip",
     SetClipParent => "set_clip_parent",
     AddShapeClip => "add_shape_clip", SetShapeKind => "set_shape_kind",
+    AddParticleClip => "add_particle_clip",
 }
 
 #[derive(Clone, Copy)]
@@ -642,7 +643,8 @@ impl TaskPolicy {
                 self.track(document, *track, tracks)?;
                 self.fields(&["track.clips"])?;
             }
-            Operation::AddShapeClip { track, effects, .. } => {
+            Operation::AddShapeClip { track, effects, .. }
+            | Operation::AddParticleClip { track, effects, .. } => {
                 self.allow(Domain::Motion)?;
                 self.track(document, *track, tracks)?;
                 self.fields(&["track.clips"])?;
@@ -843,13 +845,20 @@ impl TaskPolicy {
                     }
                 }
                 let mut selected = false;
-                // Copying everything leaves a shape's look out for other clips.
-                let shaped = matches!(target.content, kinewright_core::ClipContent::Shape(_));
                 for effect in &source.effects {
-                    if names.as_ref().map_or(
-                        shaped || effect.name != kinewright_core::SHAPE_EFFECT,
-                        |names| names.contains(&effect.name),
-                    ) {
+                    let in_scope = match names {
+                        Some(names) => names.contains(&effect.name),
+                        None => match effect.name.as_str() {
+                            kinewright_core::SHAPE_EFFECT => {
+                                matches!(target.content, kinewright_core::ClipContent::Shape(_))
+                            }
+                            kinewright_core::PARTICLE_EFFECT => {
+                                matches!(target.content, kinewright_core::ClipContent::Particles(_))
+                            }
+                            _ => true,
+                        },
+                    };
+                    if in_scope {
                         selected = true;
                         self.effect(document, *from_clip, effect.id, tracks)?;
                         self.effect_value(effect)?;
@@ -1599,7 +1608,8 @@ fn effect_domain(name: &str) -> Result<Domain, String> {
         | "gaussian_blur"
         | "glow"
         | "drop_shadow"
-        | kinewright_core::SHAPE_EFFECT => Ok(Domain::Motion),
+        | kinewright_core::SHAPE_EFFECT
+        | kinewright_core::PARTICLE_EFFECT => Ok(Domain::Motion),
         _ => Err(format!("unclassified effect: {name}")),
     }
 }
@@ -2394,6 +2404,33 @@ mod tests {
         assert!(wrapper_only.validate_batch(&document, &edit).is_err());
         // The clip is not on the main timeline, so the bare edit names nothing.
         assert!(allowed.validate_batch(&document, &[audio(2, -40)]).is_err());
+    }
+
+    #[test]
+    fn particles_inside_a_shot_need_motion_and_the_inner_grant() {
+        let (document, mut motion) = shot_fixture(Role::Motion);
+        let add = Operation::AddParticleClip {
+            track: shot_track(&document, TrackKind::Video),
+            timeline_start: TimeCode(1_000),
+            duration: TimeCode(30),
+            preset: kinewright_core::ParticlePreset::Snow,
+            effects: vec![],
+        };
+        let tune = Operation::SetEffectParam {
+            clip: document.next_clip_id().unwrap(),
+            effect: EffectId(1),
+            name: "amount".into(),
+            value: ParamValue::Integer(400),
+        };
+        let edits = [add.inside(SHOT), tune.inside(SHOT)];
+        motion.validate_batch(&document, &edits).unwrap();
+        for role in [Role::Audio, Role::Colour, Role::Editor, Role::Reviewer] {
+            let mut other = motion.clone();
+            other.role = role;
+            assert!(other.validate_batch(&document, &edits).is_err());
+        }
+        motion.scope.operations.remove("add_particle_clip");
+        assert!(motion.validate_batch(&document, &edits).is_err());
     }
 
     #[test]
@@ -3269,29 +3306,46 @@ mod tests {
         );
     }
 
-    /// A shape's look stays behind when everything is copied to another clip,
-    /// so a colour editor may copy the grade.
     #[test]
     fn a_grade_is_copied_off_a_shape_without_its_look() {
-        let mut document = fixture();
-        let shape = document.next_clip_id().unwrap();
-        for operation in [
-            Operation::AddShapeClip {
+        copy_grade_without_look(
+            &Operation::AddShapeClip {
                 track: TrackId(1),
                 timeline_start: TimeCode(1_000),
                 duration: TimeCode(30),
                 shape: kinewright_core::ShapeKind::Ellipse,
                 effects: Vec::new(),
             },
-            Operation::AddEffect {
-                clip: shape,
-                effect: effect("primary_correction", 40),
+            kinewright_core::SHAPE_EFFECT,
+        );
+    }
+
+    #[test]
+    fn a_grade_is_copied_off_particles_without_the_emitter() {
+        copy_grade_without_look(
+            &Operation::AddParticleClip {
+                track: TrackId(1),
+                timeline_start: TimeCode(1_000),
+                duration: TimeCode(30),
+                preset: kinewright_core::ParticlePreset::Dust,
+                effects: Vec::new(),
             },
-        ] {
-            operation.apply(&mut document).unwrap();
+            kinewright_core::PARTICLE_EFFECT,
+        );
+    }
+
+    fn copy_grade_without_look(add: &Operation, intrinsic: &str) {
+        let mut document = fixture();
+        let clip = document.next_clip_id().unwrap();
+        add.apply(&mut document).unwrap();
+        Operation::AddEffect {
+            clip,
+            effect: effect("primary_correction", 40),
         }
+        .apply(&mut document)
+        .unwrap();
         let copy = |names| Operation::CopyClipAttributes {
-            from_clip: shape,
+            from_clip: clip,
             to_clip: ClipId(1),
             names,
             include_keyframes: false,
@@ -3304,7 +3358,7 @@ mod tests {
             .map(|effect| effect.name.as_str())
             .collect();
         assert_eq!(names, ["primary_correction"]);
-        let look = Some(vec![kinewright_core::SHAPE_EFFECT.to_owned()]);
+        let look = Some(vec![intrinsic.to_owned()]);
         assert!(colour.validate_batch(&document, &[copy(look)]).is_err());
     }
 

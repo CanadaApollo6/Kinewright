@@ -1185,6 +1185,7 @@ pub(crate) fn color_context_value_with_options(
                                 ClipContent::Title(_)
                                     | ClipContent::Solid(_)
                                     | ClipContent::Shape(_)
+                                    | ClipContent::Particles(_)
                             )
                         {
                             status["authored_signal"] = json!("sdr709");
@@ -1521,6 +1522,7 @@ fn clip_content_name(content: &ClipContent) -> &'static str {
         ClipContent::Solid(_) => "solid",
         ClipContent::Composite(_) => "composite",
         ClipContent::Shape(_) => "shape",
+        ClipContent::Particles(_) => "particles",
     }
 }
 

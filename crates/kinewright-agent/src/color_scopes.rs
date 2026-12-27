@@ -749,7 +749,11 @@ fn ensure_match_domain(document: &Document, clip: &Clip, at: TimeCode) -> Result
                 }
                 Ok(())
             }
-            Layer::Title(_) | Layer::Shape(_) | Layer::Solid(_) | Layer::Adjustment(_) => Ok(()),
+            Layer::Title(_)
+            | Layer::Shape(_)
+            | Layer::Particles(_)
+            | Layer::Solid(_)
+            | Layer::Adjustment(_) => Ok(()),
         }
     }
 

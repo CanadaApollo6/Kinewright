@@ -928,6 +928,9 @@ impl KinewrightMcp {
                 kinewright_media::TimelineVisualLayer::Shape(layer) => {
                     (layer.track, layer.clip, None)
                 }
+                kinewright_media::TimelineVisualLayer::Particles(layer) => {
+                    (layer.track, layer.clip, None)
+                }
                 kinewright_media::TimelineVisualLayer::Composite(layer) => {
                     (layer.track, layer.clip, None)
                 }
@@ -956,6 +959,7 @@ impl KinewrightMcp {
                         ClipContent::Solid(_) => "solid",
                         ClipContent::Composite(_) => "composite",
                         ClipContent::Shape(_) => "shape",
+                        ClipContent::Particles(_) => "particles",
                         _ => "adjustment",
                     };
                     active_rendered_layers.push(placed_layer(
@@ -1068,6 +1072,7 @@ impl KinewrightMcp {
                 | ClipContent::Adjustment
                 | ClipContent::Solid(_)
                 | ClipContent::Shape(_)
+                | ClipContent::Particles(_)
                 | ClipContent::Composite(_) => {
                     return Ok(color_proof_error_result(ColorProofError::RenderFailed {
                         stage: "visual_layer_resolution",
@@ -1475,6 +1480,7 @@ impl KinewrightMcp {
                         ClipContent::Solid(_) => "solid",
                         ClipContent::Composite(_) => "composite",
                         ClipContent::Shape(_) => "shape",
+                        ClipContent::Particles(_) => "particles",
                     },
                     "asset_id": active_asset.id.0,
                     "source": {
