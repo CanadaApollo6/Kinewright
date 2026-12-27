@@ -4,6 +4,7 @@ use std::{
     fs::{File, Metadata},
     os::unix::fs::MetadataExt as _,
     path::Path,
+    time::SystemTime,
 };
 
 use kinewright_core::{BlenderScene, BlenderSceneId};
@@ -34,6 +35,17 @@ impl From<Metadata> for Stamp {
     }
 }
 
+pub(super) fn original(project: &Path, scene: &BlenderScene) -> Result<(File, u64), String> {
+    let path = Path::new(&scene.source_path);
+    if scene.validate().is_err()
+        || !path.is_absolute()
+        || !imported_here(project, path, &scene.sha256)
+    {
+        return Err("Import this Blender scene in the current project first.".into());
+    }
+    files::source(path, MAX_SCENE)
+}
+
 /// Session-local hints for the bin. Explicit updates always read the source again.
 #[derive(Default)]
 pub struct SourceChecks {
@@ -48,14 +60,20 @@ impl SourceChecks {
         scene: &BlenderScene,
         cancelled: &dyn Fn() -> bool,
     ) -> bool {
-        let path = Path::new(&scene.source_path);
+        self.changed_at(project, scene, cancelled, SystemTime::now())
+    }
+
+    pub(super) fn changed_at(
+        &mut self,
+        project: &Path,
+        scene: &BlenderScene,
+        cancelled: &dyn Fn() -> bool,
+        now: SystemTime,
+    ) -> bool {
         !cancelled()
-            && scene.validate().is_ok()
-            && path.is_absolute()
-            && imported_here(project, path, &scene.sha256)
-            && files::source(path, MAX_SCENE)
+            && original(project, scene)
                 .ok()
-                .and_then(|(file, _)| self.digest(scene.id, file, cancelled))
+                .and_then(|(file, _)| self.digest(scene.id, file, cancelled, now))
                 .is_some_and(|digest| digest != scene.sha256)
     }
 
@@ -64,16 +82,27 @@ impl SourceChecks {
         id: BlenderSceneId,
         mut file: File,
         cancelled: &dyn Fn() -> bool,
+        now: SystemTime,
     ) -> Option<String> {
         let stamp = Stamp::from(file.metadata().ok()?);
+        if !(1..=MAX_SCENE).contains(&stamp.length) {
+            return None;
+        }
         if let Some((seen, digest)) = self.entries.get(&id)
             && *seen == stamp
         {
             return Some(digest.clone());
         }
-        let digest = files::sha(&mut file, stamp.length.min(MAX_SCENE), cancelled).ok()?;
+        let digest = files::sha(&mut file, stamp.length, cancelled).ok()?;
         if Stamp::from(file.metadata().ok()?) != stamp {
             return None;
+        }
+        // A second write within one filesystem clock tick can keep the same stamp.
+        let now = now.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs();
+        let latest = stamp.changed.0.max(stamp.modified.0).cast_unsigned();
+        if now.saturating_sub(latest) < 2 {
+            self.entries.remove(&id);
+            return Some(digest);
         }
         if self.entries.len() >= BlenderScene::PROJECT_LIMIT && !self.entries.contains_key(&id) {
             self.entries.clear();

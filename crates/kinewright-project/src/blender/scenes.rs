@@ -132,8 +132,12 @@ impl Job<'_> {
         id: BlenderSceneId,
         title: String,
         source_path: String,
+        previous: Option<&str>,
     ) -> Result<Inspected, String> {
         let (stage, sha256) = self.stage_source(input, length)?;
+        if previous == Some(&sha256) {
+            return Err("The Blender scene has not changed.".into());
+        }
         let scene = BlenderScene {
             id,
             title,
@@ -177,8 +181,32 @@ impl Job<'_> {
             id,
             title.into(),
             path.to_str().ok_or("Choose a UTF-8 scene path.")?.into(),
+            None,
         )?;
         remember(&self.project, &path, &inspected.scene.sha256)?;
+        Ok(inspected)
+    }
+
+    /// Read an updated source from the path originally approved for this project.
+    ///
+    /// # Errors
+    /// Refuses unrecognized sources, unchanged files, and failed imports.
+    pub fn update(&self, scene: &BlenderScene) -> Result<Inspected, String> {
+        self.check()?;
+        let (file, length) = super::sources::original(&self.project, scene)?;
+        let inspected = self.save(
+            file,
+            length,
+            scene.id,
+            scene.title.clone(),
+            scene.source_path.clone(),
+            Some(&scene.sha256),
+        )?;
+        remember(
+            &self.project,
+            Path::new(&scene.source_path),
+            &inspected.scene.sha256,
+        )?;
         Ok(inspected)
     }
 
@@ -211,6 +239,7 @@ impl Job<'_> {
             id,
             "Generated scene".into(),
             "Generated in Blender".into(),
+            None,
         )
     }
 }

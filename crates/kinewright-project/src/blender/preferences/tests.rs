@@ -56,6 +56,7 @@ fn machine_choice_project_consent_and_active_job_ownership() {
         digest: executable(&program, &|| false).unwrap(),
     };
     assert!(!installation.approved());
+    assert!(Installation::confirmed(&|| false).unwrap().is_none());
     installation.approve().unwrap();
     assert!(installation.approved());
     let mut changed = installation.clone();
@@ -63,9 +64,11 @@ fn machine_choice_project_consent_and_active_job_ownership() {
     assert!(!changed.approved());
     check_job(&project, &installation);
     check_source(&project, &other, &temp);
+    check_update(&project, &installation, &temp);
     fs::write(&program, b"different").unwrap();
     assert!(installation.verify(&|| false).is_err());
     assert!(installation.approve().is_err());
+    assert!(Installation::confirmed(&|| false).unwrap().is_none());
 }
 
 fn check_source(project: &Path, other: &Path, temp: &TempDirectory) {
@@ -80,23 +83,30 @@ fn check_source(project: &Path, other: &Path, temp: &TempDirectory) {
     };
     remember(project, &source, &scene.sha256).unwrap();
     assert!(!source_changed(project, &scene, &|| false));
-    fs::File::open(&source)
-        .unwrap()
-        .set_modified(std::time::SystemTime::UNIX_EPOCH)
-        .unwrap();
     let mut watcher = crate::blender::SourceChecks::default();
     let polls = std::cell::Cell::new(0);
     let keep_going = || {
         polls.set(polls.get() + 1);
         false
     };
-    assert!(!watcher.changed(project, &scene, &keep_going));
-    let first = polls.replace(0);
-    assert!(!watcher.changed(project, &scene, &keep_going));
-    assert!(polls.get() < first, "a repeated check hashed the same file");
+    let stamp = fs::metadata(&source).unwrap().modified().unwrap();
+    let later = stamp + std::time::Duration::from_secs(5);
+    let mut check = |time| {
+        polls.set(0);
+        assert!(!watcher.changed_at(project, &scene, &keep_going, time));
+        polls.get()
+    };
+    let first = check(stamp);
+    assert_eq!(check(stamp), first, "same-tick changes need another read");
+    assert_eq!(check(later), first);
+    assert!(
+        check(later) < first,
+        "a repeated check hashed the same file"
+    );
     let another = temp.path("duplicate.blend");
     fs::copy(&source, &another).unwrap();
-    remember(project, &another, &scene.sha256).unwrap();
+    fs::write(&source, b"").unwrap();
+    assert!(!watcher.changed(project, &scene, &|| false));
     fs::write(&source, b"new file").unwrap();
     assert!(watcher.changed(project, &scene, &|| false));
     assert!(!watcher.changed(other, &scene, &|| false));
@@ -106,6 +116,31 @@ fn check_source(project: &Path, other: &Path, temp: &TempDirectory) {
     assert!(!source_changed(project, &scene, &|| true));
     fs::rename(another, &source).unwrap();
     assert!(!watcher.changed(project, &scene, &|| false));
+}
+
+fn check_update(project: &Path, installation: &Installation, temp: &TempDirectory) {
+    let media = FfmpegMediaEngine::legacy_fixture().unwrap();
+    let job = Job::start(project, installation, &media, &|| false).unwrap();
+    let path = temp.path("update.blend");
+    fs::write(&path, b"same").unwrap();
+    let scene = BlenderScene {
+        id: BlenderSceneId(2),
+        title: "Test".into(),
+        source_path: path.to_str().unwrap().into(),
+        sha256: sha256_bytes(b"same"),
+        byte_len: 4,
+    };
+    assert!(
+        job.update(&scene)
+            .unwrap_err()
+            .contains("Import this Blender scene")
+    );
+    remember(project, &path, &scene.sha256).unwrap();
+    assert!(job.update(&scene).unwrap_err().contains("has not changed"));
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(temp.path("original.blend"), &path).unwrap();
+    let problem = job.update(&scene).unwrap_err();
+    assert_eq!(problem, files::source(&path, files::MAX_SCENE).unwrap_err());
 }
 
 fn check_job(project: &Path, installation: &Installation) {

@@ -149,6 +149,28 @@ impl Installation {
             .map_err(err)?;
         let _lock = reserve()?;
         let digest = executable(&path, cancelled)?;
+        Self::probe(path, digest, cancelled)
+    }
+
+    /// Recheck the installation the user chose. Never launch a new or changed
+    /// program in response to a background request.
+    ///
+    /// # Errors
+    /// Returns an error if the isolated version check cannot run.
+    pub fn confirmed(cancelled: &dyn Fn() -> bool) -> Result<Option<Self>, String> {
+        let Some(saved) = chosen() else {
+            return Ok(None);
+        };
+        let _lock = reserve()?;
+        if saved.verify(cancelled).is_err() {
+            files::check(cancelled)?;
+            return Ok(None);
+        }
+        let found = Self::probe(saved.path, saved.digest, cancelled)?;
+        Ok(found.approved().then_some(found))
+    }
+
+    fn probe(path: PathBuf, digest: String, cancelled: &dyn Fn() -> bool) -> Result<Self, String> {
         let result = Stage::new()?.run(&path, None, cancelled, &mut |_| {})?;
         result.report.check("verify this installation")?;
         let version = Version::parse(&result.report.output)?;
