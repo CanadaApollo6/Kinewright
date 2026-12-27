@@ -450,6 +450,7 @@ pub fn validate_local_control_operations(
                 | kinewright_core::Operation::AddModelAsset { .. }
                 | kinewright_core::Operation::UpdateModelAsset { .. }
                 | kinewright_core::Operation::RemoveModelAsset { .. }
+                | kinewright_core::Operation::SetBlenderScene { .. }
         )
     }) {
         return Err("external media/LUT fixture adapter pending; NOT RUN".into());

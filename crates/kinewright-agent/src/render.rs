@@ -71,6 +71,13 @@ pub fn render_timeline_state(document: &Document) -> String {
             model.ignored_extensions
         );
     }
+    for scene in &document.blender_scenes {
+        let _ = writeln!(
+            output,
+            "blender_scene {} {:?} byte_len={}",
+            scene.id, scene.title, scene.byte_len
+        );
+    }
     for track in &document.tracks {
         let kind = track_kind_name(track.kind);
         let _ = writeln!(
@@ -1853,6 +1860,7 @@ pub(crate) mod tests {
             audio_mix: kinewright_core::AudioMix::default(),
             lut_assets: Vec::new(),
             model_assets: Vec::new(),
+            blender_scenes: Vec::new(),
             tracks: vec![Track {
                 id: TrackId(7),
                 kind: TrackKind::Video,
@@ -2933,6 +2941,26 @@ assets:
             ),
             "{state}"
         );
+    }
+
+    #[test]
+    fn a_blender_scene_is_listed_without_where_it_came_from() {
+        let mut document = Document::default();
+        document.blender_scenes.push(kinewright_core::BlenderScene {
+            id: kinewright_core::BlenderSceneId(4),
+            sha256: "e".repeat(64),
+            byte_len: 9,
+            title: "phone".into(),
+            source_path: "/private/phone.blend".into(),
+        });
+        let state = render_timeline_state(&document);
+        assert!(
+            state
+                .lines()
+                .any(|line| line == "blender_scene 4 \"phone\" byte_len=9"),
+            "{state}"
+        );
+        assert!(!state.contains("private"), "{state}");
     }
 
     #[test]

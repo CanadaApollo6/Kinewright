@@ -5603,6 +5603,7 @@ mod tests {
             color_context: ColorContext::default(),
             lut_assets: Vec::new(),
             model_assets: Vec::new(),
+            blender_scenes: Vec::new(),
             fps: Rational::new(30, 1).expect("valid fps"),
             resolution: (1920, 1080),
             duration: kinewright_core::TimeCode(100),

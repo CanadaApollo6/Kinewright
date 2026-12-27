@@ -3315,10 +3315,7 @@ impl KinewrightMcp {
                 "RelinkAsset cannot be submitted through apply_edit_plan; use relink_media so the replacement is probed and hashed first",
             ));
         }
-        if let Some(refusal) = operations
-            .iter()
-            .find_map(crate::runtime::model_catalog_refusal)
-        {
+        if let Some(refusal) = operations.iter().find_map(crate::runtime::catalog_refusal) {
             return Ok(error_text(refusal));
         }
         if operations
@@ -7326,6 +7323,7 @@ mod tests {
             color_context: kinewright_core::ColorContext::default(),
             lut_assets: Vec::new(),
             model_assets: Vec::new(),
+            blender_scenes: Vec::new(),
         };
         let media = Arc::new(NoopMedia::default());
         (Core::for_test(document).unwrap(), media.clone(), media)
@@ -12416,6 +12414,7 @@ mod tests {
             color_context: kinewright_core::ColorContext::default(),
             lut_assets: Vec::new(),
             model_assets: Vec::new(),
+            blender_scenes: Vec::new(),
         };
         let media = Arc::new(NoopMedia {
             thumbnail_frames: (0..TRACKED_SHOT_FRAMES)
@@ -17152,6 +17151,7 @@ mod tests {
             "AddModelAsset",
             "UpdateModelAsset",
             "RemoveModelAsset",
+            "SetBlenderScene",
             "RelinkAsset",
             "SetMotionTrack",
             "PasteClips",
@@ -18519,6 +18519,8 @@ mod tests {
     ///   unchanged.
     /// - `plan_camera_match` moves the registry from 618,666 to 621,354 bytes
     ///   (+1,783 schema, +741 descriptions). The served tools stay unchanged.
+    /// - Core's note that a shot cannot hold `SetBlenderScene` adds 2 schema
+    ///   bytes to `in_composite`.
     #[test]
     fn served_surface_is_small_and_keeps_the_internal_registry_discoverable() {
         let registry = KinewrightMcp::capability_tools().unwrap();
@@ -18546,11 +18548,11 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (621_354, 5_660),
+            (621_356, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 429_887,
+            registry_metrics.input_schema_bytes, 429_889,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
@@ -22255,6 +22257,7 @@ mod tests {
             color_context: kinewright_core::ColorContext::default(),
             lut_assets: Vec::new(),
             model_assets: Vec::new(),
+            blender_scenes: Vec::new(),
             tracks: vec![
                 Track {
                     id: TrackId(1),
@@ -23614,6 +23617,7 @@ mod tests {
             color_context: kinewright_core::ColorContext::default(),
             lut_assets: Vec::new(),
             model_assets: Vec::new(),
+            blender_scenes: Vec::new(),
         }
     }
 

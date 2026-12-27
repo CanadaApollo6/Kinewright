@@ -382,7 +382,7 @@ impl PreparedPlanStore {
                 "AddLutAsset is only available through import_lut_asset, which parses, hashes, and stores the .cube bytes before registering the record".to_owned(),
             ));
         }
-        if let Some(refusal) = operations.iter().find_map(model_catalog_refusal) {
+        if let Some(refusal) = operations.iter().find_map(catalog_refusal) {
             return Err(PreparePlanError::UnsupportedOperation(refusal.to_owned()));
         }
         let mut candidate = document.clone();
@@ -571,14 +571,19 @@ pub(crate) fn shot_edit_operation(value: Value) -> Result<Value, String> {
 pub(crate) const MODEL_CATALOG_REFUSAL: &str =
     "Model catalog edits are unavailable. Use import_model to register a verified GLB.";
 
-pub(crate) fn model_catalog_refusal(operation: &Operation) -> Option<&'static str> {
-    matches!(
-        operation.edit(),
+pub(crate) const BLENDER_SCENE_REFUSAL: &str =
+    "Blender scene edits are unavailable. Use inspect_blender_scene to register a checked scene.";
+
+/// Models and Blender scenes name stored files, so only the tool that checked
+/// and copied a file may record it.
+pub(crate) fn catalog_refusal(operation: &Operation) -> Option<&'static str> {
+    match operation.edit() {
         Operation::AddModelAsset { .. }
-            | Operation::UpdateModelAsset { .. }
-            | Operation::RemoveModelAsset { .. }
-    )
-    .then_some(MODEL_CATALOG_REFUSAL)
+        | Operation::UpdateModelAsset { .. }
+        | Operation::RemoveModelAsset { .. } => Some(MODEL_CATALOG_REFUSAL),
+        Operation::SetBlenderScene { .. } => Some(BLENDER_SCENE_REFUSAL),
+        _ => None,
+    }
 }
 
 /// The capability that writes `operation`, when a hand-written one is refused.
@@ -591,7 +596,7 @@ pub(crate) fn written_by_a_planner(operation: &Operation) -> Option<&'static str
             Some("Sample edits require a measured recording.")
         }
         Operation::PasteClips { .. } => Some("Paste clips through plan_paste_clips."),
-        _ => model_catalog_refusal(operation),
+        _ => catalog_refusal(operation),
     }
 }
 
@@ -892,6 +897,40 @@ mod tests {
             ),
             Err(PreparePlanError::UnsupportedOperation(_))
         ));
+    }
+
+    #[test]
+    fn a_plan_cannot_register_a_blender_scene() {
+        let register = Operation::SetBlenderScene {
+            scene: kinewright_core::BlenderScene {
+                id: kinewright_core::BlenderSceneId(1),
+                sha256: "e".repeat(64),
+                byte_len: 9,
+                title: "phone".into(),
+                source_path: "phone.blend".into(),
+            },
+            previous_sha256: None,
+        };
+        for operation in [
+            register.clone(),
+            register.inside(kinewright_core::CompositeId(1)),
+        ] {
+            let written = serde_json::to_value(&operation).unwrap();
+            let error = decode_plan_operations(vec![written]).unwrap_err();
+            assert!(
+                error.to_string().contains("inspect_blender_scene"),
+                "{error}"
+            );
+            assert!(matches!(
+                PreparedPlanStore::default().prepare_operations(
+                    TimelineRevision::default(),
+                    TimelineRevision::default(),
+                    &Document::default(),
+                    vec![operation],
+                ),
+                Err(PreparePlanError::UnsupportedOperation(_))
+            ));
+        }
     }
 
     #[test]
