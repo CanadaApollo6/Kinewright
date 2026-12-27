@@ -3,6 +3,8 @@ use glam::Vec3;
 use kinewright_core::MediaError;
 use serde_json::{Value, json};
 
+mod screen;
+
 struct Fixture {
     root: Value,
     bytes: Vec<u8>,

@@ -1,11 +1,13 @@
 use super::{Draw, Material, Primitive, Scene, Texture, Vertex, Wrap};
 use glam::{DMat4, DVec3, Vec3};
 use kinewright_core::MediaError;
+pub(crate) use screen::ScreenPart;
 use std::ops::Range;
 
 mod animation;
 mod document;
 mod geometry;
+mod screen;
 mod surface;
 #[cfg(test)]
 mod tests;
@@ -249,6 +251,22 @@ impl Scene {
             return Err(invalid("Invalid model animation time."));
         }
         self.rig.draws(seconds)
+    }
+
+    pub(crate) fn screen_part(&self, _draw: usize) -> Option<&ScreenPart> {
+        None
+    }
+
+    pub(crate) fn screen_parts(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    pub(crate) fn screen_draw(&self, _key: &str) -> Option<usize> {
+        None
+    }
+
+    pub(crate) fn floor_y(&self) -> f32 {
+        0.
     }
 
     fn resident_bytes(&self) -> u64 {
