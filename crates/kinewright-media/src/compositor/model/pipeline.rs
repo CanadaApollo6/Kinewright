@@ -273,6 +273,11 @@ impl Pipelines {
         });
         (pipeline, &parts.uniforms, &parts.maps)
     }
+
+    #[cfg(test)]
+    pub(super) fn has_pick_pipeline(&self) -> bool {
+        self.pick.get().is_some()
+    }
 }
 
 fn create_pipeline(
