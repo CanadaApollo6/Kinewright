@@ -20129,6 +20129,74 @@ mod tests {
         );
     }
 
+    fn paced_selection(
+        transcript: &AssetTranscript,
+        silences: &AssetSilences,
+        maximum: i64,
+    ) -> super::media_analysis::DialogueSelection {
+        let (mut asset, _, _) = dialogue_with_fillers();
+        asset.duration = silences.source_frames;
+        dialogue_selection(
+            &asset,
+            transcript,
+            silences,
+            TimeCode(20),
+            true,
+            DialoguePacingSettings {
+                retained_pause: TimeCode(9),
+                filler_padding: TimeCode(3),
+                maximum_filler_bridge_pause: Some(TimeCode(maximum)),
+            },
+            TimeCode::ZERO..asset.duration,
+        )
+    }
+
+    #[test]
+    fn dialogue_cleanup_cuts_overlapping_fillers_as_one_run() {
+        let (_, mut transcript, silences) = dialogue_with_fillers();
+        transcript.words[1].source_end = TimeCode(31);
+        let selection = paced_selection(&transcript, &silences, 0);
+        assert_eq!(
+            selection.kept_source_ranges,
+            [TimeCode(0)..TimeCode(15), TimeCode(50)..TimeCode(120)]
+        );
+        assert_eq!(selection.filler_bridges.len(), 1);
+        assert_eq!(
+            selection.filler_bridges[0].retained_pause_source_frames,
+            TimeCode::ZERO
+        );
+    }
+
+    #[test]
+    fn dialogue_cleanup_never_counts_another_word_as_part_of_the_pause() {
+        let (_, mut transcript, silences) = dialogue_with_fillers();
+        transcript.words.push(TranscriptWord {
+            text: "so".to_owned(),
+            source_start: TimeCode(17),
+            source_end: TimeCode(20),
+            speaker: None,
+        });
+        let selection = paced_selection(&transcript, &silences, 12);
+        assert!(selection.filler_bridges.is_empty());
+    }
+
+    #[test]
+    fn dialogue_filler_bridge_requires_both_acoustic_edges_inside_the_take() {
+        let (_, transcript, mut silences) = dialogue_with_fillers();
+        silences.spans[0].source_start = TimeCode(10);
+        silences.spans[1].source_end = TimeCode(53);
+        for range in [TimeCode(11)..TimeCode(60), TimeCode(5)..TimeCode(52)] {
+            let bridges = dialogue_filler_bridges(
+                &transcript,
+                &silences,
+                Some(TimeCode(12)),
+                TimeCode(20),
+                &range,
+            );
+            assert!(bridges.is_empty(), "{range:?}: {bridges:?}");
+        }
+    }
+
     #[test]
     fn dialogue_filler_bridge_caps_long_pauses_and_preserves_shorter_ones() {
         let (asset, transcript, silences) = dialogue_with_fillers();
@@ -20227,14 +20295,24 @@ mod tests {
             ],
         };
 
-        let bridges = dialogue_filler_bridges(
-            &transcript,
-            &silences,
-            Some(TimeCode(12)),
-            TimeCode(20),
-            &(TimeCode::ZERO..silences.source_frames),
+        let selection = paced_selection(&transcript, &silences, 31);
+        assert_eq!(
+            selection.kept_source_ranges,
+            [TimeCode(0)..TimeCode(124), TimeCode(219)..TimeCode(331)]
+        );
+        let bridge = &selection.filler_bridges[0];
+        assert_eq!(bridge.retained_pause_source_frames, TimeCode(31));
+        assert_eq!(
+            (bridge.cut_start, bridge.cut_end),
+            (TimeCode(124), TimeCode(219))
         );
 
+        let selection = paced_selection(&transcript, &silences, 12);
+        assert_eq!(
+            selection.kept_source_ranges,
+            [TimeCode(0)..TimeCode(114), TimeCode(228)..TimeCode(331)]
+        );
+        let bridges = selection.filler_bridges;
         assert_eq!(bridges.len(), 1);
         assert_eq!(bridges[0].source_start, TimeCode(108));
         assert_eq!(bridges[0].source_end, TimeCode(234));
