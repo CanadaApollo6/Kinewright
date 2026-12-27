@@ -98,8 +98,8 @@ impl Fixture {
         before();
         child.stdin.take().unwrap().write_all(answer).unwrap();
         let code = child.wait().unwrap().code();
-        assert_eq!(code, Some(i32::from(!success)), "{review}");
         self.released();
+        assert_eq!(code, Some(i32::from(!success)), "{review}");
         review
     }
 }
@@ -199,6 +199,14 @@ fn stale_and_unreadable_discoveries_report_typed_warnings_on_stderr() {
     assert_eq!(warning["code"], "lock_reclaimed");
     assert_eq!(warning["previous_pid"], std::process::id());
     fixture.released();
+    let reader = acquire_gui_project_lock(&fixture.project).unwrap().handle;
+    let admitted = kinewright_project::decisions::read_local_project(&reader).unwrap();
+    let history = kinewright_project::decisions::Log::open(&reader, &admitted).unwrap();
+    assert_eq!(
+        history.warning().unwrap()["previous_pid"],
+        std::process::id()
+    );
+    reader.release().unwrap();
     fs::write(discovery, b"unreadable").unwrap();
     let result = fixture.run(&[]);
     assert!(result.status.success(), "{result:?}");
@@ -264,8 +272,93 @@ fn terminal_changes_reopen_page_and_require_the_reviewed_project_and_log() {
     let review = fixture.confirm("reattach", b"no\n", || {}, false);
     assert!(review.contains("It hid the pass") && review.contains("Reason 8"));
     assert_eq!(fs::read(&fixture.log).unwrap(), bytes);
+    fixture.confirm(
+        "reattach",
+        b"yes\n",
+        || replace(&fixture.project, PROJECT),
+        false,
+    );
+    assert_eq!(fs::read(&fixture.log).unwrap(), bytes);
+    assert!(!fixture.run(&["list"]).status.success());
     fixture.confirm("reattach", b"yes\n", || {}, true);
     assert_eq!(fixture.read(&["history", "d1"]), page);
     assert_eq!(fs::read(&fixture.project).unwrap(), PROJECT);
     assert_eq!(fs::read(incident).unwrap(), b"unchanged");
+}
+
+#[test]
+fn asking_for_help_or_naming_a_missing_project_does_not_create_a_lock() {
+    let fixture = Fixture::new();
+    let top = fixture.command(BIN).arg("--help").output().unwrap();
+    assert!(top.status.success());
+    let help = String::from_utf8(top.stdout).unwrap();
+    assert!(help.contains("decisions") && help.contains("mcp-stdio"));
+    for arg in ["missing.kinewright", "tmp", "list", "--help", "-h"] {
+        let output = fixture
+            .command(BIN)
+            .current_dir(fixture.dir.root())
+            .args(["decisions", arg])
+            .output()
+            .unwrap();
+        let path = fixture.dir.path(arg);
+        assert!(
+            !kinewright_project::lockfile::lockfile_path_for_project(Some(&path))
+                .unwrap()
+                .exists()
+        );
+        if arg.starts_with('-') {
+            assert!(output.status.success(), "{output:?}");
+            let usage = String::from_utf8(output.stdout).unwrap();
+            assert!(
+                usage.contains("reattach") && usage.contains("history"),
+                "{usage}"
+            );
+        } else {
+            assert!(!output.status.success());
+        }
+    }
+}
+
+#[test]
+fn interrupting_a_confirmation_releases_the_project() {
+    let fixture = Fixture::new();
+    fixture.confirm("style Lower case", b"\x03", || {}, false);
+    assert!(!fixture.log.exists());
+    assert_eq!(fixture.read(&[]), json!([]));
+    assert!(!fixture.log.exists());
+}
+
+#[test]
+fn a_different_file_with_the_same_stem_cannot_consume_a_reclaim_notice() {
+    let fixture = Fixture::new();
+    let owner = acquire_gui_project_lock(&fixture.project).unwrap().handle;
+    let discovery = owner.discovery.clone();
+    let busy = fixture.run(&[]);
+    assert!(!busy.status.success());
+    assert!(String::from_utf8_lossy(&busy.stderr).contains("/decisions"));
+    drop(owner);
+    let saved = fs::read(&discovery).unwrap();
+    for (extension, bytes) in [
+        ("json", PROJECT),
+        ("kinewright-incidents", &b"incidents"[..]),
+    ] {
+        let other = fixture.project.with_extension(extension);
+        fs::write(&other, bytes).unwrap();
+        let output = fixture
+            .command(BIN)
+            .arg("decisions")
+            .arg(&other)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert_eq!(fs::read(&discovery).unwrap(), saved);
+        assert!(!fixture.log.exists());
+    }
+    let result = fixture.run(&[]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&result.stderr).unwrap()["previous_pid"],
+        std::process::id()
+    );
+    fixture.released();
 }

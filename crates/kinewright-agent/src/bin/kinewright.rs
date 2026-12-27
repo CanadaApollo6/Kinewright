@@ -7,9 +7,16 @@ use kinewright_agent::writer_host::{
 };
 use std::io::{BufRead as _, Read as _, Write as _};
 
+const HOST_USAGE: &str =
+    "Usage: kinewright host|attach|mcp-stdio (private JSON bootstrap on stdin)";
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     let mode = args.next().unwrap_or_else(|| "attach".into());
+    if mode == "--help" || mode == "-h" {
+        println!("{}\n{HOST_USAGE}", decisions::USAGE);
+        return Ok(());
+    }
     if mode == "decisions" {
         return decisions::run(args);
     }
@@ -74,9 +81,10 @@ fn run_host(mode: &str) -> Result<(), HostError> {
             }
         }
         _ => {
-            return Err(HostError::Protocol(
-                "usage: kinewright host|attach|mcp-stdio (private JSON bootstrap on stdin)".into(),
-            ));
+            return Err(HostError::Protocol(format!(
+                "{}\n{HOST_USAGE}",
+                decisions::USAGE
+            )));
         }
     }
     Ok(())

@@ -1,7 +1,9 @@
 use kinewright_project::{
-    AcquiredLock, LockMode, LockfileError, LockfileHandle, acquire_project_lock,
+    AcquiredLock, LockfileError, LockfileHandle,
     decisions::{Author, Log, Request, parse, read_local_project},
-    default_recovery_directory, reclaim_warning_json, reclaim_warning_json_unreadable,
+    default_recovery_directory,
+    lockfile::acquire_decisions_lock,
+    reclaim_warning_json, reclaim_warning_json_unreadable,
 };
 use std::{
     error::Error,
@@ -10,15 +12,26 @@ use std::{
     path::Path,
 };
 
+pub(super) const USAGE: &str = "Usage: kinewright decisions <project> [command]
+  list
+  history [dN] [offset]
+  goal|style|choice <text> [| <reason>]
+  avoid <text> | <reason>
+  revise dN.V <text> | <reason>
+  retire dN.V | <reason>
+  reattach";
+
 enum Command {
     Editor(Request),
     Reattach,
 }
 
 pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
-    let project = args
-        .next()
-        .ok_or("Usage: kinewright decisions <project> [command]")?;
+    let project = args.next().ok_or(USAGE)?;
+    if project == "-h" || project == "--help" {
+        println!("{USAGE}");
+        return Ok(());
+    }
     let tail = args
         .map(OsString::into_string)
         .collect::<Result<Vec<_>, _>>()
@@ -30,14 +43,13 @@ pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dy
     };
 
     let recovery = default_recovery_directory()?;
-    let acquired =
-        match acquire_project_lock(Path::new(&project), LockMode::Headless, "", &recovery) {
-            Ok(acquired) => acquired,
-            Err(LockfileError::Contention { .. }) => {
-                return Err("The project is open. Use /decisions in the editor.".into());
-            }
-            Err(error) => return Err(error.into()),
-        };
+    let acquired = match acquire_decisions_lock(Path::new(&project), &recovery) {
+        Ok(acquired) => acquired,
+        Err(LockfileError::Contention { .. }) => {
+            return Err("The project is open. Use /decisions in the editor.".into());
+        }
+        Err(error) => return Err(error.into()),
+    };
     let result = execute(&acquired, command);
     let verified = acquired.handle.verify();
     let released = acquired.handle.release();
@@ -109,13 +121,34 @@ fn confirm(
             project.as_os_str().as_encoded_bytes().escape_ascii()
         )?,
     }
-    review(&mut out)?;
-    writeln!(out, "Type yes to confirm.")?;
-    out.flush()?;
-    let mut answer = Vec::new();
-    input.lock().take(4).read_until(b'\n', &mut answer)?;
-    if answer != b"yes\n" {
-        return Err("Cancelled.".into());
-    }
-    Ok(())
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()?;
+    runtime.block_on(async {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut hangup = signal(SignalKind::hangup())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        review(&mut out)?;
+        rustix::termios::tcflush(&input, rustix::termios::QueueSelector::IFlush)?;
+        writeln!(out, "Type yes to confirm.")?;
+        out.flush()?;
+        let (send, answer) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new().spawn(move || {
+            let mut bytes = Vec::new();
+            let read = input.lock().take(4).read_until(b'\n', &mut bytes);
+            let _ = send.send(read.map(|_| bytes == b"yes\n"));
+        })?;
+        let confirmed = tokio::select! {
+            biased;
+            _ = interrupt.recv() => false,
+            _ = hangup.recv() => false,
+            _ = terminate.recv() => false,
+            value = answer => value??,
+        };
+        if !confirmed {
+            return Err("Cancelled.".into());
+        }
+        Ok(())
+    })
 }
