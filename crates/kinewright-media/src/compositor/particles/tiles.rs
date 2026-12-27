@@ -97,3 +97,10 @@ pub(super) fn bin(particles: &[Instance], width: u32, height: u32) -> Tiles {
     }
     tiles
 }
+
+#[cfg(test)]
+impl Tile {
+    pub(super) fn population(&self) -> u32 {
+        self.slots.iter().map(|word| word.count_ones()).sum()
+    }
+}

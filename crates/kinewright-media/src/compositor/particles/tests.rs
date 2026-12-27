@@ -633,3 +633,29 @@ fn packed_tiles_keep_slot_order_and_support_through_a_partial_batch() {
         }
     }
 }
+
+#[test]
+fn diagonal_sparks_visit_a_strip_of_tiles_at_the_particle_limit() {
+    let preset = ParticlePreset::Sparks;
+    let look = ParticleLook {
+        direction_tenths: 450,
+        speed_basis_points: 36_000,
+        shutter_degrees: 360,
+        lifetime_ms: 50,
+        size_basis_points: 1,
+        spread_tenths: 0,
+        ..centered(preset, 4096)
+    };
+    let field = instances(preset, look, AT, Rational::new(1, 1).unwrap(), (4096, 4096)).unwrap();
+    let tiles = super::tiles::bin(&field, 4096, 4096);
+    let cells_per_side = 4096_u32.div_ceil(tiles.edge);
+    let overlaps = tiles
+        .instances
+        .iter()
+        .map(|tile| tile.population())
+        .sum::<u32>();
+    let visits = u64::from(overlaps) * u64::from(tiles.edge).pow(2);
+    println!("diagonal sparks {overlaps} occupied particle tiles, {visits} candidate fragments");
+    assert!(overlaps <= 4 * 4096 * cells_per_side);
+    assert!(overlaps >= 4096 * cells_per_side);
+}
