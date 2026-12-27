@@ -14,7 +14,7 @@ use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
-pub const INSPECTOR_TOOL_NAMES: [&str; 106] = [
+pub const INSPECTOR_TOOL_NAMES: [&str; 107] = [
     "get_timeline_state",
     // IN1 §6.1 rule 1: two internal capabilities, reached only through
     // `invoke_capability` and never added to `COMPACT_TOOL_NAMES`.
@@ -60,6 +60,7 @@ pub const INSPECTOR_TOOL_NAMES: [&str; 106] = [
     "plan_graphic",
     // MO4: registry-only, slow motion around one moment.
     "plan_speed_ramp",
+    "plan_camera_match",
     "get_source_info",
     "plan_source_program_edit",
     "get_review_range",
@@ -892,7 +893,7 @@ fn operation_tool(
             " clip is a model clip. part is an exact key from get_model_parts, and shot is a composite shot. When its parts are not inspected, call import_model with model_asset first. The picture fills the surface and follows the model. It has no sound: place the shot on an audio track for that. It starts at the shot's first frame with the model clip, and the surface is black once the shot ends. A model clip has one screen, and null gives the surface its own material back. A shot cannot show itself, directly or through others.",
         ),
         "SetModelCamera" => description.push_str(
-            " clip is a model clip. {\"file\":{\"key\":\"...\"}} takes an exact key from get_model_cameras and follows that camera's own animation. {\"matched\":{...}} is a still camera: lens_um is micrometres on a 24 mm high sensor, 10000 to 300000. Angles are thousandths of a degree: tilt -85000 to 85000, yaw -45000 to 45000, roll -180000 to 180000. center_x_ppm and center_y_ppm place the optical centre in millionths of the frame from top left, -8000000 to 9000000, with 500000 in the middle. Null returns to the fitted view. The model effect's position, scale, rotation and light still apply, but lens_mm does not, and a matched camera also replaces the floor's tilt. Screen, floor and model_shutter are kept.",
+            " clip is a model clip. {\"file\":{\"key\":\"...\"}} takes an exact key from get_model_cameras and follows that camera's own animation. {\"matched\":{...}} is a still camera: lens_um is micrometres on a 24 mm high sensor, 10000 to 300000. Angles are thousandths of a degree: tilt -85000 to 85000, yaw -45000 to 45000, roll -180000 to 180000. center_x_ppm and center_y_ppm place the optical centre in millionths of the frame from top left, -8000000 to 9000000, with 500000 in the middle. plan_camera_match works it out from lines in the picture. Null returns to the fitted view. The model effect's position, scale, rotation and light still apply, but lens_mm does not, and a matched camera also replaces the floor's tilt. Screen, floor and model_shutter are kept.",
         ),
         _ => {}
     }
@@ -1637,6 +1638,7 @@ mod tests {
         let said = camera.description.as_deref().unwrap();
         for words in [
             "get_model_cameras",
+            "plan_camera_match",
             "Null returns",
             "model_shutter are kept",
         ] {

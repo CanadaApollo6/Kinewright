@@ -608,12 +608,13 @@ including 3,510 B of input schemas and 998 B of descriptions.
 model with the full 2,048 is never listed in one reply. `import_model` and
 `get_timeline_state` give only the number of surfaces.
 
-Model cameras add `set_model_camera` and `get_model_cameras`. The 193 internal
-capabilities occupy 618,666 B, including 428,104 B of input schemas and
-158,765 B of descriptions. The seven served tools still occupy 5,660 B,
-including 3,510 B of input schemas and 998 B of descriptions.
-`get_model_cameras` uses the same pages as `get_model_parts`. A model keeps at
-most 64 cameras.
+Model cameras add `set_model_camera`, `get_model_cameras` and
+`plan_camera_match`. The 194 internal capabilities occupy 621,354 B, including
+429,887 B of input schemas and 159,506 B of descriptions. The seven served
+tools still occupy 5,660 B, including 3,510 B of input schemas and 998 B of
+descriptions. `get_model_cameras` uses the same pages as `get_model_parts`. A model keeps at
+most 64 cameras. `plan_camera_match` returns one PNG of at most 768 pixels on
+its longest side and holds no prepared plan.
 
 ## Token telemetry
 

@@ -101,6 +101,7 @@ pub(crate) fn inside_shot(
                 | "plan_graphic_copy"
                 | "plan_paste_clips"
                 | "plan_speed_ramp"
+                | "plan_camera_match"
                 | "queue_transparent_export"
                 | "convert_legacy_look"
                 | "apply_edit_plan"

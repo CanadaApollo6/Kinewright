@@ -2091,6 +2091,12 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         )
         .with_annotations(read_only()),
         Tool::new(
+            "plan_camera_match",
+            "Match a 3D model clip's still camera to footage from two pairs of lines read off one frame, so the model stands on the surface they follow. The two lines of a pair follow parallel edges and the pairs run at right angles, like the four sides of a table. Long lines far apart match best. Returns the exact set_model_camera operation, the camera, how far the lines miss, and the proposed frame with the matched surface drawn as a grid. Works on the main timeline and in a composite shot. Changes nothing and holds no plan. Check that the grid lies on the surface, then pass operations to prepare_edit_plan. Use center when several pictures overlap or the picture was cropped off centre.",
+            schema_object::<super::camera_match::Request>(),
+        )
+        .with_annotations(read_only()),
+        Tool::new(
             "get_source_info",
             "Inspect one asset as source media with optional exact source-frame in/out marks. Returns the evidence snapshot's timeline_revision, typed compatible video/audio destinations with track ids and sync-lock state, technical metadata, cached transcript words, speaker labels, scene boundaries, beats, and analysis lifecycle for that range.",
             schema_object::<SourceInfoArgs>(),

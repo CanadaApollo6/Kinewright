@@ -373,6 +373,7 @@ impl TaskEndpoint {
                 | "invoke_capability"
                 | "plan_motion"
                 | "plan_speed_ramp"
+                | "plan_camera_match"
         ) {
             Ok(())
         } else {

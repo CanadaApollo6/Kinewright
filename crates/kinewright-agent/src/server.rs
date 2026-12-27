@@ -1,6 +1,7 @@
 mod angle_cuts;
 mod audio_planning;
 mod built_in_graphics;
+mod camera_match;
 mod color_looks;
 #[path = "dialogue_tools/server.rs"]
 mod dialogue_dispatch;
@@ -2269,6 +2270,9 @@ impl KinewrightMcp {
                 self.plan_paste_clips(&decode_args("plan_paste_clips", arguments)?)
             }
             "plan_speed_ramp" => self.plan_speed_ramp(&decode_args("plan_speed_ramp", arguments)?),
+            "plan_camera_match" => {
+                self.plan_camera_match(&decode_args("plan_camera_match", arguments)?)
+            }
             "list_graphics" => self.list_graphics(),
             "plan_graphic" => self.plan_graphic(decode_args("plan_graphic", arguments)?),
             "plan_source_program_edit" => {
@@ -6621,6 +6625,7 @@ mod tests {
     include!("server/matte_tracking_tests.rs");
     include!("server/paste_clips_tests.rs");
     include!("server/speed_ramps_tests.rs");
+    include!("server/camera_match_tests.rs");
     include!("server/tests/hdr_queue_tests.rs");
     include!("server/tests/hdr_lut_tests.rs");
     use super::*;
@@ -6727,6 +6732,9 @@ mod tests {
         scene_requests: Mutex<Vec<AssetId>>,
         thumbnail_frames: BTreeMap<TimeCode, RgbaImage>,
         cancel_at_thumbnail: Option<TimeCode>,
+        /// Media access that can be revoked, and what else a render does.
+        visual_grant: Option<kinewright_core::LegacyMediaGrant>,
+        at_thumbnail: Option<Box<dyn Fn() + Send + Sync>>,
         candidate_thumbnail_frames: BTreeMap<TimeCode, RgbaImage>,
         candidate_effect_id: Option<EffectId>,
         /// Distinguish the candidate document by a stored primary parameter
@@ -7101,12 +7109,20 @@ mod tests {
             Err(MediaError::NotImplemented)
         }
 
+        fn visual_cache_identity(&self) -> Option<kinewright_core::LegacyMediaIdentity> {
+            let grant = self.visual_grant.as_ref()?;
+            grant.check().ok().map(|()| grant.identity())
+        }
+
         fn thumbnail_for_document(
             &self,
             document: Arc<Document>,
             t: TimeCode,
             _max_w: u32,
         ) -> Result<RgbaImage, MediaError> {
+            if let Some(act) = &self.at_thumbnail {
+                act();
+            }
             if self.cancel_at_thumbnail == Some(t) {
                 kinewright_core::AgentCancel::current().unwrap().cancel();
             }
@@ -13101,7 +13117,7 @@ mod tests {
         }
         // IN1 §6.6: get_incidents and resolve_incident join the registry;
         // IN2 §4.1 rule 2 adds propose_fix beside them.
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 106);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 107);
 
         for name in [
             "plan_primary_correction",
@@ -13132,6 +13148,7 @@ mod tests {
             "list_graphics",
             "plan_graphic",
             "plan_speed_ramp",
+            "plan_camera_match",
             // MO1 R20: the motion planner joins the same budget.
             "plan_motion",
             "plan_angle_cuts",
@@ -17302,7 +17319,7 @@ mod tests {
             }
         }
 
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 106);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 107);
         // IN1 §6.1 rule 3: nothing the dispatcher accepted before is now
         // refused, and no generated operation tool became invocable.
         let stranded = crate::schema::INSPECTOR_TOOL_NAMES
@@ -18500,6 +18517,8 @@ mod tests {
     ///   `model_shutter` effect. The registry moves from 611,866 to 618,666
     ///   bytes (+4,524 schema, +1,939 descriptions). The served tools stay
     ///   unchanged.
+    /// - `plan_camera_match` moves the registry from 618,666 to 621,354 bytes
+    ///   (+1,783 schema, +741 descriptions). The served tools stay unchanged.
     #[test]
     fn served_surface_is_small_and_keeps_the_internal_registry_discoverable() {
         let registry = KinewrightMcp::capability_tools().unwrap();
@@ -18527,15 +18546,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (618_666, 5_660),
+            (621_354, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 428_104,
+            registry_metrics.input_schema_bytes, 429_887,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 158_765,
+            registry_metrics.description_bytes, 159_506,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
@@ -24852,13 +24871,13 @@ mod tests {
     /// Layer parenting generates `set_clip_parent`.
     /// `queue_transparent_export` adds one more.
     /// BL1 generates `add_model_clip`, `set_model_screen` and
-    /// `set_model_camera`, and adds `import_model`, `get_model_parts` and
-    /// `get_model_cameras`.
+    /// `set_model_camera`, and adds `import_model`, `get_model_parts`,
+    /// `get_model_cameras` and `plan_camera_match`.
     #[test]
     fn in2_the_registry_grows_by_one_capability() {
         let registry = KinewrightMcp::capability_tools().unwrap();
-        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 193);
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 106);
+        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 194);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 107);
         assert_eq!(operation_tools().unwrap().len(), 85);
         let generated = operation_tools().unwrap();
         for name in [
