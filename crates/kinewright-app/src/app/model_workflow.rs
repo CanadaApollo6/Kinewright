@@ -21,8 +21,16 @@ use crate::{
     theme::{self, color, radius, space, type_size},
 };
 
+mod screen;
+
+pub(super) fn part_name(part: &str) -> &str {
+    part.split_once(['#', '@']).map_or(part, |(name, _)| name)
+}
+
 #[derive(Default)]
 pub(crate) struct ModelWorkflow {
+    pick: Option<screen::Pick>,
+    picking: Option<screen::Worker>,
     queue: VecDeque<Import>,
     importing: Option<mpsc::Receiver<Result<ModelAsset, MediaError>>>,
     // Preserve permission across Undo and Redo without trusting a reused asset id.
@@ -94,6 +102,10 @@ impl Import {
 }
 
 impl ModelWorkflow {
+    pub(super) fn cancel_pick(&mut self) {
+        self.pick = None;
+    }
+
     pub(super) fn is_importing(&self) -> bool {
         !self.queue.is_empty()
     }
@@ -553,5 +565,7 @@ impl KinewrightApp {
     }
 }
 
+#[cfg(test)]
+mod screen_tests;
 #[cfg(test)]
 mod tests;

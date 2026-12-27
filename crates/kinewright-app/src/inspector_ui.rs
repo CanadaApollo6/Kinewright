@@ -1676,6 +1676,7 @@ impl KinewrightApp {
                 particle_section(ui, clip, playhead_local, duration, &mut pending);
             }
             ClipContent::Model(_) => {
+                self.model_screen_controls(ui, clip);
                 model_section(ui, clip, playhead_local, duration, &mut pending);
             }
             _ => {}

@@ -566,3 +566,52 @@ fn a_model_drop_rechecks_the_card_after_a_refresh() {
     until(&mut bench, |b| b.shows("Missing model"));
     assert_eq!(bench.document(), before);
 }
+
+#[test]
+fn model_screen_update_names_the_missing_part_and_keeps_the_previous_version() {
+    let dir = TempDirectory::new("model-update-screen");
+    let mut doc = project();
+    let shot = CompositeId(1);
+    Operation::MakeComposite {
+        composite: shot,
+        name: "Demo".into(),
+        clips: vec![PLATE],
+    }
+    .apply(&mut doc)
+    .unwrap();
+    let mut bench = saved(&dir, doc);
+    let path = dir.path("Triangle.glb");
+    std::fs::write(&path, kinewright_media::model_screen_fixture()).unwrap();
+    import(&mut bench, &path);
+    let (from, to) = endpoints(&mut bench);
+    bench.drag(from, to, editor);
+    bench.settle();
+    let clip = bench.app.focused().selected_clip.unwrap();
+    let part = bench.document().model_assets[0].parts.as_ref().unwrap()[0].clone();
+    let before = bench.document();
+    bench.app.send_operation(Operation::SetModelScreen {
+        clip,
+        screen: Some(kinewright_core::ModelScreen { part, shot }),
+    });
+    bench.settle();
+    let shown = bench.document();
+    assert!(shown.clip(clip).unwrap().content.model_screen().is_some());
+    std::fs::write(&path, model_fixture()).unwrap();
+    until(&mut bench, |b| b.shows("Newer file found"));
+    bench.press("Update", KinewrightApp::media_bin);
+    until(&mut bench, |b| {
+        b.app
+            .focused()
+            .incidents
+            .read()
+            .unwrap()
+            .all()
+            .any(|incident| {
+                incident.observed == format!("Missing model part “Display” on clip {clip}.")
+            })
+    });
+    assert_eq!(bench.document(), shown);
+    bench.app.undo();
+    bench.settle();
+    assert_eq!(bench.document(), before);
+}

@@ -3540,7 +3540,11 @@ impl KinewrightApp {
                     None => op.incident_subject(),
                 };
                 let revision = self.projects[project_index].revision;
-                let observation = IncidentObservation::from_op_error(error, subject, revision);
+                let mut observation = IncidentObservation::from_op_error(error, subject, revision);
+                if let kinewright_core::OpError::ModelPartMissing { clip, part } = error {
+                    let name = model_workflow::part_name(part);
+                    observation.observed = format!("Missing model part “{name}” on clip {clip}.");
+                }
                 // The investigator replays the refused operation into its
                 // opening message; the incident id does not exist until the
                 // observation routes, so the operation waits beside it
@@ -4303,6 +4307,7 @@ impl KinewrightApp {
             ctx.request_repaint();
         }
         self.poll_model_imports(ctx);
+        self.poll_model_pick(ctx);
         self.forget_dropped_pastes();
 
         if self.projects.iter().any(|project| {
@@ -4452,6 +4457,7 @@ impl KinewrightApp {
     }
     /// The preview texture is gone: nothing describes or marks it (R-2).
     pub(crate) fn clear_preview(&mut self) {
+        self.focused_mut().models.cancel_pick();
         self.texture = None;
         if let Some(display) = &mut self.native_display {
             display.clear();

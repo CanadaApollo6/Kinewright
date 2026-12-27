@@ -1083,6 +1083,9 @@ impl KinewrightApp {
             crate::mixer_ui::record_strip_rect("program_picture", image_rect);
             self.shapes_have_a_picture();
             if let Some(layer) = &handles {
+                if mask.is_none() && layer.0.content.model_asset().is_some() {
+                    self.model_part_gesture(ui, &frame.response, image_rect);
+                }
                 self.handle_layer_drag(ui, &frame.response, image_rect, layer);
             }
             self.draw_shape_on_picture(ui, &frame.response, image_rect);
