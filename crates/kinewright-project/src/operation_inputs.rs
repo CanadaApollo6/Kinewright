@@ -12,6 +12,28 @@ use crate::{
 };
 use kinewright_core::{MediaSourceFingerprint, Operation};
 
+/// Whether this edit explicitly introduces or uses local 3D model data.
+/// Studio checks the same operations when planning and recording an edit.
+#[must_use]
+pub fn requires_model_store(operation: &Operation) -> bool {
+    match operation.edit() {
+        Operation::AddModelAsset { .. }
+        | Operation::UpdateModelAsset { .. }
+        | Operation::RemoveModelAsset { .. }
+        | Operation::AddModelClip { .. }
+        | Operation::SetModelScreen { .. } => true,
+        Operation::AddEffect { effect, .. } | Operation::InsertEffect { effect, .. } => matches!(
+            effect.name.as_str(),
+            kinewright_core::MODEL_EFFECT | kinewright_core::MODEL_FLOOR_EFFECT
+        ),
+        Operation::AddTrack { track } => track
+            .clips
+            .iter()
+            .any(|clip| clip.content.model_asset().is_some()),
+        _ => false,
+    }
+}
+
 pub struct ManualInputs {
     reference: ObjectRef,
     manifest: StorageReservation<OwnedInputManifest>,
@@ -197,6 +219,9 @@ impl ManualInputs {
     }
     pub(crate) fn check(&self, operations: &[Operation]) -> Result<(), Error> {
         for operation in operations {
+            if requires_model_store(operation) {
+                return Err(Error::StudioModelsUnsupported);
+            }
             let admitted = match operation.edit() {
                 Operation::AddAsset { asset } => match (
                     &asset.source_fingerprint.content_sha256,
@@ -231,19 +256,6 @@ impl ManualInputs {
                         }),
                     _ => true,
                 },
-                Operation::AddModelAsset { .. }
-                | Operation::UpdateModelAsset { .. }
-                | Operation::RemoveModelAsset { .. }
-                | Operation::AddModelClip { .. }
-                | Operation::SetModelScreen { .. } => return Err(Error::StudioModelsUnsupported),
-                Operation::AddEffect { effect, .. }
-                    if matches!(
-                        effect.name.as_str(),
-                        kinewright_core::MODEL_EFFECT | kinewright_core::MODEL_FLOOR_EFFECT
-                    ) =>
-                {
-                    return Err(Error::StudioModelsUnsupported);
-                }
                 Operation::AddLutAsset { asset } => self
                     .entries(RecordKind::OwnedLut, &asset.sha256, asset.byte_len)
                     .iter()
@@ -251,14 +263,6 @@ impl ManualInputs {
                         crate::bundle_commit::lut_entry_id_matches(&entry.entry_id, asset)
                     }),
                 Operation::AddTitle { .. } => self.font(),
-                Operation::AddTrack { track }
-                    if track
-                        .clips
-                        .iter()
-                        .any(|clip| clip.content.model_asset().is_some()) =>
-                {
-                    return Err(Error::StudioModelsUnsupported);
-                }
                 Operation::AddTrack { track }
                     if track.clips.iter().any(|clip| {
                         crate::operation_history::Resources::clip_content(&clip.content).is_some()
