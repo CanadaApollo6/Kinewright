@@ -1442,9 +1442,10 @@ mod tests {
         assert_eq!(Selection::Key(TimeCode(7)).resolve(curve), None);
     }
 
-    /// One opacity percent row on its own context, with a clock that only
+    /// One animated parameter on its own context, with a clock that only
     /// moves forward so separate presses never read as a double click.
     struct Bench {
+        param: &'static str,
         ctx: egui::Context,
         time: f64,
     }
@@ -1501,7 +1502,11 @@ mod tests {
         fn new() -> Self {
             let ctx = egui::Context::default();
             crate::theme::install(&ctx);
-            Self { ctx, time: 0.0 }
+            Self {
+                ctx,
+                time: 0.0,
+                param: "percent",
+            }
         }
 
         fn frame(&mut self, effect: &Effect, events: Vec<egui::Event>) -> Frame {
@@ -1511,7 +1516,7 @@ mod tests {
                 &self.ctx,
                 ClipId(1),
                 effect,
-                "percent",
+                self.param,
                 9,
                 events,
                 self.time,
@@ -1616,6 +1621,72 @@ mod tests {
             graph.0.is_none(),
             "the enabled sibling is a switch, not a graph"
         );
+    }
+
+    #[test]
+    fn particle_graph_labels_and_selected_keys_use_inspector_units() {
+        use kinewright_core::{PARTICLE_EFFECT, ParticlePreset};
+        for (name, from, to, low, high, caption) in [
+            (
+                "direction_tenths",
+                120,
+                200,
+                "10.9°",
+                "21.1°",
+                "5 f · 12.0°",
+            ),
+            (
+                "size_basis_points",
+                125,
+                205,
+                "1.14 %",
+                "2.16 %",
+                "5 f · 1.25 %",
+            ),
+            (
+                "gravity_basis_points",
+                -2000,
+                -1200,
+                "-21.01 %/s²",
+                "-10.99 %/s²",
+                "5 f · -20 %/s²",
+            ),
+            (
+                "lifetime_ms",
+                1000,
+                1800,
+                "899 ms",
+                "1901 ms",
+                "5 f · 1000 ms",
+            ),
+        ] {
+            let mut bench = Bench {
+                param: name,
+                ..Bench::new()
+            };
+            let mut effect = motion_opacity_effect();
+            effect.name = PARTICLE_EFFECT.to_owned();
+            effect.parameters = ParticlePreset::Sparks.look().parameters();
+            effect.keyframes = [(
+                name.to_owned(),
+                curve(&[
+                    key(5, from, KeyframeInterpolation::Linear),
+                    key(15, to, KeyframeInterpolation::Linear),
+                ]),
+            )]
+            .into();
+            let plot = bench.open(&effect);
+            let view = GraphView::fit(&effect.keyframes[name], &(-40_000..=40_000), TimeCode(30));
+            let frame = bench.click(&effect, view.point(plot, 5, from));
+            let painted = theme::painted_text(&frame.output);
+            for label in [caption, low, high] {
+                assert!(
+                    painted.iter().any(|text| text == label),
+                    "missing {label} for {name}: {painted:?}"
+                );
+            }
+            assert!(frame.pending.operations.is_empty());
+        }
     }
 
     #[test]
