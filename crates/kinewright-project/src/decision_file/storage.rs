@@ -59,11 +59,18 @@ fn io_error(error: impl std::fmt::Display) -> String {
     format!("Cannot access the project or its decisions. {error}")
 }
 
-pub(super) fn check_project(path: &Path, binding: &Binding) -> Result<(), String> {
+pub(super) fn open_project(path: &Path) -> Result<(File, Stamp, u64), String> {
     let file = open_regular(path, false)
         .map_err(io_error)?
         .ok_or(UNSAFE_FILE)?;
-    if Stamp::from_metadata(&file.metadata().map_err(io_error)?)? != binding.stamp {
+    let stamp = Stamp::from_metadata(&file.metadata().map_err(io_error)?)?;
+    let filesystem = rustix::fs::fstatvfs(&file).map_err(io_error)?.f_fsid;
+    Ok((file, stamp, filesystem))
+}
+
+pub(super) fn check_project(path: &Path, binding: &Binding) -> Result<(), String> {
+    let (file, stamp, filesystem) = open_project(path)?;
+    if stamp != binding.stamp || filesystem != binding.filesystem {
         return Err(STALE.into());
     }
     let mut reader = file.take(binding.stamp.length + 1);

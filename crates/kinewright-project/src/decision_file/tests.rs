@@ -368,7 +368,18 @@ fn reclaim_warnings_preserve_only_time_and_pid_or_unreadable() {
     let destination = copy.lock();
     let fork = saved.after_save(&destination, &copy.bytes, true).unwrap();
     assert_eq!(fork.body(), GOAL);
+    assert_eq!(fork.warning(), None);
     assert_eq!(copy.read(&destination).warning(), None);
+    let recovered = Project::new();
+    let initial = recovered.lock();
+    let old = initial.discovery.clone();
+    drop(initial);
+    fs::write(old, b"{").unwrap();
+    let successor = recovered.lock();
+    let repaired = saved
+        .after_save(&successor, &recovered.bytes, true)
+        .unwrap();
+    assert_eq!(repaired.warning().unwrap()["previous_unreadable"], true);
     assert_eq!(project.read(&second).warning(), Some(known.clone()));
     second.release().unwrap();
     let third = project.lock();
@@ -470,6 +481,15 @@ fn a_new_mount_number_does_not_detach_the_same_file_on_the_same_filesystem() {
     let mut remounted = saved.clone();
     remounted.project.stamp.device ^= 1;
     assert!(remounted.verify(&writer).is_err());
+    assert_eq!(remounted.is_bound(), saved.project.filesystem != 0);
+
+    let header =
+        super::Envelope::encode(None, &writer.claim, &remounted.project, GOAL, true).unwrap();
+    fs::write(&project.log, header.bytes).unwrap();
+    let reopened = project.read(&writer);
+    assert_eq!(reopened.is_bound(), saved.project.filesystem != 0);
+    assert_eq!(reopened.body(), GOAL);
+    reopened.verify(&writer).unwrap();
 
     let mut stored = saved.project.clone();
     stored.filesystem = 42;
@@ -480,4 +500,14 @@ fn a_new_mount_number_does_not_detach_the_same_file_on_the_same_filesystem() {
     stored.filesystem = 0;
     remounted.project.filesystem = 0;
     assert!(!stored.matches(&remounted.project));
+}
+
+#[test]
+fn writes_recheck_the_filesystem_of_the_open_project() {
+    let project = Project::new();
+    let writer = project.lock();
+    let mut observed = project.read(&writer);
+    observed.project.filesystem ^= 1;
+    assert!(observed.replace(&writer, GOAL).is_err());
+    assert!(!project.log.exists());
 }

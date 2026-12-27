@@ -31,13 +31,10 @@ struct Binding {
 impl Binding {
     fn admitted(writer: &LockfileHandle, bytes: &[u8]) -> Result<Self, String> {
         writer.verify().map_err(|e| e.to_string())?;
-        let stamp = Stamp::at(&writer.io_path())?;
+        let (_, stamp, filesystem) = storage::open_project(&writer.io_path())?;
         if stamp.length != bytes.len() as u64 {
             return Err(STALE.into());
         }
-        let filesystem = rustix::fs::statvfs(writer.io_path())
-            .map_err(|e| e.to_string())?
-            .f_fsid;
         Ok(Self {
             filesystem,
             stamp,
