@@ -388,12 +388,58 @@ impl TimelineBranch {
             live,
             expected_live_revision,
             operations,
-            Some((&comparison, &unique)),
+            Replay::Selection(&comparison, &unique),
         )
     }
 }
 
+/// The model catalog state at the fork, retained without keeping the document alive.
+#[derive(Clone, Copy, Debug)]
+pub struct ProposalOrigin {
+    revision: TimelineRevision,
+    model_free: bool,
+}
+
+impl TimelineBranch {
+    #[must_use]
+    pub fn proposal_origin(&self) -> ProposalOrigin {
+        ProposalOrigin {
+            revision: self.base_revision,
+            model_free: self.base_document.model_assets.is_empty(),
+        }
+    }
+}
+
+impl ProposalOrigin {
+    /// Replay an investigator proposal on a later revision.
+    ///
+    /// # Errors
+    /// Refuses unverifiable references and changes to saved tracks.
+    pub fn rebase(
+        self,
+        live: &Core,
+        expected: TimelineRevision,
+        base: TimelineRevision,
+        operations: Vec<Operation>,
+    ) -> Result<BranchApplyOutcome, BranchError> {
+        replay(
+            live,
+            expected,
+            operations,
+            Replay::Proposal {
+                model_free_base: self.model_free && self.revision == base,
+            },
+        )
+    }
+}
+
+enum Replay<'a> {
+    Selection(&'a BranchComparison, &'a BTreeSet<usize>),
+    Proposal { model_free_base: bool },
+}
+
 /// Replay a stale proposal without an original branch snapshot.
+/// Use [`ProposalOrigin::rebase`] when the branch origin is available.
 ///
 /// # Errors
 ///
@@ -403,14 +449,21 @@ pub fn apply_rebased_to_live(
     expected: TimelineRevision,
     operations: Vec<Operation>,
 ) -> Result<BranchApplyOutcome, BranchError> {
-    replay(live, expected, operations, None)
+    replay(
+        live,
+        expected,
+        operations,
+        Replay::Proposal {
+            model_free_base: false,
+        },
+    )
 }
 
 fn replay(
     live: &Core,
     expected: TimelineRevision,
     operations: Vec<Operation>,
-    selection: Option<(&BranchComparison, &BTreeSet<usize>)>,
+    selection: Replay<'_>,
 ) -> Result<BranchApplyOutcome, BranchError> {
     if operations
         .iter()
@@ -429,14 +482,16 @@ fn replay(
             actual: revision,
         });
     }
-    if let Some((branch, indices)) = selection {
-        branch.check_models(&document, indices)?;
-    } else if operations
-        .iter()
-        .any(|op| model_replay::depends_on_model(&document, op))
-    {
-        // A stale proposal carries no original snapshot to prove a binding.
-        return Err(BranchError::ModelDependencyChanged);
+    match selection {
+        Replay::Selection(branch, indices) => branch.check_models(&document, indices)?,
+        Replay::Proposal { model_free_base } => {
+            if operations
+                .iter()
+                .any(|op| model_replay::unverified(&document, op, model_free_base))
+            {
+                return Err(BranchError::ModelDependencyChanged);
+            }
+        }
     }
     if !document.motion_tracks.is_empty() {
         let mut candidate = (*document).clone();

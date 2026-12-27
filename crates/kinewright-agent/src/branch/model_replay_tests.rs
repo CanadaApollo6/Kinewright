@@ -364,3 +364,30 @@ fn a_stale_proposal_cannot_disable_a_solid_reusing_a_removed_model_clip_id() {
     assert!(apply_rebased_to_live(&live, before.0, vec![operation]).is_err());
     assert_eq!(live_snapshot(&live), before);
 }
+
+#[test]
+fn a_known_model_free_origin_preserves_unrelated_clip_retries() {
+    let (live, _) = scene();
+    commit(&live, vec![solid(1, 0)]);
+    let branch = TimelineBranch::fork("Plain", &live, true).unwrap();
+    let base = branch.base_revision();
+    let origin = branch.proposal_origin();
+    drop(branch);
+    commit(&live, vec![independent()]);
+    let before = live_snapshot(&live);
+    let disable = Operation::SetClipEnabled {
+        clip: ClipId(1),
+        enabled: false,
+    };
+    assert!(
+        origin
+            .rebase(&live, before.0, before.0, vec![disable.clone()])
+            .is_err()
+    );
+    assert_eq!(before, live_snapshot(&live));
+    assert!(matches!(
+        origin.rebase(&live, before.0, base, vec![disable]),
+        Ok(BranchApplyOutcome::Applied { .. })
+    ));
+    assert!(!live_snapshot(&live).1.clip(ClipId(1)).unwrap().enabled);
+}

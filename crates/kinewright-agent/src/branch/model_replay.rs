@@ -61,8 +61,28 @@ impl BranchComparison {
     }
 }
 
-pub(super) fn depends_on_model(document: &Document, operation: &Operation) -> bool {
-    !inputs(document, operation).is_empty()
+pub(super) fn unverified(
+    document: &Document,
+    operation: &Operation,
+    model_free_base: bool,
+) -> bool {
+    // A deleted model can leave its ID available to an unrelated clip. Looking
+    // at live bytes alone cannot establish what the proposal originally edited.
+    let edit = operation.edit();
+    let targets_clip = matches!(edit.incident_subject(), IncidentSubject::Clip(_))
+        || matches!(
+            edit,
+            Operation::OverwriteMove { .. }
+                | Operation::LinkClips { .. }
+                | Operation::UnlinkClips { .. }
+                | Operation::BreakComposite { .. }
+                | Operation::MakeComposite { .. }
+                | Operation::PasteClips { .. }
+                | Operation::AddCompositeClip { .. }
+                | Operation::RemoveComposite { .. }
+                | Operation::RemoveTrack { .. }
+        );
+    (!model_free_base && targets_clip) || !inputs(document, operation).is_empty()
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -74,7 +94,7 @@ struct ModelInput<'a> {
     bytes: Option<(&'a str, u64)>,
 }
 
-fn inputs<'a>(document: &'a Document, operation: &Operation) -> BTreeSet<ModelInput<'a>> {
+fn inputs<'a>(document: &'a Document, operation: &'a Operation) -> BTreeSet<ModelInput<'a>> {
     let mut result = BTreeSet::new();
     let mut bind = |clip, model| {
         result.insert(ModelInput {
@@ -92,6 +112,7 @@ fn inputs<'a>(document: &'a Document, operation: &Operation) -> BTreeSet<ModelIn
     let mut ids = BTreeSet::new();
     let mut clips = Vec::new();
     let mut shots = Vec::new();
+    let mut tracks = Vec::new();
     if let IncidentSubject::Clip(id) = edit.incident_subject() {
         ids.insert(id);
     }
@@ -100,6 +121,15 @@ fn inputs<'a>(document: &'a Document, operation: &Operation) -> BTreeSet<ModelIn
         | Operation::RemoveModelAsset { model_asset } => bind(None, *model_asset),
         Operation::AddModelAsset { asset } | Operation::UpdateModelAsset { asset } => {
             bind(None, asset.id);
+        }
+        Operation::SlideClip { clip, .. } => {
+            if let Some(neighbors) = document
+                .every_track()
+                .flat_map(|track| track.clips.windows(3))
+                .find(|window| window[1].id == *clip)
+            {
+                ids.extend([neighbors[0].id, neighbors[2].id]);
+            }
         }
         Operation::CopyClipAttributes { from_clip, .. } => ids.extend([*from_clip]),
         Operation::RollEdit { right_clip, .. } => ids.extend([*right_clip]),
@@ -123,32 +153,54 @@ fn inputs<'a>(document: &'a Document, operation: &Operation) -> BTreeSet<ModelIn
         | Operation::SetClipTrackMatte {
             matte: Some(kinewright_core::TrackMatte { track, .. }),
             ..
-        } => {
-            if let Some(track) = document.every_track().find(|t| t.id == *track) {
-                clips.extend(&track.clips);
-            }
-        }
+        } => tracks.push(*track),
         _ => {}
     }
 
     if !ids.is_empty() {
         clips.extend(document.every_clip().filter(|clip| ids.contains(&clip.id)));
     }
-    let mut seen = BTreeSet::new();
+    visit_sources(document, clips, shots, tracks, bind);
+    result
+}
+
+fn visit_sources<'a>(
+    document: &'a Document,
+    mut clips: Vec<&'a kinewright_core::Clip>,
+    mut shots: Vec<kinewright_core::CompositeId>,
+    mut tracks: Vec<kinewright_core::TrackId>,
+    mut bind: impl FnMut(Option<ClipId>, ModelAssetId),
+) {
+    let mut visited_tracks = BTreeSet::new();
+    let mut visited_shots = BTreeSet::new();
+    let mut parents = BTreeSet::new();
     loop {
-        for clip in clips.drain(..) {
+        if let Some(clip) = clips.pop() {
             match clip.content {
                 ClipContent::Model(id) => bind(Some(clip.id), id),
                 ClipContent::Composite(id) => shots.push(id),
                 _ => {}
             }
-        }
-        let Some(shot) = shots.pop() else { break };
-        if seen.insert(shot)
-            && let Some(timeline) = document.composite_timeline(shot)
-        {
-            clips.extend(timeline.tracks.iter().flat_map(|track| &track.clips));
+            tracks.extend(clip.track_matte.map(|matte| matte.track));
+            if let Some(id) = clip.parent.as_ref().and_then(|link| link.clip)
+                && parents.insert(id)
+            {
+                clips.extend(document.every_clip().find(|parent| parent.id == id));
+            }
+        } else if let Some(track) = tracks.pop() {
+            if visited_tracks.insert(track)
+                && let Some(source) = document.every_track().find(|other| other.id == track)
+            {
+                clips.extend(&source.clips);
+            }
+        } else if let Some(shot) = shots.pop() {
+            if visited_shots.insert(shot)
+                && let Some(timeline) = document.composite_timeline(shot)
+            {
+                clips.extend(timeline.tracks.iter().flat_map(|track| &track.clips));
+            }
+        } else {
+            break;
         }
     }
-    result
 }

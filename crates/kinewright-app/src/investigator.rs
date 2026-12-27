@@ -513,10 +513,7 @@ pub(crate) struct RunningSession {
     /// Harness key the session runs on (settings or test key).
     pub(crate) harness: String,
     pub(crate) model: Option<String>,
-    /// The session's branch (§3.2 rule 8). Never read: the server holds its
-    /// own core clone, and this handle's job is ownership — the branch lives
-    /// exactly as long as the session does.
-    #[allow(dead_code)]
+    /// Owns the session branch and identifies the proposal's starting revision.
     pub(crate) branch: TimelineBranch,
     pub(crate) server: Option<McpServer>,
     /// The app's broker handle: cancel answers through it (§3.7 rule 37).
@@ -544,6 +541,7 @@ pub(crate) struct InvestigatorSession {
     pub(crate) settings_durable: bool,
     queue: VecDeque<QueuedIncident>,
     running: Option<RunningSession>,
+    proposal_origins: std::collections::BTreeMap<IncidentId, kinewright_agent::ProposalOrigin>,
     retired: crate::retirement::RetirementGroup,
     pending_refused: Vec<PendingRefused>,
     /// The live per-project mutes (§2.4). The `Document.investigator` snapshot
@@ -1372,9 +1370,9 @@ impl KinewrightApp {
             .as_ref()
             .map(|session| session.settings.clone())
             .unwrap_or_default();
-        let live_revision = self.projects[project_index].revision;
         let branch = TimelineBranch::fork("investigate", &self.projects[project_index].core, true)
             .map_err(|_| ())?;
+        let live_revision = branch.base_revision();
         if !preload.is_empty()
             && !matches!(
                 branch.core().request(Command::DoBatchIfRevision {
@@ -1491,11 +1489,23 @@ impl KinewrightApp {
             result: result_rx,
             budgets: settings.budgets,
         };
-        self.projects[project_index]
+        let project = &mut self.projects[project_index];
+        let session = project
             .investigator
             .as_mut()
-            .expect("a session state exists while its session starts")
-            .running = Some(running);
+            .expect("a session state exists while its session starts");
+        let log = project
+            .incidents
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        session.proposal_origins.retain(|id, _| {
+            log.get(*id)
+                .is_some_and(|incident| incident.proposal.is_some())
+        });
+        session
+            .proposal_origins
+            .insert(queued.id, running.branch.proposal_origin());
+        session.running = Some(running);
         Ok(())
     }
 
@@ -2000,16 +2010,18 @@ impl KinewrightApp {
         let mut expected = self.projects[project_index].revision;
         let mut first = true;
         let outcome = loop {
-            let apply = if expected == base {
-                apply_to_live
+            let project = &self.projects[project_index];
+            let attempt = if expected == base {
+                apply_to_live(&project.core, expected, operations.clone())
+            } else if let Some(origin) = project
+                .investigator
+                .as_ref()
+                .and_then(|session| session.proposal_origins.get(&id))
+            {
+                origin.rebase(&project.core, expected, base, operations.clone())
             } else {
-                apply_rebased_to_live
+                apply_rebased_to_live(&project.core, expected, operations.clone())
             };
-            let attempt = apply(
-                &self.projects[project_index].core,
-                expected,
-                operations.clone(),
-            );
             match attempt {
                 Ok(BranchApplyOutcome::Conflict { actual, .. }) if first => {
                     first = false;
