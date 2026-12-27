@@ -20,6 +20,9 @@ pub(crate) struct Rig {
     floor: f32,
     /// What each draw can show, in the order of `draws`.
     parts: Vec<Option<ScreenPart>>,
+    /// Eligible draw slots in catalog order. Comparing a saved list on a cache
+    /// hit takes no string allocations or sorting.
+    catalog: Vec<usize>,
 }
 
 #[derive(Debug)]
@@ -77,6 +80,12 @@ pub(crate) fn decode(bytes: &[u8], cancelled: &dyn Fn() -> bool) -> Result<Scene
     }
     // Added after the limit, so that it cannot turn away a model that fits.
     scene.rig.parts = screen::read(&root, &sources, &scene, bytes, cancelled)?;
+    let rig = &mut scene.rig;
+    rig.catalog = (0..rig.parts.len())
+        .filter(|&i| rig.parts[i].is_some())
+        .collect();
+    rig.catalog
+        .sort_unstable_by_key(|&i| rig.parts[i].as_ref().map(|p| &p.key));
     scene.byte_cost = scene.resident_bytes();
     check_cancel(cancelled)?;
     Ok(scene)
@@ -157,6 +166,7 @@ impl Rig {
             normalize: DMat4::IDENTITY,
             floor: 0.,
             parts: Vec::new(),
+            catalog: Vec::new(),
         };
         Ok((rig, sources))
     }
@@ -273,17 +283,36 @@ impl Scene {
         self.rig.parts.get(draw)?.as_ref()
     }
 
+    fn catalog(&self) -> impl Iterator<Item = &String> {
+        self.rig
+            .catalog
+            .iter()
+            .filter_map(|&i| self.screen_part(i).map(|part| &part.key))
+    }
+
+    pub(super) fn matches_asset(&self, asset: &kinewright_core::ModelAsset) -> bool {
+        self.triangles == asset.triangles
+            && self.animation == asset.animation
+            && self.ignored_extensions == asset.ignored_extensions
+            && asset
+                .parts
+                .as_ref()
+                .is_none_or(|keys| self.catalog().eq(keys))
+    }
+
     /// Every surface key, sorted and without repeats.
     pub(crate) fn screen_parts(&self) -> Vec<String> {
-        let parts = self.rig.parts.iter().flatten();
-        let mut keys = parts.map(|part| part.key.clone()).collect::<Vec<_>>();
-        keys.sort_unstable();
-        keys
+        self.catalog().cloned().collect()
     }
 
     pub(crate) fn screen_draw(&self, key: &str) -> Option<usize> {
-        let matches = |part: &Option<ScreenPart>| part.as_ref().is_some_and(|p| p.key == key);
-        self.rig.parts.iter().position(matches)
+        let slots = &self.rig.catalog;
+        let i = slots
+            .binary_search_by_key(&Some(key), |&draw| {
+                self.screen_part(draw).map(|p| p.key.as_str())
+            })
+            .ok()?;
+        Some(slots[i])
     }
 
     /// Height of the model's foot in the bind pose, before its look is applied.
@@ -297,6 +326,7 @@ impl Scene {
             + storage(&self.images)
             + storage(&self.rig.nodes)
             + storage(&self.rig.parts)
+            + storage(&self.rig.catalog)
             + storage(&self.ignored_extensions)
             + self.animation.as_ref().map_or(0, String::capacity);
         for p in &self.primitives {

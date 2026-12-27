@@ -79,6 +79,7 @@ fn imports_are_content_addressed_and_load_checks_the_record_and_stored_bytes() {
     let asset = store.import(&source, ModelAssetId(7)).unwrap();
     assert_eq!(asset.id, ModelAssetId(7));
     assert_eq!(asset.title, "Triangle");
+    assert_eq!(asset.parts, Some(vec![]));
     assert_eq!(asset.triangles, 1);
     assert_eq!(asset.sha256, sha256_bytes(&bytes));
     assert_eq!(asset.byte_len, bytes.len() as u64);

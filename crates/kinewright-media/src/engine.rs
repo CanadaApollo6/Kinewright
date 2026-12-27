@@ -2200,6 +2200,18 @@ impl Analysis for SessionMedia {
         crate::ModelStore::for_project(project_path)?.import(source, id)
     }
 
+    fn model_parts(
+        &self,
+        project_path: &std::path::Path,
+        asset: &kinewright_core::ModelAsset,
+    ) -> Result<Vec<String>, MediaError> {
+        let _access = self.locator_access()?;
+        let store = crate::ModelStore::for_project(project_path)?;
+        let scene = store.load(asset, &|| false)?;
+        crate::locator::check()?;
+        Ok(scene.screen_parts())
+    }
+
     fn publish_model_store(&self, document: &Document, project_path: &std::path::Path) {
         if self.model_project.is_none()
             && let Ok(grant) = self.legacy_grant()

@@ -144,9 +144,7 @@ impl Cached {
             && self.stamp == stamp
             && asset.byte_len == stamp.length
             && self.hash == asset.sha256
-            && self.scene.triangles == asset.triangles
-            && self.scene.animation == asset.animation
-            && self.scene.ignored_extensions == asset.ignored_extensions
+            && self.scene.matches_asset(asset)
     }
 }
 
