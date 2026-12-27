@@ -63,8 +63,26 @@ fn display(dir: &TempDirectory, legacy: bool, nested: bool) -> (Bench, String) {
     bench.app.focused_mut().selected_clip = Some(MODEL);
     bench.app.focused_mut().position = TimeCode(30);
     bench.screen.y = 2000.0;
-    bench.show_picture([640, 360]);
+    bind_picture(&mut bench);
     (bench, part)
+}
+
+fn bind_picture(bench: &mut Bench) {
+    bench.show_picture([640, 360]);
+    let stamp = bench.app.playback.stamp();
+    let at = bench.app.focused().position;
+    let presenter = &mut bench.app.presenter;
+    presenter.clear();
+    presenter.collect(kinewright_core::PreviewFrame {
+        at,
+        stamp,
+        texture: kinewright_core::FrameTexture {
+            width: 640,
+            height: 360,
+            rgba: std::sync::Arc::new(vec![128; 640 * 360 * 4]),
+        },
+    });
+    assert!(presenter.finalize(|| (stamp, None), |_| ()).is_some());
 }
 
 fn viewer(app: &mut KinewrightApp, ui: &mut egui::Ui) {
@@ -224,7 +242,7 @@ fn model_screen_pending_pick_cannot_follow_a_changed_view_or_grant() {
         "project",
         "grant",
     ] {
-        bench.show_picture([640, 360]);
+        bind_picture(&mut bench);
         let center = picture(&mut bench).center();
         let hold = bench.app.focused().legacy_media().unwrap().hold_work();
         bench.drag(center, center, viewer);
@@ -235,8 +253,12 @@ fn model_screen_pending_pick_cannot_follow_a_changed_view_or_grant() {
             "selection" => bench.app.focused_mut().selected_clip = None,
             "frame" => bench.app.focused_mut().position = TimeCode(35),
             "size" => {
-                bench.screen.x += 40.;
-                bench.frame(Vec::new(), viewer);
+                let fps = bench.document().fps;
+                bench.app.send_operation(Operation::SetProjectFormat {
+                    resolution: (320, 180),
+                    fps,
+                    keep_shapes: false,
+                });
             }
             "revision" => bench.add_marker(),
             "update" => {
@@ -256,6 +278,11 @@ fn model_screen_pending_pick_cannot_follow_a_changed_view_or_grant() {
             _ => unreachable!(),
         }
         bench.settle();
+        if change == "size" {
+            assert_eq!(bench.document().resolution, (320, 180));
+            bench.app.undo();
+            bench.settle();
+        }
         if change == "update" {
             assert!(bench.document().model_assets[0].parts.is_some());
             bench.app.undo();
@@ -276,4 +303,82 @@ fn model_screen_pending_pick_cannot_follow_a_changed_view_or_grant() {
         assert!(bench.document().model_assets[0].parts.is_none());
         assert!(model(&bench).content.model_screen().is_none());
     }
+}
+
+#[test]
+fn model_screen_a_completed_click_survives_moving_the_viewer_to_reach_the_inspector() {
+    let dir = TempDirectory::new("screen-scroll");
+    let (mut bench, part) = display(&dir, false, false);
+    let original = picture(&mut bench);
+    let hold = bench.app.focused().legacy_media().unwrap().hold_work();
+    bench.drag(original.center(), original.center(), viewer);
+    assert!(bench.app.focused().models.picking.is_some());
+    hold.wait(1);
+    bench.screen.x += 40.;
+    assert_ne!(picture(&mut bench), original);
+    drop(hold);
+    finish_pick(&mut bench);
+    assert!(bench.shows("Show on this part"));
+    bench.screen.x -= 40.;
+    picture(&mut bench);
+    assign(&mut bench);
+    assert_eq!(
+        model(&bench).content.model_screen(),
+        Some(&ModelScreen { part, shot: DEMO })
+    );
+}
+
+#[test]
+fn model_screen_a_replaced_picture_cannot_accept_a_press_at_the_same_frame() {
+    let dir = TempDirectory::new("screen-epoch");
+    let (mut bench, _) = display(&dir, false, false);
+    let point = picture(&mut bench).center();
+    let at = bench.app.focused().position;
+    bench.app.seek_to(at);
+    let shown = bench.app.presenter.bound().unwrap();
+    assert!(!shown.stale && shown.at == at);
+    assert_ne!(shown.stamp.epoch, bench.app.playback.stamp().epoch);
+    bench.drag(point, point, viewer);
+    assert!(bench.app.focused().models.picking.is_none());
+    bench.app.presenter.clear();
+    bench.drag(point, point, viewer);
+    assert!(bench.app.focused().models.picking.is_none());
+    bind_picture(&mut bench);
+    pick(&mut bench);
+}
+
+#[test]
+fn model_screen_batch_refusal_shows_the_part_name_without_the_digest() {
+    let dir = TempDirectory::new("screen-rejection");
+    let (mut bench, _) = display(&dir, false, false);
+    let before = bench.document();
+    let expected = bench.app.focused().revision;
+    let command = kinewright_core::Command::DoBatchIfRevision {
+        expected,
+        operations: vec![Operation::SetModelScreen {
+            clip: MODEL,
+            screen: Some(ModelScreen {
+                part: format!("Gone#{}", "a".repeat(32)),
+                shot: DEMO,
+            }),
+        }],
+    };
+    bench
+        .app
+        .focused_mut()
+        .send_manual_to(MAIN_TIMELINE, command, None)
+        .unwrap();
+    bench.settle();
+    assert_eq!(bench.document(), before);
+    assert!(
+        bench
+            .app
+            .focused()
+            .incidents
+            .read()
+            .unwrap()
+            .all()
+            .any(|event| event.observed
+                == format!("Edit 1 failed. Missing model part “Gone” on clip {MODEL}."))
+    );
 }
