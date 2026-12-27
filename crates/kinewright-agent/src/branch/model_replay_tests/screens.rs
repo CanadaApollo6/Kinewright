@@ -150,6 +150,65 @@ fn a_pick_cannot_clear_a_different_surface_but_can_edit_another_use_of_the_model
         branch.cherry_pick_into(&live, before.0, &[2]),
         Ok(BranchApplyOutcome::Applied { .. })
     ));
+    let (_, after) = live_snapshot(&live);
+    assert!(
+        !after
+            .every_clip()
+            .find(|clip| clip.id == ClipId(3))
+            .unwrap()
+            .enabled
+    );
+    assert_eq!(
+        after
+            .clip(ClipId(2))
+            .unwrap()
+            .content
+            .model_screen()
+            .unwrap(),
+        &ModelScreen {
+            part: OTHER.into(),
+            shot: SHOT
+        }
+    );
+}
+
+#[test]
+fn a_shot_proposed_before_import_cannot_pick_up_a_new_screen_on_retry() {
+    let (live, _) = scene();
+    commit(&live, vec![solid(2, 0).inside(SHOT)]);
+    let early = TimelineBranch::fork("Place shot", &live, false).unwrap();
+    let place_shot = Operation::AddCompositeClip {
+        track: TrackId(1),
+        composite: SHOT,
+        at: TimeCode::ZERO,
+        source: TimeCode::ZERO..TimeCode(10),
+    };
+    commit(&early.core(), vec![place_shot.clone()]);
+    commit(
+        &live,
+        vec![
+            Operation::AddComposite {
+                composite: OUTER,
+                name: "Display picture".into(),
+            },
+            Operation::AddTrack { track: track(3) }.inside(OUTER),
+            solid(3, 0).inside(OUTER),
+            Operation::AddModelAsset {
+                asset: display("c"),
+            },
+            Operation::AddTrack { track: track(4) }.inside(SHOT),
+            panel(4).inside(SHOT),
+            show(3, OUTER).inside(SHOT),
+        ],
+    );
+    let before = live_snapshot(&live);
+    assert_eq!(
+        early
+            .proposal_origin()
+            .rebase(&live, before.0, early.base_revision(), vec![place_shot]),
+        Err(BranchError::ModelDependencyChanged)
+    );
+    assert_eq!(live_snapshot(&live), before);
 }
 
 #[test]
