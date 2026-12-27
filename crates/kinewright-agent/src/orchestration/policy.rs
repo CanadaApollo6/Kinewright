@@ -1121,7 +1121,13 @@ impl TaskPolicy {
     /// An edit inside a shot changes every clip that shows it, through any shots
     /// in between, so it needs each of those clips and their tracks as well.
     fn validate_showing(&self, before: &Document, after: &Document) -> Result<(), String> {
-        // A clip on an audio track plays the shot and shows nothing of it.
+        // A single trim can change both. Carry each change independently:
+        // an audio placement cannot forward a picture, nor a screen sound.
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        enum Change {
+            Picture,
+            Sound,
+        }
         let mut next = Vec::new();
         for id in changed_shots(before, after) {
             // A shot only one side has is shown by clips that changed too.
@@ -1136,26 +1142,33 @@ impl TaskPolicy {
             };
             if relabelled != *right {
                 let (left, right) = shot_pair(before, after, id)?;
-                next.push((id, audio_changed(&left, &right)));
+                let sound = audio_changed(&left, &right);
+                if sound {
+                    next.push((id, Change::Sound));
+                }
+                if !sound || picture_changed(&left, &right) {
+                    next.push((id, Change::Picture));
+                }
             }
         }
         let mut seen: BTreeSet<_> = next.iter().copied().collect();
-        while let Some((shot, sound)) = next.pop() {
+        while let Some((shot, change)) = next.pop() {
             for document in [before, after] {
                 for timeline in document.timelines() {
-                    let mut shown = false;
-                    let mut heard = false;
+                    let mut affected = false;
                     for track in timeline.tracks {
-                        if track.kind == TrackKind::Audio && !sound {
+                        if change == Change::Picture && track.kind == TrackKind::Audio {
                             continue;
                         }
                         for clip in &track.clips {
-                            if clip.content.pictured_shot() != Some(shot) {
+                            let source = match change {
+                                Change::Picture => clip.content.pictured_shot(),
+                                Change::Sound => clip.content.composite(),
+                            };
+                            if source != Some(shot) {
                                 continue;
                             }
-                            shown = true;
-                            // A model screen plays no sound.
-                            heard |= sound && clip.content.composite().is_some();
+                            affected = true;
                             self.object(&format!("clip:{}", clip.id))?;
                             let key = format!("track:{}", track.id);
                             self.object(&key)?;
@@ -1164,10 +1177,10 @@ impl TaskPolicy {
                             }
                         }
                     }
-                    if shown {
+                    if affected {
                         self.shot(timeline.id)?;
-                        if seen.insert((timeline.id, heard)) {
-                            next.push((timeline.id, heard));
+                        if seen.insert((timeline.id, change)) {
+                            next.push((timeline.id, change));
                         }
                     }
                 }
@@ -1589,7 +1602,53 @@ fn audio_clips(document: &Document) -> BTreeMap<ClipId, (TrackId, &Clip)> {
         .collect()
 }
 
+/// Compare video layers in stacking order, ignoring sound changes on
+/// clips that carry both. New clip fields affect the picture by default.
+fn picture_changed(before: &Document, after: &Document) -> bool {
+    fn video(view: &Document) -> impl Iterator<Item = (TrackId, &Clip)> {
+        view.tracks
+            .iter()
+            .filter(|track| track.kind == TrackKind::Video)
+            .flat_map(|track| track.clips.iter().map(move |clip| (track.id, clip)))
+    }
+
+    fn picture(clip: &Clip) -> Clip {
+        let mut layer = clip.clone();
+        layer.audio_gain_tenth_db = 0;
+        layer.audio_gain_curve = None;
+        layer.audio_fade_in_frames = kinewright_core::TimeCode::ZERO;
+        layer.audio_fade_out_frames = kinewright_core::TimeCode::ZERO;
+        layer
+            .effects
+            .retain(|effect| !is_audio_effect(&effect.name));
+        layer
+    }
+
+    if before.fps != after.fps
+        || before.resolution != after.resolution
+        || before.duration != after.duration
+    {
+        return true;
+    }
+    let mut new = video(after);
+    for (track, left) in video(before) {
+        let Some((other, right)) = new.next() else {
+            return true;
+        };
+        if track != other || (left != right && picture(left) != picture(right)) {
+            return true;
+        }
+    }
+    new.next().is_some()
+}
+
 fn audio_changed(before: &Document, after: &Document) -> bool {
+    fn audio_effects(clip: &Clip) -> impl Iterator<Item = &Effect> {
+        clip.effects
+            .iter()
+            .filter(|effect| is_audio_effect(&effect.name))
+    }
+
     if before.audio_mix != after.audio_mix || before.fps != after.fps {
         return true;
     }
@@ -1609,6 +1668,7 @@ fn audio_changed(before: &Document, after: &Document) -> bool {
             || left.audio_fade_in_frames != right.audio_fade_in_frames
             || left.audio_fade_out_frames != right.audio_fade_out_frames
             || left.audio_gain_curve != right.audio_gain_curve
+            || audio_effects(left).ne(audio_effects(right))
             || left.speed_percent != right.speed_percent
             || left.time_remap != right.time_remap
             || left.enabled != right.enabled
@@ -2691,11 +2751,27 @@ mod tests {
         allowed.scope.objects.remove("track:20");
         allowed.scope.tracks.remove("track:20");
         allowed.scope.objects.remove(&format!("composite:{outer}"));
-        let change = [audio(2, -40).inside(SHOT)];
-        allowed.validate_batch(&document, &change).unwrap();
-        let mut edited = document.clone();
-        apply_batch(&mut edited, &change).unwrap();
-        allowed.validate_history_change(&edited, &document).unwrap();
+        // A gain edit can also be made on the video clip's own sound.
+        for source in [2, 1] {
+            let change = [audio(source, -40).inside(SHOT)];
+            allowed.validate_batch(&document, &change).unwrap();
+            let mut edited = document.clone();
+            apply_batch(&mut edited, &change).unwrap();
+            allowed.validate_history_change(&edited, &document).unwrap();
+        }
+
+        let player = document
+            .tracks
+            .iter()
+            .flat_map(|track| &track.clips)
+            .find(|clip| clip.content.composite() == Some(SHOT))
+            .unwrap();
+        let key = format!("clip:{}", player.id);
+        assert!(allowed.scope.objects.remove(&key));
+        let error = allowed
+            .validate_batch(&document, &[audio(2, -40).inside(SHOT)])
+            .unwrap_err();
+        assert!(error.contains(&key), "{error}");
     }
 
     #[test]
