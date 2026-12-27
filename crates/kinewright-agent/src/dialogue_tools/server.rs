@@ -179,6 +179,9 @@ impl KinewrightMcp {
                 )
             });
         }
+        if self.decision_reader().is_none() {
+            tools.retain(|tool| tool.name != super::project_decisions::NAME);
+        }
         Ok(tools)
     }
     pub(super) fn check_dialogue(&self, args: &CheckArgs) -> Result<CallToolResult, McpError> {

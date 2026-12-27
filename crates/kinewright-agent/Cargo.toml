@@ -84,11 +84,11 @@ schemars.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["signal"] }
 
 [target.'cfg(unix)'.dependencies]
 # Already pinned transitively; safe waitid(WNOWAIT), group signals and fixed-role reaping.
-rustix = { version = "=1.1.4", features = ["process", "fs"] }
+rustix = { version = "=1.1.4", features = ["process", "fs", "termios"] }
 
 [[bin]]
 name = "kinewright-network-probe"

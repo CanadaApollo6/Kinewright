@@ -1625,3 +1625,56 @@ fn end_of_program_diff_mark_draws_inward_with_visible_width() {
     assert!(rect.left() >= content.left());
     assert!(rect.right() <= content.right());
 }
+
+#[test]
+fn the_compact_composer_preserves_decision_input_and_shows_local_results() {
+    use crate::graphic_copy_ui::tests::Bench;
+    let dir = kinewright_media::test_support::TempDirectory::new("compact-decisions");
+    let mut editor = Bench::on(crate::shapes_ui::tests::project());
+    editor.screen = egui::vec2(810., 52.);
+    editor
+        .app
+        .write_project(&dir.path("cut.kinewright"))
+        .unwrap();
+    editor.app.focused_mut().studio.tab = Tab::Notes;
+    let draw = KinewrightApp::studio_composer;
+    let multiline = "/decisions choice One\nTwo";
+    editor.write_in("compact-input", multiline, draw);
+    editor.press("compact-send", draw);
+    assert_eq!(editor.app.active_thread().input, multiline);
+    assert!(
+        editor
+            .app
+            .focused()
+            .standing_decisions()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(editor.app.focused().studio.tab, Tab::Commentary);
+    assert!(
+        matches!(editor.app.active_thread().chat.last(),Some(crate::chat_ui::ChatEntry::Decisions(Err(message))) if message.contains("Use one line"))
+    );
+    let enter = |modifiers| egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    editor.write_in("compact-input", "/decisions choice Hold", draw);
+    editor.frame(vec![enter(egui::Modifiers::SHIFT)], draw);
+    assert_eq!(editor.app.active_thread().input, "/decisions choice Hold\n");
+    editor.write_in("compact-input", "/decisions choice Keep the pause", draw);
+    editor.frame(vec![enter(egui::Modifiers::NONE)], draw);
+    assert!(editor.app.active_thread().input.is_empty());
+    let history = editor.app.focused().standing_decisions().unwrap();
+    assert_eq!(history.standing()[0]["text"], "Keep the pause");
+    editor.write_in("compact-input", "/decisions style Sentence case", draw);
+    editor.press("compact-send", draw);
+    assert_eq!(editor.app.focused().standing_decisions().unwrap().len(), 2);
+
+    editor.write_in("compact-input", "Shorten this", draw);
+    editor.frame(vec![enter(egui::Modifiers::NONE)], draw);
+    editor.frame(vec![egui::Event::Text(" ".into())], draw);
+    assert_eq!(editor.app.active_thread().input, "Shorten this");
+}

@@ -250,7 +250,9 @@ fn hammer(
                     }
                 };
                 match read_owner(&acquired.handle.discovery, &own) {
-                    DiscoveryRead::Owner(owner) if owner.endpoint == endpoint => {}
+                    DiscoveryRead::Owner(owner, identity)
+                        if owner.endpoint == endpoint
+                            && identity == acquired.handle.claim.project => {}
                     other => stats
                         .violations
                         .push(format!("{endpoint}: discovery names {other:?}")),

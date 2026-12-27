@@ -1,10 +1,30 @@
-//! Shipping host/attach/MCP-stdio entry. Credentials arrive only on the private input pipe.
+//! Local decisions and the private host/attach/MCP-stdio protocol.
+#[path = "kinewright/decisions.rs"]
+mod decisions;
+
 use kinewright_agent::writer_host::{
     HOST_BODY_BYTES, HostBootstrap, HostClient, HostCommand, HostError, HostLaunch, WriterHost,
 };
 use std::io::{BufRead as _, Read as _, Write as _};
-fn run() -> Result<(), HostError> {
-    let mode = std::env::args().nth(1).unwrap_or_else(|| "attach".into());
+
+const HOST_USAGE: &str =
+    "Usage: kinewright host|attach|mcp-stdio (private JSON bootstrap on stdin)";
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args_os().skip(1);
+    let mode = args.next().unwrap_or_else(|| "attach".into());
+    if mode == "--help" || mode == "-h" {
+        println!("{}\n{HOST_USAGE}", decisions::USAGE);
+        return Ok(());
+    }
+    if mode == "decisions" {
+        return decisions::run(args);
+    }
+    run_host(mode.to_str().unwrap_or_default())?;
+    Ok(())
+}
+
+fn run_host(mode: &str) -> Result<(), HostError> {
     let mut input = std::io::BufReader::new(std::io::stdin().lock());
     let mut bootstrap = String::new();
     (&mut input)
@@ -15,7 +35,7 @@ fn run() -> Result<(), HostError> {
             "private bootstrap exceeds capacity".into(),
         ));
     }
-    match mode.as_str() {
+    match mode {
         "host" => {
             // MS2: the writer host admits media through the confined helper
             // shipped beside this executable; without it admission fails.
@@ -61,9 +81,10 @@ fn run() -> Result<(), HostError> {
             }
         }
         _ => {
-            return Err(HostError::Protocol(
-                "usage: kinewright host|attach|mcp-stdio (private JSON bootstrap on stdin)".into(),
-            ));
+            return Err(HostError::Protocol(format!(
+                "{}\n{HOST_USAGE}",
+                decisions::USAGE
+            )));
         }
     }
     Ok(())

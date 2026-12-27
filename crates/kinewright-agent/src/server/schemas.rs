@@ -2315,6 +2315,7 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
                 .idempotent(false)
                 .open_world(true),
         ),
+        super::project_decisions::tool(),
     ]
 }
 

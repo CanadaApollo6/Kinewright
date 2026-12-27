@@ -124,21 +124,22 @@ pub(super) fn save(
     #[cfg(test)]
     let after_probe = app.sample_editor.after_voice_probe;
     Job::start(app, ctx, move |media, cancel| {
-        if !writer.names_project(&path) {
-            return Err("Project path changed.".into());
-        }
-        store(
-            media,
-            &asset,
-            &samples,
-            &writer,
-            &admission,
-            cancel,
-            #[cfg(test)]
-            after_probe,
-        )
-        .map(Box::new)
-        .map(Prepared::Linked)
+        let result = if writer.names_project(&path) {
+            store(
+                media,
+                &asset,
+                &samples,
+                &writer,
+                &admission,
+                cancel,
+                #[cfg(test)]
+                after_probe,
+            )
+        } else {
+            Err("Project path changed.".into())
+        };
+        writer.release_if_last();
+        result.map(Box::new).map(Prepared::Linked)
     })
 }
 

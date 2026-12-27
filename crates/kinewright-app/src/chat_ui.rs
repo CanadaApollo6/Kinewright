@@ -26,6 +26,31 @@ use crate::{
     theme::{self, color, radius, size, space, type_size},
 };
 
+mod decisions;
+
+pub(crate) fn composer_edit(input: &mut String) -> egui::TextEdit<'_> {
+    // Single-line edits silently turn pasted line breaks into spaces.
+    egui::TextEdit::multiline(input)
+        .return_key(egui::KeyboardShortcut::new(
+            egui::Modifiers::SHIFT,
+            egui::Key::Enter,
+        ))
+        .desired_width(f32::INFINITY)
+}
+
+pub(crate) fn composer_entered(response: &egui::Response) -> bool {
+    response.has_focus()
+        && response.ctx.input(|input| {
+            input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. }
+                        if !modifiers.shift
+                )
+            })
+        })
+}
+
 const AGENT_HARNESS_MEMORY_ID: &str = "kinewright-agent-harness";
 
 /// How many harnesses the app knows about, taken from the agent crate's
@@ -340,6 +365,8 @@ pub(crate) fn load_harness_models(
 pub(crate) enum ChatEntry {
     User(String),
     Text(String),
+    /// What a `/decisions` command showed, or why it was refused.
+    Decisions(Result<String, String>),
     ToolCall {
         name: String,
         arguments: String,
@@ -461,6 +488,7 @@ pub(crate) struct AgentThread {
     pub(crate) name: String,
     pub(crate) harness: AgentHarnessChoice,
     pub(crate) session: Option<Box<dyn AgentSession>>,
+    received_decisions: bool,
     pub(crate) host_chat: Option<crate::ja1_chat::HostChat>,
     pub(crate) events: Option<crossbeam_channel::Receiver<AgentEvent>>,
     pub(crate) running: bool,
@@ -653,6 +681,7 @@ impl AgentThread {
             name,
             harness,
             session: None,
+            received_decisions: false,
             host_chat: None,
             events: None,
             running: false,
@@ -837,6 +866,9 @@ impl KinewrightApp {
 
     #[allow(clippy::too_many_lines)]
     pub(crate) fn start_agent_turn(&mut self) {
+        if self.submit_decision() {
+            return;
+        }
         let project_index = self.focused_project;
         let thread_index = self.projects[project_index].active_thread;
         let message = self.projects[project_index].threads[thread_index]
@@ -932,6 +964,7 @@ impl KinewrightApp {
                 Ok(session) => {
                     self.projects[project_index].threads[thread_index].events =
                         Some(session.events());
+                    self.projects[project_index].threads[thread_index].received_decisions = false;
                     self.projects[project_index].threads[thread_index].session = Some(session);
                 }
                 Err(error) => {
@@ -946,14 +979,18 @@ impl KinewrightApp {
             }
         }
 
+        let project = &self.projects[project_index];
+        let (context, has_decisions) =
+            project.decision_context(project.threads[thread_index].received_decisions);
         let result = self.projects[project_index].threads[thread_index]
             .session
             .as_mut()
             .expect("agent session was initialized")
-            .send_user_message(message.clone());
+            .send_user_turn(message.clone(), &context);
         match result {
             Ok(()) => {
                 let thread = &mut self.projects[project_index].threads[thread_index];
+                thread.received_decisions = has_decisions;
                 let first_user_message = !thread
                     .chat
                     .iter()
@@ -1044,6 +1081,11 @@ impl KinewrightApp {
     /// local commands act instantly and log themselves to the stream.
     fn run_slash_command(&mut self, command: &'static crate::slash::SlashCommand) {
         use crate::slash::SlashAction;
+        if matches!(command.action, SlashAction::Decisions) {
+            self.complete_decision();
+            return;
+        }
+        self.active_thread_mut().input.clear();
         if let SlashAction::Prompt(template) = command.action {
             template.clone_into(&mut self.active_thread_mut().input);
             self.start_agent_turn();
@@ -1066,7 +1108,7 @@ impl KinewrightApp {
                 .active_thread_mut()
                 .chat
                 .push(ChatEntry::Text(crate::slash::help_text())),
-            SlashAction::Prompt(_) => {}
+            SlashAction::Prompt(_) | SlashAction::Decisions => {}
         }
     }
 
@@ -1149,6 +1191,8 @@ impl KinewrightApp {
                     .as_ref()
                     .and_then(McpServer::export_queue);
             }
+            self.projects[project_index]
+                .install_decision_reader(&self.projects[project_index].threads[thread_index]);
             let id = self.projects[project_index].threads[thread_index].id;
             self.projects[project_index]
                 .retired_agent_threads
@@ -1763,6 +1807,7 @@ impl KinewrightApp {
             self.projects[project_index].exports =
                 thread.mcp_server.as_ref().and_then(McpServer::export_queue);
         }
+        self.projects[project_index].install_decision_reader(&thread);
         self.projects[project_index].threads.push(thread);
         self.projects[project_index].active_thread = self.projects[project_index].threads.len() - 1;
     }
@@ -2388,7 +2433,7 @@ impl KinewrightApp {
             .show(ui, |ui| {
                 let fps = self.projects[project_index].document.fps;
                 let chat = &self.projects[project_index].threads[active_thread].chat;
-                if chat.len() <= 1 {
+                if chat.len() <= 1 && !matches!(chat.last(), Some(ChatEntry::Decisions(_))) {
                     ui.add_space((stream_height * 0.5 - 64.0).max(0.0));
                     ui.vertical_centered(|ui| {
                         ui.add(Icon::Filmstrip.image(36.0).tint(color::TEXT_MUTED));
@@ -2455,7 +2500,9 @@ impl KinewrightApp {
                 for command in &matches {
                     let label = format!("/{}", command.name);
                     ui.horizontal(|ui| {
-                        if ui.small_button(&label).clicked() {
+                        let suggestion = ui.small_button(&label);
+                        crate::mixer_ui::record_strip_rect("slash-suggestion", suggestion.rect);
+                        if suggestion.clicked() {
                             run_command = Some(*command);
                         }
                         ui.colored_label(
@@ -2487,39 +2534,25 @@ impl KinewrightApp {
             .show(ui, |ui| {
                 ui.add_enabled(
                     !self.projects[project_index].threads[active_thread].running,
-                    egui::TextEdit::multiline(
-                        &mut self.projects[project_index].threads[active_thread].input,
-                    )
-                    .id(composer_id)
-                    .desired_rows(3)
-                    .desired_width(f32::INFINITY)
-                    .frame(egui::Frame::NONE)
-                    .hint_text("Describe an edit, or / for commands"),
+                    composer_edit(&mut self.projects[project_index].threads[active_thread].input)
+                        .id(composer_id)
+                        .desired_rows(3)
+                        .frame(egui::Frame::NONE)
+                        .hint_text("Describe an edit, or / for commands"),
                 )
             });
         let input_response = input_frame.inner;
-        if input_response.has_focus()
-            && ui.input(|input| input.key_pressed(egui::Key::Enter) && !input.modifiers.shift)
-        {
-            if let Some(first) = matches.first() {
-                run_command = Some(first);
-            } else if !self.projects[project_index].threads[active_thread]
-                .input
-                .trim()
-                .is_empty()
-            {
-                let input =
-                    std::mem::take(&mut self.projects[project_index].threads[active_thread].input);
-                input
-                    .trim()
-                    .clone_into(&mut self.projects[project_index].threads[active_thread].input);
-                self.start_agent_turn();
+        crate::mixer_ui::record_strip_rect("agent-composer", input_response.rect);
+        if composer_entered(&input_response) {
+            // This frame may have changed the text since the suggestions were listed.
+            let input = &self.projects[project_index].threads[active_thread].input;
+            let suggested = crate::slash::matching_commands(input);
+            match suggested.first() {
+                Some(first) if decisions::command(input).is_none() => run_command = Some(first),
+                _ => self.start_agent_turn(),
             }
         }
         if let Some(command) = run_command {
-            self.projects[project_index].threads[active_thread]
-                .input
-                .clear();
             self.run_slash_command(command);
         }
         ui.add_space(-ui.spacing().item_spacing.y);
@@ -2734,15 +2767,12 @@ impl KinewrightApp {
                     }
                     ui.label(theme::caps_label("RUNNING", color::ACCENT));
                 } else {
-                    let can_send = !self.projects[project_index].threads[active_thread]
-                        .input
-                        .trim()
-                        .is_empty()
-                        && selected_available
-                        && self.projects[project_index].threads[active_thread]
-                            .mcp_server
-                            .is_some();
-                    if ui
+                    let thread = &self.projects[project_index].threads[active_thread];
+                    let can_send = decisions::command(&thread.input).is_some()
+                        || (!thread.input.trim().is_empty()
+                            && selected_available
+                            && thread.mcp_server.is_some());
+                    let send = ui
                         .add_enabled(
                             can_send,
                             egui::Button::image(Icon::Send.image(size::ICON_MD))
@@ -2750,9 +2780,9 @@ impl KinewrightApp {
                                 .fill(color::ACCENT_WASH)
                                 .stroke(egui::Stroke::new(1.0, color::ACCENT_DIM_BORDER)),
                         )
-                        .on_hover_text("Send (Enter)")
-                        .clicked()
-                    {
+                        .on_hover_text("Send (Enter)");
+                    crate::mixer_ui::record_strip_rect("agent-send", send.rect);
+                    if send.clicked() {
                         self.start_agent_turn();
                     }
                 }
@@ -2811,6 +2841,11 @@ fn thread_title(message: &str) -> String {
 }
 
 fn latest_activity_snippet(chat: &[ChatEntry], fps: kinewright_core::Rational) -> String {
+    let end = chat
+        .iter()
+        .rposition(|entry| !matches!(entry, ChatEntry::Decisions(_)))
+        .map_or(0, |index| index + 1);
+    let chat = &chat[..end];
     let Some(latest) = chat.last() else {
         return "New session".to_owned();
     };
@@ -2926,6 +2961,13 @@ pub(crate) fn render_stream_entry(
         ChatEntry::Text(text) => {
             ui.label(theme::caps_label("AGENT", color::TEXT_SECONDARY));
             ui.label(text);
+        }
+        ChatEntry::Decisions(result) => {
+            ui.label(theme::caps_label("DECISIONS", color::TEXT_SECONDARY));
+            match result {
+                Ok(text) => ui.label(text),
+                Err(reason) => ui.colored_label(color::STATUS_DANGER, reason),
+            };
         }
         ChatEntry::ToolCall { name, arguments } => {
             let card = chat_frame(color::SURFACE_RAISED).show(ui, |ui| {
@@ -3224,8 +3266,56 @@ fn agent_error_display(project_name: &str, error: &str) -> (ChatEntry, String) {
 }
 
 #[cfg(test)]
+pub(crate) use tests::listen;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::graphic_copy_ui::tests::Bench;
+    use crossbeam_channel::{Receiver, Sender, unbounded};
+    use kinewright_core::HarnessId;
+    use std::path::PathBuf;
+
+    /// An agent session that only notes what it was sent.
+    struct Listener {
+        sent: Sender<(String, String)>,
+        events: Receiver<AgentEvent>,
+    }
+
+    impl AgentSession for Listener {
+        fn send_user_message(&mut self, text: String) -> Result<(), AgentError> {
+            self.send_user_turn(text, "")
+        }
+
+        fn send_user_turn(&mut self, text: String, context: &str) -> Result<(), AgentError> {
+            self.sent.send((text, context.to_owned())).unwrap();
+            Ok(())
+        }
+
+        fn events(&self) -> Receiver<AgentEvent> {
+            self.events.clone()
+        }
+
+        fn interrupt(&mut self) {}
+    }
+
+    /// Connects an installed agent, so only the composer can hold a command back.
+    pub(crate) fn listen(bench: &mut Bench) -> Receiver<(String, String)> {
+        let harness = bench.app.active_thread().harness;
+        bench.app.harness[harness.index()].info = Some(HarnessInfo {
+            id: HarnessId(harness.key().into()),
+            executable: PathBuf::from("listener"),
+            version: None,
+            authentication: AuthenticationStatus::Authenticated,
+            subscription_tier: None,
+        });
+        let (sent, heard) = unbounded();
+        bench.app.active_thread_mut().session = Some(Box::new(Listener {
+            sent,
+            events: unbounded().1,
+        }));
+        heard
+    }
 
     /// C5 fix 6: what the app shows and records from every detection probe
     /// carries no provider bytes, whichever stream the provider wrote to.

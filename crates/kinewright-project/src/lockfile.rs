@@ -326,6 +326,21 @@ impl LockfileHandle {
         }
     }
 
+    /// Retire this writer after a failed save or a completed handoff.
+    /// A caller or journal that still holds the writer keeps its discovery.
+    /// Consume the reference atomically so two retiring owners cannot both defer cleanup.
+    pub fn release_if_last(mut self) {
+        let Some(file) = Arc::into_inner(self.file) else {
+            #[cfg(test)]
+            crate::test_hook("retire_shared_claim");
+            return;
+        };
+        self.file = Arc::new(file);
+        if let Err(error) = self.release() {
+            eprintln!("Could not release the project claim. {error}");
+        }
+    }
+
     /// Release: remove the discovery while holding the flock, then drop —
     /// the drop unlocks explicitly, so the release lands even when a
     /// forked child still holds a duplicate of the open description.
@@ -349,7 +364,7 @@ impl LockfileHandle {
         #[cfg(any(test, feature = "test-util"))]
         crate::test_hook("release_after_read");
         let removed = match read {
-            DiscoveryRead::Owner(owner)
+            DiscoveryRead::Owner(owner, _)
                 if owner.claim_id == self.claim.claim_id && self.verify().is_ok() =>
             {
                 fs::remove_file(&discovery_io)
@@ -440,8 +455,8 @@ const DISCOVERY_READ_LIMIT: u64 = 64 * 1024;
 enum DiscoveryRead {
     /// No discovery file: a fresh acquire, no warning owed.
     Absent,
-    /// A parsed claim's triple.
-    Owner(ReclaimedOwner),
+    /// A parsed claim's owner and canonical project.
+    Owner(ReclaimedOwner, String),
     /// Unparseable, but the lenient pass found a foreign hostname string.
     Foreign { host: String, endpoint: String },
     /// Present but unreadable (a special file, a read error, over-limit, or
@@ -480,13 +495,16 @@ fn read_owner(discovery_path: &Path, own_hostname: &str) -> DiscoveryRead {
         return DiscoveryRead::Unreadable;
     }
     if let Ok(claim) = serde_json::from_slice::<LockfileClaim>(&bytes) {
-        return DiscoveryRead::Owner(ReclaimedOwner {
-            pid: claim.pid,
-            hostname: claim.hostname,
-            endpoint: claim.endpoint,
-            started_at_unix: claim.started_at_unix,
-            claim_id: claim.claim_id,
-        });
+        return DiscoveryRead::Owner(
+            ReclaimedOwner {
+                pid: claim.pid,
+                hostname: claim.hostname,
+                endpoint: claim.endpoint,
+                started_at_unix: claim.started_at_unix,
+                claim_id: claim.claim_id,
+            },
+            claim.project,
+        );
     }
     // Lenient (G7/AF5): a hostname string that is neither this host nor
     // `unknown` still refuses, however unparseable the rest of the claim.
@@ -583,10 +601,11 @@ fn rename_is_transient(error: &io::Error) -> bool {
 fn decide_free_claim(
     discovery_path: &Path,
     own_hostname: &str,
+    decisions_project: Option<&str>,
 ) -> Result<(Option<ReclaimedOwner>, bool), LockfileError> {
     match read_owner(discovery_path, own_hostname) {
         DiscoveryRead::Absent => Ok((None, false)),
-        DiscoveryRead::Owner(owner)
+        DiscoveryRead::Owner(owner, _)
             if !hostnames_equal(&owner.hostname, UNKNOWN_HOSTNAME)
                 && !hostnames_equal(&owner.hostname, own_hostname) =>
         {
@@ -596,7 +615,14 @@ fn decide_free_claim(
                 discovery: discovery_path.to_path_buf(),
             })
         }
-        DiscoveryRead::Owner(owner) => Ok((Some(owner), false)),
+        DiscoveryRead::Owner(_, project)
+            if decisions_project.is_some_and(|identity| identity != project) =>
+        {
+            Err(LockfileError::Identity(
+                "Another project with the same name has a recovery notice. Open that project first.".into(),
+            ))
+        }
+        DiscoveryRead::Owner(owner, _) => Ok((Some(owner), false)),
         DiscoveryRead::Foreign { host, endpoint } => Err(LockfileError::ForeignHost {
             host,
             endpoint,
@@ -827,7 +853,7 @@ pub fn acquire_project_lock_with_policy(
         project_path,
         mode,
         endpoint,
-        Some(recovery_dir),
+        ClaimFor::Writer(recovery_dir),
         attempts,
         retry_delay,
     )
@@ -837,7 +863,83 @@ pub fn acquire_project_lock_with_policy(
 /// # Errors
 /// Returns the ordinary identity, contention or IO refusal.
 pub fn acquire_gui_project_lock(project_path: &Path) -> Result<AcquiredLock, LockfileError> {
-    acquire_with_recovery_policy(project_path, LockMode::Gui, "", None, 1, Duration::ZERO)
+    acquire_with_recovery_policy(
+        project_path,
+        LockMode::Gui,
+        "",
+        ClaimFor::Editor,
+        1,
+        Duration::ZERO,
+    )
+}
+
+/// Claim a saved project for the terminal decisions command. A sibling
+/// with the same stem shares the lock name but owns its own recovery notice.
+///
+/// # Errors
+/// Refuses invalid projects and recovery notices naming a different project,
+/// as well as the ordinary headless writer refusals.
+pub fn acquire_decisions_lock(
+    project_path: &Path,
+    recovery_dir: &Path,
+) -> Result<AcquiredLock, LockfileError> {
+    acquire_with_recovery_policy(
+        project_path,
+        LockMode::Headless,
+        "",
+        ClaimFor::Decisions(recovery_dir),
+        LOCK_ACQUIRE_ATTEMPTS,
+        LOCK_ACQUIRE_RETRY_DELAY,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum ClaimFor<'a> {
+    Editor,
+    Writer(&'a Path),
+    Decisions(&'a Path),
+}
+
+// A crashed writer can leave both the notice and the project incomplete.
+// Even a project the decisions command cannot open may own this lock.
+fn possible_project(path: &Path) -> io::Result<bool> {
+    use std::io::Read as _;
+
+    if path
+        .extension()
+        .is_some_and(|ext| ext == crate::sidecar::SIDECAR_SUFFIX)
+    {
+        return Ok(false);
+    }
+    if path.extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("kinewright") || extension.eq_ignore_ascii_case("json")
+    }) {
+        return Ok(true);
+    }
+    let Some(file) = open_regular(path, false)? else {
+        return Ok(false);
+    };
+    let mut prefix = Vec::new();
+    file.take(512).read_to_end(&mut prefix)?;
+    Ok(prefix
+        .into_iter()
+        .find(|byte| !byte.is_ascii_whitespace())
+        .is_none_or(|first| first == b'{'))
+}
+
+fn another_decision_project(parent: &Path, identity: &Path) -> io::Result<bool> {
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.file_name() != identity.file_name()
+            && path.file_stem() == identity.file_stem()
+            && entry.file_type()?.is_file()
+            && possible_project(&path)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -845,7 +947,7 @@ fn acquire_with_recovery_policy(
     project_path: &Path,
     mode: LockMode,
     endpoint: &str,
-    recovery_dir: Option<&Path>,
+    purpose: ClaimFor<'_>,
     attempts: u32,
     retry_delay: Duration,
 ) -> Result<AcquiredLock, LockfileError> {
@@ -854,6 +956,7 @@ fn acquire_with_recovery_policy(
     // mid-acquire can never split the lock from the scan.
     let identity = crate::project::canonical_project_identity(project_path)
         .map_err(|error| LockfileError::Identity(error.to_string()))?;
+    let decisions = matches!(purpose, ClaimFor::Decisions(_));
     let (lock_path, discovery_path, mut claim) = build_claim(&identity, mode, endpoint, None)?;
     let parent = crate::legacy_io::PinnedDirectory::open(
         identity
@@ -864,6 +967,28 @@ fn acquire_with_recovery_policy(
     let lock_io = parent
         .io_path()
         .join(lock_path.file_name().expect("lock filename"));
+    // A live writer may be halfway through an in-place save. Check an existing
+    // lock first, but never create a permanent lock for an invalid project.
+    let validate_under_lock = decisions
+        && lock_io
+            .try_exists()
+            .map_err(|e| LockfileError::Io(e.to_string()))?;
+    let validate_project = || {
+        let filename = identity
+            .file_name()
+            .ok_or_else(|| LockfileError::Identity("missing project filename".into()))?;
+        let path = parent.io_path().join(filename);
+        if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+            return Err(LockfileError::Identity(
+                "Choose an existing project file.".into(),
+            ));
+        }
+        crate::decisions::read_candidate(&path, &identity).map_err(LockfileError::Identity)?;
+        Ok(())
+    };
+    if decisions && !validate_under_lock {
+        validate_project()?;
+    }
     let discovery_io = parent
         .io_path()
         .join(discovery_path.file_name().expect("discovery filename"));
@@ -884,7 +1009,11 @@ fn acquire_with_recovery_policy(
         #[cfg(any(test, feature = "test-util"))]
         crate::test_hook("before_lock_open");
         let mut options = File::options();
-        options.read(true).write(true).create(true).truncate(false);
+        options
+            .read(true)
+            .write(true)
+            .create(!validate_under_lock)
+            .truncate(false);
         // N-b (Unix): a link planted after the check above is never
         // followed — the open fails instead of creating the link's target.
         #[cfg(unix)]
@@ -933,7 +1062,7 @@ fn acquire_with_recovery_policy(
             // its owner; anything unreadable contends ownerless.
             drop(file);
             let owner = match read_owner(&discovery_io, &claim.hostname) {
-                DiscoveryRead::Owner(owner) => Some(owner),
+                DiscoveryRead::Owner(owner, _) => Some(owner),
                 _ => None,
             };
             if last {
@@ -947,12 +1076,15 @@ fn acquire_with_recovery_policy(
         }
         // Holding the flock: every exit below goes through the guard.
         let guard = FlockGuard::held(file);
+        if validate_under_lock {
+            validate_project()?;
+        }
         // Holding the flock: sweep our own stale publish temps first.
         sweep_discovery_temps(&discovery_io);
         #[cfg(any(test, feature = "test-util"))]
         crate::test_hook("after_flock_before_scan"); // RACE-REVIEW
         // Holding the flock: pending recovery (or lookup failure) refuses first.
-        if let Some(recovery_dir) = recovery_dir {
+        if let ClaimFor::Writer(recovery_dir) | ClaimFor::Decisions(recovery_dir) = purpose {
             match pending_journal_for_identity(recovery_dir, &identity) {
                 Ok(Some(journal)) => {
                     return Err(LockfileError::PendingRecovery { journal });
@@ -965,15 +1097,28 @@ fn acquire_with_recovery_policy(
                 }
             }
         }
-        let (previous, unreadable) =
-            decide_free_claim(&discovery_io, &claim.hostname).map_err(|error| match error {
-                LockfileError::ForeignHost { host, endpoint, .. } => LockfileError::ForeignHost {
-                    host,
-                    endpoint,
-                    discovery: discovery_path.clone(),
-                },
-                other => other,
-            })?;
+        let (previous, unreadable) = decide_free_claim(
+            &discovery_io,
+            &claim.hostname,
+            decisions.then_some(claim.project.as_str()),
+        )
+        .map_err(|error| match error {
+            LockfileError::ForeignHost { host, endpoint, .. } => LockfileError::ForeignHost {
+                host,
+                endpoint,
+                discovery: discovery_path.clone(),
+            },
+            other => other,
+        })?;
+        if decisions
+            && unreadable
+            && another_decision_project(&parent.io_path(), &identity)
+                .map_err(|e| LockfileError::Io(e.to_string()))?
+        {
+            return Err(LockfileError::Identity(
+                "Another file with the same name may own this recovery notice. Open the intended project in the editor.".into(),
+            ));
+        }
         claim.reclaimed_from.clone_from(&previous);
         #[cfg(any(test, feature = "test-util"))]
         crate::test_hook("after_flock_before_publish");
@@ -1030,6 +1175,30 @@ mod tests {
         let recovery = dir.path("recovery");
         fs::create_dir(&recovery).expect("the recovery dir creates");
         recovery
+    }
+
+    #[test]
+    fn overlapping_retirements_cannot_both_leave_cleanup_to_the_other_owner() {
+        let dir = TempDirectory::new("overlapping-retirements");
+        let project = dir.path("edit.kinewright");
+        let owner = acquire_project_lock(&project, LockMode::Headless, "", &recovery_dir(&dir))
+            .unwrap()
+            .handle;
+        let discovery = owner.discovery.clone();
+        owner.clone().release_if_last();
+        assert!(discovery.is_file());
+        let mut worker = Some(owner.clone());
+        crate::io_observer::at_barrier(
+            "retire_shared_claim",
+            move || {
+                let other = worker.take().unwrap();
+                std::thread::spawn(move || other.release_if_last())
+                    .join()
+                    .unwrap();
+            },
+            || owner.release_if_last(),
+        );
+        assert!(!discovery.exists(), "both owners left the discovery behind");
     }
 
     /// R40: the lock carries pid + hostname and no secret — the file holds

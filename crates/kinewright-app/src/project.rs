@@ -163,6 +163,7 @@ pub(crate) struct ProjectSession {
     pub(crate) agent_project_path: ProjectPathHandle,
     /// The UI-free sidecar half (AW1 S1); this session derefs to it.
     pub(crate) sidecar: SidecarSession,
+    pub(crate) decision_view: Option<Arc<crate::app::decisions::DecisionView>>,
     /// Every incident id this session's open-time restore loaded (`IN2B`
     /// §3 rule 9): feeds the card's "from an earlier session" marker.
     /// Display membership never expires.
@@ -503,6 +504,7 @@ impl ProjectSession {
             blender: crate::app::blender::Workflow::default(),
             lut_store_error,
             agent_project_path: std::sync::Arc::clone(&agent_project_path),
+            decision_view: None,
             sidecar: {
                 let mut sidecar = loaded.session;
                 sidecar.sidecar_suspended |= !writable;
@@ -579,6 +581,17 @@ impl ProjectSession {
             .as_ref()
             .and_then(kinewright_agent::McpServer::export_queue);
         session.publish_project_path_to_agents();
+        if !session.sidecar_suspended
+            && !session.recovery_suspended
+            && !session.is_owned()
+            && let Some(owner) = session.sidecar.authority.as_ref()
+        {
+            session
+                .sidecar
+                .decisions
+                .load(owner, &session.source_admission);
+            session.refresh_decisions();
+        }
         Ok(session)
     }
 
@@ -859,6 +872,7 @@ impl ProjectSession {
         reason: &str,
         retirement: &mut crate::retirement::RetirementGroup,
     ) {
+        self.revoke_decisions();
         for thread in &mut self.threads {
             if let Some(local) = &mut thread.session {
                 local.interrupt();
@@ -1040,6 +1054,7 @@ impl ProjectSession {
         {
             return ClosePreparation::WaitingForContinuation;
         }
+        self.revoke_decisions();
         self.studio.feedback.cancel_recovery_retry();
         self.stop_blender();
         if let Some(queue) = &self.exports {
@@ -1104,7 +1119,7 @@ impl ProjectSession {
         // the very next frame. Retire before acknowledging Close, after the
         // journal and incident flushes, so those handles cannot hold the room.
         if self.ja1.is_none() && prepared == ClosePreparation::Ready {
-            return (|| -> Result<bool, kinewright_project::operation_actor::Error> {
+            let closed = (|| -> Result<bool, kinewright_project::operation_actor::Error> {
                 if matches!(
                     self.core.change_id(),
                     Err(kinewright_project::operation_actor::Error::Retired)
@@ -1127,6 +1142,10 @@ impl ProjectSession {
                 Ok(true)
             })()
             .unwrap_or(false);
+            if !closed {
+                self.refresh_decisions();
+            }
+            return closed;
         }
         if !self.recovery.close_legacy(false) {
             return false;

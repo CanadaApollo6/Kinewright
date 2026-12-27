@@ -33,6 +33,7 @@ pub type IncidentLogHandle = Arc<RwLock<IncidentLog>>;
 /// The UI-free half of a project session: everything the sidecar load and
 /// flush need, with the investigator context passed per call.
 pub struct SidecarSession {
+    pub decisions: crate::decisions::Local,
     /// Shared real writer; queued jobs retain its lock and pinned directory.
     pub authority: Option<crate::LockfileHandle>,
     pub saved_digest: String,
@@ -59,7 +60,9 @@ pub struct LoadedSidecarSession {
 
 /// What the open-time sidecar load hands the new session (`IN2B` §2 rule 5).
 struct LoadedSessionSidecar {
-    saved_digest: String,
+    file_digest: String,
+    // Only the incident writer can use this when the project file is missing.
+    incident_fallback: Option<String>,
     refused: BTreeMap<IncidentId, Operation>,
     walls: BTreeMap<IncidentId, Option<i64>>,
     last_written_gen: u64,
@@ -73,7 +76,8 @@ struct LoadedSessionSidecar {
 impl LoadedSessionSidecar {
     fn empty() -> Self {
         Self {
-            saved_digest: String::new(),
+            file_digest: String::new(),
+            incident_fallback: None,
             refused: BTreeMap::new(),
             walls: BTreeMap::new(),
             last_written_gen: 0,
@@ -148,9 +152,7 @@ fn load_session_sidecar(
         return LoadedSessionSidecar::empty();
     };
     let mut loaded = LoadedSessionSidecar::empty();
-    if let Some(digest) = &seed {
-        loaded.saved_digest.clone_from(digest);
-    }
+    loaded.file_digest = seed.unwrap_or_default();
     // N6/H3: a failed `.bak` rename suspends the session — the refused
     // file stays at the stem and must never be overwritten — and the note
     // carries the IO error. Returns whether the rename failed.
@@ -200,8 +202,8 @@ fn load_session_sidecar(
             // The `gate_digest.is_none()` guard restricts this to recovery
             // mode — a gated Load keeps whatever its read seeded, so the
             // fallback cannot mask a refusal.
-            if loaded.saved_digest.is_empty() && gate_digest.is_none() {
-                loaded.saved_digest.clone_from(&current.project_digest);
+            if loaded.file_digest.is_empty() && gate_digest.is_none() {
+                loaded.incident_fallback = Some(current.project_digest);
             }
             // The loaded wall stamps snapshot before the records move into
             // restore (`IN2B` §3 rule 14): the card's recency derives from
@@ -270,8 +272,14 @@ impl SidecarSession {
         );
         LoadedSidecarSession {
             session: Self {
+                decisions: crate::decisions::Local::new(
+                    mode,
+                    loaded.suspended,
+                    authority.as_ref(),
+                    &loaded.file_digest,
+                ),
                 authority,
-                saved_digest: loaded.saved_digest,
+                saved_digest: loaded.incident_fallback.unwrap_or(loaded.file_digest),
                 sidecar_writer: writer.unwrap_or_else(SidecarWriter::new),
                 refused_by_id: loaded.refused,
                 last_written_gen: loaded.last_written_gen,
@@ -589,6 +597,96 @@ mod tests {
         let (records, _) = log.records(None, &BTreeMap::new());
         assert_eq!(records.len(), 2);
         records
+    }
+
+    #[test]
+    fn restoring_a_missing_project_cannot_overwrite_an_occupied_stem_in_place() {
+        let dir = TempDirectory::new("recovery-occupied");
+        let path = dir.path("turnover.kinewright");
+        let log = dir.path("turnover.kinewright-decisions.jsonl");
+        let writer = crate::lockfile::acquire_gui_project_lock(&path)
+            .unwrap()
+            .handle;
+        let mut restored = SidecarSession::load_owned(
+            &SidecarMode::RecoveryNoDigest,
+            Some(&path),
+            empty_log(),
+            TimelineRevision::default(),
+            None,
+            None,
+            Some(writer.clone()),
+        )
+        .session;
+        fs::write(&log, b"other history").unwrap();
+        let doc = Document::default();
+        let json = crate::project::serialize_project_document(&doc).unwrap();
+        let previous = format!("{json}\n");
+        fs::write(&path, &previous).unwrap();
+        let result = crate::io_observer::fail_native_once(
+            "project_rename",
+            rustix::io::Errno::ACCESS.raw_os_error(),
+            || {
+                crate::project::write_local_project(
+                    &json,
+                    &doc,
+                    &writer,
+                    None,
+                    &[],
+                    Some(&writer),
+                    &mut restored.decisions,
+                )
+            },
+        );
+        assert!(
+            matches!(result, Err(crate::project::ProjectSaveError::Write(ref message)) if message.contains("decisions")),
+            "{result:?}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), previous);
+        assert_eq!(fs::read(&log).unwrap(), b"other history");
+        writer.release().unwrap();
+    }
+
+    #[test]
+    fn restoring_a_missing_project_keeps_the_incident_digest_out_of_decisions() {
+        let dir = TempDirectory::new("recovery-incident-fallback");
+        let path = dir.path("turnover.kinewright");
+        let doc = Document::default();
+        let json = crate::project::serialize_project_document(&doc).unwrap();
+        let digest = digest_bytes(json.as_bytes());
+        let incidents = sidecar_path_for_project(Some(&path)).unwrap();
+        let bytes = build_sidecar_bytes(&two_records(), &digest, "").unwrap();
+        fs::write(&incidents, &bytes).unwrap();
+        let writer = crate::lockfile::acquire_gui_project_lock(&path)
+            .unwrap()
+            .handle;
+        let mut restored = SidecarSession::load_owned(
+            &SidecarMode::RecoveryNoDigest,
+            Some(&path),
+            empty_log(),
+            TimelineRevision::default(),
+            None,
+            None,
+            Some(writer.clone()),
+        )
+        .session;
+        assert_eq!(restored.saved_digest, digest);
+        assert!(restored.decisions.log().is_err());
+        let report = crate::project::write_local_project(
+            &json,
+            &doc,
+            &writer,
+            None,
+            &[],
+            Some(&writer),
+            &mut restored.decisions,
+        )
+        .unwrap();
+        assert_eq!(report.decision_notice, None);
+        let (_, history) = restored.decisions.log().unwrap().view(&writer).unwrap();
+        assert!(history.is_empty());
+        assert!(!dir.path("turnover.kinewright-decisions.jsonl").exists());
+        assert_eq!(fs::read(incidents).unwrap(), bytes);
+        writer.release().unwrap();
     }
 
     /// R6/G3: an unloaded session never wipes an occupied stem with an

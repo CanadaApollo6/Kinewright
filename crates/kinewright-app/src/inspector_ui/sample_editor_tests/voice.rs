@@ -117,6 +117,42 @@ fn apply_replaces_only_the_exact_cut_and_undo_removes_the_new_asset() {
 }
 
 #[test]
+fn a_voice_take_finishing_after_save_as_releases_the_old_claim() {
+    let mut ui = saved();
+    render(&mut ui);
+    let first = ui
+        .app
+        .focused()
+        .recovery
+        .writer()
+        .unwrap()
+        .discovery
+        .clone();
+    let hold = ui.app.focused().legacy_media().unwrap().hold_work();
+    ui.start_click("Apply take");
+    hold.wait(1);
+    ui.app
+        .write_project(&ui.root.path("copy.kinewright"))
+        .unwrap();
+    let current = ui
+        .app
+        .focused()
+        .recovery
+        .writer()
+        .unwrap()
+        .discovery
+        .clone();
+    assert_ne!(first, current);
+    assert!(first.is_file());
+    drop(hold);
+    ui.finish_worker();
+    ui.finish_worker();
+    assert_eq!(ui.doc().media_pool.len(), 1);
+    assert!(current.is_file());
+    assert!(!first.exists(), "late voice work left a false reclaim");
+}
+
+#[test]
 fn late_storage_cannot_replace_a_different_or_unavailable_cut() {
     for change in [
         "selection",

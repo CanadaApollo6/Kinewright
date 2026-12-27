@@ -643,6 +643,31 @@ Replies leave out the source and asset paths. A chat branch hands its scenes and
 clips to the project through Merge. An edit plan cannot contain
 `SetBlenderScene`.
 
+Project decisions add `get_project_decisions`. The 198 internal capabilities
+occupy 627,545 B, including 434,151 B of input schemas and 160,761 B of
+descriptions. The new entry takes 1,056 B including 643 B of input schema, 245 B of
+description and 168 B for the name and annotations. The seven served tools
+still occupy 5,660 B, including 3,510 B of input schemas and 998 B of
+descriptions.
+
+The registry total counts the entry in every session. Search and
+`get_capability` list it only in a local chat that the app has given its saved
+project's decisions. Studio, task and investigator sessions reject calls by
+name before reading any history. The investigator denylist grows from 14 to
+15 entries. This read-only capability accepts no file, project or approval.
+
+- `{}` returns `head` and the `standing` decisions.
+- `offset` returns one page of `events`, newest first, with `next_offset`.
+  Offsets run from 0 to 256.
+- `id` limits the history to one decision, 5 for d5.1, and starts at offset 0.
+- `head` is required above offset 0. If it no longer matches, because the editor
+  changed a decision or another project took over the chat, the read is refused
+  and starts again.
+
+The decision data is at most 7,168 B and the whole structured reply at most
+8,192 B. The server rejects larger or malformed answers. Records are quoted
+project data. The recording channel does not establish who wrote them.
+
 ## Token telemetry
 
 `AgentEvent::Cost`, the chat UI, JSONL eval records, suite totals, and the
