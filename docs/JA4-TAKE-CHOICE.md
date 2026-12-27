@@ -34,7 +34,7 @@ every complete take of every script line. It picks one take per line and passes 
    `passages: [{"text": "[walk to the shed]", "role": "cue"}]`. The role can also be `speech`.
 4. Give each chosen `asset_id` and `source_range`, in script order, to `plan_dialogue_assembly`. That planner removes
    fillers and shortens silence. Set `remove_fillers` to false when the script itself says "um", and set
-   `retained_pause_source_frames` when a pause should stay.
+   `retained_pause_source_frames` for the amount to retain at each silence cut. This affects the whole plan.
 
 | Line state | Meaning |
 | --- | --- |
@@ -55,6 +55,34 @@ rates the performance.
 
 `near_misses_not_usable` explains up to three attempts for a line without a take, with the missing, added and different
 words. A changed number or negation is marked `critical`.
+
+### Compare a take with the cut
+
+For "He waits, then makes the pass", the wide recording leaves **1.50 s** after "waits" (frames 88 to 124 at
+24 fps). The side recording leaves **0.75 s** (frames 128 to 173 at 60 fps). The end frame is exclusive.
+The wide shot gives the viewer more time before "then". Check the picture to see whether it shows the action
+the editor wants. Word times alone say nothing about delivery or whether the gap sounds quiet.
+
+To explain a choice, name the recordings and ranges of two distinct clean takes of the same line. Read every
+page at the same revision and mention any recording left unchecked. If only one take qualifies, say so.
+Use the editor's goal and any recorded reason from [project decisions](PROJECT-DECISIONS.md). When the reason
+is unknown, explain your own recommendation and what keeping the cut, restoring a pause or switching takes
+would change.
+
+- `duration_ms` covers the first word through the last. `gap` names the words on each side of the first
+  longest positive transcript gap. Its `start` and `end` are source frames, and `left_index` counts from
+  zero in the whole transcript. `gap.ms` and `duration_ms` use the recording rate, rounded to the nearest
+  millisecond. `longest_pause` and `duration` still count source frames.
+- A take with no positive gap has `gap: null`. With a `word_times` warning, both new measurements are null.
+  For a different pause or a shortened label (`clipped`), read `get_transcripts` over `word_range`.
+- Find the clip and track with `get_timeline_state`. Check mute and routing. Review the proposed edit with
+  `get_review_range`, `frames_and_audio` and the returned `plan_id`. Omit `plan_id` for the current timeline.
+  Use windows of up to six seconds and 360 frames. Check that `cached_words` covers the same source words
+  in order. Resolve any partial words before drawing a conclusion.
+- Measure the elapsed interval between the words in `project_samples` at 48 kHz. Check how much of that interval
+  comes from the original pause using `audio.inputs` and its source samples. Report any interruption. A shorter
+  interval alone cannot tell you who made a cut or why. Repeat the search and review after a recut or Undo.
+  A new transcript can arrive even when the timeline revision stays the same.
 
 ### What counts as the same words
 

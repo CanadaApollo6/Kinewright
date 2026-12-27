@@ -7,7 +7,7 @@ use std::{
 };
 
 use kinewright_core::{
-    AssetId, AssetTranscript, MediaAsset, TimeCode, TimelineRevision, TranscriptStatus,
+    AssetId, AssetTranscript, MediaAsset, Rational, TimeCode, TimelineRevision, TranscriptStatus,
     script_takes::{
         LeftOut, LineTakes, MAX_RECORDINGS, NEAR_MISS_BUDGET, NearMiss, PassageAnswer, Recording,
         Script, ScriptCue, ScriptFormat, SearchLimits, Take, TakeSearch, TakeSearchError,
@@ -23,12 +23,20 @@ use super::{
     revision_conflict_text, success_structured, transcript_snapshot,
 };
 
+pub(super) const GUIDE: &str = "Compare two distinct clean takes of the same line. Read every page at one revision. Flag missing recordings and checks. A near miss or uncertain take cannot prove an alternative.
+Name both recordings and source ranges. Compare wording, extra fillers and timing against the editor's goal. Distinguish a recorded reason (get_project_decisions when available) from your recommendation. Offer to keep, restore or switch without making an edit.
+duration_ms spans the words. gap marks the first longest positive transcript gap [start,end) in source frames. left_index counts from zero in the recording. For clipped labels or another beat, read get_transcripts over word_range. Word times alone cannot establish silence, delivery or what happens on screen.
+Check get_timeline_state for the exact clip, track, position and mute state. Use get_review_range with frames_and_audio (up to 6 seconds and 360 frames), with plan_id for a proposal and without it for the current cut. Match audio.inputs and cached_words to that occurrence, in order. Check source_word_frames and partial words. Use routed source intervals to find what remains of the gap, and project_samples at 48000 Hz for elapsed time. Flag interruptions or incomplete evidence.
+Recheck search and review before committing and after edits or Undo. A transcript can change independently of timeline revision.";
+
 const PAGE_LINES: usize = 16;
+const REPLY_BYTES: usize = 64 * 1024;
 /// Room for the lines of one page. The totals around them are bounded too, and
 /// a whole reply stays under 64 KiB.
 const PAGE_BYTES: usize = 40 * 1024;
 const TEXT_CHARACTERS: usize = 600;
 const NOTE_CHARACTERS: usize = 160;
+const GAP_LABEL_CHARACTERS: usize = 32;
 const MAX_CUES: usize = 8;
 const MAX_DIFFERENCES: usize = 8;
 /// Longer pauses are worth a look before the take is used.
@@ -77,7 +85,17 @@ impl KinewrightMcp {
             sources.push(Source::new(asset, self.analysis.transcript_status(asset)));
         }
         Ok(match reply(request, revision, &sources) {
-            Ok((text, body)) => success_structured(text, body),
+            Ok((text, body)) => {
+                let result = success_structured(text, body);
+                if crate::runtime::serialized_size(&result)
+                    .is_none_or(|bytes| bytes >= REPLY_BYTES as u64)
+                {
+                    return Ok(error_text(
+                        "This page cannot fit one line of evidence. Request fewer lines or recordings.",
+                    ));
+                }
+                result
+            }
             Err(error) => error_text(error),
         })
     }
@@ -94,7 +112,15 @@ struct Source<'a> {
 impl<'a> Source<'a> {
     fn new(asset: &'a MediaAsset, status: TranscriptStatus) -> Self {
         let transcript = match &status {
-            TranscriptStatus::Ready(transcript) if transcript.source_fps == asset.fps => {
+            TranscriptStatus::Ready(transcript)
+                if transcript.asset == asset.id
+                    && transcript.source_fps == asset.fps
+                    && asset
+                        .source_fingerprint
+                        .content_sha256
+                        .as_ref()
+                        .is_none_or(|hash| *hash == transcript.content_sha256) =>
+            {
                 Some(transcript.clone())
             }
             TranscriptStatus::NoSpeech => Some(Arc::new(AssetTranscript {
@@ -124,7 +150,7 @@ impl<'a> Source<'a> {
         } else {
             let detail = match &self.status {
                 TranscriptStatus::Ready(_) => {
-                    "the transcript has another frame rate than the asset".to_owned()
+                    "the transcript does not match this recording or its frame rate".to_owned()
                 }
                 status => render_asset_transcript(self.asset.id, status),
             };
@@ -184,8 +210,6 @@ fn reply(
         search,
         every_source: sources.iter().all(|source| source.transcript.is_some()),
     };
-    let (lines, next) = report.page(place);
-    let next = next.map(|next| format!("{}.{}.{snapshot}", next.line, next.take));
     let (summary, counts) = report.summary();
     let mut body = json!({
         "timeline_revision": revision,
@@ -195,8 +219,8 @@ fn reply(
         "limits": {"comparisons": limits.comparisons, "takes": limits.takes},
         "recordings": sources.iter().map(Source::report).collect::<Vec<_>>(),
         "summary": summary,
-        "lines": lines,
-        "next_cursor": next,
+        "lines": [],
+        "next_cursor": null,
     });
     let closing = report.cues(written);
     if place == first && wanted.end == written && !closing.is_empty() {
@@ -215,8 +239,16 @@ fn reply(
             missing.join(", ")
         );
     }
+    // Long recording errors and the summary for 2,000 lines share the reply
+    // with the takes. Leave space for both copies of the cursor and framing.
+    let overhead = text.len() + body.to_string().len() + 1024;
+    let room = PAGE_BYTES.min(REPLY_BYTES.saturating_sub(overhead));
+    let (lines, next) = report.page(place, room);
+    body["lines"] = Value::Array(lines);
     if let Some(next) = next {
-        let _ = write!(text, " Continue with cursor={next}.");
+        let cursor = format!("{}.{}.{snapshot}", next.line, next.take);
+        let _ = write!(text, " Continue with cursor={cursor}.");
+        body["next_cursor"] = Value::String(cursor);
     }
     Ok((text, body))
 }
@@ -245,6 +277,13 @@ fn snapshot(request: &Request, sources: &[Source<'_>]) -> String {
     // A recording without speech is searched. One without a transcript is not.
     for source in sources {
         source.transcript.is_some().hash(&mut hash);
+        source.asset.duration.hash(&mut hash);
+        source.asset.fps.hash(&mut hash);
+        source
+            .asset
+            .source_fingerprint
+            .content_sha256
+            .hash(&mut hash);
     }
     request.script.hash(&mut hash);
     format!("{:?}{:?}", request.format, request.passages).hash(&mut hash);
@@ -349,9 +388,8 @@ impl Report<'_> {
     }
 
     /// Lines from `place` until the page is full, and where the next one starts.
-    fn page(&self, place: Place) -> (Vec<Value>, Option<Place>) {
+    fn page(&self, place: Place, mut room: usize) -> (Vec<Value>, Option<Place>) {
         let mut lines = Vec::new();
-        let mut room = PAGE_BYTES;
         let mut near_miss_budget = NEAR_MISS_BUDGET;
         for line in place.line..self.wanted.end {
             let from = if line == place.line { place.take } else { 0 };
@@ -368,6 +406,9 @@ impl Report<'_> {
             for (index, take) in takes.iter().enumerate().skip(from) {
                 let value = self.take(line, index, take);
                 let size = value.to_string().len() + 1;
+                if size > room && index == from && !lines.is_empty() {
+                    return (lines, Some(Place { line, take: from }));
+                }
                 if size > room && index > from {
                     lines.push(entry);
                     return (lines, Some(Place { line, take: index }));
@@ -493,13 +534,26 @@ impl Report<'_> {
                 None => json!({"word": clip(&word.text, NOTE_CHARACTERS), "gap": gap}),
             }
         });
+        let duration = facts.words.end.0.saturating_sub(facts.words.start.0);
+        let (duration_ms, gap) = if facts.uncertain_timing {
+            (None, None)
+        } else {
+            (
+                milliseconds(duration, asset.fps),
+                facts
+                    .longest_pause
+                    .and_then(|(frames, at)| word_gap(transcript, frames, at)),
+            )
+        };
         let mut value = json!({
             "take": index + 1,
             "asset_id": asset.id,
             "source_range": {"start": facts.cut.start, "end": facts.cut.end},
             "word_range": {"start": facts.words.start, "end": facts.words.end},
             "heard": clip(&self.search.heard(take.recording, take.words.clone()), TEXT_CHARACTERS),
-            "duration": facts.words.end.0.saturating_sub(facts.words.start.0),
+            "duration": duration,
+            "duration_ms": duration_ms,
+            "gap": gap,
             "longest_pause": pause,
             "added_fillers": facts.added_fillers,
             "later_takes": later,
@@ -543,6 +597,31 @@ impl Report<'_> {
             "differences": differences,
         })
     }
+}
+
+fn milliseconds(frames: i64, fps: Rational) -> Option<u64> {
+    let scaled = i128::from(frames) * 1_000 * i128::from(fps.denominator());
+    let rate = i128::from(fps.numerator());
+    u64::try_from((scaled + rate / 2).checked_div(rate)?).ok()
+}
+
+fn word_gap(transcript: &AssetTranscript, frames: TimeCode, at: usize) -> Option<Value> {
+    let left = &transcript.words[at];
+    let right = &transcript.words[at + 1];
+    let mut gap = json!({
+        "left_index": at,
+        "left": clip(&left.text, GAP_LABEL_CHARACTERS),
+        "right": clip(&right.text, GAP_LABEL_CHARACTERS),
+        "start": left.source_end,
+        "end": right.source_start,
+        "ms": milliseconds(frames.0, transcript.source_fps)?,
+    });
+    if left.text.chars().nth(GAP_LABEL_CHARACTERS).is_some()
+        || right.text.chars().nth(GAP_LABEL_CHARACTERS).is_some()
+    {
+        gap["clipped"] = json!(true);
+    }
+    Some(gap)
 }
 
 fn clip(text: &str, characters: usize) -> String {

@@ -66,12 +66,11 @@ pub struct TakeFacts {
     /// The same range with up to 100 ms of room on each side. It stops at the
     /// neighbouring words and at the ends of the recording.
     pub cut: Range<TimeCode>,
-    /// The longest silence between two words, and the word before it.
+    /// The first longest positive word gap and the preceding transcript index.
     pub longest_pause: Option<(TimeCode, usize)>,
     /// "Um" and "uh" that the script does not have.
     pub added_fillers: usize,
-    /// Word times are out of order, empty, outside the recording, or overlap a
-    /// word next to the take.
+    /// Word times run backwards, overlap, are empty or fall outside the recording.
     pub uncertain_timing: bool,
     /// The rest of the sentence on the sides where the take is cut from it.
     pub left_out_before: Option<LeftOut>,
@@ -200,7 +199,7 @@ impl<'a> TakeSearch<'a> {
         let ceiling = after.map_or(recording.duration, |word| word.source_start);
         let start = floor.max(TimeCode(words.start.0.saturating_sub(margin.0)));
         let end = ceiling.min(TimeCode(words.end.0.saturating_add(margin.0)));
-        let in_order = |pair: &[TranscriptWord]| pair[0].source_start <= pair[1].source_start;
+        let in_order = |pair: &[TranscriptWord]| pair[0].source_end <= pair[1].source_start;
         let fillers = |tokens: &[words::Token]| tokens.iter().filter(|t| t.is_filler()).count();
         let heard = &self.index.recordings[take.recording];
         let tokens = heard.span(&take.words);
