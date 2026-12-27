@@ -763,6 +763,20 @@ impl SessionMedia {
         crate::locator::LocatorAccess::enter(&self.legacy_grant()?)
     }
 
+    fn model_catalog(
+        &self,
+        project_path: &std::path::Path,
+        asset: &kinewright_core::ModelAsset,
+        read: fn(&crate::model::Scene) -> Vec<String>,
+    ) -> Result<Vec<String>, MediaError> {
+        let _access = self.locator_access()?;
+        let store = crate::ModelStore::for_project(project_path)?;
+        let scene = store.load(asset, &|| false)?;
+        let keys = read(&scene);
+        crate::locator::check()?;
+        Ok(keys)
+    }
+
     fn inputs_for(
         &self,
         document: Arc<Document>,
@@ -2235,11 +2249,15 @@ impl Analysis for SessionMedia {
         project_path: &std::path::Path,
         asset: &kinewright_core::ModelAsset,
     ) -> Result<Vec<String>, MediaError> {
-        let _access = self.locator_access()?;
-        let store = crate::ModelStore::for_project(project_path)?;
-        let scene = store.load(asset, &|| false)?;
-        crate::locator::check()?;
-        Ok(scene.screen_parts())
+        self.model_catalog(project_path, asset, crate::model::Scene::screen_parts)
+    }
+
+    fn model_cameras(
+        &self,
+        project_path: &std::path::Path,
+        asset: &kinewright_core::ModelAsset,
+    ) -> Result<Vec<String>, MediaError> {
+        self.model_catalog(project_path, asset, crate::model::Scene::camera_keys)
     }
 
     fn publish_model_store(&self, document: &Document, project_path: &std::path::Path) {

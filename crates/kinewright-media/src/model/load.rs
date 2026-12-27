@@ -297,8 +297,11 @@ impl Scene {
 
     /// Every usable camera, sorted and without repeats.
     pub(crate) fn camera_keys(&self) -> Vec<String> {
-        let cameras = self.rig.cameras.iter();
-        cameras.map(|camera| camera.key.clone()).collect()
+        self.camera_catalog().cloned().collect()
+    }
+
+    fn camera_catalog(&self) -> impl Iterator<Item = &String> {
+        self.rig.cameras.iter().map(|camera| &camera.key)
     }
 
     /// The view of one camera on the clock of `exposure_pose`.
@@ -332,6 +335,10 @@ impl Scene {
                 .parts
                 .as_ref()
                 .is_none_or(|keys| self.catalog().eq(keys))
+            && asset
+                .cameras
+                .as_ref()
+                .is_none_or(|keys| self.camera_catalog().eq(keys))
     }
 
     /// Every surface key, sorted and without repeats.
