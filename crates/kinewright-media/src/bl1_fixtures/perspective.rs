@@ -426,3 +426,37 @@ fn a_crop_outside_the_picture_cannot_set_the_optical_center() {
     let fit = match_model_camera(&doc, MODEL, AT, None, guides(CORNERS)).unwrap();
     assert_eq!(fit.camera, expected(500_000));
 }
+
+#[test]
+fn a_rotated_strip_requires_an_optical_center_only_when_it_overlaps_the_frame() {
+    for shift in [-51, -60] {
+        let mut doc = stage();
+        plate(&mut doc);
+        let mut strip = doc.tracks[0].clone();
+        strip.id = TrackId(3);
+        strip.clips[0].id = ClipId(3);
+        strip.clips[0].effects.extend([
+            effect(
+                47,
+                "transform",
+                &[
+                    ("x_percent", shift),
+                    ("y_percent", shift),
+                    ("rotation_centidegrees", -4_500),
+                ],
+            ),
+            effect(48, "crop", &[("top_percent", 45), ("bottom_percent", 45)]),
+        ]);
+        doc.tracks.insert(1, strip);
+        doc.validate().unwrap();
+        // The nearest corner is 30/sqrt(2) or 300/sqrt(2) pixels
+        // from the strip centreline. Its half-width is 54 pixels.
+        let fit = match_model_camera(&doc, MODEL, AT, None, guides(CORNERS));
+        if shift == -51 {
+            let error = fit.unwrap_err();
+            assert!(error.to_string().contains("overlapping"), "{error}");
+        } else {
+            assert_eq!(fit.unwrap().camera, expected(500_000));
+        }
+    }
+}

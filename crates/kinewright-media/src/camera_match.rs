@@ -157,12 +157,11 @@ fn plate_center(
             plate = Some(candidate);
         }
     }
-    let inferred = match plate {
-        Some(result) => result?,
-        None => {
-            require_similarity(to_model)?;
-            to_model.transform_point2(0.5 * dimensions(frame))
-        }
+    let inferred = if let Some(result) = plate {
+        result?
+    } else {
+        require_similarity(to_model)?;
+        to_model.transform_point2(0.5 * dimensions(frame))
     };
     Ok(center
         .map_or(inferred, |p| {
@@ -198,17 +197,28 @@ struct Mapping {
 }
 
 impl Mapping {
-    // Exclude plates whose cropped bounds lie entirely past one edge.
+    // Test both rectangles' edge normals. A rotated crop can miss a corner
+    // even though its horizontal and vertical spans both touch the frame.
     fn outside(&self, frame: (u32, u32)) -> bool {
-        let to_frame = self.to_source.inverse();
-        let [a, b] = [self.low, self.high];
-        let corners = [a, DVec2::new(a.x, b.y), b, DVec2::new(b.x, a.y)]
-            .map(|p| to_frame.transform_point2(p));
+        let separated = |a: DVec2, b: DVec2, map: DAffine2, low: DVec2, high: DVec2| {
+            let corners =
+                [a, DVec2::new(a.x, b.y), b, DVec2::new(b.x, a.y)].map(|p| map.transform_point2(p));
+            corners.iter().all(|p| p.x <= low.x)
+                || corners.iter().all(|p| p.x >= high.x)
+                || corners.iter().all(|p| p.y <= low.y)
+                || corners.iter().all(|p| p.y >= high.y)
+        };
         let size = dimensions(frame);
-        corners.iter().all(|p| p.x <= 0.)
-            || corners.iter().all(|p| p.x >= size.x)
-            || corners.iter().all(|p| p.y <= 0.)
-            || corners.iter().all(|p| p.y >= size.y)
+        self.low.x >= self.high.x
+            || self.low.y >= self.high.y
+            || separated(
+                self.low,
+                self.high,
+                self.to_source.inverse(),
+                DVec2::ZERO,
+                size,
+            )
+            || separated(DVec2::ZERO, size, self.to_source, self.low, self.high)
     }
 
     fn new(

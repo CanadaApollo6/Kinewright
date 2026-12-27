@@ -137,6 +137,20 @@ pub(super) struct Pass {
     _upload: Option<DrawBuffer>,
 }
 
+// The buffer size can exceed the range of a dynamic uniform offset.
+fn check_draw_count(count: usize, max_buffer_size: u64) -> Result<(), MediaError> {
+    if let Some(bytes) = (count as u64).checked_mul(STRIDE)
+        && bytes <= max_buffer_size
+        && u32::try_from(bytes.saturating_sub(STRIDE)).is_ok()
+    {
+        Ok(())
+    } else {
+        Err(MediaError::Backend(
+            "Model draws exceed device limits".into(),
+        ))
+    }
+}
+
 impl Pass {
     fn offset(&self, index: usize) -> u32 {
         u32::try_from((self.first_record + index) as u64 * STRIDE).expect("bounded model draws")
@@ -281,13 +295,7 @@ impl Compositor {
         if poses.iter().any(|p| p.receiver.is_some()) {
             floor::check_size(self)?;
         }
-        if std::mem::size_of_val(records.as_slice()) as u64
-            > self.gpu.device.limits().max_buffer_size
-        {
-            return Err(MediaError::Backend(
-                "Model uniforms exceed device limits".into(),
-            ));
-        }
+        check_draw_count(records.len(), self.gpu.device.limits().max_buffer_size)?;
         let binding = if let Some((_, render)) = picture
             && poses.iter().any(|p| p.screen_index.is_some())
         {

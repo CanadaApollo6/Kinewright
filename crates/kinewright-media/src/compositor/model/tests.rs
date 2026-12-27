@@ -1802,3 +1802,15 @@ fn pick_cannot_zoom_beyond_the_projection_range() {
     super::Camera::new(&frame, size, super::GradeDomain::Sdr709).unwrap();
     assert!(super::Camera::for_pick(&frame, size, (960, 540)).is_err());
 }
+
+#[test]
+fn model_draws_fit_the_device_and_the_last_dynamic_offset() {
+    use super::{STRIDE, check_draw_count};
+
+    assert!(check_draw_count(2, STRIDE * 2).is_ok());
+    assert!(check_draw_count(2, STRIDE * 2 - 1).is_err());
+    let count = usize::try_from(u64::from(u32::MAX) / STRIDE + 1).unwrap();
+    assert!(check_draw_count(count, u64::MAX).is_ok());
+    assert!(check_draw_count(count + 1, u64::MAX).is_err());
+    assert!(check_draw_count(usize::MAX, u64::MAX).is_err());
+}
