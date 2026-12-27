@@ -977,6 +977,7 @@ mod tracked_graphic {
             triangles: 1,
             animation: None,
             ignored_extensions: vec![],
+            parts: None,
         });
         Operation::AddModelClip {
             track: TrackId(3),

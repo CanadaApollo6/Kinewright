@@ -1599,6 +1599,104 @@ fn mo3_repair_crossing_into_a_shot_needs_review_even_when_direct_media_maps() {
     assert!(!parent_shot_overlaps(&document, micros(180), micros(185)));
 }
 
+/// The shot of `shot_document`, shown by model screens instead of ordinary clips.
+fn screen_document() -> (Document, [ClipId; 2]) {
+    use kinewright_core::{CompositeId, Operation};
+    let (mut document, shown) = shot_document();
+    let asset = crate::shots::tests::model_with_a_screen();
+    document.model_assets.push(asset.clone());
+    let clips = shown.map(|id| {
+        let track = (document.tracks.iter())
+            .find(|track| track.clips.iter().any(|clip| clip.id == id))
+            .unwrap()
+            .id;
+        let clip = document.clip(id).unwrap().clone();
+        let model = document.next_clip_id().unwrap();
+        kinewright_core::apply_batch(
+            &mut document,
+            &[
+                Operation::DeleteClip { clip: id },
+                Operation::AddModelClip {
+                    model_asset: asset.id,
+                    track,
+                    timeline_start: clip.timeline_start,
+                    duration: TimeCode(60),
+                    effects: vec![],
+                },
+                Operation::SetModelScreen {
+                    clip: model,
+                    screen: Some(crate::shots::tests::screen(CompositeId(1))),
+                },
+            ],
+        )
+        .unwrap();
+        model
+    });
+    (document, clips)
+}
+
+#[test]
+fn a_repair_crossing_a_model_screen_needs_review() {
+    use crate::writer_host::review_stills::parent_shot_overlaps;
+    let (document, _) = screen_document();
+    let micros = |frame| {
+        ExactMicros::frames(TimeCode(frame), document.fps)
+            .unwrap()
+            .floor()
+    };
+    assert!(!parent_shot_overlaps(&document, micros(55), micros(60)));
+    assert!(parent_shot_overlaps(&document, micros(55), micros(61)));
+}
+
+/// A model screen plays no sound, so nothing is looked up or expected there.
+#[test]
+fn a_recording_only_on_a_model_screen_has_no_speech_to_check() {
+    let (document, _) = screen_document();
+    let reads = std::cell::Cell::new(0);
+    let record = loaded_speech(&document, |_, _, _| {
+        reads.set(reads.get() + 1);
+        Ok(Some(stored_transcript(1, 800_000)))
+    });
+    assert_eq!(reads.get(), 0);
+    assert!(record.transcripts.is_empty());
+    assert!(record.kept_words.is_determined());
+    assert!(nested(&record, ReviewLane::Audio).is_empty());
+}
+
+/// A title on a turned surface is on the output, with no rectangle to compare.
+#[test]
+fn a_title_on_a_model_screen_is_expected_and_unresolved() {
+    let (mut document, shown) = screen_document();
+    let mut declared = annotations();
+    declared.sourced_elements = vec![ClipId(3)];
+    let record = derive(&document, &manifest(&document), &[], &declared).unwrap();
+    let titles: Vec<_> = (record.overlays.titles.known())
+        .map(|title| {
+            let bounds: Vec<_> = title.visible.iter().map(|run| run.bounds).collect();
+            (title.element, title.through.clone(), title.sourced, bounds)
+        })
+        .collect();
+    let unplaced = vec![Err(OverlayUnknown::GeometryUnavailable)];
+    assert_eq!(
+        titles,
+        shown.map(|model| (ClipId(3), vec![model], true, unplaced.clone()))
+    );
+    assert!(!record.overlays.is_resolved());
+    assert!(record.overlays.annotated_off_output.is_empty());
+    let pictures = nested(&record, ReviewLane::Video);
+    assert_eq!(
+        pictures.iter().map(|it| it.id.clip).collect::<Vec<_>>(),
+        shown
+    );
+
+    for clip in document.tracks.iter_mut().flat_map(|it| &mut it.clips) {
+        clip.enabled = !shown.contains(&clip.id);
+    }
+    let record = derive(&document, &manifest(&document), &[], &declared).unwrap();
+    assert_eq!(record.overlays.titles.known().count(), 0);
+    assert_eq!(record.overlays.annotated_off_output.len(), 1);
+}
+
 fn nested(record: &ReviewExpectations, lane: ReviewLane) -> Vec<&ReviewSegment> {
     (record.segments.iter())
         .filter(|segment| segment.id.nested != 0 && segment.id.lane == lane)

@@ -688,7 +688,8 @@ pub(super) fn parent_shot_overlaps(parent: &Document, start_us: u64, end_us: u64
         .iter()
         .flat_map(|track| &track.clips)
         .any(|clip| {
-            if clip.content.composite().is_none() || (!clip.enabled && clip.enabled_curve.is_none())
+            if clip.content.pictured_shot().is_none()
+                || (!clip.enabled && clip.enabled_curve.is_none())
             {
                 return false;
             }

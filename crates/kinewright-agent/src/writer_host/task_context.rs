@@ -204,8 +204,8 @@ fn clip_rows(
                     && matches!(other.content, kinewright_core::ClipContent::Title(_));
                 // A clip showing a shot depends on what is in the shot, and an
                 // edit inside a shot changes every clip showing it.
-                let nested = clip.content.composite() == Some(other_timeline.id)
-                    || other.content.composite() == Some(timeline.id);
+                let nested = clip.content.pictured_shot() == Some(other_timeline.id)
+                    || other.content.pictured_shot() == Some(timeline.id);
                 let synced = document.catalog.sync_groups.iter().any(|group| {
                     group.members.iter().any(|m| m.asset == clip.asset)
                         && group.members.iter().any(|m| m.asset == other.asset)
@@ -1616,6 +1616,18 @@ mod tests {
                 .map(|row| serde_json::from_value(row["clip"]["id"].clone()).unwrap())
                 .into();
             assert_eq!(ids, [shown, inner]);
+        }
+    }
+    #[test]
+    fn a_task_sees_the_shot_on_a_model_screen_and_the_model_around_it() {
+        let (document, model, inner) = crate::shots::tests::screen_document();
+        for seed in [inner, model] {
+            let rows = super::clip_rows(&document, &[seed], None).unwrap();
+            let clips: Vec<_> = rows
+                .iter()
+                .filter_map(|row| row["clip"]["id"].as_u64())
+                .collect();
+            assert_eq!(clips, [model.0, inner.0], "{rows:?}");
         }
     }
     #[test]

@@ -102,7 +102,7 @@ operation_names! {
     SetClipTimeRemap => "set_clip_time_remap", TrimRemappedClip => "trim_remapped_clip",
     SetClipParent => "set_clip_parent",
     AddShapeClip => "add_shape_clip", SetShapeKind => "set_shape_kind",
-    AddModelClip => "add_model_clip",
+    AddModelClip => "add_model_clip", SetModelScreen => "set_model_screen",
     AddParticleClip => "add_particle_clip",
 }
 
@@ -336,11 +336,13 @@ impl TaskPolicy {
             })
             .ok_or_else(|| format!("missing clip: {id}"))?;
         self.track_value(track, tracks)?;
-        match clip.content {
+        match &clip.content {
             kinewright_core::ClipContent::Adjustment => {
                 self.adjustment_targets(document, track.id, tracks)?;
             }
-            kinewright_core::ClipContent::Model(id) => self.object(&format!("model:{id}"))?,
+            kinewright_core::ClipContent::Model(model) => {
+                self.object(&format!("model:{}", model.asset()))?;
+            }
             _ => {}
         }
         Ok(clip)
@@ -865,7 +867,7 @@ impl TaskPolicy {
                             kinewright_core::SHAPE_EFFECT => {
                                 matches!(target.content, kinewright_core::ClipContent::Shape(_))
                             }
-                            kinewright_core::MODEL_EFFECT => {
+                            kinewright_core::MODEL_EFFECT | kinewright_core::MODEL_FLOOR_EFFECT => {
                                 matches!(target.content, kinewright_core::ClipContent::Model(_))
                             }
                             kinewright_core::PARTICLE_EFFECT => {
@@ -925,6 +927,14 @@ impl TaskPolicy {
             | Operation::SetShapeKind { clip, .. } => {
                 self.allow(Domain::Motion)?;
                 self.clip(document, *clip, tracks)?;
+                self.fields(&["clip.content"])?;
+            }
+            Operation::SetModelScreen { clip, screen } => {
+                self.allow(Domain::Motion)?;
+                let before = self.clip(document, *clip, tracks)?.content.model_screen();
+                for screen in before.into_iter().chain(screen) {
+                    self.shot(screen.shot)?;
+                }
                 self.fields(&["clip.content"])?;
             }
             Operation::SetClipAudio { clip, .. } => {
@@ -1057,7 +1067,7 @@ impl TaskPolicy {
             return Err("empty clip selection".into());
         }
         for id in clips {
-            if let Some(shot) = self.clip(document, *id, tracks)?.content.composite() {
+            if let Some(shot) = self.clip(document, *id, tracks)?.content.pictured_shot() {
                 self.object(&format!("composite:{shot}"))?;
             }
         }
@@ -1134,15 +1144,18 @@ impl TaskPolicy {
             for document in [before, after] {
                 for timeline in document.timelines() {
                     let mut shown = false;
+                    let mut heard = false;
                     for track in timeline.tracks {
                         if track.kind == TrackKind::Audio && !sound {
                             continue;
                         }
                         for clip in &track.clips {
-                            if clip.content.composite() != Some(shot) {
+                            if clip.content.pictured_shot() != Some(shot) {
                                 continue;
                             }
                             shown = true;
+                            // A model screen plays no sound.
+                            heard |= sound && clip.content.composite().is_some();
                             self.object(&format!("clip:{}", clip.id))?;
                             let key = format!("track:{}", track.id);
                             self.object(&key)?;
@@ -1153,8 +1166,8 @@ impl TaskPolicy {
                     }
                     if shown {
                         self.shot(timeline.id)?;
-                        if seen.insert((timeline.id, sound)) {
-                            next.push((timeline.id, sound));
+                        if seen.insert((timeline.id, heard)) {
+                            next.push((timeline.id, heard));
                         }
                     }
                 }
@@ -1297,7 +1310,7 @@ impl TaskPolicy {
                             if clip.content.references_asset() {
                                 self.object(&format!("asset:{}", clip.asset))?;
                             }
-                            if let Some(shot) = clip.content.composite() {
+                            if let Some(shot) = clip.content.pictured_shot() {
                                 self.shot(shot)?;
                             }
                         }
@@ -1626,6 +1639,7 @@ fn effect_domain(name: &str) -> Result<Domain, String> {
         | "drop_shadow"
         | kinewright_core::SHAPE_EFFECT
         | kinewright_core::MODEL_EFFECT
+        | kinewright_core::MODEL_FLOOR_EFFECT
         | kinewright_core::PARTICLE_EFFECT => Ok(Domain::Motion),
         _ => Err(format!("unclassified effect: {name}")),
     }
@@ -2443,6 +2457,7 @@ mod tests {
             triangles: 1,
             animation: None,
             ignored_extensions: vec![],
+            parts: None,
         };
         let add = Operation::AddModelClip {
             model_asset: asset.id,
@@ -2495,6 +2510,236 @@ mod tests {
         assert!(director.validate_batch(&placed, &edits[1..]).is_err());
         motion.scope.operations.remove("add_model_clip");
         assert!(motion.validate_batch(&document, &edits).is_err());
+    }
+
+    // This file is also built on its own, so its fixtures are its own.
+    fn monitor() -> kinewright_core::ModelAsset {
+        kinewright_core::ModelAsset {
+            id: kinewright_core::ModelAssetId(1),
+            title: "Monitor".into(),
+            sha256: "b".repeat(64),
+            source_path: "Monitor.glb".into(),
+            byte_len: 24,
+            triangles: 2,
+            animation: None,
+            ignored_extensions: vec![],
+            parts: Some(vec![format!("Display#{}", "a".repeat(32))]),
+        }
+    }
+
+    fn on_monitor(shot: CompositeId) -> kinewright_core::ModelScreen {
+        let part = monitor().parts.unwrap().remove(0);
+        kinewright_core::ModelScreen { part, shot }
+    }
+
+    /// `shot_fixture` with a granted model clip on track 20.
+    fn model_fixture(role: Role) -> (Document, TaskPolicy, ClipId) {
+        let (mut document, mut policy) = shot_fixture(role);
+        let asset = monitor();
+        let model = document.next_clip_id().unwrap();
+        document.model_assets.push(asset.clone());
+        apply_batch(
+            &mut document,
+            &[
+                Operation::AddTrack {
+                    track: Track {
+                        id: TrackId(20),
+                        kind: TrackKind::Video,
+                        name: None,
+                        sync_lock: true,
+                        clips: vec![],
+                    },
+                },
+                Operation::AddModelClip {
+                    model_asset: asset.id,
+                    track: TrackId(20),
+                    timeline_start: TimeCode(0),
+                    duration: TimeCode(30),
+                    effects: vec![],
+                },
+            ],
+        )
+        .unwrap();
+        for object in ["model:1".into(), "track:20".into(), format!("clip:{model}")] {
+            policy.scope.objects.insert(object);
+        }
+        policy.scope.tracks.insert("track:20".into());
+        (document, policy, model)
+    }
+
+    #[test]
+    fn a_model_screen_needs_motion_the_model_and_every_shot_it_shows() {
+        let (mut document, mut motion, clip) = model_fixture(Role::Motion);
+        let spare = CompositeId(2);
+        let add = Operation::AddComposite {
+            composite: spare,
+            name: "spare".into(),
+        };
+        apply_batch(&mut document, &[add]).unwrap();
+        motion.scope.objects.insert(format!("composite:{spare}"));
+        let show = |shot: Option<CompositeId>| {
+            [Operation::SetModelScreen {
+                clip,
+                screen: shot.map(on_monitor),
+            }]
+        };
+        let refused_without = |document: &Document, edit: &[Operation], object: &str| {
+            let mut narrowed = motion.clone();
+            assert!(narrowed.scope.objects.remove(object), "{object}");
+            let refused = narrowed.validate_batch(document, edit).unwrap_err();
+            assert!(refused.contains(object), "{object}: {refused}");
+        };
+        let assign = show(Some(SHOT));
+        motion.validate_batch(&document, &assign).unwrap();
+        for object in [
+            "model:1",
+            "composite:1",
+            "track:20",
+            &format!("clip:{clip}"),
+        ] {
+            refused_without(&document, &assign, object);
+        }
+        for role in [Role::Audio, Role::Colour, Role::Editor, Role::Reviewer] {
+            let mut other = motion.clone();
+            other.role = role;
+            assert!(other.validate_batch(&document, &assign).is_err());
+        }
+        let mut unlisted = motion.clone();
+        assert!(unlisted.scope.operations.remove("set_model_screen"));
+        assert!(unlisted.validate_batch(&document, &assign).is_err());
+
+        // Taking a shot off a screen is an edit of that shot's place too.
+        apply_batch(&mut document, &assign).unwrap();
+        for edit in [show(Some(spare)), show(None)] {
+            motion.validate_batch(&document, &edit).unwrap();
+            refused_without(&document, &edit, "composite:1");
+        }
+        refused_without(&document, &show(Some(spare)), "composite:2");
+    }
+
+    #[test]
+    fn an_edit_inside_a_shot_needs_the_model_that_shows_it() {
+        let (mut document, allowed, clip) = model_fixture(Role::Editor);
+        let trim = [Operation::TrimClip {
+            clip: ClipId(1),
+            new_source: TimeCode(5)..TimeCode(60),
+        }
+        .inside(SHOT)];
+        let key = format!("clip:{clip}");
+        let mut narrowed = allowed.clone();
+        narrowed.scope.objects.remove(&key);
+        narrowed.validate_batch(&document, &trim).unwrap();
+        let assign = Operation::SetModelScreen {
+            clip,
+            screen: Some(on_monitor(SHOT)),
+        };
+        apply_batch(&mut document, &[assign]).unwrap();
+        allowed.validate_batch(&document, &trim).unwrap();
+        let refused = narrowed.validate_batch(&document, &trim).unwrap_err();
+        assert!(refused.contains(&key), "{refused}");
+    }
+
+    /// What plays the shot around a model does not play the shot on its screen.
+    #[test]
+    fn sound_stops_at_a_model_screen() {
+        let (mut document, mut allowed, clip) = model_fixture(Role::Audio);
+        let outer = CompositeId(2);
+        apply_batch(
+            &mut document,
+            &[
+                Operation::SetModelScreen {
+                    clip,
+                    screen: Some(on_monitor(SHOT)),
+                },
+                Operation::MakeComposite {
+                    composite: outer,
+                    name: "outer".into(),
+                    clips: vec![clip],
+                },
+                Operation::AddTrack {
+                    track: Track {
+                        id: TrackId(30),
+                        kind: TrackKind::Audio,
+                        name: None,
+                        sync_lock: true,
+                        clips: vec![],
+                    },
+                },
+                Operation::AddCompositeClip {
+                    track: TrackId(30),
+                    composite: outer,
+                    at: TimeCode(0),
+                    source: TimeCode(0)..TimeCode(30),
+                },
+            ],
+        )
+        .unwrap();
+        for track in document
+            .timelines()
+            .flat_map(|timeline| timeline.tracks)
+            .filter(|track| track.id != TrackId(30))
+        {
+            let id = format!("track:{}", track.id);
+            allowed.scope.objects.insert(id.clone());
+            allowed.scope.tracks.insert(id);
+            for clip in &track.clips {
+                allowed.scope.objects.insert(format!("clip:{}", clip.id));
+            }
+        }
+        allowed.scope.objects.insert(format!("composite:{outer}"));
+        allowed
+            .validate_batch(&document, &[audio(2, -40).inside(SHOT)])
+            .unwrap();
+    }
+
+    #[test]
+    fn a_copied_floor_stays_on_models() {
+        let (mut document, mut motion, model) = model_fixture(Role::Motion);
+        let second = document.next_clip_id().unwrap();
+        let floor = kinewright_core::Effect {
+            id: EffectId(9),
+            name: kinewright_core::MODEL_FLOOR_EFFECT.into(),
+            parameters: kinewright_core::ModelFloorLook::default().parameters(),
+            keyframes: BTreeMap::default(),
+            enabled: true,
+            enabled_curve: None,
+        };
+        let add = Operation::AddEffect {
+            clip: model,
+            effect: floor,
+        };
+        motion.scope.objects.insert(format!("effect:{model}:9"));
+        motion
+            .validate_batch(&document, std::slice::from_ref(&add))
+            .unwrap();
+        apply_batch(
+            &mut document,
+            &[
+                add,
+                Operation::AddSolidClip {
+                    track: TrackId(20),
+                    timeline_start: TimeCode(30),
+                    duration: TimeCode(30),
+                    color: kinewright_core::SolidColor { r: 1, g: 2, b: 3 },
+                },
+            ],
+        )
+        .unwrap();
+        motion.scope.objects.insert(format!("clip:{second}"));
+        let copy = |names| {
+            [Operation::CopyClipAttributes {
+                from_clip: model,
+                to_clip: second,
+                names,
+                include_keyframes: false,
+            }]
+        };
+        // Nothing on the model clip applies to the solid, as with its own look.
+        let refused = motion.validate_batch(&document, &copy(None)).unwrap_err();
+        assert!(
+            refused.contains("no classified source effects"),
+            "{refused}"
+        );
     }
 
     #[test]

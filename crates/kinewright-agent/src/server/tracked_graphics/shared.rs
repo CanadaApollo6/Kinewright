@@ -52,7 +52,7 @@ fn source_layers<'a>(
     clip: &Clip,
 ) -> Result<Vec<&'a kinewright_core::CompositeShot>, String> {
     let mut seen = std::collections::BTreeSet::new();
-    let mut pending = Vec::from_iter(clip.content.composite());
+    let mut pending = Vec::from_iter(clip.content.pictured_shot());
     let mut shots = Vec::new();
     while let Some(id) = pending.pop() {
         if seen.insert(id) {
@@ -63,7 +63,7 @@ fn source_layers<'a>(
                 shot.tracks
                     .iter()
                     .flat_map(|track| &track.clips)
-                    .filter_map(|c| c.content.composite()),
+                    .filter_map(|c| c.content.pictured_shot()),
             );
             shots.push(shot);
         }
@@ -714,4 +714,23 @@ pub fn correct(
         samples,
         operations,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_track_over_a_model_depends_on_the_shot_its_screen_shows() {
+        let (mut document, model, inner) = crate::shots::tests::screen_document();
+        let saved = signature(&document, model, None).unwrap();
+        kinewright_core::Operation::SetSolidColor {
+            clip: inner,
+            color: kinewright_core::SolidColor { r: 9, g: 9, b: 9 },
+        }
+        .inside(crate::shots::tests::PANEL)
+        .apply(&mut document)
+        .unwrap();
+        assert_ne!(signature(&document, model, None).unwrap(), saved);
+    }
 }
