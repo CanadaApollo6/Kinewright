@@ -2,6 +2,7 @@
 use super::{
     HostAuth, HostCommand, HostCommandOwner, HostError, HostRefusal, HostReply, SessionRoots,
 };
+use kinewright_core::{Command, Event, MediaAsset, Query, QueryResult};
 use kinewright_project::operation_protocol::EncodedMessage;
 use kinewright_project::operation_protocol::Lease as ManualLease;
 use kinewright_project::{bundle::BundleError, owned_inputs::OwnedInputRef};
@@ -148,7 +149,7 @@ impl HostCommandOwner {
                     {
                         return Err(HostRefusal::new(
                             "operation_changed",
-                            "The stored voice take or its editing permission could not be verified.",
+                            "Could not verify the recording, the voice take or permission to edit.",
                         )
                         .into());
                     }
@@ -200,6 +201,7 @@ impl HostCommandOwner {
             .prepared_owned_media
             .as_ref()
             .ok_or(BundleError::HistoryChanged)?;
+        let store = owner.store()?;
         if reply.status.frozen
             || reply.status.choice.is_some()
             || reply.status.unresolved
@@ -209,7 +211,7 @@ impl HostCommandOwner {
             || reply.manual_inputs.as_ref() != Some(&prepared.manifest)
             || lease.inputs != prepared.inputs_ref
             || owner.current_inputs_ref() != &lease.inputs
-            || owner.store()?.owner_epoch() != lease.owner_epoch
+            || store.owner_epoch() != lease.owner_epoch
             || owner.manual_switch_generation()? != lease.switch_generation
             || owner
                 .core()
@@ -219,21 +221,42 @@ impl HostCommandOwner {
         {
             return Err(BundleError::HistoryChanged);
         }
-        let entry = prepared
-            .manifest
-            .entries
-            .iter()
-            .find(|entry| entry.matches_media_asset(&prepared.asset))
+        let target = reply
+            .owned_voice_take
+            .as_ref()
             .ok_or(BundleError::HistoryChanged)?;
-        let mut take = owner.store()?.lease_input(&OwnedInputRef {
-            manifest_ref: lease.inputs.clone(),
-            entry: entry.clone(),
-        })?;
-        // A lease can reuse an admission memo. Reading through it verifies every chunk.
-        if std::io::copy(&mut take, &mut std::io::sink())? != entry.object.byte_length {
+        let Event::QueryResult(QueryResult::Document(document)) = owner
+            .core()
+            .request(Command::Query(Query::Document))
+            .map_err(|refusal| BundleError::Operation(refusal.error))?
+        else {
+            return Err(BundleError::HistoryChanged);
+        };
+        let recording = document
+            .asset(target.source)
+            .filter(|asset| asset.source_fingerprint == target.fingerprint)
+            .ok_or(BundleError::HistoryChanged)?;
+        let lease_media = |asset: &MediaAsset| {
+            let entry = prepared
+                .manifest
+                .entries
+                .iter()
+                .find(|entry| entry.matches_media_asset(asset))
+                .ok_or(BundleError::HistoryChanged)?;
+            store.lease_input(&OwnedInputRef {
+                manifest_ref: lease.inputs.clone(),
+                entry: entry.clone(),
+            })
+        };
+        let source = lease_media(recording)?;
+        let mut take = lease_media(&prepared.asset)?;
+        if std::io::copy(&mut take, &mut std::io::sink())?
+            != take.identity().entry.object.byte_length
+        {
             return Err(BundleError::HistoryChanged);
         }
-        take.certified_source()?.verify_unchanged()
+        take.certified_source()?.verify_unchanged()?;
+        source.certified_source()?.verify_unchanged()
     }
 
     pub(super) fn execute_client(
