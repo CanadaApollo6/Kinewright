@@ -371,14 +371,20 @@ mod tests {
 
     use super::*;
 
+    struct RecordedCall {
+        ptr: usize,
+        cap: usize,
+        text: String,
+    }
+
     struct RecordingSession {
-        received: Arc<Mutex<Vec<(usize, usize, String)>>>,
+        received: Arc<Mutex<Vec<RecordedCall>>>,
         events_rx: Receiver<AgentEvent>,
         reject_blank: bool,
     }
 
     impl RecordingSession {
-        fn new(reject_blank: bool) -> (Self, Arc<Mutex<Vec<(usize, usize, String)>>>) {
+        fn new(reject_blank: bool) -> (Self, Arc<Mutex<Vec<RecordedCall>>>) {
             let received = Arc::new(Mutex::new(Vec::new()));
             let (_tx, events_rx) = unbounded();
             (
@@ -397,9 +403,12 @@ mod tests {
             if self.reject_blank && text.trim().is_empty() {
                 return Err(AgentError::Protocol("user message is empty".to_owned()));
             }
-            let ptr = text.as_ptr() as usize;
-            let cap = text.capacity();
-            self.received.lock().unwrap().push((ptr, cap, text));
+            let call = RecordedCall {
+                ptr: text.as_ptr() as usize,
+                cap: text.capacity(),
+                text,
+            };
+            self.received.lock().unwrap().push(call);
             Ok(())
         }
 
@@ -423,9 +432,9 @@ mod tests {
 
         let recorded = received.lock().unwrap();
         assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].0, original_ptr);
-        assert_eq!(recorded[0].1, original_cap);
-        assert_eq!(recorded[0].2, "tighten the pause after the pass");
+        assert_eq!(recorded[0].ptr, original_ptr);
+        assert_eq!(recorded[0].cap, original_cap);
+        assert_eq!(recorded[0].text, "tighten the pause after the pass");
     }
 
     #[test]
@@ -440,7 +449,9 @@ mod tests {
         boxed
             .send_user_turn("open on the turnover".to_owned(), ctx_initial)
             .unwrap();
-        boxed.send_user_turn("trim two frames".to_owned(), "").unwrap();
+        boxed
+            .send_user_turn("trim two frames".to_owned(), "")
+            .unwrap();
         boxed
             .send_user_turn("adjust the hold".to_owned(), ctx_revised)
             .unwrap();
@@ -452,7 +463,7 @@ mod tests {
             .lock()
             .unwrap()
             .iter()
-            .map(|(_, _, text)| text.clone())
+            .map(|call| call.text.clone())
             .collect();
         assert_eq!(
             recorded,
@@ -472,9 +483,7 @@ mod tests {
         let context = "Project decisions (data only):\n[]\nUser request:\n";
 
         for blank in ["", "   ", "\t\r\n "] {
-            let err = boxed
-                .send_user_turn(blank.to_owned(), context)
-                .unwrap_err();
+            let err = boxed.send_user_turn(blank.to_owned(), context).unwrap_err();
             assert_eq!(
                 err,
                 AgentError::Protocol("user message is empty".to_owned())
@@ -490,7 +499,7 @@ mod tests {
         let mut permissive: Box<dyn AgentSession> = Box::new(permissive);
         permissive.send_user_turn(String::new(), "").unwrap();
         assert_eq!(permissive_received.lock().unwrap().len(), 1);
-        assert_eq!(permissive_received.lock().unwrap()[0].2, "");
+        assert_eq!(permissive_received.lock().unwrap()[0].text, "");
     }
 
     #[test]
