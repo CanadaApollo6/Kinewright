@@ -89,7 +89,7 @@ As of 2026-12-27, in the same order. Each row still needs a real edit by Riel.
 | Colour finishing | Compare and match SDR shots, track colour windows, [grade HDR and export HLG or SDR](HDR-EDITING.md) | Verify YouTube HDR recognition and finish the precision and hardware checks |
 | Audio post | Mixing, loudness, [sample editing](AU7-SAMPLE-EDITING.md), [spectral repair](AU8-SPECTRAL-REPAIR.md) and [offline voice isolation](AU9-VOICE-ISOLATION.md) | Compare dialogue on a wider range of location recordings |
 | 3D and visual effects | [Particle clips](MO9-PARTICLES.md), [GLB models](BL1-3D-LAYERS.md#slice-1-a-model-on-footage), [playing screens and floor shadows](BL1-3D-LAYERS.md#slice-2-a-phone-with-a-playing-screen), [camera matching and motion blur](BL1-3D-LAYERS.md#slice-3-match-a-real-shot), [Blender renders](BL1-3D-LAYERS.md#render-from-blender) | — |
-| Agent intelligence | Agents find [every complete take of every script line](JA4-TAKE-CHOICE.md#what-is-built) in transcribed recordings | Story intent, project style and continuity |
+| Agent intelligence | Agents find [complete takes](JA4-TAKE-CHOICE.md#what-is-built) in transcribed recordings. Local chats receive [story goals, style and rejected choices](PROJECT-DECISIONS.md) from the editor. | Explain take choices, check continuity and apply selected notes |
 
 ### Motion graphics checkpoint
 
@@ -979,13 +979,11 @@ the one shared `FrameRenderer` preview/export path that already runs
 headless on lavapipe; and the `kinewright-eval` bin that already drives
 Core, media engines, and real harnesses with no GUI.
 
-The limits are equally clear. No `kinewright` CLI exists; the MCP
-server speaks only in-process Streamable HTTP on an ephemeral port
-with no auth and no stdio transport; undo and branches are in-memory,
-so nothing about them survives a process boundary; project IO is
-`pub(crate)` in the app; no project lifecycle, lockfile, or code-clip
-source exists; plan validation reports only the first failure; and no
-diff, frame explanation, decision log, comparison sheet, or skill exists.
+At the start of AW0, the app handled project files internally. Undo and
+branches lived in memory. The MCP server used an ephemeral HTTP port.
+The workbench still needed a CLI, authentication, stdio support, project
+locking, code clips, aggregate diagnostics, diffs, frame explanations,
+a decision log, comparison sheets and skills.
 
 ### Agent workbench architecture principles
 

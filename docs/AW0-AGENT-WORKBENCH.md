@@ -419,6 +419,8 @@ S9 narrows the new work to error aggregation plus two inspectors:
   registry readable first, GUI panel later (Riel ruled). Written
   temp+rename through the shared crate under the lock (B3) — IN2B is
   single-writer temp+rename, not append-only JSONL, and the log follows.
+  [Recording decisions](PROJECT-DECISIONS.md) covers the local chat command,
+  terminal confirmation, history lookup and recovery.
 - **Comparison sheet lives here** (§11): branch diffs + QA + proofs as
   registry capabilities plus CLI `check` output, with batch proofs
   across branches in one call.
