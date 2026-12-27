@@ -45,12 +45,16 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+mod solve;
 mod vec;
 mod view;
 
 #[cfg(test)]
+mod solve_tests;
+#[cfg(test)]
 mod tests;
 
+pub use solve::{SolvedCamera, solve};
 pub use view::{
     ContactMiss, FloorContact, FloorGrid, GridAxis, GridOptions, GridSegment, ReconstructedView,
     RoomBasis,

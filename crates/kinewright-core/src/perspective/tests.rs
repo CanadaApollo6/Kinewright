@@ -6,16 +6,8 @@
 use super::{
     CENTER_DEFAULT_PPM, ContactMiss, DEFAULT_GRID_TARGET_CELLS, DEFAULT_NEAR_PLANE, GridAxis,
     MatchedCamera, PerspectiveError, ReconstructedView, RoomBasis,
-    vec::{add3, dot3, norm3, scale3, sub3},
+    vec::{add3, cross3, dot3, norm3, scale3, sub3},
 };
-
-fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
 
 struct ReferenceCase {
     size: (u32, u32),
@@ -458,4 +450,161 @@ fn view_rejects_zero_raster_and_invalid_camera() {
         RoomBasis::from_camera(bad),
         Err(PerspectiveError::InvalidCamera)
     );
+}
+
+#[test]
+fn wrong_focal_roll_and_yaw_diverge_on_residual_grid_and_witness() {
+    let view = REF_LANDSCAPE.camera.view(REF_LANDSCAPE.size).expect("view");
+    let pairs = quad_pairs(REF_LANDSCAPE.q);
+    let base_grid = view.floor_grid();
+    let base_err = view.line_error_px(pairs).expect("base err");
+    assert!(base_err <= 1e-7);
+
+    let wrong_variants = [
+        MatchedCamera {
+            lens_um: REF_LANDSCAPE.camera.lens_um + 4_000,
+            ..REF_LANDSCAPE.camera
+        },
+        MatchedCamera {
+            roll_mdeg: REF_LANDSCAPE.camera.roll_mdeg + 2_000,
+            ..REF_LANDSCAPE.camera
+        },
+        MatchedCamera {
+            yaw_mdeg: REF_LANDSCAPE.camera.yaw_mdeg + 2_000,
+            ..REF_LANDSCAPE.camera
+        },
+    ];
+    for wrong in wrong_variants {
+        let wrong_view = wrong.view(REF_LANDSCAPE.size).expect("wrong view");
+        let err = wrong_view.line_error_px(pairs).expect("wrong err");
+        assert!(err > 1.0, "wrong camera must raise residual, got {err}");
+        assert_ne!(wrong_view.floor_grid(), base_grid);
+
+        let basis = wrong_view.basis();
+        let witness_eye = add3(
+            add3(REF_LANDSCAPE.origin, scale3(basis.x, 0.5)),
+            scale3(basis.z, -0.25),
+        );
+        let projected = wrong_view.project_eye_point(witness_eye).expect("projects");
+        assert!(dist2(projected, REF_LANDSCAPE.witness_px) > 1.0);
+    }
+
+    // Projection params agree with `project_eye_point`.
+    let [sx, sy, tx, ty] = view.projection_params();
+    let p = REF_LANDSCAPE.origin;
+    let ndc_x = p[0] * sx / (-p[2]) + tx;
+    let ndc_y = p[1] * sy / (-p[2]) + ty;
+    let px = [
+        f64::midpoint(ndc_x, 1.0) * f64::from(REF_LANDSCAPE.size.0),
+        (1.0 - ndc_y) * 0.5 * f64::from(REF_LANDSCAPE.size.1),
+    ];
+    assert!(dist2(px, REF_LANDSCAPE.o_px) <= 1e-9);
+
+    // Contact TooClose miss and invalid grid / line_error options.
+    assert_eq!(
+        view.floor_contact_px_with_bounds(REF_LANDSCAPE.o_px, 5.0, 100.0),
+        Err(ContactMiss::TooClose)
+    );
+    let mut nan_pairs = pairs;
+    nan_pairs[0][0][0][0] = f64::NAN;
+    assert_eq!(
+        view.line_error_px(nan_pairs),
+        Err(PerspectiveError::NonFiniteInput)
+    );
+    assert_eq!(
+        view.floor_grid_with(super::GridOptions {
+            near: 0.0,
+            ..super::GridOptions::default()
+        }),
+        Err(PerspectiveError::OutOfRange)
+    );
+    assert_eq!(
+        view.floor_grid_with(super::GridOptions {
+            target_cells: 65,
+            ..super::GridOptions::default()
+        }),
+        Err(PerspectiveError::OutOfRange)
+    );
+}
+
+#[test]
+fn matched_camera_is_valid_boundaries_and_strict_serde() {
+    let min_cam = MatchedCamera {
+        lens_um: 10_000,
+        tilt_mdeg: -85_000,
+        yaw_mdeg: -45_000,
+        roll_mdeg: -180_000,
+        center_x_ppm: -8_000_000,
+        center_y_ppm: -8_000_000,
+    };
+    let max_cam = MatchedCamera {
+        lens_um: 300_000,
+        tilt_mdeg: 85_000,
+        yaw_mdeg: 45_000,
+        roll_mdeg: 180_000,
+        center_x_ppm: 9_000_000,
+        center_y_ppm: 9_000_000,
+    };
+    assert!(min_cam.is_valid());
+    assert!(max_cam.is_valid());
+
+    let invalid = [
+        MatchedCamera {
+            lens_um: 9_999,
+            ..min_cam
+        },
+        MatchedCamera {
+            lens_um: 300_001,
+            ..max_cam
+        },
+        MatchedCamera {
+            tilt_mdeg: -85_001,
+            ..min_cam
+        },
+        MatchedCamera {
+            tilt_mdeg: 85_001,
+            ..max_cam
+        },
+        MatchedCamera {
+            yaw_mdeg: -45_001,
+            ..min_cam
+        },
+        MatchedCamera {
+            yaw_mdeg: 45_001,
+            ..max_cam
+        },
+        MatchedCamera {
+            roll_mdeg: -180_001,
+            ..min_cam
+        },
+        MatchedCamera {
+            roll_mdeg: 180_001,
+            ..max_cam
+        },
+        MatchedCamera {
+            center_x_ppm: -8_000_001,
+            ..min_cam
+        },
+        MatchedCamera {
+            center_x_ppm: 9_000_001,
+            ..max_cam
+        },
+        MatchedCamera {
+            center_y_ppm: -8_000_001,
+            ..min_cam
+        },
+        MatchedCamera {
+            center_y_ppm: 9_000_001,
+            ..max_cam
+        },
+    ];
+    for cam in invalid {
+        assert!(!cam.is_valid(), "expected invalid camera: {cam:?}");
+    }
+
+    let encoded = serde_json::to_string(&REF_LANDSCAPE.camera).expect("serialize");
+    let decoded: MatchedCamera = serde_json::from_str(&encoded).expect("deserialize");
+    assert_eq!(decoded, REF_LANDSCAPE.camera);
+    let with_extra = format!("{},\"extra\":1}}", &encoded[..encoded.len() - 1]);
+    assert!(serde_json::from_str::<MatchedCamera>(&with_extra).is_err());
 }

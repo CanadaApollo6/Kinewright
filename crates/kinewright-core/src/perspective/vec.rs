@@ -4,6 +4,14 @@ pub(super) fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+pub(super) fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
 pub(super) fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
@@ -22,6 +30,15 @@ pub(super) fn neg3(v: [f64; 3]) -> [f64; 3] {
 
 pub(super) fn norm3(v: [f64; 3]) -> f64 {
     v[0].hypot(v[1]).hypot(v[2])
+}
+
+pub(super) fn normalize3(v: [f64; 3]) -> Option<[f64; 3]> {
+    let len = norm3(v);
+    if !len.is_finite() || len == 0.0 {
+        return None;
+    }
+    let out = scale3(v, len.recip());
+    is_finite3(out).then_some(out)
 }
 
 pub(super) fn is_finite2(v: [f64; 2]) -> bool {
@@ -60,6 +77,10 @@ pub(super) fn integral_f64_to_i32(value: f64) -> Option<i32> {
     } else {
         i32::try_from(magnitude).ok()
     }
+}
+
+pub(super) fn round_to_i32(value: f64) -> Option<i32> {
+    integral_f64_to_i32(value.round())
 }
 
 pub(super) fn floor_to_i32(value: f64) -> Option<i32> {
