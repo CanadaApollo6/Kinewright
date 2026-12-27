@@ -756,6 +756,9 @@ pub trait CompositorInput {
     fn particles(&self) -> Option<(ParticlePreset, TimeCode, Rational)> {
         None
     }
+    fn model(&self) -> Option<&crate::model::ModelFrame> {
+        None
+    }
 
     fn write_upload(
         &self,
