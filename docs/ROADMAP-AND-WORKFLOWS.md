@@ -88,7 +88,7 @@ As of 2026-12-26, in the same order. Each row still needs a real edit by Riel.
 | Editorial depth | [Synced cameras](AGENT-EDITING-REVIEW.md#cut-between-synced-cameras), [copy and paste](M13-EDITING-ERGONOMICS.md#copy-cut-paste-and-duplicate), [picture size and frame rate](M13-EDITING-ERGONOMICS.md#picture-size-and-frame-rate), [the same sound from any start point](AGENT-EDITING-REVIEW.md#hear-the-same-samples-from-any-start-point) and [speed ramps, freezes and reverse playback](MO4-SPEED-RAMPS.md) | Long-sequence playback |
 | Colour finishing | Compare and match SDR shots, track colour windows, [grade HDR and export HLG or SDR](HDR-EDITING.md) | Verify YouTube HDR recognition and finish the precision and hardware checks |
 | Audio post | Mixing, loudness, [sample editing](AU7-SAMPLE-EDITING.md), [spectral repair](AU8-SPECTRAL-REPAIR.md) and [offline voice isolation](AU9-VOICE-ISOLATION.md) | Compare dialogue on a wider range of location recordings |
-| 3D and visual effects | A [design](BL1-3D-LAYERS.md) | Particles, then models drawn by Kinewright |
+| 3D and visual effects | [Particle clips](MO9-PARTICLES.md) | [Models drawn by Kinewright](BL1-3D-LAYERS.md) |
 | Agent intelligence | Agents find [every complete take of every script line](JA4-TAKE-CHOICE.md#what-is-built) in transcribed recordings | Story intent, project style and continuity |
 
 ### Motion graphics checkpoint
@@ -280,7 +280,7 @@ This table says what exists and what each track could do next. The
 | Track | Working today | Next, when it is needed |
 | --- | --- | --- |
 | Editorial and long-form | Three-point edits, slip/roll/slide, replace, fit-to-fill, bins, string-outs, sync groups, transcript editing, independent Source and Program viewers with track patching, selecting several clips at once, copy and paste, project size and frame-rate settings, speed ramps | Long-sequence playback |
-| Motion, compositing, and retiming | GPU compositor, keyframe editing, full transform, blend modes, adjustment and solid clips, composite shots, stills, transitions, masks with up to four windows, screen keying, tracked graphics, shared motion tracks, speed controls, reusable title shots, ready-made graphics, track mattes, shape layers, parenting, blur, glow, drop shadow | Particles, then 3D models |
+| Motion, compositing, and retiming | GPU compositor, keyframe editing, full transform, blend modes, adjustment and solid clips, composite shots, stills, transitions, masks with up to four windows, screen keying, tracked graphics, shared motion tracks, speed controls, reusable title shots, ready-made graphics, track mattes, shape layers, parenting, blur, glow, drop shadow, [particle clips](MO9-PARTICLES.md) | 3D models |
 | Colour | Managed Rec.709 and [HDR Rec.2020](HDR-EDITING.md), source overrides, wheels, curves, LUTs, tracked windows, qualifiers, SDR shot matching, scopes, QC and H.264 delivery | [Open CC8 checks](CC8-FLEXIBLE-COLOUR-AND-YOUTUBE-HDR.md#16-exit-gates) and PQ/HDR10 output (CC9) |
 | Audio | Track, bus and master mixing, parametric EQ, dynamics, loudness metering and delivery, clip envelopes and automation, noise, hum and click repair, room tone | Riel's listening sessions, outdoor audio repair for job A |
 | Media and interchange | Verified source identity, relink, scoped cache clearing, hostile-media policy, sandboxed decoding, OTIO and FCPXML import | Proxies and hardware decoding. More formats are parked |
@@ -794,9 +794,8 @@ to apply and require the project revision they analyzed.
 ## Motion and compositing programme
 
 Programme design: [`MO0-MOTION-PROGRAMME.md`](MO0-MOTION-PROGRAMME.md) (promoted
-2026-09-23; slices MO1–MO7). MO8 and MO9 were added here on 2026-12-21. MO8 is built. MO9
-has its direction in [BL1](BL1-3D-LAYERS.md#particles-mo9-can-come-first), and no design of its
-own yet.
+2026-09-23; slices MO1–MO7). MO8 and MO9 were added here on 2026-12-21. MO8 added named
+motion tracks. [MO9](MO9-PARTICLES.md) added particle clips ahead of native 3D models.
 
 ### Product boundary
 
@@ -887,7 +886,7 @@ Depth and cameras are still planned.
 | MO6 — Behaviors, titles and templates | Ready-made graphics, behaviours, motion and effect presets, entrances and exits that survive trims, Bézier handles, a whole-word typewriter move, title alignment and independent copies of title shots with named fields. Animate by letter, word or line. Export a clip or composite shot as a transparent PNG sequence. | Animated lower thirds render on both lanes. Templates preserve field bindings. Presets keep key values and fit timing on trims. Behaviours match their keyframed versions. Built-ins match pinned renders. The served tool list stays unchanged. |
 | MO7 — Workflow evaluation | Scenario authority with synthetic sources, technical gates as ordinary tests on both CI operating systems, scripted agent and person paths, a motion-workflow eval suite with blinded review, the IN3 post-render cut-boundary self-check over every scenario output, and an adversarial critic pass with timecoded evidence | All gates green on both OSes with lanes named; every workflow completable by agent and by hand; budgets green; human reviewer left only creative questions |
 | MO8 — Attach to a track | Editable position, scale, rotation and path corrections. Named tracks link graphics, masks and colour windows. | A rendered callout follows its subject through a zoom and turn. A correction updates all linked targets after reopening. Detached targets keep their keys. One undo restores the shot. |
-| MO9 — Particles | Emitters placed in the scene, with a few presets | Set by its design |
+| MO9 — Particles | [Dust, sparks, snow, confetti and embers](MO9-PARTICLES.md) with a draggable point or line emitter and keyed controls. | Compare seeks, trims, splits and Studio export to the uncut layer. Check all seven blends, HDR and the 4,096-particle limit. |
 
 **Current status (2026-12-21): MO1 (2026-09-24), MO2 (2026-09-26) and PF1 (2026-10-17)
 are merged. MO3 is built (`MO3-COMPOSITE-SHOTS.md`).** Decisions that carry forward: keys
