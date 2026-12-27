@@ -676,3 +676,128 @@ fn overwriting_footage_on_retry_checks_models_carried_by_a_later_overlay() {
         }
     }
 }
+
+#[derive(Clone, Copy)]
+enum ParentEdit {
+    Attach,
+    Shift,
+}
+
+#[derive(Clone, Copy)]
+enum ReplayRoute {
+    CherryPick,
+    Retry,
+}
+
+fn attaching_an_ancestor(action: ParentEdit, route: ReplayRoute, carried: bool) {
+    let (live, _) = scene();
+    let attach = |child, parent| Operation::SetClipParent {
+        clip: ClipId(child),
+        parent: Some(ClipId(parent)),
+        keep_at: None,
+        offset: None,
+    };
+    commit(
+        &live,
+        vec![
+            solid(1, 0),
+            Operation::AddTrack { track: track(3) },
+            solid(3, 0),
+            Operation::AddTrack { track: track(4) },
+        ],
+    );
+    let edit = if matches!(action, ParentEdit::Shift) {
+        commit(&live, vec![attach(2, 1)]);
+        Operation::SetClipParent {
+            clip: ClipId(2),
+            parent: Some(ClipId(1)),
+            keep_at: None,
+            offset: Some(kinewright_core::ParentOffset {
+                shift: [100_000_000, 0],
+                ..kinewright_core::ParentOffset::NONE
+            }),
+        }
+    } else {
+        attach(2, 1)
+    };
+    let early = TimelineBranch::fork("Before adding the model", &live, false).unwrap();
+    commit(&early.core(), vec![edit.clone()]);
+    // A sibling that follows clip 1 directly is independent of clip 2.
+    commit(
+        &live,
+        vec![
+            import("a"),
+            place(4),
+            attach(3, if carried { 2 } else { 1 }),
+        ],
+    );
+    let branch = TimelineBranch::fork("Attach the solid", &live, false).unwrap();
+    commit(&branch.core(), vec![edit.clone()]);
+    let original = live_snapshot(&live);
+    branch
+        .compare()
+        .unwrap()
+        .check_model_replay(&original.1, &[1])
+        .unwrap();
+    commit(
+        &live,
+        vec![Operation::UpdateModelAsset { asset: asset("b") }],
+    );
+    let before = live_snapshot(&live);
+    let result = if matches!(route, ReplayRoute::Retry) {
+        early
+            .proposal_origin()
+            .rebase(&live, before.0, early.base_revision(), vec![edit])
+    } else {
+        branch.cherry_pick_into(&live, before.0, &[1])
+    };
+    if carried {
+        assert_eq!(result, Err(BranchError::ModelDependencyChanged));
+        assert_eq!(live_snapshot(&live), before);
+    } else {
+        assert!(matches!(result, Ok(BranchApplyOutcome::Applied { .. })));
+        let after = live_snapshot(&live).1;
+        let link = after.clip(ClipId(2)).unwrap().parent.as_deref().unwrap();
+        assert_eq!(link.clip, Some(ClipId(1)));
+        assert_eq!(
+            link.offset.shift[0],
+            if matches!(action, ParentEdit::Shift) {
+                100_000_000
+            } else {
+                0
+            }
+        );
+        assert_eq!(
+            after.clip(ClipId(3)).unwrap().parent_clip(),
+            Some(ClipId(1))
+        );
+    }
+}
+
+#[test]
+fn picking_a_new_parent_checks_a_model_following_the_layer() {
+    for carried in [false, true] {
+        attaching_an_ancestor(ParentEdit::Attach, ReplayRoute::CherryPick, carried);
+    }
+}
+
+#[test]
+fn picking_an_offset_change_checks_a_model_following_the_layer() {
+    for carried in [false, true] {
+        attaching_an_ancestor(ParentEdit::Shift, ReplayRoute::CherryPick, carried);
+    }
+}
+
+#[test]
+fn retrying_a_new_parent_checks_a_model_following_the_layer() {
+    for carried in [false, true] {
+        attaching_an_ancestor(ParentEdit::Attach, ReplayRoute::Retry, carried);
+    }
+}
+
+#[test]
+fn retrying_an_offset_change_checks_a_model_following_the_layer() {
+    for carried in [false, true] {
+        attaching_an_ancestor(ParentEdit::Shift, ReplayRoute::Retry, carried);
+    }
+}
