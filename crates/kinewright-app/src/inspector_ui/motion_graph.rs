@@ -8,8 +8,9 @@ use kinewright_core::{
 
 use super::{
     CurveWrite, InspectorEdits, KEYFRAME_INTERPOLATIONS, KeyframeRowAction,
-    apply_keyframe_row_action, frame_in_clip, intent_drag_value, interpolation_label, is_live_drag,
-    motion_coalesce_key, motion_plus_key, relative_value_changed,
+    apply_keyframe_row_action, frame_in_clip, generated_section::DisplayUnit, intent_drag_value,
+    interpolation_label, is_live_drag, motion_coalesce_key, motion_plus_key,
+    relative_value_changed,
 };
 use crate::{
     curve_editor_widget::{CURVE_STROKE, HIT_RADIUS},
@@ -41,6 +42,7 @@ const MAX_SEGMENT_SAMPLES: u16 = 48;
 pub(super) struct Graph<'row>(Option<Target<'row>>);
 
 struct Target<'row> {
+    unit: DisplayUnit,
     clip: ClipId,
     effect: EffectId,
     name: &'row str,
@@ -72,6 +74,11 @@ impl<'row> Graph<'row> {
         Self(curve.filter(|_| graphable).map(|curve| Target {
             clip,
             effect: effect.id,
+            unit: if effect.name == kinewright_core::PARTICLE_EFFECT {
+                DisplayUnit::for_control(name)
+            } else {
+                DisplayUnit::Integer
+            },
             name,
             curve,
             range,
@@ -146,7 +153,7 @@ impl<'row> Graph<'row> {
                 );
             });
         }
-        let plot = plot_rect(rect);
+        let plot = plot_rect(rect, target.unit);
         crate::mixer_ui::record_strip_rect("motion_graph_plot", plot);
         interact(ui, &response, plot, target, &mut memory, pending);
         let curve = memory.shown(target.curve);
@@ -415,9 +422,14 @@ impl GraphView {
     }
 }
 
-fn plot_rect(rect: egui::Rect) -> egui::Rect {
+fn plot_rect(rect: egui::Rect, unit: DisplayUnit) -> egui::Rect {
+    let width = match unit {
+        DisplayUnit::Percent("") => 60.0,
+        DisplayUnit::Percent(_) => 80.0,
+        _ => VALUE_LABEL_WIDTH,
+    };
     egui::Rect::from_min_max(
-        rect.min + egui::vec2(VALUE_LABEL_WIDTH + PLOT_INSET, PLOT_INSET),
+        rect.min + egui::vec2(width + PLOT_INSET, PLOT_INSET),
         rect.max - egui::vec2(PLOT_INSET, PLOT_INSET + FRAME_LABEL_STRIP),
     )
 }
@@ -864,14 +876,14 @@ fn paint_backdrop(painter: &egui::Painter, scene: &Scene<'_>) {
     painter.text(
         egui::pos2(label_x, plot.top()),
         egui::Align2::RIGHT_CENTER,
-        view.high.to_string(),
+        scene.target.unit.label(view.high),
         font.clone(),
         color::TEXT_MUTED,
     );
     painter.text(
         egui::pos2(label_x, plot.bottom()),
         egui::Align2::RIGHT_CENTER,
-        view.low.to_string(),
+        scene.target.unit.label(view.low),
         font.clone(),
         color::TEXT_MUTED,
     );
@@ -1070,7 +1082,7 @@ fn key_caption(ui: &mut egui::Ui, target: &Target<'_>, curve: &AutomationCurve, 
     .on_hover_text(KEY_HOVER);
     ui.label(
         caption_text(
-            format!("{} f · {}", key.at.0, key.value),
+            format!("{} f · {}", key.at.0, target.unit.label(key.value)),
             color::TEXT_SECONDARY,
         )
         .monospace(),

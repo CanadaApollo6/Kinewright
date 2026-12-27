@@ -1,6 +1,6 @@
 //! Keyable controls for shape and particle clips.
 
-use eframe::egui;
+use eframe::egui::{self, emath::Numeric};
 use kinewright_core::{
     Clip, Effect, LineEnd, Operation, POLYGON_SIDES, ParticleLook, SHAPE_CORNER_RADIUS,
     SHAPE_DRAWN, SHAPE_FILL, SHAPE_FILL_OPACITY, SHAPE_HEIGHT, SHAPE_OUTLINE, SHAPE_OUTLINE_WIDTH,
@@ -393,36 +393,77 @@ fn badge(ui: &mut egui::Ui, keyed: bool) {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum DisplayUnit {
+    Integer,
+    Milliseconds,
+    Degrees,
+    Tenths,
+    Percent(&'static str),
+}
+
+impl DisplayUnit {
+    pub(super) fn for_control(name: &str) -> Self {
+        match name {
+            "amount" | "seed" | "red" | "green" | "blue" => Self::Integer,
+            "lifetime_ms" => Self::Milliseconds,
+            "shutter_degrees" => Self::Degrees,
+            "direction_tenths" | "spread_tenths" => Self::Tenths,
+            "speed_basis_points" => Self::Percent("/s"),
+            "gravity_basis_points" => Self::Percent("/s²"),
+            _ => Self::Percent(""),
+        }
+    }
+
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Integer | Self::Tenths => "",
+            Self::Milliseconds => " ms",
+            Self::Degrees => "°",
+            Self::Percent(suffix) => suffix,
+        }
+    }
+
+    pub(super) fn label(self, value: i64) -> String {
+        let mut number = match self {
+            Self::Tenths => degrees(value.to_f64()),
+            Self::Percent(_) => percent(value.to_f64()),
+            _ => value.to_string(),
+        };
+        number.push_str(self.suffix());
+        number
+    }
+}
+
 pub(super) fn display_units<'a>(field: egui::DragValue<'a>, name: &str) -> egui::DragValue<'a> {
-    match name {
-        "amount" | "seed" | "red" | "green" | "blue" => field.speed(1.0),
-        "lifetime_ms" => field.speed(10.0).suffix(" ms"),
-        "shutter_degrees" => field.speed(1.0).suffix("°"),
-        "direction_tenths" | "spread_tenths" => field
+    let unit = DisplayUnit::for_control(name);
+    let field = field.suffix(unit.suffix());
+    match unit {
+        DisplayUnit::Integer | DisplayUnit::Degrees => field.speed(1.0),
+        DisplayUnit::Milliseconds => field.speed(10.0),
+        DisplayUnit::Tenths => field
             .speed(5.0)
-            .custom_formatter(|value, _| format!("{:.1}°", value / 10.0))
+            .custom_formatter(|value, _| degrees(value))
             .custom_parser(|text| {
                 let degrees: f64 = text.trim().trim_end_matches('°').trim().parse().ok()?;
                 Some((degrees * 10.0).round())
             }),
-        _ => {
+        DisplayUnit::Percent(_) => {
             let speed = if name == "size_basis_points" {
                 1.0
             } else {
                 20.0
             };
-            let suffix = match name {
-                "speed_basis_points" => "/s",
-                "gravity_basis_points" => "/s²",
-                _ => "",
-            };
             field
                 .speed(speed)
                 .custom_formatter(|value, _| percent(value))
                 .custom_parser(parsed_percent)
-                .suffix(suffix)
         }
     }
+}
+
+fn degrees(tenths: f64) -> String {
+    format!("{:.1}°", tenths / 10.0)
 }
 
 fn percent(basis_points: f64) -> String {
