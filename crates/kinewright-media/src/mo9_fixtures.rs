@@ -217,8 +217,8 @@ fn every_blend_uses_the_same_particle_coverage_as_an_alpha_matte() {
     let mut black = doc.clone();
     paint_plate(&mut black, [0; 3]);
     let source = working(&mut r, &black, at);
-    assert!(alpha.pixels.chunks_exact(4).any(|p| p[0] > 0.5));
-    assert!(alpha.pixels.chunks_exact(4).any(|p| p[0] == 0.0));
+    assert!(alpha.pixels.as_chunks::<4>().0.iter().any(|p| p[0] > 0.5));
+    assert!(alpha.pixels.as_chunks::<4>().0.iter().any(|p| p[0] == 0.0));
     let background = [75, 148, 220];
     paint_plate(&mut doc, background);
     let plate = crate::mo2_fixtures::working(background);
@@ -229,9 +229,11 @@ fn every_blend_uses_the_same_particle_coverage_as_an_alpha_matte() {
         let actual = working(&mut r, &doc, at);
         for ((pixel, s), a) in actual
             .pixels
-            .chunks_exact(4)
-            .zip(source.pixels.chunks_exact(4))
-            .zip(alpha.pixels.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(source.pixels.as_chunks::<4>().0)
+            .zip(alpha.pixels.as_chunks::<4>().0)
         {
             let unassociated = std::array::from_fn(|c| if a[0] > 0.0 { s[c] / a[0] } else { 0.0 });
             let expected = blend3(blend, unassociated, plate, 0.6 * a[0]);
