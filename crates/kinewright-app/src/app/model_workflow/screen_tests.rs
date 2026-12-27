@@ -329,6 +329,27 @@ fn model_screen_a_completed_click_survives_moving_the_viewer_to_reach_the_inspec
 }
 
 #[test]
+fn model_screen_click_on_the_playing_handle_keeps_the_frame_it_pauses() {
+    let dir = TempDirectory::new("screen-pause");
+    let (mut bench, part) = display(&dir, false, false);
+    let center = picture(&mut bench).center();
+    let frame = bench.app.focused().position;
+    bench.frame(vec![egui::Event::PointerMoved(center)], viewer);
+    bench.app.playing = true;
+    bench.frame(vec![button(center, true)], viewer);
+    assert!(!bench.app.playing);
+    assert_eq!(bench.app.focused().position, frame);
+    bench.frame(vec![button(center, false)], viewer);
+    finish_pick(&mut bench);
+    assert!(bench.shows("Show on this part"));
+    assign(&mut bench);
+    assert_eq!(
+        model(&bench).content.model_screen(),
+        Some(&ModelScreen { part, shot: DEMO })
+    );
+}
+
+#[test]
 fn model_screen_a_replaced_picture_cannot_accept_a_press_at_the_same_frame() {
     let dir = TempDirectory::new("screen-epoch");
     let (mut bench, _) = display(&dir, false, false);
