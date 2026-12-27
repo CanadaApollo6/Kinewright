@@ -225,6 +225,7 @@ impl Seeds {
 enum CatalogId {
     Lut(kinewright_core::LutAssetId),
     Model(kinewright_core::ModelAssetId),
+    BlenderScene(kinewright_core::BlenderSceneId),
 }
 
 #[derive(Debug, Default)]
@@ -241,13 +242,16 @@ fn resource_heap(r: &Resource) -> u64 {
             sha256: Some(s), ..
         }
         | Resource::Lut { sha256: s, .. }
-        | Resource::Model { sha256: s, .. } => s.capacity() as u64,
+        | Resource::Model { sha256: s, .. }
+        | Resource::BlenderScene { sha256: s, .. } => s.capacity() as u64,
         _ => 0,
     }
 }
 fn resource_slot(r: &Resource) -> u64 {
     let slot = match r {
-        Resource::Model { .. } | Resource::Lut { .. } => node::<CatalogId, Resource>(),
+        Resource::Model { .. } | Resource::Lut { .. } | Resource::BlenderScene { .. } => {
+            node::<CatalogId, Resource>()
+        }
         _ => node::<u64, Resource>(),
     };
     slot + resource_heap(r)
@@ -289,6 +293,13 @@ impl ResourceIndex {
             let r = Resource::model(asset);
             out.bytes = add(out.bytes, resource_slot(&r))?;
             out.catalog.insert(CatalogId::Model(asset.id), r.clone());
+            out.contribute(r);
+        }
+        for scene in &doc.blender_scenes {
+            let r = Resource::blender_scene(scene);
+            out.bytes = add(out.bytes, resource_slot(&r))?;
+            out.catalog
+                .insert(CatalogId::BlenderScene(scene.id), r.clone());
             out.contribute(r);
         }
         for clip in doc.every_clip() {
@@ -886,6 +897,13 @@ impl ResourcePatch {
                 Operation::RemoveModelAsset { model_asset } => {
                     self.catalog(state, CatalogId::Model(*model_asset), None);
                 }
+                Operation::SetBlenderScene { scene, .. } => {
+                    self.catalog(
+                        state,
+                        CatalogId::BlenderScene(scene.id),
+                        Some(Resource::blender_scene(scene)),
+                    );
+                }
                 _ => {}
             }
             for (id, content) in &effect.clip_contents {
@@ -1032,6 +1050,7 @@ impl FoldPatch {
                     | Operation::AddModelAsset { .. }
                     | Operation::UpdateModelAsset { .. }
                     | Operation::RemoveModelAsset { .. }
+                    | Operation::SetBlenderScene { .. }
             ) {
                 self.seeds.charge(8192)?;
             }

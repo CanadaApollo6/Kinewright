@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) type ModelFiles = BTreeSet<(String, u64)>;
+pub(crate) type BlenderSceneFiles = BTreeSet<(String, u64)>;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Resource {
@@ -20,12 +21,22 @@ pub enum Resource {
         sha256: String,
         byte_len: u64,
     },
+    BlenderScene {
+        sha256: String,
+        byte_len: u64,
+    },
 }
 impl Resource {
     pub(super) fn model(asset: &kinewright_core::ModelAsset) -> Self {
         Self::Model {
             sha256: asset.sha256.clone(),
             byte_len: asset.byte_len,
+        }
+    }
+    pub(super) fn blender_scene(scene: &kinewright_core::BlenderScene) -> Self {
+        Self::BlenderScene {
+            sha256: scene.sha256.clone(),
+            byte_len: scene.byte_len,
         }
     }
 }
@@ -71,6 +82,7 @@ impl Resources {
             byte_len: a.byte_len,
         }));
         result.extend(document.model_assets.iter().map(Resource::model));
+        result.extend(document.blender_scenes.iter().map(Resource::blender_scene));
         result.extend(
             document
                 .every_clip()
@@ -96,6 +108,9 @@ impl Resources {
                 }
                 Operation::AddModelAsset { asset } | Operation::UpdateModelAsset { asset } => {
                     result.insert(Resource::model(asset));
+                }
+                Operation::SetBlenderScene { scene, .. } => {
+                    result.insert(Resource::blender_scene(scene));
                 }
                 Operation::AddLutAsset { asset } => {
                     result.insert(Resource::Lut {
@@ -128,6 +143,14 @@ impl Resources {
         self.retained()
             .filter_map(|resource| match resource {
                 Resource::Model { sha256, byte_len } => Some((sha256.clone(), *byte_len)),
+                _ => None,
+            })
+            .collect()
+    }
+    pub(crate) fn blender_scene_files(&self) -> BlenderSceneFiles {
+        self.retained()
+            .filter_map(|resource| match resource {
+                Resource::BlenderScene { sha256, byte_len } => Some((sha256.clone(), *byte_len)),
                 _ => None,
             })
             .collect()

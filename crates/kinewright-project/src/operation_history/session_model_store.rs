@@ -9,7 +9,7 @@ pub(super) fn owned_resource(resource: &Resource) -> bool {
         }
         | Resource::Lut { .. }
         | Resource::TitleFont => true,
-        Resource::Media { .. } | Resource::Model { .. } => false,
+        Resource::Media { .. } | Resource::Model { .. } | Resource::BlenderScene { .. } => false,
     }
 }
 pub(super) trait ModelStore: Default {
@@ -37,7 +37,7 @@ pub(super) trait ModelStore: Default {
             Resource::TitleFont => {
                 reference(kinewright_core::title_font_bytes(), RecordKind::OwnedFont)
             }
-            Resource::Media { .. } | Resource::Model { .. } => {
+            Resource::Media { .. } | Resource::Model { .. } | Resource::BlenderScene { .. } => {
                 unreachable!("the portable owned-byte stream uses LUTs")
             }
         }
@@ -242,7 +242,9 @@ impl ModelStore for NativeStore {
                     )),
                     Resource::Media { sha256: None, .. }
                     | Resource::Media { byte_len: None, .. } => None,
-                    Resource::Model { .. } => return Err(Error::MissingResource),
+                    Resource::Model { .. } | Resource::BlenderScene { .. } => {
+                        return Err(Error::MissingResource);
+                    }
                     Resource::Media { .. } => {
                         unreachable!("the title stream uses external media locators")
                     }

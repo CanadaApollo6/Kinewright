@@ -340,6 +340,7 @@ pub fn required_format_version(
     }
     let uses_v2 = !document.composites.is_empty()
         || !document.model_assets.is_empty()
+        || !document.blender_scenes.is_empty()
         || document.every_clip().any(|clip| {
             matches!(
                 clip.content,
@@ -561,10 +562,10 @@ pub fn write_project_bytes_owned(
     write_pinned(json, document, writer, previous_store, &[])
 }
 
-/// Save a local session, including models retained by Undo, Redo and open agent branches.
+/// Save a local session, including models and Blender scenes retained by Undo, Redo and open agent branches.
 ///
 /// # Errors
-/// Refuses a lost writer or any failed model transfer before publishing the document.
+/// Refuses a lost writer or any failed model or scene transfer before publishing the document.
 pub fn write_project_bytes_with_history(
     json: &str,
     document: &Document,
@@ -640,6 +641,41 @@ fn transfer_models(
     Ok(())
 }
 
+fn transfer_scenes(
+    document: &Document,
+    cores: &[crate::operation_actor::Core],
+    previous: Option<&LutStore>,
+    next: Option<&LutStore>,
+) -> Result<(), ProjectSaveError> {
+    let mut files = crate::operation_history::BlenderSceneFiles::new();
+    for core in cores {
+        files.extend(
+            core.blender_scene_files()
+                .map_err(|error| ProjectSaveError::Write(error.to_string()))?,
+        );
+    }
+    files.extend(
+        document
+            .blender_scenes
+            .iter()
+            .map(|scene| (scene.sha256.clone(), scene.byte_len)),
+    );
+    if files.is_empty() {
+        return Ok(());
+    }
+    let next = next.ok_or_else(|| {
+        ProjectSaveError::Write("Cannot open the destination scene folder".into())
+    })?;
+    // A first save may already have a verified copy at the destination.
+    let previous = previous.unwrap_or(next);
+    for (hash, length) in files {
+        crate::blender::copy_scene(previous, next, &hash, length).map_err(|error| {
+            ProjectSaveError::Write(format!("Cannot copy Blender scene {hash} ({error})"))
+        })?;
+    }
+    Ok(())
+}
+
 fn write_project_bytes_at(
     json: &str,
     document: &Document,
@@ -671,12 +707,9 @@ fn write_project_bytes_at(
         _ => false,
     };
     if store_root_changed || next_store.is_none() {
-        transfer_models(
-            incoming.inspection_document().unwrap_or(document),
-            cores,
-            previous_store,
-            next_store.as_ref(),
-        )?;
+        let doc = incoming.inspection_document().unwrap_or(document);
+        transfer_models(doc, cores, previous_store, next_store.as_ref())?;
+        transfer_scenes(doc, cores, previous_store, next_store.as_ref())?;
     }
     (if pinned {
         write_file_at(path, path, json.as_bytes(), None)
@@ -770,6 +803,9 @@ pub fn load_document(path: &Path) -> Result<(Document, u32, String), String> {
 
 #[cfg(test)]
 mod model_tests;
+
+#[cfg(test)]
+mod blender_scene_tests;
 
 #[cfg(test)]
 mod tests {

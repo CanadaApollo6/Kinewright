@@ -73,9 +73,10 @@ fn implicit_title_split_folded_owner_record_reopens() {
         .persist(store, |resource| match resource {
             Resource::TitleFont => Ok(Some(font.clone())),
             Resource::Media { sha256: None, .. } => Ok(None),
-            Resource::Media { .. } | Resource::Lut { .. } | Resource::Model { .. } => {
-                Err(Error::MissingResource)
-            }
+            Resource::Media { .. }
+            | Resource::Lut { .. }
+            | Resource::Model { .. }
+            | Resource::BlenderScene { .. } => Err(Error::MissingResource),
         })
         .unwrap();
     StoredOwnerRecord::read(store, &saved.reference, &pool, Role::Ordinary)

@@ -1006,6 +1006,49 @@ fn assert_studio_refuses_model_imports(permit: &ManualPermit) {
     );
 }
 
+fn assert_studio_refuses_blender_scene_imports(permit: &ManualPermit) {
+    let scene = kinewright_core::BlenderScene {
+        id: kinewright_core::BlenderSceneId(7),
+        sha256: "c".repeat(64),
+        byte_len: 512,
+        title: "Kitchen".into(),
+        source_path: "/offline/kitchen.blend".into(),
+    };
+    let add = Operation::SetBlenderScene {
+        scene: scene.clone(),
+        previous_sha256: None,
+    };
+    let batch = Command::DoBatch(vec![
+        Operation::AddTrack {
+            track: Track {
+                name: None,
+                id: TrackId(2),
+                kind: TrackKind::Video,
+                sync_lock: true,
+                clips: vec![],
+            },
+        },
+        add.clone(),
+    ]);
+    for command in [Command::Do(add), batch] {
+        assert_eq!(
+            permit.request(command).unwrap_err().error,
+            Error::History(HistoryError::StudioBlenderScenesUnsupported)
+        );
+    }
+    let unknown_update = Operation::SetBlenderScene {
+        previous_sha256: Some(scene.sha256.clone()),
+        scene,
+    };
+    assert!(matches!(
+        permit.request(Command::Do(unknown_update)).unwrap(),
+        Event::OpRejected {
+            error: kinewright_core::OpError::UnknownBlenderScene(_),
+            ..
+        }
+    ));
+}
+
 #[test]
 fn manual_input_admission_is_atomic_after_kernel_validation_and_keeps_external_locators() {
     use kinewright_core::{
@@ -1044,6 +1087,7 @@ fn manual_input_admission_is_atomic_after_kernel_validation_and_keeps_external_l
     let before = core.change_id().unwrap();
     let before_identity = core.export_history().unwrap().identity().unwrap();
     assert_studio_refuses_model_imports(&permit);
+    assert_studio_refuses_blender_scene_imports(&permit);
     assert_eq!(
         permit
             .request(Command::Do(Operation::AddAsset { asset: owned() }))
