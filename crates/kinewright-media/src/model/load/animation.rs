@@ -236,7 +236,7 @@ impl Local {
                 tracks,
             } => (
                 translation.as_dvec3(),
-                rotation.as_dquat(),
+                rotation.as_dquat().normalize(),
                 scale.as_dvec3(),
                 tracks,
             ),
