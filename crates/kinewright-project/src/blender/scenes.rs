@@ -9,7 +9,7 @@ use super::{
     INSPECT_REQUEST, Job, SceneInfo,
     files::{self, Directory, MAX_SCENE, err},
     launch::{Device, Report, Stage},
-    preferences::{imported_here, remember, scripts_allowed},
+    preferences::{remember, scripts_allowed},
 };
 
 pub(super) const DRIVER: &str = include_str!("driver.py");
@@ -58,18 +58,6 @@ pub(crate) fn copy_scene(
         return Ok(());
     }
     Directory::under(next.root(), "scenes", true)?.copy_scene(input, digest, length, &|| false)
-}
-
-/// Only recheck files explicitly imported here. Saved provenance is not a grant.
-pub fn source_changed(project: &Path, scene: &BlenderScene, cancelled: &dyn Fn() -> bool) -> bool {
-    let path = Path::new(&scene.source_path);
-    !cancelled()
-        && scene.validate().is_ok()
-        && path.is_absolute()
-        && imported_here(project, path, &scene.sha256)
-        && files::source(path, MAX_SCENE)
-            .and_then(|(mut file, len)| files::sha(&mut file, len, cancelled))
-            .is_ok_and(|digest| digest != scene.sha256)
 }
 
 impl Report {

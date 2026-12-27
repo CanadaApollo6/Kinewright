@@ -80,13 +80,32 @@ fn check_source(project: &Path, other: &Path, temp: &TempDirectory) {
     };
     remember(project, &source, &scene.sha256).unwrap();
     assert!(!source_changed(project, &scene, &|| false));
+    fs::File::open(&source)
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+    let mut watcher = crate::blender::SourceChecks::default();
+    let polls = std::cell::Cell::new(0);
+    let keep_going = || {
+        polls.set(polls.get() + 1);
+        false
+    };
+    assert!(!watcher.changed(project, &scene, &keep_going));
+    let first = polls.replace(0);
+    assert!(!watcher.changed(project, &scene, &keep_going));
+    assert!(polls.get() < first, "a repeated check hashed the same file");
     let another = temp.path("duplicate.blend");
     fs::copy(&source, &another).unwrap();
     remember(project, &another, &scene.sha256).unwrap();
     fs::write(&source, b"new file").unwrap();
+    assert!(watcher.changed(project, &scene, &|| false));
+    assert!(!watcher.changed(other, &scene, &|| false));
+    assert!(!watcher.changed(project, &scene, &|| true));
     assert!(source_changed(project, &scene, &|| false));
     assert!(!source_changed(other, &scene, &|| false));
     assert!(!source_changed(project, &scene, &|| true));
+    fs::rename(another, &source).unwrap();
+    assert!(!watcher.changed(project, &scene, &|| false));
 }
 
 fn check_job(project: &Path, installation: &Installation) {
