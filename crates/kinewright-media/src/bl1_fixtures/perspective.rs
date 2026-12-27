@@ -153,6 +153,19 @@ fn portrait_cover_can_put_the_plate_center_outside_the_picture() {
     assert!(match_model_camera(&doc, MODEL, AT, None, lines).is_err());
     let manual = match_model_camera(&doc, MODEL, AT, Some([540. + shift, 960.]), lines).unwrap();
     assert_eq!(manual.camera, camera);
+    // A differently shaped insert does not disqualify the reference
+    // when its optical centre is supplied by the editor.
+    for i in [0, 1] {
+        let mut mixed = doc.clone();
+        mixed.tracks[i].clips[0]
+            .effects
+            .push(effect(47, "transform", &[("scale_x_percent", 90)]));
+        mixed.validate().unwrap();
+        assert!(match_model_camera(&mixed, MODEL, AT, None, lines).is_err());
+        let manual =
+            match_model_camera(&mixed, MODEL, AT, Some([540. + shift, 960.]), lines).unwrap();
+        assert_eq!(manual.camera, camera);
+    }
 }
 
 #[test]
@@ -228,12 +241,12 @@ fn a_manual_center_preserves_a_common_layer_transform() {
         doc.tracks[track].clips[0].effects.push(effect(
             id,
             "transform",
-            &[("scale_x_percent", 90)],
+            &[("scale_x_percent", 90), ("x_percent", 10)],
         ));
     }
     doc.validate().unwrap();
-    let lines = guides(CORNERS.map(|[x, y]| [960. + 0.9 * (x - 960.), y]));
-    for center in [None, Some([960., 540.])] {
+    let lines = guides(CORNERS.map(|[x, y]| [1152. + 0.9 * (x - 960.), y]));
+    for center in [None, Some([1152., 540.])] {
         let fit = match_model_camera(&doc, MODEL, AT, center, lines).unwrap();
         assert_eq!(fit.camera, expected(500_000));
     }
@@ -383,4 +396,33 @@ fn rematching_a_shifted_plate_keeps_its_floor_mark_and_the_models_shutter() {
             assert_eq!(lines, previous);
         }
     }
+}
+
+#[test]
+fn match_avoids_a_push_that_shows_the_plate_at_two_positions() {
+    let mut doc = stage();
+    plate(&mut doc);
+    let model = &mut doc.tracks[1].clips[0];
+    *model = crate::mo2_fixtures::with_transition(model.clone(), "push_left", 9);
+    doc.validate().unwrap();
+    for center in [None, Some([960., 540.])] {
+        let error =
+            match_model_camera(&doc, MODEL, TimeCode(7), center, guides(CORNERS)).unwrap_err();
+        assert!(error.to_string().contains("Push"), "{error}");
+    }
+    let fit = match_model_camera(&doc, MODEL, TimeCode(11), None, guides(CORNERS)).unwrap();
+    assert_eq!(fit.camera, expected(500_000));
+}
+
+#[test]
+fn a_crop_outside_the_picture_cannot_set_the_optical_center() {
+    let mut doc = stage();
+    plate(&mut doc);
+    doc.tracks[0].clips[0].effects.extend([
+        effect(47, "transform", &[("x_percent", 75)]),
+        effect(48, "crop", &[("left_percent", 40)]),
+    ]);
+    doc.validate().unwrap();
+    let fit = match_model_camera(&doc, MODEL, AT, None, guides(CORNERS)).unwrap();
+    assert_eq!(fit.camera, expected(500_000));
 }

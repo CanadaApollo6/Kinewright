@@ -12,6 +12,9 @@ use kinewright_core::{ClipId, Document, MatchedCamera, MediaError, TimeCode, per
 /// continuous pixels of the open timeline, measured from the top left. An
 /// explicit optical centre can be outside the picture. Without one, use the
 /// source centre of the plate below, or the frame centre if there is no plate.
+/// With a manual centre, draw the guides on a plate that preserves angles
+/// relative to the model. Other pictures can be stretched independently.
+/// A nested shot counts as a single, already rendered plate.
 ///
 /// # Errors
 /// Refuses an absent model, ambiguous plate, stretched perspective or weak fit.
@@ -24,14 +27,14 @@ pub fn match_model_camera(
 ) -> Result<perspective::SolvedCamera, MediaError> {
     let size = document.resolution;
     let layers = visual_layers_at(document, at)?;
-    let (model, below) = placement(&layers, clip, size)?;
+    let (model, through_model) = placement(&layers, clip, size)?;
     let point = |p| {
         model
             .to_source
             .transform_point2(DVec2::from_array(p))
             .to_array()
     };
-    let principal = plate_center(document, below, model.to_source, center)?;
+    let principal = plate_center(document, through_model, model.to_source, center)?;
     let mapped = pairs.map(|lines| lines.map(|line| line.map(point)));
     perspective::solve(size, principal, mapped)
         .map_err(|reason| MediaError::Backend(format!("Cannot match this camera. {reason}")))
@@ -86,19 +89,33 @@ fn placement(
     let Layer::Model(layer) = layers[index].unmatted() else {
         return Err(absent());
     };
+    // A Push can show the same backdrop in two positions at once.
+    if layers[index + 1..]
+        .iter()
+        .any(|l| l.transition().backdrop.is_some())
+    {
+        return Err(push_error());
+    }
     let params = params_for(&layer.effects, layer.transition);
-    Ok((Mapping::new(&params, size, size)?, &layers[..index]))
+    Ok((Mapping::new(&params, size, size)?, &layers[..=index]))
+}
+
+fn push_error() -> MediaError {
+    MediaError::Backend("Choose a frame outside the Push transition.".into())
 }
 
 fn plate_center(
     document: &Document,
-    below: &[Layer],
+    through_model: &[Layer],
     to_model: DAffine2,
     center: Option<[f64; 2]>,
 ) -> Result<[f64; 2], MediaError> {
     let frame = document.resolution;
     let mut plate = None;
-    for layer in below {
+    let mut pushed = false;
+    for layer in through_model.iter().rev() {
+        let moved = pushed;
+        pushed |= layer.transition().backdrop.is_some();
         let (params, source) = match layer.unmatted() {
             Layer::Video(video) => (
                 params_for(&video.effects, video.transition),
@@ -115,30 +132,43 @@ fn plate_center(
         if params.opacity <= 0. || params.fade_mix >= 1. {
             continue;
         }
+        let mapped = source
+            .ok_or_else(|| MediaError::Backend("The plate size is unknown.".into()))
+            .and_then(|size| Mapping::new(&params, frame, size).map(|map| (map, size)));
+        if mapped.as_ref().is_ok_and(|(map, _)| map.outside(frame)) {
+            continue;
+        }
+        if moved {
+            return Err(push_error());
+        }
         if center.is_none() && plate.is_some() {
             return Err(MediaError::Backend(
                 "Choose an optical centre for these overlapping pictures.".into(),
             ));
         }
-        let source =
-            source.ok_or_else(|| MediaError::Backend("The plate size is unknown.".into()))?;
-        let map = Mapping::new(&params, frame, source)?;
-        // Choosing a point resolves ambiguity about the lens centre only.
-        // Every possible reference must preserve angles in model space.
-        let relative = to_model * map.to_source.inverse();
-        require_similarity(relative)?;
-        plate = Some((relative, source));
+        // Delay a refusal until all possible references have been checked.
+        // An unrelated insert can sit above or below the marked plate.
+        let candidate = mapped.and_then(|(map, size)| {
+            let relative = to_model * map.to_source.inverse();
+            require_similarity(relative)?;
+            Ok(relative.transform_point2(0.5 * dimensions(size)))
+        });
+        if plate.is_none() || candidate.is_ok() {
+            plate = Some(candidate);
+        }
     }
-    if plate.is_none() {
-        require_similarity(to_model)?;
-    }
-    if let Some(point) = center {
-        return Ok(to_model
-            .transform_point2(DVec2::from_array(point))
-            .to_array());
-    }
-    let (relative, size) = plate.unwrap_or((to_model, frame));
-    Ok(relative.transform_point2(0.5 * dimensions(size)).to_array())
+    let inferred = match plate {
+        Some(result) => result?,
+        None => {
+            require_similarity(to_model)?;
+            to_model.transform_point2(0.5 * dimensions(frame))
+        }
+    };
+    Ok(center
+        .map_or(inferred, |p| {
+            to_model.transform_point2(DVec2::from_array(p))
+        })
+        .to_array())
 }
 
 // A common transform on both layers cancels. Only their relative map
@@ -168,6 +198,19 @@ struct Mapping {
 }
 
 impl Mapping {
+    // Exclude plates whose cropped bounds lie entirely past one edge.
+    fn outside(&self, frame: (u32, u32)) -> bool {
+        let to_frame = self.to_source.inverse();
+        let [a, b] = [self.low, self.high];
+        let corners = [a, DVec2::new(a.x, b.y), b, DVec2::new(b.x, a.y)]
+            .map(|p| to_frame.transform_point2(p));
+        let size = dimensions(frame);
+        corners.iter().all(|p| p.x <= 0.)
+            || corners.iter().all(|p| p.x >= size.x)
+            || corners.iter().all(|p| p.y <= 0.)
+            || corners.iter().all(|p| p.y >= size.y)
+    }
+
     fn new(
         params: &LayerParams,
         frame: (u32, u32),
