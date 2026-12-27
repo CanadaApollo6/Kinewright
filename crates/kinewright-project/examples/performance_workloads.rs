@@ -322,6 +322,7 @@ fn build_document(
         color_context: kinewright_core::ColorContext::default(),
         lut_assets: Vec::new(),
         model_assets: Vec::new(),
+        blender_scenes: Vec::new(),
         tracks,
         media_pool: assets.to_vec(),
         markers: Vec::new(),

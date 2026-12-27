@@ -55,6 +55,7 @@ fn empty() -> Document {
         color_context: ColorContext::default(),
         lut_assets: Vec::new(),
         model_assets: Vec::new(),
+        blender_scenes: Vec::new(),
         tracks: vec![
             track(1, TrackKind::Video),
             track(2, TrackKind::Video),

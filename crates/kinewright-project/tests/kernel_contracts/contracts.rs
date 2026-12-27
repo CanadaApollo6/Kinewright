@@ -84,6 +84,7 @@ fn empty_timeline(fps: Rational) -> Document {
         color_context: ColorContext::default(),
         lut_assets: Vec::new(),
         model_assets: Vec::new(),
+        blender_scenes: Vec::new(),
         tracks: vec![Track {
             id: TrackId(1),
             kind: TrackKind::Video,
@@ -4439,6 +4440,7 @@ fn unsorted_input_document_is_rejected() {
         color_context: ColorContext::default(),
         lut_assets: Vec::new(),
         model_assets: Vec::new(),
+        blender_scenes: Vec::new(),
         fps,
         resolution: (1_920, 1_080),
         duration: TimeCode(30),
@@ -6752,7 +6754,7 @@ fn model_screen_and_floor_contracts_match_schema_descriptors_and_actor() {
 
     let schema = serde_json::to_value(schema_for!(Operation)).unwrap();
     let variants = schema["oneOf"].as_array().expect("a oneOf of variants");
-    assert_eq!(variants.len(), 96, "Operation schema publishes 96 variants");
+    assert_eq!(variants.len(), 97, "Operation schema publishes 97 variants");
     let set_screen = variants
         .iter()
         .find(|variant| variant["properties"].get("SetModelScreen").is_some())
@@ -7066,7 +7068,7 @@ fn assert_model_camera_schema_and_shutter_descriptor() {
 
     let schema = serde_json::to_value(schema_for!(Operation)).unwrap();
     let variants = schema["oneOf"].as_array().expect("a oneOf of variants");
-    assert_eq!(variants.len(), 96, "Operation schema publishes 96 variants");
+    assert_eq!(variants.len(), 97, "Operation schema publishes 97 variants");
     let set_camera = variants
         .iter()
         .find(|variant| variant["properties"].get("SetModelCamera").is_some())
@@ -7533,6 +7535,220 @@ fn model_camera_and_shutter_contracts_match_schema_descriptors_and_actor() {
         &shutter_and_screen,
         (&file_cam, &matched, &screen),
     );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn blender_scene_contracts_match_schema_and_actor() {
+    use kinewright_core::{
+        BlenderScene, BlenderSceneId, CompositeId, IncidentFamily, IncidentSubject,
+        TimelineRevision,
+    };
+
+    let schema = serde_json::to_value(schema_for!(Operation)).unwrap();
+    let variants = schema["oneOf"].as_array().expect("a oneOf of variants");
+    assert_eq!(variants.len(), 97, "Operation schema publishes 97 variants");
+    let set_scene = variants
+        .iter()
+        .find(|variant| variant["properties"].get("SetBlenderScene").is_some())
+        .expect("SetBlenderScene is a variant")["properties"]["SetBlenderScene"]
+        .clone();
+    let required = set_scene["required"]
+        .as_array()
+        .expect("SetBlenderScene publishes required fields");
+    assert!(required.iter().any(|field| field == "scene"));
+    assert!(required.iter().any(|field| field == "previous_sha256"));
+    assert!(
+        set_scene["properties"]["previous_sha256"]
+            .to_string()
+            .contains("null"),
+        "SetBlenderScene.previous_sha256 keeps its explicit null branch"
+    );
+
+    let first = BlenderScene {
+        id: BlenderSceneId(7),
+        sha256: "a".repeat(64),
+        byte_len: 1024,
+        title: "Kitchen".to_owned(),
+        source_path: "/offline/kitchen.blend".to_owned(),
+    };
+    let updated = BlenderScene {
+        sha256: "b".repeat(64),
+        byte_len: 2048,
+        title: "Kitchen v2".to_owned(),
+        ..first.clone()
+    };
+    assert!(
+        serde_json::from_value::<Operation>(serde_json::json!({
+            "SetBlenderScene": {"scene": first}
+        }))
+        .is_err(),
+        "SetBlenderScene requires explicit previous_sha256"
+    );
+    assert!(
+        serde_json::from_value::<Operation>(serde_json::json!({
+            "SetBlenderScene": {
+                "scene": first,
+                "previous_sha256": null,
+                "scripts_allowed": true
+            }
+        }))
+        .is_err(),
+        "SetBlenderScene rejects unknown fields"
+    );
+
+    for (error, family) in [
+        (
+            OpError::InvalidBlenderScene {
+                scene: first.id,
+                reason: "bad",
+            },
+            IncidentFamily::Malformed,
+        ),
+        (OpError::TooManyBlenderScenes, IncidentFamily::Bounds),
+        (
+            OpError::DuplicateBlenderScene(first.id),
+            IncidentFamily::Duplicate,
+        ),
+        (
+            OpError::UnknownBlenderScene(first.id),
+            IncidentFamily::Missing,
+        ),
+        (
+            OpError::StaleBlenderScene(first.id),
+            IncidentFamily::Structure,
+        ),
+        (OpError::BlenderSceneInComposite, IncidentFamily::Malformed),
+    ] {
+        assert_eq!(error.incident_family(), family);
+    }
+
+    let add = Operation::SetBlenderScene {
+        scene: first.clone(),
+        previous_sha256: None,
+    };
+    let replace = Operation::SetBlenderScene {
+        scene: updated.clone(),
+        previous_sha256: Some(first.sha256.clone()),
+    };
+    for op in [&add, &replace] {
+        assert_eq!(op.incident_subject(), IncidentSubject::Project);
+        let encoded = serde_json::to_string(&JournalCommand::Do(op.clone())).unwrap();
+        let parsed: JournalCommand = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(parsed, JournalCommand::Do(op.clone()));
+    }
+
+    let fps = Rational::new(30, 1).unwrap();
+    let core = super::spawn_actor(empty_timeline(fps)).unwrap();
+    let Event::DocumentChanged { revision, .. } = core
+        .request(Command::Do(Operation::AddComposite {
+            composite: CompositeId(1),
+            name: "Shot".to_owned(),
+        }))
+        .unwrap()
+    else {
+        panic!("add composite");
+    };
+    assert!(matches!(
+        core.request(Command::DoIfRevision {
+            expected: TimelineRevision(revision.0 + 1),
+            operation: add.clone(),
+            token: None,
+        })
+        .unwrap(),
+        Event::RevisionConflict { .. }
+    ));
+    let Event::DocumentChanged { doc, revision, .. } = core
+        .request(Command::DoIfRevision {
+            expected: revision,
+            operation: add.clone(),
+            token: None,
+        })
+        .unwrap()
+    else {
+        panic!("current revision SetBlenderScene add must succeed");
+    };
+    assert_eq!(doc.blender_scenes.as_slice(), std::slice::from_ref(&first));
+
+    let rendered = MediaAsset {
+        path: PathBuf::from("renders/kitchen_0001.mov"),
+        name: "Kitchen render".to_owned(),
+        ..asset(1, fps, 90)
+    };
+    let Event::DocumentChanged { revision, .. } = core
+        .request(Command::DoIfRevision {
+            expected: revision,
+            operation: Operation::AddAsset {
+                asset: rendered.clone(),
+            },
+            token: None,
+        })
+        .unwrap()
+    else {
+        panic!("publish rendered media asset");
+    };
+    let Event::DocumentChanged { doc, revision, .. } = core
+        .request(Command::DoIfRevision {
+            expected: revision,
+            operation: replace.clone(),
+            token: None,
+        })
+        .unwrap()
+    else {
+        panic!("current revision SetBlenderScene update must succeed");
+    };
+    assert_eq!(
+        doc.blender_scenes.as_slice(),
+        std::slice::from_ref(&updated)
+    );
+    assert_eq!(doc.media_pool.as_slice(), std::slice::from_ref(&rendered));
+
+    let stale = Operation::SetBlenderScene {
+        scene: first.clone(),
+        previous_sha256: Some(first.sha256.clone()),
+    };
+    assert!(matches!(
+        core.request(Command::Do(stale)).unwrap(),
+        Event::OpRejected {
+            error: OpError::StaleBlenderScene(id),
+            ..
+        } if id == first.id
+    ));
+    assert!(matches!(
+        core.request(Command::Do(add.clone().inside(CompositeId(1))))
+            .unwrap(),
+        Event::OpRejected {
+            error: OpError::BlenderSceneInComposite,
+            ..
+        }
+    ));
+    let Event::QueryResult(QueryResult::Snapshot {
+        document: after_refusals,
+        revision: after_revision,
+        ..
+    }) = core.request(Command::Query(Query::Snapshot)).unwrap()
+    else {
+        panic!("snapshot query");
+    };
+    assert_eq!(after_revision, revision);
+    assert_eq!(*after_refusals, *doc);
+
+    let Event::DocumentChanged { doc, replayed, .. } = core.request(Command::Undo).unwrap() else {
+        panic!("undo SetBlenderScene update");
+    };
+    assert_eq!(replayed.as_deref(), Some(std::slice::from_ref(&replace)));
+    assert_eq!(doc.blender_scenes.as_slice(), std::slice::from_ref(&first));
+    assert_eq!(doc.media_pool.as_slice(), std::slice::from_ref(&rendered));
+
+    let Event::DocumentChanged { doc, replayed, .. } = core.request(Command::Redo).unwrap() else {
+        panic!("redo SetBlenderScene update");
+    };
+    assert_eq!(replayed.as_deref(), Some(std::slice::from_ref(&replace)));
+    assert_eq!(
+        doc.blender_scenes.as_slice(),
+        std::slice::from_ref(&updated)
+    );
+    assert_eq!(doc.media_pool.as_slice(), std::slice::from_ref(&rendered));
 }
 
 use kinewright_project::operation_actor::Core;
