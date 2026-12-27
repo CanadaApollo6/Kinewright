@@ -50,6 +50,7 @@ fn asset(digest: &str) -> ModelAsset {
         triangles: 4,
         animation: Some("Spin".into()),
         ignored_extensions: vec!["EXAMPLE_material".into()],
+        parts: None,
     }
 }
 
@@ -146,7 +147,7 @@ fn cutting_trimming_and_pasting_preserve_model_time_and_need_the_catalog() {
     apply_batch(&mut doc, &plan.operations).unwrap();
     for (id, start, end) in [(CLIP, 0, 13), (ClipId(2), 20, 38), (plan.clips[0], 20, 38)] {
         let clip = doc.clip(id).unwrap();
-        assert_eq!(clip.content, ClipContent::Model(MODEL));
+        assert_eq!(clip.content, ClipContent::Model(MODEL.into()));
         assert_eq!(clip.source_range, TimeCode(start)..TimeCode(end));
         for frame in start..end {
             assert_eq!(
@@ -654,7 +655,7 @@ fn saved_moves_refit_on_copy_and_trim_without_changing_the_model_or_effect_id() 
     .unwrap();
     for duration in [30, 20] {
         let clip = doc.clip(ClipId(2)).unwrap();
-        assert_eq!(clip.content, ClipContent::Model(second));
+        assert_eq!(clip.content, ClipContent::Model(second.into()));
         let intrinsic = model_effect(clip).unwrap();
         assert_eq!(intrinsic.id, EffectId(7));
         assert_eq!(clip.effects[1].name, "opacity");

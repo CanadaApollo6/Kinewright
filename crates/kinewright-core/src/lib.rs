@@ -328,7 +328,8 @@ pub use model::{
 };
 pub use model::{clip_support_fields, document_support_fields, operation_support_fields};
 pub use model_assets::{
-    MODEL_ASSET_ID_MAX, MODEL_BYTE_LIMIT, MODEL_TRIANGLE_LIMIT, ModelAsset, validate_model_asset,
+    MODEL_ASSET_ID_MAX, MODEL_BYTE_LIMIT, MODEL_TRIANGLE_LIMIT, ModelAsset, ModelClip, ModelScreen,
+    validate_model_asset,
 };
 pub use model_look::{MODEL_EFFECT, ModelLook, model_effect};
 pub use motion_timing::{MOTION_EFFECT_NAMES, MotionTiming, ProtectedFrames};

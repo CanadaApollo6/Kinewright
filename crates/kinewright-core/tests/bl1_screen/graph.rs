@@ -1,0 +1,346 @@
+use super::*;
+use kinewright_core::{
+    AssetId, COMPOSITE_CLIPS_MAX, COMPOSITE_DEPTH_MAX, COMPOSITE_LAYERS_MAX, Clip,
+    ColorDescription, DeliveryAspect, DeliveryEncodeDepth, DeliveryProfile, DeliveryVariant,
+    ExportCancellation, MediaAsset, MediaKind, Rational, TrackMatte, document_for_delivery_variant,
+    isolate_clip,
+};
+
+fn show(id: CompositeId, track: u64) -> Operation {
+    Operation::AddCompositeClip {
+        track: TrackId(track),
+        composite: id,
+        at: TimeCode::ZERO,
+        source: TimeCode::ZERO..TimeCode(40),
+    }
+}
+
+#[test]
+fn model_and_ordinary_edges_cannot_cycle_even_inside_an_open_or_disabled_shot() {
+    let mut doc = project();
+    let outer = CompositeId(4);
+    let first = ClipId(2);
+    let second = ClipId(3);
+    apply_batch(
+        &mut doc,
+        &[
+            add_shot(outer),
+            track(2).inside(outer),
+            place(2, 0).inside(outer),
+            set(first, SHOT).inside(outer),
+            track(3).inside(SHOT),
+            place(3, 0).inside(SHOT),
+            track(4).inside(SHOT),
+            Operation::SetClipEnabled {
+                clip: second,
+                enabled: false,
+            }
+            .inside(SHOT),
+            set(CLIP, outer),
+        ],
+    )
+    .unwrap();
+    let before = doc.clone();
+    let mut opened = doc.opened_at(SHOT).unwrap();
+    for target in [SHOT, outer] {
+        let edit = set(second, target);
+        assert!(matches!(
+            edit.apply(&mut opened),
+            Err(OpError::CompositeContainsItself(_))
+        ));
+        assert!(matches!(
+            edit.inside(SHOT).apply(&mut doc),
+            Err(OpError::CompositeContainsItself(_))
+        ));
+    }
+    assert!(matches!(
+        show(outer, 4).inside(SHOT).apply(&mut doc),
+        Err(OpError::CompositeContainsItself(_))
+    ));
+    let copied = CopiedClips::copy(&doc, &[CLIP].into()).unwrap();
+    assert_eq!(
+        copied.paste(&opened, TimeCode(40), ThreePointMode::Insert),
+        Err(PasteError::ShotInsideItself(outer))
+    );
+    assert!(doc.composite_shows(outer, SHOT));
+    assert_eq!(doc, before);
+    assert_eq!(
+        Operation::RemoveComposite { composite: SHOT }.apply(&mut doc),
+        Err(OpError::CompositeInUse(SHOT))
+    );
+    assert!(matches!(
+        Operation::BreakComposite { clips: vec![CLIP] }.apply(&mut doc),
+        Err(OpError::NotACompositeClip(_))
+    ));
+    assert_eq!(
+        isolate_clip(&doc, CLIP).unwrap().document.composites.len(),
+        2
+    );
+    let mut illegal = doc.clone();
+    illegal.composites[0].tracks[0].clips[0].content = ClipContent::Model(ModelClip::Screen {
+        asset: MODEL,
+        screen: Box::new(ModelScreen {
+            shot: outer,
+            ..screen()
+        }),
+    });
+    assert!(matches!(
+        illegal.validate(),
+        Err(OpError::CompositeContainsItself(_))
+    ));
+    apply_batch(
+        &mut doc,
+        &[
+            clear(),
+            Operation::RemoveComposite { composite: outer },
+            Operation::RemoveComposite { composite: SHOT },
+            Operation::DeleteClip { clip: CLIP },
+            Operation::RemoveModelAsset { model_asset: MODEL },
+        ],
+    )
+    .unwrap();
+    assert!(doc.model_assets.is_empty());
+    assert!(doc.composites.is_empty());
+}
+
+fn nested_models(depth: usize, width: usize, simultaneous: bool) -> Document {
+    let mut doc = project();
+    let mut prototype = doc.clip(CLIP).unwrap().clone();
+    let mut next_id = 2;
+    for level in 1..depth {
+        let shot = &mut doc.composites[level - 1];
+        let mut next = shot.clone();
+        next.id = CompositeId(shot.id.0 + 1);
+        prototype.content = ClipContent::Model(ModelClip::Screen {
+            asset: MODEL,
+            screen: Box::new(ModelScreen {
+                shot: next.id,
+                ..screen()
+            }),
+        });
+        for index in 0..width {
+            prototype.id = ClipId(next_id);
+            if index == 0 || simultaneous {
+                shot.tracks.push(Track {
+                    id: TrackId(next_id),
+                    kind: TrackKind::Video,
+                    name: None,
+                    sync_lock: true,
+                    clips: vec![],
+                });
+            }
+            prototype.timeline_start = if simultaneous {
+                TimeCode::ZERO
+            } else {
+                shot.duration
+            };
+            shot.duration = TimeCode(prototype.timeline_start.0 + 40);
+            shot.tracks
+                .last_mut()
+                .unwrap()
+                .clips
+                .push(prototype.clone());
+            next_id += 1;
+        }
+        doc.composites.push(next);
+    }
+    doc
+}
+
+#[test]
+fn screen_depth_and_repeated_clips_are_bounded_even_in_unused_shots() {
+    let mut deepest = nested_models(COMPOSITE_DEPTH_MAX, 1, true);
+    set(CLIP, SHOT).apply(&mut deepest).unwrap();
+    assert_eq!(deepest.reachable_tracks().len(), COMPOSITE_DEPTH_MAX);
+    assert_eq!(
+        nested_models(COMPOSITE_DEPTH_MAX + 1, 1, true).validate(),
+        Err(OpError::CompositeTooDeep {
+            limit: COMPOSITE_DEPTH_MAX
+        })
+    );
+    let mut many = nested_models(6, 9, false);
+    apply_batch(&mut many, &[set(CLIP, SHOT), place(1, 40)]).unwrap();
+    let second = many.tracks[0].clips[1].id;
+    assert_eq!(
+        set(second, SHOT).apply(&mut many),
+        Err(OpError::CompositeTooManyClips {
+            limit: COMPOSITE_CLIPS_MAX
+        })
+    );
+}
+
+#[test]
+fn nested_screen_layers_charge_the_model_and_every_matte_reuse() {
+    let mut doc = nested_models(8, 2, true);
+    let leaf = doc.composites.last_mut().unwrap();
+    for id in 100..104 {
+        let clip = Clip::showing(
+            ClipId(id),
+            ClipContent::Solid(kinewright_core::SolidColor::default()),
+            TimeCode::ZERO..TimeCode(40),
+            TimeCode::ZERO,
+        );
+        leaf.tracks.push(Track {
+            id: TrackId(id),
+            kind: TrackKind::Video,
+            name: None,
+            sync_lock: true,
+            clips: vec![clip],
+        });
+    }
+    leaf.duration = TimeCode(40);
+    // Each pair of models adds two layers to twice the inner cost.
+    // Four at the leaf grow to 766. Sampling a model again adds 383.
+    doc.validate().unwrap();
+    let outer = &mut doc.composites[0].tracks;
+    outer[0].clips[0].track_matte = Some(TrackMatte {
+        track: outer[1].id,
+        channel: kinewright_core::MatteChannel::default(),
+        invert: false,
+    });
+    assert_eq!(
+        doc.validate(),
+        Err(OpError::CompositeTooManyLayers {
+            limit: COMPOSITE_LAYERS_MAX
+        })
+    );
+}
+
+fn footage(id: u64, kind: MediaKind) -> MediaAsset {
+    MediaAsset {
+        id: AssetId(id),
+        path: format!("asset-{id}.mp4").into(),
+        name: format!("Asset {id}"),
+        remote_locator: None,
+        duration: TimeCode(100),
+        fps: Rational::new(60, 1).unwrap(),
+        kind,
+        resolution: Some((1920, 1080)),
+        source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
+        color_description: ColorDescription::unknown(),
+        hdr_source_metadata: vec![],
+        assumed_from: None,
+    }
+}
+
+fn playing_screen() -> Document {
+    let mut doc = project();
+    doc.fps = Rational::new(30, 1).unwrap();
+    doc.composites[0].fps = Rational::new(60, 1).unwrap();
+    doc.media_pool = vec![
+        footage(1, MediaKind::AudioVideo),
+        footage(2, MediaKind::AudioVideo),
+        footage(3, MediaKind::Audio),
+    ];
+    let mut audio = track(3);
+    if let Operation::AddTrack { track } = &mut audio {
+        track.kind = TrackKind::Audio;
+    }
+    let insert = |track, asset, at, end| {
+        Operation::AddClip {
+            track: TrackId(track),
+            asset: AssetId(asset),
+            at: TimeCode(at),
+            source: TimeCode::ZERO..TimeCode(end),
+        }
+        .inside(SHOT)
+    };
+    apply_batch(
+        &mut doc,
+        &[
+            track(2).inside(SHOT),
+            audio.inside(SHOT),
+            insert(2, 1, 5, 1),
+            insert(2, 2, 6, 1),
+            insert(3, 3, 0, 8),
+            Operation::TrimClip {
+                clip: CLIP,
+                new_source: TimeCode(2)..TimeCode(10),
+            },
+            Operation::MoveClip {
+                clip: CLIP,
+                to_track: TrackId(1),
+                to: TimeCode::ZERO,
+            },
+            set(CLIP, SHOT),
+        ],
+    )
+    .unwrap();
+    doc
+}
+
+#[test]
+fn screen_samples_the_trimmed_model_clock_and_ignores_shot_sound() {
+    let mut doc = playing_screen();
+    let clip = doc.clip(CLIP).unwrap();
+    assert!(!clip.content.can_carry_audio());
+    for heard in [true, false] {
+        assert!(!doc.clip_has_sound(clip, TrackKind::Video, heard));
+        assert!(!doc.clip_has_sound(clip, TrackKind::Audio, heard));
+    }
+    assert_eq!(doc.clip_duration(clip).unwrap(), TimeCode(8));
+    assert_eq!(
+        doc.timeline_referenced_media_assets()
+            .iter()
+            .map(|a| a.id)
+            .collect::<Vec<_>>(),
+        [AssetId(1), AssetId(2)]
+    );
+    let job = DeliveryProfile::SourceMaster.export_settings(
+        &doc,
+        DeliveryEncodeDepth::Eight,
+        ExportCancellation::default(),
+    );
+    let visible = |doc: &Document, start, end| {
+        job.delivery_visual_assets(doc, TimeCode(start)..TimeCode(end))
+            .unwrap()
+    };
+    assert_eq!(visible(&doc, 0, 8), [AssetId(2)].into());
+    assert!(visible(&doc, 0, 1).is_empty());
+    assert_eq!(visible(&doc, 1, 2), [AssetId(2)].into());
+    assert!(visible(&doc, 2, 8).is_empty());
+    Operation::SplitClip {
+        clip: CLIP,
+        at: TimeCode(1),
+    }
+    .apply(&mut doc)
+    .unwrap();
+    assert_eq!(visible(&doc, 1, 2), [AssetId(2)].into());
+    let right = doc.tracks[0].clips[1].id;
+    Operation::SetClipEnabled {
+        clip: right,
+        enabled: false,
+    }
+    .apply(&mut doc)
+    .unwrap();
+    assert!(visible(&doc, 0, 8).is_empty());
+    clear().apply(&mut doc).unwrap();
+    assert_eq!(
+        Operation::RemoveComposite { composite: SHOT }.apply(&mut doc),
+        Err(OpError::CompositeInUse(SHOT))
+    );
+    assert!(matches!(
+        set(ClipId(2), SHOT).inside(SHOT).apply(&mut doc),
+        Err(OpError::InvalidModel { .. })
+    ));
+}
+
+#[test]
+fn shared_shot_keeps_ordinary_sound_layout_and_nested_clipboard_dependencies() {
+    let mut doc = playing_screen();
+    let copy = CopiedClips::copy(&doc, &[CLIP].into()).unwrap();
+    let before = doc.clone();
+    doc.media_pool[1].path = "changed.mp4".into();
+    assert!(!copy.same_after(&before, &doc, None));
+    let mut doc = before;
+    apply_batch(&mut doc, &[track(4), show(SHOT, 4)]).unwrap();
+    let ordinary = &doc.tracks[1].clips[0];
+    assert!(doc.clip_has_sound(ordinary, TrackKind::Video, true));
+    assert_eq!(doc.timeline_referenced_media_assets().len(), 3);
+    let vertical = DeliveryVariant::centered(DeliveryAspect::Vertical);
+    let shared = document_for_delivery_variant(&doc, vertical).unwrap();
+    clear().apply(&mut doc).unwrap();
+    let ordinary = document_for_delivery_variant(&doc, vertical).unwrap();
+    assert_eq!(shared.composites, ordinary.composites);
+    assert_eq!(shared.composites[0].resolution, shared.resolution);
+}

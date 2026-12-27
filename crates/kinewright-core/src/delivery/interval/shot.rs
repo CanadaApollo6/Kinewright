@@ -1,7 +1,10 @@
 //! Only project the parts of a shot that the enclosing timeline can show.
 
 use super::{Span, check_cancelled, invalid, overflow};
-use crate::{Clip, ClipTimeMap, ExportSettings, MediaError, Rational, TimeCode};
+use crate::{
+    Clip, ClipTimeMap, ExportSettings, FrameRounding, MediaError, Rational, TimeCode,
+    map_frames_with_rounding,
+};
 
 pub(super) struct Clock<'a> {
     pub clip: &'a Clip,
@@ -31,6 +34,19 @@ impl Clock<'_> {
         let local = parent
             .checked_sub(self.clip.timeline_start)
             .ok_or_else(overflow)?;
+        // A model trim counts frames of the enclosing timeline, not shot frames.
+        if let ClipTimeMap::Constant(rate) = self.map
+            && self.clip.content.model_screen().is_some()
+        {
+            let frame = self
+                .clip
+                .source_range
+                .start
+                .checked_add(local)
+                .ok_or_else(overflow)?;
+            return map_frames_with_rounding(frame, self.fps, rate, FrameRounding::Floor)
+                .map_err(invalid);
+        }
         self.map
             .moment(&self.clip.source_range, local, self.fps)
             .map(|moment| moment.frame)
@@ -89,7 +105,10 @@ impl Clock<'_> {
     }
 
     pub(super) fn shows(&self, segments: &[Segment], wanted: &Span) -> Result<bool, MediaError> {
-        if let ClipTimeMap::Constant(_) = self.map {
+        // A screen uses the same monotone boundary search as a retimed shot.
+        if let ClipTimeMap::Constant(_) = self.map
+            && self.clip.content.model_screen().is_none()
+        {
             #[cfg(test)]
             super::tests::clock_probe(self.settings);
             for local in self

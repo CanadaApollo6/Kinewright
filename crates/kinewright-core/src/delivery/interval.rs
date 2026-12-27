@@ -192,7 +192,7 @@ fn collect(
     for (clip, runs) in visibility::visits(timeline, range, settings, sampled)? {
         check_cancelled(settings)?;
         selection.visit(timeline, clip, &runs, settings, sampled)?;
-        if let ClipContent::Composite(id) = clip.content {
+        if let Some(id) = clip.content.pictured_shot() {
             let shot = timeline
                 .project
                 .composite_timeline(id)

@@ -252,6 +252,7 @@ pub(super) fn reservation(
     let growth = match operation {
         O::SetMotionTrack { .. }
         | O::UpdateModelAsset { .. }
+        | O::SetModelScreen { .. }
         | O::SetColorContext { .. }
         | O::SetEffectParam { .. }
         | O::SetEffectKeyframes { .. }

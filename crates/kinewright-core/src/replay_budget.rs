@@ -1,5 +1,5 @@
 //! Payload, document and per-operation workspace reservations for native replay.
-use crate::undo::Error as BudgetError;
+use crate::undo::{Allocation, Error as BudgetError, Heap};
 use crate::{Clip, ClipContent};
 use serde::Serialize;
 use std::mem::size_of;
@@ -128,13 +128,13 @@ fn content_payload(content: &ClipContent) -> Result<u64, BudgetError> {
                 })?,
             ])?
         }
+        ClipContent::Model(model) => model.measured(Allocation::ReplaySafe)?,
         ClipContent::Media
         | ClipContent::Freeze(_)
         | ClipContent::Adjustment
         | ClipContent::Solid(_)
         | ClipContent::Composite(_)
         | ClipContent::Shape(_)
-        | ClipContent::Model(_)
         | ClipContent::Particles(_) => 0,
     })
 }
@@ -508,6 +508,7 @@ pub(crate) fn operation_workspace_bytes(
         | Operation::UpdateModelAsset { .. }
         | Operation::RemoveModelAsset { .. }
         | Operation::AddModelClip { .. }
+        | Operation::SetModelScreen { .. }
         | Operation::AddParticleClip { .. }
         | Operation::SetShapeKind { .. }
         | Operation::SetClipParent { .. } => Ok(0),
