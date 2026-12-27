@@ -96,6 +96,7 @@ fn model_pose_and_keys_keep_the_original_clock_in_a_split_shot() {
         byte_len: 256,
         title: "Test".into(),
         source_path: "/example.glb".into(),
+        cameras: None,
         parts: None,
         triangles: 1,
         animation: Some("Roll".into()),
@@ -370,7 +371,7 @@ fn a_cold_model_receives_export_cancellation_after_context_binding() {
 }
 
 #[test]
-fn legacy_model_parts_come_from_the_saved_copy_under_the_live_grant() {
+fn legacy_model_parts_and_cameras_come_from_the_saved_copy_under_the_live_grant() {
     use kinewright_core::{Analysis, MediaSourceOrigin};
     let Some(gpu) = fixture_gpu_or_skip() else {
         return;
@@ -386,11 +387,12 @@ fn legacy_model_parts_come_from_the_saved_copy_under_the_live_grant() {
     );
     let path = temp.path("saved.kinewright");
     let source = temp.path("display.glb");
-    fs::write(&source, crate::model_screen_fixture()).unwrap();
+    fs::write(&source, crate::model_camera_fixture()).unwrap();
     let mut asset = session
         .import_model(&path, &source, ModelAssetId(1))
         .unwrap();
     asset.parts = None;
+    asset.cameras = None;
     fs::write(&source, crate::model_fixture()).unwrap();
     let parts = session.model_parts(&path, &asset).unwrap();
     assert_eq!(parts.len(), 1);
@@ -400,7 +402,16 @@ fn legacy_model_parts_come_from_the_saved_copy_under_the_live_grant() {
             .model_parts(&temp.path("other.kinewright"), &asset)
             .is_err()
     );
+    let cameras = session.model_cameras(&path, &asset).unwrap();
+    assert_eq!(cameras.len(), 1);
+    assert!(cameras[0].starts_with("Dolly#"));
+    assert!(
+        session
+            .model_cameras(&temp.path("other.kinewright"), &asset)
+            .is_err()
+    );
     origin.revoke_legacy_media();
+    assert!(session.model_cameras(&path, &asset).is_err());
     assert!(session.model_parts(&path, &asset).is_err());
 }
 

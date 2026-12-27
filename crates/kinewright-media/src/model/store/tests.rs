@@ -32,6 +32,7 @@ fn selected_source_changes_only_affect_the_digest_check() {
         source_path: source.to_str().unwrap().into(),
         byte_len: 3,
         sha256: sha256_bytes(b"old"),
+        cameras: None,
         parts: None,
         triangles: 1,
         animation: None,
@@ -203,4 +204,31 @@ fn the_stored_glb_defines_the_catalog_and_accepts_an_older_record() {
         validate_model_asset(&asset).unwrap();
         assert!(store.verify(&asset).is_err());
     }
+}
+
+#[test]
+fn import_identifies_the_camera_and_a_forged_catalog_cannot_describe_the_saved_copy() {
+    let dir = TempDirectory::new("model-cameras");
+    let store = ModelStore::for_project(&dir.path("saved.kinewright")).unwrap();
+    let source = dir.path("display.glb");
+    fs::write(&source, crate::model_camera_fixture()).unwrap();
+    let mut asset = store.import(&source, ModelAssetId(1)).unwrap();
+    fs::remove_file(&source).unwrap();
+    let cameras = asset.cameras.take().expect("inspected at import");
+    assert_eq!(cameras.len(), 1);
+    assert!(cameras[0].starts_with("Dolly#"));
+    assert!(asset.parts.as_ref().unwrap()[0].starts_with("Display#"));
+    store.verify(&asset).unwrap();
+    for keys in [vec![], vec![cameras[0].replace("Dolly", "Other")]] {
+        asset.cameras = Some(keys);
+        validate_model_asset(&asset).unwrap();
+        assert!(
+            matches!(store.verify(&asset), Err(MediaError::Backend(error)) if error.contains("scene metadata"))
+        );
+    }
+    asset.cameras = Some(cameras);
+    store.verify(&asset).unwrap();
+    fs::write(&source, crate::model_fixture()).unwrap();
+    let plain = store.import(&source, ModelAssetId(2)).unwrap();
+    assert_eq!(plain.cameras, Some(vec![]));
 }

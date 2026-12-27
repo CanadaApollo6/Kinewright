@@ -63,6 +63,46 @@ fn display() -> (serde_json::Value, Vec<f32>) {
     (json, points)
 }
 
+/// A display and an animated perspective camera. At 240 × 144 and 24 fps,
+/// the display is 90 pixels wide and travels left by 16 pixels per frame.
+#[must_use]
+pub fn model_camera_fixture() -> Vec<u8> {
+    camera_panel(false, 1., 8.)
+}
+
+pub(crate) fn camera_panel(inverse_motion: bool, near: f32, far: f32) -> Vec<u8> {
+    use serde_json::json;
+    let (mut json, mut points) = display();
+    json["scenes"][0]["nodes"] = json!([0, 1]);
+    json["nodes"].as_array_mut().unwrap().push(json!({
+        "name":"Dolly","camera":0,"translation":[0,0,4]
+    }));
+    json["cameras"] = json!([{
+        "name":"Dolly", "type":"perspective",
+        "perspective":{"aspectRatio":4./3., "yfov":2.*0.5_f64.atan(),"znear":near,"zfar":far}
+    }]);
+    let (target, x, z) = if inverse_motion {
+        (0, 64. / 15., 0.)
+    } else {
+        (1, -64. / 15., 4.)
+    };
+    points.extend([0., 1., x, 0., z, -x, 0., z]);
+    json["bufferViews"].as_array_mut().unwrap().extend([
+        json!({"buffer":0,"byteLength":8,"byteOffset":120}),
+        json!({"buffer":0,"byteLength":24,"byteOffset":128}),
+    ]);
+    json["accessors"].as_array_mut().unwrap().extend([
+        json!({"bufferView":2,"componentType":5126,"count":2,"type":"SCALAR","min":[0],"max":[1]}),
+        json!({"bufferView":3,"componentType":5126,"count":2,"type":"VEC3"}),
+    ]);
+    json["animations"] = json!([{
+        "name":"Move",
+        "samplers":[{"input":2,"output":3,"interpolation":"LINEAR"}],
+        "channels":[{"sampler":0,"target":{"node":target,"path":"translation"}}]
+    }]);
+    glb(json, points)
+}
+
 /// Two instances of one panel. Its left quarter is cut out and its UV1
 /// occupies only the lower right of a larger atlas.
 #[cfg(test)]
