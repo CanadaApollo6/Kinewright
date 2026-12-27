@@ -400,3 +400,52 @@ fn two_open_shutters_request_the_reversed_screen_video_once_per_frame() {
     assert_ne!(pictures[1], pictures[2], "the clock moves across the cut");
     assert_eq!(pictures[2], pictures[5]);
 }
+
+#[test]
+fn a_reversed_dolly_keeps_the_cutout_and_uses_the_shots_exposure_clock() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let temp = TempDirectory::new("reversed-dolly");
+    let mut renderer = FrameRenderer::legacy_fixture(gpu);
+    let mut doc = file_camera(&temp, &mut renderer, crate::model::fixture::camera_cutout());
+    doc.tracks[0].clips[0].effects.push(opacity(71, 0));
+    doc.tracks[1].clips[0]
+        .effects
+        .push(effect(72, "model_shutter", &[("shutter_degrees", 360)]));
+    // At centre x=97.5 is the cutout boundary. The shutter moves the
+    // edge, but the pick still tests the middle pose.
+    check_pick(&mut renderer, &doc, 15, (96, 72), false);
+    check_pick(&mut renderer, &doc, 15, (99, 72), true);
+    let mut reverse = reversed_counting_screen(&mut doc);
+    let shot = crate::mo3_fixtures::shot_clip(&mut reverse, 1).id;
+    for at in [27, 28, 29, 28] {
+        let source = 40 - at;
+        let right = 165 + (12 - source) * 16;
+        // The full program includes an opaque black background. Keep
+        // the group's alpha to test both coverage and premultiplication.
+        let picture = renderer
+            .render_isolated(&reverse, shot, TimeCode(at))
+            .unwrap()
+            .unwrap()
+            .image;
+        let pixels = picture.pixels.as_chunks::<4>().0;
+        let sample = |x: i64| pixels[72 * 240 + usize::try_from(x).unwrap()];
+        assert!(sample(right - 50)[0] > 0.75);
+        // The cutout and right edge both fall between the middle samples.
+        for (x, weight) in [
+            (right - 80, 0.),
+            (right - 68, 0.5),
+            (right - 50, 1.),
+            (right, 0.5),
+            (right + 8, 0.),
+        ] {
+            let pixel = sample(x);
+            assert!(
+                (pixel[3] - weight).abs() < 0.002,
+                "frame {at} x={x} {pixel:?}"
+            );
+            assert!((pixel[0] - weight * sample(right - 50)[0]).abs() < 0.003);
+        }
+    }
+}

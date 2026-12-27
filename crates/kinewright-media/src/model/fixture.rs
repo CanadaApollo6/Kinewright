@@ -108,6 +108,29 @@ fn camera_data(inverse_motion: bool, near: f32, far: f32) -> (serde_json::Value,
     (json, points)
 }
 
+/// A moving camera over the display, with a quarter of its surface cut out.
+#[cfg(test)]
+pub(crate) fn camera_cutout() -> Vec<u8> {
+    use serde_json::json;
+    let (mut json, mut points) = camera_data(false, 1., 8.);
+    json["meshes"][0]["primitives"][0] =
+        json!({"material":0,"attributes":{"POSITION":0,"TEXCOORD_0":1,"COLOR_0":4}});
+    json["materials"] = json!([{"alphaMode":"MASK","alphaCutoff":0.25}]);
+    json["bufferViews"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"buffer":0,"byteOffset":152,"byteLength":96}));
+    json["accessors"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"bufferView":4,"componentType":5126,"count":6,"type":"VEC4"}));
+    for i in 0..6 {
+        let alpha = f32::midpoint(points[3 * i], 1.);
+        points.extend([1., 1., 1., alpha]);
+    }
+    glb(json, points)
+}
+
 /// At local frame 12 a STEP jumps to the centred camera, or the screen
 /// shrinks to zero and stays there. Both use the same static bind bounds.
 #[cfg(test)]
