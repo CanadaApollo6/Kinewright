@@ -57,11 +57,12 @@ It never mutates the timeline by itself.
 - `filler_padding_source_frames` removes a small boundary around a recognized
   filler so the audible onset or tail is not stranded.
 
-Both values are included in the returned evidence. The model still chooses the
-story and takes; Kinewright owns the frame arithmetic. Cleanup cuts separated by
-no more than the requested retained pause are coalesced. This prevents tiny
-silent islands between overlapping filler and detector cuts while preserving
-the requested pause around the complete cleanup region.
+The plan reports both settings and the source ranges it keeps for each
+selection. Filler padding stops at any word the editor wants to keep.
+The planner joins nearby cuts across an unspoken gap up to the requested
+retained pause. For example, in "he um waits uh then", the two cuts must
+leave "waits" intact even if that word takes fewer frames than the pause
+setting. With filler removal off, the planner also protects "um" and "uh".
 
 `get_transcripts` inspects up to 32 ordered assets, with one shared timing-line
 budget of 24 KiB per page. A single oversized timing line can use its own page.
