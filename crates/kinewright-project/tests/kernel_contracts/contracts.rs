@@ -83,6 +83,7 @@ fn empty_timeline(fps: Rational) -> Document {
         audio_mix: kinewright_core::AudioMix::default(),
         color_context: ColorContext::default(),
         lut_assets: Vec::new(),
+        model_assets: Vec::new(),
         tracks: vec![Track {
             id: TrackId(1),
             kind: TrackKind::Video,
@@ -4437,6 +4438,7 @@ fn unsorted_input_document_is_rejected() {
         markers: Vec::new(),
         color_context: ColorContext::default(),
         lut_assets: Vec::new(),
+        model_assets: Vec::new(),
         fps,
         resolution: (1_920, 1_080),
         duration: TimeCode(30),

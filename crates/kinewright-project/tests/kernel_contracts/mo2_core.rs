@@ -54,6 +54,7 @@ fn empty() -> Document {
         audio_mix: AudioMix::default(),
         color_context: ColorContext::default(),
         lut_assets: Vec::new(),
+        model_assets: Vec::new(),
         tracks: vec![
             track(1, TrackKind::Video),
             track(2, TrackKind::Video),

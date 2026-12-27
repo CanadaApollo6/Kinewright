@@ -349,6 +349,7 @@ fn document_with_one_clip() -> Document {
         audio_mix: AudioMix::default(),
         color_context: ColorContext::default(),
         lut_assets: Vec::new(),
+        model_assets: Vec::new(),
         tracks: vec![Track {
             id: TrackId(1),
             kind: TrackKind::Video,
@@ -479,7 +480,9 @@ fn audio_descriptor_tables_match_the_contract_exactly() {
     assert!(!is_audio_effect("audio_parametric"));
     assert!(!is_audio_effect("brightness"));
 
-    assert_eq!(kinewright_core::EFFECT_DESCRIPTORS.len(), 32);
+    assert_eq!(kinewright_core::EFFECT_DESCRIPTORS.len(), 33);
+    assert!(effect_descriptor(kinewright_core::MODEL_EFFECT).is_some());
+    assert!(!is_audio_effect(kinewright_core::MODEL_EFFECT));
     let after_limiter: Vec<&str> = kinewright_core::EFFECT_DESCRIPTORS
         .iter()
         .map(|descriptor| descriptor.name)
