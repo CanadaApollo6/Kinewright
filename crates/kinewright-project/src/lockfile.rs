@@ -872,7 +872,7 @@ pub fn acquire_gui_project_lock(project_path: &Path) -> Result<AcquiredLock, Loc
 /// with the same stem shares the lock name but owns its own recovery notice.
 ///
 /// # Errors
-/// Refuses missing projects and recovery notices naming a different project,
+/// Refuses invalid projects and recovery notices naming a different project,
 /// as well as the ordinary headless writer refusals.
 pub fn acquire_decisions_lock(
     project_path: &Path,
@@ -910,11 +910,6 @@ fn acquire_with_recovery_policy(
     let identity = crate::project::canonical_project_identity(project_path)
         .map_err(|error| LockfileError::Identity(error.to_string()))?;
     let decisions = matches!(purpose, ClaimFor::Decisions(_));
-    if decisions && !fs::symlink_metadata(&identity).is_ok_and(|meta| meta.is_file()) {
-        return Err(LockfileError::Identity(
-            "Choose an existing project file.".into(),
-        ));
-    }
     let (lock_path, discovery_path, mut claim) = build_claim(&identity, mode, endpoint, None)?;
     let parent = crate::legacy_io::PinnedDirectory::open(
         identity
@@ -922,6 +917,20 @@ fn acquire_with_recovery_policy(
             .ok_or_else(|| LockfileError::Identity("missing project parent".into()))?,
     )
     .map_err(|e| LockfileError::Io(e.to_string()))?;
+    if decisions {
+        // Validate before creating the permanent lock or reclaiming an unreadable
+        // notice. The terminal reads the project again under the acquired claim.
+        let filename = identity
+            .file_name()
+            .ok_or_else(|| LockfileError::Identity("missing project filename".into()))?;
+        let path = parent.io_path().join(filename);
+        if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+            return Err(LockfileError::Identity(
+                "Choose an existing project file.".into(),
+            ));
+        }
+        crate::decisions::read_candidate(&path, &identity).map_err(LockfileError::Identity)?;
+    }
     let lock_io = parent
         .io_path()
         .join(lock_path.file_name().expect("lock filename"));

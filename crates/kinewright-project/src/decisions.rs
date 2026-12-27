@@ -20,6 +20,7 @@ mod log;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use admission::read_candidate;
 pub use admission::read_local_project;
 pub use command::{Request, parse};
 pub use local::Local;

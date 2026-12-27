@@ -293,7 +293,16 @@ fn asking_for_help_or_naming_a_missing_project_does_not_create_a_lock() {
     assert!(top.status.success());
     let help = String::from_utf8(top.stdout).unwrap();
     assert!(help.contains("decisions") && help.contains("mcp-stdio"));
-    for arg in ["missing.kinewright", "tmp", "list", "--help", "-h"] {
+    fs::write(fixture.dir.path("notes.txt"), b"notes").unwrap();
+    fs::write(fixture.dir.path("broken.kinewright"), b"broken").unwrap();
+    for arg in [
+        "missing.kinewright",
+        "tmp",
+        "notes.txt",
+        "broken.kinewright",
+        "--help",
+        "-h",
+    ] {
         let output = fixture
             .command(BIN)
             .current_dir(fixture.dir.root())
@@ -361,4 +370,22 @@ fn a_different_file_with_the_same_stem_cannot_consume_a_reclaim_notice() {
         std::process::id()
     );
     fixture.released();
+}
+
+#[test]
+fn opening_incidents_as_decisions_preserves_an_unreadable_discovery() {
+    let fixture = Fixture::new();
+    let discovery = discovery_path_for_project(Some(&fixture.project)).unwrap();
+    fs::write(&discovery, b"interrupted claim").unwrap();
+    let incidents = fixture.project.with_extension("kinewright-incidents");
+    fs::write(&incidents, b"incidents").unwrap();
+    let output = fixture
+        .command(BIN)
+        .arg("decisions")
+        .arg(&incidents)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert_eq!(fs::read(&discovery).unwrap(), b"interrupted claim");
+    assert!(!fixture.log.exists());
 }

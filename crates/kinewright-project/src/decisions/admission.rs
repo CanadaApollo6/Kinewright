@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use crate::{LockfileHandle, bundle::BundleWriteAdmission, storage_budget::StorageLimits};
 
 /// Reads the saved local project for a standalone decisions command.
@@ -8,17 +10,27 @@ use crate::{LockfileHandle, bundle::BundleWriteAdmission, storage_budget::Storag
 /// or a file beyond the terminal reader's size limit.
 pub fn read_local_project(owner: &LockfileHandle) -> Result<BundleWriteAdmission, String> {
     owner.verify().map_err(|e| e.to_string())?;
-    let file = crate::recovery::open_regular(&owner.io_path(), false)
+    let admission = read_candidate(&owner.io_path(), owner.resolved_identity())?;
+    owner.verify().map_err(|e| e.to_string())?;
+    Ok(admission)
+}
+
+pub(crate) fn read_candidate(path: &Path, identity: &Path) -> Result<BundleWriteAdmission, String> {
+    let file = crate::recovery::open_regular(path, false)
         .map_err(|e| e.to_string())?
         .ok_or("Choose a regular project file.")?;
     let limit = StorageLimits::default().control_bytes;
-    if file.metadata().map_err(|e| e.to_string())?.len() > limit {
+    let metadata = file.metadata().map_err(|e| e.to_string())?;
+    if std::os::unix::fs::MetadataExt::nlink(&metadata) != 1 {
+        return Err("Choose a project file without hard links.".into());
+    }
+    if metadata.len() > limit {
         return Err("This project is too large for the decisions command.".into());
     }
     let bytes = crate::bundle_recovery::bounded_bytes(file, limit).map_err(|e| e.to_string())?;
-    let admission = BundleWriteAdmission::from_bytes(Some(owner.resolved_identity().into()), bytes)
+    let admission = BundleWriteAdmission::from_bytes(Some(identity.into()), bytes)
         .map_err(|e| e.to_string())?;
-    check(owner, &admission)?;
+    check_local(identity, &admission)?;
     Ok(admission)
 }
 
@@ -33,11 +45,15 @@ pub(super) fn check(
     {
         return Err("Decisions require the saved project.".into());
     }
+    check_local(owner.resolved_identity(), admission)
+}
+
+fn check_local(identity: &Path, admission: &BundleWriteAdmission) -> Result<(), String> {
     admission.require_supported().map_err(|e| e.to_string())?;
     if admission.is_studio() {
         return Err("Decisions are unavailable in Studio.".into());
     }
-    crate::bundle::refuse_activation_journal(owner.resolved_identity()).map_err(|e| e.to_string())
+    crate::bundle::refuse_activation_journal(identity).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
