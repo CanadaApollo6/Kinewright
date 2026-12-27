@@ -1260,6 +1260,17 @@ mod tests {
                 Some("clip_removal"),
             ),
             (
+                Operation::AddModelClip {
+                    track: TrackId(1),
+                    timeline_start: TimeCode(0),
+                    duration: TimeCode(1),
+                    model_asset: kinewright_core::ModelAssetId(1),
+                    effects: vec![],
+                },
+                Some("timeline_edit"),
+                Some("clip_removal"),
+            ),
+            (
                 Operation::AddParticleClip {
                     track: TrackId(1),
                     timeline_start: TimeCode(0),

@@ -14077,6 +14077,8 @@ mod script_takes;
 
 #[path = "mcp_server/particles.rs"]
 mod particles;
+#[path = "mcp_server/models.rs"]
+mod models;
 #[path = "mcp_server/shapes.rs"]
 mod shapes;
 #[path = "mcp_server/speed_ramps.rs"]

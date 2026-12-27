@@ -2407,6 +2407,57 @@ mod tests {
     }
 
     #[test]
+    fn model_placement_needs_the_model_and_motion_grants_even_in_a_shot() {
+        let (mut document, mut motion) = shot_fixture(Role::Motion);
+        let asset = kinewright_core::ModelAsset {
+            id: kinewright_core::ModelAssetId(1),
+            title: "Triangle".into(),
+            sha256: "a".repeat(64),
+            source_path: "Triangle.glb".into(),
+            byte_len: 24,
+            triangles: 1,
+            animation: None,
+            ignored_extensions: vec![],
+        };
+        let add = Operation::AddModelClip {
+            model_asset: asset.id,
+            track: shot_track(&document, TrackKind::Video),
+            timeline_start: TimeCode(1_000),
+            duration: TimeCode(30),
+            effects: vec![],
+        };
+        document.model_assets.push(asset.clone());
+        motion.scope.objects.insert("model:1".into());
+        let tune = Operation::SetEffectParam {
+            clip: document.next_clip_id().unwrap(),
+            effect: EffectId(1),
+            name: "lens_mm".into(),
+            value: ParamValue::Integer(80),
+        };
+        let edits = [add.inside(SHOT), tune.inside(SHOT)];
+        motion.validate_batch(&document, &edits).unwrap();
+        for role in [Role::Audio, Role::Colour, Role::Editor, Role::Reviewer] {
+            let mut other = motion.clone();
+            other.role = role;
+            assert!(other.validate_batch(&document, &edits).is_err());
+        }
+        let mut director = motion.clone();
+        director.role = Role::Director;
+        director.validate_batch(&document, &edits).unwrap();
+        for edit in [
+            Operation::AddModelAsset { asset: asset.clone() },
+            Operation::RemoveModelAsset { model_asset: asset.id },
+            Operation::UpdateModelAsset { asset },
+        ] {
+            assert!(director.validate_batch(&document, &[edit]).is_err());
+        }
+        director.scope.objects.remove("model:1");
+        assert!(director.validate_batch(&document, &edits).is_err());
+        motion.scope.operations.remove("add_model_clip");
+        assert!(motion.validate_batch(&document, &edits).is_err());
+    }
+
+    #[test]
     fn particles_inside_a_shot_need_motion_and_the_inner_grant() {
         let (document, mut motion) = shot_fixture(Role::Motion);
         let add = Operation::AddParticleClip {
