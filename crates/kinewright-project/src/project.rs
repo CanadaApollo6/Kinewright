@@ -468,7 +468,7 @@ fn write_file_atomic_with_rename(
     rename: Option<&RefuseRename>,
 ) -> std::io::Result<()> {
     let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    write_file_at(&target, path, contents, rename)
+    write_file_at(&target, &target, contents, rename)
 }
 
 /// Replace a file's bytes where it stands and sync them. Unlike
@@ -476,7 +476,22 @@ fn write_file_atomic_with_rename(
 /// be the person's project, not a temp.
 fn overwrite_synced(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
-    let mut file = fs::File::create(path)?;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    // Rename failed. Check the actual destination before truncating anything.
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(std::io::Error::other(
+            "Choose a regular file with a single link.",
+        ));
+    }
+    file.set_len(0)?;
     file.write_all(contents)?;
     file.sync_all()
 }
@@ -502,6 +517,12 @@ pub(crate) fn write_file_at(
     rename: Option<&RefuseRename>,
 ) -> std::io::Result<()> {
     write_file_checked(target, fallback, contents, rename, || Ok(()))
+}
+
+fn rename_project_file(temp: &Path, target: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    crate::io_observer::check_failure("project_rename", target)?;
+    fs::rename(temp, target)
 }
 
 fn write_file_checked(
@@ -533,7 +554,7 @@ fn write_file_checked(
     }
     let renamed = match rename {
         Some(hook) => hook(&temp, target),
-        None => fs::rename(&temp, target),
+        None => rename_project_file(&temp, target),
     };
     if let Err(error) = renamed {
         if !is_permission_or_sharing(&error) {
@@ -621,7 +642,8 @@ pub fn write_local_project(
     decisions: &mut crate::decisions::Local,
 ) -> Result<ProjectSaveReport, ProjectSaveError> {
     let selected = decisions.source(source);
-    let same_project = matches!(&selected, Ok(Some((_, old))) if old.resolved_identity() == writer.resolved_identity());
+    let same_project =
+        source.is_some_and(|old| old.resolved_identity() == writer.resolved_identity());
     let mut report = write_pinned(json, document, writer, previous_store, cores, !same_project)?;
     let next = selected.and_then(|previous| match previous {
         Some((log, old)) => log.after_save(old, writer, json.as_bytes()),
@@ -874,6 +896,30 @@ mod tests {
     use kinewright_media::test_support::TempDirectory;
 
     use super::*;
+
+    #[test]
+    fn a_refused_local_rename_never_overwrites_a_linked_project() {
+        let dir = TempDirectory::new("decisions-links");
+        let foreign = dir.path("outside.kinewright");
+        for (leaf, hard) in [("link.kinewright", false), ("other.kinewright", true)] {
+            let target = dir.path(leaf);
+            fs::write(&foreign, b"other project").unwrap();
+            fs::write(&target, b"old").unwrap();
+            let original = foreign.clone();
+            let refused = move |_: &Path, path: &Path| {
+                fs::remove_file(path)?;
+                if hard {
+                    fs::hard_link(&original, path)?;
+                } else {
+                    std::os::unix::fs::symlink(&original, path)?;
+                }
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            };
+            let result = write_local_file(&target, b"edited", Some(&refused), true);
+            assert_eq!(fs::read(&foreign).unwrap(), b"other project", "{leaf}");
+            assert!(result.is_err());
+        }
+    }
 
     #[test]
     fn save_as_cannot_reuse_an_occupied_identity_after_a_refused_rename() {

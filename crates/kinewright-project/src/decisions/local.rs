@@ -9,10 +9,11 @@ pub struct Local {
 }
 
 impl Local {
-    pub(crate) fn new(can_load: bool) -> Self {
+    pub(crate) fn new(can_load: bool, suspended: bool) -> Self {
         Self {
             can_load,
-            current: None,
+            current: suspended
+                .then(|| Err("Sidecar writes are suspended for this project.".into())),
         }
     }
 
