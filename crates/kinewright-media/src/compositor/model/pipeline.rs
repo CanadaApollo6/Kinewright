@@ -1,6 +1,6 @@
-use std::num::NonZeroU64;
+use std::{num::NonZeroU64, sync::OnceLock};
 
-use glam::{DMat3, DVec3, Mat3, Mat4, Vec3};
+use glam::{DMat3, DVec3, DVec4, Mat3, Mat4, Vec3};
 use kinewright_core::ModelLook;
 
 use super::super::OUTPUT_FORMAT;
@@ -11,6 +11,7 @@ use crate::{
 
 pub(super) const SAMPLES: u32 = 4;
 pub(super) const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+pub(super) const PICK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
@@ -78,11 +79,43 @@ impl Camera {
         }
     }
 
+    pub(super) fn for_pick(look: ModelLook, size: (u32, u32), pixel: (u32, u32)) -> Self {
+        let mut camera = Self::new(look, size, GradeDomain::Sdr709);
+        let (w, h) = (f64::from(size.0), f64::from(size.1));
+        let (px, py) = (f64::from(pixel.0) + 0.5, f64::from(pixel.1) + 0.5);
+        let [sx, sy, tx, ty] = camera.projection.map(f64::from);
+        camera.projection =
+            DVec4::new(sx * w, sy * h, tx * w + w - 2.0 * px, ty * h - h + 2.0 * py)
+                .as_vec4()
+                .to_array();
+        camera
+    }
+
     pub(super) fn uniform(
         &self,
         transform: Mat4,
         mirrored: bool,
         material: &Material,
+    ) -> Option<Uniform> {
+        self.uniform_with_pick(transform, mirrored, material, 0)
+    }
+
+    pub(super) fn pick_uniform(
+        &self,
+        transform: Mat4,
+        mirrored: bool,
+        material: &Material,
+        pick_id: u32,
+    ) -> Option<Uniform> {
+        self.uniform_with_pick(transform, mirrored, material, pick_id)
+    }
+
+    fn uniform_with_pick(
+        &self,
+        transform: Mat4,
+        mirrored: bool,
+        material: &Material,
+        pick_id: u32,
     ) -> Option<Uniform> {
         let world = self.placement * transform;
         // Cofactors transform face areas even when a zero scale leaves just a plane.
@@ -124,55 +157,142 @@ impl Camera {
             flags: [
                 uv(material.occlusion_map),
                 u32::from(material.double_sided),
-                0,
+                pick_id,
                 0,
             ],
         })
     }
 }
 
-pub(super) fn create(device: &wgpu::Device) -> wgpu::RenderPipeline {
-    let uniforms = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("Model draw layout"),
-        entries: &[wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: true,
-                min_binding_size: NonZeroU64::new(STRIDE),
-            },
-            count: None,
-        }],
-    });
-    let maps = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("Model material layout"),
-        entries: &std::array::from_fn::<_, 10, _>(|i| wgpu::BindGroupLayoutEntry {
-            binding: u32::try_from(i).unwrap(),
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: if i.is_multiple_of(2) {
-                wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                }
-            } else {
-                wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)
-            },
-            count: None,
-        }),
-    });
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("Model pipeline layout"),
-        bind_group_layouts: &[Some(&uniforms), Some(&maps)],
-        immediate_size: 0,
-    });
-    let shader = device.create_shader_module(wgpu::include_wgsl!("../model.wgsl"));
+#[derive(Default)]
+pub(in crate::compositor) struct Pipelines {
+    parts: OnceLock<PipelineParts>,
+    render: OnceLock<wgpu::RenderPipeline>,
+    pick: OnceLock<wgpu::RenderPipeline>,
+}
+
+struct PipelineParts {
+    uniforms: wgpu::BindGroupLayout,
+    maps: wgpu::BindGroupLayout,
+    layout: wgpu::PipelineLayout,
+    shader: wgpu::ShaderModule,
+}
+
+impl PipelineParts {
+    fn new(device: &wgpu::Device) -> Self {
+        let uniforms = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Model draw layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: NonZeroU64::new(STRIDE),
+                },
+                count: None,
+            }],
+        });
+        let maps = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Model material layout"),
+            entries: &std::array::from_fn::<_, 10, _>(|i| wgpu::BindGroupLayoutEntry {
+                binding: u32::try_from(i).unwrap(),
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: if i.is_multiple_of(2) {
+                    wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    }
+                } else {
+                    wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)
+                },
+                count: None,
+            }),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Model pipeline layout"),
+            bind_group_layouts: &[Some(&uniforms), Some(&maps)],
+            immediate_size: 0,
+        });
+        let shader = device.create_shader_module(wgpu::include_wgsl!("../model.wgsl"));
+        Self {
+            uniforms,
+            maps,
+            layout,
+            shader,
+        }
+    }
+}
+
+impl Pipelines {
+    fn parts(&self, device: &wgpu::Device) -> &PipelineParts {
+        self.parts.get_or_init(|| PipelineParts::new(device))
+    }
+
+    pub(super) fn render(
+        &self,
+        device: &wgpu::Device,
+    ) -> (&wgpu::BindGroupLayout, &wgpu::BindGroupLayout) {
+        let parts = self.parts(device);
+        let _ = self.render.get_or_init(|| {
+            create_pipeline(
+                device,
+                parts,
+                "Kinewright model layer",
+                "fragment_main",
+                OUTPUT_FORMAT,
+                SAMPLES,
+            )
+        });
+        (&parts.uniforms, &parts.maps)
+    }
+
+    pub(super) fn render_ready(&self) -> &wgpu::RenderPipeline {
+        self.render.get().expect("staged model")
+    }
+
+    pub(super) fn pick(
+        &self,
+        device: &wgpu::Device,
+    ) -> (
+        &wgpu::RenderPipeline,
+        &wgpu::BindGroupLayout,
+        &wgpu::BindGroupLayout,
+    ) {
+        let parts = self.parts(device);
+        let pipeline = self.pick.get_or_init(|| {
+            create_pipeline(
+                device,
+                parts,
+                "Kinewright model picker",
+                "pick_fragment_main",
+                PICK_FORMAT,
+                1,
+            )
+        });
+        (pipeline, &parts.uniforms, &parts.maps)
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_pick_pipeline(&self) -> bool {
+        self.pick.get().is_some()
+    }
+}
+
+fn create_pipeline(
+    device: &wgpu::Device,
+    parts: &PipelineParts,
+    label: &str,
+    fragment_entry: &str,
+    format: wgpu::TextureFormat,
+    samples: u32,
+) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("Kinewright model layer"),
-        layout: Some(&layout),
+        label: Some(label),
+        layout: Some(&parts.layout),
         vertex: wgpu::VertexState {
-            module: &shader,
+            module: &parts.shader,
             entry_point: Some("vertex_main"),
             buffers: &[wgpu::VertexBufferLayout {
                 array_stride: size_of::<Vertex>() as u64,
@@ -185,10 +305,10 @@ pub(super) fn create(device: &wgpu::Device) -> wgpu::RenderPipeline {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
         },
         fragment: Some(wgpu::FragmentState {
-            module: &shader,
-            entry_point: Some("fragment_main"),
+            module: &parts.shader,
+            entry_point: Some(fragment_entry),
             targets: &[Some(wgpu::ColorTargetState {
-                format: OUTPUT_FORMAT,
+                format,
                 blend: None,
                 write_mask: wgpu::ColorWrites::ALL,
             })],
@@ -203,7 +323,7 @@ pub(super) fn create(device: &wgpu::Device) -> wgpu::RenderPipeline {
             bias: wgpu::DepthBiasState::default(),
         }),
         multisample: wgpu::MultisampleState {
-            count: SAMPLES,
+            count: samples,
             ..Default::default()
         },
         multiview_mask: None,

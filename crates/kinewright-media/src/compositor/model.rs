@@ -16,9 +16,13 @@ use geometry::{Geometry, Upload};
 use pipeline::{Camera, DEPTH, SAMPLES, STRIDE};
 
 mod geometry;
+mod pick;
 mod pipeline;
 #[cfg(test)]
 mod tests;
+
+pub(super) use pick::PickResources;
+pub(super) use pipeline::Pipelines;
 
 const MAX_SCENES: usize = 8;
 const MAX_GEOMETRY_BYTES: u64 = 256 * 1024 * 1024;
@@ -38,17 +42,25 @@ impl Cache {
         }
         let now = Instant::now();
         for pass in passes {
-            self.scenes
-                .retain(|(_, scene)| !scene.source.ptr_eq(&pass.geometry.source));
-            self.scenes.push_back((now, pass.geometry.clone()));
-            while self.scenes.len() > MAX_SCENES
-                || self.scenes.iter().map(|(_, g)| g.bytes()).sum::<u64>() > MAX_GEOMETRY_BYTES
-            {
-                self.scenes.pop_front();
-            }
+            self.publish_scene_at(&pass.geometry, now);
             if pass.targets.bytes() <= TEXTURE_POOL_MAX_BYTES {
                 self.targets = Some((now, pass.targets.clone()));
             }
+        }
+    }
+
+    fn publish_scene(&mut self, geometry: &Arc<Geometry>) {
+        self.publish_scene_at(geometry, Instant::now());
+    }
+
+    fn publish_scene_at(&mut self, geometry: &Arc<Geometry>, now: Instant) {
+        self.scenes
+            .retain(|(_, scene)| !scene.source.ptr_eq(&geometry.source));
+        self.scenes.push_back((now, geometry.clone()));
+        while self.scenes.len() > MAX_SCENES
+            || self.scenes.iter().map(|(_, g)| g.bytes()).sum::<u64>() > MAX_GEOMETRY_BYTES
+        {
+            self.scenes.pop_front();
         }
     }
 
@@ -147,7 +159,7 @@ impl Compositor {
             return Ok(self.dummy_accumulator.0.clone());
         }
         let device = &self.gpu.device;
-        let pipeline = self.model_pipeline.get_or_init(|| pipeline::create(device));
+        let (uniform_layout, material_layout) = self.model_pipelines.render(device);
         let (geometry, targets) = {
             let pool = self
                 .texture_pool
@@ -174,8 +186,7 @@ impl Compositor {
         let (geometry, upload) = if let Some(scene) = geometry {
             (scene, None)
         } else {
-            let (scene, upload) =
-                Geometry::stage(self, &model.scene, &pipeline.get_bind_group_layout(1))?;
+            let (scene, upload) = Geometry::stage(self, &model.scene, material_layout)?;
             (scene, Some(upload))
         };
         let targets = targets.unwrap_or_else(|| Arc::new(Targets::new(&self.gpu, size)));
@@ -190,7 +201,7 @@ impl Compositor {
             }));
         let uniforms = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Model pose"),
-            layout: &pipeline.get_bind_group_layout(0),
+            layout: uniform_layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -255,7 +266,7 @@ impl Compositor {
                 }),
                 ..Default::default()
             });
-            pass.set_pipeline(self.model_pipeline.get().expect("staged model"));
+            pass.set_pipeline(self.model_pipelines.render_ready());
             for (index, &primitive) in model.primitives.iter().enumerate() {
                 let offset = u32::try_from(index as u64 * STRIDE).expect("bounded model draws");
                 pass.set_bind_group(0, &model.uniforms, &[offset]);

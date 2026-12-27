@@ -942,3 +942,836 @@ fn derived_and_supplied_tangents_light_the_same_partial_samples() {
         check(input.pixel(&derived, x, 40), expected.map(f64::from));
     }
 }
+
+fn pixel_center_inside(corners: [DVec2; 3], pixel: (u32, u32)) -> Option<bool> {
+    let sample = DVec2::new(f64::from(pixel.0) + 0.5, f64::from(pixel.1) + 0.5);
+    let mut inside = true;
+    for i in 0..3 {
+        let edge = (corners[(i + 1) % 3] - corners[i]).normalize();
+        let distance = edge.perp_dot(sample - corners[i]);
+        if distance.abs() < 0.01 {
+            return None;
+        }
+        inside &= distance < 0.0;
+    }
+    Some(inside)
+}
+
+#[test]
+fn pick_direct_occluded_and_uv_less_hits_are_order_independent() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let compositor = Compositor::new(gpu);
+    let before = compositor.full_frame_readbacks();
+
+    // Direct hit and background miss on a single draw.
+    let single = Input::new(vec![triangle([1.0; 3])], vec![]);
+    assert_eq!(
+        compositor
+            .pick_model_draw(&single.frame, single.size, (50, 40))
+            .unwrap(),
+        Some(0)
+    );
+    assert_eq!(
+        compositor
+            .pick_model_draw(&single.frame, single.size, (0, 0))
+            .unwrap(),
+        None
+    );
+
+    // Front UV-less occluder (smaller triangle closer to camera) over a larger rear draw.
+    let mut occluder = triangle([1.0, 0.0, 0.0]);
+    for v in &mut occluder.vertices {
+        v.uv0 = [0.0; 2];
+        v.uv1 = [0.0; 2];
+    }
+    let rear = triangle([0.0, 0.0, 1.0]);
+    let mut input = Input::new(vec![occluder, rear], vec![]);
+    Arc::make_mut(&mut input.frame.draws)[0].transform =
+        Mat4::from_translation(Vec3::Z * 0.25) * Mat4::from_scale(Vec3::splat(0.45));
+
+    // Near-clipped draw behind the camera near plane must not occlude or hit.
+    let near_clipped = Draw {
+        primitive: 0,
+        transform: Mat4::from_translation(Vec3::Z * 10.0),
+        mirrored: false,
+    };
+    let mut draws = input.frame.draws.to_vec();
+    draws.push(near_clipped);
+    input.frame.draws = Arc::from(draws);
+
+    // (50, 40) hits front occluder (slot 0); (50, 24) hits only rear (slot 1); (0, 0) misses.
+    for (pixel, expected) in [((50, 40), Some(0)), ((50, 24), Some(1)), ((0, 0), None)] {
+        assert_eq!(
+            compositor
+                .pick_model_draw(&input.frame, input.size, pixel)
+                .unwrap(),
+            expected,
+            "forward order at {pixel:?}"
+        );
+    }
+
+    // Reversing draw order moves front occluder to slot 2 and rear to slot 1; depth still wins.
+    Arc::make_mut(&mut input.frame.draws).reverse();
+    for (pixel, expected) in [((50, 40), Some(2)), ((50, 24), Some(1)), ((0, 0), None)] {
+        assert_eq!(
+            compositor
+                .pick_model_draw(&input.frame, input.size, pixel)
+                .unwrap(),
+            expected,
+            "reversed order at {pixel:?}"
+        );
+    }
+    assert_eq!(compositor.full_frame_readbacks() - before, 0);
+}
+
+#[test]
+fn pick_cutout_uv_holes_reveal_rear_surface_in_either_draw_order() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let compositor = Compositor::new(gpu);
+    let before = compositor.full_frame_readbacks();
+
+    // UV1 alpha cutout map revealing rear surface through holes in either draw order.
+    let mut face = triangle([1.0; 3]);
+    face.material.color_map = Some(texture(0, 1));
+    face.material.emissive_map = Some(texture(0, 1));
+    face.material.alpha_cutoff = Some(0.5);
+    let mut map = RgbaImage::from_pixel(2, 2, Rgba([255, 0, 0, 0]));
+    map.put_pixel(0, 0, Rgba([255, 0, 0, 128]));
+    map.put_pixel(1, 1, Rgba([0, 255, 0, 255]));
+    let mut input = Input::new(vec![face, triangle([0.0, 0.0, 1.0])], vec![map]);
+    Arc::make_mut(&mut input.frame.draws)[0].transform = Mat4::from_translation(Vec3::Z * 0.25);
+
+    for (pixel, expected) in [
+        ((46, 36), Some(0)),
+        ((54, 36), Some(1)),
+        ((46, 44), Some(1)),
+        ((54, 44), Some(0)),
+        ((0, 0), None),
+    ] {
+        assert_eq!(
+            compositor
+                .pick_model_draw(&input.frame, input.size, pixel)
+                .unwrap(),
+            expected,
+            "UV1 cutout forward at {pixel:?}"
+        );
+    }
+    Arc::make_mut(&mut input.frame.draws).reverse();
+    for (pixel, expected) in [
+        ((46, 36), Some(1)),
+        ((54, 36), Some(0)),
+        ((46, 44), Some(0)),
+        ((54, 44), Some(1)),
+        ((0, 0), None),
+    ] {
+        assert_eq!(
+            compositor
+                .pick_model_draw(&input.frame, input.size, pixel)
+                .unwrap(),
+            expected,
+            "UV1 cutout reversed at {pixel:?}"
+        );
+    }
+    assert_eq!(compositor.full_frame_readbacks() - before, 0);
+}
+
+#[test]
+fn pick_cutout_wrap_filtering_vertex_alpha_and_pixel_center_edges() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let compositor = Compositor::new(gpu);
+    let before = compositor.full_frame_readbacks();
+
+    // UV0 wrap modes and linear alpha filtering against alpha_cutoff.
+    let alpha_map = RgbaImage::from_fn(2, 1, |x, _| Rgba([255, 255, 255, u8::from(x == 1) * 255]));
+    for (wrap_s, nearest, u, cutoff, expected) in [
+        (Wrap::Repeat, true, 1.25, Some(0.5), Some(1)),
+        (Wrap::Repeat, true, 1.75, Some(0.5), Some(0)),
+        (Wrap::Mirror, true, 1.25, Some(0.5), Some(0)),
+        (Wrap::Clamp, false, 0.5, Some(0.51), Some(1)),
+        (Wrap::Clamp, false, 0.5, Some(0.49), Some(0)),
+    ] {
+        let mut front = triangle([1.0; 3]);
+        for v in &mut front.vertices {
+            v.uv0 = [u, 0.5];
+        }
+        front.material.color_map = Some(Texture {
+            wrap_s,
+            wrap_t: Wrap::Clamp,
+            nearest,
+            ..texture(0, 0)
+        });
+        front.material.alpha_cutoff = cutoff;
+        let mut wrapped = Input::new(
+            vec![front, triangle([0.0, 0.0, 1.0])],
+            vec![alpha_map.clone()],
+        );
+        Arc::make_mut(&mut wrapped.frame.draws)[0].transform =
+            Mat4::from_translation(Vec3::Z * 0.25);
+        assert_eq!(
+            compositor
+                .pick_model_draw(&wrapped.frame, wrapped.size, (50, 40))
+                .unwrap(),
+            expected,
+            "UV0 wrap={wrap_s:?} nearest={nearest} u={u} cutoff={cutoff:?}"
+        );
+    }
+
+    // Vertex alpha * base_color alpha against cutoff, plus opaque mode ignoring alpha.
+    for (base_a, vertex_a, cutoff, expected) in [
+        (0.8, 0.4, Some(0.5), Some(1)),
+        (0.8, 0.8, Some(0.5), Some(0)),
+        (0.0, 0.0, None, Some(0)),
+    ] {
+        let mut front = triangle([1.0; 3]);
+        front.material.base_color[3] = base_a;
+        front.material.alpha_cutoff = cutoff;
+        for v in &mut front.vertices {
+            v.color[3] = vertex_a;
+        }
+        let mut alpha = Input::new(vec![front, triangle([0.0, 0.0, 1.0])], vec![]);
+        Arc::make_mut(&mut alpha.frame.draws)[0].transform = Mat4::from_translation(Vec3::Z * 0.25);
+        assert_eq!(
+            compositor
+                .pick_model_draw(&alpha.frame, alpha.size, (50, 40))
+                .unwrap(),
+            expected,
+            "alpha base={base_a} vertex={vertex_a} cutoff={cutoff:?}"
+        );
+    }
+
+    // Single-sample pixel-center boundary: edge_input has left edge at x = 10.75.
+    // Pixel (10, 40) center is 10.5 (outside -> None); pixel (11, 40) center is 11.5 (inside -> Some(0)).
+    let edge = edge_input(false);
+    assert_eq!(
+        compositor
+            .pick_model_draw(&edge.frame, edge.size, (10, 40))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        compositor
+            .pick_model_draw(&edge.frame, edge.size, (11, 40))
+            .unwrap(),
+        Some(0)
+    );
+    assert_eq!(compositor.full_frame_readbacks() - before, 0);
+}
+
+#[test]
+fn pick_mirrored_and_backfacing_geometry_respects_winding_and_double_sided() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let compositor = Compositor::new(gpu);
+    let before = compositor.full_frame_readbacks();
+
+    for double_sided in [false, true] {
+        let mut front = triangle([1.0; 3]);
+        front.material.double_sided = double_sided;
+        let rear = triangle([0.0, 0.0, 1.0]);
+        let mut input = Input::new(vec![front, rear], vec![]);
+        let cases = [
+            // Reflected front face stays front-facing even when single-sided.
+            (Mat4::from_scale(Vec3::new(-0.6, 0.9, 1.0)), true),
+            // Rotated back face is culled when single-sided, hit when double-sided.
+            (Mat4::from_rotation_y(std::f32::consts::PI), double_sided),
+            // Reflected back face is still back-facing: culled when single-sided, hit when double-sided.
+            (
+                Mat4::from_scale(Vec3::new(-0.6, 0.9, 1.0))
+                    * Mat4::from_rotation_y(std::f32::consts::PI),
+                double_sided,
+            ),
+        ];
+        for (matrix, front_visible) in cases {
+            let mirrored = matrix.determinant() < 0.0;
+            let draw = &mut Arc::make_mut(&mut input.frame.draws)[0];
+            draw.transform = Mat4::from_translation(Vec3::Z * 0.25) * matrix;
+            draw.mirrored = mirrored;
+            let expected = if front_visible { Some(0) } else { Some(1) };
+            assert_eq!(
+                compositor
+                    .pick_model_draw(&input.frame, input.size, (50, 40))
+                    .unwrap(),
+                expected,
+                "double_sided={double_sided} mirrored={mirrored}"
+            );
+        }
+    }
+
+    // Single-sided back face with no rear draw returns None.
+    let mut solo_back = Input::new(vec![triangle([1.0; 3])], vec![]);
+    Arc::make_mut(&mut solo_back.frame.draws)[0].transform =
+        Mat4::from_rotation_y(std::f32::consts::PI);
+    assert_eq!(
+        compositor
+            .pick_model_draw(&solo_back.frame, solo_back.size, (50, 40))
+            .unwrap(),
+        None
+    );
+
+    // Flat-parent transform preserves front facing under look rotation.
+    let mut flat_input = Input::new(vec![triangle([1.0; 3])], vec![]);
+    let mut flat = Mat4::IDENTITY;
+    flat.z_axis = glam::Vec4::X * 0.75;
+    Arc::make_mut(&mut flat_input.frame.draws)[0].transform = flat;
+    for angle in [300, -300, 150, -450] {
+        flat_input.frame.look.rotation_y_tenths = angle;
+        assert_eq!(
+            compositor
+                .pick_model_draw(&flat_input.frame, flat_input.size, (50, 40))
+                .unwrap(),
+            Some(0),
+            "flat parent at angle {angle}"
+        );
+    }
+    assert_eq!(compositor.full_frame_readbacks() - before, 0);
+}
+
+#[test]
+fn pick_returns_original_draw_slot_before_filtering_and_distinguishes_instances() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let compositor = Compositor::new(gpu);
+    let before = compositor.full_frame_readbacks();
+
+    let mut input = Input::new(
+        vec![triangle([1.0, 0.0, 0.0]), triangle([0.0, 1.0, 0.0])],
+        vec![],
+    );
+    // Slots 0, 1, 2 are filtered out by Camera::uniform (zero scale, NaN, line scale).
+    // Slots 3, 4, 6 all instance primitive 0 at distinct transforms; slot 5 uses primitive 1
+    // with a zero Z scale (flat plane, which stays visible).
+    input.frame.draws = Arc::from([
+        Draw {
+            primitive: 0,
+            transform: Mat4::from_scale(Vec3::ZERO),
+            mirrored: false,
+        },
+        Draw {
+            primitive: 0,
+            transform: Mat4::from_translation(Vec3::new(f32::NAN, 0.0, 0.0)),
+            mirrored: false,
+        },
+        Draw {
+            primitive: 0,
+            transform: Mat4::from_scale(Vec3::X),
+            mirrored: false,
+        },
+        Draw {
+            primitive: 0,
+            transform: Mat4::from_translation(Vec3::new(-0.45, -0.15, 0.0))
+                * Mat4::from_scale(Vec3::splat(0.35)),
+            mirrored: false,
+        },
+        Draw {
+            primitive: 0,
+            transform: Mat4::from_translation(Vec3::new(0.45, -0.15, 0.0))
+                * Mat4::from_scale(Vec3::splat(0.35)),
+            mirrored: false,
+        },
+        Draw {
+            primitive: 1,
+            transform: Mat4::from_translation(Vec3::new(0.0, 0.45, 0.1))
+                * Mat4::from_scale(Vec3::new(0.35, 0.35, 0.0)),
+            mirrored: false,
+        },
+        Draw {
+            primitive: 0,
+            transform: Mat4::from_translation(Vec3::new(0.0, -0.15, 0.25))
+                * Mat4::from_scale(Vec3::splat(0.28)),
+            mirrored: false,
+        },
+    ]);
+
+    for (slot, pixel) in [(3, (37, 45)), (4, (63, 45)), (5, (50, 26)), (6, (50, 45))] {
+        let corners = std::array::from_fn(|i| {
+            let p = input.frame.draws[slot]
+                .transform
+                .transform_point3(Vec3::from(
+                    input.frame.scene.primitives[input.frame.draws[slot].primitive].vertices[i]
+                        .position,
+                ));
+            screen(&input, p.to_array())
+        });
+        assert_eq!(pixel_center_inside(corners, pixel), Some(true));
+        assert_eq!(
+            compositor
+                .pick_model_draw(&input.frame, input.size, pixel)
+                .unwrap(),
+            Some(slot),
+            "expected original draw slot {slot} at {pixel:?}"
+        );
+    }
+    assert_eq!(
+        compositor
+            .pick_model_draw(&input.frame, input.size, (0, 0))
+            .unwrap(),
+        None
+    );
+    assert_eq!(compositor.full_frame_readbacks() - before, 0);
+}
+
+#[test]
+fn pick_empty_and_all_filtered_draws_return_none_without_allocating() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let compositor = Compositor::new(gpu.clone());
+    let input = Input::new(vec![triangle([1.0; 3])], vec![]);
+    let baseline = gpu.ledger().live_bytes();
+    let peak = gpu.ledger().peak_bytes();
+    let before = compositor.full_frame_readbacks();
+
+    let mut filtered_only = input.frame.clone();
+    filtered_only.draws = Arc::from([
+        Draw {
+            primitive: 0,
+            transform: Mat4::from_scale(Vec3::ZERO),
+            mirrored: false,
+        },
+        Draw {
+            primitive: 0,
+            transform: Mat4::from_translation(Vec3::new(f32::INFINITY, 0.0, 0.0)),
+            mirrored: false,
+        },
+    ]);
+    assert_eq!(
+        compositor
+            .pick_model_draw(&filtered_only, input.size, (50, 40))
+            .unwrap(),
+        None
+    );
+    let mut empty_draws = input.frame;
+    empty_draws.draws = Arc::from([]);
+    assert_eq!(
+        compositor
+            .pick_model_draw(&empty_draws, input.size, (50, 40))
+            .unwrap(),
+        None
+    );
+    assert!(!compositor.model_pipelines.has_pick_pipeline());
+    assert_eq!(gpu.ledger().live_bytes(), baseline);
+    assert_eq!(gpu.ledger().peak_bytes(), peak);
+    assert_eq!(compositor.full_frame_readbacks() - before, 0);
+}
+
+#[test]
+fn pick_matches_placement_lens_aspect_and_pixel_center_projection() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let compositor = Compositor::new(gpu);
+    let mut input = Input::new(vec![triangle([0.5, 0.25, 1.0])], vec![]);
+    let default = input.frame.look;
+
+    for size in [(101, 81), (81, 101)] {
+        input.size = size;
+        for look in [
+            default,
+            ModelLook {
+                x_basis_points: 6800,
+                y_basis_points: 3100,
+                scale_basis_points: 12800,
+                lens_mm: 63,
+                rotation_x_tenths: -290,
+                rotation_y_tenths: 320,
+                rotation_z_tenths: 470,
+                ..default
+            },
+            ModelLook {
+                x_basis_points: 1800,
+                y_basis_points: 8200,
+                scale_basis_points: 9000,
+                lens_mm: 24,
+                rotation_x_tenths: 210,
+                rotation_y_tenths: -350,
+                rotation_z_tenths: -180,
+                ..default
+            },
+        ] {
+            input.frame.look = look;
+            let rendered = input.render(&compositor, WorkingReference::default());
+            let before_picks = compositor.full_frame_readbacks();
+            let vertices = &input.frame.scene.primitives[0].vertices;
+            let corners = std::array::from_fn(|i| screen(&input, vertices[i].position));
+            let mut hits = 0;
+            let mut misses = 0;
+            for y in (0..size.1).step_by(3) {
+                for x in (0..size.0).step_by(3) {
+                    if let Some(inside) = pixel_center_inside(corners, (x, y)) {
+                        let actual = compositor
+                            .pick_model_draw(&input.frame, size, (x, y))
+                            .unwrap();
+                        assert_eq!(
+                            actual,
+                            inside.then_some(0),
+                            "size={size:?} lens={} pixel=({x},{y})",
+                            look.lens_mm
+                        );
+                        let alpha = input.pixel(&rendered, x, y)[3];
+                        if alpha > 0.999 {
+                            assert_eq!(actual, Some(0), "opaque pixel ({x},{y})");
+                        } else if alpha < 0.001 {
+                            assert_eq!(actual, None, "transparent pixel ({x},{y})");
+                        }
+                        if inside {
+                            hits += 1;
+                        } else {
+                            misses += 1;
+                        }
+                    }
+                }
+            }
+            assert_eq!(compositor.full_frame_readbacks(), before_picks);
+            assert!(hits > 10 && misses > 100, "hits={hits} misses={misses}");
+        }
+        input.frame.look = default;
+    }
+}
+
+#[test]
+fn pick_handles_corners_4k_and_animated_glb_poses() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let compositor = Compositor::new(gpu);
+    let before = compositor.full_frame_readbacks();
+    let mut input = Input::new(vec![triangle([0.5, 0.25, 1.0])], vec![]);
+    let default = input.frame.look;
+
+    for (size, x_bp, y_bp, hit_pixel, miss_pixel) in [
+        ((101, 81), 0, 0, (0, 0), (100, 80)),
+        ((101, 81), 10_000, 10_000, (100, 80), (0, 0)),
+        ((3840, 2160), 6800, 3100, (2611, 669), (0, 0)),
+    ] {
+        input.size = size;
+        input.frame.look = ModelLook {
+            x_basis_points: x_bp,
+            y_basis_points: y_bp,
+            ..default
+        };
+        assert_eq!(
+            compositor
+                .pick_model_draw(&input.frame, size, hit_pixel)
+                .unwrap(),
+            Some(0),
+            "corner/4K hit size={size:?} pixel={hit_pixel:?}"
+        );
+        assert_eq!(
+            compositor
+                .pick_model_draw(&input.frame, size, miss_pixel)
+                .unwrap(),
+            None,
+            "corner/4K miss size={size:?} pixel={miss_pixel:?}"
+        );
+    }
+
+    // Animated GLB poses shift the picked region.
+    let animated = Arc::new(
+        crate::model::decode(&crate::model::fixture::animated_triangle(), &|| false).unwrap(),
+    );
+    let pose = |seconds| ModelFrame {
+        scene: Arc::clone(&animated),
+        draws: Arc::from(animated.pose(seconds).unwrap()),
+        look: ModelLook::default(),
+    };
+    let start = pose(0.0);
+    let end = pose(2.0);
+    for (frame, pixel, expected) in [
+        (&start, (25, 40), Some(0)),
+        (&start, (75, 40), None),
+        (&end, (25, 40), None),
+        (&end, (75, 40), Some(0)),
+    ] {
+        assert_eq!(
+            compositor.pick_model_draw(frame, (101, 81), pixel).unwrap(),
+            expected,
+            "animated pose at {pixel:?}"
+        );
+    }
+    assert_eq!(compositor.full_frame_readbacks() - before, 0);
+}
+
+#[test]
+fn pick_rejects_invalid_sizes_and_coordinates_without_gpu_allocations() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let compositor = Compositor::new(gpu.clone());
+    // Place geometry past the right edge of the raster so an unchecked pick projection would hit it.
+    let mut input = Input::new(vec![triangle([1.0; 3])], vec![]);
+    input.frame.look.x_basis_points = 10_200;
+    let max_dim = gpu.device.limits().max_texture_dimension_2d;
+    let live_before = gpu.ledger().live_bytes();
+    let peak_before = gpu.ledger().peak_bytes();
+    let readbacks_before = compositor.full_frame_readbacks();
+
+    for (size, pixel) in [
+        ((0, 0), (0, 0)),
+        ((0, 81), (0, 0)),
+        ((101, 0), (0, 0)),
+        ((max_dim + 1, 81), (0, 0)),
+        ((101, max_dim + 1), (0, 0)),
+        ((101, 81), (101, 40)),
+        ((101, 81), (50, 81)),
+        ((101, 81), (101, 81)),
+        ((101, 81), (u32::MAX, 0)),
+        ((101, 81), (0, u32::MAX)),
+    ] {
+        assert!(
+            compositor
+                .pick_model_draw(&input.frame, size, pixel)
+                .is_err(),
+            "expected error for size={size:?} pixel={pixel:?}"
+        );
+    }
+
+    assert!(!compositor.model_pipelines.has_pick_pipeline());
+    assert_eq!(gpu.ledger().live_bytes(), live_before);
+    assert_eq!(gpu.ledger().peak_bytes(), peak_before);
+    assert_eq!(compositor.full_frame_readbacks(), readbacks_before);
+}
+
+#[test]
+fn pick_charges_allocations_reuses_geometry_and_adds_no_unused_cost() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    use crate::compositor::ledger_probes;
+
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let compositor = Compositor::new(gpu.clone());
+    let mut face = triangle([1.0; 3]);
+    face.material.color_map = Some(texture(0, 0));
+    let input = Input::new(
+        vec![face],
+        vec![RgbaImage::from_pixel(3, 2, Rgba([255; 4]))],
+    );
+    let (w, h) = input.size;
+    let geometry = 3 * 72 + 3 * 4 + 3 * 2 * 4;
+    let mesh_upload = 3 * 72 + 3 * 4;
+    let texture_upload = 2 * 256;
+    let pick_transient = 2 * super::STRIDE + 4 + 4 + 4;
+
+    // Normal rendering never builds the pick pipeline or pays pick memory cost.
+    let _ = input.render(&compositor, WorkingReference::default());
+    assert!(!compositor.model_pipelines.has_pick_pipeline());
+    compositor.clear_residency();
+    let ordinary = gpu.ledger().live_bytes();
+    assert_eq!(ordinary, ledger_probes::inventory(&compositor));
+
+    // Cold pick: charges geometry + uploads + 1x1 targets + uniforms + 4-byte readback,
+    // waits via frame_poll on its own submission without a deadline, and releases transient bytes.
+    let readbacks_before = compositor.full_frame_readbacks();
+    let at_poll = Rc::new(Cell::new(0));
+    let seen_wait = Rc::new(RefCell::new(Vec::new()));
+    let at_poll_hook = Rc::clone(&at_poll);
+    let seen_wait_hook = Rc::clone(&seen_wait);
+    let ledger = gpu.clone();
+    let hit = ledger_probes::with_hook(
+        move |_, wait| {
+            seen_wait_hook.borrow_mut().push(matches!(
+                wait,
+                wgpu::PollType::Wait {
+                    submission_index: Some(_),
+                    timeout: None,
+                }
+            ));
+            at_poll_hook.set(ledger.ledger().live_bytes());
+            None
+        },
+        || compositor.pick_model_draw(&input.frame, (w, h), (50, 40)),
+    )
+    .unwrap();
+    assert_eq!(hit, Some(0));
+    assert!(compositor.model_pipelines.has_pick_pipeline());
+    assert_eq!(*seen_wait.borrow(), [true]);
+    assert_eq!(
+        at_poll.get(),
+        ordinary + geometry + mesh_upload + texture_upload + pick_transient
+    );
+    assert_eq!(gpu.ledger().live_bytes(), ordinary + geometry);
+    assert!(compositor.maintenance_deadline().is_some());
+    assert_eq!(compositor.full_frame_readbacks(), readbacks_before);
+
+    // Warm pick on the same scene reuses cached geometry without re-uploading it,
+    // even at 4K layer dimensions (still only 1x1 targets and 4-byte readback).
+    let warm_at_poll = Rc::new(Cell::new(0));
+    let warm_hook = Rc::clone(&warm_at_poll);
+    let ledger = gpu.clone();
+    let warm_hit = ledger_probes::with_hook(
+        move |_, _| {
+            warm_hook.set(ledger.ledger().live_bytes());
+            None
+        },
+        || compositor.pick_model_draw(&input.frame, (3840, 2160), (1920, 1080)),
+    )
+    .unwrap();
+    assert_eq!(warm_hit, Some(0));
+    assert_eq!(warm_at_poll.get(), ordinary + geometry + pick_transient);
+    assert_eq!(gpu.ledger().live_bytes(), ordinary + geometry);
+
+    // Completed map overrules poll error, matching compositor readback rules.
+    let overruled = ledger_probes::with_hook(
+        |device, wait| {
+            device.poll(wait.clone()).unwrap();
+            Some(Err(wgpu::PollError::Timeout))
+        },
+        || compositor.pick_model_draw(&input.frame, (w, h), (50, 40)),
+    )
+    .unwrap();
+    assert_eq!(overruled, Some(0));
+    assert_eq!(gpu.ledger().live_bytes(), ordinary + geometry);
+    drop(compositor);
+    assert_eq!(gpu.ledger().live_bytes(), 0);
+}
+
+#[test]
+fn pick_retires_unfinished_waits_and_drains_on_drop() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use crate::compositor::ledger_probes;
+
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let compositor = Compositor::new(gpu.clone());
+    let mut face = triangle([1.0; 3]);
+    face.material.color_map = Some(texture(0, 0));
+    let input = Input::new(
+        vec![face],
+        vec![RgbaImage::from_pixel(3, 2, Rgba([255; 4]))],
+    );
+    let (w, h) = input.size;
+    let ordinary = gpu.ledger().live_bytes();
+    assert_eq!(ordinary, ledger_probes::inventory(&compositor));
+    let geometry = 3 * 72 + 3 * 4 + 3 * 2 * 4;
+    let mesh_upload = 3 * 72 + 3 * 4;
+    let texture_upload = 2 * 256;
+    let pick_transient = 2 * super::STRIDE + 4 + 4 + 4;
+    let expected_cold = ordinary + geometry + mesh_upload + texture_upload + pick_transient;
+
+    // Poll error without completion retains EVERY cold pick allocation through retirement,
+    // even across clear_residency(), until a real poll completes and sweep_retired() runs.
+    let failed_at_poll = Rc::new(Cell::new(0));
+    let failed_hook = Rc::clone(&failed_at_poll);
+    let ledger = gpu.clone();
+    let failed = ledger_probes::with_hook(
+        move |_, _| {
+            failed_hook.set(ledger.ledger().live_bytes());
+            Some(Err(wgpu::PollError::Timeout))
+        },
+        || compositor.pick_model_draw(&input.frame, (w, h), (50, 40)),
+    );
+    assert!(
+        matches!(&failed, Err(kinewright_core::MediaError::Backend(msg)) if msg.starts_with("wgpu pick readback poll failed")),
+        "{failed:?}"
+    );
+    assert_eq!(failed_at_poll.get(), expected_cold);
+    assert_eq!(gpu.ledger().live_bytes(), expected_cold);
+    compositor.clear_residency();
+    compositor.sweep_retired();
+    assert_eq!(gpu.ledger().live_bytes(), expected_cold);
+    assert!(compositor.maintenance_deadline().is_some());
+
+    gpu.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+    compositor.sweep_retired();
+    assert_eq!(gpu.ledger().live_bytes(), ordinary);
+    assert_eq!(
+        gpu.ledger().live_bytes(),
+        ledger_probes::inventory(&compositor)
+    );
+
+    // Non-completion poll status (PollStatus::Poll) also retains until completion.
+    let poll_miss = ledger_probes::with_hook(
+        |_, _| Some(Ok(wgpu::PollStatus::Poll)),
+        || compositor.pick_model_draw(&input.frame, (w, h), (50, 40)),
+    );
+    assert!(
+        matches!(&poll_miss, Err(kinewright_core::MediaError::Backend(msg)) if msg.contains("callback stopped")),
+        "{poll_miss:?}"
+    );
+    assert_eq!(gpu.ledger().live_bytes(), expected_cold);
+
+    // Dropping the scene does not stay pinned by cached pick geometry once retired work clears.
+    gpu.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+    compositor.sweep_retired();
+    assert_eq!(
+        compositor
+            .pick_model_draw(&input.frame, (w, h), (50, 40))
+            .unwrap(),
+        Some(0)
+    );
+    let weak = Arc::downgrade(&input.frame.scene);
+    drop(input);
+    assert!(weak.upgrade().is_none());
+    compositor.maintain();
+    assert_eq!(gpu.ledger().live_bytes(), ordinary);
+
+    // Leave one retired pick pending at Compositor::drop and verify complete teardown.
+    let last = Input::new(vec![triangle([1.0; 3])], vec![]);
+    let _ = ledger_probes::with_hook(
+        |_, _| Some(Err(wgpu::PollError::Timeout)),
+        || compositor.pick_model_draw(&last.frame, (w, h), (50, 40)),
+    );
+    assert!(gpu.ledger().live_bytes() > ordinary);
+    drop(compositor);
+    assert_eq!(gpu.ledger().live_bytes(), 0);
+}
+
+#[test]
+fn pick_concurrent_workers_share_compositor_and_retire_cleanly() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let compositor = Arc::new(Compositor::new(gpu.clone()));
+    let mut input = Input::new(
+        vec![triangle([1.0, 0.0, 0.0]), triangle([0.0, 1.0, 0.0])],
+        vec![],
+    );
+    Arc::make_mut(&mut input.frame.draws)[0].transform =
+        Mat4::from_translation(Vec3::new(-0.35, 0.0, 0.2)) * Mat4::from_scale(Vec3::splat(0.4));
+    Arc::make_mut(&mut input.frame.draws)[1].transform =
+        Mat4::from_translation(Vec3::new(0.35, 0.0, 0.0)) * Mat4::from_scale(Vec3::splat(0.4));
+    let frame = input.frame;
+    let size = input.size;
+    let before = compositor.full_frame_readbacks();
+
+    let threads: Vec<_> = (0..4)
+        .map(|worker| {
+            let compositor = Arc::clone(&compositor);
+            let frame = frame.clone();
+            std::thread::spawn(move || {
+                for step in 0..25 {
+                    let (pixel, expected) = match (worker + step) % 3 {
+                        0 => ((34, 40), Some(0)),
+                        1 => ((66, 40), Some(1)),
+                        _ => ((0, 0), None),
+                    };
+                    let got = compositor.pick_model_draw(&frame, size, pixel).unwrap();
+                    assert_eq!(got, expected, "worker={worker} step={step} pixel={pixel:?}");
+                }
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    assert_eq!(compositor.full_frame_readbacks() - before, 0);
+    drop(compositor);
+    assert_eq!(gpu.ledger().live_bytes(), 0);
+}

@@ -8,7 +8,7 @@ struct Draw {
     emission_cutoff: vec4f,
     surface: vec4f, // metallic, roughness, normal scale, occlusion strength
     maps: vec4u, // zero when absent, otherwise UV index + 1
-    flags: vec4u, // occlusion map, double sided
+    flags: vec4u, // occlusion map, double sided, pick id
 }
 
 @group(0) @binding(0) var<uniform> draw: Draw;
@@ -149,6 +149,14 @@ fn working(linear: vec3f) -> vec3f {
     return rgb * pow(max(y, 1e-30), draw.camera.y);
 }
 
+fn sample_base(v: Surface) -> vec4f {
+    var base = draw.base * v.color;
+    if draw.maps.x != 0u {
+        base *= textureSampleLevel(base_map, base_sampler, uv(v.uv, draw.maps.x), 0.0);
+    }
+    return base;
+}
+
 @fragment
 fn fragment_main(v: Surface, @builtin(front_facing) ccw: bool) -> @location(0) vec4f {
     let normal = mapped_normal(v);
@@ -156,10 +164,7 @@ fn fragment_main(v: Surface, @builtin(front_facing) ccw: bool) -> @location(0) v
     if !front && draw.flags.y == 0u {
         discard;
     }
-    var base = draw.base * v.color;
-    if draw.maps.x != 0u {
-        base *= textureSampleLevel(base_map, base_sampler, uv(v.uv, draw.maps.x), 0.0);
-    }
+    let base = sample_base(v);
     if base.a < draw.emission_cutoff.a {
         discard;
     }
@@ -179,4 +184,16 @@ fn fragment_main(v: Surface, @builtin(front_facing) ccw: bool) -> @location(0) v
     let eye = unit(vec3f(0.0, 0.0, draw.camera.x) - v.position);
     let light = shade(select(-normal, normal, front), eye, base.rgb, mr.x, mr.y, ao);
     return vec4f(min(working(light + emission), vec3f(65504.0)), 1.0);
+}
+
+@fragment
+fn pick_fragment_main(v: Surface, @builtin(front_facing) ccw: bool) -> @location(0) u32 {
+    let front = ccw == (draw.camera.w > 0.0);
+    if !front && draw.flags.y == 0u {
+        discard;
+    }
+    if sample_base(v).a < draw.emission_cutoff.a {
+        discard;
+    }
+    return draw.flags.z;
 }
