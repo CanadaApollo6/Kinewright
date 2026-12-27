@@ -97,6 +97,61 @@ def simulation_start(scene):
     return min(starts + [scene.frame_start]) if starts else None
 
 
+def animation():
+    """Every animation curve and driver, with the data it moves and the list that holds it."""
+    for action in bpy.data.actions:
+        for layer in action.layers:
+            for strip in layer.strips:
+                for bag in strip.channelbags:
+                    owners = bag.slot.users()
+                    for curve in bag.fcurves:
+                        yield owners, bag.fcurves, curve
+    for block in bpy.data.all_ids:
+        if getattr(block, 'animation_data', None):
+            for curve in block.animation_data.drivers:
+                yield [block], block.animation_data.drivers, curve
+
+
+def enabled(collection, hidden):
+    """Objects with no hidden collection above them on at least one path."""
+    found = {thing for thing in collection.objects if not hidden(thing)}
+    return found.union(*(enabled(child, hidden) for child in collection.children if not hidden(child)))
+
+
+def simulate_what_renders(scene):
+    """Simulations advance only in the viewport, so turn on everything there that the render shows."""
+    switches = [(owners, curves, curve) for owners, curves, curve in animation()
+                if re.search(r'(^hide|\.show)_(render|viewport)$', curve.data_path)]
+    animated = {(owner, curve.data_path) for owners, _, curve in switches for owner in owners}
+
+    def unseen(thing):
+        return thing.hide_render and (thing, 'hide_render') not in animated
+
+    # Read this first. Showing a collection must not add what was off in both places.
+    simulated = enabled(scene.collection, lambda thing: thing.hide_viewport)
+    rendered = enabled(scene.collection, unseen)
+    active = simulated | rendered
+    shown = {(thing, 'hide_viewport') for thing in rendered}
+    for collection in bpy.data.collections:
+        if not unseen(collection):
+            collection.hide_viewport = False
+            shown.add((collection, 'hide_viewport'))
+    for thing in scene.objects:
+        thing.hide_viewport = thing not in active
+    modifiers = []
+    for thing in bpy.data.objects:
+        for modifier in thing.modifiers:
+            path = modifier.path_from_id('show_render')
+            if modifier.show_render or (thing, path) in animated:
+                modifiers.append(modifier)
+                shown.add((thing, modifier.path_from_id('show_viewport')))
+    for owners, curves, curve in switches:
+        if any((owner, curve.data_path) in shown for owner in owners):
+            curves.remove(curve)
+    for modifier in modifiers:
+        modifier.show_viewport = True
+
+
 def uses_another_scene(scene):
     """Compositor nodes can render or read a scene that ignores the requested camera and size."""
     trees, seen = [scene.compositing_node_group], set()
@@ -296,6 +351,7 @@ def render(scene, request):
                          request['width'], request['height'], 16, 6)
     # Moving bodies depend on every earlier frame, so a render that starts late replays them.
     if first is not None:
+        simulate_what_renders(scene)
         for frame in range(first, start):
             scene.frame_set(frame)
     for index in range(count):

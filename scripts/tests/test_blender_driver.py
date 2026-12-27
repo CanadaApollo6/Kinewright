@@ -262,6 +262,9 @@ def build_scenes():
     scene.frame_start = 3
     scene.use_custom_simulation_range, scene.simulation_frame_start = True, 0
     save('simulation-early')
+    modifier.show_viewport = False
+    save('simulation-hidden')
+    modifier.show_viewport = True
     scene.use_custom_simulation_range = False
     bake = modifier.bakes[0]
     bake.use_custom_simulation_frame_range, bake.frame_start = True, 0
@@ -282,6 +285,57 @@ def build_scenes():
     thing.modifiers.new('Smoke', 'FLUID').fluid_type = 'DOMAIN'
     thing.modifiers['Smoke'].domain_settings.cache_directory = '//blendcache_scene/'
     save('fluid')
+
+    # Cloth that renders the same however the viewport hides it.
+    def cloth(floor=False):
+        scene = new('Drape')
+        thing, *_ = cube(scene)
+        modifier = thing.modifiers.new('Cloth', 'CLOTH')
+        modifier.point_cache.frame_start = 0
+        add(scene, 'Wide', data.cameras.new('Wide'), (0, -6, 0)).rotation_euler.x = math.pi / 2
+        if floor:
+            bpy.ops.mesh.primitive_plane_add(size=6, location=(0, 0, -1.1))
+            bpy.context.object.modifiers.new('Hit', 'COLLISION')
+        return scene, thing, modifier
+
+    def key(owner, name, *values):
+        for frame, value in enumerate(values):
+            setattr(owner, name, value)
+            owner.keyframe_insert(name, frame=frame * 6)
+
+    cloth()
+    save('cloth')
+    *_, modifier = cloth()
+    modifier.show_viewport = False
+    save('cloth-modifier')
+    _, thing, _ = cloth()
+    thing.hide_viewport = True
+    save('cloth-object')
+    # The floor is off in the viewport and in the render, so showing its collection must not add it.
+    scene, thing, _ = cloth(floor=True)
+    group = data.collections.new('Set')
+    scene.collection.children.link(group)
+    for part in (thing, data.objects['Plane']):
+        scene.collection.objects.unlink(part)
+        group.objects.link(part)
+    data.objects['Plane'].hide_render = group.hide_viewport = True
+    save('cloth-collection')
+    _, thing, modifier = cloth()
+    key(modifier, 'show_viewport', False, True)
+    thing.driver_add('hide_viewport').driver.expression = '1'
+    save('cloth-animated')
+    # Shown from frame 6 in both, after it started to fall.
+    _, thing, _ = cloth()
+    key(thing, 'hide_render', True, False)
+    key(thing, 'hide_viewport', True, False)
+    save('cloth-late')
+    cloth(floor=True)
+    save('floor')
+    data.objects['Plane'].hide_viewport = True
+    save('floor-hidden')
+    cloth(floor=True)
+    data.objects['Plane'].hide_render = True
+    save('floor-unseen')
 
     scene = new('Bare')
     scene.render.engine = 'BLENDER_WORKBENCH'
@@ -579,6 +633,45 @@ class SceneTests(unittest.TestCase):
                 self.assertNotEqual(read_png(whole / 'frame-000003.png')[5],
                                     read_png(whole / 'frame-000006.png')[5])
         self.refuse('physics-far', RENDER | {'start': 3, 'end': 3}, 'simulation starts')
+
+    def check_simulation(self, scene, expected, first=0):
+        """Whole, partial and repeated renders must all show the expected motion."""
+        stored = (self.scenes / f'{scene}.blend').read_bytes()
+        for start in (0, 5, 12, 12):
+            out = self.succeed(scene, RENDER | {'start': start, 'end': 12})[1]
+            for frame in range(max(start, first), 13):
+                self.assertEqual(read_png(out / f'frame-{frame - start:06}.png')[5], expected[frame],
+                                 (start, frame))
+        self.assertEqual((self.scenes / f'{scene}.blend').read_bytes(), stored)
+
+    def motion(self, scene):
+        out = self.succeed(scene, RENDER | {'start': 0, 'end': 12})[1]
+        frames = [read_png(out / f'frame-{frame:06}.png')[5] for frame in range(13)]
+        self.assertNotEqual(frames[0], frames[6])
+        self.assertNotEqual(frames[6], frames[12])
+        return frames
+
+    def test_cloth_hidden_in_the_viewport_moves_in_the_render(self):
+        expected = self.motion('cloth')
+        for scene in ('cloth-modifier', 'cloth-object', 'cloth-collection'):
+            with self.subTest(scene=scene):
+                self.check_simulation(scene, expected)
+
+    def test_animated_viewport_switches_do_not_stop_cloth(self):
+        expected = self.motion('cloth')
+        for scene, first in (('cloth-animated', 0), ('cloth-late', 6)):
+            with self.subTest(scene=scene):
+                self.check_simulation(scene, expected, first)
+
+    def test_what_the_render_shows_takes_part_in_the_simulation(self):
+        free, floor, unseen = (self.motion(scene) for scene in ('cloth', 'floor', 'floor-unseen'))
+        self.assertNotEqual(floor[12], free[12])
+        # A floor that only the viewport shows still holds the cloth up.
+        self.assertNotEqual(unseen[12], free[12])
+        for scene, expected in (('floor-hidden', floor), ('floor-unseen', unseen),
+                                ('simulation-hidden', self.motion('simulation-early'))):
+            with self.subTest(scene=scene):
+                self.check_simulation(scene, expected)
 
     def test_unsupported_renders_are_refused(self):
         self.refuse('basic', RENDER | {'engine': 'cycles_gpu'}, 'GPU')
