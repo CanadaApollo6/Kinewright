@@ -162,7 +162,7 @@ pub fn probe(
             .decoder()
             .video()
             .map_err(|_| Error::UnsupportedMedia)?;
-        let still_image = audio.is_none() && metadata::is_still_image_codec(decoder.id());
+        let frame_count = stream.frames();
         let mut frame = ffmpeg::frame::Video::empty();
         let mut eof = false;
         loop {
@@ -185,6 +185,15 @@ pub fn probe(
         }
         input.check_frame(index, &decoder, &frame, budget)?;
         hdr_metadata::append_first_frame(&mut hdr_source_metadata, &frame);
+        // PNG and JPEG also occur in movies. As in the certified reader,
+        // look beyond the first picture when the container omits its count.
+        let still_image = audio.is_none()
+            && metadata::is_still_image_codec(decoder.id())
+            && match frame_count {
+                1 => true,
+                0 => input.packet(index)?.is_none(),
+                _ => false,
+            };
         if still_image {
             if let Some(orientation) = still::still_bytes_orientation(&input.header) {
                 rotation = orientation.rotation;

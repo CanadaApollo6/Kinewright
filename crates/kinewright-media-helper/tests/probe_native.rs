@@ -337,6 +337,32 @@ fn confined_video_probe_admits_padded_decoder_allocations() {
     }
 }
 #[test]
+fn confined_probe_counts_moving_png_and_mjpeg_frames() {
+    use kinewright_media_ipc::Kind;
+
+    let _deadline = deadline::test();
+    for (codec, extension, frames, expected) in [
+        ("png", "mov", "3", Kind::Video),
+        ("png", "mkv", "3", Kind::Video),
+        ("mjpeg", "mov", "3", Kind::Video),
+        ("png", "mov", "1", Kind::Image),
+    ] {
+        let directory = Directory::new();
+        let source = directory.0.join(format!("take.{extension}"));
+        let mut arguments = PICTURE.to_vec();
+        arguments.extend(["-threads", "1", "-frames:v", frames, "-c:v", codec]);
+        if codec == "png" {
+            arguments.extend(["-pix_fmt", "rgba64be"]);
+        }
+        generate(&source, &arguments);
+        let result = run(&directory, &source).unwrap();
+        assert_eq!(result.kind, expected, "{codec} {extension} {frames}");
+        assert_eq!(result.duration_frames, frames.parse::<i64>().unwrap());
+        assert_eq!(result.fps, [30, 1]);
+    }
+}
+
+#[test]
 fn confined_still_probe_inspects_and_closes() {
     let _deadline = deadline::test();
     for extension in ["png", "jpg"] {
