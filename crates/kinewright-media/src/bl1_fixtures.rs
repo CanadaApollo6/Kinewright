@@ -167,7 +167,10 @@ fn stored_model_is_repeatable_through_cuts_and_refuses_a_changed_copy() {
             .is_err()
     );
     fs::write(&path, crate::model_fixture()).unwrap();
-    assert!(working(&mut renderer, &cut, 27).pixels == frames[3].pixels);
+    assert!(
+        working(&mut renderer, &cut, 27).pixels == frames[3].pixels,
+        "restored model differs"
+    );
 }
 
 #[test]
@@ -197,7 +200,7 @@ fn model_publication_reaches_preview_and_checked_export_with_local_authority_onl
     let mut document = project(asset);
     document.tracks[0].clips[0] = solid(1, [0; 3], BlendMode::Normal, vec![]);
     document.tracks[0].clips[0].source_range.end = TimeCode(12);
-    document.duration = TimeCode(12);
+    document.duration = TimeCode(54);
     let id = document.tracks[1].clips[0].id;
     Operation::TrimClip {
         clip: id,
@@ -260,7 +263,10 @@ fn model_publication_reaches_preview_and_checked_export_with_local_authority_onl
             .export_document(Arc::clone(&document), &out, settings, tx)
             .is_err()
     );
-    assert!(fs::read(&out).unwrap() == delivered);
+    assert!(
+        fs::read(&out).unwrap() == delivered,
+        "failed export replaced the destination"
+    );
     origin.revoke_legacy_media();
     assert!(thumbnail(5).is_err());
     fs::write(&source, crate::model_fixture()).unwrap();
