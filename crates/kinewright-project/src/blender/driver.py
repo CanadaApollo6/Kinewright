@@ -12,6 +12,7 @@ import sys
 import bpy
 
 LAST_FRAME = 1048574
+MAX_FRAMES = 100000
 ENGINES = {'CYCLES': 'cycles', 'BLENDER_EEVEE': 'eevee'}
 REQUEST = {'action': str, 'scripts': bool}
 RENDER = REQUEST | {'camera': str, 'start': int, 'end': int, 'width': int, 'height': int,
@@ -43,7 +44,7 @@ def check_request(request):
     width, height = request['width'], request['height']
     need(1 <= width <= 8192 and 1 <= height <= 8192 and width * height <= 33554432, 'invalid size')
     start, end = request['start'], request['end']
-    need(-LAST_FRAME <= start <= end <= LAST_FRAME and end - start < 100000, 'invalid frame range')
+    need(-LAST_FRAME <= start <= end <= LAST_FRAME and end - start < MAX_FRAMES, 'invalid frame range')
     need(1 <= request['samples'] <= 4096, 'invalid samples')
     need(request['engine'] in ('cycles_cpu', 'cycles_gpu', 'eevee'), 'invalid engine')
     need(request['camera'], 'invalid camera')
@@ -81,22 +82,59 @@ def physics_caches():
                 yield thing, particles.point_cache
 
 
-def has_simulation():
-    return any(not cache.is_baked for _, cache in physics_caches()) \
-        or any(modifier.type == 'NODES' and modifier.bakes
-               for thing in bpy.data.objects for modifier in thing.modifiers)
+def simulation_start(scene):
+    """The frame to replay from so that every simulation is complete, or None without one."""
+    starts = [cache.frame_start for _, cache in physics_caches() if not cache.is_baked]
+    for thing in bpy.data.objects:
+        for modifier in thing.modifiers:
+            for bake in modifier.bakes if modifier.type == 'NODES' else ():
+                if bake.use_custom_simulation_frame_range:
+                    starts.append(bake.frame_start)
+                elif scene.use_custom_simulation_range:
+                    starts.append(scene.simulation_frame_start)
+                else:
+                    starts.append(scene.frame_start)
+    return min(starts + [scene.frame_start]) if starts else None
+
+
+def uses_another_scene(scene):
+    """Compositor nodes can render or read a scene that ignores the requested camera and size."""
+    trees, seen = [scene.compositing_node_group], set()
+    while trees:
+        tree = trees.pop()
+        if tree and tree not in seen:
+            seen.add(tree)
+            for node in tree.nodes:
+                if getattr(node, 'scene', None) not in (None, scene):
+                    return True
+                trees.append(getattr(node, 'node_tree', None))
+    return False
+
+
+def chosen_folders():
+    """Cache folders set on a modifier, which can have the same name as the default one."""
+    for thing in bpy.data.objects:
+        for modifier in thing.modifiers:
+            if modifier.type == 'NODES':
+                yield thing.name, modifier.bake_directory
+                for bake in modifier.bakes:
+                    yield thing.name, bake.directory
+            elif modifier.type == 'FLUID' and modifier.domain_settings:
+                yield thing.name, modifier.domain_settings.cache_directory
 
 
 def unpacked_files():
     names = set()
     unused = {(thing.name, modifier.filepath) for thing in bpy.data.objects
               for modifier in thing.modifiers if modifier.type == 'OCEAN' and not modifier.is_cached}
+    chosen = set(chosen_folders())
 
     def visit(owner, path, _):
         # Text is stored in the scene, and particles list a cache folder whether or not they use it.
         thing = isinstance(owner, bpy.types.Object)
         if not (isinstance(owner, bpy.types.Text) or thing and (
-                path == '//blendcache_scene/' or (owner.name, path) in unused)):
+                path == '//blendcache_scene/' and (owner.name, path) not in chosen
+                or (owner.name, path) in unused)):
             names.add(file_name(path))
 
     bpy.data.file_path_foreach(visit)
@@ -182,6 +220,7 @@ def output_settings(scene, request):
         'render.use_crop_to_border': False,
         'render.use_multiview': False,
         'render.use_sequencer': False,
+        'render.use_compositing': scene.render.use_compositing,
         'render.use_stamp': False,
         'render.use_overwrite': True,
         'render.use_file_extension': True,
@@ -232,6 +271,11 @@ def render(scene, request):
     unpacked = unpacked_files()
     need(not unpacked, 'unpacked files: ' + ', '.join(unpacked))
     need(request['scripts'] or not shader_scripts(), 'Open Shading Language needs scripts')
+    need(not scene.render.use_compositing or not uses_another_scene(scene),
+         'the compositor uses another scene')
+    start, end = request['start'], request['end']
+    first = simulation_start(scene)
+    need(first is None or start - first <= MAX_FRAMES, 'the simulation starts too long before')
     if request['engine'] == 'cycles_gpu':
         enable_gpu()
 
@@ -247,13 +291,12 @@ def render(scene, request):
         for node in [node for node in tree.nodes if node.bl_idname == 'CompositorNodeOutputFile']:
             tree.nodes.remove(node)
 
-    start, end = request['start'], request['end']
     count = end - start + 1
     header = struct.pack('>8sI4sIIBB', b'\x89PNG\r\n\x1a\n', 13, b'IHDR',
                          request['width'], request['height'], 16, 6)
     # Moving bodies depend on every earlier frame, so a render that starts late replays them.
-    if has_simulation():
-        for frame in range(scene.frame_start, start):
+    if first is not None:
+        for frame in range(first, start):
             scene.frame_set(frame)
     for index in range(count):
         scene.frame_set(start + index)

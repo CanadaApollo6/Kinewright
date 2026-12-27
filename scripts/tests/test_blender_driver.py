@@ -107,6 +107,7 @@ def build_scenes():
     render.pixel_aspect_x = 2
     render.filepath = '/out/scene-####'
     render.image_settings.color_management = 'OVERRIDE'
+    render.image_settings.display_settings.display_device = 'Display P3'
     render.image_settings.view_settings.view_transform = 'Standard'
     render.image_settings.media_type = 'VIDEO'
     scene.cycles.time_limit = 0.001
@@ -127,6 +128,29 @@ def build_scenes():
     files.file_output_items.new('RGBA', 'extra')
     tree.links.new(source.outputs['Image'], files.inputs[0])
     save('hostile')
+
+    # Layers of another scene, directly and inside a group.
+    scene, *_ = shot()
+    other = data.scenes.new('Other')
+    tree = scene.compositing_node_group = data.node_groups.new('Comp', 'CompositorNodeTree')
+    tree.interface.new_socket('Image', in_out='OUTPUT', socket_type='NodeSocketColor')
+    source, end = tree.nodes.new('CompositorNodeRLayers'), tree.nodes.new('NodeGroupOutput')
+    tree.links.new(source.outputs['Image'], end.inputs[0])
+    source.scene = None
+    save('layers-none')
+    source.scene = other
+    save('layers-other')
+    scene.render.use_compositing = False
+    save('layers-off')
+    scene.render.use_compositing = True
+    source.scene = scene
+    inner = data.node_groups.new('Inner', 'CompositorNodeTree')
+    inner.nodes.new('CompositorNodeRLayers').scene = other
+    tree.nodes.new('CompositorNodeGroup').node_tree = inner
+    save('layers-group')
+    inner.nodes.clear()
+    inner.nodes.new('CompositorNodeDefocus').scene = other
+    save('layers-defocus')
 
     scene, thing, material, glow = shot()
     scene.render.film_transparent = False
@@ -215,6 +239,10 @@ def build_scenes():
     scene.rigidbody_world.point_cache.frame_start = 0
     scene.rigidbody_world.point_cache.frame_end = 20
     save('physics')
+    scene.frame_start = 3
+    save('physics-early')
+    scene.rigidbody_world.point_cache.frame_start = -200000
+    save('physics-far')
 
     scene, thing, material, glow = shot()
     modifier = thing.modifiers.new('Nodes', 'NODES')
@@ -231,9 +259,29 @@ def build_scenes():
                            (move.outputs[0], last.inputs[1]), (last.outputs[0], end.inputs[0])):
         group.links.new(source, target)
     save('simulation')
+    scene.frame_start = 3
+    scene.use_custom_simulation_range, scene.simulation_frame_start = True, 0
+    save('simulation-early')
+    scene.use_custom_simulation_range = False
+    bake = modifier.bakes[0]
+    bake.use_custom_simulation_frame_range, bake.frame_start = True, 0
+    save('simulation-early-bake')
     modifier.bake_target = 'DISK'
+    save('simulation-disk-empty')
     modifier.bake_directory = '//bakes'
     save('simulation-disk')
+    # The folder Blender lists for particles whether or not they use it.
+    thing.modifiers.new('Dust', 'PARTICLE_SYSTEM')
+    modifier.bake_directory = '//blendcache_scene/'
+    save('simulation-disk-shared')
+    modifier.bake_directory = ''
+    bake.use_custom_path, bake.directory = True, '//blendcache_scene/'
+    save('simulation-disk-custom')
+    bake.directory = ''
+    save('simulation-disk-dust')
+    thing.modifiers.new('Smoke', 'FLUID').fluid_type = 'DOMAIN'
+    thing.modifiers['Smoke'].domain_settings.cache_directory = '//blendcache_scene/'
+    save('fluid')
 
     scene = new('Bare')
     scene.render.engine = 'BLENDER_WORKBENCH'
@@ -278,6 +326,10 @@ def read_png(path):
         above = bytes(line)
         rows.append(list(struct.iter_unpack('>4H', above)))
     return width, height, depth, colour, chunks, rows
+
+
+def colour_tags(path):
+    return [name for name in read_png(path)[4] if name in ('sRGB', 'gAMA', 'cHRM', 'iCCP', 'cICP')]
 
 
 def centre(path):
@@ -414,7 +466,11 @@ class SceneTests(unittest.TestCase):
         self.assertEqual(len(names), 4)
         self.assertEqual(self.inspect('packed')['unpacked'], [])
         for scene, names in (('caches', ['Cube', 'mesh.obj']), ('baked', ['Cube']),
-                             ('simulation', []), ('simulation-disk', ['bakes'])):
+                             ('simulation', []), ('simulation-disk', ['bakes']),
+                             ('simulation-disk-empty', []), ('simulation-disk-dust', []),
+                             ('simulation-disk-shared', ['blendcache_scene']),
+                             ('simulation-disk-custom', ['blendcache_scene']),
+                             ('fluid', ['blendcache_scene'])):
             with self.subTest(scene=scene):
                 self.assertEqual(self.inspect(scene)['unpacked'], names)
         self.assertEqual(len(self.inspect('crowded')['unpacked']), 32)
@@ -448,6 +504,7 @@ class SceneTests(unittest.TestCase):
         for index in range(3):
             path = out / f'frame-{index:06}.png'
             self.assertEqual(read_png(path)[:4], (64, 36, 16, 6))
+            self.assertEqual(colour_tags(path), ['sRGB', 'gAMA', 'cHRM'])
             centres.append(centre(path))
         # The cube moves 0.3 units a frame and is at the centre on scene frame 0.
         self.assertAlmostEqual(centres[1], 31.5, delta=0.5)
@@ -474,6 +531,21 @@ class SceneTests(unittest.TestCase):
         for index in range(3):
             name = f'frame-{index:06}.png'
             self.assertEqual(read_png(out / name)[5], read_png(plain / name)[5], name)
+            self.assertEqual(colour_tags(out / name), ['sRGB', 'gAMA', 'cHRM'])
+
+    def test_a_time_limit_cannot_cut_the_samples(self):
+        still = RENDER | {'end': -1, 'samples': 512}
+        frames = [read_png(self.succeed(scene, still)[1] / 'frame-000000.png')[5]
+                  for scene in ('basic', 'hostile')]
+        self.assertEqual(*frames)
+
+    def test_layers_of_another_scene_are_refused(self):
+        for scene in ('layers-other', 'layers-group', 'layers-defocus'):
+            with self.subTest(scene=scene):
+                self.refuse(scene, RENDER, 'another scene')
+        for scene in ('layers-none', 'layers-off'):
+            with self.subTest(scene=scene):
+                self.succeed(scene, RENDER | {'end': -1})
 
     def test_the_requested_camera_is_used(self):
         def area(path):
@@ -494,6 +566,19 @@ class SceneTests(unittest.TestCase):
                                  read_png(whole / 'frame-000007.png')[5])
                 self.assertNotEqual(read_png(whole / 'frame-000000.png')[5],
                                     read_png(whole / 'frame-000007.png')[5])
+
+    def test_a_simulation_that_starts_before_the_scene_is_replayed(self):
+        for scene in ('physics-early', 'simulation-early', 'simulation-early-bake'):
+            with self.subTest(scene=scene):
+                whole, late, last = (self.succeed(scene, RENDER | {'start': start, 'end': 6})[1]
+                                     for start in (0, 3, 6))
+                for out, first in ((late, 3), (last, 6)):
+                    for frame in range(first, 7):
+                        self.assertEqual(read_png(out / f'frame-{frame - first:06}.png')[5],
+                                         read_png(whole / f'frame-{frame:06}.png')[5], (first, frame))
+                self.assertNotEqual(read_png(whole / 'frame-000003.png')[5],
+                                    read_png(whole / 'frame-000006.png')[5])
+        self.refuse('physics-far', RENDER | {'start': 3, 'end': 3}, 'simulation starts')
 
     def test_unsupported_renders_are_refused(self):
         self.refuse('basic', RENDER | {'engine': 'cycles_gpu'}, 'GPU')
