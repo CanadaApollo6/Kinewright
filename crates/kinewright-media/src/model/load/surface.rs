@@ -11,15 +11,40 @@ use std::io::Cursor;
 pub(super) fn images(
     doc: &gltf::Document,
     bin: &[u8],
+    primitives: &mut [super::Primitive],
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<RgbaImage>, MediaError> {
     if doc.images().len() > 128 {
         return Err(invalid("Reduce the GLB to 128 embedded images."));
     }
-    let mut images = Vec::with_capacity(doc.images().len());
+    // Alternative images for optional extensions need not be decodable.
+    // Pack only the core textures sampled by the selected scene.
+    let mut slots = vec![None; doc.images().len()];
+    let mut sources = Vec::new();
+    for part in primitives {
+        let m = &mut part.material;
+        for texture in [
+            &mut m.color_map,
+            &mut m.metallic_roughness_map,
+            &mut m.normal_map,
+            &mut m.occlusion_map,
+            &mut m.emissive_map,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let source = texture.image;
+            texture.image = *slots[source].get_or_insert_with(|| {
+                sources.push(source);
+                sources.len() - 1
+            });
+        }
+    }
+    let mut images = Vec::with_capacity(sources.len());
     let mut pixels = 0_u64;
     let mut encoded = 0_u64;
-    for source in &doc.as_json().images {
+    for index in sources {
+        let source = &doc.as_json().images[index];
         check_cancel(cancelled)?;
         let format = match source.mime_type.as_ref().map(|mime| mime.0.as_str()) {
             Some("image/png") => ImageFormat::Png,

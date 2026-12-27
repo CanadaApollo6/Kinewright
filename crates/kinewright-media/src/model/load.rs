@@ -1,5 +1,5 @@
 use super::{Draw, Material, Primitive, Scene, Texture, Vertex, Wrap};
-use glam::{Mat4, Vec3};
+use glam::{DMat4, DVec3, Vec3};
 use kinewright_core::MediaError;
 use std::ops::Range;
 
@@ -13,7 +13,7 @@ mod tests;
 #[derive(Debug)]
 pub(crate) struct Rig {
     nodes: Vec<Node>,
-    normalize: Mat4,
+    normalize: DMat4,
 }
 
 #[derive(Debug)]
@@ -52,9 +52,9 @@ pub(crate) fn decode(bytes: &[u8], cancelled: &dyn Fn() -> bool) -> Result<Scene
     if geometry.triangles == 0 {
         return Err(invalid("The default scene has no visible triangles."));
     }
-    let bind = rig.draws(None)?;
-    rig.normalize = normalization(&geometry.primitives, &bind, cancelled)?;
-    let images = surface::images(&doc, &bin, cancelled)?;
+    rig.normalize = rig.normalization(&geometry.primitives, cancelled)?;
+    rig.draws(0.)?;
+    let images = surface::images(&doc, &bin, &mut geometry.primitives, cancelled)?;
     let mut scene = Scene {
         primitives: geometry.primitives,
         triangles: geometry.triangles,
@@ -142,21 +142,30 @@ impl Rig {
         }
         Ok(Self {
             nodes,
-            normalize: Mat4::IDENTITY,
+            normalize: DMat4::IDENTITY,
         })
     }
 
-    fn draws(&self, time: Option<f64>) -> Result<Vec<Draw>, MediaError> {
+    fn transforms(&self, time: Option<f64>) -> Result<Vec<DMat4>, MediaError> {
         let mut world = Vec::with_capacity(self.nodes.len());
-        let mut draws = Vec::new();
         for node in &self.nodes {
-            let parent = node.parent.map_or(Mat4::IDENTITY, |index| world[index]);
-            let matrix = parent * node.local.matrix(time)?;
-            let transform = self.normalize * matrix;
-            if !transform.is_finite() {
+            let parent = node.parent.map_or(DMat4::IDENTITY, |index| world[index]);
+            let matrix = parent * node.local.matrix(time)?.as_dmat4();
+            if !matrix.is_finite() {
                 return Err(invalid("GLB node transform exceeds the supported range."));
             }
             world.push(matrix);
+        }
+        Ok(world)
+    }
+
+    fn draws(&self, seconds: f64) -> Result<Vec<Draw>, MediaError> {
+        let mut draws = Vec::new();
+        for (node, world) in self.nodes.iter().zip(self.transforms(Some(seconds))?) {
+            let transform = (self.normalize * world).as_mat4();
+            if !transform.is_finite() {
+                return Err(invalid("GLB node transform exceeds the supported range."));
+            }
             draws.extend(node.parts.clone().map(|primitive| Draw {
                 primitive,
                 transform,
@@ -164,48 +173,54 @@ impl Rig {
         }
         Ok(draws)
     }
-}
 
-fn normalization(
-    primitives: &[Primitive],
-    draws: &[Draw],
-    cancelled: &dyn Fn() -> bool,
-) -> Result<Mat4, MediaError> {
-    let points = || {
-        draws.iter().flat_map(|draw| {
-            let part = &primitives[draw.primitive];
-            part.indices.iter().map(move |&i| {
-                draw.transform
-                    .transform_point3(Vec3::from(part.vertices[i as usize].position))
-            })
-        })
-    };
-    let mut min = Vec3::splat(f32::INFINITY);
-    let mut max = Vec3::splat(f32::NEG_INFINITY);
-    for (i, p) in points().enumerate() {
-        if i.is_multiple_of(4096) {
-            check_cancel(cancelled)?;
+    // Center in world space before rounding to the GPU format. Large offsets
+    // can otherwise round all three corners of a small face to the same point.
+    fn normalization(
+        &self,
+        primitives: &[Primitive],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<DMat4, MediaError> {
+        let transforms = self.transforms(None)?;
+        let visit = |point: &mut dyn FnMut(DVec3)| -> Result<(), MediaError> {
+            for (node, transform) in self.nodes.iter().zip(&transforms) {
+                for part in &primitives[node.parts.clone()] {
+                    for (i, face) in part.indices.as_chunks::<3>().0.iter().enumerate() {
+                        if i.is_multiple_of(4096) {
+                            check_cancel(cancelled)?;
+                        }
+                        let [a, b, c] = face.map(|index| {
+                            let vertex = Vec3::from(part.vertices[index as usize].position);
+                            transform.transform_point3(vertex.as_dvec3())
+                        });
+                        if !(a.is_finite() && b.is_finite() && c.is_finite()) {
+                            return Err(invalid("Invalid GLB vertex transform."));
+                        }
+                        if (b - a).cross(c - a) != DVec3::ZERO {
+                            point(a);
+                            point(b);
+                            point(c);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+        let mut min = DVec3::splat(f64::INFINITY);
+        let mut max = DVec3::splat(f64::NEG_INFINITY);
+        visit(&mut |p| {
+            min = min.min(p);
+            max = max.max(p);
+        })?;
+        let center = min * 0.5 + max * 0.5;
+        let mut radius_sq = 0_f64;
+        visit(&mut |p| radius_sq = radius_sq.max(p.distance_squared(center)))?;
+        if radius_sq <= 0. || !radius_sq.is_finite() {
+            return Err(invalid("The model has empty or invalid bounds."));
         }
-        if !p.is_finite() {
-            return Err(invalid("Invalid GLB vertex transform."));
-        }
-        min = min.min(p);
-        max = max.max(p);
+        let scale = radius_sq.sqrt().recip();
+        Ok(DMat4::from_scale(DVec3::splat(scale)) * DMat4::from_translation(-center))
     }
-    let center = min * 0.5 + max * 0.5;
-    let mut radius = 0_f32;
-    for (i, p) in points().enumerate() {
-        if i.is_multiple_of(4096) {
-            check_cancel(cancelled)?;
-        }
-        radius = radius.max(p.distance_squared(center));
-    }
-    let scale = radius.sqrt().recip();
-    let matrix = Mat4::from_scale(Vec3::splat(scale)) * Mat4::from_translation(-center);
-    if scale <= 0. || !matrix.is_finite() {
-        return Err(invalid("The model has empty or invalid bounds."));
-    }
-    Ok(matrix)
 }
 
 impl Scene {
@@ -213,7 +228,7 @@ impl Scene {
         if !seconds.is_finite() {
             return Err(invalid("Invalid model animation time."));
         }
-        self.rig.draws(Some(seconds))
+        self.rig.draws(seconds)
     }
 
     fn resident_bytes(&self) -> u64 {

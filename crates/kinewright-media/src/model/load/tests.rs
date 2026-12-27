@@ -639,7 +639,7 @@ fn rejects_oversized_sparse_animation_before_expanding_it() {
     let mut file = moving();
     let view = file.view(&[0]);
     file.root["accessors"][2] = json!({
-        "type":"VEC3", "count":500001, "componentType":5126,
+        "type":"VEC3", "count":500_001, "componentType":5126,
         "sparse":{"count":1,"indices":{"componentType":5121,"bufferView":view},"values":{"bufferView":2}}
     });
     file.refused("500,000");
@@ -649,7 +649,7 @@ fn rejects_oversized_sparse_animation_before_expanding_it() {
 fn fit_preserves_a_small_mesh_far_from_the_world_origin() {
     let mut file = Fixture::triangle();
     file.root["nodes"] = json!([
-        {"translation":[1000000,1000000,0],"rotation":[0,0,0.70710678,0.70710678],"children":[1]},
+        {"translation":[1_000_000,1_000_000,0],"rotation":[0,0,std::f32::consts::FRAC_1_SQRT_2,std::f32::consts::FRAC_1_SQRT_2],"children":[1]},
         {"mesh":0,"scale":[-0.01,0.02,0.01]}
     ]);
     let scene = file.load().unwrap();
