@@ -325,8 +325,8 @@ whether scripts ran.
 The hash of that record identifies the render. The movie name also includes the file digest.
 Save As copies stored scenes. As with other imported media, the new project still points to the original
 movie paths. Keep those movies in place. Asking for the same render again returns the stored one, and a Blender
-update does not discard old ones. A re-render you ask for makes a new clip beside the first. After a cancel, a retry
-starts at the first missing frame.
+update leaves old ones intact. After a cancellation, **Render** resumes at the first missing frame.
+**Re-render** always starts at the first requested frame and makes a new clip beside the first.
 
 **When the source file changes,** nothing on the timeline changes. The card says **Newer file found**. **Update**
 copies the new file and swaps it in one operation. For a scene, the old render keeps playing until you render again
@@ -382,6 +382,16 @@ highest observed cgroup memory use. This is one run per engine on this laptop.
 All twenty PNGs had valid checksums, 16-bit RGBA data and an sRGB tag. Each ten-frame sequence
 contained ten different images. The NVIDIA device appeared in `nvidia-smi` but CUDA initialization
 returned no device. The GPU request stopped without substituting CPU rendering.
+
+For each sequence, we packaged the ten frames into a MOV at 24000/1001 fps and decoded it five times
+with a warm file cache and one FFmpeg thread. The median time per frame was 30.11 ms for EEVEE
+and 27.05 ms for Cycles CPU. A frame lasts 41.71 ms at that rate. The measurement covers packet reads
+and native 16-bit decoding. Colour conversion, compositing and display take additional time.
+
+To test import, preview, cancellation, resume and cache reuse with a generated scene, set
+`KINEWRIGHT_TEST_BLENDER` to the absolute path of a supported Blender executable and run
+`cargo test --locked -p kinewright-project --test blender_render -- --ignored` in a user systemd session
+with bubblewrap installed. The test uses a temporary preferences directory and Cycles on the CPU.
 
 ## What stays from BL0
 
