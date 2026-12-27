@@ -1,7 +1,7 @@
 //! Operation arguments contain project-local IDs. A selection can omit the
 //! import that assigned one, or replay against a different import at that ID.
 
-use kinewright_core::{ClipContent, ClipId, ModelAssetId};
+use kinewright_core::{Clip, ClipId, CompositeId, ModelAssetId};
 
 use super::{BTreeSet, BranchComparison, BranchError, Document, IncidentSubject, Operation};
 
@@ -10,7 +10,7 @@ impl BranchComparison {
     /// any edits left on a branch after a partial cherry-pick.
     ///
     /// # Errors
-    /// Refuses invalid indices or a change to the model bytes an edit depends on.
+    /// Refuses invalid indices or a change to the model file or screen an edit depends on.
     /// Core still validates the complete transaction and gates its live revision.
     pub fn check_model_replay(
         &self,
@@ -97,15 +97,23 @@ pub(super) fn unverified(
 pub(super) struct ModelInput<'a> {
     clip: Option<ClipId>,
     model: ModelAssetId,
+    screen: Option<(CompositeId, &'a str)>,
     // The same identity as the model store and history grant. Paths and
     // display names are provenance and need not match.
     bytes: Option<(&'a str, u64)>,
 }
 
-fn binding(document: &Document, clip: Option<ClipId>, model: ModelAssetId) -> ModelInput<'_> {
+fn binding<'a>(
+    document: &'a Document,
+    clip: Option<&'a Clip>,
+    model: ModelAssetId,
+) -> ModelInput<'a> {
     ModelInput {
-        clip,
+        clip: clip.map(|clip| clip.id),
         model,
+        screen: clip
+            .and_then(|clip| clip.content.model_screen())
+            .map(|screen| (screen.shot, screen.part.as_str())),
         bytes: document
             .model_asset(model)
             .map(|asset| (asset.sha256.as_str(), asset.byte_len)),
@@ -203,6 +211,10 @@ fn inputs<'a>(document: &'a Document, operation: &'a Operation) -> BTreeSet<Mode
         }
         Operation::AddCompositeClip { composite, .. }
         | Operation::RemoveComposite { composite } => shots.push(*composite),
+        Operation::SetModelScreen {
+            screen: Some(screen),
+            ..
+        } => shots.push(screen.shot),
         Operation::RemoveTrack { track }
         | Operation::SetClipTrackMatte {
             matte: Some(kinewright_core::TrackMatte { track, .. }),
@@ -223,21 +235,20 @@ fn inputs<'a>(document: &'a Document, operation: &'a Operation) -> BTreeSet<Mode
 
 fn visit_sources<'a>(
     document: &'a Document,
-    mut clips: Vec<&'a kinewright_core::Clip>,
-    mut shots: Vec<kinewright_core::CompositeId>,
+    mut clips: Vec<&'a Clip>,
+    mut shots: Vec<CompositeId>,
     mut tracks: Vec<kinewright_core::TrackId>,
-    mut bind: impl FnMut(Option<ClipId>, ModelAssetId),
+    mut bind: impl FnMut(Option<&'a Clip>, ModelAssetId),
 ) {
     let mut visited_tracks = BTreeSet::new();
     let mut visited_shots = BTreeSet::new();
     let mut parents = BTreeSet::new();
     loop {
         if let Some(clip) = clips.pop() {
-            match clip.content {
-                ClipContent::Model(ref model) => bind(Some(clip.id), model.asset()),
-                ClipContent::Composite(id) => shots.push(id),
-                _ => {}
+            if let Some(model) = clip.content.model_asset() {
+                bind(Some(clip), model);
             }
+            shots.extend(clip.content.pictured_shot());
             tracks.extend(clip.track_matte.map(|matte| matte.track));
             if let Some(id) = clip.parent.as_ref().and_then(|link| link.clip)
                 && parents.insert(id)
