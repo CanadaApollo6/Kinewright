@@ -1,7 +1,10 @@
 //! Names the drawn surfaces that can show a shot. A stable key depends only on
 //! the file's own names. Every other surface is tied to the exact file bytes.
 
-use super::{Primitive, Scene, check_cancel, valid_name};
+use super::{
+    Primitive, Scene, check_cancel,
+    identity::{FileDigest, digest, label, named},
+};
 use glam::Vec2;
 use kinewright_core::MediaError;
 use std::collections::HashMap;
@@ -15,12 +18,14 @@ pub(crate) struct ScreenPart {
     pub(crate) bounds: [f32; 4],
 }
 
-/// One entry for each draw of the rig. `sources` holds the glTF node of each rig node.
+/// One entry for each draw of the rig. `sources` holds the glTF node of each rig node,
+/// and `paths` its name.
 pub(super) fn read(
     root: &gltf::json::Root,
     sources: &[usize],
     scene: &Scene,
-    bytes: &[u8],
+    paths: &[Option<String>],
+    file: &mut FileDigest<'_>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<Option<ScreenPart>>, MediaError> {
     let mut surfaces = Vec::with_capacity(scene.primitives.len());
@@ -28,34 +33,21 @@ pub(super) fn read(
         surfaces.push(surface(primitive, cancelled)?);
     }
     let nodes = &scene.rig.nodes;
-    // Chain digests from parent to child, so a deep hierarchy is never spelled out per draw.
-    let mut paths: Vec<Option<String>> = Vec::with_capacity(nodes.len());
     let mut meshes_at = HashMap::new();
-    for (node, &source) in nodes.iter().zip(sources) {
-        check_cancel(cancelled)?;
-        let parent = node
-            .parent
-            .map_or(Some(""), |index| paths[index].as_deref());
-        let name = root.nodes[source].name.as_deref().filter(|s| named(s));
-        let path = parent.zip(name).map(|(parent, name)| {
-            let fields = ["kinewright model path 1", parent, name];
-            digest(&fields.map(str::as_bytes))
-        });
+    for (node, path) in nodes.iter().zip(paths) {
         if let Some(path) = path.as_ref().filter(|_| !node.parts.is_empty()) {
-            *meshes_at.entry(path.clone()).or_insert(0) += 1;
+            *meshes_at.entry(path).or_insert(0) += 1;
         }
-        paths.push(path);
     }
 
-    let mut file = None;
     let mut parts = Vec::with_capacity(nodes.iter().map(|node| node.parts.len()).sum());
-    for ((node, &source), path) in nodes.iter().zip(sources).zip(&paths) {
+    for ((node, &source), path) in nodes.iter().zip(sources).zip(paths) {
         check_cancel(cancelled)?;
         let source = &root.nodes[source];
         let Some(mesh) = source.mesh else {
             continue;
         };
-        let path = path.as_ref().filter(|&path| meshes_at[path] == 1);
+        let path = path.as_ref().filter(|path| meshes_at[path] == 1);
         let materials = root.meshes[mesh.value()].primitives.iter().map(|part| {
             part.material
                 .and_then(|index| root.materials[index.value()].name.as_deref())
@@ -90,13 +82,9 @@ pub(super) fn read(
                 // A draw number here would change the key when the file is reordered.
                 (label.unwrap_or("Part".into()), '#', digest(&fields))
             } else {
-                let file = match &mut file {
-                    Some(file) => file,
-                    None => file.insert(file_digest(bytes, cancelled)?),
-                };
                 let fields = [
                     b"kinewright model draw 1",
-                    file.as_bytes(),
+                    file.hex(cancelled)?.as_bytes(),
                     &draw.to_le_bytes(),
                     &uv.to_le_bytes(),
                 ];
@@ -111,54 +99,6 @@ pub(super) fn read(
         }
     }
     Ok(parts)
-}
-
-fn named(name: &str) -> bool {
-    valid_name(name) && !name.trim().is_empty()
-}
-
-fn file_digest(bytes: &[u8], cancelled: &dyn Fn() -> bool) -> Result<String, MediaError> {
-    use std::fmt::Write as _;
-    let mut hash = kinewright_hash::Sha256::new();
-    for chunk in bytes.chunks(1024 * 1024) {
-        check_cancel(cancelled)?;
-        hash.update(chunk);
-    }
-    let mut encoded = String::with_capacity(64);
-    for byte in hash.finalize() {
-        let _ = write!(encoded, "{byte:02x}");
-    }
-    Ok(encoded)
-}
-
-fn digest(fields: &[&[u8]]) -> String {
-    let mut data = Vec::new();
-    for field in fields {
-        data.extend((field.len() as u64).to_le_bytes());
-        data.extend_from_slice(field);
-    }
-    crate::sha256_bytes(&data)
-}
-
-/// Up to 31 bytes of readable text. Many draws can share one very long name.
-fn label(name: &str) -> Option<String> {
-    let mut text = String::new();
-    for c in name.chars().take(256) {
-        let c = if c.is_control() || matches!(c, '"' | '\\' | '#' | '@') {
-            ' '
-        } else {
-            c
-        };
-        if text.is_empty() && c.is_whitespace() {
-            continue;
-        }
-        if text.len() + c.len_utf8() > 31 {
-            break;
-        }
-        text.push(c);
-    }
-    text.truncate(text.trim_end().len());
-    (!text.is_empty()).then_some(text)
 }
 
 type Surface = (u32, [f32; 4]);

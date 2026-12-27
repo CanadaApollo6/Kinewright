@@ -7,6 +7,7 @@ use std::ops::Range;
 mod animation;
 mod document;
 mod geometry;
+mod identity;
 mod screen;
 mod surface;
 #[cfg(test)]
@@ -79,7 +80,9 @@ pub(crate) fn decode(bytes: &[u8], cancelled: &dyn Fn() -> bool) -> Result<Scene
         return Err(invalid("Reduce the decoded model to 256 MiB or less."));
     }
     // Added after the limit, so that it cannot turn away a model that fits.
-    scene.rig.parts = screen::read(&root, &sources, &scene, bytes, cancelled)?;
+    let paths = identity::paths(&root, &scene.rig.nodes, &sources, cancelled)?;
+    let mut file = identity::FileDigest::new(bytes);
+    scene.rig.parts = screen::read(&root, &sources, &scene, &paths, &mut file, cancelled)?;
     let rig = &mut scene.rig;
     rig.catalog = (0..rig.parts.len())
         .filter(|&i| rig.parts[i].is_some())
