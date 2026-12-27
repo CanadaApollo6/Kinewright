@@ -16,11 +16,11 @@ pub(super) const MAX_FPS_NUM: u32 = 1_000_000;
 pub(super) const MAX_FPS_DEN: u32 = 100_000;
 
 pub(super) fn check_wire_size(bytes: &[u8], label: &str) -> Result<(), String> {
-    if bytes.is_empty() {
-        return Err(format!("{label} is empty"));
-    }
     if bytes.len() > MAX_WIRE_BYTES {
         return Err(format!("{label} exceeds {MAX_WIRE_BYTES} bytes"));
+    }
+    if bytes.trim_ascii_start().first() != Some(&b'{') {
+        return Err(format!("{label} must be a JSON object"));
     }
     Ok(())
 }

@@ -713,7 +713,10 @@ fn render_record_key_is_deterministic_and_invalidates_on_every_independent_setti
     let base = sample_record();
     let base_key = base.key().expect("baseline key");
     assert_canonical_sha256(&base_key);
-    assert_eq!(base.key().expect("deterministic key"), base_key);
+    assert_eq!(
+        base_key,
+        "b74ee753cb2ed7bf47b37937596302f5b5b477a2c1fae7aebc8c271495ad164c"
+    );
 
     let encoded = serde_json::to_vec(&base).expect("serialize record");
     let decoded: RenderRecord = serde_json::from_slice(&encoded).expect("deserialize record");
@@ -901,4 +904,9 @@ fn render_record_key_rejects_invalid_hashes_scripts_bounds_and_versions() {
     ] {
         assert!(bad_record.key().is_err());
     }
+}
+
+#[test]
+fn positional_array_cannot_stand_in_for_a_completion_object() {
+    assert!(parse_completion(b"[10,false]", 10).is_err());
 }
