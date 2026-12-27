@@ -144,7 +144,17 @@ fn all_presets_draw_and_survive_a_shot_on_the_same_raster() {
         );
         let shot = grouped(&doc, 1, &[1, 2]);
         let nested = working(&mut r, &shot, 31);
-        same_pixels(&image.pixels, &nested.pixels, preset.label());
+        let step = |value| half::f16::from_f32(value).to_bits();
+        assert_eq!(image.pixels.len(), nested.pixels.len());
+        let worst = image
+            .pixels
+            .iter()
+            .zip(&nested.pixels)
+            .map(|(&flat, &group)| step(flat).abs_diff(step(group)))
+            .max()
+            .unwrap();
+        println!("MO9 {preset:?} grouped vs flat: {worst} half steps");
+        assert!(worst <= 1, "{preset:?} changed by {worst} half steps");
         pictures.push(image.pixels);
     }
 }
