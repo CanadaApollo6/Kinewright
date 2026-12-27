@@ -1,7 +1,20 @@
-//! Typed Blender worker protocol and render cache identity.
+//! Isolated local Blender jobs, project scene storage and rendered media.
 
 mod protocol;
 
 pub use protocol::{
     Engine, INSPECT_REQUEST, RenderRecord, RenderSettings, SceneInfo, Version, parse_completion,
 };
+
+mod files;
+mod jobs;
+mod launch;
+mod preferences;
+mod scenes;
+
+pub use jobs::{Job, Progress, active_job, cancel_job};
+pub use preferences::{Installation, script_decision, scripts_allowed, set_scripts_allowed};
+pub(crate) use scenes::copy_scene;
+pub use scenes::{Inspected, source_changed};
+mod render;
+pub use render::{Rendered, preview};
