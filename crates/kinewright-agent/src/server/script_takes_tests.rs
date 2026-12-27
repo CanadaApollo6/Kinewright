@@ -191,6 +191,37 @@ fn the_first_longest_gap_names_its_words_on_the_recording_clock() {
 }
 
 #[test]
+fn the_two_edges_of_a_take_distinguish_rounding_from_overlap() {
+    let read = |starts: [i64; 5]| {
+        let TranscriptStatus::Ready(mut transcript) = heard(1, "So. Wait for it. Now.") else {
+            unreachable!()
+        };
+        for (word, start) in Arc::make_mut(&mut transcript).words.iter_mut().zip(starts) {
+            word.source_start = TimeCode(start);
+            word.source_end = TimeCode(start + 8);
+        }
+        let (_, body) = ask(
+            &request("Wait for it."),
+            &[TranscriptStatus::Ready(transcript)],
+        )
+        .unwrap();
+        body["lines"][0]["takes"][0].clone()
+    };
+    let rounded = read([10, 17, 24, 40, 47]);
+    assert!(rounded.get("check").is_none());
+    assert_eq!(rounded["gap"]["ms"], 267);
+    assert_eq!(
+        (&rounded["before"]["gap"], &rounded["after"]["gap"]),
+        (&json!(0), &json!(0))
+    );
+
+    let overlap = read([11, 17, 24, 40, 46]);
+    assert_eq!(overlap["check"], json!(["word_times"]));
+    assert_eq!(overlap["before"]["gap"], -2);
+    assert_eq!(overlap["after"]["gap"], -2);
+}
+
+#[test]
 fn a_clipped_gap_label_keeps_the_original_word_index_and_boundaries() {
     let word = "a".repeat(80);
     let line = format!("{word} now.");
@@ -207,12 +238,14 @@ fn a_clipped_gap_label_keeps_the_original_word_index_and_boundaries() {
 fn a_changed_recording_cannot_supply_an_alternative_or_continue_a_page() {
     let mut recording = asset(1);
     let mut query = request(&"Wait here.\n".repeat(20));
+    // Keep searchability and transcript status fixed across the metadata changes.
     let run = |query: &Request, asset: &MediaAsset| {
-        let source = Source::new(asset, heard(1, "Wait here."));
+        let source = Source::new(asset, TranscriptStatus::NoSpeech);
         reply(query, TimelineRevision(0), &[source])
     };
     let (_, body) = run(&query, &recording).unwrap();
     query.cursor = Some(body["next_cursor"].as_str().unwrap().to_string());
+    assert!(run(&query, &recording).is_ok());
     recording.duration = TimeCode(17);
     assert!(run(&query, &recording).is_err());
 
@@ -222,7 +255,8 @@ fn a_changed_recording_cannot_supply_an_alternative_or_continue_a_page() {
     retimed.fps = Rational::new(24, 1).unwrap();
     for other in [replaced, retimed] {
         assert!(run(&query, &other).is_err());
-        let (_, page) = run(&request("Wait here."), &other).unwrap();
+        let source = Source::new(&other, heard(1, "Wait here."));
+        let (_, page) = reply(&request("Wait here."), TimelineRevision(0), &[source]).unwrap();
         assert_eq!(page["recordings"][0]["searched"], false);
         assert_eq!(page["lines"][0]["state"], "search_incomplete");
         assert_eq!(page["lines"][0]["takes_total"], 0);
