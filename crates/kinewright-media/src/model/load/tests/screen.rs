@@ -170,11 +170,14 @@ fn pinned(file: &mut Fixture, draw: usize) {
     let scene = file.load().unwrap();
     assert!(!stable(&scene, draw), "{}", key(&scene, draw));
     assert_eq!(key(&file.load().unwrap(), draw), key(&scene, draw));
-    file.root["asset"]["extras"] = json!("another export");
+    file.root["asset"]["generator"] = json!("another export");
     let changed = file.load().unwrap();
     check(&changed);
     assert!(changed.screen_draw(key(&scene, draw)).is_none());
-    file.root["asset"].as_object_mut().unwrap().remove("extras");
+    file.root["asset"]
+        .as_object_mut()
+        .unwrap()
+        .remove("generator");
 }
 
 #[test]
@@ -202,7 +205,7 @@ fn anonymous_overlong_and_duplicate_paths_are_pinned_to_the_file() {
     assert_ne!(key(&scene, 0), key(&scene, 1));
     assert!(stable(&scene, 2));
     // Byte changes do not disturb the surfaces that do have names.
-    file.root["asset"]["extras"] = json!(1);
+    file.root["asset"]["generator"] = json!("another export");
     assert_eq!(key(&file.load().unwrap(), 2), key(&scene, 2));
     let mut longest = surface(json!([{"name":"n".repeat(256), "mesh":0}]));
     assert!(stable(&longest.load().unwrap(), 0));
@@ -530,31 +533,53 @@ fn an_enormous_shared_name_is_not_copied_for_each_draw() {
     }
 }
 
+/// The outcome, and how often the load asked whether to stop.
+fn polled(bytes: &[u8], limit: usize) -> (Result<Scene, MediaError>, usize) {
+    let polls = std::cell::Cell::new(0);
+    let result = decode(bytes, &|| {
+        polls.set(polls.get() + 1);
+        polls.get() > limit
+    });
+    (result, polls.get())
+}
+
 #[test]
 fn every_check_for_cancellation_stops_the_load() {
     let mut file = surface(json!([{"name":"Phone", "mesh":0}, {"mesh":0}]));
     file.root["scenes"][0]["nodes"] = json!([0, 1]);
     let bytes = file.glb();
-    let run = |limit| {
-        let polls = std::cell::Cell::new(0);
-        let result = decode(&bytes, &|| {
-            polls.set(polls.get() + 1);
-            polls.get() > limit
-        });
-        (result, polls.get())
-    };
-    let (scene, total) = run(usize::MAX);
+    let (scene, total) = polled(&bytes, usize::MAX);
     assert_eq!(scene.unwrap().screen_parts().len(), 2);
     for limit in 0..total {
-        assert!(matches!(run(limit).0, Err(MediaError::Cancelled)));
+        assert!(matches!(
+            polled(&bytes, limit).0,
+            Err(MediaError::Cancelled)
+        ));
     }
-    // The catalog adds its own checks after the geometry and textures are read.
-    file.root["meshes"][0]["primitives"][0]["attributes"] = json!({"POSITION":0});
-    let plain = std::cell::Cell::new(0);
-    decode(&file.glb(), &|| {
-        plain.set(plain.get() + 1);
-        false
-    })
-    .unwrap();
-    assert!(total > plain.get());
+}
+
+#[test]
+fn hashing_a_file_and_scanning_uvs_ask_whether_to_stop() {
+    let count = |file: &Fixture| {
+        let (scene, polls) = polled(&file.glb(), usize::MAX);
+        assert_eq!(scene.unwrap().screen_parts().len(), 1);
+        polls
+    };
+    // Only an unnamed surface needs the digest of the whole file.
+    let mut file = surface(json!([{"name":"Display", "mesh":0}]));
+    file.view(&vec![0; 3 * 1024 * 1024]);
+    let named = count(&file);
+    file.root["nodes"] = json!([{"mesh":0}]);
+    assert!(count(&file) >= named + 3);
+    // A second UV set is a second pass over 5,000 faces.
+    let mut file = super::indexed(4, &[0, 1, 2].repeat(5000));
+    let good = file.floats("VEC2", &[0., 0., 1., 0., 0., 1., 1., 1.]);
+    let flat = file.floats("VEC2", &[0.; 8]);
+    let mut polls = |first: usize, second: usize| {
+        let attributes = json!({"POSITION":0,"TEXCOORD_0":first,"TEXCOORD_1":second});
+        file.root["meshes"][0]["primitives"][0]["attributes"] = attributes;
+        count(&file)
+    };
+    let one = polls(good, flat);
+    assert_eq!(polls(flat, good), one + 2);
 }

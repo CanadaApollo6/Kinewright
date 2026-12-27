@@ -16,6 +16,10 @@ mod tests;
 pub(crate) struct Rig {
     nodes: Vec<Node>,
     normalize: DMat4,
+    /// Lowest point of the normalized bind pose.
+    floor: f32,
+    /// What each draw can show, in the order of `draws`.
+    parts: Vec<Option<ScreenPart>>,
 }
 
 #[derive(Debug)]
@@ -50,19 +54,20 @@ pub(crate) fn decode(bytes: &[u8], cancelled: &dyn Fn() -> bool) -> Result<Scene
     }
     let mut animation = animation::read(&doc, &bin, cancelled)?;
     let mut geometry = geometry::Geometry::new(&doc);
-    let mut rig = Rig::read(&doc, &bin, &mut geometry, &mut animation, cancelled)?;
+    let (mut rig, sources) = Rig::read(&doc, &bin, &mut geometry, &mut animation, cancelled)?;
     if geometry.triangles == 0 {
         return Err(invalid("The default scene has no visible triangles."));
     }
-    rig.normalize = rig.normalization(&geometry.primitives, cancelled)?;
+    (rig.normalize, rig.floor) = rig.normalization(&geometry.primitives, cancelled)?;
     rig.draws(0.)?;
     let images = surface::images(&doc, &bin, &mut geometry.primitives, cancelled)?;
+    let mut root = doc.into_json();
     let mut scene = Scene {
         primitives: geometry.primitives,
         triangles: geometry.triangles,
         images,
         animation: animation.name,
-        ignored_extensions: doc.into_json().extensions_used,
+        ignored_extensions: std::mem::take(&mut root.extensions_used),
         rig,
         byte_cost: 0,
     };
@@ -70,6 +75,9 @@ pub(crate) fn decode(bytes: &[u8], cancelled: &dyn Fn() -> bool) -> Result<Scene
     if scene.byte_cost > 256 * 1024 * 1024 {
         return Err(invalid("Reduce the decoded model to 256 MiB or less."));
     }
+    // Added after the limit, so that it cannot turn away a model that fits.
+    scene.rig.parts = screen::read(&root, &sources, &scene, bytes, cancelled)?;
+    scene.byte_cost = scene.resident_bytes();
     check_cancel(cancelled)?;
     Ok(scene)
 }
@@ -81,7 +89,7 @@ impl Rig {
         geometry: &mut geometry::Geometry,
         animation: &mut animation::Animation,
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<Self, MediaError> {
+    ) -> Result<(Self, Vec<usize>), MediaError> {
         let root = doc.as_json();
         let scene = doc
             .default_scene()
@@ -122,6 +130,7 @@ impl Rig {
             stack.push((index, None));
         }
         let mut nodes = Vec::new();
+        let mut sources = Vec::new();
         while let Some((index, parent)) = stack.pop() {
             check_cancel(cancelled)?;
             let node = &root.nodes[index];
@@ -141,11 +150,15 @@ impl Rig {
                 parts,
                 local,
             });
+            sources.push(index);
         }
-        Ok(Self {
+        let rig = Self {
             nodes,
             normalize: DMat4::IDENTITY,
-        })
+            floor: 0.,
+            parts: Vec::new(),
+        };
+        Ok((rig, sources))
     }
 
     fn transforms(&self, time: Option<f64>) -> Result<Vec<(DMat4, f64)>, MediaError> {
@@ -194,7 +207,7 @@ impl Rig {
         &self,
         primitives: &[Primitive],
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<DMat4, MediaError> {
+    ) -> Result<(DMat4, f32), MediaError> {
         let transforms = self.transforms(None)?;
         let visit = |point: &mut dyn FnMut(DVec3)| -> Result<(), MediaError> {
             for (node, (transform, _)) in self.nodes.iter().zip(&transforms) {
@@ -241,7 +254,9 @@ impl Rig {
             return Err(invalid("The model has empty or invalid bounds."));
         }
         let scale = radius_sq.sqrt().recip();
-        Ok(DMat4::from_scale(DVec3::splat(scale)) * DMat4::from_translation(-center))
+        let floor = ((min - center) * scale).as_vec3().y;
+        let normalize = DMat4::from_scale(DVec3::splat(scale)) * DMat4::from_translation(-center);
+        Ok((normalize, floor))
     }
 }
 
@@ -253,20 +268,27 @@ impl Scene {
         self.rig.draws(seconds)
     }
 
-    pub(crate) fn screen_part(&self, _draw: usize) -> Option<&ScreenPart> {
-        None
+    /// The surface of one draw from `pose`, if it can show a shot.
+    pub(crate) fn screen_part(&self, draw: usize) -> Option<&ScreenPart> {
+        self.rig.parts.get(draw)?.as_ref()
     }
 
+    /// Every surface key, sorted and without repeats.
     pub(crate) fn screen_parts(&self) -> Vec<String> {
-        Vec::new()
+        let parts = self.rig.parts.iter().flatten();
+        let mut keys = parts.map(|part| part.key.clone()).collect::<Vec<_>>();
+        keys.sort_unstable();
+        keys
     }
 
-    pub(crate) fn screen_draw(&self, _key: &str) -> Option<usize> {
-        None
+    pub(crate) fn screen_draw(&self, key: &str) -> Option<usize> {
+        let matches = |part: &Option<ScreenPart>| part.as_ref().is_some_and(|p| p.key == key);
+        self.rig.parts.iter().position(matches)
     }
 
+    /// Height of the model's foot in the bind pose, before its look is applied.
     pub(crate) fn floor_y(&self) -> f32 {
-        0.
+        self.rig.floor
     }
 
     fn resident_bytes(&self) -> u64 {
@@ -274,6 +296,7 @@ impl Scene {
             + storage(&self.primitives)
             + storage(&self.images)
             + storage(&self.rig.nodes)
+            + storage(&self.rig.parts)
             + storage(&self.ignored_extensions)
             + self.animation.as_ref().map_or(0, String::capacity);
         for p in &self.primitives {
@@ -281,6 +304,9 @@ impl Scene {
         }
         for node in &self.rig.nodes {
             bytes += node.local.heap_bytes();
+        }
+        for part in self.rig.parts.iter().flatten() {
+            bytes += part.key.capacity();
         }
         for image in &self.images {
             bytes += image.as_raw().capacity();
