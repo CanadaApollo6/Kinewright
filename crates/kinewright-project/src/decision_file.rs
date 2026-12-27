@@ -199,14 +199,18 @@ impl Snapshot {
     /// Refuses detached or changed history, different bytes, lost ownership and IO failures.
     pub fn after_save(
         &self,
+        source: &LockfileHandle,
         writer: &LockfileHandle,
         published: &[u8],
-        save_as: bool,
     ) -> Result<Self, String> {
         if !self.is_bound() {
             return Err(DETACHED.into());
         }
-        if !save_as {
+        self.check_claim(source)?;
+        let save_as = source.resolved_identity() != writer.resolved_identity();
+        if save_as {
+            self.check_files(&source.io_path())?;
+        } else {
             self.check_claim(writer)?;
         }
         let target = Self {
@@ -216,15 +220,20 @@ impl Snapshot {
             log: if save_as { None } else { self.log.clone() },
         };
         target.verify(writer)?;
-        if !self.exists() {
+        if !self.exists() || (save_as && self.body().is_empty()) {
             storage::check_project(&writer.io_path(), &target.project)?;
             if save_as {
-                self.check_files(&self.path)?;
+                self.verify(source)?;
             }
             target.verify(writer)?;
             return Ok(target);
         }
-        target.publish(writer, self.body(), save_as, save_as.then_some(self))
+        target.publish(
+            writer,
+            self.body(),
+            save_as,
+            save_as.then_some((self, source)),
+        )
     }
 
     fn publish(
@@ -232,7 +241,7 @@ impl Snapshot {
         writer: &LockfileHandle,
         body: &[u8],
         fresh_id: bool,
-        source: Option<&Self>,
+        source: Option<(&Self, &LockfileHandle)>,
     ) -> Result<Self, String> {
         let previous = self.log.as_ref().map(|log| &log.data);
         let data = Envelope::encode(previous, &writer.claim, &self.project, body, fresh_id)?;
@@ -242,14 +251,14 @@ impl Snapshot {
             &data.bytes,
             self.exists(),
             || {
-                if let Some(source) = source {
-                    storage::check_project(&source.path, &source.project)?;
+                if let Some((snapshot, owner)) = source {
+                    storage::check_project(&owner.io_path(), &snapshot.project)?;
                 }
                 storage::check_project(&path, &self.project)
             },
             || {
-                if let Some(source) = source {
-                    source.check_files(&source.path)?;
+                if let Some((snapshot, owner)) = source {
+                    snapshot.verify(owner)?;
                 }
                 self.verify(writer)
             },

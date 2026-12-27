@@ -58,16 +58,22 @@ fn absence_survives_saves_and_never_overwrites_a_late_arrival() {
     assert!(empty.reattach(&writer).is_err());
     empty.verify(&writer).unwrap();
     crate::write_file_atomic(&project.path, &project.bytes).unwrap();
-    let saved = empty.after_save(&writer, &project.bytes, false).unwrap();
+    let saved = empty.after_save(&writer, &writer, &project.bytes).unwrap();
     assert!(!saved.exists());
     assert!(!project.log.exists());
     let copy = Project::new();
     let destination = copy.lock();
-    let fork = saved.after_save(&destination, &copy.bytes, true).unwrap();
+    let fork = saved
+        .after_save(&writer, &destination, &copy.bytes)
+        .unwrap();
     assert!(!fork.exists());
     assert!(!copy.log.exists());
     fs::write(&copy.log, b"unrelated").unwrap();
-    assert!(saved.after_save(&destination, &copy.bytes, true).is_err());
+    assert!(
+        saved
+            .after_save(&writer, &destination, &copy.bytes)
+            .is_err()
+    );
     assert!(fork.verify(&destination).is_err());
     assert!(fork.replace(&destination, GOAL).is_err());
     assert_eq!(fs::read(&copy.log).unwrap(), b"unrelated");
@@ -90,7 +96,7 @@ fn private_log_survives_reopening_but_snapshots_cannot_change_claims() {
     let next = project.lock();
     assert!(saved.verify(&next).is_err());
     assert!(saved.replace(&next, STYLE).is_err());
-    assert!(saved.after_save(&next, &project.bytes, false).is_err());
+    assert!(saved.after_save(&next, &next, &project.bytes).is_err());
     let reopened = project.read(&next);
     assert!(reopened.exists() && reopened.is_bound());
     assert_eq!(reopened.head(), saved.head());
@@ -114,11 +120,15 @@ fn identical_project_replacement_detaches_until_explicit_reattachment() {
     assert!(detached.exists() && !detached.is_bound());
     assert_eq!(detached.body(), GOAL);
     assert!(detached.replace(&writer, STYLE).is_err());
-    assert!(detached.after_save(&writer, &project.bytes, false).is_err());
+    assert!(
+        detached
+            .after_save(&writer, &writer, &project.bytes)
+            .is_err()
+    );
     let copy = Project::new();
     assert!(
         detached
-            .after_save(&copy.lock(), &copy.bytes, true)
+            .after_save(&writer, &copy.lock(), &copy.bytes)
             .is_err()
     );
     assert!(!copy.log.exists());
@@ -139,7 +149,7 @@ fn save_rebinds_atomic_and_in_place_publications_without_advancing_history() {
     let head = saved.head();
     project.bytes.push(b' ');
     crate::write_file_atomic(&project.path, &project.bytes).unwrap();
-    saved = saved.after_save(&writer, &project.bytes, false).unwrap();
+    saved = saved.after_save(&writer, &writer, &project.bytes).unwrap();
     assert_eq!(saved.head(), head);
     saved.verify(&writer).unwrap();
     let before = fs::metadata(&project.path).unwrap();
@@ -149,10 +159,10 @@ fn save_rebinds_atomic_and_in_place_publications_without_advancing_history() {
     let mut wrong = project.bytes.clone();
     *wrong.last_mut().unwrap() = b' ';
     assert!(Snapshot::read(&writer, &wrong).is_err());
-    assert!(saved.after_save(&writer, &wrong, false).is_err());
+    assert!(saved.after_save(&writer, &writer, &wrong).is_err());
     assert!(saved.replace(&writer, STYLE).is_err());
     assert!(!project.read(&writer).is_bound());
-    saved = saved.after_save(&writer, &project.bytes, false).unwrap();
+    saved = saved.after_save(&writer, &writer, &project.bytes).unwrap();
     assert_eq!(saved.body(), GOAL);
     assert_eq!(saved.head(), head);
     assert!(project.read(&writer).is_bound());
@@ -166,13 +176,23 @@ fn save_as_forks_once_and_keeps_the_original_independent() {
     let saved = project.read(&writer).replace(&writer, GOAL).unwrap();
     let copy = Project::new();
     let destination = copy.lock();
-    assert!(saved.after_save(&destination, &copy.bytes, false).is_err());
-    assert!(saved.after_save(&destination, b"wrong", true).is_err());
-    let fork = saved.after_save(&destination, &copy.bytes, true).unwrap();
+    assert!(
+        saved
+            .after_save(&destination, &destination, &copy.bytes)
+            .is_err()
+    );
+    assert!(saved.after_save(&writer, &destination, b"wrong").is_err());
+    let fork = saved
+        .after_save(&writer, &destination, &copy.bytes)
+        .unwrap();
     assert_eq!(fork.body(), saved.body());
     assert_ne!(fork.head(), saved.head());
     assert_eq!(fork.head(), copy.read(&destination).head());
-    assert!(saved.after_save(&destination, &copy.bytes, true).is_err());
+    assert!(
+        saved
+            .after_save(&writer, &destination, &copy.bytes)
+            .is_err()
+    );
     fork.replace(&destination, STYLE).unwrap();
     saved.verify(&writer).unwrap();
     assert_eq!(project.read(&writer).body(), GOAL);
@@ -188,15 +208,22 @@ fn stale_writes_and_saves_refuse_a_changed_or_replaced_log() {
     let bytes = fs::read(&project.log).unwrap();
     assert!(old.verify(&writer).is_err());
     assert!(old.replace(&writer, GOAL).is_err());
-    assert!(old.after_save(&writer, &project.bytes, false).is_err());
+    assert!(old.after_save(&writer, &writer, &project.bytes).is_err());
     let other = Project::new();
-    assert!(old.after_save(&other.lock(), &other.bytes, true).is_err());
+    assert!(
+        old.after_save(&writer, &other.lock(), &other.bytes)
+            .is_err()
+    );
     assert!(!other.log.exists());
     assert_eq!(fs::read(&project.log).unwrap(), bytes);
     crate::write_file_atomic(&project.log, &bytes).unwrap();
     assert!(current.verify(&writer).is_err());
     assert!(current.replace(&writer, GOAL).is_err());
-    assert!(current.after_save(&writer, &project.bytes, false).is_err());
+    assert!(
+        current
+            .after_save(&writer, &writer, &project.bytes)
+            .is_err()
+    );
     fs::remove_file(&project.log).unwrap();
     assert!(current.replace(&writer, GOAL).is_err());
     assert!(!project.log.exists());
@@ -317,12 +344,16 @@ fn lost_lock_blocks_absent_reads_writes_and_save_pairing() {
     assert!(Snapshot::read(&writer, &project.bytes).is_err());
     assert!(empty.verify(&writer).is_err());
     assert!(empty.replace(&writer, GOAL).is_err());
-    assert!(empty.after_save(&writer, &project.bytes, false).is_err());
+    assert!(empty.after_save(&writer, &writer, &project.bytes).is_err());
     assert!(!project.log.exists());
     let saved = project.read(&successor).replace(&successor, GOAL).unwrap();
     fs::remove_file(&successor.path).unwrap();
     assert!(saved.replace(&successor, STYLE).is_err());
-    assert!(saved.after_save(&successor, &project.bytes, false).is_err());
+    assert!(
+        saved
+            .after_save(&successor, &successor, &project.bytes)
+            .is_err()
+    );
     assert!(fs::read(&project.log).unwrap().ends_with(GOAL));
 }
 
@@ -366,7 +397,9 @@ fn reclaim_warnings_preserve_only_time_and_pid_or_unreadable() {
     assert_eq!(saved.warning(), Some(known.clone()));
     let copy = Project::new();
     let destination = copy.lock();
-    let fork = saved.after_save(&destination, &copy.bytes, true).unwrap();
+    let fork = saved
+        .after_save(&second, &destination, &copy.bytes)
+        .unwrap();
     assert_eq!(fork.body(), GOAL);
     assert_eq!(fork.warning(), None);
     assert_eq!(copy.read(&destination).warning(), None);
@@ -377,7 +410,7 @@ fn reclaim_warnings_preserve_only_time_and_pid_or_unreadable() {
     fs::write(old, b"{").unwrap();
     let successor = recovered.lock();
     let repaired = saved
-        .after_save(&successor, &recovered.bytes, true)
+        .after_save(&second, &successor, &recovered.bytes)
         .unwrap();
     assert_eq!(repaired.warning().unwrap()["previous_unreadable"], true);
     assert_eq!(project.read(&second).warning(), Some(known.clone()));
@@ -463,7 +496,7 @@ fn pre_versioned_projects_keep_their_bytes_until_the_editor_saves() {
     let current = crate::serialize_project_document(&document).unwrap();
     crate::project::write_project_bytes_owned(&current, &document, &writer, None).unwrap();
     let paired = saved
-        .after_save(&writer, current.as_bytes(), false)
+        .after_save(&writer, &writer, current.as_bytes())
         .unwrap();
     assert_eq!(saved.head(), paired.head());
     writer.release().unwrap();
@@ -519,7 +552,9 @@ fn empty_histories_are_scoped_to_their_project_without_creating_files() {
     let empty = project.read(&writer);
     let copy = Project::new();
     let destination = copy.lock();
-    let fork = empty.after_save(&destination, &copy.bytes, true).unwrap();
+    let fork = empty
+        .after_save(&writer, &destination, &copy.bytes)
+        .unwrap();
     assert_ne!(empty.head(), fork.head());
     assert_eq!(fork.head(), copy.read(&destination).head());
     assert_eq!(empty.head(), project.read(&writer).head());

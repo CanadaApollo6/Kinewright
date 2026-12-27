@@ -247,3 +247,48 @@ fn losing_access_before_save_as_cannot_publish_old_decisions() {
     );
     assert!(!b.log.exists());
 }
+
+#[test]
+fn fork_of_an_empty_reclaimed_log_only_records_the_new_projects_own_warning() {
+    let source = Project::new();
+    drop(source.claim());
+    let (owner, first) = source.claim();
+    let log = Log::open(&owner, &first).unwrap();
+    assert!(log.warning().is_some());
+    let clean = Project::new();
+    let (writer, second) = clean.claim();
+    let fork = log.after_save(&owner, &writer, second.raw_bytes()).unwrap();
+    assert!(fork.warning().is_none());
+    assert!(!clean.log.exists());
+    assert_eq!(fork.view(&writer).unwrap().1.standing(), json!([]));
+    let reclaimed = Project::new();
+    let discovery = crate::discovery_path_for_project(Some(&reclaimed.path)).unwrap();
+    fs::write(discovery, b"interrupted").unwrap();
+    let (new_owner, third) = reclaimed.claim();
+    let repaired = log
+        .after_save(&owner, &new_owner, third.raw_bytes())
+        .unwrap();
+    assert_eq!(repaired.warning().unwrap()["previous_unreadable"], true);
+    assert_eq!(
+        Log::open(&new_owner, &third).unwrap().warning(),
+        repaired.warning()
+    );
+}
+
+#[test]
+fn same_path_save_refuses_a_different_source_claim() {
+    let project = Project::new();
+    let (writer, admission) = project.claim();
+    let log = Log::first_save(&writer, admission.raw_bytes()).unwrap();
+    let mut stale = writer.clone();
+    stale.claim.claim_id.push('0');
+    assert!(
+        log.after_save(&stale, &writer, admission.raw_bytes())
+            .is_err()
+    );
+    assert!(!project.log.exists());
+    assert!(
+        log.after_save(&writer, &writer, admission.raw_bytes())
+            .is_ok()
+    );
+}

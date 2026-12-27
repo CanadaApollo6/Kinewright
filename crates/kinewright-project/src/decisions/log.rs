@@ -138,11 +138,7 @@ impl Log {
         writer: &LockfileHandle,
         published: &[u8],
     ) -> Result<Self, String> {
-        let fork = source.resolved_identity() != writer.resolved_identity();
-        if fork {
-            self.snapshot.verify(source)?;
-        }
-        let snapshot = self.snapshot.after_save(writer, published, fork)?;
+        let snapshot = self.snapshot.after_save(source, writer, published)?;
         Self {
             snapshot,
             history: Arc::clone(&self.history),
