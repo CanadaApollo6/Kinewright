@@ -72,19 +72,20 @@ impl<'a> ShotOverlayPlacer<'a> {
             if params.opacity <= 0.0 {
                 return None;
             }
-            // A mesh can bend or occlude a title. Follow the remaining path
-            // for visibility, without placing a flat rectangle on the output.
+            // Check ink and cropping in the screen's own raster. A mesh can
+            // bend the picture, so flat placement stops at this boundary.
             if let TimelineVisualLayer::Model(model) = layer {
-                siblings = &model.screen.as_ref()?.layers;
+                if params.fade_mix >= 1.0 {
+                    return None;
+                }
+                let screen = model.screen.as_ref()?;
+                drawn = shot_raster(screen.resolution, authored, drawn);
+                authored = screen.resolution;
+                siblings = &screen.layers;
+                steps.clear();
+                unknown = None;
                 projected = true;
                 continue;
-            }
-            if projected {
-                if let TimelineVisualLayer::Composite(shot) = layer {
-                    siblings = &shot.layers;
-                    continue;
-                }
-                return Some(Err(OverlayUnknown::GeometryUnavailable));
             }
             unknown = unknown
                 .or_else(|| own_unknown(layer, path.len() > 1))
@@ -100,10 +101,15 @@ impl<'a> ShotOverlayPlacer<'a> {
                 authored = shot.resolution;
                 siblings = &shot.layers;
             } else {
-                return match self.picture(layer, drawn)? {
-                    Ok(bounds) => follow(bounds, drawn, steps, unknown),
-                    Err(reason) => Some(Err(reason)),
+                let placed = match self.picture(layer, drawn)? {
+                    Ok(bounds) => follow(bounds, drawn, steps, unknown)?,
+                    Err(reason) => Err(reason),
                 };
+                return Some(if projected {
+                    Err(OverlayUnknown::GeometryUnavailable)
+                } else {
+                    placed
+                });
             }
         }
         None
