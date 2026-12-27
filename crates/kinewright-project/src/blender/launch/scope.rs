@@ -141,8 +141,8 @@ impl Scope {
             } else {
                 self.drained = Some(true);
             }
-            if self.drained == Some(true) {
-                self.collect_result(None);
+            if self.drained == Some(true) && !self.collect_result(None) && self.group.is_none() {
+                self.drained = Some(false);
             }
         }
         self.drained == Some(true)
@@ -160,16 +160,17 @@ impl Scope {
     }
 
     // An empty cgroup can precede systemd recording the failure.
-    fn collect_result(&self, report: Option<&mut Report>) {
+    fn collect_result(&self, report: Option<&mut Report>) -> bool {
         let started = Instant::now();
         let terminal = final_properties(
+            report,
             || {
                 let output = user_tool("/usr/bin/systemctl")
                     .args([
                         "--user",
                         "--no-ask-password",
                         "show",
-                        "--property=ActiveState,LoadState,Result,MemoryPeak",
+                        "--property=ActiveState,Result,MemoryPeak",
                         &self.unit,
                     ])
                     .stdout(std::process::Stdio::piped())
@@ -188,14 +189,13 @@ impl Scope {
                 true
             },
         );
-        if let Some(properties) = terminal {
-            if let Some(info) = report {
-                info.include_unit(&properties);
-            }
-            if properties.lines().any(|line| line == "ActiveState=failed") {
-                self.reset_failure();
-            }
+        if terminal
+            .as_deref()
+            .is_some_and(|p| p.lines().any(|line| line == "ActiveState=failed"))
+        {
+            self.reset_failure();
         }
+        terminal.is_some()
     }
 
     fn reset_failure(&self) {
@@ -250,16 +250,21 @@ impl Scope {
 }
 
 fn final_properties(
+    mut report: Option<&mut Report>,
     mut query: impl FnMut() -> Option<String>,
     mut retry: impl FnMut() -> bool,
 ) -> Option<String> {
     loop {
-        if let Some(properties) = query()
-            && properties
+        if let Some(properties) = query() {
+            if let Some(info) = report.as_deref_mut() {
+                info.include_unit(&properties);
+            }
+            if properties
                 .lines()
                 .any(|line| matches!(line, "ActiveState=inactive" | "ActiveState=failed"))
-        {
-            return Some(properties);
+            {
+                return Some(properties);
+            }
         }
         if !retry() {
             return None;
@@ -419,11 +424,13 @@ mod tests {
             Some(final_reply),
         ]
         .into_iter();
-        let result = final_properties(|| replies.next().unwrap().map(str::to_owned), || true);
+        let result = final_properties(None, || replies.next().unwrap().map(str::to_owned), || true);
         assert_eq!(result.as_deref(), Some(final_reply));
-        assert!(final_properties(|| Some("ActiveState=deactivating".into()), || false).is_none());
+        assert!(
+            final_properties(None, || Some("ActiveState=deactivating".into()), || false).is_none()
+        );
         assert_eq!(
-            final_properties(|| Some("ActiveState=inactive".into()), || false).as_deref(),
+            final_properties(None, || Some("ActiveState=inactive".into()), || false).as_deref(),
             Some("ActiveState=inactive")
         );
     }
@@ -439,6 +446,17 @@ mod tests {
             timed_out: false,
             output: String::new(),
         };
+        assert!(
+            final_properties(
+                Some(&mut report),
+                || Some("ActiveState=deactivating\nResult=timeout\nMemoryPeak=1234".into()),
+                || false
+            )
+            .is_none()
+        );
+        assert!(report.timed_out);
+        assert_eq!(report.peak, 1234);
+        report.timed_out = false;
         report.include_unit("MemoryPeak=1073741824\nResult=oom-kill\n");
         assert!(report.oom && !report.timed_out);
         assert_eq!(report.peak, 1 << 30);
