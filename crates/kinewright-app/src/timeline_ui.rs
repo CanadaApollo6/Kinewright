@@ -5582,6 +5582,7 @@ mod tests {
             resolution: (1_920, 1_080),
             lut_assets: Vec::new(),
             model_assets: Vec::new(),
+            blender_scenes: Vec::new(),
             duration: TimeCode(30),
         }
     }
@@ -7785,6 +7786,7 @@ mod tests {
             resolution: (1_920, 1_080),
             lut_assets: Vec::new(),
             model_assets: Vec::new(),
+            blender_scenes: Vec::new(),
             duration: TimeCode(400),
         }
     }
@@ -8090,6 +8092,7 @@ mod tests {
             resolution: (1_920, 1_080),
             lut_assets: Vec::new(),
             model_assets: Vec::new(),
+            blender_scenes: Vec::new(),
             duration: TimeCode(17),
         }
     }

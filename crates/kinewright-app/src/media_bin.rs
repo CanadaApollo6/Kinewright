@@ -946,6 +946,7 @@ mod tests {
             resolution: (1_920, 1_080),
             lut_assets: Vec::new(),
             model_assets: Vec::new(),
+            blender_scenes: Vec::new(),
             duration: TimeCode::ZERO,
         };
         assert_eq!(
@@ -1002,6 +1003,7 @@ mod tests {
             resolution: frame,
             lut_assets: Vec::new(),
             model_assets: Vec::new(),
+            blender_scenes: Vec::new(),
             duration: TimeCode::ZERO,
         }
     }

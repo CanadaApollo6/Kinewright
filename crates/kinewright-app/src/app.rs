@@ -1028,6 +1028,10 @@ impl KinewrightApp {
                 "Wait for the export to finish, or cancel it, before turning on Studio".into();
             return;
         }
+        if !self.focused().document.blender_scenes.is_empty() {
+            self.status = "Studio does not support Blender scenes.".into();
+            return;
+        }
         if !self.focused().document.model_assets.is_empty() {
             self.status = "Studio does not support 3D models.".into();
             return;
@@ -5507,6 +5511,17 @@ pub(crate) fn operation_status(operation: &Operation) -> String {
         ),
         Operation::AddLutAsset { asset } => {
             format!("Registered LUT asset {} ({})", asset.id, asset.title)
+        }
+        Operation::SetBlenderScene {
+            scene,
+            previous_sha256,
+        } => {
+            let action = if previous_sha256.is_some() {
+                "Updated"
+            } else {
+                "Imported"
+            };
+            format!("{action} Blender scene {}", scene.title)
         }
         Operation::AddModelAsset { asset } => format!("Imported model {}", asset.title),
         Operation::UpdateModelAsset { asset } => format!("Updated model {}", asset.title),
