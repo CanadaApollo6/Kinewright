@@ -307,11 +307,14 @@ fn model_camera_rejects_an_old_picture_and_quits_when_the_open_timeline_changes(
 
 #[test]
 fn model_camera_match_survives_scrolling_between_the_picture_and_controls() {
+    fn dock(app: &mut KinewrightApp, ui: &mut egui::Ui) {
+        app.end_shape_gestures(ui.ctx());
+        app.monitor_dock(ui);
+    }
     let dir = TempDirectory::new("camera-dock");
     let (mut bench, _) = camera_bench(&dir, false, false);
     bench.screen = egui::vec2(800., 360.);
     bind_picture(&mut bench);
-    let dock = KinewrightApp::monitor_dock;
     let scroll = |bench: &mut Bench, y: f32, delta: f32| {
         let pointer = egui::pos2(100., y);
         bench.frame(vec![egui::Event::PointerMoved(pointer)], dock);
@@ -405,20 +408,46 @@ fn escape_in_the_optical_center_field_preserves_the_draft() {
     let image = start(&mut bench);
     draw(&mut bench, rectangle(image, 0.));
     let lines = bench.rects("model_guide");
+    let grid = bench.rects("model_grid");
+    assert!(!grid.is_empty());
     bench.press("model_optical", edit);
     bench.press("model_optical_x", edit);
     bench.frame(vec![egui::Event::Text("123".into())], edit);
-    bench.frame(
-        vec![egui::Event::Key {
-            key: egui::Key::Escape,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        }],
-        edit,
-    );
+    bench.frame(vec![escape_key()], edit);
+    bench.frame(Vec::new(), edit);
     picture(&mut bench);
     assert_eq!(bench.rects("model_guide"), lines);
-    assert!(bench.rect("model_grid").is_some());
+    assert_eq!(bench.rects("model_grid"), grid);
+}
+
+fn escape_key() -> egui::Event {
+    egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+#[test]
+fn escape_outside_the_inspector_leaves_the_camera_guides_alone() {
+    fn text_field(app: &mut KinewrightApp, ui: &mut egui::Ui) {
+        app.end_shape_gestures(ui.ctx());
+        let field = ui.text_edit_singleline(&mut String::new());
+        if !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            field.request_focus();
+        }
+    }
+    let dir = TempDirectory::new("camera-escape");
+    let (mut bench, _) = camera_bench(&dir, false, false);
+    let image = start(&mut bench);
+    draw(&mut bench, rectangle(image, 0.));
+    let lines = bench.rects("model_guide");
+    bench.frame(Vec::new(), text_field);
+    bench.frame(vec![escape_key()], text_field);
+    picture(&mut bench);
+    assert_eq!(bench.rects("model_guide"), lines);
+    bench.frame(vec![escape_key()], viewer);
+    assert!(bench.app.focused().models.matching.is_none());
 }

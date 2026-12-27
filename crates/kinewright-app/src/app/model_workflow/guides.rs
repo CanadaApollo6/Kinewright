@@ -23,8 +23,22 @@ pub(super) struct Match {
     active: usize,
     stroke: Option<Stroke>,
     center: Option<Point>,
-    optical_field: Option<egui::Id>,
     fit: Option<Result<Fit, String>>,
+}
+
+// Escape clears egui focus before the app gets input. Remember whether a
+// widget owned the keyboard so it gets to handle Escape before the guides.
+#[derive(Default)]
+struct KeyboardFocus(bool);
+
+impl egui::plugin::Plugin for KeyboardFocus {
+    fn debug_name(&self) -> &'static str {
+        "Camera guide keyboard focus"
+    }
+
+    fn on_end_pass(&mut self, ui: &mut egui::Ui) {
+        self.0 = ui.ctx().egui_wants_keyboard_input();
+    }
 }
 
 struct Fit {
@@ -275,8 +289,10 @@ impl Match {
                         },
                         field.rect,
                     );
-                    if field.has_focus() {
-                        self.optical_field = Some(field.id);
+                    if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        // DragValue checks lost focus again on the next pass.
+                        // Discard the cancelled text before it can be applied.
+                        ui.data_mut(|data| data.remove_temp::<String>(field.id));
                     }
                     changed |= field.changed();
                 }
@@ -352,7 +368,6 @@ impl KinewrightApp {
             lines: [None; 4],
             active: 0,
             center: None,
-            optical_field: None,
             stroke: None,
             fit: None,
         });
@@ -362,6 +377,7 @@ impl KinewrightApp {
         let Some(draft) = &self.focused().models.matching else {
             return;
         };
+        let had_focus = ctx.plugin_or_default::<KeyboardFocus>().lock().0;
         if !draft.current(self) {
             self.focused_mut().models.matching = None;
             "Camera match cancelled. The picture changed.".clone_into(&mut self.status);
@@ -371,8 +387,7 @@ impl KinewrightApp {
                 draft.stroke = None;
             }
         } else if !ctx.egui_wants_keyboard_input()
-            // Egui clears focus at the start of the Escape frame.
-            && !draft.optical_field.is_some_and(|id| ctx.memory(|m| m.had_focus_last_frame(id)))
+            && !had_focus
             && escaped_or_left(ctx)
             && let Some(draft) = &mut self.focused_mut().models.matching
             && draft.stroke.take().is_none()
