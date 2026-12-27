@@ -127,6 +127,21 @@ impl Snapshot {
         self.log.as_ref()?.data.warning()
     }
 
+    pub(crate) fn check_bytes(&self, admitted: &[u8]) -> Result<(), String> {
+        if self.project.sha256 != kinewright_hash::sha256_bytes(admitted) {
+            return Err(STALE.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn needs_warning(&self, claim: &crate::LockfileClaim) -> bool {
+        claim.reclaimed_from.is_some()
+            && self
+                .log
+                .as_ref()
+                .is_none_or(|log| !log.data.has_warning(claim))
+    }
+
     fn check_claim(&self, writer: &LockfileHandle) -> Result<(), String> {
         if self.claim_id != writer.claim.claim_id || self.path != writer.resolved_identity() {
             return Err(STALE.into());

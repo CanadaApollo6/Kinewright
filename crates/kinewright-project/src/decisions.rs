@@ -15,11 +15,13 @@ use std::fmt;
 
 mod admission;
 mod command;
+mod log;
 #[cfg(test)]
 mod tests;
 
 pub use admission::read_local_project;
 pub use command::{Request, parse};
+pub use log::Log;
 
 /// Events and standing entries together never exceed this, which leaves one
 /// event free to retire each standing entry.

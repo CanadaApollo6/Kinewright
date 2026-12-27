@@ -4,14 +4,16 @@ use kinewright_hash::Sha256;
 use serde::{Deserialize, Serialize};
 
 use super::Binding;
-use crate::LockfileClaim;
+use crate::{
+    LockfileClaim,
+    decisions::{MAX_BODY_BYTES, MAX_EVENTS, MAX_LINE_BYTES},
+};
 
 const HEADER_LIMIT: usize = 2048;
-const BODY_LIMIT: usize = 512 * 1024;
-pub(super) const FILE_LIMIT: usize = HEADER_LIMIT + BODY_LIMIT;
+pub(super) const FILE_LIMIT: usize = HEADER_LIMIT + MAX_BODY_BYTES;
 const INVALID: &str = "The decision log is incomplete or damaged.";
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "code", rename_all = "snake_case", deny_unknown_fields)]
 enum Warning {
     LockReclaimed {
@@ -39,7 +41,23 @@ pub(super) struct Envelope {
     pub head: String,
 }
 
+impl Warning {
+    fn from_claim(claim: &LockfileClaim) -> Option<Self> {
+        claim
+            .reclaimed_from
+            .as_ref()
+            .map(|owner| Warning::LockReclaimed {
+                claimed_at_unix: claim.started_at_unix,
+                previous_pid: NonZeroU32::new(owner.pid),
+            })
+    }
+}
+
 impl Envelope {
+    pub(super) fn has_warning(&self, claim: &LockfileClaim) -> bool {
+        self.header.warning == Warning::from_claim(claim)
+    }
+
     pub fn body(&self) -> &[u8] {
         &self.bytes[self.body_start..]
     }
@@ -99,13 +117,7 @@ impl Envelope {
             Some(log) if !fresh_id => log.header.log_id.clone(),
             _ => random_id()?,
         };
-        let warning = claim
-            .reclaimed_from
-            .as_ref()
-            .map(|owner| Warning::LockReclaimed {
-                claimed_at_unix: claim.started_at_unix,
-                previous_pid: NonZeroU32::new(owner.pid),
-            })
+        let warning = Warning::from_claim(claim)
             .or_else(|| previous.and_then(|log| log.header.warning.clone()));
         let header = Header {
             format_version: 1,
@@ -144,13 +156,13 @@ impl Header {
 }
 
 fn record_count(body: &[u8]) -> Result<usize, String> {
-    if body.len() > BODY_LIMIT {
+    if body.len() > MAX_BODY_BYTES {
         return Err("The decision log exceeds 512 KiB.".into());
     }
     let mut count = 0;
     for line in body.split_inclusive(|b| *b == b'\n') {
         count += 1;
-        if count > 256 || line.len() > 2048 {
+        if count > MAX_EVENTS || line.len() > MAX_LINE_BYTES {
             return Err("Decision logs allow 256 records of up to 2048 bytes each.".into());
         }
         if !line.ends_with(b"\n")
