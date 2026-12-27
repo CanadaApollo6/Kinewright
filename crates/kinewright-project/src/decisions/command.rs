@@ -18,11 +18,10 @@ pub enum Request {
 ///
 /// Describes how to correct a command that is not exactly one request.
 pub fn parse(input: &str) -> Result<Request, String> {
-    let input = input.trim();
     if input.contains(is_forbidden) {
         return Err("Use one line without control characters.".into());
     }
-    let (verb, rest) = split_word(input);
+    let (verb, rest) = split_word(input.trim());
     match verb {
         "" => Ok(Request::List),
         "list" if rest.is_empty() => Ok(Request::List),
@@ -62,7 +61,7 @@ fn add(kind: Kind, rest: &str) -> Result<Request, String> {
     let (text, why) = split_reason(rest)?;
     check_field("Text", text)?;
     if kind == Kind::Avoid && why.is_none() {
-        return Err("Add a reason, as in: avoid A freeze | It hid the pass".into());
+        return Err("Use avoid Text | Reason".into());
     }
     Ok(Request::Change(Change::Add {
         kind,

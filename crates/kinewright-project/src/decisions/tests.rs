@@ -131,6 +131,10 @@ fn commands_parse_or_are_refused() {
         "goal Text |",
         "goal a | b | c",
         "goal two\nlines",
+        "goal Show it\n",
+        "list\r\n",
+        "\thistory",
+        "goal Show it\u{2028}",
         "goal two\u{2028}lines",
         "goal tab\there",
         "goal \u{1b}[2J",
@@ -277,7 +281,6 @@ fn a_log_this_code_would_not_write_is_refused() {
         one("Show it", "Show it "),
         one("Show it", "Show | it"),
         one("Show it", &"x".repeat(257)),
-        one("Show it", &"x".repeat(MAX_LINE_BYTES)),
         // Time.
         one(":5}", ":0}"),
         one(":5}", ":-5}"),
@@ -288,7 +291,8 @@ fn a_log_this_code_would_not_write_is_refused() {
         assert!(History::decode(refused.as_bytes()).is_err(), "{refused}");
     }
     assert!(History::decode(b"\xff\n").is_err());
-    assert!(History::decode(&vec![b'\n'; MAX_BODY_BYTES + 1]).is_err());
+    let error = History::decode(&vec![b'\n'; MAX_BODY_BYTES + 1]).unwrap_err();
+    assert!(error.contains("exceed"), "{error}");
     let history = History::default();
     for seconds in [0, 253_402_300_800, u64::MAX] {
         assert!(
@@ -322,6 +326,17 @@ fn standing_context_stops_at_its_escaped_size_without_truncating() {
     assert!(after(&history, &command(second + 1)).is_err());
     let full = after(&history, &command(second)).unwrap();
     assert_eq!(full.standing().to_string().len(), MAX_STANDING_BYTES);
+    let body = String::from_utf8(full.encode()).unwrap();
+    let extra = body.replace(
+        r#""kind":"choice","text":""#,
+        r#""kind":"choice","text":"x"#,
+    );
+    assert_eq!(extra.len(), body.len() + 1);
+    assert!(
+        History::decode(extra.as_bytes())
+            .unwrap_err()
+            .contains("4096")
+    );
     assert!(after(&full, "style x").is_err());
     let room = after(&full, &format!("retire d1.1 | {quotes}")).unwrap();
     assert!(after(&room, "style x").is_ok());
@@ -340,8 +355,9 @@ fn every_standing_entry_can_still_be_retired_when_the_log_is_full() {
         version += 1;
     }
     assert_eq!(history.len(), MAX_EVENTS - 5);
+    assert_eq!(history.standing()[3]["why"], "It hid the pass");
     let error = after(&history, "style One more").unwrap_err();
-    assert!(error.contains("full"), "{error}");
+    assert!(error.contains("no room"), "{error}");
     for handle in ["d1.1", "d2.1", "d3.1", "d4.1", &format!("d5.{version}")] {
         history = after(&history, &format!("retire {handle} | {longest}")).unwrap();
     }
@@ -359,7 +375,8 @@ fn every_standing_entry_can_still_be_retired_when_the_log_is_full() {
 #[test]
 fn a_full_log_missing_its_retirement_room_is_refused() {
     let mut body = turnover().encode();
-    for version in 3..=MAX_EVENTS - 6 {
+    // Four other items plus this item's versions leave only four slots for five retirements.
+    for version in 3..=MAX_EVENTS - 8 {
         body.extend(
             format!(
                 "{{\"id\":5,\"version\":{version},\"action\":\"revise\",\"text\":\"Hold\",\"why\":\"Beat\",\"via\":\"composer\",\"unix_seconds\":5}}\n"
@@ -367,7 +384,11 @@ fn a_full_log_missing_its_retirement_room_is_refused() {
             .bytes(),
         );
     }
-    assert!(History::decode(&body).is_err());
+    let error = History::decode(&body).unwrap_err();
+    assert!(
+        error.starts_with("Line 252:") && error.contains("no room"),
+        "{error}"
+    );
 }
 
 #[test]

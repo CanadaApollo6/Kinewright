@@ -242,7 +242,7 @@ impl History {
                 .flatten()
                 .filter(|event| event.line() == line)
                 .ok_or_else(|| format!("Line {number} is not a decision."))?;
-            history
+            history = history
                 .push(event)
                 .map_err(|error| format!("Line {number}: {error}"))?;
         }
@@ -282,15 +282,13 @@ impl History {
             Change::Revise { at, text, why } => (self.advance(at)?, Edit::Revise { text, why }),
             Change::Retire { at, why } => (self.advance(at)?, Edit::Retire { why }),
         };
-        let mut next = self.clone();
-        next.push(Event {
+        self.clone().push(Event {
             id: at.id,
             version: at.version,
             edit,
             via,
             unix_seconds,
-        })?;
-        Ok(next)
+        })
     }
 
     /// The current version of every standing item, oldest item first.
@@ -339,7 +337,7 @@ impl History {
     }
 
     /// The only way an event enters a history, whether typed or decoded.
-    fn push(&mut self, event: Event) -> Result<(), String> {
+    fn push(mut self, event: Event) -> Result<Self, String> {
         event.check()?;
         let expected = match &event.edit {
             Edit::Add { .. } => self.next_item(),
@@ -383,7 +381,8 @@ impl History {
             }
         }
         self.events.push(event);
-        self.check_room()
+        self.check_room()?;
+        Ok(self)
     }
 
     /// Retiring frees as much as it uses, so it always passes from a history
@@ -391,7 +390,7 @@ impl History {
     fn check_room(&self) -> Result<(), String> {
         let standing = self.items.iter().filter(|item| item.standing).count();
         if self.events.len() + standing > MAX_EVENTS {
-            return Err("Decision history is full. Standing decisions can only be retired.".into());
+            return Err("Decision history has no room for this change.".into());
         }
         let bytes = self.standing().to_string().len();
         if bytes > MAX_STANDING_BYTES {
