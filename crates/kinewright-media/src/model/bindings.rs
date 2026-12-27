@@ -250,6 +250,14 @@ impl ModelCache {
             scene,
             draws,
             camera,
+            exposure: layer.shutter.as_ref().map(|shutter| {
+                Arc::new(super::exposure::Exposure {
+                    shutter: Arc::clone(shutter),
+                    seconds,
+                    frame_duration: f64::from(fps.denominator()) / f64::from(fps.numerator()),
+                    camera: layer.camera.clone(),
+                })
+            }),
             look: ModelLook::of(&layer.effects),
             floor: kinewright_core::ModelFloorLook::of(&layer.effects),
         })

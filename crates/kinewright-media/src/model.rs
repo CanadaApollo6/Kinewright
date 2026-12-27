@@ -7,6 +7,7 @@ mod store;
 pub use store::ModelStore;
 
 mod bindings;
+pub(crate) mod exposure;
 pub(crate) use bindings::{ModelBindings, ModelCache, PublishedModels};
 mod load;
 pub(crate) use load::{CameraPose, decode};
@@ -85,6 +86,7 @@ pub struct ModelFrame {
     pub(crate) scene: Arc<Scene>,
     pub(crate) draws: Arc<[Draw]>,
     pub(crate) camera: Option<CameraPose>,
+    pub(crate) exposure: Option<Arc<exposure::Exposure>>,
     pub(crate) look: kinewright_core::ModelLook,
     pub(crate) floor: Option<kinewright_core::ModelFloorLook>,
 }

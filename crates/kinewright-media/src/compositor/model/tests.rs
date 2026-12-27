@@ -53,6 +53,7 @@ impl Input {
             size: (101, 81),
             frame: ModelFrame {
                 camera: None,
+                exposure: None,
                 floor: None,
                 scene: Arc::new(scene),
                 draws,
@@ -1481,6 +1482,7 @@ fn pick_handles_corners_4k_and_animated_glb_poses() {
     );
     let pose = |seconds| ModelFrame {
         camera: None,
+        exposure: None,
         floor: None,
         scene: Arc::clone(&animated),
         draws: Arc::from(animated.pose(seconds).unwrap()),

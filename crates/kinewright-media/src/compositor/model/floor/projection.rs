@@ -13,23 +13,27 @@ pub(super) struct Plane {
     sin: f32,
     cos: f32,
     ray: Vec3,
-    sigma: f32,
+    pub(super) sigma: f32,
     opacity: f32,
-}
-
-fn fraction(points: i64) -> f32 {
-    f32::from(i16::try_from(points).expect("validated floor control")) / 10_000.0
 }
 
 impl Plane {
     pub(super) fn new(model: &ModelFrame, camera: &Camera) -> Option<Self> {
         let floor = model.floor?;
-        if floor.opacity_basis_points == 0 || camera.key[3] <= 0.0 {
+        let value = |get: fn(kinewright_core::ModelFloorLook) -> i64| {
+            let read = |f| f32::from(i16::try_from(get(f)).expect("validated floor control"));
+            let a = read(floor);
+            camera
+                .floor_motion
+                .map_or(a, |(other, t)| a + (read(other) - a) * t)
+        };
+        let opacity = value(|f| f.opacity_basis_points) / 10_000.;
+        if opacity <= 0. || camera.key[3] <= 0.0 {
             return None;
         }
         let scale = camera.placement.x_axis.truncate().length();
-        let height = scale * (model.scene.floor_y() + fraction(floor.height_basis_points));
-        let angle = f32::from(i16::try_from(floor.tilt_tenths).ok()?) / 10.0;
+        let height = scale * (model.scene.floor_y() + value(|f| f.height_basis_points) / 10_000.);
+        let angle = value(|f| f.tilt_tenths) / 10.0;
         let (sin, cos) = angle.to_radians().sin_cos();
         let light = Vec3::from_slice(&camera.key);
         let incidence = cos * light.y - sin * light.z;
@@ -42,8 +46,8 @@ impl Plane {
             sin,
             cos,
             ray: light / incidence,
-            sigma: scale * fraction(floor.softness_basis_points),
-            opacity: fraction(floor.opacity_basis_points),
+            sigma: scale * (value(|f| f.softness_basis_points) / 10_000.),
+            opacity,
         })
     }
 

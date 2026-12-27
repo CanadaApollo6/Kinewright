@@ -19,6 +19,7 @@ mod floor;
 mod geometry;
 mod pick;
 mod pipeline;
+mod shutter;
 #[cfg(test)]
 mod tests;
 
@@ -127,6 +128,7 @@ pub(super) struct Pass {
     upload: Option<Upload>,
     targets: Arc<Targets>,
     resolved: wgpu::TextureView,
+    accumulation: Option<shutter::Accumulation>,
     primitives: Vec<usize>,
     uniforms: wgpu::BindGroup,
     _buffer: Ledgered<wgpu::Buffer>,
@@ -139,6 +141,13 @@ struct Screen {
     picture: wgpu::BindGroup,
 }
 
+struct PoseOutput {
+    size: (u32, u32),
+    screen: Option<Screen>,
+    resolved: wgpu::TextureView,
+    accumulation: Option<shutter::Accumulation>,
+}
+
 struct DrawRecords {
     primitives: Vec<usize>,
     records: Vec<pipeline::Uniform>,
@@ -146,10 +155,10 @@ struct DrawRecords {
 }
 
 impl Compositor {
-    fn screen_binding(&self, index: usize, view: &wgpu::TextureView) -> Screen {
+    fn screen_binding(&self, view: &wgpu::TextureView) -> wgpu::BindGroup {
         let device = &self.gpu.device;
         let pipeline = self.model_pipelines.screen(device);
-        let picture = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Shot on a model"),
             layout: &pipeline.get_bind_group_layout(2),
             entries: &[
@@ -162,8 +171,7 @@ impl Compositor {
                     resource: wgpu::BindingResource::Sampler(&self.sampler),
                 },
             ],
-        });
-        Screen { index, picture }
+        })
     }
 
     fn draw_records(
@@ -220,20 +228,89 @@ impl Compositor {
         {
             return Err(MediaError::Backend("Invalid model layer size".into()));
         }
-        let camera = Camera::new(model, size, domain)?;
+        let part = picture.as_ref().map(|p| p.0);
+        let mut draw = picture.map(|p| p.1);
+        let mut binding = None;
+        let mut output = None;
+        let key = TexturePoolKey {
+            width,
+            height,
+            format: OUTPUT_FORMAT,
+            drawn: true,
+        };
+        let mut emit = |pose: &ModelFrame, camera: Camera| -> Result<(), MediaError> {
+            let records = Self::draw_records(pose, &camera, part)?;
+            if records.records.is_empty() {
+                return Ok(());
+            }
+            // Filtering can change the compacted screen index at every sample.
+            // Only stage the nominal shot once, on the first pose that needs it.
+            if records.screen_index.is_some()
+                && let Some(render) = draw.take()
+            {
+                binding = Some(self.screen_binding(&render(staging)?));
+            }
+            let screen = records
+                .screen_index
+                .zip(binding.clone())
+                .map(|(index, picture)| Screen { index, picture });
+            let first = output.is_none();
+            let view = output.get_or_insert_with(|| self.snapshot(key, staging, None).1);
+            let (resolved, accumulation) = if model.exposure.is_some() {
+                let previous = staging
+                    .models
+                    .iter()
+                    .find(|pass| pass.accumulation.is_some() && pass.targets.size == size)
+                    .map(|pass| pass.resolved.clone());
+                let scratch = previous.unwrap_or_else(|| self.snapshot(key, staging, None).1);
+                let step = self.accumulate_pose(&scratch, view, first);
+                (scratch, Some(step))
+            } else {
+                (view.clone(), None)
+            };
+            self.stage_pose(
+                pose,
+                &camera,
+                records,
+                PoseOutput {
+                    size,
+                    screen,
+                    resolved,
+                    accumulation,
+                },
+                staging,
+            )
+        };
+        if let Some(exposure) = &model.exposure {
+            for sample in exposure.poses(model) {
+                let (pose, motion) = sample?;
+                emit(&pose, Camera::at(&pose, size, domain, motion)?)?;
+            }
+        } else {
+            emit(model, Camera::new(model, size, domain)?)?;
+        }
+        Ok(output.unwrap_or_else(|| self.dummy_accumulator.0.clone()))
+    }
+
+    fn stage_pose(
+        &self,
+        model: &ModelFrame,
+        camera: &Camera,
+        draws: DrawRecords,
+        output: PoseOutput,
+        staging: &mut Staging<'_>,
+    ) -> Result<(), MediaError> {
         let DrawRecords {
             primitives,
             records,
-            screen_index,
-        } = Self::draw_records(model, &camera, picture.as_ref().map(|p| p.0))?;
-        if records.is_empty() {
-            return Ok(self.dummy_accumulator.0.clone());
-        }
-        let screen = if let Some((index, (_, draw))) = screen_index.zip(picture) {
-            Some(self.screen_binding(index, &draw(staging)?))
-        } else {
-            None
-        };
+            ..
+        } = draws;
+        let PoseOutput {
+            size,
+            screen,
+            resolved,
+            accumulation,
+        } = output;
         let device = &self.gpu.device;
         let (uniform_layout, material_layout) = self.model_pipelines.render(device);
         let (geometry, targets) = {
@@ -266,7 +343,7 @@ impl Compositor {
             (scene, Some(upload))
         };
         let targets = targets.unwrap_or_else(|| Arc::new(Targets::new(&self.gpu, size)));
-        let floor = floor::stage(self, model, &camera, staging.models)?;
+        let floor = floor::stage(self, model, camera, staging.models)?;
         let bytes = bytemuck::cast_slice(&records);
         let buffer = self
             .gpu
@@ -288,13 +365,6 @@ impl Compositor {
                 }),
             }],
         });
-        let key = TexturePoolKey {
-            width,
-            height,
-            format: OUTPUT_FORMAT,
-            drawn: true,
-        };
-        let (_, view) = self.snapshot(key, staging, None);
         self.gpu.queue.write_buffer(&buffer, 0, bytes);
         staging
             .sources
@@ -305,13 +375,14 @@ impl Compositor {
             geometry,
             upload,
             targets,
-            resolved: view.clone(),
+            resolved,
+            accumulation,
             primitives,
             uniforms,
             _staging: self.gpu.ledger.charge((), buffer.size()),
             _buffer: buffer,
         });
-        Ok(view)
+        Ok(())
     }
 
     pub(super) fn encode_model(&self, encoder: &mut wgpu::CommandEncoder, model: &Pass) {
@@ -366,6 +437,10 @@ impl Compositor {
             if screen.is_some() {
                 pass.set_pipeline(self.model_pipelines.render_ready());
             }
+        }
+        drop(pass);
+        if let Some(step) = &model.accumulation {
+            self.integrate_pose(encoder, step);
         }
     }
 }

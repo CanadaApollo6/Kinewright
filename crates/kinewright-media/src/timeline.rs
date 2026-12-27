@@ -91,6 +91,7 @@ pub struct TimelineModelLayer {
     pub clip: ClipId,
     pub model_asset: kinewright_core::ModelAssetId,
     pub camera: Option<kinewright_core::ModelCamera>,
+    pub(crate) shutter: Option<std::sync::Arc<crate::model::exposure::Shutter>>,
     pub screen: Option<Box<TimelineModelScreen>>,
     pub at: TimeCode,
     pub fps: Rational,
@@ -488,6 +489,8 @@ fn clip_layer(
                 clip: clip.id,
                 model_asset: model_asset.asset(),
                 camera: model_asset.camera().cloned(),
+                shutter: crate::model::exposure::Shutter::at(clip, at, &effects)
+                    .map(std::sync::Arc::new),
                 screen: model_asset
                     .screen()
                     .map(|screen| TimelineModelScreen::resolve(timeline, screen, at, depth))

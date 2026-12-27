@@ -6,7 +6,7 @@ use kinewright_core::MediaError;
 use super::super::OUTPUT_FORMAT;
 use crate::{
     color_pipeline::GradeDomain,
-    model::{CameraPose, Material, ModelFrame, Texture, Vertex},
+    model::{CameraPose, Material, ModelFrame, Texture, Vertex, exposure::Endpoint},
 };
 
 pub(super) const SAMPLES: u32 = 4;
@@ -48,38 +48,51 @@ pub(super) struct Camera {
     pub(super) rotation: Quat,
     pub(super) depth: [f32; 2],
     pub(super) key: [f32; 4],
+    pub(super) floor_motion: Option<(kinewright_core::ModelFloorLook, f32)>,
     surround: f32,
     hdr: f32,
 }
 
 impl Camera {
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "frame dimensions and validated controls fit in 24 bits"
-    )]
     pub(super) fn new(
         model: &ModelFrame,
         size: (u32, u32),
         domain: GradeDomain,
     ) -> Result<Self, MediaError> {
-        let look = model.look;
-        let angle = |tenths: i64| (tenths as f32 / 10.0).to_radians();
-        let fraction = |points: i64| points as f32 / 10_000.0;
+        Self::at(model, size, domain, None)
+    }
+
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "frame dimensions and validated controls fit in 24 bits"
+    )]
+    pub(super) fn at(
+        model: &ModelFrame,
+        size: (u32, u32),
+        domain: GradeDomain,
+        motion: Option<(Endpoint, f32)>,
+    ) -> Result<Self, MediaError> {
+        let value = |get: fn(kinewright_core::ModelLook) -> i64| {
+            let a = get(model.look) as f32;
+            motion.map_or(a, |(other, t)| a + (get(other.look) as f32 - a) * t)
+        };
+        let angle = |get| (value(get) / 10.0).to_radians();
+        let fraction = |get| value(get) / 10_000.0;
         let aspect = size.0 as f32 / size.1 as f32;
-        let focal = look.lens_mm as f32 / 12.0;
+        let focal = value(|l| l.lens_mm) / 12.0;
         let fit = 50.0 / (12.0 * 0.75 * aspect.min(1.0));
-        let (az_sin, az_cos) = angle(look.light_azimuth_tenths).sin_cos();
-        let (el_sin, el_cos) = angle(look.light_elevation_tenths).sin_cos();
+        let (az_sin, az_cos) = angle(|l| l.light_azimuth_tenths).sin_cos();
+        let (el_sin, el_cos) = angle(|l| l.light_elevation_tenths).sin_cos();
         let mut camera = Self {
-            placement: Mat4::from_scale(Vec3::splat(fraction(look.scale_basis_points)))
-                * Mat4::from_rotation_z(angle(look.rotation_z_tenths))
-                * Mat4::from_rotation_y(angle(look.rotation_y_tenths))
-                * Mat4::from_rotation_x(angle(look.rotation_x_tenths)),
+            placement: Mat4::from_scale(Vec3::splat(fraction(|l| l.scale_basis_points)))
+                * Mat4::from_rotation_z(angle(|l| l.rotation_z_tenths))
+                * Mat4::from_rotation_y(angle(|l| l.rotation_y_tenths))
+                * Mat4::from_rotation_x(angle(|l| l.rotation_x_tenths)),
             projection: [
                 focal / aspect,
                 focal,
-                2.0 * fraction(look.x_basis_points) - 1.0,
-                1.0 - 2.0 * fraction(look.y_basis_points),
+                2.0 * fraction(|l| l.x_basis_points) - 1.0,
+                1.0 - 2.0 * fraction(|l| l.y_basis_points),
             ],
             eye: Vec3::Z * fit.hypot(1.0),
             rotation: Quat::IDENTITY,
@@ -88,9 +101,10 @@ impl Camera {
                 az_sin * el_cos,
                 el_sin,
                 az_cos * el_cos,
-                fraction(look.light_basis_points),
+                fraction(|l| l.light_basis_points),
             ],
-            surround: fraction(look.surround_basis_points),
+            floor_motion: motion.and_then(|(other, t)| Some((other.floor?, t))),
+            surround: fraction(|l| l.surround_basis_points),
             hdr: match domain {
                 GradeDomain::Sdr709 => 0.0,
                 GradeDomain::Hdr2020 { gamma, .. } => gamma.recip() - 1.0,
@@ -222,6 +236,7 @@ impl Camera {
 #[derive(Default)]
 pub(in crate::compositor) struct Pipelines {
     pub(super) floor: OnceLock<super::floor::Pipelines>,
+    pub(super) shutter: OnceLock<wgpu::RenderPipeline>,
     parts: OnceLock<PipelineParts>,
     render: OnceLock<wgpu::RenderPipeline>,
     pick: OnceLock<wgpu::RenderPipeline>,

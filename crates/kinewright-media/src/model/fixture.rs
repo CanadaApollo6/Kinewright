@@ -71,6 +71,11 @@ pub fn model_camera_fixture() -> Vec<u8> {
 }
 
 pub(crate) fn camera_panel(inverse_motion: bool, near: f32, far: f32) -> Vec<u8> {
+    let (json, points) = camera_data(inverse_motion, near, far);
+    glb(json, points)
+}
+
+fn camera_data(inverse_motion: bool, near: f32, far: f32) -> (serde_json::Value, Vec<f32>) {
     use serde_json::json;
     let (mut json, mut points) = display();
     json["scenes"][0]["nodes"] = json!([0, 1]);
@@ -100,6 +105,25 @@ pub(crate) fn camera_panel(inverse_motion: bool, near: f32, far: f32) -> Vec<u8>
         "samplers":[{"input":2,"output":3,"interpolation":"LINEAR"}],
         "channels":[{"sampler":0,"target":{"node":target,"path":"translation"}}]
     }]);
+    (json, points)
+}
+
+/// At local frame 12 a STEP jumps to the centred camera, or the screen
+/// shrinks to zero and stays there. Both use the same static bind bounds.
+#[cfg(test)]
+pub(crate) fn shutter_edge(collapse: bool) -> Vec<u8> {
+    use serde_json::json;
+    let (mut json, mut points) = camera_data(false, 1., 8.);
+    points[31] = 0.5;
+    json["accessors"][2]["max"] = json!([0.5]);
+    if collapse {
+        // 4x at 11.5, then the last scale (0) holds for the second half.
+        points[32..].copy_from_slice(&[96., 96., 1., 0., 0., 1.]);
+        json["animations"][0]["channels"][0]["target"] = json!({"node":0,"path":"scale"});
+    } else {
+        points[35] = 0.;
+        json["animations"][0]["samplers"][0]["interpolation"] = json!("STEP");
+    }
     glb(json, points)
 }
 

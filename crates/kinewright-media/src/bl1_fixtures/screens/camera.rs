@@ -255,3 +255,97 @@ fn matched_display_and_hard_shadow_follow_the_contact_on_a_fixed_table() {
         check_pick(&mut renderer, &doc, 3, (120, 54), true);
     }
 }
+
+#[test]
+fn shutter_holds_the_camera_step_and_can_show_a_surface_collapsed_at_center() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    for collapse in [false, true] {
+        let temp = TempDirectory::new("shutter-edge");
+        let mut renderer = FrameRenderer::legacy_fixture(gpu.clone());
+        let mut doc = file_camera(
+            &temp,
+            &mut renderer,
+            crate::model::fixture::shutter_edge(collapse),
+        );
+        let sharp = center(&isolated(&mut renderer, &doc, 15));
+        assert_eq!(sharp[3] > 0.99, !collapse);
+        doc.tracks[1].clips[0].effects.push(effect(
+            45,
+            "model_shutter",
+            &[("shutter_degrees", 360)],
+        ));
+        let image = isolated(&mut renderer, &doc, 15);
+        let pixel = center(&image);
+        // The STEP snaps to centre at 12. A continuous collapse instead
+        // covers centre in precisely four samples, none at nominal time.
+        let alpha = if collapse { 0.5 } else { 1. };
+        assert!(
+            (pixel[3] - alpha).abs() < 0.002 && pixel[0] > 0.75 * alpha && pixel[1] < 0.11 * alpha,
+            "{collapse}: {pixel:?}"
+        );
+        check_pick(&mut renderer, &doc, 15, (120, 72), !collapse);
+    }
+}
+
+#[test]
+fn shutter_keeps_a_held_anchor_but_blurs_the_continuous_half_of_a_move() {
+    use KeyframeInterpolation::{Hold, Linear};
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let temp = TempDirectory::new("shutter-hold");
+    let mut renderer = FrameRenderer::legacy_fixture(gpu);
+    let mut doc = file_camera(
+        &temp,
+        &mut renderer,
+        crate::model::fixture::shutter_edge(false),
+    );
+    let clip = &mut doc.tracks[1].clips[0];
+    let key = |at, value, interpolation| Keyframe {
+        at: TimeCode(at),
+        value,
+        interpolation,
+        tangent_in: 0,
+        tangent_out: 0,
+    };
+    let curve = |keyframes| AutomationCurve {
+        keyframes,
+        motion: None,
+    };
+    clip.effects[0].keyframes.insert(
+        "x_basis_points".into(),
+        curve(vec![
+            key(11, 2500, Hold),
+            key(12, 5000, Linear),
+            key(13, 7000, Linear),
+        ]),
+    );
+    let mut shutter = effect(45, "model_shutter", &[("shutter_degrees", 0)]);
+    shutter.keyframes.insert(
+        "shutter_degrees".into(),
+        curve(vec![key(11, 0, Linear), key(13, 360, Linear)]),
+    );
+    clip.effects.push(shutter);
+    doc.validate().unwrap();
+    let image = isolated(&mut renderer, &doc, 15);
+    // 180 degrees at centre and 48 px/frame give exposed offsets
+    // 1.5, 4.5, 7.5, 10.5 on the continuous side of the key.
+    for (x, expected) in [
+        (74, 0.),
+        (75, 0.5),
+        (78, 0.625),
+        (81, 0.75),
+        (84, 0.875),
+        (86, 1.),
+        (174, 0.125),
+        (176, 0.),
+    ] {
+        let alpha = image.as_chunks::<4>().0[72 * 240 + x][3];
+        assert!(
+            (alpha - expected).abs() < 0.002,
+            "{x}: {alpha} vs {expected}"
+        );
+    }
+}

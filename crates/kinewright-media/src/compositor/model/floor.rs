@@ -123,14 +123,11 @@ pub(super) fn stage(
         .clone()
         .next()
         .map_or_else(target, |p| p.mask.clone());
-    let scratch = model
-        .floor
-        .filter(|f| f.softness_basis_points > 0)
-        .map(|_| {
-            floors
-                .find_map(|p| p.scratch.clone())
-                .unwrap_or_else(target)
-        });
+    let scratch = (plane.sigma > 0.).then(|| {
+        floors
+            .find_map(|p| p.scratch.clone())
+            .unwrap_or_else(target)
+    });
     let bytes = bytemuck::bytes_of(&parameters);
     let buffer = gpu.charge_buffer(gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("Floor parameters"),
