@@ -104,6 +104,7 @@ fn ripple(
     }
     ids
 }
+
 fn three_point(timeline: Timeline<'_>, edit: &Operation, tracks: HashSet<TrackId>) -> Vec<ClipId> {
     let (Operation::ThreePointEdit {
         asset,

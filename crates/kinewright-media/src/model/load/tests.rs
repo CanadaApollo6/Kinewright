@@ -808,7 +808,7 @@ fn winding_tracks_parent_reflections_and_stays_neutral_under_a_flat_parent() {
     let mut file = Fixture::triangle();
     file.root["nodes"] = json!([
         {"children":[1], "scale":[-1,1,1]},
-        {"mesh":0, "children":[2], "rotation":[0,0.25881904,0,0.9659258]},
+        {"mesh":0, "children":[2], "rotation":[0,0.258_819_04,0,0.965_925_8]},
         {"mesh":0, "scale":[-1,1,1]}
     ]);
     for (scale, expected) in [(-1, [true, false]), (0, [false, false]), (1, [false, true])] {
