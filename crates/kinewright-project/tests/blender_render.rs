@@ -116,14 +116,22 @@ fn import_cube(
     let install = Installation::discover(Some(binary), &|| false).unwrap();
 
     assert!(!install.approved());
+    assert!(Installation::confirmed(&|| false).unwrap().is_none());
     assert!(Job::start(&project, &install, &media, &|| false).is_err());
     install.approve().unwrap();
+    assert_eq!(
+        Installation::confirmed(&|| false).unwrap().as_ref(),
+        Some(&install)
+    );
     let store = LutStore::for_project(&project).unwrap();
     let job = Job::start(&project, &install, &media, &|| false).unwrap();
     assert!(!scripts_allowed(&project));
     assert!(job.create(CUBE, BlenderSceneId(1)).is_err());
     set_scripts_allowed(&project, true).unwrap();
     let generated = job.create(CUBE, BlenderSceneId(1)).unwrap();
+    let revised = job
+        .create(&format!("{CUBE}\nscene.frame_end = 12"), BlenderSceneId(3))
+        .unwrap();
     set_scripts_allowed(&project, false).unwrap();
     let input = temp.path("Cube.blend");
     fs::copy(
@@ -139,8 +147,23 @@ fn import_cube(
     let scene = inspected.scene;
     assert_eq!(scene.sha256, generated.scene.sha256);
     assert!(!source_changed(&project, &scene, &|| false));
-    fs::write(&input, b"changed").unwrap();
+    assert!(job.update(&scene).unwrap_err().contains("has not changed"));
+    fs::copy(
+        store
+            .root()
+            .join("scenes")
+            .join(format!("{}.blend", revised.scene.sha256)),
+        &input,
+    )
+    .unwrap();
     assert!(source_changed(&project, &scene, &|| false));
+    let update = job.update(&scene).unwrap();
+    assert_eq!(update.scene.id, scene.id);
+    assert_eq!(update.scene.sha256, revised.scene.sha256);
+    assert_eq!(update.info.end, 12);
+    assert!(!source_changed(&project, &update.scene, &|| false));
+    assert_eq!(job.inspect(&scene).unwrap().end, 10);
+    let scene = update.scene;
     fs::remove_file(&input).unwrap();
     let settings = RenderSettings {
         camera: "Hero".into(),
