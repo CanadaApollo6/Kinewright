@@ -1,11 +1,12 @@
 # BL1: 3D models and particles beside footage
 
-Riel agreed on the order on 2026-12-25. [2D particles](MO9-PARTICLES.md) and [native GLB models](#slice-1-a-model-on-footage) are available in local projects.
+Riel agreed on the order on 2026-12-25. [2D particles](MO9-PARTICLES.md), [native GLB models](#slice-1-a-model-on-footage), and
+[model screens and floor shadows](#slice-2-a-phone-with-a-playing-screen) are available in local projects.
 
 This plan covers 3D models and particles in an edit. It replaces the parts of
 [BL0](BL0-BLENDER-PROGRAMME.md) listed at the end. The original code references are to `9f3da28c`. Links
 were read, and tests run on Riel's laptop, on 2026-12-24 and 2026-12-25. Anything inferred or not yet measured
-says so. Operation names after slice 1 are proposals.
+says so. Operation names after slice 2 are proposals.
 
 ## Recommendation
 
@@ -125,15 +126,49 @@ Textures are limited to 4,096 pixels on either side and 33,554,432 decoded pixel
 `prepare_edit_plan` can then use `add_model_clip`, set keys on the clip's existing `model`
 effect and use saved moves. After applying the plan, check the model with `preview_solo`.
 
-The following slices are planned.
-
 ### Slice 2: a phone with a playing screen
 
-- **You click** a part of the model, then **Show on this part** and choose a composite shot. The shot plays on the
-  screen in step with the timeline. Turn on **Floor** to get a soft shadow under the model.
-- **The agent calls** `SetModelScreen` and the floor's effect parameters.
-- The shot is already a GPU texture, so this needs no second player. It must join frame reading (`render.rs:584`) and
-  the rule that a shot cannot contain itself (`operation.rs:1155`).
+1. Make a [composite shot](MO3-COMPOSITE-SHOTS.md) with the picture you want on the phone.
+   For the closest fit, use a shot with the same proportions as the display.
+2. Select the phone clip. Click the display in the viewer, then choose **Show on this part** in
+   the Inspector and pick the shot. You can still drag to move the phone. Click another surface
+   and choose a shot to move the picture there. Each clip has one screen.
+3. Turn on **Floor** for a shadow. Set **Height** to meet the base of the phone and **Tilt** to
+   line up with the ground. Key **Opacity** and **Softness** to change the shadow over time.
+   The shadow follows the posed model and the main light. It disappears when the light is off
+   or below the floor.
+4. Choose **Clear screen** to restore the original material. Other clips using the same model
+   keep their own screens.
+
+**Timing and sound.** The picture starts at the beginning of the model's source. Trimming or
+splitting the phone keeps the shot in step with its animation. The screen is black where the
+picture is transparent and after the shot ends. To hear the shot, place it on an audio track.
+A shot cannot show itself, even through another shot or a model.
+
+**Preparing the surface.** Give the display its own mesh primitive and UV coordinates. The shot
+fills the used UV rectangle and follows its orientation. A surface without usable UVs can block
+a click on a surface behind it. The pick tests the centre of the pixel, including cutouts, masks
+and track mattes. A faint antialiased edge can fall outside that point.
+
+**Changing the file.** Give each node along the display's path a distinct name among its
+siblings. For a mesh with several primitives, name the display material uniquely. This lets an
+Update keep the picture on the same part even if the file lists parts in a different order.
+Parts with ambiguous identities belong to that exact file. If Update cannot preserve a screen,
+clear it on every affected clip before updating and choose the surface again afterward.
+
+**Project size.** Shots used only on model screens keep their shape when the project changes
+from landscape to portrait. Placing their sound separately preserves this behaviour. A shot
+also placed on an ordinary video track follows the usual project sizing rules. Duplicate that
+shot if the phone needs an independent layout.
+
+**Agent edits.** Use `get_model_parts` with the model asset ID. In an edit plan, give
+`set_model_screen` the clip ID and a `screen` containing the exact `part` key and `shot` ID.
+Send `screen: null` to clear it. Add the optional `model_floor` effect for the shadow.
+For older models without a parts list, approve `import_model` with `model_asset` in place of
+`path` first. This reads the stored copy and records the parts in a separate Undo step. The
+Inspector records the parts and the first screen together.
+
+The following slices are planned.
 
 ### Slice 3: match a real shot
 
@@ -245,8 +280,11 @@ runs out of memory fails with that reason.
 ## What the project stores
 
 **Models.** Kinewright copies each file to
-`<project>.kinewright-assets/models/<sha256>.glb`. The project holds its id, hash, name, size and origin. The renderer
-reads only the stored copy and checks its hash. Projects without models save byte for byte as before.
+`<project>.kinewright-assets/models/<sha256>.glb`. The project holds its ID, hash, name, size, origin and
+list of usable surfaces. Older models can play without that list. A clip with a screen stores
+the surface key and a reference to the shot, so edits to that shot appear on the phone too.
+The renderer reads the stored copy and checks its hash and recorded surfaces. Projects without
+models save byte for byte as before.
 
 **Blender scenes** are stored the same way under `scenes/`. A render record holds the scene's hash, the Blender
 version and build, engine, samples, camera, frame range, frame rate, size, colour view, driver script version and
@@ -292,8 +330,6 @@ HDRI surround, and EXR frames through the [`exr`](https://docs.rs/crate/exr/1.74
 
 ## Questions for Riel
 
-1. **After the first model slice, a playing phone screen or matching a real shot?** Suggested: the phone screen,
-   because launch videos need device mockups and both need the floor shadow.
-2. **Which real video should the first model go in?** Suggested: a short MockingBoard clip with a phone.
-3. **May the agent write and run Blender scripts in the sandbox after one yes per project?** Suggested: yes. It gets
+1. **Which real video should the first model go in?** Suggested: a short MockingBoard clip with a phone.
+2. **May the agent write and run Blender scripts in the sandbox after one yes per project?** Suggested: yes. It gets
    no network and no access to your files.
