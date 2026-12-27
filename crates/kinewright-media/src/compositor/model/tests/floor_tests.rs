@@ -35,13 +35,13 @@ fn number(n: i64) -> f64 {
 // Trace through the film plane in units of the unscaled model radius.
 fn receiver(input: &Input, x: u32, y: u32, height: f64, tilt: f64) -> Option<DVec2> {
     let look = input.frame.look;
-    let (w, h) = (f64::from(input.size.0), f64::from(input.size.1));
-    let angle = (0.75 * w.min(h) / h * 12.0 / 50.0).atan();
+    let (width, rows) = (f64::from(input.size.0), f64::from(input.size.1));
+    let angle = (0.75 * width.min(rows) / rows * 12.0 / 50.0).atan();
     let eye = DVec3::Z * (10_000.0 / number(look.scale_basis_points) / angle.sin());
     let ray = DVec3::new(
-        f64::from(x) + 0.5 - w * number(look.x_basis_points) / 10_000.0,
-        h * number(look.y_basis_points) / 10_000.0 - f64::from(y) - 0.5,
-        -h * number(look.lens_mm) / 24.0,
+        f64::from(x) + 0.5 - width * number(look.x_basis_points) / 10_000.0,
+        rows * number(look.y_basis_points) / 10_000.0 - f64::from(y) - 0.5,
+        -rows * number(look.lens_mm) / 24.0,
     );
     let (sin, cos) = tilt.to_radians().sin_cos();
     let normal = DVec3::new(0.0, cos, -sin);
@@ -93,10 +93,10 @@ fn tilted_receiver_matches_hard_coverage_and_gaussian_integral_in_both_domains()
     for working in references() {
         input.frame.floor = None;
         let plain = input.render(&compositor, working);
-        for softness in [0, 600, 1800, 5000] {
+        for (tilt, softness) in [(3, 0), (-25, 0), (-25, 600), (-25, 1800), (-25, 5000)] {
             input.frame.floor = Some(ModelFloorLook {
                 height_basis_points: -3000,
-                tilt_tenths: -250,
+                tilt_tenths: i64::from(tilt) * 10,
                 opacity_basis_points: 7500,
                 softness_basis_points: softness,
             });
@@ -109,15 +109,16 @@ fn tilted_receiver_matches_hard_coverage_and_gaussian_integral_in_both_domains()
                     if input.pixel(&plain, x, y)[3] > 0.0 {
                         continue;
                     }
-                    let Some(p) = receiver(&input, x, y, height, -25.0) else {
+                    let Some(p) = receiver(&input, x, y, height, f64::from(tilt)) else {
                         continue;
                     };
-                    let Some(expected) = panel_alpha(p, height, -25.0, number(softness) / 10_000.0)
+                    let Some(expected) =
+                        panel_alpha(p, height, f64::from(tilt), number(softness) / 10_000.0)
                     else {
                         continue;
                     };
-                    let [r, g, b, alpha] = input.pixel(&actual, x, y);
-                    assert_eq!([r, g, b].map(f32::to_bits), [0; 3]);
+                    let [red, green, blue, alpha] = input.pixel(&actual, x, y);
+                    assert_eq!([red, green, blue].map(f32::to_bits), [0; 3]);
                     let error = (f64::from(alpha) - expected).abs();
                     assert!(
                         error <= if softness == 0 { 0.002 } else { 0.035 },
@@ -129,10 +130,13 @@ fn tilted_receiver_matches_hard_coverage_and_gaussian_integral_in_both_domains()
                 }
             }
             println!(
-                "panel {:?} sigma_bp={softness} covered={covered} ramp={ramp} max_abs={worst:.7}",
+                "panel {:?} tilt={tilt} sigma_bp={softness} covered={covered} ramp={ramp} max_abs={worst:.7}",
                 working.space
             );
             assert!(covered > 100 && (softness == 0 || ramp > 50));
         }
     }
 }
+
+mod poses;
+mod resources;
