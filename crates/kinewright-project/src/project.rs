@@ -644,7 +644,16 @@ pub fn write_local_project(
     let same_project =
         source.is_some_and(|old| old.resolved_identity() == writer.resolved_identity());
     let selected = decisions.source(source, same_project);
-    let mut report = write_pinned(json, document, writer, previous_store, cores, !same_project)?;
+    // A restored journal may own the original name even if the file was missing.
+    let first_save = matches!(selected, Ok(None));
+    let mut report = write_pinned(
+        json,
+        document,
+        writer,
+        previous_store,
+        cores,
+        !same_project || first_save,
+    )?;
     let next = selected.and_then(|previous| match previous {
         Some((log, old)) => log.after_save(old, writer, json.as_bytes()),
         None => crate::decisions::Log::first_save(writer, json.as_bytes()),
