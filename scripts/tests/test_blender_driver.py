@@ -30,6 +30,7 @@ RENDER = {'action': 'render', 'scripts': False, 'camera': 'Wide', 'start': -1, '
 
 
 def build_scenes():
+    import ctypes
     import wave
 
     data = bpy.data
@@ -286,6 +287,24 @@ def build_scenes():
     thing.modifiers['Smoke'].domain_settings.cache_directory = '//blendcache_scene/'
     save('fluid')
 
+    # Blender sets the baked mark only in its window, so write it where the struct keeps it,
+    # just before the geometry mode.
+    scene, thing, *_ = shot()
+    thing.modifiers.new('Dust', 'PARTICLE_SYSTEM')
+    sea = thing.modifiers.new('Sea', 'OCEAN')
+    sea.filepath = '//blendcache_scene/'
+    size = ctypes.string_at(sea.as_pointer(), 400).index(b'//blendcache_scene/') + 1200
+    struct_bytes = (ctypes.c_char * size).from_address(sea.as_pointer())
+    before = struct_bytes.raw
+    sea.geometry_mode = 'DISPLACE'
+    mode, = (at for at in range(size) if struct_bytes.raw[at] != before[at])
+    struct_bytes[mode - 1] = 1
+    assert sea.is_cached and sea.filepath == '//blendcache_scene/'
+    save('sea')
+    sea.filepath = '//sea'
+    thing.modifiers.new('Calm', 'OCEAN').filepath = '//sea'
+    save('sea-twin')
+
     # Cloth that renders the same however the viewport hides it.
     def cloth(floor=False):
         scene = new('Drape')
@@ -314,6 +333,66 @@ def build_scenes():
     save('cloth-coarse')
     key(smooth, 'levels', 0, 1, 1)
     save('cloth-preview-keys')
+
+    def before_cloth(kind, **values):
+        scene, thing, _ = cloth()
+        modifier = thing.modifiers.new('First', kind)
+        thing.modifiers.move(1, 0)
+        for name, value in values.items():
+            setattr(modifier, name, value)
+        return scene, thing, modifier
+
+    _, _, smooth = before_cloth('SUBSURF', levels=2, render_levels=2, show_render=False)
+    save('cloth-preview-mesh')
+    key(smooth, 'show_viewport', True, True)
+    save('cloth-preview-mesh-keys')
+    _, thing, smooth = before_cloth('SUBSURF', levels=2, render_levels=2)
+    key(smooth, 'show_render', False, True)
+    save('cloth-switched')
+    smooth.keyframe_delete('show_render', frame=0)
+    smooth.keyframe_delete('show_render', frame=6)
+    smooth.driver_add('show_render').driver.expression = 'frame > 5'
+    save('cloth-switched-driver')
+    scene, _, smooth = before_cloth('SUBSURF', levels=2, render_levels=3)
+    scene.render.use_simplify = True
+    scene.render.simplify_subdivision_render = 2
+    scene.render.simplify_subdivision = 0
+    save('cloth-simplified')
+    for frame in (0, 6):
+        scene.render.keyframe_insert('simplify_subdivision', frame=frame)
+    save('cloth-simplified-keys')
+    _, thing, smooth = before_cloth('MULTIRES')
+    bpy.context.view_layer.objects.active = thing
+    for _ in range(3):
+        bpy.ops.object.multires_subdivide(modifier='First', mode='CATMULL_CLARK')
+    smooth.levels, smooth.render_levels = 1, 2
+    save('cloth-multires')
+    before_cloth('SUBSURF', levels=1, render_levels=1)
+    save('cloth-low')
+    scene, _, smooth = before_cloth('SUBSURF', levels=1)
+    for frame, value in ((0, 1), (5, 1), (6, 2)):
+        smooth.render_levels = value
+        smooth.keyframe_insert('render_levels', frame=frame)
+    scene.frame_set(12)
+    save('cloth-level-keys')
+
+    # Another cloth hangs below, with a modifier that leaves its own mesh alone.
+    for kind in ('COLLISION', 'PARTICLE_SYSTEM'):
+        for state, show in (('shown', (True, True)), ('preview', (True, False)),
+                            ('off', (False, False))):
+            scene, *_ = cloth()
+            other, *_ = cube(scene, (0, 0, -1.6))
+            modifier = other.modifiers.new('First', kind)
+            if kind == 'PARTICLE_SYSTEM':
+                dust = other.particle_systems[0].settings
+                dust.count, dust.frame_start, dust.frame_end, dust.lifetime = 50, 0, 1, 100
+                dust.normal_factor = dust.effector_weights.gravity = 0
+                dust.force_field_1.type, dust.force_field_1.strength = 'FORCE', 1
+                other.particle_systems[0].point_cache.frame_start = 0
+            low = other.modifiers.new('Cloth', 'CLOTH')
+            low.point_cache.frame_start = low.settings.effector_weights.gravity = 0
+            modifier.show_viewport, modifier.show_render = show
+            save(f'push-{kind}-{state}')
     *_, modifier = cloth()
     modifier.show_viewport = False
     save('cloth-modifier')
@@ -533,7 +612,8 @@ class SceneTests(unittest.TestCase):
                              ('simulation-disk-empty', []), ('simulation-disk-dust', []),
                              ('simulation-disk-shared', ['blendcache_scene']),
                              ('simulation-disk-custom', ['blendcache_scene']),
-                             ('fluid', ['blendcache_scene'])):
+                             ('fluid', ['blendcache_scene']), ('sea', ['blendcache_scene']),
+                             ('sea-twin', ['sea'])):
             with self.subTest(scene=scene):
                 self.assertEqual(self.inspect(scene)['unpacked'], names)
         self.assertEqual(len(self.inspect('crowded')['unpacked']), 32)
@@ -668,9 +748,40 @@ class SceneTests(unittest.TestCase):
 
     def test_cloth_uses_render_subdivisions_before_the_simulation(self):
         expected = self.motion('cloth-fine')
-        for scene in ('cloth-coarse', 'cloth-preview-keys'):
+        for scene in ('cloth-coarse', 'cloth-preview-keys', 'cloth-simplified',
+                      'cloth-simplified-keys', 'cloth-multires'):
             with self.subTest(scene=scene):
                 self.check_simulation(scene, expected)
+
+    def test_cloth_ignores_modifiers_that_only_the_viewport_shows(self):
+        expected = self.motion('cloth')
+        for scene in ('cloth-preview-mesh', 'cloth-preview-mesh-keys'):
+            with self.subTest(scene=scene):
+                self.check_simulation(scene, expected)
+
+    def test_cloth_follows_animated_render_settings(self):
+        for scene, start, end in (('cloth-switched', 'cloth', 'cloth-fine'),
+                                  ('cloth-level-keys', 'cloth-low', 'cloth-fine')):
+            with self.subTest(scene=scene):
+                moved, before, after = (self.motion(name) for name in (scene, start, end))
+                self.assertEqual(moved[:6], before[:6])
+                self.assertNotEqual(moved[6], before[6])
+                # Still falling with the others, not frozen or torn.
+                for frame in range(6, 13):
+                    rows = [sum(y * (p[3] > 32767) for y, row in enumerate(shot) for p in row)
+                            / sum(p[3] > 32767 for row in shot for p in row)
+                            for shot in (moved[frame], after[frame])]
+                    self.assertAlmostEqual(*rows, delta=1)
+                self.check_simulation(scene, moved)
+        self.check_simulation('cloth-switched-driver', self.motion('cloth-switched'))
+
+    def test_modifiers_that_only_push_stay_on_before_cloth(self):
+        for kind in ('COLLISION', 'PARTICLE_SYSTEM'):
+            with self.subTest(kind=kind):
+                shown, preview, off = (self.motion(f'push-{kind}-{state}')
+                                       for state in ('shown', 'preview', 'off'))
+                self.assertNotEqual(shown[12], off[12])
+                self.assertEqual(preview, shown)
 
     def test_animated_viewport_switches_do_not_stop_cloth(self):
         expected = self.motion('cloth')

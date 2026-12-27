@@ -121,7 +121,8 @@ def enabled(collection, hidden):
 def simulate_what_renders(scene):
     """Simulations advance only in the viewport, so turn on everything there that the render shows."""
     switches = [(owners, curves, curve) for owners, curves, curve in animation()
-                if re.search(r'(^hide|\.show)_(render|viewport)$|\.levels$', curve.data_path)]
+                if re.search(r'(^hide|\.show)_(render|viewport)$|\.(render_)?levels$'
+                             r'|^render\.simplify_subdivision(_render)?$', curve.data_path)]
     animated = {(owner, curve.data_path) for owners, _, curve in switches for owner in owners}
 
     def unseen(thing):
@@ -138,26 +139,43 @@ def simulate_what_renders(scene):
             shown.add((collection, 'hide_viewport'))
     for thing in scene.objects:
         thing.hide_viewport = thing not in active
-    modifiers = []
+    modifiers, copies = [], {}
     for thing in bpy.data.objects:
-        # An unbaked cloth or soft body needs the same vertices in replay and render.
-        # Subdivision after the simulation only smooths its result.
+        # An unbaked cloth or soft body needs the same vertices in replay and render, so the
+        # modifiers before it copy their render settings. Those after it only change its result.
         before_physics = False
         for modifier in reversed(list(thing.modifiers)):
-            if modifier.type in ('CLOTH', 'SOFT_BODY') and not modifier.point_cache.is_baked:
-                before_physics = True
-            path = modifier.path_from_id('show_render')
-            if modifier.show_render or (thing, path) in animated:
-                if before_physics and modifier.type == 'SUBSURF':
-                    modifier.levels = modifier.render_levels
-                    shown.add((thing, modifier.path_from_id('levels')))
+            path = modifier.path_from_id()
+            rendered = modifier.show_render or (thing, f'{path}.show_render') in animated
+            # These two leave the vertices alone, but can push other simulations.
+            if before_physics and modifier.type not in ('COLLISION', 'PARTICLE_SYSTEM'):
+                copies[thing, f'{path}.show_render'] = f'{path}.show_viewport'
+                if modifier.type in ('SUBSURF', 'MULTIRES'):
+                    copies[thing, f'{path}.render_levels'] = f'{path}.levels'
+                    copies[scene, 'render.simplify_subdivision_render'] = 'render.simplify_subdivision'
+            elif rendered:
                 modifiers.append(modifier)
-                shown.add((thing, modifier.path_from_id('show_viewport')))
+                shown.add((thing, f'{path}.show_viewport'))
+            if rendered and modifier.type in ('CLOTH', 'SOFT_BODY'):
+                before_physics |= not modifier.point_cache.is_baked
+    shown.update((owner, target) for (owner, _), target in copies.items())
+    sources = []
     for owners, curves, curve in switches:
         if any((owner, curve.data_path) in shown for owner in owners):
             curves.remove(curve)
+        else:
+            sources += [(curves, curve, copies[owner, curve.data_path]) for owner in owners
+                        if (owner, curve.data_path) in copies][:1]
+    for curves, curve, target in sources:
+        if curve.driver:
+            curves.from_existing(src_driver=curve).data_path = target
+        else:
+            curves.new_from_fcurve(curve, data_path=target)
     for modifier in modifiers:
         modifier.show_viewport = True
+    for (owner, source), target in copies.items():
+        holder, name = target.rsplit('.', 1)
+        setattr(owner.path_resolve(holder), name, owner.path_resolve(source))
 
 
 def uses_another_scene(scene):
@@ -184,20 +202,20 @@ def chosen_folders():
                     yield thing.name, bake.directory
             elif modifier.type == 'FLUID' and modifier.domain_settings:
                 yield thing.name, modifier.domain_settings.cache_directory
+            elif modifier.type == 'OCEAN' and modifier.is_cached:
+                yield thing.name, modifier.filepath
 
 
 def unpacked_files():
-    names = set()
+    names, chosen = set(), set(chosen_folders())
     unused = {(thing.name, modifier.filepath) for thing in bpy.data.objects
               for modifier in thing.modifiers if modifier.type == 'OCEAN' and not modifier.is_cached}
-    chosen = set(chosen_folders())
 
     def visit(owner, path, _):
         # Text is stored in the scene, and particles list a cache folder whether or not they use it.
         thing = isinstance(owner, bpy.types.Object)
-        if not (isinstance(owner, bpy.types.Text) or thing and (
-                path == '//blendcache_scene/' and (owner.name, path) not in chosen
-                or (owner.name, path) in unused)):
+        if not (isinstance(owner, bpy.types.Text) or thing and (owner.name, path) not in chosen and (
+                path == '//blendcache_scene/' or (owner.name, path) in unused)):
             names.add(file_name(path))
 
     bpy.data.file_path_foreach(visit)
