@@ -394,38 +394,38 @@ impl KinewrightApp {
         {
             window = window.open(&mut open);
         }
-        window
-            .collapsible(false)
-            .resizable(false)
-            .vscroll(true)
-            .show(ctx, |ui| {
-                ui.set_width(410.0_f32.min(ctx.content_rect().width() - 32.0));
-                if let Some(reason) = &workflow.error {
-                    ui.colored_label(color::STATUS_DANGER, reason);
-                }
-                if busy || active.is_some() {
-                    cancel = progress(ui, active.map(|(_, p)| p));
-                } else if let Some(pending) = &mut workflow.pending {
-                    match &mut pending.stage {
-                        Stage::Setup(choice) => start = setup(ui, choice, choose),
-                        Stage::Scripts(scripts) => {
-                            if let Some(allow) = scripts.controls(ui) {
-                                pending.request.action = Action::Scripts(None, allow);
-                                start = Some(Start::Discover(None));
+        window.collapsible(false).auto_sized().show(ctx, |ui| {
+            ui.set_width(410.0_f32.min(ctx.content_rect().width() - 32.0));
+            egui::ScrollArea::vertical()
+                .max_height((ctx.content_rect().height() - 72.0).max(64.0))
+                .show(ui, |ui| {
+                    if let Some(reason) = &workflow.error {
+                        ui.colored_label(color::STATUS_DANGER, reason);
+                    }
+                    if busy || active.is_some() {
+                        cancel = progress(ui, active.map(|(_, p)| p));
+                    } else if let Some(pending) = &mut workflow.pending {
+                        match &mut pending.stage {
+                            Stage::Setup(choice) => start = setup(ui, choice, choose),
+                            Stage::Scripts(scripts) => {
+                                if let Some(allow) = scripts.controls(ui) {
+                                    pending.request.action = Action::Scripts(None, allow);
+                                    start = Some(Start::Discover(None));
+                                }
+                            }
+                            _ => {
+                                ui.spinner();
                             }
                         }
-                        _ => {
-                            ui.spinner();
-                        }
+                    } else if let Some(panel) = &mut workflow.panel {
+                        action = panel.show(ui);
+                        workflow.choices.insert(
+                            (panel.scene.id, panel.scene.sha256.clone()),
+                            panel.settings.clone(),
+                        );
                     }
-                } else if let Some(panel) = &mut workflow.panel {
-                    action = panel.show(ui);
-                    workflow.choices.insert(
-                        (panel.scene.id, panel.scene.sha256.clone()),
-                        panel.settings.clone(),
-                    );
-                }
-            });
+                });
+        });
         if cancel {
             if let Some((id, job)) = active {
                 cancel_job(id, job.id);

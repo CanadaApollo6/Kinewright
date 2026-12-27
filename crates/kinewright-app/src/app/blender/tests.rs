@@ -219,9 +219,9 @@ fn test_frame_previews_only_and_cached_and_fresh_takes_are_single_bin_edits() {
                     Render::Test => {
                         return Output::preview(
                             &kinewright_core::RgbaImage {
-                                width: 160,
-                                height: 90,
-                                pixels: vec![0; 160 * 90 * 4],
+                                width: 512,
+                                height: 288,
+                                pixels: vec![0; 512 * 288 * 4],
                             },
                             true,
                         );
@@ -249,7 +249,7 @@ fn test_frame_previews_only_and_cached_and_fresh_takes_are_single_bin_edits() {
     bench.press("Test frame", dialog);
     until(&mut bench, "Scripts blocked");
     let panel = bench.app.focused().blender.panel.as_ref().unwrap();
-    assert_eq!(panel.preview.as_ref().unwrap().size(), [160, 90]);
+    assert_eq!(panel.preview.as_ref().unwrap().size(), [512, 288]);
     assert_eq!(bench.document(), imported);
     bench.press("Render", dialog);
     until(&mut bench, "Using cached render");
