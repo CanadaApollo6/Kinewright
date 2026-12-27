@@ -12,6 +12,7 @@ mod interchange;
 mod media_analysis;
 mod models;
 mod paste_clips;
+mod project_decisions;
 mod review_range;
 mod schemas;
 mod script_takes;
@@ -45,6 +46,7 @@ use self::media_analysis::{DEFAULT_MINIMUM_SILENCE_FRAMES, DEFAULT_SCENE_CONFIDE
 use self::media_analysis::{
     DialoguePacingSettings, dialogue_filler_bridges, dialogue_keep_ranges, transcript_word_matches,
 };
+pub use self::project_decisions::ProjectDecisionReader;
 use self::schemas::{
     AnalysisStatusArgs, AudioDuckingPlanArgs, AudioLevelsArgs, AudioNormalizationPlanArgs,
     AudioSpectrumArgs, BeatMontagePlanArgs, BeatPacingPlanArgs, BeatsArgs, CancelAnalysisArgs,
@@ -316,11 +318,12 @@ const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// | `cancel_export` | cancels the person's **running** export job | **yes** |
 /// | `cancel_analysis` | cancels the person's **running** analysis | **yes** |
 /// | `request_analysis` | starts analysis work on the shared engine | **yes** |
+/// | `get_project_decisions` | none, but it reads editorial notes that belong to the person's local chats | **yes** (also refused by the capability itself) |
 /// | `import_media` / `relink_media` | probes a filesystem path and **enqueues four analysis jobs on the live engine** (`Self::request_asset_analysis`); the document effect is branch-local | **no** — deliberately allowed, bounded by the session's wall-time budget |
 /// | `render_color_proof`, `get_frame_at`, `get_video_scopes*`, `track_*` and about a dozen `get_*` readers | decode work, shared-cache writes, CPU, and the same opportunistic analysis requests | **no** — deliberately allowed, bounded by the session's wall-time budget |
 /// | `apply_edit_plan` and the four generated destructive operation tools | — | **no entry needed**: `is_invocable_capability` already refuses all five |
 ///
-/// Three of the fourteen, `cancel_export`, `cancel_analysis` and
+/// Three of the fifteen, `cancel_export`, `cancel_analysis` and
 /// `request_analysis`, are the ones a shorter list misses: they are
 /// registry capabilities, they pass `is_invocable_capability`, they are not
 /// `Operation`s so the proposal's destructive check never sees them, they are
@@ -350,7 +353,7 @@ const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// `in2_the_denylist_refuses_each_capability_through_invoke_capability`, so
 /// a capability added to the inventory and forgotten in the list below fails
 /// that test rather than passing silently.
-pub const INVESTIGATOR_CAPABILITY_DENYLIST: [&str; 14] = [
+pub const INVESTIGATOR_CAPABILITY_DENYLIST: [&str; 15] = [
     "clear_media_cache",        // destructiveHint, not a carrier
     "import_model",             // writes the local model store
     "inspect_blender_scene",    // runs Blender, writes the local scene store
@@ -365,6 +368,7 @@ pub const INVESTIGATOR_CAPABILITY_DENYLIST: [&str; 14] = [
     "cancel_analysis",          // acts on the live application's engine, not the branch
     "request_analysis",         // starts work on the live application's engine
     "queue_transparent_export", // writes files, as queue_export does
+    "get_project_decisions",    // the editor's own chats read these, not a branch
 ];
 
 /// What an investigator server knows about the incident it belongs to.
@@ -693,6 +697,8 @@ pub struct McpServer {
     /// project session (IN1 §6.5 rule 22).
     incidents: IncidentLogHandle,
     tool_surface_metrics: ToolSurfaceMetrics,
+    project_decisions: project_decisions::Slot,
+    takes_project_decisions: bool,
     export_queue: Option<ExportQueue>,
     shutdown: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<()>>,
@@ -803,6 +809,8 @@ impl McpServer {
                 crate::writer_host::HostError::Protocol("MCP tool schema unavailable".into())
             })?);
         let dialogue_measurements = Arc::clone(&handler.dialogue_measurements);
+        let project_decisions = handler.project_decisions.clone();
+        let takes_project_decisions = handler.takes_project_decisions();
         let result_sizes = Arc::clone(&handler.result_sizes);
         #[cfg(feature = "eval-harness")]
         let ja_request_counts = Arc::clone(&handler.ja_request_counts);
@@ -824,6 +832,8 @@ impl McpServer {
             project_path,
             incidents,
             tool_surface_metrics,
+            project_decisions,
+            takes_project_decisions,
             export_queue: None,
             shutdown: Some(shutdown),
             thread: Some(server_thread),
@@ -1182,6 +1192,8 @@ impl McpServer {
         .with_investigator_context(investigator)
         .with_served_tool_allowlist(served_tool_allowlist);
         let dialogue_measurements = Arc::clone(&handler.dialogue_measurements);
+        let project_decisions = handler.project_decisions.clone();
+        let takes_project_decisions = handler.takes_project_decisions();
         let result_sizes = Arc::clone(&handler.result_sizes);
         #[cfg(feature = "eval-harness")]
         let ja_request_counts = Arc::clone(&handler.ja_request_counts);
@@ -1199,6 +1211,8 @@ impl McpServer {
             project_path,
             incidents,
             tool_surface_metrics,
+            project_decisions,
+            takes_project_decisions,
             export_queue,
             shutdown: Some(shutdown),
             thread: Some(server_thread),
@@ -1354,6 +1368,7 @@ impl McpServer {
     /// Reject confirmations and signal shutdown without joining. The owner must
     /// retain this server until `shutdown` or Drop can join it off the UI path.
     pub fn request_shutdown(&mut self) {
+        self.project_decisions.set(None);
         self.confirmations
             .reject_all("the Kinewright agent session was interrupted");
         if let Some(shutdown) = self.shutdown.take() {
@@ -1629,6 +1644,8 @@ struct KinewrightMcp {
     task_control: Option<crate::writer_host::task_mcp::TaskMcp>,
     #[cfg(test)]
     task_admission_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// See [`McpServer::set_project_decisions`].
+    project_decisions: project_decisions::Slot,
     /// The installed Blender, which no test may start.
     blender: Arc<dyn blender::Service>,
 }
@@ -1699,6 +1716,7 @@ impl KinewrightMcp {
             task_control: None,
             #[cfg(test)]
             task_admission_hook: None,
+            project_decisions: project_decisions::Slot::default(),
             blender: Arc::new(blender::Local),
         }
     }
@@ -2224,6 +2242,7 @@ impl KinewrightMcp {
                     &document.imported_from,
                 ))
             }
+            project_decisions::NAME => self.project_decisions(arguments),
             "get_timeline_state" => {
                 let (revision, document) = self.snapshot()?;
                 Ok(success_text(format!(
@@ -6678,6 +6697,7 @@ mod tests {
     include!("server/speed_ramps_tests.rs");
     include!("server/camera_match_tests.rs");
     include!("server/blender_tests.rs");
+    include!("server/project_decisions_tests.rs");
     include!("server/tests/hdr_queue_tests.rs");
     include!("server/tests/hdr_lut_tests.rs");
     use super::*;
@@ -13171,7 +13191,7 @@ mod tests {
         }
         // IN1 §6.6: get_incidents and resolve_incident join the registry;
         // IN2 §4.1 rule 2 adds propose_fix beside them.
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 110);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 111);
 
         for name in [
             "plan_primary_correction",
@@ -13207,6 +13227,7 @@ mod tests {
             "plan_motion",
             "plan_angle_cuts",
             "queue_transparent_export",
+            "get_project_decisions",
         ] {
             let tool = tools.iter().find(|tool| tool.name == name).unwrap();
             let description = tool.description.as_deref().unwrap_or_default();
@@ -17374,7 +17395,7 @@ mod tests {
             }
         }
 
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 110);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 111);
         // IN1 §6.1 rule 3: nothing the dispatcher accepted before is now
         // refused, and no generated operation tool became invocable.
         let stranded = crate::schema::INSPECTOR_TOOL_NAMES
@@ -18579,6 +18600,9 @@ mod tests {
     /// - `inspect_blender_scene`, `render_blender_still` and
     ///   `render_blender_clip` move the registry from 621,356 to 626,489 bytes
     ///   (+3,619 schema, +1,010 descriptions). The served tools stay unchanged.
+    /// - `get_project_decisions` moves the registry from 626,489 to 627,545
+    ///   bytes (+643 schema, +245 descriptions). The served tools stay
+    ///   unchanged.
     #[test]
     fn served_surface_is_small_and_keeps_the_internal_registry_discoverable() {
         let registry = KinewrightMcp::capability_tools().unwrap();
@@ -18606,15 +18630,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (626_489, 5_660),
+            (627_545, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 433_508,
+            registry_metrics.input_schema_bytes, 434_151,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 160_516,
+            registry_metrics.description_bytes, 160_761,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
@@ -24219,7 +24243,7 @@ mod tests {
     }
 
     /// IN2 §9.1 item 27, §6 rule 2 and §9 clause 10: the denylist refuses
-    /// **fourteen** capabilities through `invoke_capability`, and the same fourteen
+    /// **fifteen** capabilities through `invoke_capability`, and the same fifteen
     /// succeed on a server with an empty denylist.
     ///
     /// The test runs in both directions: every denied name exists in
@@ -24227,8 +24251,8 @@ mod tests {
     /// every capability the §6 rule 2 inventory marks **yes** is on the list,
     /// so a capability added to the inventory cannot be forgotten.
     #[test]
-    // Fourteen capabilities x two servers x two directions, plus the
-    // source read of the inventory: splitting it would put the fourteen
+    // Fifteen capabilities x two servers x two directions, plus the
+    // source read of the inventory: splitting it would put the fifteen
     // refusals and the list they are taken from in different functions,
     // which is the drift this test exists to catch.
     #[allow(clippy::too_many_lines)]
@@ -24275,6 +24299,7 @@ mod tests {
             "cancel_export" => json!({"job_id": 1}),
             "cancel_analysis" => json!({"asset_id": 1, "kind": "transcript"}),
             "request_analysis" => json!({"asset_id": 1, "kinds": ["transcript"]}),
+            "get_project_decisions" => json!({}),
             other => panic!("{other} needs arguments the ordinary server accepts"),
         };
 
@@ -24323,8 +24348,8 @@ mod tests {
             );
         }
         assert_eq!(
-            refused, 14,
-            "IN2 §6 rule 2 plus transparent export, model import and Blender"
+            refused, 15,
+            "IN2 §6 rule 2 plus transparent export, model import, Blender and project decisions"
         );
 
         // **Erratum D-R65**: the denylist is checked at the chokepoint, before
@@ -24405,7 +24430,7 @@ mod tests {
         inventory.sort();
         assert_eq!(
             inventory.len(),
-            14,
+            15,
             "the inventory's **yes** rows, parsed from the doc comment: {inventory:?}"
         );
         let mut declared = INVESTIGATOR_CAPABILITY_DENYLIST
@@ -24939,11 +24964,12 @@ mod tests {
     /// `set_model_camera`, and adds `import_model`, `get_model_parts`,
     /// `get_model_cameras`, `plan_camera_match`, `inspect_blender_scene`,
     /// `render_blender_still` and `render_blender_clip`.
+    /// `get_project_decisions` adds one more.
     #[test]
     fn in2_the_registry_grows_by_one_capability() {
         let registry = KinewrightMcp::capability_tools().unwrap();
-        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 197);
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 110);
+        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 198);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 111);
         assert_eq!(operation_tools().unwrap().len(), 85);
         let generated = operation_tools().unwrap();
         for name in [

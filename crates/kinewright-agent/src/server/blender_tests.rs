@@ -389,7 +389,7 @@ mod blender_tools {
         }
     }
 
-    fn motion() -> TaskPolicy {
+    pub(super) fn motion() -> TaskPolicy {
         let digest = |digit: &str| digit.repeat(64);
         TaskPolicy {
             role: Role::Motion,
