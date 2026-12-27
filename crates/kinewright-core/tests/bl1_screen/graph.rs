@@ -3,7 +3,7 @@ use kinewright_core::{
     AssetId, COMPOSITE_CLIPS_MAX, COMPOSITE_DEPTH_MAX, COMPOSITE_LAYERS_MAX, Clip,
     ColorDescription, DeliveryAspect, DeliveryEncodeDepth, DeliveryProfile, DeliveryVariant,
     ExportCancellation, MediaAsset, MediaKind, Rational, TrackMatte, document_for_delivery_variant,
-    isolate_clip,
+    isolate_clip, size_change,
 };
 
 fn show(id: CompositeId, track: u64) -> Operation {
@@ -400,9 +400,95 @@ fn an_audio_placement_inside_a_screen_does_not_constrain_the_flat_picture() {
             result.composite(SHOT).unwrap().resolution,
             result.resolution
         );
+        let resized = &result.composite(SHOT).unwrap().tracks;
+        assert_eq!(resized[1], doc.composite(SHOT).unwrap().tracks[1]);
+        assert!(
+            resized[0]
+                .clips
+                .iter()
+                .all(|clip| clip.effects[0].name == "reframe")
+        );
         assert_eq!(result.composite(outer), doc.composite(outer));
         assert!(result.tracks[1].clips[0].effects.is_empty());
     }
+}
+
+const PORTRAIT: (u32, u32) = (1080, 1920);
+
+fn portrait(doc: &Document, keep_shapes: bool) -> Operation {
+    Operation::SetProjectFormat {
+        resolution: PORTRAIT,
+        fps: doc.fps,
+        keep_shapes,
+    }
+}
+
+#[test]
+fn project_resize_preserves_a_screen_and_its_sound_only_placement_through_undo() {
+    let mut doc = playing_screen();
+    apply_batch(&mut doc, &[audio_track(4), show(SHOT, 4)]).unwrap();
+    let edit = portrait(&doc, true);
+    let mut history =
+        History::new(doc.clone(), RetentionPolicy::Fold, RoleBounds::ORDINARY).unwrap();
+    history.execute(Command::Do(edit)).unwrap();
+    let after = history.document().clone();
+    assert_eq!(after.resolution, PORTRAIT);
+    assert_eq!(after.composite(SHOT).unwrap().resolution, doc.resolution);
+    assert_eq!(after.composites, doc.composites);
+    let change = size_change(&doc, PORTRAIT, true);
+    assert_eq!(change.other_shots, [SHOT]);
+    assert!(change.shots.is_empty() && change.stretched.is_empty());
+    history.drop_cache();
+    history.execute(Command::Undo).unwrap();
+    assert_eq!(history.document().as_ref(), &doc);
+    history.execute(Command::Redo).unwrap();
+    assert_eq!(history.document(), &after);
+}
+
+#[test]
+fn project_resize_distinguishes_nested_screen_content_from_shared_and_unused_shots() {
+    let mut doc = playing_screen();
+    let outer = CompositeId(4);
+    let unused = CompositeId(5);
+    apply_batch(
+        &mut doc,
+        &[
+            add_shot(outer),
+            track(4).inside(outer),
+            show(SHOT, 4).inside(outer),
+            set(CLIP, outer),
+            add_shot(unused),
+        ],
+    )
+    .unwrap();
+    for keep in [true, false] {
+        let mut resized = doc.clone();
+        let change = size_change(&doc.opened_at(outer).unwrap(), PORTRAIT, keep);
+        assert_eq!(change.shots, [unused]);
+        assert_eq!(change.other_shots, [SHOT, outer]);
+        assert!(change.stretched.is_empty());
+        portrait(&doc, keep)
+            .inside(outer)
+            .apply(&mut resized)
+            .unwrap();
+        assert_eq!(resized.composite(SHOT), doc.composite(SHOT));
+        assert_eq!(resized.composite(outer), doc.composite(outer));
+        assert_eq!(resized.composite(unused).unwrap().resolution, PORTRAIT);
+    }
+
+    // The inner shot is now also a regular video placement. It follows the
+    // project, and its clip in the fixed-size outer shot needs a crop.
+    apply_batch(&mut doc, &[track(5), show(SHOT, 5)]).unwrap();
+    let change = size_change(&doc, PORTRAIT, true);
+    assert_eq!(change.shots, [SHOT, unused]);
+    assert_eq!(change.other_shots, [outer]);
+    let inside = doc.composite(outer).unwrap().tracks[0].clips[0].id;
+    assert!(change.stretched.contains(&(outer, inside)));
+    portrait(&doc, true).apply(&mut doc).unwrap();
+    assert_eq!(doc.composite(SHOT).unwrap().resolution, PORTRAIT);
+    let screen = doc.composite(outer).unwrap();
+    assert_eq!(screen.resolution, (1920, 1080));
+    assert_eq!(screen.tracks[0].clips[0].effects[0].name, "reframe");
 }
 
 #[test]
