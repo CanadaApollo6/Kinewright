@@ -77,7 +77,7 @@ should be able to pick up any proposed edit, inspect it, change it and undo it.
 
 ### Where each area stands
 
-As of 2026-12-26, in the same order. Each row still needs a real edit by Riel.
+As of 2026-12-27, in the same order. Each row still needs a real edit by Riel.
 
 | Area | In the editor now | Next |
 | --- | --- | --- |
@@ -88,7 +88,7 @@ As of 2026-12-26, in the same order. Each row still needs a real edit by Riel.
 | Editorial depth | [Synced cameras](AGENT-EDITING-REVIEW.md#cut-between-synced-cameras), [copy and paste](M13-EDITING-ERGONOMICS.md#copy-cut-paste-and-duplicate), [picture size and frame rate](M13-EDITING-ERGONOMICS.md#picture-size-and-frame-rate), [the same sound from any start point](AGENT-EDITING-REVIEW.md#hear-the-same-samples-from-any-start-point) and [speed ramps, freezes and reverse playback](MO4-SPEED-RAMPS.md) | Long-sequence playback |
 | Colour finishing | Compare and match SDR shots, track colour windows, [grade HDR and export HLG or SDR](HDR-EDITING.md) | Verify YouTube HDR recognition and finish the precision and hardware checks |
 | Audio post | Mixing, loudness, [sample editing](AU7-SAMPLE-EDITING.md), [spectral repair](AU8-SPECTRAL-REPAIR.md) and [offline voice isolation](AU9-VOICE-ISOLATION.md) | Compare dialogue on a wider range of location recordings |
-| 3D and visual effects | [Particle clips](MO9-PARTICLES.md) and [GLB models](BL1-3D-LAYERS.md#slice-1-a-model-on-footage) | [Playing screens and floor shadows](BL1-3D-LAYERS.md#slice-2-a-phone-with-a-playing-screen) |
+| 3D and visual effects | [Particle clips](MO9-PARTICLES.md), [GLB models](BL1-3D-LAYERS.md#slice-1-a-model-on-footage), [playing screens and floor shadows](BL1-3D-LAYERS.md#slice-2-a-phone-with-a-playing-screen), [camera matching and motion blur](BL1-3D-LAYERS.md#slice-3-match-a-real-shot) | [Render a scene in Blender](BL1-3D-LAYERS.md#after-that-render-from-blender) |
 | Agent intelligence | Agents find [every complete take of every script line](JA4-TAKE-CHOICE.md#what-is-built) in transcribed recordings | Story intent, project style and continuity |
 
 ### Motion graphics checkpoint
