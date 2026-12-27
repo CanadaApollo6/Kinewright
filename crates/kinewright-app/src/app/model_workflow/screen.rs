@@ -194,7 +194,7 @@ impl KinewrightApp {
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         match self.spawn_media_worker("kinewright-model-pick", move || {
-            let _ = tx.send(media.pick_model_part(view, at, clip, pixel));
+            let _ = tx.send(media.pick_model_part(&view, at, clip, pixel));
             ctx.request_repaint();
         }) {
             Ok(()) => self.focused_mut().models.picking = Some(rx),

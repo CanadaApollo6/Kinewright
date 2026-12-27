@@ -500,15 +500,15 @@ impl SessionMedia {
     /// cannot be verified.
     pub fn pick_model_part(
         &self,
-        document: Arc<Document>,
+        document: &Arc<Document>,
         at: TimeCode,
         clip: ClipId,
         pixel: (u32, u32),
     ) -> Result<Option<ModelPartPick>, MediaError> {
         let grant = self.legacy_grant()?;
         let result = self
-            .renderer_for(&document)?
-            .pick_model_part(&document, at, clip, pixel)?;
+            .renderer_for(document)?
+            .pick_model_part(document, at, clip, pixel)?;
         grant.check()?;
         Ok(result)
     }

@@ -1413,6 +1413,7 @@ impl Raster {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Readback {
     Frame(u32, u32),
     Pixel(u32, u32),
