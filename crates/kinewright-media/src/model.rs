@@ -85,4 +85,5 @@ pub struct ModelFrame {
     pub(crate) scene: Arc<Scene>,
     pub(crate) draws: Arc<[Draw]>,
     pub(crate) look: kinewright_core::ModelLook,
+    pub(crate) floor: Option<kinewright_core::ModelFloorLook>,
 }

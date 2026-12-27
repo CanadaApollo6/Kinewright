@@ -244,6 +244,7 @@ impl ModelCache {
             scene,
             draws,
             look: ModelLook::of(&layer.effects),
+            floor: kinewright_core::ModelFloorLook::of(&layer.effects),
         })
     }
 }

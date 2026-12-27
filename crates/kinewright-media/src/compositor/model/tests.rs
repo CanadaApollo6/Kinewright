@@ -52,6 +52,7 @@ impl Input {
         Self {
             size: (101, 81),
             frame: ModelFrame {
+                floor: None,
                 scene: Arc::new(scene),
                 draws,
                 look: ModelLook {
@@ -1478,6 +1479,7 @@ fn pick_handles_corners_4k_and_animated_glb_poses() {
         crate::model::decode(&crate::model::fixture::animated_triangle(), &|| false).unwrap(),
     );
     let pose = |seconds| ModelFrame {
+        floor: None,
         scene: Arc::clone(&animated),
         draws: Arc::from(animated.pose(seconds).unwrap()),
         look: ModelLook::default(),
@@ -1775,3 +1777,5 @@ fn pick_concurrent_workers_share_compositor_and_retire_cleanly() {
     drop(compositor);
     assert_eq!(gpu.ledger().live_bytes(), 0);
 }
+
+mod floor_tests;

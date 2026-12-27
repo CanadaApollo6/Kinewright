@@ -15,6 +15,7 @@ use crate::{color_pipeline::GradeDomain, model::ModelFrame};
 use geometry::{Geometry, Upload};
 use pipeline::{Camera, DEPTH, SAMPLES, STRIDE};
 
+mod floor;
 mod geometry;
 mod pick;
 mod pipeline;
@@ -120,6 +121,7 @@ impl Targets {
 }
 
 pub(super) struct Pass {
+    floor: Option<floor::Pass>,
     geometry: Arc<Geometry>,
     upload: Option<Upload>,
     targets: Arc<Targets>,
@@ -190,6 +192,7 @@ impl Compositor {
             (scene, Some(upload))
         };
         let targets = targets.unwrap_or_else(|| Arc::new(Targets::new(&self.gpu, size)));
+        let floor = floor::stage(self, model, &camera, staging.models)?;
         let bytes = bytemuck::cast_slice(&records);
         let buffer = self
             .gpu
@@ -220,6 +223,7 @@ impl Compositor {
         let (_, view) = self.snapshot(key, staging, None);
         self.gpu.queue.write_buffer(&buffer, 0, bytes);
         staging.models.push(Pass {
+            floor,
             geometry,
             upload,
             targets,
@@ -236,6 +240,9 @@ impl Compositor {
         for model in &frame.models {
             if let Some(upload) = &model.upload {
                 model.geometry.upload(upload, encoder);
+            }
+            if let Some(floor) = &model.floor {
+                floor.encode(encoder, model);
             }
             let color = model
                 .targets
@@ -266,6 +273,9 @@ impl Compositor {
                 }),
                 ..Default::default()
             });
+            if let Some(floor) = &model.floor {
+                floor.draw(&mut pass);
+            }
             pass.set_pipeline(self.model_pipelines.render_ready());
             for (index, &primitive) in model.primitives.iter().enumerate() {
                 let offset = u32::try_from(index as u64 * STRIDE).expect("bounded model draws");

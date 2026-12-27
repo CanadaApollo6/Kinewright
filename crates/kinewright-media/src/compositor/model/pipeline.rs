@@ -32,10 +32,10 @@ pub(super) const STRIDE: u64 = size_of::<Uniform>() as u64;
 const _: () = assert!(STRIDE == 256);
 
 pub(super) struct Camera {
-    placement: Mat4,
-    projection: [f32; 4],
-    distance: f32,
-    key: [f32; 4],
+    pub(super) placement: Mat4,
+    pub(super) projection: [f32; 4],
+    pub(super) distance: f32,
+    pub(super) key: [f32; 4],
     surround: f32,
     hdr: f32,
 }
@@ -166,6 +166,7 @@ impl Camera {
 
 #[derive(Default)]
 pub(in crate::compositor) struct Pipelines {
+    pub(super) floor: OnceLock<super::floor::Pipelines>,
     parts: OnceLock<PipelineParts>,
     render: OnceLock<wgpu::RenderPipeline>,
     pick: OnceLock<wgpu::RenderPipeline>,
