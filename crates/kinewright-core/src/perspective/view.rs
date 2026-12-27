@@ -496,7 +496,9 @@ impl ReconstructedView {
         self.clip_segment_eye_planes(start, end, near, None)
     }
 
-    /// Generate the deterministic bounded clipped grid on the reference floor plane `n · p = -1`.
+    /// Generate a grid on the reference floor plane `n · p = -1`. Limit depth
+    /// to four times the nearest visible floor depth so the foreground cells
+    /// stay useful. Distant surfaces may lie beyond the grid.
     #[must_use]
     pub fn floor_grid(&self) -> FloorGrid {
         self.floor_grid_with(GridOptions::default())

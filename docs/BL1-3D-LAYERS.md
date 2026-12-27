@@ -1,12 +1,13 @@
 # BL1: 3D models and particles beside footage
 
-Riel agreed on the order on 2026-12-25. [2D particles](MO9-PARTICLES.md), [native GLB models](#slice-1-a-model-on-footage), and
-[model screens and floor shadows](#slice-2-a-phone-with-a-playing-screen) are available in local projects.
+Riel agreed on the order on 2026-12-25. [2D particles](MO9-PARTICLES.md), [native GLB models](#slice-1-a-model-on-footage),
+[model screens and floor shadows](#slice-2-a-phone-with-a-playing-screen), and
+[camera matching and motion blur](#slice-3-match-a-real-shot) are available in local projects.
 
 This plan covers 3D models and particles in an edit. It replaces the parts of
 [BL0](BL0-BLENDER-PROGRAMME.md) listed at the end. The original code references are to `9f3da28c`. Links
 were read, and tests run on Riel's laptop, on 2026-12-24 and 2026-12-25. Anything inferred or not yet measured
-says so. Operation names after slice 2 are proposals.
+says so. The Blender operations below are proposals.
 
 ## Recommendation
 
@@ -57,9 +58,8 @@ into a transparent half-float texture (`compositor.rs:2269`). The layer samples 
 (`compositor.rs:566`, `compositor.wgsl:908`), and effects, transitions and blend modes follow. Preview and export
 prepare every kind of layer in one place (`crates/kinewright-media/src/render.rs:1722`).
 
-A model layer would do the same with a different pass, and nothing would be copied back to the CPU. The compositor has
-no depth buffer today (`compositor.rs:1547`, `:2048`), so the model pass brings its own depth and antialiasing.
-Particles need the same kind of layer without depth, so building them first proves this part on a smaller feature.
+The model pass uses its own depth buffer and antialiasing. It hands the finished layer to the
+compositor on the GPU. Particles use the same kind of transparent layer without depth.
 
 Existing Rust renderers do not fit. [rend3](https://github.com/BVE-Reborn/rend3) is archived. Bevy's renderer 0.20.1
 needs wgpu 30, while Kinewright pins 29.0.4 (`Cargo.toml:66`). A small shading pass of our own is the better choice.
@@ -96,7 +96,7 @@ come after slice 3. Smoke and fluid belong to Blender.
 2. Drag the model's card from the Media Bin to the frame where it should appear. This places a
    two-second clip above the picture, in the main timeline or the shot you have open. Extend the
    clip to see more of the animation. Kinewright plays the first animation once and holds its last pose.
-3. Select the clip. In the viewer, drag the centre to move it, drag the ring to turn it about Z,
+3. Select the clip. With the default **Fitted** camera, drag the centre to move it, drag the ring to turn it about Z,
    or scroll over the control to resize it. Use **Model** in the Inspector to tip the object about
    X or Y. **Scale** resizes it. **Lens** changes perspective.
 4. Under **Lighting**, use **Azimuth** and **Elevation** to aim the main light. Set both to zero
@@ -165,26 +165,56 @@ shot if the phone needs an independent layout.
 `set_model_screen` the clip ID and a `screen` containing the exact `part` key and `shot` ID.
 Send `screen: null` to clear it. Add the optional `model_floor` effect for the shadow.
 For older models without a parts list, approve `import_model` with `model_asset` in place of
-`path` first. This reads the stored copy and records the parts in a separate Undo step. The
+`path` first. This reads the stored copy and records its surfaces and cameras in one Undo step. The
 Inspector records the parts and the first screen together.
-
-The following slices are planned.
 
 ### Slice 3: match a real shot
 
-- **You click** **Match perspective** and lay two pairs of lines along edges that are parallel in the room, such as a
-  table or a wall. Kinewright works out the lens and tilt for a still camera. Place the floor, drag the light until
-  the shadows agree, and set the shutter angle for motion blur.
-- **The agent calls** `plan_camera_match` (new) with the same lines. It returns exact operations and a frame with the
-  grid drawn on it. It does not apply them.
-- For a moving camera, bring an animated camera inside the `.glb`. glTF [stores
-  cameras](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html), and Blender can [solve one from
-  footage](https://docs.blender.org/manual/en/5.2/movie_clip/tracking/clip/toolbar/solve.html). Kinewright's tracker
-  is 2D only (`motion_track.rs:40`), so solving a 3D camera here is separate work.
-- Curves give whole-frame values (`automation.rs:179`). Blur blends the poses of neighbouring frames, so no sub-frame
-  keys are needed. Eight draws per frame is the starting point.
+**Match a table or floor.** Pick a frame with a rectangular surface in view. Select the model
+and choose **Match perspective**. Mark two opposite edges of the rectangle, then the other
+two. Each pair must run parallel in the room. The two directions must meet at right angles
+there. Longer edges, farther apart, give a steadier result. Check that the grid follows other
+lines in the picture, then choose **Confirm**. The grid covers the nearer part of the floor.
+A distant tabletop can lie beyond it, so check the direction of the grid against nearer edges too.
+
+Use a still camera and footage with little lens distortion. If one pair stays parallel in the
+picture, choose a more oblique view. If several pictures overlap, turn on **Optical centre**
+and enter its position. Draw the guides on a picture that keeps its original proportions
+relative to the model. Other pictures can have different shapes. Pick a frame outside any
+Push transition that moves the picture. A crop can put the optical centre outside the frame.
+
+For a shot used as the background, the default centre is the centre of the shot. If you
+reframed footage inside it, specify the original picture's centre as it appears in the viewer.
+The match assumes square pixels and a 24 mm high sensor. You choose the product's size and position.
+
+**Place the model.** Drag its base along the grid. As it moves farther away it appears smaller.
+The ring turns the product around the upright axis. Drag the light to line up its shadow with
+the shadows in the footage. The matched camera sets the lens and the floor angle. Choose
+**Fitted** to return to the original lens and floor controls.
+
+**Use a moving camera.** If the GLB includes a perspective camera, select it under **Camera**.
+It follows the first animation along with the model. A camera with a fixed aspect ratio fills
+the frame and crops equally on opposite sides. Give the camera and its parents distinct node
+names so that **Update** can keep your choice. Ambiguous paths tie the choice to one file.
+Orthographic cameras and camera paths with shear, reflection or uneven scale are unavailable.
+For a camera move solved from footage, export the solved camera alongside the model.
+
+**Motion blur.** Set the shutter to 180° to expose half a frame. The angle accepts keyframes.
+At 0° or on a one-frame clip, Kinewright draws a single pose. Otherwise it averages eight
+samples in linear light, including camera motion and the shadow. The screen plays one video
+frame throughout the exposure. Sampling stops at the ends of the model clip. A split can
+change the blur next to the cut. A surface click uses the pose at the centre of the exposure.
+
+**Agent edits.** Use `plan_camera_match` with the two pairs of lines in pixels of the open
+timeline. Check the proposed frame and grid, then submit the returned operations through
+the normal edit plan. Planning leaves the project unchanged. For an imported camera, use
+`get_model_cameras` and pass the exact key to `set_model_camera`. Send `camera: null` for
+**Fitted**. Older assets can be inspected with `import_model` and their `model_asset` ID.
+The optional `model_shutter` effect takes `shutter_degrees` from 0 to 360.
 
 ### After that: render from Blender
+
+This part is planned.
 
 - **You click** **Import**, choose a `.blend`, pick its camera and frame range, and press **Test frame**. If it looks
   right, press **Render**. The finished clip appears in the bin, and you place it.
@@ -281,10 +311,12 @@ runs out of memory fails with that reason.
 
 **Models.** Kinewright copies each file to
 `<project>.kinewright-assets/models/<sha256>.glb`. The project holds its ID, hash, name, size, origin and
-list of usable surfaces. Older models can play without that list. A clip with a screen stores
-the surface key and a reference to the shot, so edits to that shot appear on the phone too.
-The renderer reads the stored copy and checks its hash and recorded surfaces. Projects without
-models save byte for byte as before.
+lists of usable surfaces and perspective cameras. Older models can play without those lists.
+The renderer checks the stored copy against its hash and any recorded lists. A clip with a
+screen stores the surface key and a reference to the shot, so edits to that shot appear on
+the phone too. The clip also stores the selected camera key or the matched lens, orientation
+and optical centre. Shutter keys stay with the clip when you change cameras or screens.
+Clips without a camera choice keep their previous format.
 
 **Blender scenes** are stored the same way under `scenes/`. A render record holds the scene's hash, the Blender
 version and build, engine, samples, camera, frame range, frame rate, size, colour view, driver script version and
@@ -313,6 +345,24 @@ removes anything.
 | Are frames repeatable? | Projects without models, and new layers drawn in order, reversed and at random | Bit for bit the same on one GPU |
 | What does Blender cost? | Ten 1080p frames of a phone scene in the jail, with EEVEE, Cycles on the GPU and Cycles on the CPU | Record time and peak memory, then set the limits |
 | Does the jail hold? | A test scene whose script tries the home folder, network, project, desktop and sound, leaves a process running, and leaves links and oversized files as frames | Every attempt fails, and no such frame is imported |
+
+### Camera preview measurements
+
+The 720p preview missed the 33 ms target on Intel Graphics (RPL-P). These are two runs
+of the same release build, each with 72 timed frames per case after warm-up. Times cover
+the whole frame through readback, including three generated 1080p layers under the
+100,000-triangle phone. The second run started after the builds finished.
+
+| Matched phone with a soft shadow | First median / p95 (ms) | Second median / p95 (ms) |
+| --- | ---: | ---: |
+| Generated screen | 14.2 / 51.7 | 24.0 / 76.2 |
+| Generated screen, 180° shutter | 24.8 / 61.5 | 34.8 / 76.3 |
+| 1080 × 1920 H.264 screen | 162.0 / 230.0 | 163.0 / 286.8 |
+| H.264 screen, 180° shutter | 170.2 / 253.4 | 178.3 / 271.0 |
+
+The four screen and camera cases produced identical frame 15 PNGs across runs.
+The highest tracked GPU memory use was 244,935,628 bytes with video and shutter blur.
+Each renderer returned its tracked memory to zero when dropped. NVIDIA results are unavailable.
 
 ## What stays from BL0
 
