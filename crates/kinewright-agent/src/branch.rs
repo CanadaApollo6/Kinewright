@@ -433,6 +433,7 @@ impl ProposalOrigin {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Replay<'a> {
     Selection(&'a BranchComparison, &'a BTreeSet<usize>),
     Proposal { model_free_base: bool },
@@ -482,30 +483,42 @@ fn replay(
             actual: revision,
         });
     }
-    match selection {
-        Replay::Selection(branch, indices) => branch.check_models(&document, indices)?,
-        Replay::Proposal { model_free_base } => {
-            if operations
-                .iter()
-                .any(|op| model_replay::unverified(&document, op, model_free_base))
-            {
-                return Err(BranchError::ModelDependencyChanged);
-            }
+    let proposal = match selection {
+        Replay::Selection(branch, indices) => {
+            branch.check_models(&document, indices)?;
+            None
         }
-    }
-    if !document.motion_tracks.is_empty() {
-        let mut candidate = (*document).clone();
-        for operation in &operations {
-            if operation.apply_to_unpublished(&mut candidate).is_err() {
+        Replay::Proposal { model_free_base } => Some(model_free_base),
+    };
+    let tracks = !document.motion_tracks.is_empty();
+    let mut candidate = (tracks || (proposal.is_some() && !document.model_assets.is_empty()))
+        .then(|| (*document).clone());
+    for operation in &operations {
+        // A later edit can use a clip created by an earlier one. Inspect the
+        // same intermediate timeline Core will see at that step.
+        if let Some(model_free) = proposal
+            && model_replay::unverified(
+                candidate.as_ref().unwrap_or(&document),
+                operation,
+                model_free,
+            )
+        {
+            return Err(BranchError::ModelDependencyChanged);
+        }
+        if let Some(next) = candidate.as_mut() {
+            if operation.apply_to_unpublished(next).is_err() {
                 return apply_to_live(live, expected, operations);
             }
-            if candidate.motion_tracks != document.motion_tracks {
+            if next.motion_tracks != document.motion_tracks {
                 return Err(BranchError::MotionTrackRequiresMerge);
             }
         }
-        if crate::tracked_graphics::shared::linked_keys_changed(&document, &candidate) {
-            return Err(BranchError::MotionTrackRequiresMerge);
-        }
+    }
+    if tracks
+        && let Some(next) = &candidate
+        && crate::tracked_graphics::shared::linked_keys_changed(&document, next)
+    {
+        return Err(BranchError::MotionTrackRequiresMerge);
     }
     apply_to_live(live, expected, operations)
 }

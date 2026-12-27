@@ -80,6 +80,7 @@ pub(super) fn unverified(
                 | Operation::PasteClips { .. }
                 | Operation::AddCompositeClip { .. }
                 | Operation::RemoveComposite { .. }
+                | Operation::RippleInsertGap { .. }
                 | Operation::RemoveTrack { .. }
         );
     (!model_free_base && targets_clip) || !inputs(document, operation).is_empty()
@@ -122,15 +123,6 @@ fn inputs<'a>(document: &'a Document, operation: &'a Operation) -> BTreeSet<Mode
         Operation::AddModelAsset { asset } | Operation::UpdateModelAsset { asset } => {
             bind(None, asset.id);
         }
-        Operation::SlideClip { clip, .. } => {
-            if let Some(neighbors) = document
-                .every_track()
-                .flat_map(|track| track.clips.windows(3))
-                .find(|window| window[1].id == *clip)
-            {
-                ids.extend([neighbors[0].id, neighbors[2].id]);
-            }
-        }
         Operation::CopyClipAttributes { from_clip, .. } => ids.extend([*from_clip]),
         Operation::RollEdit { right_clip, .. } => ids.extend([*right_clip]),
         Operation::SetClipParent { parent, .. } => ids.extend(parent),
@@ -157,6 +149,9 @@ fn inputs<'a>(document: &'a Document, operation: &'a Operation) -> BTreeSet<Mode
         _ => {}
     }
 
+    if !document.model_assets.is_empty() {
+        ids.extend(operation.indirect_span_edits(document));
+    }
     if !ids.is_empty() {
         clips.extend(document.every_clip().filter(|clip| ids.contains(&clip.id)));
     }
