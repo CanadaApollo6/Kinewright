@@ -581,7 +581,7 @@ pub enum Operation {
     /// shot's own frames, and clip and track ids are the shot's.
     InComposite {
         composite: CompositeId,
-        /// Any operation except another `InComposite`.
+        /// Excludes `InComposite` and `SetBlenderScene`.
         operation: Box<Operation>,
     },
     /// Shape a clip's picture by what another video track of its timeline
@@ -663,6 +663,14 @@ pub enum Operation {
     SetShapeKind {
         clip: ClipId,
         shape: crate::ShapeKind,
+    },
+    /// Set a scene from the main timeline. Use `null` for a new id or the
+    /// stored SHA-256 to replace an existing scene.
+    SetBlenderScene {
+        scene: crate::BlenderScene,
+        #[serde(deserialize_with = "deserialize_required")]
+        #[schemars(required, with = "RequiredNullable<String>")]
+        previous_sha256: Option<String>,
     },
     AddModelAsset {
         asset: ModelAsset,
@@ -1793,6 +1801,21 @@ pub enum OpError {
     ParticleClipHasNoAudio(ClipId),
     #[error("clip {clip}: {reason}")]
     InvalidParticle { clip: ClipId, reason: &'static str },
+    #[error("Blender scene {scene}: {reason}")]
+    InvalidBlenderScene {
+        scene: crate::BlenderSceneId,
+        reason: &'static str,
+    },
+    #[error("a project can hold at most 256 Blender scenes")]
+    TooManyBlenderScenes,
+    #[error("Blender scene {0} already exists")]
+    DuplicateBlenderScene(crate::BlenderSceneId),
+    #[error("Blender scene {0} does not exist")]
+    UnknownBlenderScene(crate::BlenderSceneId),
+    #[error("Blender scene {0} has changed since the update was prepared")]
+    StaleBlenderScene(crate::BlenderSceneId),
+    #[error("Blender scenes can only be changed from the main timeline")]
+    BlenderSceneInComposite,
     #[error("model {0} does not exist")]
     UnknownModelAsset(ModelAssetId),
     #[error("model {0} already exists")]
@@ -2266,6 +2289,10 @@ pub(crate) fn apply_edit(operation: &Operation, doc: &mut Document) -> Result<()
             let (track_index, clip_index) = find_clip(doc, *clip)?;
             crate::shape::set_kind(&mut doc.tracks[track_index].clips[clip_index], *shape)
         }
+        Operation::SetBlenderScene {
+            scene,
+            previous_sha256,
+        } => doc.set_blender_scene(scene, previous_sha256.as_deref()),
         Operation::AddModelAsset { asset } => {
             doc.model_assets.push(asset.clone());
             Ok(())
@@ -6549,6 +6576,7 @@ pub(crate) fn validate_document(doc: &Document) -> Result<(), OpError> {
         });
     }
 
+    doc.validate_blender_scenes()?;
     let model_assets = doc.validate_model_assets()?;
     let mut lut_asset_ids = HashSet::new();
     for asset in &doc.lut_assets {
@@ -7343,6 +7371,7 @@ impl OpError {
             | Self::SyncOffsetTooFar { .. }
             | Self::ColorConfidenceOutOfRange { .. }
             | Self::CompositeTooManyLayers { .. }
+            | Self::TooManyBlenderScenes { .. }
             | Self::CompositeTooManyClips { .. }
             | Self::CompositeTooDeep { .. } => IncidentFamily::Bounds,
             Self::InvalidMotionTrack { .. }
@@ -7383,6 +7412,7 @@ impl OpError {
             | Self::TransitionUnsupportedOnAdjustment { .. }
             | Self::InvalidCompositeName { .. }
             | Self::InvalidTemplateFields { .. }
+            | Self::BlenderSceneInComposite { .. }
             | Self::NestedInComposite { .. }
             | Self::UnsupportedProjectSize { .. }
             | Self::UnsupportedProjectRate { .. }
@@ -7392,6 +7422,7 @@ impl OpError {
             | Self::ParticleClipHasNoAudio { .. }
             | Self::InvalidModel { .. }
             | Self::ModelClipHasNoAudio { .. }
+            | Self::InvalidBlenderScene { .. }
             | Self::InvalidModelAsset { .. }
             | Self::InvalidParticle { .. }
             | Self::NotShapeClip { .. }
@@ -7413,6 +7444,7 @@ impl OpError {
             | Self::DuplicateClipSelection { .. }
             | Self::DuplicateMarker { .. }
             | Self::DuplicateEffect { .. }
+            | Self::DuplicateBlenderScene { .. }
             | Self::DuplicateModelAsset { .. }
             | Self::DuplicateModelHash { .. }
             | Self::DuplicateLutAsset { .. }
@@ -7450,6 +7482,7 @@ impl OpError {
             | Self::MissingMarker { .. }
             | Self::MissingEffect { .. }
             | Self::MissingLutAsset { .. }
+            | Self::UnknownBlenderScene { .. }
             | Self::UnknownModelAsset { .. }
             | Self::ModelAnimationMissing { .. }
             | Self::ModelPartMissing { .. }
@@ -7470,6 +7503,7 @@ impl OpError {
             | Self::MarkersUnsorted { .. }
             | Self::CaptionPresetMismatch { .. }
             | Self::CurvePointCountAnimatedWithPoints { .. }
+            | Self::StaleBlenderScene { .. }
             | Self::ModelAssetInUse { .. }
             | Self::LutAssetInUse { .. }
             | Self::ColorStageOrderViolation { .. }
@@ -7683,6 +7717,7 @@ impl Operation {
             | Self::MakeComposite { .. }
             | Self::BreakComposite { .. }
             | Self::PasteClips { .. }
+            | Self::SetBlenderScene { .. }
             | Self::AddModelAsset { .. }
             | Self::UpdateModelAsset { .. }
             | Self::RemoveModelAsset { .. }
@@ -7817,7 +7852,7 @@ mod tests {
     /// another fails here instead of cancelling out against another move
     /// (review-2 S4, review-1 N2). It is transcribed from
     /// `docs/IN1B-ERROR-MIGRATION.md`'s Appendix A, not from the accessor.
-    const APPENDIX_A: [(&str, &str); 218] = [
+    const APPENDIX_A: [(&str, &str); 224] = [
         ("InvalidMotionTrack", "Malformed"),
         ("MissingMotionTrack", "Missing"),
         ("MotionTrackInUse", "Structure"),
@@ -7998,6 +8033,7 @@ mod tests {
         ("CompositeTooManyClips", "Bounds"),
         ("InvalidCompositeName", "Malformed"),
         ("InvalidTemplateFields", "Malformed"),
+        ("BlenderSceneInComposite", "Malformed"),
         ("NestedInComposite", "Malformed"),
         ("UnsupportedProjectSize", "Malformed"),
         ("UnsupportedProjectRate", "Malformed"),
@@ -8025,13 +8061,18 @@ mod tests {
         ("ParticleOnAudioTrack", "Placement"),
         ("ParticleClipHasNoAudio", "Malformed"),
         ("InvalidParticle", "Malformed"),
+        ("UnknownBlenderScene", "Missing"),
         ("UnknownModelAsset", "Missing"),
+        ("DuplicateBlenderScene", "Duplicate"),
         ("DuplicateModelAsset", "Duplicate"),
         ("DuplicateModelHash", "Duplicate"),
+        ("InvalidBlenderScene", "Malformed"),
+        ("TooManyBlenderScenes", "Bounds"),
         ("InvalidModelAsset", "Malformed"),
         ("ModelAnimationMissing", "Missing"),
         ("ModelPartMissing", "Missing"),
         ("ModelCameraMissing", "Missing"),
+        ("StaleBlenderScene", "Structure"),
         ("ModelAssetInUse", "Structure"),
         ("ModelAssetIdExhausted", "Internal"),
         ("ModelOnAudioTrack", "Placement"),
@@ -8045,7 +8086,7 @@ mod tests {
     /// Read off `Operation`'s own declaration — which id fields the variant
     /// carries — rather than off the accessor, so a variant that answers with
     /// the wrong kind fails here (review-2 S4).
-    const OPERATION_SUBJECTS: [(&str, &str); 96] = [
+    const OPERATION_SUBJECTS: [(&str, &str); 97] = [
         ("SetMotionTrack", "Project"),
         ("AddAsset", "Asset"),
         ("RelinkAsset", "Asset"),
@@ -8136,6 +8177,7 @@ mod tests {
         ("AddShapeClip", "Track"),
         ("SetShapeKind", "Clip"),
         ("AddParticleClip", "Track"),
+        ("SetBlenderScene", "Project"),
         ("AddModelAsset", "Project"),
         ("UpdateModelAsset", "Project"),
         ("RemoveModelAsset", "Project"),
@@ -8170,10 +8212,10 @@ mod tests {
             .collect();
         assert_eq!(
             declared.len(),
-            218,
-            "Appendix A names 218 distinct variants"
+            224,
+            "Appendix A names 224 distinct variants"
         );
-        assert_eq!(implemented.len(), 218, "the accessor names 218 variants");
+        assert_eq!(implemented.len(), 224, "the accessor names 224 variants");
         for (variant, family) in &declared {
             assert_eq!(
                 implemented.get(variant),
@@ -8400,8 +8442,8 @@ mod tests {
             .iter()
             .map(|(variant, kind)| ((*variant).to_owned(), (*kind).to_owned()))
             .collect();
-        assert_eq!(declared.len(), 96, "`Operation` has 96 distinct variants");
-        assert_eq!(implemented.len(), 96, "the accessor covers every variant");
+        assert_eq!(declared.len(), 97, "`Operation` has 97 distinct variants");
+        assert_eq!(implemented.len(), 97, "the accessor covers every variant");
         for (variant, kind) in &declared {
             assert_eq!(
                 implemented.get(variant),

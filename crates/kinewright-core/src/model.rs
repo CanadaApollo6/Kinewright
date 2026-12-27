@@ -51,6 +51,7 @@ id_type!(SyncGroupId);
 id_type!(AudioBusId);
 id_type!(LutAssetId);
 id_type!(ModelAssetId);
+id_type!(BlenderSceneId);
 id_type!(CompositeId);
 
 /// Number of presentation-token choices available to project markers.
@@ -1672,6 +1673,9 @@ pub struct Document {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(default)]
     pub model_assets: Vec<crate::ModelAsset>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(default)]
+    pub blender_scenes: Vec<crate::BlenderScene>,
     /// Per-project investigator preferences, omitted until a preference is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(default)]
@@ -1707,6 +1711,7 @@ impl Default for Document {
             color_context: ColorContext::default(),
             lut_assets: Vec::new(),
             model_assets: Vec::new(),
+            blender_scenes: Vec::new(),
             investigator: None,
             imported_from: Vec::new(),
             composites: Vec::new(),

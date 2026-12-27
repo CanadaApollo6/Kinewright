@@ -504,6 +504,7 @@ pub(crate) fn operation_workspace_bytes(
         | Operation::AddCompositeClip { .. }
         | Operation::SetClipTrackMatte { .. }
         | Operation::AddShapeClip { .. }
+        | Operation::SetBlenderScene { .. }
         | Operation::AddModelAsset { .. }
         | Operation::UpdateModelAsset { .. }
         | Operation::RemoveModelAsset { .. }
