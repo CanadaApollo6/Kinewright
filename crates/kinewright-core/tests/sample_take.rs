@@ -55,15 +55,13 @@ fn replace_take_wire_form_and_inline_charge() {
         charge.decoded,
         undo::batch_charge(&[]).unwrap().decoded + size_of::<Operation>() as u64
     );
-    let conversion = edit(
-        1,
-        AudioEdit::Convert {
-            decoded_frames: 6000,
-        },
-    );
+    let inline = Operation::SetClipEnabled {
+        clip: ClipId(1),
+        enabled: false,
+    };
     assert_eq!(
         charge.decoded,
-        undo::batch_charge(&[conversion]).unwrap().decoded
+        undo::batch_charge(&[inline]).unwrap().decoded
     );
     let nested = undo::batch_charge(&[op.inside(CompositeId(1))]).unwrap();
     assert_eq!(
