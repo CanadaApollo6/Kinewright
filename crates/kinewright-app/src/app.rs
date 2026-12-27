@@ -47,6 +47,8 @@ use crate::{
     transcript_ui::TranscriptScope,
 };
 
+#[cfg(test)]
+mod bl1_save_tests;
 pub(crate) mod model_workflow;
 mod motion_dialog;
 mod motion_library;
