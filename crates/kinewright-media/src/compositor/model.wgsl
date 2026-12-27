@@ -37,8 +37,8 @@ struct Surface {
     @location(0) position: vec3f,
     @location(1) normal: vec3f,
     @location(2) tangent: vec4f,
-    @location(3) uv: vec4f,
-    @location(4) color: vec4f,
+    @location(3) @interpolate(perspective, centroid) uv: vec4f,
+    @location(4) @interpolate(perspective, centroid) color: vec4f,
 }
 
 @vertex
