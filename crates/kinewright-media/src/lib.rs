@@ -31,6 +31,7 @@ pub use model::{ModelFrame, ModelStore};
 mod managed_output;
 pub mod nemo;
 pub mod owned_io;
+mod png_movie;
 pub mod recognizer;
 mod unscoped;
 
@@ -314,6 +315,7 @@ pub use lut_store::{
     LUT_MAX_FILE_BYTES, LUT_STORE_LUTS_DIRECTORY, LUT_STORE_SUFFIX, LutAssetImport, LutLibrary,
     LutStore, LutStoreError, LutStoreErrorCode, metadata_mismatch,
 };
+pub use png_movie::mux_png_movie;
 pub use render::{thumbnail_resolution, validate_managed_context};
 pub use review_geometry::{
     OverlayGeometry, layer_coordinates_at, project_text_box, review_layer_can_disturb_below,
