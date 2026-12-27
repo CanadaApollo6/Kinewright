@@ -219,6 +219,7 @@ fn model_screen_pending_pick_cannot_follow_a_changed_view_or_grant() {
         "frame",
         "size",
         "revision",
+        "update",
         "timeline",
         "project",
         "grant",
@@ -238,13 +239,28 @@ fn model_screen_pending_pick_cannot_follow_a_changed_view_or_grant() {
                 bench.frame(Vec::new(), viewer);
             }
             "revision" => bench.add_marker(),
+            "update" => {
+                let path = dir.path("Replacement.glb");
+                fs::write(&path, kinewright_media::model_fixture()).unwrap();
+                let store = ModelStore::for_project(&dir.path("edit.kinewright")).unwrap();
+                let old = &bench.document().model_assets[0];
+                let asset = store.import(&path, old.id).unwrap();
+                assert_ne!(asset.sha256, old.sha256);
+                bench
+                    .app
+                    .send_operation(Operation::UpdateModelAsset { asset });
+            }
             "timeline" => bench.app.open_shot(DEMO),
             "project" => bench.app.focus_project(0),
             "grant" => bench.app.focused().source_admission.revoke_legacy_media(),
             _ => unreachable!(),
         }
         bench.settle();
-        bench.settle();
+        if change == "update" {
+            assert!(bench.document().model_assets[0].parts.is_some());
+            bench.app.undo();
+            bench.settle();
+        }
         if change == "timeline" {
             bench.app.leave_shots();
             bench.settle();

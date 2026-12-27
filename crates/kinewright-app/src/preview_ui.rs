@@ -1079,17 +1079,7 @@ impl KinewrightApp {
             // transport call of the pass; it describes the finalized binding.
             self.stale_caption = Some(hdr::Caption::program(ui, *id, viewer, image_rect));
         }
-        if let Some(image_rect) = frame.image_rect {
-            crate::mixer_ui::record_strip_rect("program_picture", image_rect);
-            self.shapes_have_a_picture();
-            if let Some(layer) = &handles {
-                if mask.is_none() && layer.0.content.model_asset().is_some() {
-                    self.model_part_gesture(ui, &frame.response, image_rect);
-                }
-                self.handle_layer_drag(ui, &frame.response, image_rect, layer);
-            }
-            self.draw_shape_on_picture(ui, &frame.response, image_rect);
-        }
+        self.generated_layer_gestures(ui, &frame, handles.as_ref(), mask.is_some());
         if let (Some(target), Some(image_rect)) = (&transform_target, frame.image_rect) {
             self.handle_transform_drag(ui, &frame.response, image_rect, target);
         }
@@ -1114,6 +1104,26 @@ impl KinewrightApp {
             }
         }
         self.qc_mask_controls(ui, qc_mask_conditions);
+    }
+
+    fn generated_layer_gestures(
+        &mut self,
+        ui: &egui::Ui,
+        frame: &ViewerFrame,
+        handles: Option<&(Clip, TimeCode)>,
+        showing_mask: bool,
+    ) {
+        if let Some(image_rect) = frame.image_rect {
+            crate::mixer_ui::record_strip_rect("program_picture", image_rect);
+            self.shapes_have_a_picture();
+            if let Some(layer) = handles {
+                if !showing_mask && layer.0.content.model_asset().is_some() {
+                    self.model_part_gesture(ui, &frame.response, image_rect);
+                }
+                self.handle_layer_drag(ui, &frame.response, image_rect, layer);
+            }
+            self.draw_shape_on_picture(ui, &frame.response, image_rect);
+        }
     }
 
     /// MO2 R26: the selected video clip's first enabled `transform`, when the

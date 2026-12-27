@@ -222,3 +222,53 @@ fn model_floor_is_optional_and_preserves_keys_when_switched_off() {
     assert!(!bench.shows("Floor"));
     assert!(bench.rect("tilt_tenths").is_none());
 }
+
+#[test]
+fn model_floor_keys_and_removal_leave_model_and_opacity_controls_untouched() {
+    use kinewright_core::{MODEL_FLOOR_EFFECT, effect_descriptor};
+
+    let mut bench = bench();
+    bench.screen.y = 2200.0;
+    let add_opacity =
+        super::add_effect_operation(model(&bench), &effect_descriptor("opacity").unwrap());
+    bench.app.send_operation(add_opacity);
+    bench.settle();
+    let before = bench.document();
+    bench.press("model_floor", KinewrightApp::inspector);
+    bench.settle();
+    key(&mut bench, "height_basis_points");
+    enter(&mut bench, "keyframe_row_value", "-12.34 %");
+    bench.app.focused_mut().position = TimeCode(35);
+    enter(&mut bench, "height_basis_points", "1.5 %");
+    let floor = model(&bench)
+        .effects
+        .iter()
+        .find(|e| e.name == MODEL_FLOOR_EFFECT)
+        .unwrap();
+    let keys = &floor.keyframes["height_basis_points"].keyframes;
+    assert_eq!(keys.len(), 2);
+    assert_eq!((keys[0].at, keys[0].value), (TimeCode(10), -1234));
+    assert_eq!((keys[1].at, keys[1].value), (TimeCode(15), 150));
+    key(&mut bench, "model_floor");
+    bench.app.focused_mut().position = TimeCode(40);
+    bench.press("model_floor", KinewrightApp::inspector);
+    bench.settle();
+    let floor = model(&bench)
+        .effects
+        .iter()
+        .find(|e| e.name == MODEL_FLOOR_EFFECT)
+        .unwrap();
+    assert!(floor.is_enabled_at(TimeCode(15)));
+    assert!(!floor.is_enabled_at(TimeCode(20)));
+    let keyed = bench.document();
+    bench.frame(Vec::new(), KinewrightApp::inspector);
+    assert_eq!(bench.rects("height_basis_points").len(), 1);
+    assert_eq!(bench.rects("motion_remove").len(), 2);
+    let remove = bench.rects("motion_remove")[0].center();
+    bench.drag(remove, remove, KinewrightApp::inspector);
+    bench.settle();
+    assert_eq!(bench.document(), before);
+    bench.app.undo();
+    bench.settle();
+    assert_eq!(bench.document(), keyed);
+}
