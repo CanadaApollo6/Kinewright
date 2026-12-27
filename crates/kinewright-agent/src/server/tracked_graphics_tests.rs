@@ -953,18 +953,47 @@ mod tracked_graphic {
         doc.tracks.push(layer);
     }
 
-    #[test]
-    fn a_saved_track_moves_the_particle_field_without_rekeying_the_emitter() {
-        use crate::tracked_graphics::shared::{self, Target};
-        use kinewright_core::{
-            Keyframe, KeyframeInterpolation, Operation, ParticlePreset, particle_effect,
-        };
+    fn saved_track_with_empty_video_layer() -> Document {
         let (doc, media, args) = scene();
         let mut doc = saved(doc, &media, &args);
         let mut layer = doc.tracks[1].clone();
         layer.id = TrackId(3);
         layer.clips.clear();
         doc.tracks.push(layer);
+        doc
+    }
+
+    #[test]
+    fn a_saved_track_moves_a_model_without_rekeying_its_position() {
+        use kinewright_core::{ModelAsset, ModelAssetId, Operation, model_effect};
+        let mut doc = saved_track_with_empty_video_layer();
+        let model_asset = ModelAssetId(1);
+        doc.model_assets.push(ModelAsset {
+            id: model_asset,
+            title: "Triangle".into(),
+            sha256: "a".repeat(64),
+            byte_len: 24,
+            source_path: "Triangle.glb".into(),
+            triangles: 1,
+            animation: None,
+            ignored_extensions: vec![],
+        });
+        Operation::AddModelClip {
+            track: TrackId(3),
+            timeline_start: TimeCode(10),
+            duration: TimeCode(9),
+            model_asset,
+            effects: vec![],
+        }
+        .apply(&mut doc)
+        .unwrap();
+        check_tracked_layer(doc, model_effect);
+    }
+
+    #[test]
+    fn a_saved_track_moves_the_particle_field_without_rekeying_the_emitter() {
+        use kinewright_core::{Operation, ParticlePreset, particle_effect};
+        let mut doc = saved_track_with_empty_video_layer();
         Operation::AddParticleClip {
             track: TrackId(3),
             timeline_start: TimeCode(10),
@@ -974,8 +1003,17 @@ mod tracked_graphic {
         }
         .apply(&mut doc)
         .unwrap();
+        check_tracked_layer(doc, particle_effect);
+    }
+
+    fn check_tracked_layer(
+        mut doc: Document,
+        intrinsic: fn(&kinewright_core::Clip) -> Option<&kinewright_core::Effect>,
+    ) {
+        use crate::tracked_graphics::shared::{self, Target};
+        use kinewright_core::{Keyframe, KeyframeInterpolation, Operation};
         let clip = doc.tracks[2].clips[0].id;
-        let effect = particle_effect(doc.clip(clip).unwrap()).unwrap().id;
+        let effect = intrinsic(doc.clip(clip).unwrap()).unwrap().id;
         for (at, value) in [(0, 2_000), (8, 6_000)] {
             Operation::UpsertEffectKeyframe {
                 clip,
@@ -992,9 +1030,9 @@ mod tracked_graphic {
             .apply(&mut doc)
             .unwrap();
         }
-        let emitter = particle_effect(doc.clip(clip).unwrap()).unwrap().clone();
+        let look = intrinsic(doc.clip(clip).unwrap()).unwrap().clone();
         assert_eq!(
-            emitter.keyframes["x_basis_points"].value_at(TimeCode(4)),
+            look.keyframes["x_basis_points"].value_at(TimeCode(4)),
             Some(4_000)
         );
         let target = Target::Graphic {
@@ -1003,9 +1041,9 @@ mod tracked_graphic {
         assert!(shared::targets(&doc, &doc.motion_tracks["Runner"], clip).contains(&target));
         let attach = shared::attach(&doc, "Runner", clip, target, false).unwrap();
         apply_batch(&mut doc, &attach).unwrap();
-        let sparks = doc.clip(clip).unwrap();
-        assert_eq!(particle_effect(sparks), Some(&emitter));
-        let transform = sparks
+        let attached = doc.clip(clip).unwrap();
+        assert_eq!(intrinsic(attached), Some(&look));
+        let transform = attached
             .effects
             .iter()
             .find(|e| e.name == "transform")
