@@ -26,8 +26,8 @@ use super::{
 pub(super) const GUIDE: &str = "Compare two distinct clean takes of the same line. Read every page at one revision. Count the same range on a duplicate recording (same_recording_as) once. Flag missing recordings and checks. A near miss or uncertain take cannot prove an alternative.
 Name both recordings and source ranges. Compare wording, extra fillers and timing against the editor's goal. Distinguish a recorded reason (get_project_decisions when available) from your recommendation. Offer to keep, restore or switch without making an edit.
 duration_ms spans the words. gap marks the first longest positive transcript gap [start,end) in source frames. left_index counts from zero in the recording. For clipped labels or another beat, pass word_range as source_range to get_transcripts. Word times alone cannot establish silence, delivery or what happens on screen.
-Check get_timeline_state for the exact clip, track, position and mute state. Use get_review_range with frames_and_audio (up to 6 seconds and 360 frames), with plan_id for a proposal and without it for the current cut. Match audio.inputs and cached_words to that occurrence, in order. Check source_word_frames, partial words and cached_words.truncated.
-audio.inputs shows routing before gain, fades and effects. It omits disabled, picture-only and retimed clips. Intersect source_samples with the gap, converting each boundary with floor(frame × 48000 / recording fps). Use project_samples at 48000 Hz for elapsed time. Flag interruptions or incomplete evidence.
+Check get_timeline_state for the exact clip, track and position. Use get_review_range with frames_and_audio (up to 6 seconds and 360 frames), with plan_id for a proposal and without it for the current cut. Match audio.inputs and cached_words to that occurrence, in order. Check source_word_frames, partial words and cached_words.truncated. A one-frame partial neighbour can come from rounding. Listen for speech at both edges.
+audio.inputs follows track mute and solo settings before gain, fades and effects. It omits disabled, picture-only and retimed clips. Intersect source_samples with the gap, converting each boundary with floor(frame × 48000 / recording fps). Use project_samples at 48000 Hz for elapsed time. Flag interruptions or incomplete evidence.
 Recheck search and review before committing and after edits or Undo. A transcript can change independently of timeline revision.";
 
 const PAGE_LINES: usize = 16;
@@ -525,8 +525,17 @@ impl Report<'_> {
         .collect();
         // The word next to the take, or the rest of the sentence it is cut from.
         let words = &transcript.words;
+        let edge_gap = |end: TimeCode, start: TimeCode| {
+            let frames = start.0.saturating_sub(end.0);
+            // Preserve signed overlaps for inspection when word times are suspect.
+            if facts.uncertain_timing {
+                frames
+            } else {
+                frames.max(0)
+            }
+        };
         let before = take.words.start.checked_sub(1).map(|at| {
-            let gap = facts.words.start.0.saturating_sub(words[at].source_end.0);
+            let gap = edge_gap(words[at].source_end, facts.words.start);
             match &facts.left_out_before {
                 Some(LeftOut { words, more }) => {
                     let text = self.search.heard(take.recording, words.clone());
@@ -536,7 +545,7 @@ impl Report<'_> {
             }
         });
         let after = words.get(take.words.end).map(|word| {
-            let gap = word.source_start.0.saturating_sub(facts.words.end.0);
+            let gap = edge_gap(facts.words.end, word.source_start);
             match &facts.left_out_after {
                 Some(LeftOut { words, more }) => {
                     let mut text = self.search.heard(take.recording, words.clone());
