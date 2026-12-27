@@ -1928,8 +1928,15 @@ impl Recovery {
             hook();
         }
         match self.stop_active() {
-            Ok(Some(recorder)) if covered => self.remove_journal(&recorder),
-            Ok(_) => {}
+            Ok(Some(recorder)) => {
+                if covered {
+                    self.remove_journal(&recorder);
+                }
+                if let Some(previous) = recorder.authority {
+                    previous.release_if_last();
+                }
+            }
+            Ok(None) => {}
             Err(error) => {
                 if self.recorder_warning().is_none() {
                     *lock_unpoisoned(&self.runtime_error) = Some(error);
@@ -3139,6 +3146,39 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn closing_after_a_failed_journal_handoff_releases_both_project_claims() {
+        for covered in [true, false] {
+            let directory = TestDirectory::new("handoff-claims");
+            let core = Core::for_test(Document::default()).unwrap();
+            let first = directory.0.join("First.kinewright");
+            let copy = directory.0.join("Copy.kinewright");
+            let saved =
+                kinewright_project::serialize_project_document(&Document::default()).unwrap();
+            fs::write(&first, &saved).unwrap();
+            fs::write(&copy, &saved).unwrap();
+            let mut recovery =
+                Recovery::start_attached_in(directory.0.clone(), &core, Some(&first));
+            let journal = recovery.path.clone();
+            let original = recovery.writer().unwrap();
+            let first_claim = original.discovery.clone();
+            FAIL_NEXT_HEADER.set(true);
+            recovery.checkpoint(&core, Some(&copy));
+            original.release_if_last();
+            let copy_claim = recovery.writer().unwrap().discovery.clone();
+            assert_ne!(first_claim, copy_claim);
+            assert!(recovery.runtime_warning().is_some());
+            assert!(first_claim.exists() && copy_claim.exists());
+            assert!(recovery.close_legacy(covered));
+            assert_eq!(journal.is_file(), !covered);
+            assert!(!copy_claim.exists());
+            assert!(
+                !first_claim.exists(),
+                "closing left a false reclaim for First"
+            );
+        }
+    }
+
     #[test]
     fn jh_save_header_failure_keeps_recording_beyond_the_saved_cut() {
         let directory = TestDirectory::new("handoff-header");
