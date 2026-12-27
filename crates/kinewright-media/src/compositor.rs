@@ -1413,6 +1413,11 @@ impl Raster {
     }
 }
 
+enum Readback {
+    Frame(u32, u32),
+    Pixel(u32, u32),
+}
+
 /// What a frame's layers are drawn onto.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ground {
@@ -3700,21 +3705,26 @@ impl Compositor {
         })
     }
 
-    /// Submit the composite + full-frame readback, verify per-layer non-finite
+    /// Submit the composite and readback, verify per-layer non-finite
     /// validity flags, and pass the mapped pixel slice and row geometry to `f`.
     #[allow(clippy::too_many_lines)]
     fn with_mapped_readback<R>(
         &self,
-        width: u32,
-        height: u32,
+        area: Readback,
         output: &wgpu::Texture,
         mut encoder: wgpu::CommandEncoder,
         frame: &mut FrameResources,
         f: impl FnOnce(&[u8], usize, usize, usize) -> Result<R, MediaError>,
     ) -> Result<R, MediaError> {
-        self.gpu
-            .full_frame_readbacks
-            .fetch_add(1, Ordering::Relaxed);
+        let (width, height, origin) = match area {
+            Readback::Frame(width, height) => {
+                self.gpu
+                    .full_frame_readbacks
+                    .fetch_add(1, Ordering::Relaxed);
+                (width, height, wgpu::Origin3d::ZERO)
+            }
+            Readback::Pixel(x, y) => (1, 1, wgpu::Origin3d { x, y, z: 0 }),
+        };
         let row_bytes = width.saturating_mul(8);
         let padded_row_bytes = row_bytes.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
             * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -3747,7 +3757,7 @@ impl Compositor {
             wgpu::TexelCopyTextureInfo {
                 texture: output,
                 mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
+                origin,
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyBufferInfo {
@@ -3843,8 +3853,7 @@ impl Compositor {
         mut visit: impl FnMut([u16; 4]) -> Result<(), MediaError>,
     ) -> Result<(), MediaError> {
         self.with_mapped_readback(
-            width,
-            height,
+            Readback::Frame(width, height),
             output,
             encoder,
             frame,
@@ -3896,8 +3905,7 @@ impl Compositor {
             let total_rows = usize::try_from(height).unwrap_or_default();
             let mut rgba = vec![0_u8; out_row_bytes.saturating_mul(total_rows)];
             self.with_mapped_readback(
-                width,
-                height,
+                Readback::Frame(width, height),
                 output,
                 encoder,
                 frame,
@@ -4033,8 +4041,7 @@ impl Compositor {
         }
         if delivery.transfer == ColorTransfer::Bt709 {
             return self.with_mapped_readback(
-                width,
-                height,
+                Readback::Frame(width, height),
                 output,
                 encoder,
                 frame,
@@ -4170,6 +4177,36 @@ impl Compositor {
     ) -> Result<(LinearRgbaImage, Vec<NodeDomainReport>), MediaError> {
         self.render_linear(Ground::Black, resolution, layers, library, reference)
             .map(|(frame, rows)| (frame.image, rows))
+    }
+
+    pub(crate) fn layer_covers_pixel<F: CompositorInput>(
+        &self,
+        resolution: (u32, u32),
+        layer: CompositorLayer<'_, F>,
+        library: &LutLibrary,
+        reference: WorkingReference,
+        (x, y): (u32, u32),
+    ) -> Result<bool, MediaError> {
+        let (output, mut frame, encoder) = self.composite_on(
+            Ground::Transparent,
+            resolution,
+            &[layer],
+            Some(library),
+            None,
+            reference,
+        )?;
+        let result = self.with_mapped_readback(
+            Readback::Pixel(x, y),
+            &output,
+            encoder,
+            &mut frame,
+            |bytes, _, _, _| {
+                let alpha = f16::from_le_bytes([bytes[6], bytes[7]]);
+                Ok(alpha > f16::ZERO)
+            },
+        );
+        self.finish_frame(output, frame);
+        result
     }
 
     /// [`Self::render_working_with_luts`] on nothing instead of black.

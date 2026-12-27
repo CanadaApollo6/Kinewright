@@ -2899,6 +2899,7 @@ pub(crate) struct StagedDeliveryLayers {
 
 mod backwards;
 mod isolated;
+mod model_pick;
 mod staged_shots;
 #[cfg(test)]
 mod still_titles;

@@ -482,7 +482,37 @@ impl std::ops::Deref for SessionMedia {
     }
 }
 
+/// A visible model surface and, for a model imported before screens, the
+/// verified catalog to publish with its first assignment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelPartPick {
+    pub part: String,
+    pub parts: Option<Vec<String>>,
+}
+
 impl SessionMedia {
+    /// Pick a surface on the selected model at a top-left pixel of the open
+    /// timeline. Call on a worker. This may decode media and wait for the GPU.
+    ///
+    /// # Errors
+    ///
+    /// Returns the session, document, decode or render failure if the picture
+    /// cannot be verified.
+    pub fn pick_model_part(
+        &self,
+        document: Arc<Document>,
+        at: TimeCode,
+        clip: ClipId,
+        pixel: (u32, u32),
+    ) -> Result<Option<ModelPartPick>, MediaError> {
+        let grant = self.legacy_grant()?;
+        let result = self
+            .renderer_for(&document)?
+            .pick_model_part(&document, at, clip, pixel)?;
+        grant.check()?;
+        Ok(result)
+    }
+
     fn refuse_document(&self) {
         let mut coalesced = self.coalesced();
         coalesced.bound_document = None;

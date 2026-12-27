@@ -139,6 +139,12 @@ struct Screen {
     picture: wgpu::BindGroup,
 }
 
+struct DrawRecords {
+    primitives: Vec<usize>,
+    records: Vec<pipeline::Uniform>,
+    screen: Option<Screen>,
+}
+
 impl Compositor {
     fn screen_binding(&self, index: usize, view: &wgpu::TextureView) -> Screen {
         let device = &self.gpu.device;
@@ -160,21 +166,12 @@ impl Compositor {
         Screen { index, picture }
     }
 
-    pub(super) fn stage_model(
+    fn draw_records(
         &self,
         model: &ModelFrame,
-        size: (u32, u32),
-        domain: GradeDomain,
+        camera: &Camera,
         picture: Option<(&str, wgpu::TextureView)>,
-        staging: &mut Staging<'_>,
-    ) -> Result<wgpu::TextureView, MediaError> {
-        let (width, height) = size;
-        if width.min(height) == 0
-            || width.max(height) > self.gpu.device.limits().max_texture_dimension_2d
-        {
-            return Err(MediaError::Backend("Invalid model layer size".into()));
-        }
-        let camera = Camera::new(model.look, size, domain);
+    ) -> Result<DrawRecords, MediaError> {
         let requested = picture
             .map(|(key, view)| {
                 let index = model
@@ -201,6 +198,33 @@ impl Compositor {
             primitives.push(draw.primitive);
             records.push(uniform);
         }
+        Ok(DrawRecords {
+            primitives,
+            records,
+            screen,
+        })
+    }
+
+    pub(super) fn stage_model(
+        &self,
+        model: &ModelFrame,
+        size: (u32, u32),
+        domain: GradeDomain,
+        picture: Option<(&str, wgpu::TextureView)>,
+        staging: &mut Staging<'_>,
+    ) -> Result<wgpu::TextureView, MediaError> {
+        let (width, height) = size;
+        if width.min(height) == 0
+            || width.max(height) > self.gpu.device.limits().max_texture_dimension_2d
+        {
+            return Err(MediaError::Backend("Invalid model layer size".into()));
+        }
+        let camera = Camera::new(model.look, size, domain);
+        let DrawRecords {
+            primitives,
+            records,
+            screen,
+        } = self.draw_records(model, &camera, picture)?;
         if records.is_empty() {
             return Ok(self.dummy_accumulator.0.clone());
         }
