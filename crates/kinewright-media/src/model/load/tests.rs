@@ -3,6 +3,7 @@ use glam::Vec3;
 use kinewright_core::MediaError;
 use serde_json::{Value, json};
 
+mod exposure;
 mod screen;
 
 struct Fixture {
@@ -483,6 +484,24 @@ fn texture_count_dimensions_and_jpeg_decoding() {
             file.refused("4096");
         }
     }
+}
+
+/// Adds one channel to the first animation, on a clock of its own.
+fn animate(file: &mut Fixture, node: usize, path: &str, mode: &str, times: &[f32], values: &[f32]) {
+    let input = file.floats("SCALAR", times);
+    file.root["accessors"][input]["min"] = json!([times[0]]);
+    file.root["accessors"][input]["max"] = json!([times[times.len() - 1]]);
+    let kind = if path == "rotation" { "VEC4" } else { "VEC3" };
+    let output = file.floats(kind, values);
+    if file.root.get("animations").is_none() {
+        file.root["animations"] = json!([{"channels":[], "samplers":[]}]);
+    }
+    let animation = &mut file.root["animations"][0];
+    let samplers = animation["samplers"].as_array_mut().unwrap();
+    samplers.push(json!({"input":input,"output":output,"interpolation":mode}));
+    let sampler = samplers.len() - 1;
+    let channels = animation["channels"].as_array_mut().unwrap();
+    channels.push(json!({"sampler":sampler,"target":{"node":node,"path":path}}));
 }
 
 fn moving() -> Fixture {

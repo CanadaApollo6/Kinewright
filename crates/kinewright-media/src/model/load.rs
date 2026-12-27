@@ -1,4 +1,5 @@
 use super::{Draw, Material, Primitive, Scene, Texture, Vertex, Wrap};
+use animation::Clock;
 use glam::{DMat4, DVec3, Vec3};
 use kinewright_core::MediaError;
 pub(crate) use screen::ScreenPart;
@@ -63,7 +64,7 @@ pub(crate) fn decode(bytes: &[u8], cancelled: &dyn Fn() -> bool) -> Result<Scene
         return Err(invalid("The default scene has no visible triangles."));
     }
     (rig.normalize, rig.floor) = rig.normalization(&geometry.primitives, cancelled)?;
-    rig.draws(0.)?;
+    rig.draws(Clock::new(0., 0.)?)?;
     let images = surface::images(&doc, &bin, &mut geometry.primitives, cancelled)?;
     let mut root = doc.into_json();
     let mut scene = Scene {
@@ -174,13 +175,13 @@ impl Rig {
         Ok((rig, sources))
     }
 
-    fn transforms(&self, time: Option<f64>) -> Result<Vec<(DMat4, f64)>, MediaError> {
+    fn transforms(&self, clock: Option<Clock>) -> Result<Vec<(DMat4, f64)>, MediaError> {
         let mut world = Vec::with_capacity(self.nodes.len());
         for node in &self.nodes {
             let (parent, winding) = node
                 .parent
                 .map_or((DMat4::IDENTITY, 1.0), |index| world[index]);
-            let local = node.local.matrix(time)?;
+            let local = node.local.matrix(clock)?;
             let matrix = parent * local;
             if !matrix.is_finite() {
                 return Err(invalid("GLB node transform exceeds the supported range."));
@@ -198,9 +199,9 @@ impl Rig {
         Ok(world)
     }
 
-    fn draws(&self, seconds: f64) -> Result<Vec<Draw>, MediaError> {
+    fn draws(&self, clock: Clock) -> Result<Vec<Draw>, MediaError> {
         let mut draws = Vec::new();
-        for (node, (world, winding)) in self.nodes.iter().zip(self.transforms(Some(seconds))?) {
+        for (node, (world, winding)) in self.nodes.iter().zip(self.transforms(Some(clock))?) {
             let transform = (self.normalize * world).as_mat4();
             if !transform.is_finite() {
                 return Err(invalid("GLB node transform exceeds the supported range."));
@@ -275,10 +276,17 @@ impl Rig {
 
 impl Scene {
     pub(crate) fn pose(&self, seconds: f64) -> Result<Vec<Draw>, MediaError> {
-        if !seconds.is_finite() {
-            return Err(invalid("Invalid model animation time."));
-        }
-        self.rig.draws(seconds)
+        self.exposure_pose(seconds, seconds)
+    }
+
+    /// One sample of an exposure around `center_seconds`. Stepped channels keep
+    /// their value at the center.
+    pub(crate) fn exposure_pose(
+        &self,
+        seconds: f64,
+        center_seconds: f64,
+    ) -> Result<Vec<Draw>, MediaError> {
+        self.rig.draws(Clock::new(seconds, center_seconds)?)
     }
 
     /// The surface of one draw from `pose`, if it can show a shot.

@@ -6,6 +6,31 @@ use gltf::{
 };
 use kinewright_core::MediaError;
 
+/// The moment to pose. Stepped channels hold their value at the center of an
+/// exposure, and the others move with each sample.
+#[derive(Clone, Copy)]
+pub(super) struct Clock {
+    seconds: f64,
+    center: f64,
+}
+
+impl Clock {
+    pub fn new(seconds: f64, center: f64) -> Result<Self, MediaError> {
+        if !seconds.is_finite() || !center.is_finite() {
+            return Err(invalid("Invalid model animation time."));
+        }
+        Ok(Self { seconds, center })
+    }
+
+    fn of(self, interpolation: Interpolation) -> f64 {
+        if interpolation == Interpolation::Step {
+            self.center
+        } else {
+            self.seconds
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Track {
     target: Property,
@@ -226,7 +251,7 @@ impl Local {
         })
     }
 
-    pub fn matrix(&self, time: Option<f64>) -> Result<DMat4, MediaError> {
+    pub fn matrix(&self, clock: Option<Clock>) -> Result<DMat4, MediaError> {
         let (mut t, mut r, mut s, tracks) = match self {
             Self::Static(m) => return Ok(m.as_dmat4()),
             Self::Animated {
@@ -241,9 +266,9 @@ impl Local {
                 tracks,
             ),
         };
-        if let Some(seconds) = time {
+        if let Some(clock) = clock {
             for track in tracks {
-                let value = track.sample(seconds);
+                let value = track.sample(clock.of(track.interpolation));
                 match track.target {
                     Property::Translation => t = value.truncate(),
                     Property::Scale => s = value.truncate(),
