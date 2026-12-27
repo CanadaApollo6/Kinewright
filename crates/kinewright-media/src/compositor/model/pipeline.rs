@@ -1,6 +1,6 @@
 use std::num::NonZeroU64;
 
-use glam::{DVec3, Mat3, Mat4, Vec3};
+use glam::{DMat3, DVec3, Mat3, Mat4, Vec3};
 use kinewright_core::ModelLook;
 
 use super::super::OUTPUT_FORMAT;
@@ -80,17 +80,24 @@ impl Camera {
 
     pub(super) fn uniform(&self, transform: Mat4, material: &Material) -> Option<Uniform> {
         let world = self.placement * transform;
-        // A change of source units cubes the determinant and can exhaust f32
-        // even when both the vertices and their normalized positions fit.
+        // Cofactors transform face areas even when a zero scale leaves just a plane.
+        // Work in f64 to cover extreme source units, then remove the common scale.
         let basis = Mat3::from_mat4(world).as_dmat3();
-        let determinant = basis.determinant();
-        if !determinant.is_finite() || determinant == 0.0 {
+        let cofactors = DMat3::from_cols(
+            basis.y_axis.cross(basis.z_axis),
+            basis.z_axis.cross(basis.x_axis),
+            basis.x_axis.cross(basis.y_axis),
+        );
+        let scale = (cofactors.abs() * DVec3::ONE).max_element();
+        if !world.is_finite() || scale == 0.0 {
             return None;
         }
-        let inverse = basis.inverse().transpose();
-        let scale = (inverse.abs() * DVec3::ONE).max_element();
-        let normal = (inverse * scale.recip()).as_mat3();
-        let orientation = if determinant < 0.0 { -1.0 } else { 1.0 };
+        let orientation = if basis.x_axis.dot(cofactors.x_axis) < 0.0 {
+            -1.0
+        } else {
+            1.0
+        };
+        let normal = (cofactors * (f64::from(orientation) / scale)).as_mat3();
         let uv = |map: Option<Texture>| map.map_or(0, |map| map.uv + 1);
         let [r, g, b] = material.emissive;
         Some(Uniform {
