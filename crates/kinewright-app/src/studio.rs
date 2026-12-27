@@ -1731,14 +1731,16 @@ impl KinewrightApp {
                     can_send,
                 );
                 crate::mixer_ui::record_strip_rect("compact-send", send.rect);
-                let enter = can_send && crate::chat_ui::composer_entered(&response);
-                if (send.clicked() || enter) && self.submit_decision() {
+                let enter = crate::chat_ui::composer_entered(&response);
+                if (send.clicked() || (can_send && enter)) && self.submit_decision() {
                     let studio = &mut self.focused_mut().studio;
                     studio.tab = Tab::Commentary;
                     studio.jump = true;
                     studio.draft_snapshot = None;
                 } else if send.clicked() {
                     self.start_agent_turn();
+                } else if enter {
+                    response.surrender_focus();
                 }
             },
         );

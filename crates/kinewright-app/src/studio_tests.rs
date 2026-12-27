@@ -1672,4 +1672,9 @@ fn the_compact_composer_preserves_decision_input_and_shows_local_results() {
     editor.write_in("compact-input", "/decisions style Sentence case", draw);
     editor.press("compact-send", draw);
     assert_eq!(editor.app.focused().standing_decisions().unwrap().len(), 2);
+
+    editor.write_in("compact-input", "Shorten this", draw);
+    editor.frame(vec![enter(egui::Modifiers::NONE)], draw);
+    editor.frame(vec![egui::Event::Text(" ".into())], draw);
+    assert_eq!(editor.app.active_thread().input, "Shorten this");
 }
