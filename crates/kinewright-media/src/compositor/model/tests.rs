@@ -348,17 +348,18 @@ fn studio_pixel(key: f64, surround: f64) -> DVec3 {
     let (sin_e, cos_e) = 23.0_f64.to_radians().sin_cos();
     let light = DVec3::new(sin_a * cos_e, sin_e, cos_a * cos_e);
     let half = (light + DVec3::Z).normalize();
-    let reflectance = DVec3::splat(0.04).lerp(base, metallic);
-    let fresnel = reflectance.lerp(DVec3::ONE, (1.0 - half.z).powi(5));
-    let diffuse = base * (1.0 - metallic);
+    let fresnel = (1.0 - half.z).powi(5);
+    let dielectric_fresnel = 0.04 + 0.96 * fresnel;
+    let metal = base.lerp(DVec3::ONE, fresnel);
     let nl = n.dot(light);
     let nv = n.z;
     let slope = roughness.powi(4);
     let lambda = |cosine: f64| ((1.0 + slope * (cosine.powi(-2) - 1.0)).sqrt() - 1.0) / 2.0;
     let masking = (1.0 + lambda(nl) + lambda(nv)).recip();
     let distribution = slope / (1.0 + (slope - 1.0) * n.dot(half).powi(2)).powi(2);
-    let direct = ((1.0 - fresnel) * diffuse * nl + fresnel * distribution * masking / (4.0 * nv))
-        / std::f64::consts::PI;
+    let glossy = distribution * masking / (4.0 * nv);
+    let dielectric = (1.0 - dielectric_fresnel) * base * nl + dielectric_fresnel * glossy;
+    let direct = dielectric.lerp(metal * glossy, metallic) / std::f64::consts::PI;
     let ambient =
         |y| DVec3::new(0.18, 0.15, 0.13).lerp(DVec3::new(0.54, 0.63, 0.78), f64::midpoint(y, 1.0));
     let reflected = 2.0 * nv * n - DVec3::Z;
@@ -366,11 +367,12 @@ fn studio_pixel(key: f64, surround: f64) -> DVec3 {
     let spread = 1.0 + 12.0 * roughness.powi(2);
     let radiance = ambient(reflected.y * (1.0 - roughness))
         + 5.0 / spread * reflected.dot(panel).max(0.0).powf(48.0 / spread);
-    let specular = reflectance.lerp(
-        reflectance.max(DVec3::splat(1.0 - roughness)),
-        (1.0 - nv).powi(5),
-    );
-    let indirect = ambient(n.y) * (1.0 - specular) * diffuse + radiance * specular;
+    let falloff = (1.0 - nv).powi(5);
+    let dielectric_fresnel = 0.04 + ((1.0 - roughness).max(0.04) - 0.04) * falloff;
+    let metal = base.lerp(base.max(DVec3::splat(1.0 - roughness)), falloff);
+    let dielectric =
+        ambient(n.y) * (1.0 - dielectric_fresnel) * base + radiance * dielectric_fresnel;
+    let indirect = dielectric.lerp(radiance * metal, metallic);
     let emission = decode([64, 8, 117]) * DVec3::new(0.2, 0.6, 0.35);
     emission + key * direct + surround * occlusion * indirect
 }
@@ -737,4 +739,145 @@ fn scene_normalization_preserves_the_same_triangle_at_extreme_unit_scales() {
     for exponent in [-54, 54] {
         assert_eq!(draw(2.0_f32.powi(exponent)), reference);
     }
+}
+
+#[test]
+fn half_metal_is_the_midpoint_of_solid_white_endpoints() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let compositor = Compositor::new(gpu);
+    // At normal incidence with roughness one, specular contributes F / (4 pi).
+    let metal = 0.25 / std::f64::consts::PI;
+    let dielectric = (0.96 + 0.04 * 0.25) / std::f64::consts::PI;
+    for (factor, expected) in [
+        (0.0, dielectric),
+        (1.0, metal),
+        (0.5, metal.midpoint(dielectric)),
+    ] {
+        let mut face = triangle([0.0; 3]);
+        face.material.metallic = factor;
+        let mut input = Input::new(vec![face], vec![]);
+        input.frame.look.light_azimuth_tenths = 0;
+        input.frame.look.light_elevation_tenths = 0;
+        input.frame.look.light_basis_points = 10_000;
+        let pixels = input.render(&compositor, WorkingReference::default());
+        let actual = input.pixel(&pixels, 50, 40);
+        println!("metallic={factor} red={} expected={expected}", actual[0]);
+        check(actual, [expected, expected, expected, 1.0]);
+    }
+}
+
+#[test]
+fn zero_scale_perpendicular_to_the_surface_preserves_visible_triangles() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let compositor = Compositor::new(gpu);
+    let mut input = Input::new(vec![triangle([0.0; 3])], vec![]);
+    input.frame.look = ModelLook::default();
+    let reference = input.render(&compositor, WorkingReference::default());
+    assert!(input.pixel(&reference, 50, 40)[0] > 0.0);
+    for scale in [
+        Vec3::ZERO,
+        Vec3::X,
+        Vec3::new(0.0, 1.0, 1.0),
+        Vec3::new(1.0, 1.0, 0.0),
+    ] {
+        Arc::make_mut(&mut input.frame.draws)[0].transform = Mat4::from_scale(scale);
+        let pixels = input.render(&compositor, WorkingReference::default());
+        assert!(pixels.iter().all(|v| v.is_finite()));
+        if scale.x > 0.0 && scale.y > 0.0 {
+            assert_eq!(
+                input.pixel(&pixels, 50, 40).map(f32::to_bits),
+                input.pixel(&reference, 50, 40).map(f32::to_bits)
+            );
+            assert_eq!(pixels, reference);
+        } else {
+            assert!(pixels.iter().all(|&v| v == 0.0));
+        }
+    }
+}
+
+fn edge_input(mask: bool) -> Input {
+    let mut face = triangle([1.0; 3]);
+    let film = 24.0 * (50.0_f32 / (12.0 * 0.75)).hypot(1.0) / (81.0 * 50.0);
+    // Image center at x=25.25. The left edge is at 10.75, so only the sample
+    // at x=10.875 is covered there. At the pixel center u would be negative.
+    for (v, (x, y)) in face
+        .vertices
+        .iter_mut()
+        .zip([(10.75, -15.0), (42.75, 0.0), (10.75, 15.0)])
+    {
+        v.position = [(x - 25.25) * film, y * film, 0.0];
+        v.uv0 = [(x - 10.75) / 32.0, 0.5];
+        if mask {
+            v.color[3] = v.uv0[0];
+        }
+    }
+    let images = if mask {
+        face.material.alpha_cutoff = Some(0.001);
+        vec![]
+    } else {
+        face.material.emissive_map = Some(Texture {
+            wrap_s: Wrap::Repeat,
+            ..texture(0, 0)
+        });
+        vec![RgbaImage::from_fn(2, 1, |x, _| {
+            if x == 0 {
+                Rgba([255, 0, 0, 255])
+            } else {
+                Rgba([0, 255, 0, 255])
+            }
+        })]
+    };
+    let mut input = Input::new(vec![face], images);
+    input.frame.look.x_basis_points = 2500;
+    input
+}
+
+#[test]
+fn partial_coverage_samples_the_visible_side_of_a_repeated_texture() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let input = edge_input(false);
+    let pixels = input.render(&Compositor::new(gpu), WorkingReference::default());
+    check(input.pixel(&pixels, 9, 40), [0.0; 4]);
+    check(input.pixel(&pixels, 11, 40), [1.0, 0.0, 0.0, 1.0]);
+    check(input.pixel(&pixels, 30, 40), [0.0, 1.0, 0.0, 1.0]);
+    check(input.pixel(&pixels, 10, 40), [0.25, 0.0, 0.0, 0.25]);
+}
+
+#[test]
+fn partial_coverage_tests_vertex_alpha_inside_the_triangle() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let input = edge_input(true);
+    let pixels = input.render(&Compositor::new(gpu), WorkingReference::default());
+    check(input.pixel(&pixels, 9, 40), [0.0; 4]);
+    check(input.pixel(&pixels, 11, 40), [1.0; 4]);
+    check(input.pixel(&pixels, 10, 40), [0.25; 4]);
+}
+
+#[test]
+fn surround_for_half_metal_interpolates_full_material_responses() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let compositor = Compositor::new(gpu);
+    let [dielectric, metal, blend] = [0.0, 1.0, 0.5].map(|metallic| {
+        let mut face = triangle([0.0; 3]);
+        face.material.metallic = metallic;
+        let mut input = Input::new(vec![face], vec![]);
+        input.frame.look.surround_basis_points = 10_000;
+        let pixels = input.render(&compositor, WorkingReference::default());
+        input.pixel(&pixels, 50, 40)
+    });
+    assert!(metal[0] > dielectric[0] && dielectric[0] > 0.0);
+    check(
+        blend,
+        std::array::from_fn(|i| f64::from(metal[i]).midpoint(f64::from(dielectric[i]))),
+    );
 }
