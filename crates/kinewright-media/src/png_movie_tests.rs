@@ -2,6 +2,8 @@ use std::{
     cell::Cell,
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
+    path::Path,
+    sync::Arc,
 };
 
 use ffmpeg_next as ffmpeg;
@@ -412,36 +414,125 @@ fn invalid_png_and_write_failures_are_reported() {
     ));
 }
 
-#[test]
-fn one_pixel_movie_keeps_more_than_32_bits_of_duration() {
-    let mut pixel = vec![];
-    PngEncoder::new(&mut pixel)
-        .write_image(&[0; 8], 1, 1, ExtendedColorType::Rgba16)
-        .unwrap();
-    let mut file = output_file();
-    mux_png_movie(
-        file.try_clone().unwrap(),
-        (1, 1),
-        Rational::new(999_999, 100_000).unwrap(),
-        100_000,
-        |_| Ok(pixel.clone()),
-        || false,
+fn one_cursor_source(path: &Path) -> crate::owned_io::CertifiedSource {
+    let cursor = Arc::new(());
+    crate::audio::packet_index::tests::certify(
+        path,
+        Arc::new(move |bytes| {
+            if bytes != crate::owned_io::CURSOR_RESERVATION_BYTES {
+                return Ok(Arc::new(()));
+            }
+            if Arc::strong_count(&cursor) > 1 {
+                return Err("one cursor budget".into());
+            }
+            Ok(cursor.clone())
+        }),
     )
-    .unwrap();
-    file.rewind().unwrap();
-    let io = ffmpeg::format::context::StreamIo::from_read_seek(file).unwrap();
-    let input = ffmpeg::format::input_from_stream(io, None, None).unwrap();
-    let stream = input.stream(0).unwrap();
-    assert_eq!(stream.frames(), 100_000);
-    assert_eq!(stream.time_base(), ffmpeg::Rational(1, 999_999));
-    assert_eq!(stream.duration(), 10_000_000_000);
+}
+
+fn primary_png(channel: usize, alpha: bool) -> Vec<u8> {
+    let mut pixel = [0_u16; 4];
+    pixel[channel] = u16::MAX;
+    pixel[3] = u16::MAX;
+    let (format, channels) = if alpha {
+        (ExtendedColorType::Rgba16, 4)
+    } else {
+        (ExtendedColorType::Rgb16, 3)
+    };
+    let mut bytes = Vec::new();
+    PngEncoder::new(&mut bytes)
+        .write_image(bytemuck::cast_slice(&pixel[..channels]), 1, 1, format)
+        .unwrap();
+    bytes
+}
+
+#[test]
+fn png_movie_fractional_clock_survives_local_and_certified_seeks() {
+    let dir = TempDirectory::new("png-clock");
+    let fps = Rational::new(999_999, 100_000).unwrap();
+    for (count, alpha) in [(1, false), (3, false), (100_000, true)] {
+        let path = dir.path(&format!("clock-{count}.mov"));
+        let [red, green, blue] = [0, 1, 2].map(|channel| primary_png(channel, alpha));
+        let last = count - 1;
+        mux_png_movie(
+            File::create_new(&path).unwrap(),
+            (1, 1),
+            fps,
+            count,
+            |index| {
+                Ok(match index {
+                    0 => red.clone(),
+                    i if i == last => blue.clone(),
+                    _ => green.clone(),
+                })
+            },
+            || false,
+        )
+        .unwrap();
+        let input = crate::decode::media_input(&path).unwrap();
+        let stream = input.stream(0).unwrap();
+        assert_eq!(stream.frames(), i64::from(count));
+        assert_eq!(stream.time_base(), ffmpeg::Rational(1, 999_999));
+        assert_eq!(stream.duration(), i64::from(count) * 100_000);
+
+        let local = probe_path(&path, AssetId(1)).unwrap();
+        let source = one_cursor_source(&path);
+        let probe = source.probe_with_cancellation(None).unwrap();
+        let expected = if count == 1 { Rational::default() } else { fps };
+        assert_eq!(local.fps, expected);
+        assert_eq!(probe.fps, expected);
+        assert_eq!(local.duration, TimeCode(i64::from(count)));
+        assert_eq!(probe.duration, local.duration);
+        assert_eq!(
+            local.kind,
+            if count == 1 {
+                MediaKind::Image
+            } else {
+                MediaKind::Video
+            }
+        );
+        assert_eq!(probe.kind, local.kind);
+
+        let white = Some(ColorSourceProfileAssumption::D65);
+        let file = VideoDecoder::open_scaled_managed(
+            &path,
+            local.fps,
+            None,
+            &local.color_description,
+            white,
+        )
+        .unwrap();
+        let certified = VideoDecoder::open_certified(
+            &dir.path("missing.mov"),
+            probe.fps,
+            None,
+            &probe.color_description,
+            white,
+            &source,
+            None,
+        )
+        .unwrap();
+        let mut seeks = vec![(0, [1.0, 0.0, 0.0, 1.0])];
+        if count > 1 {
+            seeks.insert(0, (last, [0.0, 0.0, 1.0, 1.0]));
+            seeks.push((count / 2, [0.0, 1.0, 0.0, 1.0]));
+        }
+        for mut decoder in [file, certified] {
+            for &(index, expected) in &seeks {
+                let at = TimeCode(i64::from(index));
+                let mut cache = FrameCache::<WorkingFrame>::new(2);
+                decoder.decode_window(at, at, &mut cache).unwrap();
+                assert!(cache.contains(at), "missing frame {index} of {count}");
+                let frame = cache.frame_at_or_before(at).unwrap();
+                let pixel = frame.pixels.as_chunks::<4>().0[0].map(half::f16::to_f32);
+                check_pixel(pixel, expected, index, 0);
+            }
+        }
+    }
 }
 
 #[test]
 fn certified_png_movie_matches_the_file_probe_and_seeks_to_the_last_frame() {
-    use crate::audio::packet_index::tests::certify;
-    use std::sync::{Arc, atomic::AtomicBool};
-
     let dir = TempDirectory::new("bl1-certified");
     for count in [COUNT, 1] {
         let path = dir.path(&format!("frames-{count}.mov"));
@@ -455,20 +546,8 @@ fn certified_png_movie_matches_the_file_probe_and_seeks_to_the_last_frame() {
         )
         .unwrap();
         let asset = probe_path(&path, AssetId(1)).unwrap();
-        let cursor = Arc::new(());
-        let source = certify(
-            &path,
-            Arc::new(move |bytes| {
-                if bytes != crate::owned_io::CURSOR_RESERVATION_BYTES {
-                    return Ok(Arc::new(()));
-                }
-                if Arc::strong_count(&cursor) > 1 {
-                    return Err("one cursor budget".into());
-                }
-                Ok(cursor.clone())
-            }),
-        );
-        let probe = source.probe(Arc::new(AtomicBool::new(false))).unwrap();
+        let source = one_cursor_source(&path);
+        let probe = source.probe_with_cancellation(None).unwrap();
         assert_eq!(probe.kind, asset.kind, "{count} PNG packets");
         assert_eq!(probe.duration, asset.duration);
         assert_eq!(probe.fps, asset.fps);
