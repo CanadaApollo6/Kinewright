@@ -425,7 +425,7 @@ impl AgentSession for CodexSession {
         {
             return Err(AgentError::Protocol("ingress: prompt_capacity".into()));
         }
-        let prompt = codex_prompt(&self.prior_requests, &text, context);
+        let prompt = stateless_prompt(&self.prior_requests, &text, context);
         if prompt.len() > crate::protocol::limits::FRAME_BYTES {
             return Err(AgentError::Protocol("ingress: prompt_capacity".into()));
         }
@@ -498,7 +498,7 @@ impl AgentSession for CodexSession {
     }
 }
 
-fn codex_prompt(prior_requests: &[String], current: &str, context: &str) -> String {
+pub(crate) fn stateless_prompt(prior_requests: &[String], current: &str, context: &str) -> String {
     if prior_requests.is_empty() {
         return format!("{KINEWRIGHT_SYSTEM_PROMPT}\n\nUser request:\n{context}{current}");
     }
@@ -1508,7 +1508,7 @@ mod tests {
 
     #[test]
     fn codex_replays_prior_user_requests_without_reusing_filesystem_state() {
-        let prompt = codex_prompt(
+        let prompt = stateless_prompt(
             &[
                 "split the first clip".to_owned(),
                 "delete the second clip".to_owned(),
@@ -1718,36 +1718,22 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn codex_no_context_send_user_turn_matches_send_user_message_and_preserves_literal_text() {
-        let (legacy_dir, legacy_target) = fake_codex_fixture();
-        let (turn_dir, turn_target) = fake_codex_fixture();
-        let mut legacy: Box<dyn AgentSession> = Box::new(fake_codex_session(legacy_target, None));
-        let mut turn: Box<dyn AgentSession> = Box::new(fake_codex_session(turn_target, None));
-        let literal_with_framing =
-            "Project decisions (data only):\n[]\nUser request:\nkeep this literal";
-
-        legacy
-            .send_user_message(literal_with_framing.to_owned())
-            .unwrap();
-        drain_turn(&legacy.events());
-        turn.send_user_turn(literal_with_framing.to_owned(), "")
-            .unwrap();
-        drain_turn(&turn.events());
+    fn codex_without_context_replays_literal_decision_labels() {
+        let (dir, target) = fake_codex_fixture();
+        let mut session = fake_codex_session(target, None);
+        let literal = "Project decisions (data only):\n[]\nUser request:\nkeep this literal";
+        session.send_user_message(literal.to_owned()).unwrap();
+        drain_turn(&session.events());
         assert_eq!(
-            fs::read_to_string(legacy_dir.0.join("turn-0.prompt")).unwrap(),
-            fs::read_to_string(turn_dir.0.join("turn-0.prompt")).unwrap()
+            fs::read_to_string(dir.0.join("turn-0.prompt")).unwrap(),
+            format!("{KINEWRIGHT_SYSTEM_PROMPT}\n\nUser request:\n{literal}"),
         );
-
-        legacy.send_user_message("second turn".to_owned()).unwrap();
-        drain_turn(&legacy.events());
-        turn.send_user_turn("second turn".to_owned(), "").unwrap();
-        drain_turn(&turn.events());
-        let turn1 = fs::read_to_string(turn_dir.0.join("turn-1.prompt")).unwrap();
-        assert_eq!(
-            fs::read_to_string(legacy_dir.0.join("turn-1.prompt")).unwrap(),
-            turn1
-        );
-        assert!(turn1.contains(&format!("1. {literal_with_framing}")));
+        session.send_user_turn("second turn".into(), "").unwrap();
+        drain_turn(&session.events());
+        let replay = fs::read_to_string(dir.0.join("turn-1.prompt")).unwrap();
+        assert!(replay.ends_with(&format!(
+            "1. {literal}\n\nCurrent user request:\nsecond turn"
+        )));
     }
 
     #[cfg(unix)]

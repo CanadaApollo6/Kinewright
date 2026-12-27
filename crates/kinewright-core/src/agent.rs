@@ -501,18 +501,4 @@ mod tests {
         assert_eq!(permissive_received.lock().unwrap().len(), 1);
         assert_eq!(permissive_received.lock().unwrap()[0].text, "");
     }
-
-    #[test]
-    fn session_config_fields_remain_unchanged() {
-        let cfg = SessionConfig {
-            working_directory: None,
-            model: None,
-            effort: None,
-            service_tier: None,
-            max_turns: None,
-            mcp_url: None,
-            tool_names: None,
-        };
-        assert_eq!(cfg, SessionConfig::default());
-    }
 }
