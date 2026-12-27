@@ -173,6 +173,8 @@ pub enum EffectUniform {
     PictureEffect,
     /// Read by the shape drawing, never by the `LayerParams` uniform block.
     Shape,
+    /// Read by the particle emitter before layer compositing.
+    Particles,
 }
 
 /// The accepted integer domain and neutral value for one effect parameter.
@@ -2383,6 +2385,10 @@ pub const EFFECT_DESCRIPTORS: &[EffectDescriptor] = &[
     EffectDescriptor {
         name: crate::shape::SHAPE_EFFECT,
         parameters: crate::shape::SHAPE_PARAMETERS,
+    },
+    EffectDescriptor {
+        name: crate::PARTICLE_EFFECT,
+        parameters: crate::particles::PARTICLE_PARAMETERS,
     },
 ];
 

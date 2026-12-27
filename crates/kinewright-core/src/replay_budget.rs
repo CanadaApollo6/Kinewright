@@ -133,7 +133,8 @@ fn content_payload(content: &ClipContent) -> Result<u64, BudgetError> {
         | ClipContent::Adjustment
         | ClipContent::Solid(_)
         | ClipContent::Composite(_)
-        | ClipContent::Shape(_) => 0,
+        | ClipContent::Shape(_)
+        | ClipContent::Particles(_) => 0,
     })
 }
 // Match the typed heap charge for each allocation even when the decoded
@@ -502,6 +503,7 @@ pub(crate) fn operation_workspace_bytes(
         | Operation::AddCompositeClip { .. }
         | Operation::SetClipTrackMatte { .. }
         | Operation::AddShapeClip { .. }
+        | Operation::AddParticleClip { .. }
         | Operation::SetShapeKind { .. }
         | Operation::SetClipParent { .. } => Ok(0),
     }

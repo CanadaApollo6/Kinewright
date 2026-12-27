@@ -39,7 +39,8 @@ impl Resources {
             | ClipContent::Adjustment
             | ClipContent::Solid(_)
             | ClipContent::Composite(_)
-            | ClipContent::Shape(_) => None,
+            | ClipContent::Shape(_)
+            | ClipContent::Particles(_) => None,
         }
     }
     #[must_use]

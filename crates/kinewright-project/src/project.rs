@@ -345,6 +345,7 @@ pub fn required_format_version(
                 ClipContent::Adjustment
                     | ClipContent::Solid(_)
                     | ClipContent::Shape(_)
+                    | ClipContent::Particles(_)
                     | ClipContent::SampleAudio(_)
             ) || (clip.content.title()).is_some_and(|title| title.lettering.is_some())
                 || clip.blend_mode != BlendMode::Normal
