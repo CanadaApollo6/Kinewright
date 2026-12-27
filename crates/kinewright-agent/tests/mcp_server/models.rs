@@ -4,9 +4,12 @@ use super::{
     cc7_approve_confirmations, invoke_capability, json, mo2_solo_png, mo3_commit, mo3_open_shot,
     prepare_plan, query_document,
 };
-use kinewright_core::{MODEL_EFFECT, MediaSourceOrigin, ModelLook};
+use kinewright_core::{MODEL_EFFECT, MediaSourceOrigin, ModelAsset, ModelLook};
 use rmcp::ServiceExt as _;
 use serde_json::Value;
+
+#[path = "models/cameras.rs"]
+mod cameras;
 
 struct Project {
     root: PathBuf,
@@ -453,31 +456,54 @@ async fn model_inside_a_shot_keeps_its_id_controls_and_preview() {
     project.finish().await;
 }
 
-/// A saved project with the fixture's one surface, "Display", registered.
-/// `legacy` clears its surface list, as a project saved before there was one.
-async fn screen_project(legacy: bool) -> (Project, String) {
+/// A saved project with the model `bytes` registered through the server.
+/// `forget` clears what a project saved by an older version does not have.
+async fn stored_project(bytes: Vec<u8>, forget: impl FnOnce(&mut ModelAsset)) -> Project {
     let root = Project::start(false).await;
     root.save();
     let source = root.root.join("Triangle.glb");
-    std::fs::write(&source, kinewright_media::model_screen_fixture()).unwrap();
+    std::fs::write(&source, bytes).unwrap();
     let approvals = cc7_approve_confirmations(root.server.confirmations(), "import_model");
     let imported = root.import(0).await;
     approvals.assert_approved_and_stop("import_model");
-    assert_eq!(imported["model_asset"]["screen_parts"], 1, "{imported}");
     std::fs::remove_file(source).unwrap();
-    let mut asset = query_document(&root.core).model_assets.remove(0);
-    let part = asset.parts.clone().unwrap().remove(0);
-    assert!(part.starts_with("Display"), "{part}");
-    if legacy {
-        asset.parts = None;
+    let registered = query_document(&root.core).model_assets.remove(0);
+    let found = &imported["model_asset"];
+    assert_eq!(
+        found["screen_parts"],
+        registered.parts.as_ref().unwrap().len()
+    );
+    assert_eq!(found["cameras"], registered.cameras.as_ref().unwrap().len());
+    let mut asset = registered.clone();
+    forget(&mut asset);
+    if asset != registered {
         for command in [
             Command::Undo,
-            Command::Do(kinewright_core::Operation::AddModelAsset { asset }),
+            Command::Do(kinewright_core::Operation::AddModelAsset {
+                asset: asset.clone(),
+            }),
         ] {
             root.core.request(command).unwrap();
         }
-        assert_eq!(query_document(&root.core).model_assets[0].parts, None);
+        assert_eq!(query_document(&root.core).model_assets, [asset]);
     }
+    root
+}
+
+/// A saved project with the fixture's one surface, "Display", registered.
+/// `legacy` clears its lists, as a project saved before there were any.
+async fn screen_project(legacy: bool) -> (Project, String) {
+    let mut found = None;
+    let root = stored_project(kinewright_media::model_screen_fixture(), |asset| {
+        found = asset.parts.clone();
+        assert_eq!(asset.cameras, Some(vec![]));
+        if legacy {
+            (asset.parts, asset.cameras) = (None, None);
+        }
+    })
+    .await;
+    let part = found.unwrap().remove(0);
+    assert!(part.starts_with("Display"), "{part}");
     (root, part)
 }
 
@@ -536,7 +562,7 @@ async fn model_parts_are_listed_in_pages_with_the_keys_a_plan_takes() {
     let mut parts: Vec<_> = (0..70).map(|n| key("Screen", '#', n)).collect();
     parts.push(key("Part 3", '@', 7));
     parts.sort();
-    let asset = |id: u64, parts: Option<Vec<String>>| kinewright_core::ModelAsset {
+    let asset = |id: u64, parts: Option<Vec<String>>| ModelAsset {
         id: kinewright_core::ModelAssetId(id),
         title: "Wall".into(),
         sha256: format!("{id:064x}"),
@@ -546,6 +572,7 @@ async fn model_parts_are_listed_in_pages_with_the_keys_a_plan_takes() {
         animation: None,
         ignored_extensions: vec![],
         parts,
+        cameras: None,
     };
     for asset in [
         asset(1, Some(parts.clone())),
@@ -668,6 +695,7 @@ async fn an_old_model_gains_its_surfaces_once_with_approval() {
     assert_eq!(done["model_asset"]["screen_parts"], 1);
     let mut expected = before.clone();
     expected.model_assets[0].parts = Some(vec![part.clone()]);
+    expected.model_assets[0].cameras = Some(vec![]);
     assert_eq!(query_document(&project.core), expected);
     let listed = invoke_capability(&project.client, "get_model_parts", list).await;
     let listed = listed.structured_content.unwrap();
