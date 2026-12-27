@@ -135,9 +135,11 @@ fn a_thread_open_before_save_as_can_preview_after_the_original_store_goes_offlin
 
 #[test]
 fn an_exporter_created_before_first_save_can_render_a_later_thread_document() {
-    use kinewright_core::{DeliveryEncodeDepth, DeliveryProfile, ExportCancellation};
+    use kinewright_core::{
+        DeliveryEncodeDepth, DeliveryProfile, DeliveryVerificationRequest, ExportCancellation,
+    };
     let dir = TempDirectory::new("bl1-retained-queue");
-    let (bench, initial) = saved_model(&dir);
+    let (mut bench, initial) = saved_model(&dir);
     let document = bench.document();
     bench
         .app
@@ -153,9 +155,20 @@ fn an_exporter_created_before_first_save_can_render_a_later_thread_document() {
     let (tx, _rx) = crossbeam_channel::unbounded();
     initial
         .exporter
-        .export_document(document, &out, settings, tx)
+        .export_document(document.clone(), &out, settings.clone(), tx)
         .unwrap();
-    assert!(out.metadata().unwrap().len() > 100);
+    bench.app.undo();
+    bench.settle();
+    assert!(bench.document().model_assets.is_empty());
+    let request = DeliveryVerificationRequest::new(
+        DeliveryEncodeDepth::Eight,
+        settings.delivery_color.clone(),
+    );
+    let report = initial
+        .analysis
+        .verify_delivery_output(document, &out, &settings, request)
+        .unwrap();
+    assert!(report.technical_pass, "{:?}", report.exceptions);
 }
 
 #[test]
