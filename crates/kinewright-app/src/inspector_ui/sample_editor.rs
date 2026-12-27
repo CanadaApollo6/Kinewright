@@ -1,5 +1,6 @@
 //! The Inspector edits one recording even when its linked picture is selected.
 mod controls;
+mod spectrum;
 mod waveform;
 
 use std::sync::{Arc, Weak};
@@ -9,7 +10,8 @@ use eframe::egui;
 use kinewright_core::{
     AUDIO_EDIT_RATE, AgentCancel, Analysis, AudioEdit, Clip, ClipId, Command, CommandToken,
     CompositeId, Document, Event, ExportCancellation, IncidentSubject, LegacyMediaGrant,
-    MediaAsset, MediaSourceFingerprint, Operation, TimelineRevision, TrackKind, frame_to_samples,
+    MediaAsset, MediaSourceFingerprint, Operation, SampleAudio, TimelineRevision, Track, TrackKind,
+    frame_to_samples,
 };
 use kinewright_media::{SessionMedia, owned_io::PlaybackInputs};
 
@@ -55,6 +57,7 @@ struct View {
     inputs: Option<Weak<PlaybackInputs>>,
     drawn: u64,
     state: State,
+    spectrum: spectrum::Section,
     error: Option<String>,
     dispatch: Dispatch,
 }
@@ -66,6 +69,10 @@ enum Dispatch {
         recheck_studio: bool,
     },
     Sent(CommandToken),
+    Toggled {
+        revision: TimelineRevision,
+        document: Weak<Document>,
+    },
 }
 
 enum State {
@@ -107,6 +114,21 @@ impl<T: Send + 'static> Job<T> {
         })
         .map_err(|e| e.to_string())?;
         Ok(Self { cancel, reply })
+    }
+
+    fn verify(
+        app: &mut KinewrightApp,
+        ctx: &egui::Context,
+        asset: &MediaAsset,
+        value: T,
+    ) -> Result<Self, String> {
+        let asset = asset.clone();
+        Self::start(app, ctx, move |media, cancel| {
+            media
+                .verify_sample_source(&asset, cancel)
+                .map_err(|e| e.to_string())?;
+            Ok(value)
+        })
     }
 
     fn poll(&self, app: &mut KinewrightApp, asset: &MediaAsset) -> Option<Result<T, String>> {
@@ -154,12 +176,31 @@ impl View {
             }
     }
 
+    fn accepted_toggle(&self, op: &Operation, next: &Document) -> bool {
+        let Some(previous) = self.document.upgrade() else {
+            return false;
+        };
+        let Some(clip) = previous.clip(self.target.recording) else {
+            return false;
+        };
+        let Some(saved) = clip.sample_audio().and_then(SampleAudio::spectral_repair) else {
+            return false;
+        };
+        previous.asset(clip.asset) == next.asset(clip.asset)
+            && op.timeline(next.timeline_id()) == self.target.timeline
+            && op.edit()
+                == &Operation::EditSampleAudio {
+                    clip: clip.id,
+                    edit: spectrum::toggle(saved),
+                }
+    }
+
     fn open(
         project: &ProjectSession,
         target: Target,
         review_generation: u64,
         clip: &Clip,
-        previous: Option<&Self>,
+        mut previous: Option<Self>,
     ) -> Self {
         let state = if let Some(audio) = clip.sample_audio() {
             let end = audio.at + (audio.source.end - audio.source.start);
@@ -173,7 +214,7 @@ impl View {
             if let Some(Self {
                 state: State::Samples(panel, wave),
                 ..
-            }) = previous
+            }) = previous.as_ref()
             {
                 cursor = panel.position(audio).unwrap_or(cursor);
                 waveform.zoom = wave.zoom;
@@ -191,6 +232,17 @@ impl View {
             inputs: project.studio.manual_inputs.as_ref().map(Arc::downgrade),
             drawn: 0,
             state,
+            spectrum: previous
+                .as_mut()
+                .map(|view| {
+                    let keep_draft = matches!(&view.dispatch,
+                        Dispatch::Toggled { revision, document }
+                            if *revision == project.revision
+                                && document.ptr_eq(&Arc::downgrade(&project.document))
+                    );
+                    view.spectrum.reopen(keep_draft)
+                })
+                .unwrap_or_default(),
             error: None,
             dispatch: Dispatch::Idle,
         }
@@ -223,6 +275,19 @@ impl SampleEditor {
             Ok(Event::MutationRefused { token, reason }) => (*token, Some(reason.to_string())),
             Ok(Event::RevisionConflict { token, .. }) => {
                 (*token, Some("Timeline changed. Retry the edit.".into()))
+            }
+            Ok(Event::DocumentChanged {
+                token,
+                doc,
+                revision,
+                last_op: Some(op),
+                ..
+            }) if *token == Some(sent) && view.accepted_toggle(op, doc) => {
+                view.dispatch = Dispatch::Toggled {
+                    revision: *revision,
+                    document: Arc::downgrade(doc),
+                };
+                return;
             }
             Ok(Event::DocumentChanged { token, .. }) => (*token, None),
             Err(refusal) => (refusal.token, Some(refusal.to_string())),
@@ -278,6 +343,21 @@ fn measure(
         stream,
         frames,
     })
+}
+
+fn recording<'a>(
+    document: &'a Document,
+    clip: &Clip,
+) -> Option<(&'a Track, usize, &'a MediaAsset)> {
+    if !document.clip_plays_media(clip) {
+        return None;
+    }
+    let (track, index) = document
+        .tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Audio)
+        .find_map(|t| t.clips.iter().position(|c| c.id == clip.id).map(|i| (t, i)))?;
+    Some((track, index, document.asset(clip.asset)?))
 }
 
 impl KinewrightApp {
@@ -351,13 +431,7 @@ impl KinewrightApp {
         action: Action,
     ) {
         view.error = None;
-        let asset = asset.clone();
-        match Job::start(self, ctx, move |media, cancel| {
-            media
-                .verify_sample_source(&asset, cancel)
-                .map_err(|e| e.to_string())?;
-            Ok(action)
-        }) {
+        match Job::verify(self, ctx, asset, action) {
             Ok(job) => {
                 view.dispatch = Dispatch::Checking {
                     job,
@@ -457,6 +531,7 @@ impl KinewrightApp {
             Some(mut view) if view.current(project) => {
                 if view.review_generation != generation {
                     view.review_generation = generation;
+                    view.spectrum.discard_read();
                     if matches!(view.dispatch, Dispatch::Checking { .. }) {
                         view.dispatch = Dispatch::Idle;
                     }
@@ -467,31 +542,21 @@ impl KinewrightApp {
                 }
                 view
             }
-            old => View::open(project, target, generation, clip, old.as_ref()),
+            old => View::open(project, target, generation, clip, old),
         }
     }
 
     pub(super) fn sample_controls(&mut self, ui: &mut egui::Ui, selected: ClipId, clip: &Clip) {
         let project = self.focused();
         let document = Arc::clone(project.view());
-        let Some((track, index)) = document
-            .tracks
-            .iter()
-            .filter(|t| t.kind == TrackKind::Audio)
-            .find_map(|t| t.clips.iter().position(|c| c.id == clip.id).map(|i| (t, i)))
-        else {
-            return;
-        };
-        if !document.clip_plays_media(clip) {
-            return;
-        }
-        let Some(asset) = document.asset(clip.asset) else {
+        let Some((track, index, asset)) = recording(&document, clip) else {
             return;
         };
         let mut view = self.sample_view(selected, clip);
         view.drawn = ui.ctx().cumulative_pass_nr();
         let access = self.sample_access(ui.ctx(), asset, &view);
-        let refreshing = matches!(access, Ok(SourceDisplayState::Checking));
+        let status = access.as_ref().ok().copied();
+        let refreshing = status == Some(SourceDisplayState::Checking);
         let reason = match access {
             Ok(SourceDisplayState::OnlineVerified | SourceDisplayState::Checking) => None,
             Ok(SourceDisplayState::Changed) => Some("The recording has changed.".into()),
@@ -536,8 +601,16 @@ impl KinewrightApp {
                                     refreshing || reason.is_some(),
                                 );
                                 let cut = panel.cuts(ui, track, index, audio);
+                                let repair = view.spectrum.show(
+                                    self,
+                                    ui,
+                                    asset,
+                                    audio,
+                                    panel,
+                                    status.filter(|_| !unavailable),
+                                );
                                 let shape = panel.shape(ui, audio);
-                                cut.or(shape)
+                                cut.or(repair).or(shape)
                             })
                             .inner;
                         header.or(edit).transpose().map_err(String::from)

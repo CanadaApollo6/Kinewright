@@ -64,11 +64,10 @@ mod edge_mix;
 mod edit_clock;
 pub(crate) mod packet_index;
 mod positioned;
-#[cfg(test)]
-use positioned::read_positioned_stereo;
-mod recording;
+pub(crate) use positioned::{MAX_SEEK_FRAME, read_positioned_stereo};
 mod sample_clock;
 mod sample_gain;
+mod spectral_mix;
 use edge_mix::EdgeMix;
 use edit_clock::{EditClock, Input, MixRun};
 use packet_index::{
@@ -4002,22 +4001,22 @@ fn check_cancel(cancel: Option<&Arc<AtomicBool>>) -> Result<(), MediaError> {
     }
 }
 
-/// Per projected recording. Includes packet overlap, input guards,
+/// Per active cursor. Includes packet overlap, input guards, synthesis,
 /// output and resampling. Decoder and packet index charges are separate.
-const PROJECTED_RECORDING_BYTES: u64 = 1024 * 1024;
+pub(crate) const SPECTRAL_REPAIR_BYTES: u64 = 1024 * 1024;
 
 /// Direct 48 kHz stereo keeps one packet tail plus one input and one output block.
-/// Resampling uses the larger cursor allowance for scratch space.
-pub(crate) const fn recording_bytes(direct: bool) -> u64 {
-    if direct {
-        positioned::MAX_TAIL_BYTES + 2 * recording::DIRECT_CHUNK * 2 * size_of::<f32>() as u64
+/// Resampling or synthesis uses the larger cursor allowance for scratch space.
+pub(crate) const fn recording_bytes(direct: bool, repair: bool) -> u64 {
+    if direct && !repair {
+        positioned::MAX_TAIL_BYTES + 2 * spectral_mix::DIRECT_CHUNK * 2 * size_of::<f32>() as u64
     } else {
-        PROJECTED_RECORDING_BYTES
+        SPECTRAL_REPAIR_BYTES
     }
 }
 
 pub(crate) struct AudioMixSource {
-    recording: Option<Box<recording::Recording>>,
+    recording: Option<Box<spectral_mix::Recording>>,
     input: Input,
     exact: bool,
     legacy_media: Option<kinewright_core::LegacyMediaGrant>,
@@ -4124,7 +4123,14 @@ impl AudioMixSource {
                 live: live.as_deref(),
                 ..ReadOptions::default()
             };
-            if self.output_channels > 2 || recording.positioned(path, &options, self.output_rate)? {
+            if self.output_channels > 2
+                || recording.positioned(
+                    path,
+                    &options,
+                    self.next_project_sample,
+                    self.output_rate,
+                )?
+            {
                 *decoder = None;
                 self.opened = false;
                 let played = self.next_project_sample - self.project_sample_start;
@@ -4133,6 +4139,7 @@ impl AudioMixSource {
                     path,
                     &options,
                     start..self.source_sample_end,
+                    self.next_project_sample,
                     self.output_rate,
                     self.output_channels,
                 )?;
@@ -4153,6 +4160,16 @@ impl AudioMixSource {
                 return Ok(false);
             };
             self.pending = chunk;
+        }
+        // A native PCM packet may straddle the first repaired sample.
+        if let Some(selection) = self.recording.as_ref().and_then(|r| r.selection.as_ref())
+            && self.next_project_sample < selection.project.start
+        {
+            let frames = selection.project.start - self.next_project_sample;
+            let samples = frames.saturating_mul(u64::from(self.output_channels));
+            let keep = usize::try_from(samples).unwrap_or(usize::MAX);
+            self.pending
+                .truncate(self.pending_index.saturating_add(keep));
         }
         Ok(true)
     }
@@ -4550,6 +4567,7 @@ impl MixRun<'_> {
         samples: AudioSampleSpan,
         setup: MixerSetup<'_>,
         clock: EditClock,
+        selection: Option<spectral_mix::Selection>,
     ) -> Result<AudioMixSource, MediaError> {
         let MixerSetup {
             output_rate,
@@ -4566,7 +4584,7 @@ impl MixRun<'_> {
             recording: segment
                 .clip
                 .sample_audio()
-                .map(|_| Box::<recording::Recording>::default()),
+                .map(|_| spectral_mix::Recording::new(selection)),
             exact: segment.clip.sample_audio().is_some()
                 && output_rate == kinewright_core::AUDIO_EDIT_RATE,
             legacy_media: crate::locator::capture(),
@@ -4853,7 +4871,9 @@ impl AudioMixer {
         let mut sources = Vec::with_capacity(runs.len());
         for run in runs {
             let samples = run.span.from_sample(decode_from);
-            sources.push(run.mix_source(timeline, samples, setup, clock)?);
+            let selection =
+                spectral_mix::Selection::for_run(run.segment.clip, samples, clock, output_rate);
+            sources.push(run.mix_source(timeline, samples, setup, clock, selection)?);
         }
         if let Some(kind) = shot {
             [_, processor.key_tracks] = shot_track_roles(timeline, kind);
@@ -4996,9 +5016,13 @@ impl AudioMixer {
                 }
                 _ => false,
             };
+            let selection =
+                spectral_mix::Selection::for_run(segment.clip, samples, self.clock, output_rate);
             if samples != playing
                 || !plays_the_same
                 || source.recording.is_some() != segment.clip.sample_audio().is_some()
+                || source.recording.as_ref().and_then(|r| r.selection.as_ref())
+                    != selection.as_ref()
             {
                 return false;
             }

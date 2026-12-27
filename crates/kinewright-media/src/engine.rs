@@ -441,7 +441,9 @@ mod comparison;
 mod programme_light;
 mod sample_inspector;
 mod shot_proof;
+mod spectral_read;
 pub use comparison::{ComparisonPlayer, ComparisonSide, ComparisonSource, PreparedComparison};
+pub use spectral_read::SpectralAudio;
 
 /// Media ports bound to one originating session's authority.
 ///

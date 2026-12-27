@@ -240,24 +240,7 @@ fn a_shot_starts_one_second_into_the_recordings_fade() {
     assert_pass("cropped fade", &report.speech);
     assert!(!report.defects.has(gain_changed), "{:?}", report.defects);
 
-    let path = sources.directory.path("resampled.mp4");
-    run_ffmpeg(
-        &[
-            "-i",
-            encoded.path.to_str().unwrap(),
-            "-c:v",
-            "copy",
-            "-ar",
-            "44100",
-            "-c:a",
-            "aac",
-        ],
-        &path,
-    );
-    let timing =
-        crate::inspect_review_output(File::open(&path).unwrap(), &ExportCancellation::default())
-            .unwrap();
-    let report = review(&sources, &doc, &expected, &Encoded { path, timing });
+    let report = review(&sources, &doc, &expected, &resample(&sources, &encoded));
     assert_eq!(report.speech.result, ReviewRowResult::Unknown);
     assert!(
         report.defects.findings.iter().any(|finding| {
@@ -276,4 +259,139 @@ fn a_shot_starts_one_second_into_the_recordings_fade() {
         "{:?}",
         report.speech
     );
+}
+
+#[test]
+fn spectral_attenuation_is_part_of_the_expected_sound_on_main_and_in_a_shot() {
+    let sources = recording("0");
+    let (mut doc, mut expected) = sample_cut(&sources, &standard_cut(), &[ClipId(1), ClipId(2)]);
+    let dry = mix_cut(&sources, &doc);
+    for (clip, start) in [(ClipId(1), 0), (ClipId(2), 144_000)] {
+        Operation::EditSampleAudio {
+            clip,
+            edit: AudioEdit::SpectralRepair {
+                repair: Some(kinewright_core::SpectralCorrection {
+                    frames: start + 38_400..start + 67_200,
+                    band_hz: 0..24_000,
+                    attenuation_tenth_db: 300,
+                    enabled: true,
+                }),
+            },
+        }
+        .apply(&mut doc)
+        .unwrap();
+    }
+    into_shot(&mut doc, &mut expected, |_| {});
+    let mut pcm = mix_cut(&sources, &doc);
+    for start in [0, 96_000] {
+        let middle = 2 * (start + 43_200)..2 * (start + 62_400);
+        let peak = |samples: &[f32]| samples.iter().fold(0.0_f32, |p, x| p.max(x.abs()));
+        assert!(peak(&pcm[middle.clone()]) < 0.05 * peak(&dry[middle]));
+    }
+    let encoded = encode_mix(&sources, &doc, &pcm);
+    let report = review(&sources, &doc, &expected, &encoded);
+    assert_pass("spectral repair", &report.speech);
+    assert!(!report.defects.has(gain_changed), "{:?}", report.defects);
+
+    pcm[2 * sample_of_us(2_900_000)..2 * sample_of_us(3_300_000)].fill(0.0);
+    let encoded = encode_mix(&sources, &doc, &pcm);
+    let missing = review(&sources, &doc, &expected, &encoded).speech;
+    assert!(
+        missing.has(|k| matches!(k, FindingKind::WordMissing { word_index: 5, .. })),
+        "{missing:?}"
+    );
+}
+
+fn resample(sources: &Sources, encoded: &Encoded) -> Encoded {
+    let path = sources.directory.path("resampled.mp4");
+    run_ffmpeg(
+        &[
+            "-i",
+            encoded.path.to_str().unwrap(),
+            "-c:v",
+            "copy",
+            "-ar",
+            "44100",
+            "-c:a",
+            "aac",
+        ],
+        &path,
+    );
+    let timing =
+        crate::inspect_review_output(File::open(&path).unwrap(), &ExportCancellation::default())
+            .unwrap();
+    Encoded { path, timing }
+}
+
+#[test]
+fn resampled_review_uses_the_exact_trim_to_decide_if_a_repair_is_audible() {
+    let sources = recording("0");
+    let (base, expected) = sample_cut(&sources, &standard_cut(), &[ClipId(1), ClipId(2)]);
+    let instant = |frame: u64| {
+        kinewright_core::ExactMicros::new(u128::from(frame) * 1_000_000, 48_000).unwrap()
+    };
+    // At 44.1 kHz, the start and end each share a rounded position
+    // with a distinct 48 kHz sample. Only the overlapping part needs DSP.
+    for (stop, start, overlapping) in [(48_001, 192_012, 1), (48_002, 192_013, 0)] {
+        let mut doc = base.clone();
+        let mut expected = expected.clone();
+        let first = &mut expected.segments[0];
+        first.source.start = instant(48_001);
+        first.output.start = instant(48_001);
+        first.project.start = TimeCode(30);
+        let second = &mut expected.segments[1];
+        second.source.end = instant(192_013);
+        second.output.end = instant(144_013);
+        second.project.end = TimeCode(91);
+        for (clip, frames, source) in [
+            (ClipId(1), 0..stop, 48_001..96_000),
+            (ClipId(2), start..240_000, 144_000..192_013),
+        ] {
+            let repair = kinewright_core::SpectralCorrection {
+                frames,
+                band_hz: 0..24_000,
+                attenuation_tenth_db: 300,
+                enabled: true,
+            };
+            for edit in [
+                AudioEdit::SpectralRepair {
+                    repair: Some(repair),
+                },
+                AudioEdit::Trim { source },
+            ] {
+                Operation::EditSampleAudio { clip, edit }
+                    .apply(&mut doc)
+                    .unwrap();
+            }
+        }
+        into_shot(&mut doc, &mut expected, |_| {});
+        expected.output_frames = doc.duration;
+        let encoded = encode_mix(&sources, &doc, &mix_cut(&sources, &doc));
+        let file = resample(&sources, &encoded);
+        let inputs = ReviewScanInputs {
+            timing: &file.timing,
+            expectations: &expected,
+            document: &doc,
+            settings: &settings(&doc, false),
+            sources: &sources.pinned,
+        };
+        let plan = crate::review_scan::plan::Plan::new(&inputs);
+        let scan = crate::review_scan::sound::scan(
+            &File::open(&file.path).unwrap(),
+            &inputs,
+            &plan,
+            &TechnicalScanConfig::default(),
+            &ExportCancellation::default(),
+        )
+        .unwrap();
+        assert_eq!(scan.output.unwrap().rate, 44_100);
+        let measured = &scan.sources;
+        assert_eq!(measured.failed.len(), 1, "{:?}", measured.failed);
+        let (part, reason) = &measured.failed[0];
+        assert_eq!(*part, overlapping, "{:?}", measured.failed);
+        assert!(reason.contains("spectral comparison"), "{reason}");
+        let overlapping = u32::try_from(overlapping).unwrap();
+        assert!(measured.hops.iter().any(|hop| hop.part == 1 - overlapping));
+        assert!(!measured.hops.iter().any(|hop| hop.part == overlapping));
+    }
 }

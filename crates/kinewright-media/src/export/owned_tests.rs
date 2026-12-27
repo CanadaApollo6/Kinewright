@@ -1757,6 +1757,36 @@ fn sample_review_budget_reserves_gain_anchors_for_each_sound_in_a_shot() {
     check_sample_reservation(&[budget_gain()], GAIN_BYTES);
 }
 
+#[test]
+fn spectral_review_budget_reserves_synthesis_only_for_active_repairs() {
+    use kinewright_core::{AudioEdit, SpectralCorrection};
+    // Both projects pay for dry input. The repair replaces that reservation.
+    const REPAIR_BYTES: u64 = (1024 - 384) * 1024;
+    let correction = |enabled, reduction| AudioEdit::SpectralRepair {
+        repair: Some(SpectralCorrection {
+            frames: 0..9000,
+            band_hz: 2900..3100,
+            attenuation_tenth_db: reduction,
+            enabled,
+        }),
+    };
+    let active = correction(true, 300);
+    check_sample_reservation(std::slice::from_ref(&active), REPAIR_BYTES);
+    check_sample_reservation(&[budget_gain(), active.clone()], REPAIR_BYTES + GAIN_BYTES);
+    check_sample_reservation(&[correction(false, 300)], 0);
+    check_sample_reservation(&[correction(true, 0)], 0);
+    for source_start in [8999, 9000] {
+        check_sample_reservation(
+            &[active.clone(), AudioEdit::Slip { source_start }],
+            if source_start == 8999 {
+                REPAIR_BYTES
+            } else {
+                0
+            },
+        );
+    }
+}
+
 fn check_sample_reservation(edits: &[kinewright_core::AudioEdit], bytes: u64) {
     const CURSOR: u64 = 384 * 1024;
     let fixture = Fixture::new();

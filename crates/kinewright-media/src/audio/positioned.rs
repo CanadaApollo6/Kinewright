@@ -16,15 +16,14 @@ use crate::{decode::backend, export::AUDIO_RATE, owned_io::CertifiedSource};
 
 const RATE: u64 = AUDIO_RATE as u64;
 // FFmpeg seeks in signed microseconds.
-const MAX_SEEK_FRAME: u64 = i64::MAX as u64 / 1_000_000 * RATE;
+pub(crate) const MAX_SEEK_FRAME: u64 = i64::MAX as u64 / 1_000_000 * RATE;
 
 // Give history-dependent codecs (notably AAC noise synthesis) the same
 // preroll for a frame regardless of the requested rectangle.
 const BLOCK: u64 = 30 * RATE;
 pub(super) const MAX_TAIL_BYTES: u64 = 256 * 1024;
 
-#[cfg(test)]
-pub(super) struct PositionedStereo {
+pub(crate) struct PositionedStereo {
     pub samples: Vec<f32>,
     pub source_frames: Option<u64>,
 }
@@ -82,8 +81,7 @@ pub(super) fn count(
 
 /// Read interleaved 48 kHz frames from a pinned source. Allows a 30 second
 /// edit plus up to a second of context. The caller verifies source identity.
-#[cfg(test)]
-pub(super) fn read_positioned_stereo(
+pub(crate) fn read_positioned_stereo(
     path: &Path,
     source: Option<&CertifiedSource>,
     frames: Range<u64>,

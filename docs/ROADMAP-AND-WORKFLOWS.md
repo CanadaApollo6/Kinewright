@@ -87,7 +87,7 @@ As of 2026-12-26, in the same order. Each row still needs a real edit by Riel.
 | Compositing | Composite shots, [track mattes, multi-window masks and screen keying](MO5-MATTES-AND-KEYS.md), [shape layers](MO2-BLEND-ADJUSTMENT-TRANSITIONS-SOLIDS.md#16-shapes), [layer parenting](MO3-COMPOSITE-SHOTS.md#layer-parenting), [blur, glow and drop shadow](BLUR-GLOW-SHADOW.md) | — |
 | Editorial depth | [Synced cameras](AGENT-EDITING-REVIEW.md#cut-between-synced-cameras), [copy and paste](M13-EDITING-ERGONOMICS.md#copy-cut-paste-and-duplicate), [picture size and frame rate](M13-EDITING-ERGONOMICS.md#picture-size-and-frame-rate), [the same sound from any start point](AGENT-EDITING-REVIEW.md#hear-the-same-samples-from-any-start-point) and [speed ramps, freezes and reverse playback](MO4-SPEED-RAMPS.md) | Long-sequence playback |
 | Colour finishing | Compare and match SDR shots, track colour windows, [grade HDR and export HLG or SDR](HDR-EDITING.md) | Verify YouTube HDR recognition and finish the precision and hardware checks |
-| Audio post | Mixing, loudness and [sample editing](AU7-SAMPLE-EDITING.md) | Dialogue isolation and spectral repair |
+| Audio post | Mixing, loudness, [sample editing](AU7-SAMPLE-EDITING.md) and [spectral repair](AU8-SPECTRAL-REPAIR.md) | Dialogue isolation |
 | 3D and visual effects | A [design](BL1-3D-LAYERS.md) | Particles, then models drawn by Kinewright |
 | Agent intelligence | Agents find [every complete take of every script line](JA4-TAKE-CHOICE.md#what-is-built) in transcribed recordings | Story intent, project style and continuity |
 
@@ -677,10 +677,9 @@ The audio programme makes Kinewright able to finish the sound of an ordinary edi
 without leaving the application: balance dialogue, music, and effects tracks by
 hand or by agent, shape and control dynamics with real controls, measure and meet
 a delivery loudness target, repair common location problems, and prove that what
-plays back is what exports. It is a post-production mixing programme for picture
-editors, not a digital audio workstation. Surround delivery, MIDI, virtual
-instruments, third-party plug-in hosting, and spectral editing are deliberate
-later programmes and are not implied by any slice below.
+plays back is what exports. The focus is mixing sound for picture. Surround
+delivery, MIDI, virtual instruments and third-party plug-in hosting remain
+outside this programme.
 
 ### Current foundation and limits
 
@@ -706,6 +705,10 @@ For a cut between pictures, select a recording and choose
 [**Edit in samples**](AU7-SAMPLE-EDITING.md) in the Inspector. Split, move,
 slip or trim at 48 kHz. Picture edits stay on frame boundaries. The waveform
 includes silence when a recording starts later than the picture.
+
+For a short whistle, open [**Spectral repair**](AU8-SPECTRAL-REPAIR.md).
+Select the sound in time and frequency, reduce the band and loop the cut.
+Bypass the repair to check for changes to speech and room tone.
 
 For a short effect, [place the hit on a cut](AGENT-EDITING-REVIEW.md#place-a-sound-effect-on-a-cut).
 Import the sound into the bin, set the impact time in the file and use the
@@ -744,6 +747,7 @@ difference. Sample placement can align the impact exactly.
 | AU5 — Repair and room tone | Broadband noise reduction with a learned profile, hum removal, de-click, room-tone capture and fill for cut gaps, dialogue isolation where the model can measure improvement | Repair is measured on synthetic corruptions with pinned SNR gains; fills are seamless at 1e-4 across the join |
 | AU6 — Workflow evaluation | Two-person interview with music bed, podcast with uneven voices, noisy location dialogue, event/multicam with a master audio track, and encoded delivery at two loudness targets | Technical gates pass independently; blind human review is limited to balance and intelligibility questions |
 | AU7 — [Sample editing](AU7-SAMPLE-EDITING.md) | Edit a recording between picture boundaries, shape its gain and place a sound cue at an exact sample. | Verify stereo samples on the timeline, in nested shots, after seeks and before encoding. Reopen the project and undo the edit. |
+| AU8 — [Spectral repair](AU8-SPECTRAL-REPAIR.md) | Reduce a frequency band in one part of a recording. Compare the result with the original and remove the repair. | Measure the selected band, adjacent tones and untouched samples through playback, splits, seeks and export. |
 
 **Current status (2026-09-14): AU1–AU6 are implemented. The audio
 programme table AU1–AU6 is complete.** AU1–AU4 landed as before

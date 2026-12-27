@@ -50,6 +50,7 @@ mod shape;
 mod shape_reference;
 mod sound_match;
 pub mod sound_profile;
+pub mod spectral;
 mod spectrum;
 mod stats;
 mod timeline;
@@ -280,7 +281,7 @@ pub use derived::{
 pub use engine::{AgentLaneHold, PreviewDecodeHold};
 pub use engine::{
     ComparisonPlayer, ComparisonSide, ComparisonSource, FfmpegMediaEngine, PreparedComparison,
-    SessionMedia,
+    SessionMedia, SpectralAudio,
 };
 pub use export::{
     NORMALIZATION_MAXIMUM_GAIN_HUNDREDTHS, NORMALIZATION_MINIMUM_GAIN_HUNDREDTHS, OwnedExport,

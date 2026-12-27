@@ -48,6 +48,19 @@ pub(super) fn validate(
             "the frame bounds disagree with the sample edit",
         ));
     }
+    if let Some(repair) = audio.spectral_repair()
+        && (repair.frames.is_empty()
+            || repair.frames.end > audio.decoded_frames
+            || repair.frames.end - repair.frames.start > 30 * u64::from(AUDIO_EDIT_RATE)
+            || repair.band_hz.is_empty()
+            || repair.band_hz.end > AUDIO_EDIT_RATE / 2
+            || repair.attenuation_tenth_db > 1_200)
+    {
+        return Err(invalid(
+            clip.id,
+            "check the spectral repair range, band and attenuation",
+        ));
+    }
     if let Some(shape) = audio.envelope() {
         let fits = |start: u64, length| {
             start
@@ -242,6 +255,18 @@ pub(super) fn edit(doc: &mut Document, id: ClipId, edit: &AudioEdit) -> Result<(
             return place(doc, target, right);
         }
         AudioEdit::Join { right } => join(doc, track, index, &mut clip, right)?,
+        AudioEdit::SpectralRepair { ref repair } => {
+            // A later trim, split or slip can hide a valid repair.
+            if let Some(region) = repair
+                && region.enabled
+                && region.attenuation_tenth_db != 0
+                && (region.frames.end <= audio.source.start
+                    || region.frames.start >= audio.source.end)
+            {
+                return Err(invalid(id, "select sound inside this recording"));
+            }
+            audio.edit_settings(|settings| settings.repair.clone_from(repair));
+        }
         AudioEdit::Shape {
             fade_in,
             fade_out,

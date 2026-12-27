@@ -111,6 +111,11 @@ impl EditClock {
         u64::try_from(self.device(i128::from(at), rate)).unwrap_or(u64::MAX)
     }
 
+    /// Repairs also feed a shot's effects during preroll before project zero.
+    pub(super) fn recording_at(self, at: u64, rate: u32) -> u64 {
+        self.at(at, rate).saturating_add(self.samples.offset)
+    }
+
     // Project the true start once, even if it precedes project zero. A new
     // anchor at a trim would round the fade a second time at fractional rates.
     pub(super) fn envelope(self, at: u64, offset: u64, rate: u32) -> i128 {

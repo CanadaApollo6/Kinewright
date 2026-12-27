@@ -66,6 +66,7 @@ impl Preserve for $t {fn copied(&self, _layout: Allocation)->Self{inline_copy(se
 )*};}
 inline!(
     crate::SampleGain,
+    crate::SpectralCorrection,
     crate::ProtectedFrames,
     crate::ClipMove,
     bool,
@@ -629,7 +630,7 @@ fields!(SampleAudio {
     decoded_frames,
     settings
 });
-fields!(SourceAudioSettings { envelope });
+fields!(SourceAudioSettings { envelope, repair });
 fields!(SampleEnvelope {
     offset,
     length,
@@ -716,6 +717,7 @@ impl Heap for Operation {
             ]),
             Self::EditSampleAudio { clip: _, edit } => match edit {
                 AudioEdit::Shape { gain, .. } => gain.measured(layout),
+                AudioEdit::SpectralRepair { repair } => repair.measured(layout),
                 AudioEdit::Convert { .. }
                 | AudioEdit::Split { .. }
                 | AudioEdit::Join { .. }

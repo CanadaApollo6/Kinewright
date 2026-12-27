@@ -269,8 +269,8 @@ fn a_long_review_read_stops_at_cancellation_between_blocks() {
         &sources.speech.path,
         &pinned,
         9_600..1 << 32,
-        RATE,
-        2,
+        (RATE, 2),
+        None,
         &cancel,
         |chunk| {
             blocks += 1;
@@ -302,8 +302,8 @@ fn a_review_read_refuses_unselected_short_or_overlapping_sound() {
                 &sources.speech.path,
                 source,
                 start..start + u64::from(rate) / 10,
-                rate,
-                channels,
+                (rate, channels),
+                None,
                 &ExportCancellation::default(),
                 |_| Ok(true),
             )

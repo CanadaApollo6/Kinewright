@@ -1,12 +1,15 @@
-//! A sample edit has a fixed 48 kHz stereo source clock. Convert to the device
-//! clock only after decoding the requested source frames.
+//! One recording clock per sample run. The decoder and FFT use absolute 48 kHz stereo
+//! frames, including context outside the cut. Only the result goes to the device.
 
 use super::{
     EditClock, ReadOptions, greatest_common_divisor, packet_index, positioned, short_recording,
 };
-use crate::decode::backend;
+use crate::{
+    decode::backend,
+    spectral::{SpectralRepair, StereoExcerpt},
+};
 use ffmpeg_next as ffmpeg;
-use kinewright_core::{AUDIO_EDIT_RATE, MediaError};
+use kinewright_core::{AUDIO_EDIT_RATE, AudioSampleSpan, Clip, MediaError, SpectralCorrection};
 use std::{ops::Range, path::Path};
 
 const CHUNK: u64 = 2048;
@@ -32,8 +35,67 @@ fn chunk(rate: u32, channels: u16) -> Result<(u64, u64), MediaError> {
     Ok((frames, guard))
 }
 
-#[derive(Default)]
+#[derive(PartialEq, Eq)]
+pub(super) struct Selection {
+    edit: SpectralRepair,
+    pub(super) project: Range<u64>,
+}
+
+impl Selection {
+    pub(super) fn for_run(
+        clip: &Clip,
+        samples: AudioSampleSpan,
+        clock: EditClock,
+        rate: u32,
+    ) -> Option<Self> {
+        let audio = clip.sample_audio()?;
+        let repair = audio.spectral_repair()?;
+        if !repair.enabled || repair.attenuation_tenth_db == 0 {
+            return None;
+        }
+        let edge = |source: u64| {
+            let offset = source.clamp(audio.source.start, audio.source.end) - audio.source.start;
+            clock
+                .recording_at(audio.at + offset, rate)
+                .clamp(samples.project_start, samples.project_end)
+        };
+        let project = edge(repair.frames.start)..edge(repair.frames.end);
+        Self::in_window(repair, project)
+    }
+
+    // Review visits source samples directly. Clip the active interval to the
+    // requested segment, but synthesize with the original repair boundaries.
+    pub(super) fn for_review(
+        repair: Option<&SpectralCorrection>,
+        range: &Range<u64>,
+        rate: u32,
+    ) -> Result<Option<Self>, MediaError> {
+        let Some(repair) = repair.filter(|r| r.enabled && r.attenuation_tenth_db != 0) else {
+            return Ok(None);
+        };
+        if rate != AUDIO_EDIT_RATE {
+            return Err(MediaError::Backend(
+                "spectral comparison requires 48 kHz audio".into(),
+            ));
+        }
+        let active = repair.frames.start.max(range.start)..repair.frames.end.min(range.end);
+        Ok(Self::in_window(repair, active))
+    }
+
+    fn in_window(repair: &SpectralCorrection, project: Range<u64>) -> Option<Self> {
+        (!project.is_empty()).then(|| Self {
+            edit: SpectralRepair {
+                frames: repair.frames.clone(),
+                band_hz: repair.band_hz.clone(),
+                attenuation_tenth_db: repair.attenuation_tenth_db,
+            },
+            project,
+        })
+    }
+}
+
 pub(super) struct Recording {
+    pub(super) selection: Option<Selection>,
     input: Input,
     native: Option<bool>,
     #[cfg(test)]
@@ -41,6 +103,16 @@ pub(super) struct Recording {
 }
 
 impl Recording {
+    pub(super) fn new(selection: Option<Selection>) -> Box<Self> {
+        Box::new(Self {
+            selection,
+            input: Input::default(),
+            native: None,
+            #[cfg(test)]
+            read_positioned: false,
+        })
+    }
+
     pub(super) fn reset(&mut self) {
         self.input = Input::default();
     }
@@ -51,6 +123,7 @@ impl Recording {
         &mut self,
         path: &Path,
         options: &ReadOptions<'_>,
+        project: u64,
         rate: u32,
     ) -> Result<bool, MediaError> {
         if rate == AUDIO_EDIT_RATE {
@@ -65,7 +138,16 @@ impl Recording {
                     && stream.decoder.id().name().starts_with("pcm_"),
             );
         }
-        Ok(self.native != Some(true))
+        if self.native == Some(true)
+            && !self
+                .selection
+                .as_ref()
+                .is_some_and(|s| s.project.contains(&project))
+        {
+            self.reset();
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     pub(super) fn render(
@@ -73,39 +155,86 @@ impl Recording {
         path: &Path,
         options: &ReadOptions<'_>,
         source: Range<u64>,
+        project_at: u64,
         rate: u32,
         channels: u16,
     ) -> Result<Vec<f32>, MediaError> {
         packet_index::check_wanted(options.cancel.as_ref())?;
         let (frames, guard) = chunk(rate, channels)?;
         let direct = guard == 0;
-        let end = source.end.min(source.start.saturating_add(frames));
+        let mut end = source.end.min(source.start.saturating_add(frames));
+        let selection = self
+            .selection
+            .as_ref()
+            .filter(|s| project_at < s.project.end);
+        let edit = selection
+            .filter(|s| project_at >= s.project.start)
+            .map(|s| &s.edit);
+        if let Some(s) = selection {
+            let edge = if edit.is_some() {
+                s.project.end
+            } else {
+                s.project.start
+            };
+            end = end.min(source.start + (edge - project_at));
+        }
         let at = |frame: u64| {
             u64::try_from(u128::from(frame) * u128::from(AUDIO_EDIT_RATE) / u128::from(rate.max(1)))
                 .unwrap_or(u64::MAX)
         };
-        let output = at(source.start).saturating_sub(guard)..at(end - 1).saturating_add(guard + 1);
-        let until = at(source.end - 1).saturating_add(guard + 1);
-        let stereo = self.input.read(
+        let mut output =
+            at(source.start).saturating_sub(guard)..at(end - 1).saturating_add(guard + 1);
+        let mut required = output.clone();
+        let mut until = at(source.end - 1).saturating_add(guard + 1);
+        if let Some(selection) = selection {
+            if let Some(edit) = edit {
+                required = edit
+                    .required_input(u64::MAX, output.clone())
+                    .map_err(backend)?;
+            } else {
+                // Keep enough of the dry prefix to synthesize the first wet pair.
+                required.start = required.start.saturating_sub(2047);
+            }
+            let last = at(source.start + (selection.project.end - project_at) - 1);
+            let tail = selection
+                .edit
+                .required_input(
+                    u64::MAX,
+                    last.saturating_sub(guard)..last.saturating_add(guard + 1),
+                )
+                .map_err(backend)?;
+            until = until.max(tail.end).max(required.end);
+        }
+        let excerpt = self.input.read(
             path,
             options,
-            output.clone(),
+            required,
             until,
-            super::recording_bytes(direct),
+            super::recording_bytes(direct, self.selection.is_some()),
         )?;
         #[cfg(test)]
         {
             self.read_positioned = true;
         }
-        if at(end - 1) - output.start >= stereo.len() as u64 / 2 {
+        if at(end - 1) >= excerpt.source_frames {
             return Err(short_recording());
         }
+        output.end = output.end.min(excerpt.source_frames);
+        if output.is_empty() || edit.is_some_and(|edit| edit.frames.end > excerpt.source_frames) {
+            return Err(short_recording());
+        }
+        let stereo = if let Some(edit) = edit {
+            edit.apply(excerpt, output.clone()).map_err(backend)?
+        } else {
+            let offset = |at| usize::try_from(2 * (at - excerpt.start)).expect("bounded input");
+            excerpt.samples[offset(output.start)..offset(output.end)].to_vec()
+        };
         packet_index::check_wanted(options.cancel.as_ref())?;
         if direct {
-            Ok(stereo.to_vec())
+            Ok(stereo)
         } else {
             project(
-                stereo,
+                &stereo,
                 output.start,
                 source.start..end,
                 rate,
@@ -133,7 +262,7 @@ impl Input {
         frames: Range<u64>,
         until: u64,
         working_bytes: u64,
-    ) -> Result<&[f32], MediaError> {
+    ) -> Result<StereoExcerpt<'_>, MediaError> {
         // Delivery carries its cancellation signal into every nested shot
         // and reserves all runs up front. Playback and review pay as they go.
         if options.cancel.is_none()
@@ -164,8 +293,11 @@ impl Input {
                     .truncate(usize::try_from(2 * (eof - self.start)).map_err(backend)?);
             }
         }
-        let length = usize::try_from(2 * (frames.end - self.start)).map_err(backend)?;
-        Ok(&self.samples[..self.samples.len().min(length)])
+        Ok(StereoExcerpt {
+            start: self.start,
+            samples: &self.samples,
+            source_frames: self.eof.unwrap_or(u64::MAX),
+        })
     }
 }
 
@@ -272,6 +404,7 @@ impl super::AudioMixSource {
         if segment.clip.sample_audio().is_none() {
             return Ok(None);
         }
+        let selection = Selection::for_run(segment.clip, span, clock, AUDIO_EDIT_RATE);
         let run = clock
             .resolve(timeline, vec![segment.clone()], AUDIO_EDIT_RATE)
             .pop()
@@ -286,13 +419,13 @@ impl super::AudioMixSource {
             depth: 0,
         };
         Ok(Some(Box::new(
-            run.mix_source(timeline, span, setup, clock)?,
+            run.mix_source(timeline, span, setup, clock, selection)?,
         )))
     }
 }
 
 #[test]
-fn projected_recordings_fit_their_cursor_reservation() {
+fn sixteen_channel_projection_fits_the_repair_reservation() {
     for rate in [
         8000, 8001, 11025, 23_999, 24_000, 44_100, 47_999, 48_000, 96_000, 192_000, 383_999,
         384_000,
@@ -302,7 +435,10 @@ fn projected_recordings_fit_their_cursor_reservation() {
             let frames =
                 (count * u64::from(AUDIO_EDIT_RATE)).div_ceil(u64::from(rate)) + 1 + 2 * guard;
             let retained = positioned::MAX_TAIL_BYTES;
+            let guarded = (frames + 2 * 2047) * 8;
             let stereo = frames * 8;
+            // The FFT scratch drops before the stereo result is projected.
+            let synthesis = frames * 8 + 49_152 + 8200;
             let device = if guard == 0 {
                 0
             } else {
@@ -313,9 +449,33 @@ fn projected_recordings_fit_their_cursor_reservation() {
             let dry_input = if guard == 0 { count * 8 } else { stereo };
             let dry = retained + 2 * dry_input + device;
             assert!(
-                dry <= super::recording_bytes(guard == 0),
+                dry <= super::recording_bytes(guard == 0, false),
                 "dry {rate} Hz, {channels} channels, {dry} bytes"
+            );
+            let bytes = retained + guarded + stereo + synthesis.max(device);
+            assert!(
+                bytes <= super::SPECTRAL_REPAIR_BYTES,
+                "{rate} Hz, {channels} channels, {bytes} bytes"
             );
         }
     }
+}
+
+#[test]
+fn review_at_another_rate_requires_an_inactive_repair() {
+    let mut repair = SpectralCorrection {
+        frames: 48_000..96_000,
+        band_hz: 2900..3100,
+        attenuation_tenth_db: 120,
+        enabled: true,
+    };
+    for wet in [0..44_101, 88_199..132_300] {
+        assert!(Selection::for_review(Some(&repair), &wet, 44_100).is_err());
+    }
+    repair.enabled = false;
+    assert!(
+        Selection::for_review(Some(&repair), &(0..132_300), 44_100)
+            .unwrap()
+            .is_none()
+    );
 }
