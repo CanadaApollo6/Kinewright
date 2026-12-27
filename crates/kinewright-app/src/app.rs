@@ -1716,7 +1716,9 @@ impl KinewrightApp {
             .writer_for(Some(path))
             .map_err(ProjectSaveError::Write)?
             .ok_or_else(|| ProjectSaveError::Write("missing legacy writer".into()))?;
+        self.focused_mut().revoke_decisions();
         let result = self.write_locked_project(path, save_as, &writer);
+        self.focused_mut().refresh_decisions();
         if result.is_err() {
             writer.release_if_last();
         }

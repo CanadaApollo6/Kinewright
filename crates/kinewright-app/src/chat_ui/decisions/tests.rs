@@ -222,7 +222,7 @@ fn an_unsaved_project_refuses_and_the_next_prompt_goes_alone() {
     run(&mut bench, By::Enter, "  Tighten the opening\n");
     assert_eq!(
         heard.try_iter().collect::<Vec<_>>(),
-        ["Tighten the opening"]
+        [("Tighten the opening".into(), String::new())]
     );
     assert_eq!(prompts(&bench), ["Tighten the opening"]);
     let thread = bench.app.active_thread();
@@ -251,7 +251,10 @@ fn shift_enter_adds_a_line_and_enter_sends_every_line() {
     submit(&mut bench, By::Enter);
     assert_eq!(
         heard.try_iter().collect::<Vec<_>>(),
-        ["Tighten the opening\nKeep the whistle"]
+        [(
+            "Tighten the opening\nKeep the whistle".into(),
+            String::new()
+        )]
     );
 }
 
@@ -370,7 +373,7 @@ fn suggestions_and_longer_words_keep_their_own_meaning() {
     run(&mut bench, By::Enter, "/decisionsXYZ goal Show the pass");
     assert_eq!(
         heard.try_iter().collect::<Vec<_>>(),
-        ["/decisionsXYZ goal Show the pass"]
+        [("/decisionsXYZ goal Show the pass".into(), String::new())]
     );
     assert!(history(&bench).is_empty());
 }

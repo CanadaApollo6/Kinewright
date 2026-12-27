@@ -488,6 +488,7 @@ pub(crate) struct AgentThread {
     pub(crate) name: String,
     pub(crate) harness: AgentHarnessChoice,
     pub(crate) session: Option<Box<dyn AgentSession>>,
+    received_decisions: bool,
     pub(crate) host_chat: Option<crate::ja1_chat::HostChat>,
     pub(crate) events: Option<crossbeam_channel::Receiver<AgentEvent>>,
     pub(crate) running: bool,
@@ -680,6 +681,7 @@ impl AgentThread {
             name,
             harness,
             session: None,
+            received_decisions: false,
             host_chat: None,
             events: None,
             running: false,
@@ -962,6 +964,7 @@ impl KinewrightApp {
                 Ok(session) => {
                     self.projects[project_index].threads[thread_index].events =
                         Some(session.events());
+                    self.projects[project_index].threads[thread_index].received_decisions = false;
                     self.projects[project_index].threads[thread_index].session = Some(session);
                 }
                 Err(error) => {
@@ -976,14 +979,17 @@ impl KinewrightApp {
             }
         }
 
+        let project = &self.projects[project_index];
+        let context = project.decision_context(project.threads[thread_index].received_decisions);
         let result = self.projects[project_index].threads[thread_index]
             .session
             .as_mut()
             .expect("agent session was initialized")
-            .send_user_message(message.clone());
+            .send_user_turn(message.clone(), &context);
         match result {
             Ok(()) => {
                 let thread = &mut self.projects[project_index].threads[thread_index];
+                thread.received_decisions = !context.is_empty();
                 let first_user_message = !thread
                     .chat
                     .iter()
@@ -1184,6 +1190,8 @@ impl KinewrightApp {
                     .as_ref()
                     .and_then(McpServer::export_queue);
             }
+            self.projects[project_index]
+                .install_decision_reader(&self.projects[project_index].threads[thread_index]);
             let id = self.projects[project_index].threads[thread_index].id;
             self.projects[project_index]
                 .retired_agent_threads
@@ -1798,6 +1806,7 @@ impl KinewrightApp {
             self.projects[project_index].exports =
                 thread.mcp_server.as_ref().and_then(McpServer::export_queue);
         }
+        self.projects[project_index].install_decision_reader(&thread);
         self.projects[project_index].threads.push(thread);
         self.projects[project_index].active_thread = self.projects[project_index].threads.len() - 1;
     }
@@ -3268,13 +3277,17 @@ mod tests {
 
     /// An agent session that only notes what it was sent.
     struct Listener {
-        sent: Sender<String>,
+        sent: Sender<(String, String)>,
         events: Receiver<AgentEvent>,
     }
 
     impl AgentSession for Listener {
         fn send_user_message(&mut self, text: String) -> Result<(), AgentError> {
-            self.sent.send(text).unwrap();
+            self.send_user_turn(text, "")
+        }
+
+        fn send_user_turn(&mut self, text: String, context: &str) -> Result<(), AgentError> {
+            self.sent.send((text, context.to_owned())).unwrap();
             Ok(())
         }
 
@@ -3286,7 +3299,7 @@ mod tests {
     }
 
     /// Connects an installed agent, so only the composer can hold a command back.
-    pub(crate) fn listen(bench: &mut Bench) -> Receiver<String> {
+    pub(crate) fn listen(bench: &mut Bench) -> Receiver<(String, String)> {
         let harness = bench.app.active_thread().harness;
         bench.app.harness[harness.index()].info = Some(HarnessInfo {
             id: HarnessId(harness.key().into()),

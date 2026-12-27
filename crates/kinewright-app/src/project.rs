@@ -163,6 +163,7 @@ pub(crate) struct ProjectSession {
     pub(crate) agent_project_path: ProjectPathHandle,
     /// The UI-free sidecar half (AW1 S1); this session derefs to it.
     pub(crate) sidecar: SidecarSession,
+    pub(crate) decision_view: Option<Arc<crate::app::decisions::DecisionView>>,
     /// Every incident id this session's open-time restore loaded (`IN2B`
     /// §3 rule 9): feeds the card's "from an earlier session" marker.
     /// Display membership never expires.
@@ -503,6 +504,7 @@ impl ProjectSession {
             blender: crate::app::blender::Workflow::default(),
             lut_store_error,
             agent_project_path: std::sync::Arc::clone(&agent_project_path),
+            decision_view: None,
             sidecar: {
                 let mut sidecar = loaded.session;
                 sidecar.sidecar_suspended |= !writable;
@@ -588,6 +590,7 @@ impl ProjectSession {
                 .sidecar
                 .decisions
                 .load(owner, &session.source_admission);
+            session.refresh_decisions();
         }
         Ok(session)
     }
@@ -869,6 +872,7 @@ impl ProjectSession {
         reason: &str,
         retirement: &mut crate::retirement::RetirementGroup,
     ) {
+        self.revoke_decisions();
         for thread in &mut self.threads {
             if let Some(local) = &mut thread.session {
                 local.interrupt();
@@ -1050,6 +1054,7 @@ impl ProjectSession {
         {
             return ClosePreparation::WaitingForContinuation;
         }
+        self.revoke_decisions();
         self.studio.feedback.cancel_recovery_retry();
         self.stop_blender();
         if let Some(queue) = &self.exports {
