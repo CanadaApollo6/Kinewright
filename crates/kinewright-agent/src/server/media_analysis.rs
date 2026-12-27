@@ -19,7 +19,7 @@ use super::{
     render_transcript_page, success_structured, success_text, track_kind_name,
     validate_beat_montage_plan_cadence, validated_timeline_range,
 };
-use std::fmt::Write as _;
+use std::{fmt::Write as _, ops::Range};
 
 impl KinewrightMcp {
     #[allow(clippy::too_many_lines)]
@@ -986,7 +986,7 @@ impl KinewrightMcp {
                 Ok(analysis) => analysis,
                 Err(result) => return Ok(result),
             };
-            let ranges = dialogue_keep_ranges(
+            let selection = dialogue_selection(
                 &asset,
                 &transcript,
                 &silences,
@@ -995,12 +995,12 @@ impl KinewrightMcp {
                 pacing,
                 source_range,
             );
-            if ranges.is_empty() {
+            if selection.kept_source_ranges.is_empty() {
                 return Ok(error_text(format!(
                     "asset {asset_id} has no source frames left after dialogue cleanup"
                 )));
             }
-            for source in &ranges {
+            for source in &selection.kept_source_ranges {
                 operations.push(Operation::AddClip {
                     track: target_track,
                     asset: *asset_id,
@@ -1013,7 +1013,6 @@ impl KinewrightMcp {
                     McpError::internal_error("dialogue assembly overflowed", None)
                 })?;
             }
-            let selection = dialogue_selection(&ranges, &transcript, &silences, pacing, minimum);
             selections.push(selection);
         }
 
@@ -1855,23 +1854,11 @@ pub(super) fn dialogue_pacing_settings(
     })
 }
 
-pub(super) fn dialogue_selection(
-    ranges: &[std::ops::Range<TimeCode>],
-    transcript: &AssetTranscript,
-    silences: &AssetSilences,
-    pacing: DialoguePacingSettings,
-    minimum_silence_source_frames: TimeCode,
-) -> serde_json::Value {
-    serde_json::json!({
-        "asset_id": transcript.asset,
-        "kept_source_ranges": ranges,
-        "filler_bridges": dialogue_filler_bridges(
-            transcript,
-            silences,
-            pacing.maximum_filler_bridge_pause,
-            minimum_silence_source_frames,
-        ),
-    })
+#[derive(serde::Serialize)]
+pub(super) struct DialogueSelection {
+    asset_id: AssetId,
+    pub(super) kept_source_ranges: Vec<Range<TimeCode>>,
+    pub(super) filler_bridges: Vec<DialogueFillerBridge>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -1894,6 +1881,7 @@ pub(super) fn dialogue_filler_bridges(
     silences: &AssetSilences,
     maximum_pause: Option<TimeCode>,
     minimum_silence_source_frames: TimeCode,
+    source_range: &Range<TimeCode>,
 ) -> Vec<DialogueFillerBridge> {
     let Some(maximum_pause) = maximum_pause else {
         return Vec::new();
@@ -1919,9 +1907,9 @@ pub(super) fn dialogue_filler_bridges(
         let previous = &transcript.words[previous_non_filler];
         let first = &transcript.words[first_filler];
         let last = &transcript.words[next_non_filler - 1];
-        if previous.source_end > first.source_start
-            || first.source_start > last.source_end
-            || last.source_end > next.source_start
+        if previous.source_end <= source_range.start
+            || next.source_start >= source_range.end
+            || !ordered_bridge(&transcript.words[previous_non_filler..=next_non_filler])
         {
             continue;
         }
@@ -1995,26 +1983,72 @@ pub(super) fn dialogue_filler_bridges(
     bridges
 }
 
-pub(super) fn dialogue_keep_ranges(
+fn ordered_bridge(words: &[kinewright_core::TranscriptWord]) -> bool {
+    words
+        .iter()
+        .all(|word| word.source_start >= TimeCode::ZERO && word.source_start < word.source_end)
+        && words
+            .windows(2)
+            .all(|pair| pair[0].source_end <= pair[1].source_start)
+}
+
+pub(super) fn dialogue_selection(
     asset: &MediaAsset,
     transcript: &AssetTranscript,
     silences: &AssetSilences,
     minimum_silence_source_frames: TimeCode,
     remove_fillers: bool,
     pacing: DialoguePacingSettings,
-    source_range: std::ops::Range<TimeCode>,
-) -> Vec<std::ops::Range<TimeCode>> {
-    let bridges = if remove_fillers {
-        dialogue_filler_bridges(
-            transcript,
-            silences,
-            pacing.maximum_filler_bridge_pause,
-            minimum_silence_source_frames,
-        )
-    } else {
-        Vec::new()
-    };
-    let mut cuts = silences
+    source_range: Range<TimeCode>,
+) -> DialogueSelection {
+    let mut speech = Vec::new();
+    let mut fillers = Vec::new();
+    for word in &transcript.words {
+        let range =
+            word.source_start.max(source_range.start)..word.source_end.min(source_range.end);
+        if range.is_empty() {
+            continue;
+        }
+        if remove_fillers && is_filler_word(&word.text) {
+            fillers.push(range);
+        } else {
+            speech.push(range);
+        }
+    }
+    let mut protected = merge_ranges(speech, TimeCode::ZERO);
+    let fillers = merge_ranges(fillers, TimeCode::ZERO);
+    let mut filler_bridges = dialogue_filler_bridges(
+        transcript,
+        silences,
+        pacing
+            .maximum_filler_bridge_pause
+            .filter(|_| remove_fillers),
+        minimum_silence_source_frames,
+        &source_range,
+    );
+    filler_bridges.sort_by_key(|bridge| bridge.source_start);
+    let mut previous_end = source_range.start;
+    filler_bridges.retain(|bridge| {
+        if bridge.source_start < previous_end
+            || bridge.source_end > source_range.end
+            || !overlapping(&protected, &(bridge.cut_start..bridge.cut_end)).is_empty()
+            || !overlapping(&fillers, &(bridge.source_start..bridge.cut_start)).is_empty()
+            || !overlapping(&fillers, &(bridge.cut_end..bridge.source_end)).is_empty()
+        {
+            return false;
+        }
+        previous_end = bridge.source_end;
+        true
+    });
+    if !filler_bridges.is_empty() {
+        protected.extend(
+            filler_bridges
+                .iter()
+                .map(|bridge| bridge.source_start..bridge.source_end),
+        );
+        protected = merge_ranges(protected, TimeCode::ZERO);
+    }
+    let silence_cuts = silences
         .spans
         .iter()
         .filter(|span| {
@@ -2027,7 +2061,7 @@ pub(super) fn dialogue_keep_ranges(
                 Some(&transcript.words),
             )
         })
-        .flat_map(|span| subtract_dialogue_bridges(span.source_start..span.source_end, &bridges))
+        .flat_map(|span| uncovered(span.source_start..span.source_end, &protected))
         .filter_map(|span| {
             let before = pacing.retained_pause.0 / 2;
             let after = pacing.retained_pause.0.saturating_sub(before);
@@ -2035,95 +2069,74 @@ pub(super) fn dialogue_keep_ranges(
             let end = TimeCode(span.end.0.saturating_sub(after));
             (end > start).then_some(start..end)
         })
-        .collect::<Vec<_>>();
-    if remove_fillers {
-        cuts.extend(
-            transcript
-                .words
-                .iter()
-                .filter(|word| is_filler_word(&word.text))
-                .filter(|word| {
-                    !bridges.iter().any(|bridge| {
-                        word.source_start >= bridge.source_start
-                            && word.source_end <= bridge.source_end
-                    })
-                })
-                .map(|word| {
-                    TimeCode(word.source_start.0.saturating_sub(pacing.filler_padding.0))
-                        ..TimeCode(word.source_end.0.saturating_add(pacing.filler_padding.0))
-                }),
-        );
+        .collect();
+    let silence_cuts = merge_ranges(silence_cuts, TimeCode::ZERO);
+    let mut cuts = Vec::new();
+    for gap in uncovered(source_range.clone(), &protected) {
+        let mut ordinary = overlapping(&silence_cuts, &gap).to_vec();
+        ordinary.extend(overlapping(&fillers, &gap).iter().map(|filler| {
+            TimeCode(filler.start.0.saturating_sub(pacing.filler_padding.0))
+                ..TimeCode(filler.end.0.saturating_add(pacing.filler_padding.0))
+        }));
+        for cut in &mut ordinary {
+            cut.start = cut.start.max(gap.start);
+            cut.end = cut.end.min(gap.end);
+        }
+        cuts.extend(merge_ranges(ordinary, pacing.retained_pause));
     }
-    for cut in &mut cuts {
-        cut.start = cut.start.clamp(source_range.start, source_range.end);
-        cut.end = cut.end.clamp(source_range.start, source_range.end);
-    }
-    cuts.retain(|cut| cut.end > cut.start);
-    let mut merged = merge_dialogue_cuts(cuts, pacing.retained_pause);
-    merged.extend(
-        bridges
+    cuts.extend(
+        filler_bridges
             .iter()
             .map(|bridge| bridge.cut_start..bridge.cut_end),
     );
-    let exact = merge_dialogue_cuts(merged, TimeCode::ZERO);
-    let mut kept = Vec::new();
-    let mut cursor = source_range.start;
-    for cut in exact {
-        if cut.start > cursor {
-            kept.push(cursor..cut.start);
-        }
-        cursor = cursor.max(cut.end);
+    let cuts = merge_ranges(cuts, TimeCode::ZERO);
+    DialogueSelection {
+        asset_id: asset.id,
+        kept_source_ranges: uncovered(source_range, &cuts),
+        filler_bridges,
     }
-    if cursor < source_range.end {
-        kept.push(cursor..source_range.end);
-    }
-    kept
 }
 
-pub(super) fn merge_dialogue_cuts(
-    mut cuts: Vec<std::ops::Range<TimeCode>>,
-    join_gap: TimeCode,
-) -> Vec<std::ops::Range<TimeCode>> {
-    cuts.sort_by_key(|cut| (cut.start, cut.end));
-    let mut merged = Vec::<std::ops::Range<TimeCode>>::new();
-    for cut in cuts {
+fn merge_ranges(mut ranges: Vec<Range<TimeCode>>, join_gap: TimeCode) -> Vec<Range<TimeCode>> {
+    ranges.sort_by_key(|range| (range.start, range.end));
+    let mut merged = Vec::<Range<TimeCode>>::new();
+    for range in ranges {
         if let Some(previous) = merged.last_mut()
-            && cut.start.0 <= previous.end.0.saturating_add(join_gap.0)
+            && range.start.0 <= previous.end.0.saturating_add(join_gap.0)
         {
-            previous.end = previous.end.max(cut.end);
+            previous.end = previous.end.max(range.end);
         } else {
-            merged.push(cut);
+            merged.push(range);
         }
     }
     merged
 }
 
-pub(super) fn subtract_dialogue_bridges(
-    range: std::ops::Range<TimeCode>,
-    bridges: &[DialogueFillerBridge],
-) -> Vec<std::ops::Range<TimeCode>> {
-    let mut remaining = vec![range];
-    for bridge in bridges {
-        let excluded = bridge.source_start..bridge.source_end;
-        let mut next = Vec::new();
-        for candidate in remaining {
-            if excluded.end <= candidate.start || excluded.start >= candidate.end {
-                next.push(candidate);
-                continue;
-            }
-            if candidate.start < excluded.start {
-                next.push(candidate.start..excluded.start.min(candidate.end));
-            }
-            if candidate.end > excluded.end {
-                next.push(excluded.end.max(candidate.start)..candidate.end);
-            }
-        }
-        remaining = next;
+fn overlapping<'a>(
+    merged: &'a [Range<TimeCode>],
+    range: &Range<TimeCode>,
+) -> &'a [Range<TimeCode>] {
+    if range.is_empty() {
+        return &[];
     }
-    remaining
-        .into_iter()
-        .filter(|range| range.end > range.start)
-        .collect()
+    let start = merged.partition_point(|span| span.end <= range.start);
+    let end = merged.partition_point(|span| span.start < range.end);
+    &merged[start..end]
+}
+
+fn uncovered(range: Range<TimeCode>, merged: &[Range<TimeCode>]) -> Vec<Range<TimeCode>> {
+    let mut kept = Vec::new();
+    let mut cursor = range.start;
+    for cut in overlapping(merged, &range) {
+        if cut.start > cursor {
+            kept.push(cursor..cut.start);
+        }
+        cursor = cut.end;
+    }
+    if cursor < range.end {
+        kept.push(cursor..range.end);
+    }
+    kept
 }
 
 /// AU2 §6.2: the one spelling of a spectrum mix point in the agent's text,

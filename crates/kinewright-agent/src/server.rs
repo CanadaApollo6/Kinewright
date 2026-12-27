@@ -44,7 +44,7 @@ pub(crate) use self::media_analysis::render_mix_spectrum_point;
 use self::media_analysis::{DEFAULT_MINIMUM_SILENCE_FRAMES, DEFAULT_SCENE_CONFIDENCE_BASIS_POINTS};
 #[cfg(test)]
 use self::media_analysis::{
-    DialoguePacingSettings, dialogue_filler_bridges, dialogue_keep_ranges, transcript_word_matches,
+    DialoguePacingSettings, dialogue_filler_bridges, dialogue_selection, transcript_word_matches,
 };
 pub use self::project_decisions::ProjectDecisionReader;
 use self::schemas::{
@@ -19862,7 +19862,7 @@ mod tests {
         };
 
         assert_eq!(
-            dialogue_keep_ranges(
+            dialogue_selection(
                 &asset,
                 &transcript,
                 &silences,
@@ -19874,7 +19874,8 @@ mod tests {
                     maximum_filler_bridge_pause: None,
                 },
                 TimeCode::ZERO..asset.duration,
-            ),
+            )
+            .kept_source_ranges,
             vec![
                 TimeCode(0)..TimeCode(20),
                 TimeCode(70)..TimeCode(75),
@@ -19925,7 +19926,7 @@ mod tests {
         };
 
         assert_eq!(
-            dialogue_keep_ranges(
+            dialogue_selection(
                 &asset,
                 &transcript,
                 &silences,
@@ -19937,7 +19938,8 @@ mod tests {
                     maximum_filler_bridge_pause: None,
                 },
                 TimeCode::ZERO..asset.duration,
-            ),
+            )
+            .kept_source_ranges,
             vec![TimeCode(0)..TimeCode(23), TimeCode(85)..TimeCode(120),]
         );
     }
@@ -19984,7 +19986,7 @@ mod tests {
         };
 
         assert_eq!(
-            dialogue_keep_ranges(
+            dialogue_selection(
                 &asset,
                 &transcript,
                 &silences,
@@ -19996,7 +19998,8 @@ mod tests {
                     maximum_filler_bridge_pause: None,
                 },
                 TimeCode(10)..TimeCode(100),
-            ),
+            )
+            .kept_source_ranges,
             vec![
                 TimeCode(10)..TimeCode(20),
                 TimeCode(70)..TimeCode(75),
@@ -20083,7 +20086,7 @@ mod tests {
             source_end: TimeCode(27),
             speaker: None,
         });
-        let kept = dialogue_keep_ranges(
+        let selection = dialogue_selection(
             &asset,
             &transcript,
             &silences,
@@ -20096,8 +20099,9 @@ mod tests {
             },
             TimeCode(9)..TimeCode(55),
         );
+        assert!(selection.filler_bridges.is_empty());
         assert_eq!(
-            kept,
+            selection.kept_source_ranges,
             [TimeCode(9)..TimeCode(27), TimeCode(50)..TimeCode(55)]
         );
     }
@@ -20105,7 +20109,7 @@ mod tests {
     #[test]
     fn dialogue_cleanup_requires_both_neighbours_in_the_take_for_a_bridge() {
         let (asset, transcript, silences) = dialogue_with_fillers();
-        let kept = dialogue_keep_ranges(
+        let selection = dialogue_selection(
             &asset,
             &transcript,
             &silences,
@@ -20118,8 +20122,9 @@ mod tests {
             },
             TimeCode(15)..TimeCode(60),
         );
+        assert!(selection.filler_bridges.is_empty());
         assert_eq!(
-            kept,
+            selection.kept_source_ranges,
             [TimeCode(15)..TimeCode(25), TimeCode(35)..TimeCode(60)]
         );
     }
@@ -20127,21 +20132,31 @@ mod tests {
     #[test]
     fn dialogue_filler_bridge_caps_long_pauses_and_preserves_shorter_ones() {
         let (asset, transcript, silences) = dialogue_with_fillers();
-        let bridges =
-            dialogue_filler_bridges(&transcript, &silences, Some(TimeCode(12)), TimeCode(20));
+        let bridges = dialogue_filler_bridges(
+            &transcript,
+            &silences,
+            Some(TimeCode(12)),
+            TimeCode(20),
+            &(TimeCode::ZERO..silences.source_frames),
+        );
         assert_eq!(bridges.len(), 1);
         assert_eq!(bridges[0].cut_start, TimeCode(21));
         assert_eq!(bridges[0].cut_end, TimeCode(44));
         assert_eq!(bridges[0].retained_pause_source_frames, TimeCode(12));
         assert_eq!(bridges[0].measurement, "acoustic_silence");
-        let preserved =
-            dialogue_filler_bridges(&transcript, &silences, Some(TimeCode(30)), TimeCode(20));
+        let preserved = dialogue_filler_bridges(
+            &transcript,
+            &silences,
+            Some(TimeCode(30)),
+            TimeCode(20),
+            &(TimeCode::ZERO..silences.source_frames),
+        );
         assert_eq!(preserved[0].available_pause_source_frames, TimeCode(25));
         assert_eq!(preserved[0].retained_pause_source_frames, TimeCode(25));
         assert_eq!(preserved[0].cut_start, TimeCode(25));
         assert_eq!(preserved[0].cut_end, TimeCode(35));
         assert_eq!(
-            dialogue_keep_ranges(
+            dialogue_selection(
                 &asset,
                 &transcript,
                 &silences,
@@ -20153,7 +20168,8 @@ mod tests {
                     maximum_filler_bridge_pause: Some(TimeCode(12)),
                 },
                 TimeCode::ZERO..asset.duration,
-            ),
+            )
+            .kept_source_ranges,
             vec![TimeCode(0)..TimeCode(19), TimeCode(46)..TimeCode(120)]
         );
     }
@@ -20211,8 +20227,13 @@ mod tests {
             ],
         };
 
-        let bridges =
-            dialogue_filler_bridges(&transcript, &silences, Some(TimeCode(12)), TimeCode(20));
+        let bridges = dialogue_filler_bridges(
+            &transcript,
+            &silences,
+            Some(TimeCode(12)),
+            TimeCode(20),
+            &(TimeCode::ZERO..silences.source_frames),
+        );
 
         assert_eq!(bridges.len(), 1);
         assert_eq!(bridges[0].source_start, TimeCode(108));
@@ -20276,8 +20297,13 @@ mod tests {
             ],
         };
 
-        let bridges =
-            dialogue_filler_bridges(&transcript, &silences, Some(TimeCode(31)), TimeCode(20));
+        let bridges = dialogue_filler_bridges(
+            &transcript,
+            &silences,
+            Some(TimeCode(31)),
+            TimeCode(20),
+            &(TimeCode::ZERO..silences.source_frames),
+        );
 
         assert_eq!(bridges.len(), 1);
         assert_eq!(
