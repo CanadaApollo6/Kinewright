@@ -327,15 +327,20 @@ impl HandleDrag {
                 else {
                     return Vec::new();
                 };
+                let Some(descriptor) = kinewright_core::effect_descriptor(&effect.name) else {
+                    return Vec::new();
+                };
                 let writes = self.moved(effect, placement.undone(step), placement.image);
                 // Keep sending a changed axis if the pointer returns to its start.
                 // An untouched axis must not acquire a new key in a held segment.
                 return writes
                     .into_iter()
                     .zip(&mut self.moved_axes)
-                    .filter_map(|(write, moved)| {
-                        *moved |= effect.integer_parameter_at(write.1, self.at) != Some(write.2);
-                        (*moved).then_some(write)
+                    .filter_map(|((id, name, target), moved)| {
+                        let limits = descriptor.parameter(name)?;
+                        let value = target.clamp(limits.min, limits.max);
+                        *moved |= effect.integer_parameter_at(name, self.at) != Some(value);
+                        (*moved).then_some((id, name, value))
                     })
                     .collect();
             }
