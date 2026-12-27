@@ -615,7 +615,7 @@ fn invalid_animation_counts_targets_and_times_fail_at_import() {
 #[test]
 fn motion_preserves_bind_center_and_decodes_normalized_integer_quaternions() {
     let mut file = moving();
-    file.root["nodes"][0]["translation"] = json!([2,0,0]);
+    file.root["nodes"][0]["translation"] = json!([2, 0, 0]);
     let view = file.view(&[0, 0, 0, 127, 0, 0, 127, 0]);
     file.root["accessors"][3] = json!({
         "bufferView":view, "type":"VEC4", "count":2, "componentType":5120, "normalized":true
@@ -643,4 +643,74 @@ fn rejects_oversized_sparse_animation_before_expanding_it() {
         "sparse":{"count":1,"indices":{"componentType":5121,"bufferView":view},"values":{"bufferView":2}}
     });
     file.refused("500,000");
+}
+
+#[test]
+fn fit_preserves_a_small_mesh_far_from_the_world_origin() {
+    let mut file = Fixture::triangle();
+    file.root["nodes"] = json!([
+        {"translation":[1000000,1000000,0],"rotation":[0,0,0.70710678,0.70710678],"children":[1]},
+        {"mesh":0,"scale":[-0.01,0.02,0.01]}
+    ]);
+    let scene = file.load().unwrap();
+    let transform = scene.pose(0.).unwrap()[0].transform;
+    let radius = 5_f32.sqrt();
+    for (x, y) in [(-1., -1.), (-1., 1.), (1., -1.)] {
+        close(
+            transform.transform_point3(Vec3::new(x, y, 0.)),
+            Vec3::new(-2. * y, -x, 0.) / radius,
+        );
+    }
+}
+
+#[test]
+fn fit_excludes_collapsed_siblings_without_dropping_their_instances() {
+    let mut file = Fixture::triangle();
+    file.root["scenes"][0]["nodes"] = json!([0, 1, 2]);
+    file.root["nodes"] = json!([
+        {"mesh":0},
+        {"mesh":0,"translation":[1000,0,0],"scale":[0,0,0]},
+        {"mesh":0,"translation":[0,2000,0],"scale":[0,1,1]}
+    ]);
+    let scene = file.load().unwrap();
+    assert_eq!(scene.triangles, 3);
+    let draws = scene.pose(0.).unwrap();
+    assert_eq!(draws.len(), 3);
+    close(
+        draws[0].transform.transform_point3(Vec3::new(-1., 1., 0.)),
+        Vec3::new(-1., 1., 0.).normalize(),
+    );
+}
+
+#[test]
+fn optional_texture_extension_uses_its_embedded_png_fallback() {
+    let mut file = textured();
+    let bytes=b"RIFF2\x00\x00\x00WEBPVP8L%\x00\x00\x00/\x00@\x00\x10\x0f@ i\x8b\xb7\xfd\x04\x92\xb6x\xdbO i\x8b\xb7\xfd\x04\x92\xb6x\xdb\x1f\xb9\xff?& \xa2\xff!\x00";
+    let alt = file.view(bytes);
+    file.root["images"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!({"mimeType":"image/webp","bufferView":alt}));
+    file.root["textures"][0]["source"] = json!(1);
+    file.root["textures"][0]["extensions"] = json!({"EXT_texture_webp":{"source":0}});
+    file.root["extensionsUsed"] = json!(["EXT_texture_webp"]);
+    let scene = file.load().unwrap();
+    assert_eq!(scene.ignored_extensions, ["EXT_texture_webp"]);
+    assert_eq!(scene.images.len(), 1);
+    let m = &scene.primitives[0].material;
+    for tex in [
+        m.color_map,
+        m.normal_map,
+        m.metallic_roughness_map,
+        m.emissive_map,
+        m.occlusion_map,
+    ] {
+        assert_eq!(tex.unwrap().image, 0);
+    }
+    assert_eq!(scene.images[0].as_raw(), &[1, 2, 3, 4, 5, 6, 7, 8]);
+    file.root["extensionsRequired"] = json!(["EXT_texture_webp"]);
+    file.refused("required");
+    file.root["extensionsRequired"] = json!([]);
+    file.root["textures"][0]["source"] = json!(0);
+    file.refused("png");
 }
