@@ -290,6 +290,11 @@ fn a_log_this_code_would_not_write_is_refused() {
     ] {
         assert!(History::decode(refused.as_bytes()).is_err(), "{refused}");
     }
+    let too_long = one("Show it", &"x".repeat(MAX_LINE_BYTES));
+    assert_eq!(
+        History::decode(too_long.as_bytes()).unwrap_err(),
+        "Line 1 is not a decision."
+    );
     assert!(History::decode(b"\xff\n").is_err());
     let error = History::decode(&vec![b'\n'; MAX_BODY_BYTES + 1]).unwrap_err();
     assert!(error.contains("exceed"), "{error}");
