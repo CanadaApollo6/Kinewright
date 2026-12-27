@@ -185,6 +185,7 @@ fn stage_removes_nested_private_directories_without_following_links() {
     fs::write(nested.join("file"), "frame").unwrap();
     symlink(other.dir.join("out"), nested.join("link")).unwrap();
     let permission = || fs::metadata(other.dir.join("out")).unwrap().permissions();
+    fs::set_permissions(other.dir.join("out"), fs::Permissions::from_mode(0o755)).unwrap();
     let before = permission();
     for dir in [nested.as_path(), nested.parent().unwrap()] {
         fs::set_permissions(dir, fs::Permissions::from_mode(0)).unwrap();

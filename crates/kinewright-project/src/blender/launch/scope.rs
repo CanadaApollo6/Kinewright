@@ -44,7 +44,6 @@ pub(super) struct Scope {
     unit: String,
     group: Option<PathBuf>,
     drained: Option<bool>,
-    released: bool,
 }
 
 impl Scope {
@@ -54,7 +53,6 @@ impl Scope {
             unit,
             group: None,
             drained: None,
-            released: false,
         }
     }
 
@@ -83,7 +81,6 @@ impl Scope {
                     stdin
                         .write_all(b"1\n")
                         .map_err(|_| "Blender isolation failed.")?;
-                    self.released = true;
                     return Ok(());
                 }
                 break;
@@ -130,6 +127,7 @@ impl Scope {
             }
             sleep(Duration::from_millis(10));
         }
+        self.sample(peak, oom);
         self.drained = Some(true);
         Ok(())
     }
@@ -143,9 +141,11 @@ impl Scope {
             } else {
                 self.drained = Some(true);
             }
-            self.collect_result(None);
+            if self.drained == Some(true) {
+                self.collect_result(None);
+            }
         }
-        !self.released || self.drained == Some(true)
+        self.drained == Some(true)
     }
 
     fn sample(&self, peak: &mut u64, oom: &mut bool) {
@@ -160,38 +160,42 @@ impl Scope {
     }
 
     // An empty cgroup can precede systemd recording the failure.
-    fn collect_result(&self, mut report: Option<&mut Report>) {
+    fn collect_result(&self, report: Option<&mut Report>) {
         let started = Instant::now();
-        loop {
-            let Ok(output) = user_tool("/usr/bin/systemctl")
-                .args([
-                    "--user",
-                    "--no-ask-password",
-                    "show",
-                    "--property=ActiveState,Result,MemoryPeak",
-                    &self.unit,
-                ])
-                .stdout(std::process::Stdio::piped())
-                .output()
-            else {
-                break;
-            };
-            let properties = String::from_utf8_lossy(&output.stdout);
-            if let Some(info) = report.as_mut() {
+        let terminal = final_properties(
+            || {
+                let output = user_tool("/usr/bin/systemctl")
+                    .args([
+                        "--user",
+                        "--no-ask-password",
+                        "show",
+                        "--property=ActiveState,LoadState,Result,MemoryPeak",
+                        &self.unit,
+                    ])
+                    .stdout(std::process::Stdio::piped())
+                    .output()
+                    .ok()?;
+                output
+                    .status
+                    .success()
+                    .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+            },
+            || {
+                if started.elapsed() >= Duration::from_secs(3) {
+                    return false;
+                }
+                sleep(POLL);
+                true
+            },
+        );
+        if let Some(properties) = terminal {
+            if let Some(info) = report {
                 info.include_unit(&properties);
             }
-            if !properties.lines().any(|line| {
-                matches!(
-                    line,
-                    "ActiveState=active" | "ActiveState=activating" | "ActiveState=deactivating"
-                )
-            }) || started.elapsed() >= Duration::from_secs(1)
-            {
-                break;
+            if properties.lines().any(|line| line == "ActiveState=failed") {
+                self.reset_failure();
             }
-            sleep(POLL);
         }
-        self.reset_failure();
     }
 
     fn reset_failure(&self) {
@@ -242,6 +246,24 @@ impl Scope {
         while stderr.drain(|_| {})? {}
         report.output = String::from_utf8_lossy(&stdout.prefix).into_owned();
         Ok(report)
+    }
+}
+
+fn final_properties(
+    mut query: impl FnMut() -> Option<String>,
+    mut retry: impl FnMut() -> bool,
+) -> Option<String> {
+    loop {
+        if let Some(properties) = query()
+            && properties
+                .lines()
+                .any(|line| matches!(line, "ActiveState=inactive" | "ActiveState=failed"))
+        {
+            return Some(properties);
+        }
+        if !retry() {
+            return None;
+        }
     }
 }
 
@@ -384,6 +406,26 @@ mod tests {
         let path = tmp.dir.clone();
         drop(tmp);
         assert!(empty(&path));
+    }
+
+    #[test]
+    fn a_failed_poll_or_deactivating_scope_is_not_final() {
+        let final_reply = "ActiveState=failed\nResult=timeout";
+        let mut replies = [
+            None,
+            Some(""),
+            Some("ActiveState=active"),
+            Some("ActiveState=deactivating"),
+            Some(final_reply),
+        ]
+        .into_iter();
+        let result = final_properties(|| replies.next().unwrap().map(str::to_owned), || true);
+        assert_eq!(result.as_deref(), Some(final_reply));
+        assert!(final_properties(|| Some("ActiveState=deactivating".into()), || false).is_none());
+        assert_eq!(
+            final_properties(|| Some("ActiveState=inactive".into()), || false).as_deref(),
+            Some("ActiveState=inactive")
+        );
     }
 
     #[test]
