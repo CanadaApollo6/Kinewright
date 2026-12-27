@@ -130,7 +130,7 @@ fn a_thread_open_before_save_as_can_preview_after_the_original_store_goes_offlin
     bench.app.write_project(&next).unwrap();
     fs::rename(dir.path("live.kinewright-assets"), dir.path("offline")).unwrap();
     thread.publish_model_store(&document, &next);
-    assert!(before.pixels == frame().pixels);
+    assert!(before.pixels == frame().pixels, "moved model frame changed");
 }
 
 #[test]
@@ -173,5 +173,8 @@ fn rendering_the_export_snapshot_survives_removal_from_the_live_catalog() {
     bench.app.undo();
     bench.settle();
     assert!(bench.document().model_assets.is_empty());
-    assert!(before.pixels == render().pixels);
+    assert!(
+        before.pixels == render().pixels,
+        "snapshot changed after Undo"
+    );
 }

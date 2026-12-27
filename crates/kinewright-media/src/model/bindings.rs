@@ -112,6 +112,23 @@ pub(crate) struct ModelBindings {
     locations: HashMap<String, Arc<ModelStore>>,
 }
 
+impl ModelBindings {
+    pub(crate) fn for_snapshot(
+        grant: &LegacyMediaGrant,
+        assets: &[ModelAsset],
+        store: ModelStore,
+    ) -> Self {
+        let store = Arc::new(store);
+        Self {
+            owner: Some(grant.identity()),
+            locations: assets
+                .iter()
+                .map(|asset| (asset.sha256.clone(), Arc::clone(&store)))
+                .collect(),
+        }
+    }
+}
+
 const MAX_DECODED_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_SCENES: usize = 64;
 

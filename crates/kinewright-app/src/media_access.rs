@@ -29,12 +29,13 @@ impl MediaBackend {
         document: Arc<Document>,
         legacy: Option<LegacyMediaGrant>,
         inputs: Option<Arc<PlaybackInputs>>,
+        project_path: &crate::project::ProjectPathHandle,
     ) -> MediaPorts {
         let unavailable = legacy.is_none() && inputs.is_none();
         match self {
             Self::Engine(engine) => {
                 let media = if let Some(grant) = legacy {
-                    engine.legacy_media(grant, document)
+                    engine.legacy_project_media(grant, document, Some(Arc::clone(project_path)))
                 } else if let Some(inputs) = inputs {
                     engine.certified_media_for_document(inputs, document)
                 } else {

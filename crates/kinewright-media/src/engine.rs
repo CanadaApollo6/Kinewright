@@ -461,6 +461,7 @@ pub struct SessionMedia {
     engine: Arc<FfmpegMediaEngine>,
     document: RwLock<Arc<Document>>,
     authority: MediaAuthority,
+    model_project: Option<Arc<RwLock<Option<PathBuf>>>>,
 }
 
 enum MediaAuthority {
@@ -819,9 +820,19 @@ impl SessionMedia {
         })?;
         let mut library = bind_document_luts(document, &published.by_sha256)?;
         if !document.model_assets.is_empty() {
-            Arc::make_mut(&mut library).models = published
-                .models
-                .bind(Some(&self.legacy_grant()?), &document.model_assets);
+            let grant = self.legacy_grant()?;
+            Arc::make_mut(&mut library).models = if let Some(project) = &self.model_project {
+                drop(published);
+                let path = project
+                    .read()
+                    .map_err(|_| MediaError::MediaAdmissionRequired)?
+                    .clone()
+                    .ok_or(MediaError::MediaAdmissionRequired)?;
+                let store = crate::ModelStore::for_project(&path)?;
+                crate::model::ModelBindings::for_snapshot(&grant, &document.model_assets, store)
+            } else {
+                published.models.bind(Some(&grant), &document.model_assets)
+            };
         }
         Ok(library)
     }
@@ -971,6 +982,7 @@ impl FfmpegMediaEngine {
             engine: Arc::clone(self),
             document: RwLock::new(Arc::new(Document::default())),
             authority: MediaAuthority::Controls,
+            model_project: None,
         })
     }
     /// Retire cached analysis and visual delivery for an inactive project.
@@ -988,10 +1000,23 @@ impl FfmpegMediaEngine {
         grant: kinewright_core::LegacyMediaGrant,
         document: Arc<Document>,
     ) -> Arc<SessionMedia> {
+        self.legacy_project_media(grant, document, None)
+    }
+
+    /// Branches and the shared export queue keep their original media grant.
+    /// The editor supplies the current approved project path across Save As.
+    #[must_use]
+    pub fn legacy_project_media(
+        self: &Arc<Self>,
+        grant: kinewright_core::LegacyMediaGrant,
+        document: Arc<Document>,
+        model_project: Option<Arc<RwLock<Option<PathBuf>>>>,
+    ) -> Arc<SessionMedia> {
         Arc::new(SessionMedia {
             engine: Arc::clone(self),
             document: RwLock::new(document),
             authority: MediaAuthority::Legacy(grant),
+            model_project,
         })
     }
     #[must_use]
@@ -1012,6 +1037,7 @@ impl FfmpegMediaEngine {
             engine: Arc::clone(self),
             document: RwLock::new(document),
             authority: MediaAuthority::Certified(inputs),
+            model_project: None,
         })
     }
     #[must_use]
@@ -1020,6 +1046,7 @@ impl FfmpegMediaEngine {
             engine: Arc::clone(self),
             document: RwLock::new(document),
             authority: MediaAuthority::Unavailable,
+            model_project: None,
         })
     }
     /// A standalone legacy fixture; production callers obtain grants from retained source admission.
@@ -1039,6 +1066,7 @@ impl FfmpegMediaEngine {
         SessionMedia {
             engine: Arc::new(self),
             document: RwLock::new(Arc::new(Document::default())),
+            model_project: None,
             authority: MediaAuthority::Legacy(
                 kinewright_core::MediaSourceOrigin::new_project()
                     .legacy_media()
@@ -2146,7 +2174,8 @@ impl Analysis for SessionMedia {
     }
 
     fn publish_model_store(&self, document: &Document, project_path: &std::path::Path) {
-        if let Ok(grant) = self.legacy_grant()
+        if self.model_project.is_none()
+            && let Ok(grant) = self.legacy_grant()
             && let Ok(_access) = self.locator_access()
             && let Ok(store) = crate::ModelStore::for_project(project_path)
             && let Ok(mut published) = self.engine.lut_lattices.write()

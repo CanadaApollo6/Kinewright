@@ -602,6 +602,7 @@ impl ProjectSession {
             Arc::clone(&self.document),
             self.legacy_media(),
             self.studio.manual_inputs.clone(),
+            &self.agent_project_path,
         )
     }
 
