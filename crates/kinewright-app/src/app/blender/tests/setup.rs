@@ -288,7 +288,7 @@ fn chat_setup_never_probes_a_replacement_executable_before_the_person_chooses_it
     let mut bench = saved(&dir);
     let selected = synthetic_installation(&mut bench, &dir);
     selected.approve().unwrap();
-    std::fs::set_permissions(&selected.path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(&selected.path, b"replacement executable identity").unwrap();
     let session = bench.app.focused();
     for reason in [Setup::Scripts, Setup::Installation] {
         let request = Request {
@@ -304,5 +304,36 @@ fn chat_setup_never_probes_a_replacement_executable_before_the_person_chooses_it
             panic!("The person must choose the replacement");
         };
         assert_eq!(message, "Choose Blender 5.2 LTS or 5.3.");
+    }
+}
+
+#[test]
+fn a_declined_script_cannot_hide_a_pending_installation_choice() {
+    use super::super::Setup;
+    if !isolated_settings() {
+        return;
+    }
+    let dir = TempDirectory::new("blender-setup-both");
+    let bench = saved(&dir);
+    blender::set_scripts_allowed(&dir.path("test.kinewright"), false).unwrap();
+    for script_first in [true, false] {
+        let inspect_file = || {
+            refused_inspection(
+                &bench.app,
+                &serde_json::json!({"path": "/synthetic/first.blend", "expected_revision": 0}),
+                "blender_not_approved",
+            );
+        };
+        if script_first {
+            refused_script(&bench.app);
+            inspect_file();
+        } else {
+            inspect_file();
+            refused_script(&bench.app);
+        }
+        let session = bench.app.focused();
+        let request = session.take_blender_setup().unwrap();
+        assert!(matches!(request.action, Action::Setup(Setup::Installation)));
+        assert!(session.take_blender_setup().is_none());
     }
 }

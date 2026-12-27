@@ -202,7 +202,10 @@ pub(super) enum Refusal {
 
 /// The parts of the project service that leave this process.
 pub(super) trait Service: Send + Sync {
-    fn scripts_allowed(&self, project: &Path) -> bool;
+    fn script_decision(&self, project: &Path) -> Option<bool>;
+    fn scripts_allowed(&self, project: &Path) -> bool {
+        self.script_decision(project) == Some(true)
+    }
     /// Whether a person approved the installed Blender.
     fn approved(&self, cancelled: Cancelled) -> Result<(), Refusal>;
     /// Run `work` while holding the only Blender job.
@@ -268,8 +271,8 @@ impl Local {
 }
 
 impl Service for Local {
-    fn scripts_allowed(&self, project: &Path) -> bool {
-        blender::scripts_allowed(project)
+    fn script_decision(&self, project: &Path) -> Option<bool> {
+        blender::script_decision(project)
     }
     fn approved(&self, cancelled: Cancelled) -> Result<(), Refusal> {
         Self::installation(cancelled).map(drop)
@@ -582,13 +585,20 @@ impl KinewrightMcp {
             Source::Script(script) if script.trim().is_empty() => {
                 refuse("invalid_source", "The script is empty.")
             }
-            Source::Script(_) if self.blender.scripts_allowed(&held.project) => Ok(()),
             Source::Script(_) => {
+                let decision = self.blender.script_decision(&held.project);
+                if decision == Some(true) {
+                    return Ok(());
+                }
                 if let Some(stopped) = held.stopped() {
                     return Err(stopped);
                 }
-                self.confirmations
-                    .request_blender_setup(&held.project, true);
+                // A recorded refusal needs no new prompt and must not displace
+                // an installation choice already waiting in the editor.
+                if decision.is_none() {
+                    self.confirmations
+                        .request_blender_setup(&held.project, true);
+                }
                 refuse(
                     "scripts_not_allowed",
                     "A person has to allow scripts in this project's Blender settings first.",

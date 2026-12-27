@@ -175,8 +175,8 @@ mod blender_tools {
     }
 
     impl Service for Fake {
-        fn scripts_allowed(&self, project: &Path) -> bool {
-            project == Path::new(PROJECT) && self.scripts.load(Ordering::SeqCst)
+        fn script_decision(&self, project: &Path) -> Option<bool> {
+            (project == Path::new(PROJECT) && self.scripts.load(Ordering::SeqCst)).then_some(true)
         }
         fn approved(&self, _: Cancelled) -> Result<(), Refusal> {
             if self.approved.load(Ordering::SeqCst) {
