@@ -235,6 +235,14 @@ fn footage(id: u64, kind: MediaKind) -> MediaAsset {
     }
 }
 
+fn audio_track(id: u64) -> Operation {
+    let Operation::AddTrack { mut track } = track(id) else {
+        unreachable!();
+    };
+    track.kind = TrackKind::Audio;
+    Operation::AddTrack { track }
+}
+
 fn playing_screen() -> Document {
     let mut doc = project();
     doc.fps = Rational::new(30, 1).unwrap();
@@ -244,10 +252,6 @@ fn playing_screen() -> Document {
         footage(2, MediaKind::AudioVideo),
         footage(3, MediaKind::Audio),
     ];
-    let mut audio = track(3);
-    if let Operation::AddTrack { track } = &mut audio {
-        track.kind = TrackKind::Audio;
-    }
     let insert = |track, asset, at, end| {
         Operation::AddClip {
             track: TrackId(track),
@@ -261,7 +265,7 @@ fn playing_screen() -> Document {
         &mut doc,
         &[
             track(2).inside(SHOT),
-            audio.inside(SHOT),
+            audio_track(3).inside(SHOT),
             insert(2, 1, 5, 1),
             insert(2, 2, 6, 1),
             insert(3, 3, 0, 8),
@@ -357,6 +361,48 @@ fn shared_shot_keeps_ordinary_sound_layout_and_nested_clipboard_dependencies() {
     let ordinary = document_for_delivery_variant(&doc, vertical).unwrap();
     assert_eq!(shared.composites, ordinary.composites);
     assert_eq!(shared.composites[0].resolution, shared.resolution);
+}
+
+#[test]
+fn an_audio_placement_does_not_crop_the_model_screen() {
+    let mut doc = playing_screen();
+    apply_batch(&mut doc, &[audio_track(4), show(SHOT, 4)]).unwrap();
+    for aspect in [DeliveryAspect::Vertical, DeliveryAspect::Square] {
+        let result =
+            document_for_delivery_variant(&doc, DeliveryVariant::centered(aspect)).unwrap();
+        assert_eq!(result.composite(SHOT).unwrap().resolution, doc.resolution);
+        assert_eq!(result.composites, doc.composites);
+        assert_eq!(result.tracks[1], doc.tracks[1]);
+        assert!(result.clip_has_sound(&result.tracks[1].clips[0], TrackKind::Audio, true));
+    }
+}
+
+#[test]
+fn an_audio_placement_inside_a_screen_does_not_constrain_the_flat_picture() {
+    let mut doc = playing_screen();
+    let outer = CompositeId(4);
+    apply_batch(
+        &mut doc,
+        &[
+            add_shot(outer),
+            audio_track(4).inside(outer),
+            show(SHOT, 4).inside(outer),
+            set(CLIP, outer),
+            track(5),
+            show(SHOT, 5),
+        ],
+    )
+    .unwrap();
+    for aspect in [DeliveryAspect::Vertical, DeliveryAspect::Square] {
+        let result =
+            document_for_delivery_variant(&doc, DeliveryVariant::centered(aspect)).unwrap();
+        assert_eq!(
+            result.composite(SHOT).unwrap().resolution,
+            result.resolution
+        );
+        assert_eq!(result.composite(outer), doc.composite(outer));
+        assert!(result.tracks[1].clips[0].effects.is_empty());
+    }
 }
 
 #[test]
@@ -458,10 +504,10 @@ fn reversed(doc: &mut Document) {
 
 #[test]
 fn fractional_screen_clock_survives_a_split_and_a_reversed_parent() {
-    for fps in [30, 18] {
+    for (fps, denominator) in [(30, 1), (18, 1), (30_000, 1001)] {
         let mut doc = playing_screen();
         doc.fps = Rational::new(24, 1).unwrap();
-        let rate = Rational::new(fps, 1).unwrap();
+        let rate = Rational::new(fps, denominator).unwrap();
         doc.composites[0].fps = rate;
         for asset in &mut doc.media_pool {
             asset.fps = rate;
@@ -490,7 +536,7 @@ fn fractional_screen_clock_survives_a_split_and_a_reversed_parent() {
                         .step_by(2)
                         .filter_map(|at| {
                             let trimmed = 2 + if reverse { 7 - at } else { at };
-                            match trimmed * i64::from(fps) / 24 {
+                            match trimmed * i64::from(fps) / (24 * i64::from(denominator)) {
                                 5 => Some(AssetId(1)),
                                 6 => Some(AssetId(2)),
                                 _ => None,
@@ -502,7 +548,7 @@ fn fractional_screen_clock_survives_a_split_and_a_reversed_parent() {
                         .unwrap();
                     assert_eq!(
                         assets, expected,
-                        "{fps} fps, reverse={reverse}, {start}..{end}"
+                        "{fps}/{denominator} fps, reverse={reverse}, {start}..{end}"
                     );
                 }
             }
