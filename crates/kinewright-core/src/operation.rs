@@ -604,8 +604,8 @@ pub enum Operation {
         remove: Vec<ClipId>,
     },
     /// Set the picture size and frame rate of the whole project, also when it
-    /// is applied inside a shot. Shots that had the project's old size or rate
-    /// take the new one.
+    /// is applied inside a shot. Matching shots follow the new format, except
+    /// that shots used only on model screens keep their picture size.
     SetProjectFormat {
         /// Width and height, each even and from 16 to 8192.
         resolution: (u32, u32),

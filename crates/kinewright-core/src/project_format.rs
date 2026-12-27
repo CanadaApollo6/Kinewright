@@ -8,7 +8,9 @@ mod size;
 pub use size::{FormatCheck, PlacedLayer, SizeChange, layer_places, size_change};
 pub(crate) use size::{clips_that_grow, largest_crop};
 
-use crate::{Document, MAIN_TIMELINE, OpError, Rational};
+use std::collections::BTreeSet;
+
+use crate::{CompositeId, Document, MAIN_TIMELINE, OpError, Rational};
 
 /// The shortest and longest side a project can be given. Longer sides are more
 /// than a graphics device must be able to draw.
@@ -94,6 +96,66 @@ pub fn check_format(
     Ok(())
 }
 
+/// One size decision for the preview, parent placement, crops and undo reservation.
+pub(crate) struct Resize {
+    from: (u32, u32),
+    to: (u32, u32),
+    screens: BTreeSet<CompositeId>,
+}
+
+impl Resize {
+    pub(crate) fn new(document: &Document, to: (u32, u32)) -> Self {
+        let from = document
+            .timelines()
+            .find(|t| t.id == MAIN_TIMELINE)
+            .map_or(document.resolution, |t| t.resolution);
+        Self {
+            from,
+            to,
+            screens: screen_only_shots(document),
+        }
+    }
+
+    fn size(&self, id: CompositeId, current: (u32, u32)) -> (u32, u32) {
+        if current == self.from && !self.screens.contains(&id) {
+            self.to
+        } else {
+            current
+        }
+    }
+}
+
+/// The main timeline and unused shots follow the project as usual. Walk
+/// ordinary video placements from those roots. Any picture left over can
+/// only be reached through a model screen, whose shape the model fixes.
+fn screen_only_shots(document: &Document) -> BTreeSet<CompositeId> {
+    if document.model_assets.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut shown: BTreeSet<_> = document
+        .timelines()
+        .flat_map(|timeline| timeline.video_clips())
+        .filter_map(|clip| clip.content.pictured_shot())
+        .collect();
+    // Each pass reaches at least one more level, regardless of storage order.
+    loop {
+        let before = shown.len();
+        for timeline in document.timelines() {
+            if !shown.contains(&timeline.id) {
+                for id in timeline
+                    .video_clips()
+                    .filter_map(|clip| clip.content.composite())
+                {
+                    shown.remove(&id);
+                }
+            }
+        }
+        if shown.len() == before {
+            return shown;
+        }
+    }
+}
+
 /// Give the project a size and a rate, whichever timeline `document` is at.
 pub(crate) fn set(
     document: &mut Document,
@@ -105,13 +167,12 @@ pub(crate) fn set(
     check_format(document, resolution, fps)?;
     let old = (document.resolution, document.fps);
     if resolution != old.0 {
+        let resize = Resize::new(document, resolution);
         if keep_shapes {
-            size::keep_shapes(document, resolution);
+            size::keep_shapes(document, &resize);
         }
         for shot in &mut document.composites {
-            if shot.resolution == old.0 {
-                shot.resolution = resolution;
-            }
+            shot.resolution = resize.size(shot.id, shot.resolution);
         }
         document.resolution = resolution;
     }

@@ -484,11 +484,21 @@ fn project_resize_distinguishes_nested_screen_content_from_shared_and_unused_sho
     assert_eq!(change.other_shots, [outer]);
     let inside = doc.composite(outer).unwrap().tracks[0].clips[0].id;
     assert!(change.stretched.contains(&(outer, inside)));
-    portrait(&doc, true).apply(&mut doc).unwrap();
-    assert_eq!(doc.composite(SHOT).unwrap().resolution, PORTRAIT);
-    let screen = doc.composite(outer).unwrap();
+    let mut history =
+        History::new(doc.clone(), RetentionPolicy::Fold, RoleBounds::ORDINARY).unwrap();
+    history
+        .execute(Command::Do(portrait(&doc, true).inside(outer)))
+        .unwrap();
+    let after = history.document().clone();
+    assert_eq!(after.composite(SHOT).unwrap().resolution, PORTRAIT);
+    let screen = after.composite(outer).unwrap();
     assert_eq!(screen.resolution, (1920, 1080));
     assert_eq!(screen.tracks[0].clips[0].effects[0].name, "reframe");
+    history.drop_cache();
+    history.execute(Command::Undo).unwrap();
+    assert_eq!(history.document().as_ref(), &doc);
+    history.execute(Command::Redo).unwrap();
+    assert_eq!(history.document(), &after);
 }
 
 #[test]
