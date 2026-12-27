@@ -1,0 +1,740 @@
+use std::sync::Arc;
+
+use glam::{DVec2, DVec3, Mat4, Vec3};
+use image::{Rgba, RgbaImage};
+use kinewright_core::{ModelLook, WorkingReference, WorkingSpace};
+
+use crate::{
+    compositor::{Compositor, CompositorInput, CompositorLayer, LayerMode, OUTPUT_FORMAT},
+    gpu_test_support::fixture_gpu_or_skip,
+    model::{Draw, Material, ModelFrame, Primitive, Texture, Vertex, Wrap},
+    timeline::TransitionRenderParams,
+};
+
+struct Input {
+    size: (u32, u32),
+    frame: ModelFrame,
+}
+
+impl CompositorInput for Input {
+    const FORMAT: wgpu::TextureFormat = OUTPUT_FORMAT;
+    const BYTES_PER_PIXEL: u32 = 8;
+    const LINEAR: bool = true;
+
+    fn width(&self) -> u32 {
+        self.size.0
+    }
+    fn height(&self) -> u32 {
+        self.size.1
+    }
+
+    fn upload_bytes(&self) -> Vec<u8> {
+        panic!("model layers have no CPU image")
+    }
+
+    fn model(&self) -> Option<&ModelFrame> {
+        Some(&self.frame)
+    }
+}
+
+impl Input {
+    fn new(primitives: Vec<Primitive>, images: Vec<RgbaImage>) -> Self {
+        let mut scene = crate::model::decode(&crate::model_fixture(), &|| false).unwrap();
+        scene.images = images;
+        scene.primitives = primitives;
+        let draws = (0..scene.primitives.len())
+            .map(|primitive| Draw {
+                primitive,
+                transform: Mat4::IDENTITY,
+            })
+            .collect();
+        Self {
+            size: (101, 81),
+            frame: ModelFrame {
+                scene: Arc::new(scene),
+                draws,
+                look: ModelLook {
+                    light_basis_points: 0,
+                    surround_basis_points: 0,
+                    ..ModelLook::default()
+                },
+            },
+        }
+    }
+
+    fn layer(&self) -> CompositorLayer<'_, Self> {
+        CompositorLayer {
+            frame: self,
+            effects: &[],
+            mode: LayerMode::NORMAL,
+            transition: TransitionRenderParams::default(),
+        }
+    }
+
+    fn render(&self, compositor: &Compositor, working: WorkingReference) -> Vec<f32> {
+        let before = compositor.full_frame_readbacks();
+        let image = compositor
+            .render_transparent_with_reference(self.size, &[self.layer()], None, working)
+            .unwrap()
+            .image;
+        assert_eq!(compositor.full_frame_readbacks() - before, 1);
+        image.pixels
+    }
+
+    fn pixel(&self, pixels: &[f32], x: u32, y: u32) -> [f32; 4] {
+        pixels.as_chunks::<4>().0[(y * self.size.0 + x) as usize]
+    }
+}
+
+fn triangle(emissive: [f32; 3]) -> Primitive {
+    let vertices = [[-0.8, -0.6, 0.0], [0.8, -0.6, 0.0], [0.0, 0.9, 0.0]]
+        .map(|position| Vertex {
+            position,
+            normal: [0.0, 0.0, 1.0],
+            color: [1.0; 4],
+            uv0: [0.5 + position[0], 0.5 + position[1]],
+            uv1: [0.5 + position[0], 0.5 - position[1]],
+            ..Vertex::default()
+        })
+        .to_vec();
+    Primitive {
+        vertices,
+        indices: vec![0, 1, 2],
+        material: Material {
+            base_color: [1.0; 4],
+            metallic: 1.0,
+            roughness: 1.0,
+            emissive,
+            normal_scale: 1.0,
+            occlusion_strength: 1.0,
+            alpha_cutoff: None,
+            double_sided: false,
+            color_map: None,
+            metallic_roughness_map: None,
+            normal_map: None,
+            emissive_map: None,
+            occlusion_map: None,
+        },
+    }
+}
+
+fn texture(image: usize, uv: u32) -> Texture {
+    Texture {
+        image,
+        uv,
+        wrap_s: Wrap::Clamp,
+        wrap_t: Wrap::Clamp,
+        nearest: true,
+    }
+}
+
+fn check(actual: [f32; 4], expected: [f64; 4]) -> f64 {
+    let mut worst = 0.0_f64;
+    for (i, (sample, target)) in actual.into_iter().zip(expected).enumerate() {
+        let tolerance = if i == 3 {
+            0.001
+        } else {
+            0.006 + 0.01 * target.abs()
+        };
+        let error = (f64::from(sample) - target).abs();
+        worst = worst.max(error);
+        assert!(
+            error <= tolerance,
+            "component {i} of {actual:?} vs {expected:?}, tolerance {tolerance}"
+        );
+    }
+    worst
+}
+
+#[test]
+fn cutout_texels_reveal_the_rear_surface_in_either_draw_order() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let compositor = Compositor::new(gpu);
+    let mut face = triangle([1.0; 3]);
+    face.material.color_map = Some(texture(0, 1));
+    face.material.emissive_map = Some(texture(0, 1));
+    face.material.alpha_cutoff = Some(0.5);
+    let mut map = RgbaImage::from_pixel(2, 2, Rgba([255, 0, 0, 0]));
+    map.put_pixel(0, 0, Rgba([255, 0, 0, 128]));
+    map.put_pixel(1, 1, Rgba([0, 255, 0, 255]));
+    let mut input = Input::new(vec![face, triangle([0.0, 0.0, 1.0])], vec![map]);
+    Arc::make_mut(&mut input.frame.draws)[0].transform = Mat4::from_translation(Vec3::Z * 0.25);
+    let first = input.render(&compositor, WorkingReference::default());
+    for (x, y, expected) in [
+        (46, 36, [1.0, 0.0, 0.0, 1.0]),
+        (54, 36, [0.0, 0.0, 1.0, 1.0]),
+        (46, 44, [0.0, 0.0, 1.0, 1.0]),
+        (54, 44, [0.0, 1.0, 0.0, 1.0]),
+        (0, 0, [0.0; 4]),
+    ] {
+        assert_eq!(
+            input.pixel(&first, x, y).map(f32::to_bits),
+            expected.map(f32::to_bits)
+        );
+    }
+    Arc::make_mut(&mut input.frame.draws).reverse();
+    let reversed = input.render(&compositor, WorkingReference::default());
+    assert_eq!(first, reversed);
+}
+
+#[test]
+fn reflected_nodes_preserve_winding_and_only_double_sided_backs_show() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let compositor = Compositor::new(gpu);
+    for double_sided in [false, true] {
+        let mut face = triangle([1.0; 3]);
+        face.material.double_sided = double_sided;
+        let mut input = Input::new(vec![face], vec![]);
+        for (matrix, covered) in [
+            (Mat4::from_scale(Vec3::new(-0.6, 0.9, 1.0)), true),
+            (Mat4::from_rotation_y(std::f32::consts::PI), double_sided),
+        ] {
+            Arc::make_mut(&mut input.frame.draws)[0].transform = matrix;
+            let actual = input.render(&compositor, WorkingReference::default());
+            assert_eq!(
+                input.pixel(&actual, 50, 40).map(f32::to_bits),
+                [f32::from(u8::from(covered)).to_bits(); 4]
+            );
+        }
+    }
+}
+
+// Rotate point coordinates directly in each axis plane, then intersect the camera ray
+// with the film plane. The sphere's apparent radius follows from its tangent cone.
+fn screen(input: &Input, position: [f32; 3]) -> DVec2 {
+    let [mut x, mut y, mut z] = position.map(f64::from);
+    let (width, height) = (f64::from(input.size.0), f64::from(input.size.1));
+    let look = input.frame.look;
+    let control = |n| f64::from(i32::try_from(n).unwrap());
+    let rotate = |a, b, angle| {
+        let (s, c) = (control(angle) / 10.0).to_radians().sin_cos();
+        (a * c - b * s, a * s + b * c)
+    };
+    (y, z) = rotate(y, z, look.rotation_x_tenths);
+    (z, x) = rotate(z, x, look.rotation_y_tenths);
+    (x, y) = rotate(x, y, look.rotation_z_tenths);
+    let angle = (0.75 * width.min(height) / height * 12.0 / 50.0).atan();
+    let scale = control(look.scale_basis_points) / 10000.0;
+    let pixels = scale * height * control(look.lens_mm) / 24.0 / (angle.sin().recip() - z * scale);
+    DVec2::new(
+        width * control(look.x_basis_points) / 10000.0 + x * pixels,
+        height * control(look.y_basis_points) / 10000.0 - y * pixels,
+    )
+}
+
+fn coverage(corners: [DVec2; 3], origin: DVec2) -> Option<f64> {
+    let mut covered = 0.0;
+    for (x, y) in [(3, 1), (7, 3), (1, 5), (5, 7)] {
+        let sample = origin + DVec2::new(f64::from(x), f64::from(y)) / 8.0;
+        let mut inside = true;
+        for i in 0..3 {
+            let edge = (corners[(i + 1) % 3] - corners[i]).normalize();
+            let distance = edge.perp_dot(sample - corners[i]);
+            if distance.abs() < 0.01 {
+                return None;
+            }
+            inside &= distance < 0.0;
+        }
+        if inside {
+            covered += 0.25;
+        }
+    }
+    Some(covered)
+}
+
+#[test]
+fn projection_and_premultiplied_edges_match_four_sample_coverage() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let compositor = Compositor::new(gpu);
+    let mut input = Input::new(vec![triangle([0.5, 0.25, 1.0])], vec![]);
+    for size in [(101, 81), (81, 101)] {
+        input.size = size;
+        let default = input.frame.look;
+        for look in [
+            default,
+            ModelLook {
+                x_basis_points: 6800,
+                y_basis_points: 3100,
+                scale_basis_points: 12800,
+                lens_mm: 63,
+                rotation_x_tenths: -290,
+                rotation_y_tenths: 320,
+                rotation_z_tenths: 470,
+                ..default
+            },
+        ] {
+            input.frame.look = look;
+            let vertices = &input.frame.scene.primitives[0].vertices;
+            let corners = std::array::from_fn(|i| screen(&input, vertices[i].position));
+            let actual = input.render(&compositor, WorkingReference::default());
+            let mut worst = 0.0_f64;
+            let mut edges = 0;
+            let mut compared = 0;
+            for y in 0..size.1 {
+                for x in 0..size.0 {
+                    let origin = DVec2::new(f64::from(x), f64::from(y));
+                    if let Some(a) = coverage(corners, origin) {
+                        let error = check(input.pixel(&actual, x, y), [0.5 * a, 0.25 * a, a, a]);
+                        worst = worst.max(error);
+                        edges += u32::from(a > 0.0 && a < 1.0);
+                        compared += 1;
+                    }
+                }
+            }
+            println!(
+                "size={size:?} lens={} pixels={compared} edges={edges} max_abs={worst:.8}",
+                look.lens_mm
+            );
+            assert!(
+                edges > 40 && compared > 8000,
+                "{edges} edge pixels among {compared}"
+            );
+        }
+        input.frame.look = default;
+    }
+}
+
+fn working_color(linear: DVec3, working: WorkingReference) -> [f64; 4] {
+    use kinewright_core::{BT709_TO_BT2020_F64, reference};
+    let mut rgb = linear.to_array();
+    if working.space == WorkingSpace::Hdr2020 {
+        rgb = reference::apply_matrix(BT709_TO_BT2020_F64, rgb).unwrap();
+        let y = 0.2627 * rgb[0] + 0.678 * rgb[1] + 0.0593 * rgb[2];
+        let gamma = reference::hlg_gamma(f64::from(working.peak_nits)).unwrap();
+        if y > 0.0 {
+            rgb = rgb.map(|v| v * y.powf(gamma.recip() - 1.0));
+        }
+    }
+    [rgb[0], rgb[1], rgb[2], 1.0]
+}
+
+fn references() -> [WorkingReference; 2] {
+    [
+        WorkingReference::default(),
+        WorkingReference {
+            space: WorkingSpace::Hdr2020,
+            peak_nits: 4000,
+            ..WorkingReference::default()
+        },
+    ]
+}
+
+fn decode(rgb: [u8; 3]) -> DVec3 {
+    DVec3::from_array(rgb.map(|n| {
+        let v = f64::from(n) / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    }))
+}
+
+// At the center pixel the camera ray is perpendicular to the unperturbed plane.
+// Evaluate the correlated Smith term via the two masking functions.
+fn studio_pixel(key: f64, surround: f64) -> DVec3 {
+    let base = decode([220, 163, 77]) * DVec3::new(0.5, 0.8, 0.7) * DVec3::new(0.9, 0.6, 0.8);
+    let metallic = 0.8 * 170.0 / 255.0;
+    let roughness: f64 = 0.9 * 154.0 / 255.0;
+    let occlusion = 1.0 - 0.75 * (1.0 - 85.0 / 255.0);
+    let n = DVec3::new((183.0 - 127.5) * 0.7, (157.0 - 127.5) * 0.7, 253.0 - 127.5).normalize();
+    let (sin_a, cos_a) = 37.0_f64.to_radians().sin_cos();
+    let (sin_e, cos_e) = 23.0_f64.to_radians().sin_cos();
+    let light = DVec3::new(sin_a * cos_e, sin_e, cos_a * cos_e);
+    let half = (light + DVec3::Z).normalize();
+    let reflectance = DVec3::splat(0.04).lerp(base, metallic);
+    let fresnel = reflectance.lerp(DVec3::ONE, (1.0 - half.z).powi(5));
+    let diffuse = base * (1.0 - metallic);
+    let nl = n.dot(light);
+    let nv = n.z;
+    let slope = roughness.powi(4);
+    let lambda = |cosine: f64| ((1.0 + slope * (cosine.powi(-2) - 1.0)).sqrt() - 1.0) / 2.0;
+    let masking = (1.0 + lambda(nl) + lambda(nv)).recip();
+    let distribution = slope / (1.0 + (slope - 1.0) * n.dot(half).powi(2)).powi(2);
+    let direct = ((1.0 - fresnel) * diffuse * nl + fresnel * distribution * masking / (4.0 * nv))
+        / std::f64::consts::PI;
+    let ambient =
+        |y| DVec3::new(0.18, 0.15, 0.13).lerp(DVec3::new(0.54, 0.63, 0.78), (y + 1.0) / 2.0);
+    let reflected = 2.0 * nv * n - DVec3::Z;
+    let panel = DVec3::new(-0.35, 0.75, 0.55).normalize();
+    let spread = 1.0 + 12.0 * roughness.powi(2);
+    let radiance = ambient(reflected.y * (1.0 - roughness))
+        + 5.0 / spread * reflected.dot(panel).max(0.0).powf(48.0 / spread);
+    let specular = reflectance.lerp(
+        reflectance.max(DVec3::splat(1.0 - roughness)),
+        (1.0 - nv).powi(5),
+    );
+    let indirect = ambient(n.y) * (1.0 - specular) * diffuse + radiance * specular;
+    let emission = decode([64, 8, 117]) * DVec3::new(0.2, 0.6, 0.35);
+    emission + key * direct + surround * occlusion * indirect
+}
+
+#[test]
+fn textured_ggx_matches_linear_reference_with_supplied_and_derived_tangents() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let compositor = Compositor::new(gpu);
+    for supplied in [true, false] {
+        let mut face = triangle([0.2, 0.6, 0.35]);
+        for vertex in &mut face.vertices {
+            vertex.color = [0.9, 0.6, 0.8, 0.3];
+            if supplied {
+                vertex.tangent = [1.0, 0.0, 0.0, 1.0];
+            }
+        }
+        face.material = Material {
+            base_color: [0.5, 0.8, 0.7, 0.4],
+            metallic: 0.8,
+            roughness: 0.9,
+            normal_scale: 0.7,
+            occlusion_strength: 0.75,
+            color_map: Some(texture(0, 0)),
+            metallic_roughness_map: Some(texture(1, 0)),
+            normal_map: Some(texture(2, 0)),
+            emissive_map: Some(texture(3, 0)),
+            occlusion_map: Some(texture(1, 0)),
+            ..face.material
+        };
+        let images = [
+            [220, 163, 77, 255],
+            [85, 154, 170, 255],
+            [183, 157, 253, 255],
+            [64, 8, 117, 255],
+        ]
+        .map(|rgba| RgbaImage::from_pixel(1, 1, Rgba(rgba)))
+        .to_vec();
+        let mut input = Input::new(vec![face], images);
+        for working in references() {
+            let mut worst = 0.0_f64;
+            for (key, surround) in [(0, 0), (25000, 0), (0, 13000), (25000, 13000)] {
+                input.frame.look = ModelLook {
+                    light_azimuth_tenths: 370,
+                    light_elevation_tenths: 230,
+                    light_basis_points: i64::from(key),
+                    surround_basis_points: i64::from(surround),
+                    ..ModelLook::default()
+                };
+                let pixels = input.render(&compositor, working);
+                let expected =
+                    studio_pixel(f64::from(key) / 10000.0, f64::from(surround) / 10000.0);
+                let error = check(
+                    input.pixel(&pixels, 50, 40),
+                    working_color(expected, working),
+                );
+                worst = worst.max(error);
+            }
+            println!(
+                "GGX {:?} supplied_tangent={supplied} max_abs={worst:.8}",
+                working.space
+            );
+        }
+    }
+}
+
+#[test]
+fn layers_share_uploads_and_clear_depth_before_compositing() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let compositor = Compositor::new(gpu);
+    let mut front = Input::new(
+        vec![triangle([0.0, 1.0, 0.0]), triangle([1.0, 0.0, 0.0])],
+        vec![],
+    );
+    front.frame.draws = Arc::from([Draw {
+        primitive: 0,
+        transform: Mat4::from_translation(Vec3::Z),
+    }]);
+    let mut back = Input {
+        size: front.size,
+        frame: front.frame.clone(),
+    };
+    back.frame.draws = Arc::from([Draw {
+        primitive: 1,
+        transform: Mat4::IDENTITY,
+    }]);
+    let opacity = [crate::mo2_fixtures::opacity(1, 50)];
+    let mut top = back.layer();
+    top.effects = &opacity;
+    let layers = [front.layer(), top];
+    let before = compositor.full_frame_readbacks();
+    let image = compositor
+        .render_transparent(front.size, &layers, None)
+        .unwrap()
+        .image;
+    check(front.pixel(&image.pixels, 50, 40), [0.5, 0.5, 0.0, 1.0]);
+    assert_eq!(compositor.full_frame_readbacks() - before, 1);
+    assert_eq!(Arc::strong_count(&front.frame.scene), 2);
+
+    let (w, h) = front.size;
+    for cold in [false, true] {
+        if cold {
+            compositor.clear_residency();
+        }
+        let (output, frame, encoder) = compositor.composite(w, h, &layers, None, None).unwrap();
+        assert_eq!(
+            frame
+                .models
+                .iter()
+                .filter(|pass| pass.upload.is_some())
+                .count(),
+            usize::from(cold)
+        );
+        assert!(Arc::ptr_eq(
+            &frame.models[0].targets,
+            &frame.models[1].targets
+        ));
+        assert!(Arc::ptr_eq(
+            &frame.models[0].geometry,
+            &frame.models[1].geometry
+        ));
+        let (index, done) = compositor.submit_frame(encoder.finish(), &frame);
+        compositor
+            .gpu
+            .device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(index),
+                timeout: None,
+            })
+            .unwrap();
+        assert!(done.load(std::sync::atomic::Ordering::Acquire));
+        compositor.finish_frame(output, frame);
+    }
+}
+
+#[test]
+fn geometry_expires_without_pinning_decoded_scenes_or_in_flight_allocations() {
+    use crate::compositor::{FrameResources, Raster, ledger_probes};
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let compositor = Compositor::new(gpu.clone());
+    let mut face = triangle([1.0; 3]);
+    face.material.emissive_map = Some(texture(0, 0));
+    let input = Input::new(
+        vec![face],
+        vec![RgbaImage::from_pixel(3, 2, Rgba([255; 4]))],
+    );
+    let (w, h) = input.size;
+    let first = input.render(&compositor, WorkingReference::default());
+    let retained = gpu.ledger().live_bytes();
+    let targets = u64::from(w * h) * 4 * (8 + 4);
+    let geometry = 3 * 72 + 3 * 4 + 3 * 2 * 4;
+    assert!(compositor.maintenance_deadline().is_some());
+    compositor.clear_residency();
+    let ordinary = gpu.ledger().live_bytes();
+    assert_eq!(ordinary, ledger_probes::inventory(&compositor));
+    assert_eq!(retained, ordinary + targets + geometry);
+    let mut frame = FrameResources::default();
+    let invalid = Input {
+        size: (0, h),
+        frame: input.frame.clone(),
+    };
+    assert!(
+        compositor
+            .stage_frame(
+                Raster::frame(w, h),
+                &[input.layer(), invalid.layer()],
+                None,
+                None,
+                &mut frame
+            )
+            .is_err()
+    );
+    let charged = gpu.ledger().live_bytes();
+    let mesh_upload = 3 * 72 + 3 * 4;
+    let texture_upload = 2 * 256;
+    let draw = 2 * 256;
+    let layer = 2
+        * (crate::compositor::UNIFORM_SIZE
+            + crate::compositor::grade_buffer_bytes(&[]).unwrap().len() as u64);
+    assert_eq!(
+        charged,
+        ordinary
+            + compositor.validity_stride * 2
+            + targets
+            + geometry
+            + mesh_upload
+            + texture_upload
+            + draw
+            + layer
+    );
+    compositor.retire_failed(frame, |_, _| Err(wgpu::PollError::Timeout));
+    compositor.clear_residency();
+    assert_eq!(gpu.ledger().live_bytes(), charged);
+    gpu.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+    compositor.sweep_retired();
+    assert_eq!(
+        gpu.ledger().live_bytes(),
+        ledger_probes::inventory(&compositor)
+    );
+    assert_eq!(
+        first,
+        input.render(&compositor, WorkingReference::default())
+    );
+    drop(invalid);
+    let weak = Arc::downgrade(&input.frame.scene);
+    drop(input);
+    assert!(weak.upgrade().is_none());
+    compositor.maintain();
+    let after_drop = gpu.ledger().live_bytes();
+    compositor.clear_residency();
+    assert_eq!(after_drop, gpu.ledger().live_bytes() + targets);
+    drop(compositor);
+    assert_eq!(gpu.ledger().live_bytes(), 0);
+}
+
+#[test]
+fn material_address_modes_and_linear_filtering_apply_before_graphic_conversion() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let compositor = Compositor::new(gpu);
+    let map = RgbaImage::from_fn(2, 2, |x, y| {
+        Rgba([u8::from(x == 1) * 255, u8::from(y == 1) * 255, 255, 255])
+    });
+    for (s, t, nearest, coords, rgb) in [
+        (
+            Wrap::Repeat,
+            Wrap::Mirror,
+            true,
+            [1.25, -0.75],
+            DVec3::new(0.0, 1.0, 1.0),
+        ),
+        (
+            Wrap::Mirror,
+            Wrap::Repeat,
+            true,
+            [1.25, -0.75],
+            DVec3::new(1.0, 0.0, 1.0),
+        ),
+        (
+            Wrap::Clamp,
+            Wrap::Clamp,
+            false,
+            [0.5, 0.5],
+            DVec3::new(0.5, 0.5, 1.0),
+        ),
+        (Wrap::Clamp, Wrap::Clamp, false, [1.25, 1.75], DVec3::ONE),
+    ] {
+        let mut face = triangle([1.0; 3]);
+        for v in &mut face.vertices {
+            v.uv0 = coords;
+        }
+        face.material.emissive_map = Some(Texture {
+            wrap_s: s,
+            wrap_t: t,
+            nearest,
+            ..texture(0, 0)
+        });
+        let input = Input::new(vec![face], vec![map.clone()]);
+        for working in references() {
+            let pixels = input.render(&compositor, working);
+            check(input.pixel(&pixels, 50, 40), working_color(rgb, working));
+        }
+    }
+}
+
+#[test]
+fn residency_evicts_the_cold_scene_and_never_reuses_an_unsubmitted_upload() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let compositor = Compositor::new(gpu);
+    let inputs: Vec<_> = (0..=super::MAX_SCENES)
+        .map(|_| Input::new(vec![triangle([1.0; 3])], vec![]))
+        .collect();
+    let (w, h) = inputs[0].size;
+    let submit = |layers: &[CompositorLayer<'_, Input>]| {
+        compositor.render_transparent((w, h), layers, None).unwrap();
+    };
+    let layers: Vec<_> = inputs.iter().map(Input::layer).collect();
+    submit(&layers[..super::MAX_SCENES]);
+    submit(&[inputs[0].layer(), inputs[super::MAX_SCENES].layer()]);
+    let stage = || {
+        compositor
+            .composite(w, h, &layers[..2], None, None)
+            .unwrap()
+    };
+    let (output, frame, commands) = stage();
+    let (other_output, other, other_commands) = stage();
+    for pending in [&frame, &other] {
+        assert!(pending.models[0].upload.is_none());
+        assert!(pending.models[1].upload.is_some());
+    }
+    let held = compositor.gpu.ledger().live_bytes();
+    compositor.clear_residency();
+    let evicted = u64::try_from(super::MAX_SCENES - 1).unwrap() * (3 * 72 + 3 * 4);
+    assert_eq!(compositor.gpu.ledger().live_bytes(), held - evicted);
+    drop((commands, other_commands, output, other_output));
+    for pending in [frame, other] {
+        compositor.retire_failed(pending, crate::compositor::frame_poll);
+    }
+}
+
+#[test]
+fn nonuniform_scale_keeps_a_metal_panel_reflection_in_both_working_spaces() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let compositor = Compositor::new(gpu);
+    let panel = DVec3::new(-0.35, 0.75, 0.55).normalize();
+    let scale = DVec3::new(1.5, 0.7, 2.0);
+    let local_normal = ((panel + DVec3::Z) * scale).normalize();
+    for roughness in [0.0_f32, 0.8] {
+        let mut face = triangle([0.0; 3]);
+        face.material.roughness = roughness;
+        for vertex in &mut face.vertices {
+            vertex.normal = local_normal.as_vec3().to_array();
+        }
+        let mut input = Input::new(vec![face], vec![]);
+        input.frame.look.surround_basis_points = 10_000;
+        Arc::make_mut(&mut input.frame.draws)[0].transform = Mat4::from_scale(scale.as_vec3());
+        let rough = f64::from(roughness);
+        let sky = (1.0 + panel.y * (1.0 - rough)) / 2.0;
+        let radiance = DVec3::new(0.18, 0.15, 0.13).lerp(DVec3::new(0.54, 0.63, 0.78), sky)
+            + 5.0 / (1.0 + 12.0 * rough.powi(2));
+        for working in references() {
+            let pixels = input.render(&compositor, working);
+            let expected = working_color(radiance, working);
+            let worst = check(input.pixel(&pixels, 50, 40), expected);
+            println!(
+                "Panel {:?} roughness={roughness} max_abs={worst:.8}",
+                working.space
+            );
+        }
+    }
+}
+
+#[test]
+fn scene_normalization_preserves_the_same_triangle_at_extreme_unit_scales() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let compositor = Compositor::new(gpu);
+    let draw = |units: f32| {
+        let mut face = triangle([0.0; 3]);
+        for v in &mut face.vertices {
+            v.position = v.position.map(|component| component * units);
+        }
+        let mut input = Input::new(vec![face], vec![]);
+        input.frame.look = ModelLook::default();
+        Arc::make_mut(&mut input.frame.draws)[0].transform =
+            Mat4::from_scale(Vec3::splat(units.recip()));
+        input.render(&compositor, WorkingReference::default())
+    };
+    let reference = draw(1.0);
+    assert!(reference.iter().any(|&channel| channel > 0.0));
+    for exponent in [-54, 54] {
+        assert_eq!(draw(2.0_f32.powi(exponent)), reference);
+    }
+}
