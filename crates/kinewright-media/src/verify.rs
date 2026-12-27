@@ -798,8 +798,7 @@ pub(crate) fn verify_delivery_output(
     let samples = sampled_frames(request, expected_frames)?;
 
     let mut renderer = FrameRenderer::new(gpu.clone());
-    renderer.set_legacy_media(Some(context.grant));
-    renderer.set_lut_library(context.library);
+    context.bind(&mut renderer, &settings.cancellation);
 
     let measured = measure_samples(
         gpu,

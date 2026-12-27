@@ -337,3 +337,33 @@ fn a_reversed_shot_replays_the_embedded_animation_through_a_split() {
         frames.push(actual.pixels);
     }
 }
+
+#[test]
+fn a_cold_model_receives_export_cancellation_after_context_binding() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let temp = TempDirectory::new("bl1-cancel");
+    let source = temp.path("cancel.glb");
+    fs::write(&source, crate::model_fixture()).unwrap();
+    let store = ModelStore::for_project(&temp.path("cancel.kinewright")).unwrap();
+    let asset = store.import(&source, ModelAssetId(1)).unwrap();
+    let document = project(asset);
+    let mut context = crate::export::LegacyRenderContext::fixture(Arc::new(LutLibrary::default()));
+    Arc::make_mut(&mut context.library).models =
+        crate::model::ModelBindings::for_snapshot(&context.grant, &document.model_assets, store);
+    let stop = kinewright_core::ExportCancellation::default();
+    let mut renderer = FrameRenderer::new_export(gpu);
+    context.bind(&mut renderer, &stop);
+    stop.cancel();
+    assert!(matches!(
+        renderer.render_working(
+            &document,
+            TimeCode(7),
+            document.resolution,
+            RenderScale::FullResolution,
+            DecodeStrategy::Seek,
+        ),
+        Err(kinewright_core::MediaError::Cancelled)
+    ));
+}

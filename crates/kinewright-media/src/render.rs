@@ -2368,7 +2368,7 @@ impl FrameRenderer {
         };
         // Delivery walks the timeline once. Bound its decoded-frame residency
         // while keeping a short forward window for the shared sequential decoder.
-        let capacity = if self.export_stop.is_some() {
+        let capacity = if self.inputs.is_some() && self.export_stop.is_some() {
             OWNED_EXPORT_CACHE_FRAMES
         } else {
             FRAME_CACHE_CAPACITY

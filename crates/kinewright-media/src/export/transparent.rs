@@ -334,8 +334,7 @@ pub(crate) fn export_transparent(
 ) -> Result<TransparentExportReport, MediaError> {
     context.grant.check()?;
     let mut renderer = FrameRenderer::new_export(gpu);
-    renderer.set_legacy_media(Some(context.grant));
-    renderer.set_lut_library(context.library);
+    context.bind(&mut renderer, cancellation);
     let render = |at| renderer.render_isolated(&clip.document, clip.clip, at);
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     export_frames(

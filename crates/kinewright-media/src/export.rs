@@ -141,6 +141,18 @@ pub(crate) struct LegacyRenderContext {
     pub(crate) grant: kinewright_core::LegacyMediaGrant,
 }
 
+impl LegacyRenderContext {
+    pub(crate) fn bind(
+        self,
+        renderer: &mut FrameRenderer,
+        cancellation: &kinewright_core::ExportCancellation,
+    ) {
+        renderer.set_legacy_media(Some(self.grant));
+        renderer.set_lut_library(self.library);
+        renderer.set_export_stop(cancellation);
+    }
+}
+
 #[cfg(test)]
 impl LegacyRenderContext {
     pub(crate) fn fixture(library: Arc<LutLibrary>) -> Self {
@@ -698,8 +710,7 @@ fn encode_document(
                 };
                 let owned_inputs = match source {
                     ExportSource::Legacy(context) => {
-                        renderer.set_legacy_media(Some(context.grant));
-                        renderer.set_lut_library(context.library);
+                        context.bind(&mut renderer, &settings.cancellation);
                         None
                     }
                     ExportSource::Owned(inputs) => {
