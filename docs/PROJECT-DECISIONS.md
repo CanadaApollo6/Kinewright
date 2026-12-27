@@ -35,6 +35,10 @@ versions and reasons remain in history. The freeze frame stays ruled out
 until you retire its own entry. Use `avoid` for an alternative you want
 future chats to remember.
 
+The history of `d5` shows the six-frame hold and the two cuts it replaced.
+
+![Three versions of the cut, with the latest first](assets/decision-history.png)
+
 Use `/decisions history` for all entries, newest first. To skip the eight
 newest events use `/decisions history 8`, or `/decisions history d5 8`
 for just the fifth entry. History records the time and whether an edit
@@ -102,5 +106,10 @@ room for a request and its decisions, start a new chat. It gets the
 current list, including any alternatives you still want to avoid.
 
 Studio, task workers and the investigator do not receive this local
-history. Save a recovered copy under its own name and reopen it before
-recording decisions.
+history.
+
+After a crash, Restore keeps decisions out of chat until you save. Saving
+back to the original project preserves its history if the files still
+match. Saving the recovered edit under a new name leaves that history
+with the original. If the original is already open, save the recovered
+copy under its own name and reopen it before recording decisions.
