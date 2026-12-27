@@ -344,3 +344,35 @@ fn shared_shot_keeps_ordinary_sound_layout_and_nested_clipboard_dependencies() {
     assert_eq!(shared.composites, ordinary.composites);
     assert_eq!(shared.composites[0].resolution, shared.resolution);
 }
+
+#[test]
+fn a_shot_inside_a_screen_keeps_its_shape_even_when_also_shown_flat() {
+    let mut doc = project();
+    let inner = CompositeId(4);
+    apply_batch(
+        &mut doc,
+        &[
+            add_shot(inner),
+            track(2).inside(inner),
+            place(2, 0).inside(inner),
+            track(3).inside(SHOT),
+            show(inner, 3).inside(SHOT),
+            track(4),
+            show(inner, 4),
+            set(CLIP, SHOT),
+        ],
+    )
+    .unwrap();
+    let mut flat_only = doc.clone();
+    clear().apply(&mut flat_only).unwrap();
+    for aspect in [DeliveryAspect::Vertical, DeliveryAspect::Square] {
+        let variant = DeliveryVariant::centered(aspect);
+        let both = document_for_delivery_variant(&doc, variant).unwrap();
+        assert_eq!(both.composite(SHOT).unwrap().resolution, doc.resolution);
+        assert_eq!(both.composite(inner).unwrap().resolution, doc.resolution);
+        assert_eq!(both.tracks[1].clips[0].effects[0].name, "reframe");
+        let flat = document_for_delivery_variant(&flat_only, variant).unwrap();
+        assert_eq!(flat.composite(inner).unwrap().resolution, flat.resolution);
+        assert!(flat.tracks[1].clips[0].effects.is_empty());
+    }
+}
