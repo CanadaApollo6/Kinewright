@@ -480,16 +480,22 @@ fn ordinary_save_keeps_the_in_flight_model_import() {
     bench.app.import_media_path(triangle(&dir));
     hold.wait(1);
     let path = bench.app.focused().agent_project_path.clone();
-    let peer = path.read().unwrap();
+    let (locked, ready) = std::sync::mpsc::channel();
+    let (saved, release) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let peer = path.read().unwrap();
+        locked.send(peer.clone()).unwrap();
+        release.recv_timeout(Duration::from_secs(20)).unwrap();
+        drop(peer);
+    });
+    let destination = ready.recv_timeout(Duration::from_secs(20)).unwrap();
     bench
         .app
         .write_project(&dir.path("edit.kinewright"))
         .unwrap();
-    assert_eq!(
-        peer.as_ref(),
-        bench.app.focused().project_io_path().as_ref()
-    );
-    drop(peer);
+    saved.send(()).expect("Save waited on a path reader");
+    reader.join().unwrap();
+    assert_eq!(destination, bench.app.focused().project_io_path());
     drop(hold);
     until(&mut bench, |b| {
         !b.document().model_assets.is_empty() || b.app.status.contains("unavailable")
