@@ -279,5 +279,11 @@ pub(crate) fn validate(clip: &Clip) -> Result<(), OpError> {
     if !emitter.enabled || emitter.enabled_curve.is_some() {
         return refuse("turn off the clip to hide its particles");
     }
+    if PARTICLE_PARAMETERS
+        .iter()
+        .any(|control| !emitter.parameters.contains_key(control.name))
+    {
+        return refuse("its particles effect needs every preset control");
+    }
     Ok(())
 }
