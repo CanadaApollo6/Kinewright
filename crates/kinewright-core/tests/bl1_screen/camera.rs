@@ -279,3 +279,361 @@ fn calibration_bounds_and_non_model_targets_are_checked_atomically() {
         ));
     }
 }
+
+fn catalog(count: usize) -> Vec<String> {
+    (0..count)
+        .map(|i| format!("Camera{i:025}@{i:032x}"))
+        .collect()
+}
+
+#[test]
+fn camera_catalog_is_independent_sorted_and_bounded() {
+    let mut record = asset();
+    record.parts = Some((0..2048).map(|i| format!("{i:031}#{i:032x}")).collect());
+    for keys in [vec![], catalog(64)] {
+        record.cameras = Some(keys);
+        validate_model_asset(&record).unwrap();
+        let wire = serde_json::to_value(&record).unwrap();
+        assert!(wire["cameras"].is_array());
+        assert_eq!(serde_json::from_value::<ModelAsset>(wire).unwrap(), record);
+    }
+    for keys in [
+        catalog(65),
+        vec![KEY.into(), KEY.into()],
+        vec![KEY.into(), PART.into()],
+        vec![KEY.replace("Wide", " Wide")],
+        vec![KEY.replace("Wide", &"é".repeat(16))],
+        vec![KEY.to_uppercase()],
+        vec![KEY.replace('#', ":")],
+        vec![KEY[1..KEY.len() - 1].into()],
+    ] {
+        record.cameras = Some(keys);
+        assert!(matches!(
+            validate_model_asset(&record),
+            Err(OpError::InvalidModelAsset { .. })
+        ));
+    }
+    let mut doc = project();
+    for keys in [None, Some(vec![]), Some(vec![KEY.into()])] {
+        doc.model_assets[0].cameras = keys;
+        assert_eq!(
+            select(CLIP, Some(file(PART))).apply(&mut doc),
+            Err(OpError::ModelCameraMissing {
+                clip: CLIP,
+                key: PART.into()
+            })
+        );
+    }
+    select(CLIP, Some(file(KEY))).apply(&mut doc).unwrap();
+    let bad_screen = Operation::SetModelScreen {
+        clip: CLIP,
+        screen: Some(ModelScreen {
+            part: KEY.into(),
+            shot: SHOT,
+        }),
+    };
+    assert_eq!(
+        bad_screen.apply(&mut doc),
+        Err(OpError::ModelPartMissing {
+            clip: CLIP,
+            part: KEY.into()
+        })
+    );
+    assert_eq!(
+        doc.clip(CLIP).unwrap().content.model_camera(),
+        Some(&file(KEY))
+    );
+}
+
+fn replacement(key: &str) -> ModelAsset {
+    let mut changed = asset();
+    changed.cameras = Some(vec![key.into()]);
+    changed.sha256.replace_range(63.., "b");
+    changed
+}
+
+#[test]
+fn disabled_model_in_an_unused_shot_guards_update_and_load() {
+    let outer = CompositeId(4);
+    let nested = ClipId(2);
+    let mut doc = project();
+    apply_batch(
+        &mut doc,
+        &[
+            add_shot(outer),
+            track(2).inside(outer),
+            place(2, 0).inside(outer),
+            set(nested, SHOT).inside(outer),
+            Operation::SetClipEnabled {
+                clip: nested,
+                enabled: false,
+            }
+            .inside(outer),
+        ],
+    )
+    .unwrap();
+    let mut history =
+        History::new(doc.clone(), RetentionPolicy::NeverFold, RoleBounds::TASK).unwrap();
+    for key in [KEY.to_owned(), KEY.replace('#', "@")] {
+        let mut record = asset();
+        record.cameras = Some(vec![key.clone()]);
+        let assign = select(nested, Some(file(&key)));
+        assert_eq!(assign.apply(&mut doc), Err(OpError::MissingClip(nested)));
+        history
+            .execute(Command::DoBatch(vec![
+                Operation::UpdateModelAsset { asset: record },
+                assign.inside(outer),
+            ]))
+            .unwrap();
+        let registered = history.document().clone();
+        let mut opened = registered.opened_at(outer).unwrap();
+        let content = &opened.clip(nested).unwrap().content;
+        assert_eq!(content.model_camera(), Some(&file(&key)));
+        assert_eq!(content.pictured_shot(), Some(SHOT));
+        assert_eq!(registered.clip(CLIP).unwrap().content.model_camera(), None);
+        let before = history.clone();
+        assert!(matches!(
+            set(nested, outer).apply(&mut opened),
+            Err(OpError::CompositeContainsItself(_))
+        ));
+        let missing = OpError::ModelCameraMissing {
+            clip: nested,
+            key: key.clone(),
+        };
+        for keys in [None, Some(vec![]), Some(vec![key.replace("Wide", "Close")])] {
+            let mut changed = registered.model_assets[0].clone();
+            changed.cameras = keys;
+            let mut damaged = opened.clone();
+            damaged.model_assets[0] = changed.clone();
+            assert_eq!(damaged.validate(), Err(missing.clone()));
+            let edit = Operation::UpdateModelAsset { asset: changed };
+            assert_eq!(edit.apply(&mut opened), Err(missing.clone()));
+            assert!(history.execute(Command::Do(edit.inside(outer))).is_err());
+            assert_eq!(history, before);
+        }
+        let edit = Operation::UpdateModelAsset {
+            asset: replacement(&key),
+        };
+        if key.contains('@') {
+            assert_eq!(edit.apply(&mut opened), Err(missing));
+            assert!(history.execute(Command::Do(edit)).is_err());
+            assert_eq!(history, before);
+        } else {
+            history.execute(Command::Do(edit)).unwrap();
+            assert_eq!(history.document().model_assets[0], replacement(&key));
+            history.drop_cache();
+            history.execute(Command::Undo).unwrap();
+            assert_eq!(history.document(), &registered);
+        }
+        history.execute(Command::Undo).unwrap();
+        assert_eq!(history.document().as_ref(), &doc);
+    }
+}
+
+#[test]
+fn clipboard_keeps_file_cameras_bound_to_the_copied_digest_even_after_id_reuse() {
+    for key in [KEY.to_owned(), KEY.replace('#', "@")] {
+        let mut doc = project();
+        doc.model_assets[0].cameras = Some(vec![key.clone()]);
+        apply_batch(&mut doc, &[select(CLIP, Some(file(&key))), set(CLIP, SHOT)]).unwrap();
+        let copied = CopiedClips::copy(&doc, &[CLIP].into()).unwrap();
+        let paste = |doc: &Document| copied.paste(doc, TimeCode(40), ThreePointMode::Insert);
+        let stale = paste(&doc).unwrap().operations;
+        select(CLIP, None).apply(&mut doc).unwrap();
+        let before = doc.clone();
+        let missing = PasteError::Operation(OpError::ModelCameraMissing {
+            clip: CLIP,
+            key: key.clone(),
+        });
+        let update = Operation::UpdateModelAsset {
+            asset: replacement(&key),
+        };
+        update.apply(&mut doc).unwrap();
+        assert_eq!(
+            copied.same_after(&before, &doc, Some(&JournalCommand::Do(update))),
+            key == KEY
+        );
+        if key == KEY {
+            let mut pasted = doc.clone();
+            apply_batch(&mut pasted, &paste(&doc).unwrap().operations).unwrap();
+            let content = &pasted.clip(ClipId(2)).unwrap().content;
+            assert_eq!(content.model_camera(), Some(&file(&key)));
+            assert_eq!(content.model_screen(), Some(&screen()));
+        } else {
+            assert_eq!(paste(&doc), Err(missing.clone()));
+        }
+        let mut recycled = before.clone();
+        let replace = vec![
+            Operation::DeleteClip { clip: CLIP },
+            Operation::RemoveModelAsset { model_asset: MODEL },
+            Operation::AddModelAsset {
+                asset: replacement(&key),
+            },
+        ];
+        apply_batch(&mut recycled, &replace).unwrap();
+        assert!(!copied.same_after(&before, &recycled, Some(&JournalCommand::DoBatch(replace))));
+        if key != KEY {
+            assert_eq!(paste(&recycled), Err(missing.clone()));
+        }
+        let mut no_keys = before;
+        no_keys.model_assets[0].cameras = Some(vec![]);
+        assert_eq!(paste(&no_keys), Err(missing));
+        assert!(
+            matches!(apply_batch(&mut no_keys, &stale), Err(kinewright_core::BatchError::OperationFailed {
+            error: OpError::ModelCameraMissing { key: ref actual, .. }, ..
+        }) if actual == &key)
+        );
+    }
+}
+
+#[test]
+fn history_charges_the_camera_box_key_and_catalog_against_live_limits() {
+    let mut doc = project();
+    set(CLIP, SHOT).apply(&mut doc).unwrap();
+    let charge = |doc: &Document| undo::initial_document_charge(doc).unwrap().decoded;
+    let bare = charge(&doc);
+    let keys = catalog(64);
+    let camera = file(&keys[63]);
+    Operation::UpdateModelAsset {
+        asset: ModelAsset {
+            cameras: Some(keys),
+            ..asset()
+        },
+    }
+    .apply(&mut doc)
+    .unwrap();
+    let inspected = charge(&doc);
+    assert!(inspected - bare >= 64 * (size_of::<String>() as u64 + 64));
+    let edit = select(CLIP, Some(camera));
+    let mut bound = doc.clone();
+    edit.apply(&mut bound).unwrap();
+    let assigned = charge(&bound);
+    assert!(assigned - inspected >= size_of::<ModelCamera>() as u64 + 64);
+    let mut matched = doc.clone();
+    select(CLIP, Some(ModelCamera::Matched(MATCH)))
+        .apply(&mut matched)
+        .unwrap();
+    assert!(charge(&matched) - inspected >= size_of::<ModelCamera>() as u64);
+    assert!(assigned - charge(&matched) >= 64);
+
+    let limits = RoleBounds {
+        document_live_bytes: assigned - 1,
+        ..RoleBounds::TASK
+    };
+    let mut capped = History::new(doc.clone(), RetentionPolicy::NeverFold, limits).unwrap();
+    let before = capped.clone();
+    assert_eq!(
+        capped.execute(Command::Do(edit.clone())),
+        Err(undo::Error::DocumentCapacity)
+    );
+    assert_eq!(capped, before);
+    let exact = RoleBounds {
+        document_live_bytes: assigned,
+        ..limits
+    };
+    let mut history = History::new(doc, RetentionPolicy::NeverFold, exact).unwrap();
+    history.execute(Command::Do(edit)).unwrap();
+    assert_eq!(history.document_bound().decoded, assigned);
+    assert_eq!(history.document().as_ref(), &bound);
+    history.drop_cache();
+    history.execute(Command::Undo).unwrap();
+    history.execute(Command::Redo).unwrap();
+    assert_eq!(history.document().as_ref(), &bound);
+}
+
+#[test]
+fn command_charge_includes_spare_key_capacity_and_refuses_over_budget_edits() {
+    let mut doc = project();
+    doc.model_assets[0].cameras = Some(vec![KEY.into()]);
+    let mut key = String::with_capacity(32_768);
+    key.push_str(KEY);
+    let edit = select(CLIP, Some(ModelCamera::File { key }));
+    let charge = undo::batch_charge(std::slice::from_ref(&edit)).unwrap();
+    assert!(charge.decoded >= 32_768);
+    let limits = RoleBounds {
+        decoded_history_bytes: charge.decoded - 1,
+        ..RoleBounds::TASK
+    };
+    let mut history = History::new(doc, RetentionPolicy::NeverFold, limits).unwrap();
+    let before = history.clone();
+    assert_eq!(
+        history.execute(Command::Do(edit)),
+        Err(undo::Error::Capacity)
+    );
+    assert_eq!(history, before);
+    history
+        .execute(Command::Do(select(CLIP, Some(file(KEY)))))
+        .unwrap();
+}
+
+#[test]
+fn maximum_camera_catalog_survives_split_multi_clip_paste_and_history_replay() {
+    let mut record = asset();
+    let keys = catalog(64);
+    let camera = file(&keys[63]);
+    record.cameras = Some(keys);
+    let ops = vec![
+        Operation::UpdateModelAsset { asset: record },
+        select(CLIP, Some(camera.clone())),
+        set(CLIP, SHOT),
+    ];
+    let charge = undo::batch_charge(&ops).unwrap();
+    assert!(charge.encoded >= 64 * 64);
+    assert!(charge.decoded >= 64 * (size_of::<String>() as u64 + 64));
+    let mut history = History::new(project(), RetentionPolicy::NeverFold, RoleBounds::TASK)
+        .unwrap()
+        .with_merge_destination(0)
+        .unwrap();
+    history.execute(Command::DoBatch(ops)).unwrap();
+    let placed = history.document().clone();
+    let mut fork = history.fork_with_bounds(RoleBounds::CANDIDATE).unwrap();
+    let split = fork
+        .execute(Command::Do(Operation::SplitClip {
+            clip: CLIP,
+            at: TimeCode(20),
+        }))
+        .unwrap();
+    let identity = &split.applied[0].identities[0];
+    assert_eq!(
+        identity
+            .split_parent
+            .as_ref()
+            .unwrap()
+            .content
+            .model_camera(),
+        Some(&camera)
+    );
+    assert_eq!(identity.clip_contents[0].1.model_camera(), Some(&camera));
+    assert_eq!(identity.split_results.len(), 2);
+    for clip in &identity.split_results {
+        assert_eq!(clip.content.model_camera(), Some(&camera));
+        assert_eq!(clip.content.model_screen(), Some(&screen()));
+    }
+    let copy = CopiedClips::copy(fork.document(), &[CLIP, ClipId(2)].into()).unwrap();
+    let paste = copy
+        .paste(fork.document(), TimeCode(10), ThreePointMode::Insert)
+        .unwrap();
+    fork.execute(Command::DoBatch(paste.operations)).unwrap();
+    assert_eq!(fork.document().every_clip().count(), 5);
+    for clip in fork.document().every_clip() {
+        assert_eq!(clip.content.model_camera(), Some(&camera));
+        assert_eq!(clip.content.model_screen(), Some(&screen()));
+    }
+    assert!(
+        fork.document_bound().decoded >= undo::document_capacity_bytes(fork.document()).unwrap()
+    );
+    let bytes = fork.record().encode().unwrap();
+    let mut reopened = Record::decode(&bytes, RoleBounds::TASK)
+        .unwrap()
+        .into_history()
+        .unwrap();
+    assert_eq!(reopened.record().encode().unwrap(), bytes);
+    for _ in 0..2 {
+        reopened.execute(Command::Undo).unwrap();
+    }
+    assert_eq!(reopened.document(), &placed);
+    for _ in 0..2 {
+        reopened.execute(Command::Redo).unwrap();
+    }
+    assert_eq!(reopened.document(), fork.document());
+}
