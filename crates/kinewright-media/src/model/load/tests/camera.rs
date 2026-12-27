@@ -237,7 +237,10 @@ fn clipping_follows_the_model_fit_and_ignores_the_camera_scale() {
             .camera_to_world
             .abs_diff_eq(pose.camera_to_world, 1e-12)
     );
-    assert_ne!(small.eye, pose.eye);
+    // The translation after the scale is (0, 0.25, 2). The product's
+    // bind bounds have centre (2, 1, -3) and radius 3√2.
+    let unit = std::f64::consts::FRAC_1_SQRT_2 / 3.;
+    close(small.eye, [-2. * unit, -0.75 * unit, 5. * unit]);
     file.root["cameras"][0]["perspective"] = json!({"yfov":0.8,"znear":0.25});
     let open = read(&file);
     assert!(open.far.is_none() && open.aspect.is_none());
@@ -479,6 +482,12 @@ fn unusable_lenses_are_left_out_and_the_model_still_opens() {
         (json!({"yfov":1,"znear":0.1,"aspectRatio":1e39}), false),
         (json!({"yfov":1,"znear":0.1,"aspectRatio":1e-39}), false),
         (json!({"yfov":1,"znear":0.1,"aspectRatio":0.5}), true),
+        (json!({"yfov":1e-30,"znear":0.1,"aspectRatio":1e-12}), false),
+        // Adjacent authored floats collapse to the same depth after normalization.
+        (
+            json!({"yfov":1,"znear":1.500_000_4,"zfar":1.500_000_5}),
+            false,
+        ),
     ] {
         let mut file = roots(&json!([{"name":"Shot","camera":0}]));
         file.root["cameras"][0]["perspective"] = lens.clone();
@@ -496,6 +505,28 @@ fn unusable_lenses_are_left_out_and_the_model_still_opens() {
         file.root["cameras"] = json!([camera]);
         assert!(file.load().unwrap().camera_keys().is_empty());
     }
+}
+
+#[test]
+fn turning_a_camera_upside_down_still_allows_a_moving_eye() {
+    let mut file = roots(&json!([{"name":"Lens","camera":0,"scale":[-1,-1,1]}]));
+    let key = only(&file.load().unwrap());
+    animate(
+        &mut file,
+        1,
+        "translation",
+        "LINEAR",
+        &[0., 2.],
+        &[0., 0., 0., 2., 4., 6.],
+    );
+    let scene = file.load().unwrap();
+    assert_eq!(only(&scene), key);
+    let pose = scene.camera_pose(&key, 1., 1.).unwrap();
+    let unit = std::f64::consts::FRAC_1_SQRT_2;
+    close(pose.eye, [unit, 2. * unit, 3. * unit]);
+    close(pose.camera_to_world.x_axis, [-1., 0., 0.]);
+    close(pose.camera_to_world.y_axis, [0., -1., 0.]);
+    close(pose.camera_to_world.z_axis, [0., 0., 1.]);
 }
 
 #[test]

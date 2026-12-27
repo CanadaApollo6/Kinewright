@@ -70,7 +70,10 @@ impl Lens {
                 .aspect
                 .is_none_or(|aspect| drawable(aspect) && drawable(focal / aspect))
             && drawable(lens.near)
-            && lens.far.is_none_or(|far| drawable(far) && far > lens.near))
+            && lens.far.is_none_or(|far| {
+                let planes = glam::DVec2::new(lens.near, far).as_vec2();
+                drawable(far) && planes.y > planes.x
+            }))
         .then_some(lens)
     }
 }

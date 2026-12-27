@@ -315,7 +315,7 @@ impl Local {
             Self::Animated { scale, tracks, .. } => {
                 match tracks.iter().find(|track| track.target == Property::Scale) {
                     Some(track) => Uniform::of_scales(track.hull()),
-                    None => Uniform::of_scales(std::iter::once(scale.as_dvec3())),
+                    None => Uniform::of_matrix(DMat3::from_diagonal(scale.as_dvec3())),
                 }
             }
         }
