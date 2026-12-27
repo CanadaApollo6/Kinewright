@@ -482,3 +482,165 @@ fn texture_count_dimensions_and_jpeg_decoding() {
         }
     }
 }
+
+fn moving() -> Fixture {
+    let mut file = Fixture::triangle();
+    file.root["nodes"] = json!([{"children":[1]},{"mesh":0,"translation":[1,0,0]}]);
+    let time = file.floats("SCALAR", &[1., 3.]);
+    file.root["accessors"][time]["min"] = json!([1]);
+    file.root["accessors"][time]["max"] = json!([3]);
+    let shift = file.floats("VEC3", &[0., 0., 0., 4., 0., 0.]);
+    let turn = file.floats("VEC4", &[0., 0., 0., 1., 0., 0., 3_f32.sqrt() / 2., -0.5]);
+    let scale = file.floats("VEC3", &[1., 1., 1., 2., 2., 2.]);
+    file.root["animations"] = json!([{
+        "name":"Orbit",
+        "channels":[
+            {"sampler":0,"target":{"node":0,"path":"translation"}},
+            {"sampler":1,"target":{"node":0,"path":"rotation"}},
+            {"sampler":2,"target":{"node":1,"path":"scale"}}
+        ],
+        "samplers":[
+            {"input":time,"output":shift},
+            {"input":time,"output":turn},
+            {"input":time,"output":scale,"interpolation":"STEP"}
+        ]
+    }]);
+    file
+}
+
+#[test]
+fn poses_sample_parent_slerp_child_steps_and_hold_in_any_seek_order() {
+    let mut file = moving();
+    let mut other = file.root["animations"][0].clone();
+    other["name"] = json!("Ignored");
+    other["samplers"][0]["interpolation"] = json!("STEP");
+    file.root["animations"].as_array_mut().unwrap().push(other);
+    let scene = file.load().unwrap();
+    assert_eq!(scene.animation.as_deref(), Some("Orbit"));
+    let matrix = |time| scene.pose(time).unwrap()[0].transform;
+    let position = |time| matrix(time).transform_point3(Vec3::X);
+    let scale = std::f32::consts::FRAC_1_SQRT_2;
+    close(position(-2.), Vec3::X * scale);
+    close(position(1.5), Vec3::new(3_f32.sqrt(), -1., 0.) * scale);
+    close(
+        position(3.),
+        Vec3::new(1.5, -1.5 * 3_f32.sqrt(), 0.) * scale,
+    );
+    close(
+        position(3. - 1e-9),
+        Vec3::new(2., -3_f32.sqrt(), 0.) * scale,
+    );
+    let times = [0., 1.5, 2., 2.75, 3., 8.];
+    let forward = times.map(|t| matrix(t).to_cols_array().map(f32::to_bits));
+    assert_eq!(forward[4], forward[5]);
+    for i in [5, 4, 3, 2, 1, 0, 4, 3, 0, 5, 2, 1] {
+        assert_eq!(
+            forward[i],
+            matrix(times[i]).to_cols_array().map(f32::to_bits)
+        );
+    }
+    assert!(scene.pose(f64::NAN).is_err());
+}
+
+#[test]
+fn cubic_splines_scale_tangents_by_interval_and_normalize_rotations() {
+    let mut file = moving();
+    file.root["nodes"] = json!([{"mesh":0}]);
+    let shift = file.floats(
+        "VEC3",
+        &[
+            0., 0., 0., 0., 0., 0., 4., 0., 0., 0., 0., 0., 4., 0., 0., 0., 0., 0.,
+        ],
+    );
+    let turn = file.floats(
+        "VEC4",
+        &[
+            0., 0., 0., 0., 0., 0., 0., 1., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 1., 0., 0., 0.,
+            0., 0.,
+        ],
+    );
+    file.root["animations"] = json!([{
+        "channels":[
+            {"sampler":0,"target":{"node":0,"path":"translation"}},
+            {"sampler":1,"target":{"node":0,"path":"rotation"}}
+        ],
+        "samplers":[
+            {"input":1,"output":shift,"interpolation":"CUBICSPLINE"},
+            {"input":1,"output":turn,"interpolation":"CUBICSPLINE"}
+        ]
+    }]);
+    let scene = file.load().unwrap();
+    assert_eq!(scene.animation.as_deref(), Some("Animation 1"));
+    let position = |time| {
+        scene.pose(time).unwrap()[0]
+            .transform
+            .transform_point3(Vec3::X)
+    };
+    let scale = std::f32::consts::FRAC_1_SQRT_2;
+    close(position(0.), Vec3::X * scale);
+    close(position(2.), Vec3::new(3., 1., 0.) * scale);
+    close(position(4.), Vec3::X * 3. * scale);
+}
+
+#[test]
+fn invalid_animation_counts_targets_and_times_fail_at_import() {
+    for (path, value) in [
+        ("/animations/0/channels/1/target/node", json!(9)),
+        ("/animations/0/channels/1/target/path", json!("unknown")),
+        ("/animations/0/channels/1/target/path", json!("translation")),
+        ("/animations/0/channels/1/sampler", json!(77)),
+        ("/animations/0/samplers/1/input", json!(0)),
+        ("/animations/0/samplers/1/output", json!(0)),
+        (
+            "/animations/0/samplers/2/interpolation",
+            json!("CUBICSPLINE"),
+        ),
+        ("/accessors/1/count", json!(1)),
+        ("/animations/0/name", json!("bad\nname")),
+    ] {
+        let mut file = moving();
+        *file.root.pointer_mut(path).unwrap() = value;
+        assert!(file.load().is_err(), "{path}");
+    }
+    for time in [1_f32, 0., f32::NAN, f32::INFINITY] {
+        let mut file = moving();
+        file.bytes[40..44].copy_from_slice(&time.to_le_bytes());
+        assert!(file.load().is_err());
+    }
+    let mut file = moving();
+    file.bytes[68..84].fill(0);
+    assert!(file.load().is_err());
+}
+
+#[test]
+fn motion_preserves_bind_center_and_decodes_normalized_integer_quaternions() {
+    let mut file = moving();
+    file.root["nodes"][0]["translation"] = json!([2,0,0]);
+    let view = file.view(&[0, 0, 0, 127, 0, 0, 127, 0]);
+    file.root["accessors"][3] = json!({
+        "bufferView":view, "type":"VEC4", "count":2, "componentType":5120, "normalized":true
+    });
+    let scene = file.load().unwrap();
+    let scale = std::f32::consts::FRAC_1_SQRT_2;
+    let origin = |t| {
+        scene.pose(t).unwrap()[0]
+            .transform
+            .transform_point3(Vec3::ZERO)
+    };
+    close(origin(0.), Vec3::X * (-2. * scale));
+    close(origin(2.), Vec3::new(-1., 1., 0.) * scale);
+    file.root.as_object_mut().unwrap().remove("animations");
+    let still = file.load().unwrap();
+    assert!(scene.byte_cost >= still.byte_cost + 6 * 20);
+}
+
+#[test]
+fn rejects_oversized_sparse_animation_before_expanding_it() {
+    let mut file = moving();
+    let view = file.view(&[0]);
+    file.root["accessors"][2] = json!({
+        "type":"VEC3", "count":500001, "componentType":5126,
+        "sparse":{"count":1,"indices":{"componentType":5121,"bufferView":view},"values":{"bufferView":2}}
+    });
+    file.refused("500,000");
+}

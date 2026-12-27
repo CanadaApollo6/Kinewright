@@ -1,8 +1,9 @@
 use super::{Draw, Material, Primitive, Scene, Texture, Vertex, Wrap};
-use glam::{Mat4, Quat, Vec3, Vec4};
+use glam::{Mat4, Vec3};
 use kinewright_core::MediaError;
 use std::ops::Range;
 
+mod animation;
 mod document;
 mod geometry;
 mod surface;
@@ -19,7 +20,7 @@ pub(crate) struct Rig {
 struct Node {
     parent: Option<usize>,
     parts: Range<usize>,
-    bind: Mat4,
+    local: animation::Local,
 }
 
 fn invalid(message: &str) -> MediaError {
@@ -42,22 +43,23 @@ pub(crate) fn decode(bytes: &[u8], cancelled: &dyn Fn() -> bool) -> Result<Scene
     check_cancel(cancelled)?;
     let (doc, bin) = document::read(bytes, cancelled)?;
     check_cancel(cancelled)?;
-    if doc.animations().next().is_some() {
-        return Err(invalid("GLB animation unavailable."));
+    if doc.nodes().len() > 8192 {
+        return Err(invalid("Reduce the GLB to 8,192 nodes."));
     }
+    let mut animation = animation::read(&doc, &bin, cancelled)?;
     let mut geometry = geometry::Geometry::new(&doc);
-    let mut rig = Rig::read(&doc, &bin, &mut geometry, cancelled)?;
+    let mut rig = Rig::read(&doc, &bin, &mut geometry, &mut animation, cancelled)?;
     if geometry.triangles == 0 {
         return Err(invalid("The default scene has no visible triangles."));
     }
-    let bind = rig.draws()?;
+    let bind = rig.draws(None)?;
     rig.normalize = normalization(&geometry.primitives, &bind, cancelled)?;
     let images = surface::images(&doc, &bin, cancelled)?;
     let mut scene = Scene {
         primitives: geometry.primitives,
         triangles: geometry.triangles,
         images,
-        animation: None,
+        animation: animation.name,
         ignored_extensions: doc.into_json().extensions_used,
         rig,
         byte_cost: 0,
@@ -75,12 +77,10 @@ impl Rig {
         doc: &gltf::Document,
         bin: &[u8],
         geometry: &mut geometry::Geometry,
+        animation: &mut animation::Animation,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, MediaError> {
         let root = doc.as_json();
-        if root.nodes.len() > 8192 {
-            return Err(invalid("Reduce the GLB to 8,192 nodes."));
-        }
         let scene = doc
             .default_scene()
             .or_else(|| doc.scenes().next())
@@ -123,7 +123,8 @@ impl Rig {
         while let Some((index, parent)) = stack.pop() {
             check_cancel(cancelled)?;
             let node = &root.nodes[index];
-            let bind = bind_matrix(node)?;
+            let local =
+                animation::Local::new(node, std::mem::take(&mut animation.channels[index]))?;
             let parts = match node.mesh {
                 Some(id) => {
                     geometry.instance(&doc.meshes().nth(id.value()).unwrap(), bin, cancelled)?
@@ -136,7 +137,7 @@ impl Rig {
             nodes.push(Node {
                 parent,
                 parts,
-                bind,
+                local,
             });
         }
         Ok(Self {
@@ -145,16 +146,17 @@ impl Rig {
         })
     }
 
-    fn draws(&self) -> Result<Vec<Draw>, MediaError> {
+    fn draws(&self, time: Option<f64>) -> Result<Vec<Draw>, MediaError> {
         let mut world = Vec::with_capacity(self.nodes.len());
         let mut draws = Vec::new();
         for node in &self.nodes {
-            let parent = node.parent.map_or(self.normalize, |index| world[index]);
-            let transform = parent * node.bind;
+            let parent = node.parent.map_or(Mat4::IDENTITY, |index| world[index]);
+            let matrix = parent * node.local.matrix(time)?;
+            let transform = self.normalize * matrix;
             if !transform.is_finite() {
                 return Err(invalid("GLB node transform exceeds the supported range."));
             }
-            world.push(transform);
+            world.push(matrix);
             draws.extend(node.parts.clone().map(|primitive| Draw {
                 primitive,
                 transform,
@@ -162,29 +164,6 @@ impl Rig {
         }
         Ok(draws)
     }
-}
-
-fn bind_matrix(node: &gltf::json::scene::Node) -> Result<Mat4, MediaError> {
-    if let Some(matrix) = node.matrix {
-        let m = Mat4::from_cols_array(&matrix);
-        if node.rotation.is_some()
-            || node.scale.is_some()
-            || node.translation.is_some()
-            || m.row(3) != Vec4::W
-        {
-            return Err(invalid("Invalid GLB node matrix."));
-        }
-        return Ok(m);
-    }
-    let rotation = Quat::from_array(node.rotation.unwrap_or_default().0);
-    if (rotation.length_squared() - 1.).abs() > 0.001 || !rotation.is_finite() {
-        return Err(invalid("Invalid GLB node rotation."));
-    }
-    Ok(Mat4::from_scale_rotation_translation(
-        node.scale.unwrap_or([1.; 3]).into(),
-        rotation.normalize(),
-        node.translation.unwrap_or_default().into(),
-    ))
 }
 
 fn normalization(
@@ -234,7 +213,7 @@ impl Scene {
         if !seconds.is_finite() {
             return Err(invalid("Invalid model animation time."));
         }
-        self.rig.draws()
+        self.rig.draws(Some(seconds))
     }
 
     fn resident_bytes(&self) -> u64 {
@@ -246,6 +225,9 @@ impl Scene {
             + self.animation.as_ref().map_or(0, String::capacity);
         for p in &self.primitives {
             bytes += storage(&p.indices) + storage(&p.vertices);
+        }
+        for node in &self.rig.nodes {
+            bytes += node.local.heap_bytes();
         }
         for image in &self.images {
             bytes += image.as_raw().capacity();
