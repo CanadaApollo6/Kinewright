@@ -3099,7 +3099,7 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
     let operations = kinewright_agent::operation_tools().unwrap();
     assert_eq!(
         registry.len(),
-        186,
+        187,
         "AU1 adds set_track_mix and get_audio_levels; AU2 Part A adds no tool; \
          AU2 Part B adds set_audio_master, set_pan_law and get_audio_spectrum; \
          AU3 Part A adds get_audio_qc; AU3 Part B adds none; \
@@ -3118,11 +3118,11 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
          MO3 generates seven composite shot operations and adds get_composite_shot, followed by get_review_range, track_graphic and motion_track; \
          MO6 adds set_title_reveal_curve, set_title_animation, plan_graphic_copy, set_template_fields, list_graphics and plan_graphic; \
          angle switching adds plan_angle_cuts; \
-         MO5 adds set_clip_track_matte; pasting adds plan_paste_clips; the project format adds set_project_format; JA-4 adds get_script_takes; layer parenting adds set_clip_parent; exporting with transparency adds queue_transparent_export; shapes add add_shape_clip and set_shape_kind; MO4 adds set_clip_time_remap, trim_remapped_clip and plan_speed_ramp"
+         MO5 adds set_clip_track_matte; pasting adds plan_paste_clips; the project format adds set_project_format; JA-4 adds get_script_takes; layer parenting adds set_clip_parent; exporting with transparency adds queue_transparent_export; shapes add add_shape_clip and set_shape_kind; MO4 adds set_clip_time_remap, trim_remapped_clip and plan_speed_ramp; MO9 adds add_particle_clip"
     );
     assert_eq!(
         operations.len(),
-        81,
+        82,
         "AU2 Part B generates two more mutators; neither part of AU3 generates one; \
          AU4 Part A generates two more; AU4 Part B generates none; \
          AU5 Part A generates none, because it adds no Operation variant; \
@@ -3133,7 +3133,7 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
          MO1 A4c adds CopyClipAttributes; \
          MO2 Part A adds SetClipBlendMode, AddAdjustmentClip, AddSolidClip and SetSolidColor; \
          MO3 adds the seven composite shot operations; MO6 adds SetTitleRevealCurve, SetTitleAnimation and SetTemplateFields; \
-         MO5 adds SetClipTrackMatte; the project format adds SetProjectFormat; layer parenting adds SetClipParent; shapes add AddShapeClip and SetShapeKind; MO4 adds SetClipTimeRemap and TrimRemappedClip"
+         MO5 adds SetClipTrackMatte; the project format adds SetProjectFormat; layer parenting adds SetClipParent; shapes add AddShapeClip and SetShapeKind; MO4 adds SetClipTimeRemap and TrimRemappedClip; MO9 adds AddParticleClip"
     );
     for name in [
         "set_track_mix",
@@ -3250,7 +3250,7 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
             registry_metrics.input_schema_bytes,
             registry_metrics.description_bytes
         ),
-        (186, 588_081, 405_179, 152_256),
+        (187, 596_684, 412_949, 152_923),
         "registry={registry_metrics:?}"
     );
 
@@ -11188,16 +11188,16 @@ async fn mo2_the_served_quad_does_not_move_for_the_twenty_third_measurement() {
     let operations = kinewright_agent::operation_tools().unwrap();
     assert_eq!(
         registry.len(),
-        186,
+        187,
         "IN1 adds two capabilities, IN2 Part A adds propose_fix, MO1 A4a/b/c add six mutators, MO1 Part C adds plan_motion, MO2 Part A adds four mutators, MO2 Part B adds preview_solo; IX1 adds two inspectors; \
          MO3 generates seven composite shot operations and adds get_composite_shot, followed by get_review_range, track_graphic and motion_track; \
          MO6 adds set_title_reveal_curve, set_title_animation, plan_graphic_copy, set_template_fields, list_graphics and plan_graphic; \
-         angle switching adds plan_angle_cuts; MO5 adds set_clip_track_matte; pasting adds plan_paste_clips; the project format adds set_project_format; JA-4 adds get_script_takes; layer parenting adds set_clip_parent; exporting with transparency adds queue_transparent_export; shapes add add_shape_clip and set_shape_kind; MO4 adds set_clip_time_remap, trim_remapped_clip and plan_speed_ramp"
+         angle switching adds plan_angle_cuts; MO5 adds set_clip_track_matte; pasting adds plan_paste_clips; the project format adds set_project_format; JA-4 adds get_script_takes; layer parenting adds set_clip_parent; exporting with transparency adds queue_transparent_export; shapes add add_shape_clip and set_shape_kind; MO4 adds set_clip_time_remap, trim_remapped_clip and plan_speed_ramp; MO9 adds add_particle_clip"
     );
     assert_eq!(
         operations.len(),
-        81,
-        "MO2 Part A adds four Operation variants, MO3 seven, MO6 three, MO5 one, the project format one, layer parenting one, shapes two and MO4 two"
+        82,
+        "MO2 Part A adds four Operation variants, MO3 seven, MO6 three, MO5 one, the project format one, layer parenting one, shapes two, MO4 two and MO9 one"
     );
     assert_eq!(registry.len() - operations.len(), 105);
     // MO2 R25/R30 (review 1 S1): the registry byte trio beside the counts.
@@ -11209,7 +11209,7 @@ async fn mo2_the_served_quad_does_not_move_for_the_twenty_third_measurement() {
             registry_metrics.input_schema_bytes,
             registry_metrics.description_bytes
         ),
-        (186, 588_081, 405_179, 152_256),
+        (187, 596_684, 412_949, 152_923),
         "registry={registry_metrics:?}"
     );
     let state = registry
@@ -14075,6 +14075,8 @@ mod paste_clips;
 #[path = "mcp_server/script_takes.rs"]
 mod script_takes;
 
+#[path = "mcp_server/particles.rs"]
+mod particles;
 #[path = "mcp_server/shapes.rs"]
 mod shapes;
 #[path = "mcp_server/speed_ramps.rs"]

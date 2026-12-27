@@ -591,7 +591,8 @@ impl Document {
             | ClipContent::Freeze(_)
             | ClipContent::Adjustment
             | ClipContent::Solid(_)
-            | ClipContent::Shape(_) => Ok(None),
+            | ClipContent::Shape(_)
+            | ClipContent::Particles(_) => Ok(None),
         }
     }
 }

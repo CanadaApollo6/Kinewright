@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 
 use kinewright_core::{
     COMPOSITE_NAME_MAX_BYTES, Clip, ClipContent, ClipId, CompositeId, CompositeShot, Document,
-    MAIN_TIMELINE, OpError, Operation, ParamValue, SolidColor, TemplateField, TemplateFields,
-    TimeCode, TitleParameterKind, Track, TrackId, TrackKind, drop_unused_mask_windows,
-    title_parameter_descriptor,
+    Effect, MAIN_TIMELINE, OpError, Operation, ParamValue, ParticlePreset, SolidColor,
+    TemplateField, TemplateFields, TimeCode, TitleParameterKind, Track, TrackId, TrackKind,
+    drop_unused_mask_windows, title_parameter_descriptor,
 };
 
 mod built_in;
@@ -430,16 +430,17 @@ fn check_layer(clip: &Clip) -> Result<(), String> {
         ClipContent::Title(_)
         | ClipContent::Solid(_)
         | ClipContent::Shape(_)
+        | ClipContent::Particles(_)
         | ClipContent::Adjustment => {}
         ClipContent::Media | ClipContent::SampleAudio(_) | ClipContent::Freeze(_) => {
             return Err(format!(
-                "Layer {} shows a media file. Only titles, solids, shapes and adjustment layers can be copied.",
+                "Layer {} shows a media file. Only titles, solids, shapes, particles and adjustment layers can be copied.",
                 clip.id
             ));
         }
         ClipContent::Composite(_) => {
             return Err(format!(
-                "Layer {} shows another shot. Only titles, solids, shapes and adjustment layers can be copied.",
+                "Layer {} shows another shot. Only titles, solids, shapes, particles and adjustment layers can be copied.",
                 clip.id
             ));
         }
@@ -479,8 +480,7 @@ fn check_layer(clip: &Clip) -> Result<(), String> {
 
 /// Recreate one layer as clip `id` on `track`, inside the new shot.
 ///
-/// A layer trimmed at its start gets a range that starts at 0. Its position,
-/// length and keys do not depend on where the range starts.
+/// Only particles use the start of a generated layer's range to draw a frame.
 fn copy_layer(
     clip: &Clip,
     id: ClipId,
@@ -538,6 +538,15 @@ fn copy_layer(
             shape: *shape,
             effects: std::mem::take(&mut effects),
         }),
+        ClipContent::Particles(preset) => copy_particles(
+            clip,
+            id,
+            track,
+            *preset,
+            duration,
+            std::mem::take(&mut effects),
+            operations,
+        )?,
         ClipContent::Media
         | ClipContent::SampleAudio(_)
         | ClipContent::Freeze(_)
@@ -565,10 +574,59 @@ fn copy_layer(
             curve: clip.enabled_curve.as_deref().cloned(),
         });
     }
-    if !clip.blend_mode.is_normal() {
+    if !clip.blend_mode.is_normal() || matches!(clip.content, ClipContent::Particles(_)) {
         operations.push(Operation::SetClipBlendMode {
             clip: id,
             blend_mode: clip.blend_mode,
+        });
+    }
+    Ok(())
+}
+
+/// Reproduce the emitter's age with a trim, then return it to its place.
+/// The trim subtracts the source offset from ordinary keys, so add it first.
+fn copy_particles(
+    clip: &Clip,
+    id: ClipId,
+    track: TrackId,
+    preset: ParticlePreset,
+    duration: TimeCode,
+    mut effects: Vec<Effect>,
+    operations: &mut Vec<Operation>,
+) -> Result<(), String> {
+    let start = clip.source_range.start;
+    if start != TimeCode::ZERO {
+        for effect in &mut effects {
+            let curves = effect
+                .keyframes
+                .values_mut()
+                .chain(&mut effect.enabled_curve);
+            for curve in curves.filter(|curve| curve.motion.is_none()) {
+                for key in &mut curve.keyframes {
+                    key.at = key
+                        .at
+                        .checked_add(start)
+                        .ok_or("Particle keys exceed the timeline.")?;
+                }
+            }
+        }
+    }
+    operations.push(Operation::AddParticleClip {
+        track,
+        timeline_start: clip.timeline_start,
+        duration,
+        preset,
+        effects,
+    });
+    if start != TimeCode::ZERO {
+        operations.push(Operation::TrimClip {
+            clip: id,
+            new_source: clip.source_range.clone(),
+        });
+        operations.push(Operation::MoveClip {
+            clip: id,
+            to_track: track,
+            to: clip.timeline_start,
         });
     }
     Ok(())

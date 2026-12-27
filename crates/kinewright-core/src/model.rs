@@ -374,6 +374,8 @@ pub enum ClipContent {
     Composite(CompositeId),
     /// A drawn shape over a project-frame span. Its look is its `shape` effect.
     Shape(crate::ShapeKind),
+    /// A generated particle layer with a keyed `particles` effect.
+    Particles(crate::ParticlePreset),
 }
 
 /// MO2 R3: a solid clip's display-coded sRGB colour.
@@ -453,7 +455,8 @@ impl ClipContent {
             | Self::Adjustment
             | Self::Solid(_)
             | Self::Composite(_)
-            | Self::Shape(_) => None,
+            | Self::Shape(_)
+            | Self::Particles(_) => None,
             Self::Title(title) => Some(title),
         }
     }

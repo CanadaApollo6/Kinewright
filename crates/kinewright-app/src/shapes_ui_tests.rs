@@ -64,8 +64,11 @@ pub(crate) const PICTURE: Draw = |app, ui| {
     app.end_shape_gestures(ui.ctx());
     app.shapes_have_a_picture();
     let response = ui.allocate_rect(ui.max_rect(), egui::Sense::click_and_drag());
-    if let Some(shape) = app.shape_on_picture().filter(|_| !app.drawing_a_shape()) {
-        app.handle_shape_drag(ui, &response, image(), &shape);
+    if let Some(shape) = app
+        .generated_on_picture()
+        .filter(|_| !app.drawing_a_shape())
+    {
+        app.handle_layer_drag(ui, &response, image(), &shape);
     }
     app.draw_shape_on_picture(ui, &response, image());
 };

@@ -2401,7 +2401,8 @@ impl KinewrightApp {
                                 (
                                     ClipContent::Adjustment
                                     | ClipContent::Solid(_)
-                                    | ClipContent::Shape(_),
+                                    | ClipContent::Shape(_)
+                                    | ClipContent::Particles(_),
                                     _,
                                 ) => {
                                     paint_generated_clip(
@@ -3732,6 +3733,7 @@ fn paint_generated_clip(
         }
         ClipContent::Solid(color) => (egui::Color32::from_rgb(color.r, color.g, color.b), "Solid"),
         ClipContent::Shape(kind) => (raised, kind.label()),
+        ClipContent::Particles(preset) => (raised, preset.label()),
         _ => (raised, "Adjustment"),
     };
     painter.rect_filled(rect, radius::SM, fill);

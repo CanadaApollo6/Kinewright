@@ -386,6 +386,7 @@ pub fn operation_tool_name(operation: &Operation) -> &'static str {
         Operation::SetClipParent { .. } => "set_clip_parent",
         Operation::AddShapeClip { .. } => "add_shape_clip",
         Operation::SetShapeKind { .. } => "set_shape_kind",
+        Operation::AddParticleClip { .. } => "add_particle_clip",
     }
 }
 
@@ -564,6 +565,8 @@ fn operation_tool(
     let mut operation_schema = Value::Object(input);
     if variant == "InComposite" {
         describe_shot_edit(&mut operation_schema);
+    } else if variant == "AddParticleClip" {
+        operation_schema["properties"]["effects"]["description"] = particle_documentation().into();
     }
     let mut revisioned_input = serde_json::Map::from_iter([
         ("type".to_owned(), Value::String("object".to_owned())),
@@ -653,6 +656,7 @@ fn operation_tool(
         "SetClipParent" => ", making a clip follow another one, so that it moves, turns and scales with it: layer parenting. A null parent is the only clear".to_owned(),
         "AddShapeClip" => ", drawing a rectangle, rounded rectangle, ellipse, line, arrow or polygon on a video track".to_owned(),
         "SetShapeKind" => ", changing what a shape clip draws while its size and look stay".to_owned(),
+        "AddParticleClip" => ", adding particles (dust, sparks, snow, confetti or embers) from a point or line emitter on a video track".to_owned(),
         _ => String::new(),
     };
     let mut description = format!(
@@ -889,7 +893,10 @@ fn effect_documentation() -> String {
         }
         write!(documentation, "{}(", effect.name)
             .expect("writing effect documentation to a String cannot fail");
-        if effect.name == COLOR_CURVES_EFFECT_NAME {
+        if effect.name == kinewright_core::PARTICLE_EFFECT {
+            documentation
+                .push_str("only on particle clips, see add_particle_clip for controls and ranges");
+        } else if effect.name == COLOR_CURVES_EFFECT_NAME {
             documentation.push_str(&color_curves_pattern_documentation());
         } else if is_lut_color_node(effect.name) {
             documentation.push_str(&lut_node_pattern_documentation(effect.parameters));
@@ -953,6 +960,30 @@ fn effect_documentation() -> String {
         ". cube_lut additionally requires parameters.path as a non-empty text path to a 3D .cube file; intensity_percent remains integer-automatable.",
     );
     documentation
+}
+
+// Both get_capability and Studio expose the field schema. Search only publishes
+// the first sentence of the tool description.
+fn particle_documentation() -> String {
+    let parameters = kinewright_core::effect_descriptor(kinewright_core::PARTICLE_EFFECT)
+        .expect("the particles effect is registered")
+        .parameters;
+    let ranges = parameters
+        .iter()
+        .map(|p| format!("{} {} to {}", p.name, p.min, p.max))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "Omit effects for preset defaults or supply one particles effect, e.g. [{{\"id\":1,\"name\":\"particles\",\"parameters\":{{\"amount\":500}}}}]. \
+         The preset fills missing parameters. Sparks and embers start with Add blend. \
+         Keep the particles effect enabled. Read its id with get_timeline_state. Edit with set_effect_param or set_effect_keyframes at clip-local frames. \
+         Seed keys require \"interpolation\":\"hold\". All other controls support interpolation. \
+         Integer ranges are {ranges}. Amount counts live particles. 10000 basis points is one full dimension. \
+         x and y measure from the top left across frame width and height. Line width uses frame width (0 for a point). \
+         Diameter (size), speed per second and downward gravity per second squared use the shorter side. \
+         Direction runs clockwise from right. Spread is the full cone angle. Both use tenths of a degree. \
+         RGB is sRGB. Shutter controls streaks (360 for a full frame)."
+    )
 }
 
 /// The parameters of a shape's look, for the operation that adds one.
@@ -1411,6 +1442,7 @@ mod tests {
                 // Shapes.
                 "add_shape_clip",
                 "set_shape_kind",
+                "add_particle_clip",
             ]
         );
     }
@@ -1482,9 +1514,39 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(schema.contains("TrimClip") && schema.contains("AddCompositeClip"));
+        assert!(schema.contains("AddParticleClip"));
         assert!(
             !schema.contains("\"InComposite\"") && !schema.contains("RelinkAsset"),
             "what the operation refuses is not offered"
+        );
+    }
+
+    #[test]
+    fn studio_offers_particles_directly_and_inside_shots() {
+        let task = crate::server::task_prepare_edit_plan_tool();
+        let edits = task.input_schema["properties"]["operations"]["items"]["oneOf"]
+            .as_array()
+            .unwrap();
+        let edit = |op: &str| {
+            edits
+                .iter()
+                .find(|item| item["properties"]["op"]["const"] == op)
+                .unwrap()
+        };
+        let add = &edit("add_particle_clip")["properties"];
+        assert!(
+            add["effects"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("size_basis_points")
+        );
+        let inner = &edit("in_composite")["properties"]["operation"]["properties"]["op"]["enum"];
+        assert!(
+            inner
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|name| name == "add_particle_clip")
         );
     }
 

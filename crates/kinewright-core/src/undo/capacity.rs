@@ -111,6 +111,7 @@ inline!(
     LutAssetKind,
     SolidColor,
     crate::ShapeKind,
+    crate::ParticlePreset,
     FreezeFrame,
     InterchangeFormat,
     LossCode,
@@ -648,7 +649,8 @@ impl Heap for ClipContent {
             | Self::Adjustment
             | Self::Solid(_)
             | Self::Composite(_)
-            | Self::Shape(_) => Ok(0),
+            | Self::Shape(_)
+            | Self::Particles(_) => Ok(0),
         }
     }
 }
@@ -680,6 +682,7 @@ impl Preserve for ClipContent {
             Self::Solid(v) => Self::Solid(v.copied(layout)),
             Self::Composite(v) => Self::Composite(v.copied(layout)),
             Self::Shape(v) => Self::Shape(v.copied(layout)),
+            Self::Particles(v) => Self::Particles(v.copied(layout)),
         }
     }
 }
@@ -1143,6 +1146,19 @@ impl Heap for Operation {
                 timeline_start.measured(layout),
                 duration.measured(layout),
                 shape.measured(layout),
+                effects.measured(layout),
+            ]),
+            Self::AddParticleClip {
+                track,
+                timeline_start,
+                duration,
+                preset,
+                effects,
+            } => sum([
+                track.measured(layout),
+                timeline_start.measured(layout),
+                duration.measured(layout),
+                preset.measured(layout),
                 effects.measured(layout),
             ]),
             Self::SetShapeKind { clip, shape } => {

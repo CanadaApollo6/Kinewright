@@ -204,6 +204,15 @@ pub(super) fn reservation(
         .unwrap_or_else(|| document.timeline());
     let operation = operation.edit();
     let (fan_live, fan_encoded) = match operation {
+        // Creation fills the whole parameter map even when the operation
+        // carries no effects. Reserve the same defaults replay will add.
+        O::AddParticleClip { preset, .. } => {
+            let emitter = vec![preset.emitter(crate::EffectId(1))];
+            (
+                emitter.measured(capacity::Allocation::ReplaySafe)?,
+                encoded_bytes(&emitter)?,
+            )
+        }
         O::BreakComposite { clips } => break_fan_out(document, tracks, mix, clips)?,
         O::OverwriteMove { moves } => {
             overwrite_fan_out(timeline, overwrite::coverage(timeline, moves))?
@@ -357,6 +366,7 @@ pub(super) fn reservation(
         | O::AddAdjustmentClip { .. }
         | O::AddSolidClip { .. }
         | O::AddShapeClip { .. }
+        | O::AddParticleClip { .. }
         | O::AddComposite { .. }
         | O::RenameComposite { .. }
         | O::AddCompositeClip { .. }
@@ -431,6 +441,48 @@ mod tests {
     }
 
     use crate::{Clip, ClipContent, ClipId, Command, Effect, EffectId, ParamValue, TimeCode};
+
+    #[test]
+    fn particle_reservation_covers_implicit_and_partial_emitters() {
+        let mut document = Document::default();
+        document.tracks.push(crate::Track {
+            id: crate::TrackId(1),
+            kind: crate::TrackKind::Video,
+            name: None,
+            sync_lock: true,
+            clips: Vec::new(),
+        });
+        for preset in crate::ParticlePreset::ALL {
+            let mut partial = preset.emitter(EffectId(42));
+            partial.parameters.clear();
+            partial
+                .parameters
+                .insert("seed".into(), ParamValue::Integer(i32::MAX.into()));
+            for (supplied, effects) in [("implicit", Vec::new()), ("partial", vec![partial])] {
+                let add = O::AddParticleClip {
+                    track: crate::TrackId(1),
+                    timeline_start: TimeCode::ZERO,
+                    duration: TimeCode(1),
+                    preset,
+                    effects,
+                };
+                let size = DocumentBound::charge(&document).unwrap();
+                let mut budget = ReplayBudget::workspace(u64::MAX).unwrap();
+                let reserved = reservation(&document, &add, size, &mut budget).unwrap();
+                let mut after = document.clone();
+                add.apply(&mut after).unwrap();
+                let grown = DocumentBound::charge(&after).unwrap();
+                assert!(
+                    size.live + reserved.live >= grown.live,
+                    "{preset:?} {supplied} live"
+                );
+                assert!(
+                    size.encoded + reserved.encoded >= grown.encoded,
+                    "{preset:?} {supplied} encoded"
+                );
+            }
+        }
+    }
 
     /// `count` clips of wide footage, 256 on a track, with these effects.
     fn footage(count: u64, effects: &[Effect]) -> Document {

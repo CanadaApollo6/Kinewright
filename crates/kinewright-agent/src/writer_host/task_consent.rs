@@ -218,6 +218,7 @@ fn class_name(name: &str) -> Option<&'static str> {
         | "add_solid_clip"
         | "set_solid_color"
         | "add_shape_clip"
+        | "add_particle_clip"
         | "set_shape_kind"
         | "set_track_sync_lock"
         | "set_track_mix"
@@ -239,6 +240,7 @@ fn inverse_class(op: &Operation) -> Option<&'static str> {
         | "add_title"
         | "add_solid_clip"
         | "add_shape_clip"
+        | "add_particle_clip"
         | "add_adjustment_clip"
         | "add_freeze_frame" => "clip_removal",
         "delete_clip" | "ripple_delete_clip" | "remove_track" | "remove_composite"
@@ -1253,6 +1255,17 @@ mod tests {
                     composite: CompositeId(2),
                     at: TimeCode(0),
                     source: TimeCode(0)..TimeCode(1),
+                },
+                Some("timeline_edit"),
+                Some("clip_removal"),
+            ),
+            (
+                Operation::AddParticleClip {
+                    track: TrackId(1),
+                    timeline_start: TimeCode(0),
+                    duration: TimeCode(1),
+                    preset: kinewright_core::ParticlePreset::Dust,
+                    effects: vec![],
                 },
                 Some("timeline_edit"),
                 Some("clip_removal"),

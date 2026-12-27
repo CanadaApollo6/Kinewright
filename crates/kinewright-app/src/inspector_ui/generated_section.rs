@@ -1,10 +1,11 @@
-//! A shape clip's own controls: what it is, its size, colours and outline.
+//! Keyable controls for shape and particle clips.
 
-use eframe::egui;
+use eframe::egui::{self, emath::Numeric};
 use kinewright_core::{
-    Clip, Effect, LineEnd, Operation, POLYGON_SIDES, SHAPE_CORNER_RADIUS, SHAPE_DRAWN, SHAPE_FILL,
-    SHAPE_FILL_OPACITY, SHAPE_HEIGHT, SHAPE_OUTLINE, SHAPE_OUTLINE_WIDTH, SHAPE_WIDTH, ShapeKind,
-    ShapeLook, SolidColor, TimeCode, effect_descriptor, shape_effect,
+    Clip, Effect, LineEnd, Operation, POLYGON_SIDES, ParticleLook, SHAPE_CORNER_RADIUS,
+    SHAPE_DRAWN, SHAPE_FILL, SHAPE_FILL_OPACITY, SHAPE_HEIGHT, SHAPE_OUTLINE, SHAPE_OUTLINE_WIDTH,
+    SHAPE_WIDTH, ShapeKind, ShapeLook, SolidColor, TimeCode, effect_descriptor, particle_effect,
+    shape_effect,
 };
 
 use super::{
@@ -17,12 +18,60 @@ use crate::{
     theme::{self, color, space, type_size},
 };
 
+pub(super) fn owns(name: &str) -> bool {
+    matches!(
+        name,
+        kinewright_core::SHAPE_EFFECT | kinewright_core::PARTICLE_EFFECT
+    )
+}
+
 /// The clip and frame every row works on.
 struct Row<'a> {
     clip: &'a Clip,
     effect: &'a Effect,
     at: TimeCode,
     duration: TimeCode,
+}
+
+pub(super) fn particle_section(
+    ui: &mut egui::Ui,
+    clip: &Clip,
+    playhead_local: i64,
+    duration: TimeCode,
+    pending: &mut InspectorEdits,
+) {
+    let Some(effect) = particle_effect(clip) else {
+        return;
+    };
+    let row = Row::new(clip, effect, playhead_local, duration);
+    ui.add_space(space::TWO);
+    ui.label(theme::caps_label("PARTICLES", color::TEXT_MUTED));
+    for (label, name) in [
+        ("Emitter X", "x_basis_points"),
+        ("Emitter Y", "y_basis_points"),
+        ("Amount", "amount"),
+        ("Size", "size_basis_points"),
+        ("Speed", "speed_basis_points"),
+        ("Direction", "direction_tenths"),
+        ("Spread", "spread_tenths"),
+        ("Gravity", "gravity_basis_points"),
+        ("Lifetime", "lifetime_ms"),
+        ("Line width", "line_basis_points"),
+        ("Shutter", "shutter_degrees"),
+        ("Seed", "seed"),
+    ] {
+        row.value(ui, label, name, pending);
+    }
+    let look = ParticleLook::at(clip, row.at);
+    let [r, g, b] = [look.red, look.green, look.blue]
+        .map(|channel| u8::try_from(channel).expect("particle colours are in the sRGB byte range"));
+    row.color(
+        ui,
+        "Colour",
+        ["red", "green", "blue"],
+        SolidColor { r, g, b },
+        pending,
+    );
 }
 
 pub(super) fn shape_section(
@@ -36,12 +85,7 @@ pub(super) fn shape_section(
     let Some(effect) = shape_effect(clip) else {
         return;
     };
-    let row = Row {
-        clip,
-        effect,
-        at: TimeCode(playhead_local.clamp(-MAX_KEY_FRAME_OFFSET, MAX_KEY_FRAME_OFFSET)),
-        duration,
-    };
+    let row = Row::new(clip, effect, playhead_local, duration);
     ui.add_space(space::TWO);
     ui.label(theme::caps_label("SHAPE", color::TEXT_MUTED));
     kind_rows(ui, clip, kind, pending);
@@ -175,7 +219,22 @@ fn choice(
     });
 }
 
-impl Row<'_> {
+impl<'a> Row<'a> {
+    fn new(clip: &'a Clip, effect: &'a Effect, local: i64, duration: TimeCode) -> Self {
+        Self {
+            clip,
+            effect,
+            at: TimeCode(local.clamp(-MAX_KEY_FRAME_OFFSET, MAX_KEY_FRAME_OFFSET)),
+            duration,
+        }
+    }
+
+    fn parameter(&self, name: &str) -> &'static kinewright_core::EffectParameterDescriptor {
+        effect_descriptor(&self.effect.name)
+            .and_then(|descriptor| descriptor.parameter(name))
+            .expect("a generated layer parameter")
+    }
+
     /// Keys go in only while the playhead is on the clip.
     fn on_clip(&self) -> bool {
         frame_in_clip(self.at, self.duration)
@@ -187,18 +246,22 @@ impl Row<'_> {
 
     /// What one new value writes: a key at the playhead when it has keys.
     fn write(&self, name: &str, value: i64) -> Operation {
-        motion_static_operation(
+        let parameter = self.parameter(name);
+        let mut operation = motion_static_operation(
             self.clip.id,
             self.effect.id,
             name,
             value,
             self.effect.keyframes.get(name),
             self.at,
-            limits(name),
-        )
+            parameter.min..=parameter.max,
+        );
+        if let Operation::UpsertEffectKeyframe { key, .. } = &mut operation {
+            *key = super::legal_key(&self.effect.name, name, *key);
+        }
+        operation
     }
 
-    /// One stored share, shown as a percentage, with its keys.
     fn value(
         &self,
         ui: &mut egui::Ui,
@@ -206,24 +269,18 @@ impl Row<'_> {
         name: &'static str,
         pending: &mut InspectorEdits,
     ) {
-        let range = limits(name);
-        let neutral = effect_descriptor(&self.effect.name)
-            .and_then(|descriptor| descriptor.parameter(name))
-            .map_or(0, |parameter| parameter.neutral);
+        let parameter = self.parameter(name);
+        let range = parameter.min..=parameter.max;
         let mut value = (self.effect)
             .integer_parameter_at(name, self.at)
-            .unwrap_or(neutral);
+            .unwrap_or(parameter.neutral);
         let field = ui.horizontal(|ui| {
             ui.label(label);
             let editable = self.on_clip() || !self.keyed(name);
             let field = ui.add_enabled(
                 editable,
                 intent_drag_value(&mut value, |field| {
-                    field
-                        .range(range.clone())
-                        .speed(20.0)
-                        .custom_formatter(|value, _| percent(value))
-                        .custom_parser(parsed_percent)
+                    display_units(field.range(range.clone()), name)
                 }),
             );
             badge(ui, self.keyed(name));
@@ -336,11 +393,77 @@ fn badge(ui: &mut egui::Ui, keyed: bool) {
     }
 }
 
-fn limits(name: &str) -> std::ops::RangeInclusive<i64> {
-    let parameter = effect_descriptor(kinewright_core::SHAPE_EFFECT)
-        .and_then(|descriptor| descriptor.parameter(name))
-        .expect("a shape parameter");
-    parameter.min..=parameter.max
+#[derive(Clone, Copy)]
+pub(super) enum DisplayUnit {
+    Integer,
+    Milliseconds,
+    Degrees,
+    Tenths,
+    Percent(&'static str),
+}
+
+impl DisplayUnit {
+    pub(super) fn for_control(name: &str) -> Self {
+        match name {
+            "amount" | "seed" | "red" | "green" | "blue" => Self::Integer,
+            "lifetime_ms" => Self::Milliseconds,
+            "shutter_degrees" => Self::Degrees,
+            "direction_tenths" | "spread_tenths" => Self::Tenths,
+            "speed_basis_points" => Self::Percent("/s"),
+            "gravity_basis_points" => Self::Percent("/s²"),
+            _ => Self::Percent(""),
+        }
+    }
+
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Integer | Self::Tenths => "",
+            Self::Milliseconds => " ms",
+            Self::Degrees => "°",
+            Self::Percent(suffix) => suffix,
+        }
+    }
+
+    pub(super) fn label(self, value: i64) -> String {
+        let mut number = match self {
+            Self::Tenths => degrees(value.to_f64()),
+            Self::Percent(_) => percent(value.to_f64()),
+            _ => value.to_string(),
+        };
+        number.push_str(self.suffix());
+        number
+    }
+}
+
+pub(super) fn display_units<'a>(field: egui::DragValue<'a>, name: &str) -> egui::DragValue<'a> {
+    let unit = DisplayUnit::for_control(name);
+    let field = field.suffix(unit.suffix());
+    match unit {
+        DisplayUnit::Integer | DisplayUnit::Degrees => field.speed(1.0),
+        DisplayUnit::Milliseconds => field.speed(10.0),
+        DisplayUnit::Tenths => field
+            .speed(5.0)
+            .custom_formatter(|value, _| degrees(value))
+            .custom_parser(|text| {
+                let degrees: f64 = text.trim().trim_end_matches('°').trim().parse().ok()?;
+                Some((degrees * 10.0).round())
+            }),
+        DisplayUnit::Percent(_) => {
+            let speed = if name == "size_basis_points" {
+                1.0
+            } else {
+                20.0
+            };
+            field
+                .speed(speed)
+                .custom_formatter(|value, _| percent(value))
+                .custom_parser(parsed_percent)
+        }
+    }
+}
+
+fn degrees(tenths: f64) -> String {
+    format!("{:.1}°", tenths / 10.0)
 }
 
 fn percent(basis_points: f64) -> String {
@@ -359,4 +482,4 @@ fn parsed_percent(text: &str) -> Option<f64> {
 
 #[cfg(test)]
 #[path = "shape_section_tests.rs"]
-mod tests;
+mod shape_section_tests;

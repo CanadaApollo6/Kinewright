@@ -666,6 +666,42 @@ fn a_trimmed_layer_keeps_its_place_length_and_keys() {
 }
 
 #[test]
+fn particles_keep_their_age_keys_and_blend_in_a_graphic_copy() {
+    let mut document = project();
+    let clip = document.next_clip_id().unwrap();
+    let inside = [
+        lane(6, TrackKind::Video, "Light"),
+        Operation::AddParticleClip {
+            track: TrackId(6),
+            timeline_start: TimeCode::ZERO,
+            duration: TimeCode(70),
+            preset: kinewright_core::ParticlePreset::Sparks,
+            effects: vec![effect(1, "particles", "amount", &[(0, 50), (40, 200)])],
+        },
+        Operation::TrimClip {
+            clip,
+            new_source: TimeCode(10)..TimeCode(70),
+        },
+        Operation::MoveClip {
+            clip,
+            to_track: TrackId(6),
+            to: TimeCode::ZERO,
+        },
+        Operation::SetClipBlendMode {
+            clip,
+            blend_mode: BlendMode::Normal,
+        },
+    ];
+    apply_batch(&mut document, &inside.map(|op| op.inside(CARD))).unwrap();
+    assert!(hold(document.composite(CARD).unwrap()).is_err());
+    let plan = copy(&document, "Copy", &[]).unwrap();
+    assert_eq!(
+        look(&applied(&document, &plan), plan.composite),
+        look(&document, CARD)
+    );
+}
+
+#[test]
 fn silent_tracks_and_their_mix_do_not_stop_a_copy() {
     let mut document = project();
     document.composites[0].audio_mix = AudioMix {

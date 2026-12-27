@@ -3273,6 +3273,7 @@ impl KinewrightApp {
                         document.composite_name(*shot).map(str::to_owned)
                     }
                     ClipContent::Shape(shape) => Some(shape.label().to_owned()),
+                    ClipContent::Particles(preset) => Some(preset.label().to_owned()),
                     ClipContent::Adjustment | ClipContent::Solid(_) => None,
                 }
             }
@@ -5548,6 +5549,9 @@ pub(crate) fn operation_status(operation: &Operation) -> String {
         Operation::AddSolidClip { track, .. } => format!("Added solid to track {track}"),
         Operation::AddShapeClip { track, shape, .. } => {
             format!("Added {} to track {track}", shape.label().to_lowercase())
+        }
+        Operation::AddParticleClip { track, preset, .. } => {
+            format!("Added {} to track {track}", preset.label().to_lowercase())
         }
         Operation::SetShapeKind { clip, shape } => {
             format!("Changed clip {clip} to {}", shape.label().to_lowercase())

@@ -18487,15 +18487,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (588_081, 5_660),
+            (596_684, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 405_179,
+            registry_metrics.input_schema_bytes, 412_949,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 152_256,
+            registry_metrics.description_bytes, 152_923,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
@@ -24802,14 +24802,15 @@ mod tests {
     /// MO4 generates `set_clip_time_remap` and `trim_remapped_clip`, and adds
     /// `plan_speed_ramp`.
     /// Shapes generate `add_shape_clip` and `set_shape_kind`.
+    /// MO9 generates `add_particle_clip`.
     /// Layer parenting generates `set_clip_parent`.
     /// `queue_transparent_export` adds one more.
     #[test]
     fn in2_the_registry_grows_by_one_capability() {
         let registry = KinewrightMcp::capability_tools().unwrap();
-        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 186);
+        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 187);
         assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 103);
-        assert_eq!(operation_tools().unwrap().len(), 81);
+        assert_eq!(operation_tools().unwrap().len(), 82);
         let generated = operation_tools().unwrap();
         for name in [
             "upsert_effect_keyframe",
@@ -24836,6 +24837,7 @@ mod tests {
             "set_title_animation",
             "add_shape_clip",
             "set_shape_kind",
+            "add_particle_clip",
         ] {
             assert!(
                 generated.iter().any(|tool| tool.tool.name == name),

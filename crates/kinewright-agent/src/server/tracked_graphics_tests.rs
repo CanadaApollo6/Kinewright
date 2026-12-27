@@ -954,6 +954,72 @@ mod tracked_graphic {
     }
 
     #[test]
+    fn a_saved_track_moves_the_particle_field_without_rekeying_the_emitter() {
+        use crate::tracked_graphics::shared::{self, Target};
+        use kinewright_core::{
+            Keyframe, KeyframeInterpolation, Operation, ParticlePreset, particle_effect,
+        };
+        let (doc, media, args) = scene();
+        let mut doc = saved(doc, &media, &args);
+        let mut layer = doc.tracks[1].clone();
+        layer.id = TrackId(3);
+        layer.clips.clear();
+        doc.tracks.push(layer);
+        Operation::AddParticleClip {
+            track: TrackId(3),
+            timeline_start: TimeCode(10),
+            duration: TimeCode(9),
+            preset: ParticlePreset::Sparks,
+            effects: vec![],
+        }
+        .apply(&mut doc)
+        .unwrap();
+        let clip = doc.tracks[2].clips[0].id;
+        let effect = particle_effect(doc.clip(clip).unwrap()).unwrap().id;
+        for (at, value) in [(0, 2_000), (8, 6_000)] {
+            Operation::UpsertEffectKeyframe {
+                clip,
+                effect,
+                name: "x_basis_points".into(),
+                key: Keyframe {
+                    at: TimeCode(at),
+                    value,
+                    interpolation: KeyframeInterpolation::Linear,
+                    tangent_in: 0,
+                    tangent_out: 0,
+                },
+            }
+            .apply(&mut doc)
+            .unwrap();
+        }
+        let emitter = particle_effect(doc.clip(clip).unwrap()).unwrap().clone();
+        assert_eq!(
+            emitter.keyframes["x_basis_points"].value_at(TimeCode(4)),
+            Some(4_000)
+        );
+        let target = Target::Graphic {
+            motion: TrackMotion::Position,
+        };
+        assert!(shared::targets(&doc, &doc.motion_tracks["Runner"], clip).contains(&target));
+        let attach = shared::attach(&doc, "Runner", clip, target, false).unwrap();
+        apply_batch(&mut doc, &attach).unwrap();
+        let sparks = doc.clip(clip).unwrap();
+        assert_eq!(particle_effect(sparks), Some(&emitter));
+        let transform = sparks
+            .effects
+            .iter()
+            .find(|e| e.name == "transform")
+            .unwrap();
+        let x = &transform.keyframes["x_basis_points"];
+        assert_eq!(x.value_at(TimeCode(0)), Some(0));
+        assert_eq!(x.value_at(TimeCode(8)), Some(750));
+        assert!(shared::follower_current(
+            &doc,
+            &doc.motion_tracks["Runner"].followers[1]
+        ));
+    }
+
+    #[test]
     fn shared_motion_reopens_corrects_two_offsets_once_and_detaches_without_clearing_keys() {
         use crate::tracked_graphics::shared::{self, Target};
         use kinewright_project::project::{ProjectFile, serialize_project_document};

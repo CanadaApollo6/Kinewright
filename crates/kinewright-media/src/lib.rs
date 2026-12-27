@@ -211,6 +211,8 @@ mod mo3_sound_fixtures;
 mod mo4_fixtures;
 #[cfg(test)]
 mod mo5_fixtures;
+#[cfg(test)]
+mod mo9_fixtures;
 /// Generated cameras at one event, and cutting between them from sync to
 /// rendered picture.
 #[cfg(test)]
@@ -320,9 +322,10 @@ pub use room_tone_store::{
 pub use sha256::{sha256_bytes, sha256_file, sha256_reader, source_fingerprint};
 pub use timeline::{
     TimelineAdjustmentLayer, TimelineAudioSegment, TimelineMatte, TimelineMattedLayer,
-    TimelineShapeLayer, TimelineSolidLayer, TimelineSource, TimelineTitleLayer, TimelineVideoLayer,
-    TimelineVisualLayer, TransitionCoverage, TransitionRenderParams, enabled_clip_runs,
-    timeline_audio_segments, timeline_source_at, video_layers_at, visual_layers_at,
+    TimelineParticleLayer, TimelineShapeLayer, TimelineSolidLayer, TimelineSource,
+    TimelineTitleLayer, TimelineVideoLayer, TimelineVisualLayer, TransitionCoverage,
+    TransitionRenderParams, enabled_clip_runs, timeline_audio_segments, timeline_source_at,
+    video_layers_at, visual_layers_at,
 };
 mod carrier;
 pub use carrier::Carrier;

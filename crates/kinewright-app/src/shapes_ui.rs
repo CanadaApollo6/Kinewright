@@ -9,7 +9,7 @@ use kinewright_core::{
 };
 
 use crate::{
-    app::KinewrightApp, mixer_ui::record_strip_rect, shape_handles::ShapeDrag, theme::color,
+    app::KinewrightApp, mixer_ui::record_strip_rect, shape_handles::HandleDrag, theme::color,
 };
 
 /// What a frame is measured in: basis points.
@@ -73,8 +73,8 @@ impl ShapeTool {
 pub(crate) struct Shapes {
     /// The shape the next drag on the picture draws.
     drawing: Option<Drawing>,
-    /// The handle being dragged on a shape that is already there.
-    pub(crate) drag: Option<ShapeDrag>,
+    /// The handle being dragged on a shape or particle clip.
+    pub(crate) drag: Option<HandleDrag>,
     /// Whether there was a picture to work on since the last look.
     pictured: bool,
 }
@@ -204,13 +204,26 @@ impl Drawn {
     }
 }
 
-/// The edit that adds a shape at the playhead for two seconds: on the topmost
-/// video track when it is free there, else on a new one above it.
 fn add_shape(
     document: &Document,
     tool: ShapeTool,
     drawn: Drawn,
     at: TimeCode,
+) -> Result<PastePlan, OpError> {
+    add_layer(document, at, |track, duration| Operation::AddShapeClip {
+        track,
+        timeline_start: at,
+        duration,
+        shape: tool.kind(),
+        effects: starting_effects(tool, drawn),
+    })
+}
+
+/// Place a two-second overlay on the top video track, adding a track if needed.
+pub(crate) fn add_layer(
+    document: &Document,
+    at: TimeCode,
+    clip: impl FnOnce(kinewright_core::TrackId, TimeCode) -> Operation,
 ) -> Result<PastePlan, OpError> {
     let fps = document.fps;
     let half = i64::from(fps.denominator()) / 2;
@@ -232,13 +245,7 @@ fn add_shape(
         new_tracks.push(id);
         id
     };
-    operations.push(Operation::AddShapeClip {
-        track,
-        timeline_start: at,
-        duration,
-        shape: tool.kind(),
-        effects: starting_effects(tool, drawn),
-    });
+    operations.push(clip(track, duration));
     Ok(PastePlan {
         operations,
         clips: vec![document.next_clip_id()?],
