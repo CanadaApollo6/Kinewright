@@ -291,7 +291,8 @@ impl Match {
                         },
                         field.rect,
                     );
-                    if field.has_focus() {
+                    // DragValue keeps editing across a window switch.
+                    if ui.memory(|memory| memory.has_focus(field.id)) {
                         self.editing_center = Some(field.id);
                     }
                     changed |= field.changed();
@@ -382,18 +383,21 @@ impl KinewrightApp {
         if !draft.current(self) {
             self.focused_mut().models.matching = None;
             "Camera match cancelled. The picture changed.".clone_into(&mut self.status);
-        } else if ctx.input(|input| input.events.contains(&egui::Event::WindowFocused(false))) {
+            return;
+        }
+        if let Some(field) = draft.editing_center
+            && ctx.memory(|m| m.had_focus_last_frame(field) && !m.has_focus(field))
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            // Discard the pending text before another panel can take Escape,
+            // even if we also lost window focus in this frame.
+            ctx.data_mut(|data| data.remove_temp::<String>(field));
+        }
+        if ctx.input(|input| input.events.contains(&egui::Event::WindowFocused(false))) {
             // Only a stroke in progress needs to be abandoned on focus loss.
             if let Some(draft) = &mut self.focused_mut().models.matching {
                 draft.stroke = None;
             }
-        } else if let Some(field) = draft.editing_center
-            && ctx.memory(|memory| memory.had_focus_last_frame(field))
-            && escaped_or_left(ctx)
-        {
-            // Another panel can consume Escape before the inspector. Discard
-            // the pending text now so DragValue cannot commit it on focus loss.
-            ctx.data_mut(|data| data.remove_temp::<String>(field));
         } else if !ctx.egui_wants_keyboard_input()
             && !had_focus
             && escaped_or_left(ctx)

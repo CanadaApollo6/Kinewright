@@ -229,6 +229,10 @@ impl Bench {
     }
 
     pub(crate) fn frame(&mut self, events: Vec<egui::Event>, draw: Draw) {
+        self.frame_with_focus(events, true, draw);
+    }
+
+    pub(crate) fn frame_with_focus(&mut self, events: Vec<egui::Event>, focused: bool, draw: Draw) {
         self.time += 0.05;
         let _ = crate::mixer_ui::take_strip_rects();
         let app = &mut self.app;
@@ -236,6 +240,7 @@ impl Bench {
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.screen)),
                 time: Some(self.time),
+                focused,
                 events,
                 ..Default::default()
             },

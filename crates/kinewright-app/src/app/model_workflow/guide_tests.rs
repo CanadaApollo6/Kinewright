@@ -397,50 +397,131 @@ fn camera_guides_survive_window_focus_loss() {
     assert!(bench.rect("model_grid").is_some());
 }
 
-#[test]
-fn escape_in_the_optical_center_field_preserves_the_draft() {
-    fn edit(app: &mut KinewrightApp, ui: &mut egui::Ui) {
-        app.end_shape_gestures(ui.ctx());
-        app.inspector(ui);
+fn edit_center(app: &mut KinewrightApp, ui: &mut egui::Ui) {
+    app.end_shape_gestures(ui.ctx());
+    app.inspector(ui);
+}
+
+fn with_transcript_selection(app: &mut KinewrightApp, ui: &mut egui::Ui) {
+    app.end_shape_gestures(ui.ctx());
+    // Transcript checks Escape before the inspector is drawn.
+    if !ui.ctx().egui_wants_keyboard_input() {
+        assert!(
+            !ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)),
+            "Transcript took Escape from the optical centre"
+        );
     }
-    fn another_panel_first(app: &mut KinewrightApp, ui: &mut egui::Ui) {
-        app.end_shape_gestures(ui.ctx());
-        // The Transcript panel checks its selection before the inspector is drawn.
-        if !ui.ctx().egui_wants_keyboard_input() {
-            ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        }
-        app.inspector(ui);
-    }
-    let dir = TempDirectory::new("camera-field");
-    let (mut bench, _) = camera_bench(&dir, false, false);
-    let image = start(&mut bench);
-    draw(&mut bench, rectangle(image, 0.));
-    let lines = bench.rects("model_guide");
+    app.inspector(ui);
+}
+
+fn type_center(bench: &mut Bench, field: &str, panel: Draw) -> Vec<egui::Rect> {
+    let image = start(bench);
+    draw(bench, rectangle(image, 0.));
     let grid = bench.rects("model_grid");
     assert!(!grid.is_empty());
-    bench.press("model_optical", edit);
-    let cases: [(&str, Draw); 2] = [
-        ("model_optical_x", edit),
-        ("model_optical_y", another_panel_first),
-    ];
-    for (field, draw_fields) in cases {
-        bench.press(field, draw_fields);
-        bench.frame(vec![egui::Event::Text("123".into())], draw_fields);
-        bench.frame(vec![escape_key()], draw_fields);
-        bench.frame(Vec::new(), draw_fields);
-        picture(&mut bench);
-        assert_eq!(bench.rects("model_guide"), lines);
-        assert_eq!(bench.rects("model_grid"), grid);
+    bench.press("model_optical", panel);
+    bench.press(field, panel);
+    bench.frame(vec![egui::Event::Text("123".into())], panel);
+    assert!(bench.shows("123"));
+    grid
+}
+
+fn check_cancelled_center(bench: &mut Bench, grid: &[egui::Rect]) {
+    bench.frame(Vec::new(), edit_center);
+    assert!(bench.shows("960") && bench.shows("540"));
+    picture(bench);
+    assert_eq!(bench.rects("model_grid"), grid);
+    bench.frame(vec![escape_key()], viewer);
+    assert!(bench.app.focused().models.matching.is_none());
+}
+
+#[test]
+fn escape_in_the_optical_center_field_preserves_the_draft() {
+    let dir = TempDirectory::new("camera-field");
+    let (mut bench, _) = camera_bench(&dir, false, false);
+    let grid = type_center(&mut bench, "model_optical_x", edit_center);
+    bench.frame(vec![escape_key()], edit_center);
+    check_cancelled_center(&mut bench, &grid);
+}
+
+#[test]
+fn escape_cancels_the_optical_center_before_transcript() {
+    let dir = TempDirectory::new("camera-transcript");
+    let (mut bench, _) = camera_bench(&dir, false, false);
+    let grid = type_center(&mut bench, "model_optical_y", with_transcript_selection);
+    bench.frame(vec![escape_key()], with_transcript_selection);
+    check_cancelled_center(&mut bench, &grid);
+}
+
+#[test]
+fn escape_cancels_the_optical_center_as_the_window_regains_focus() {
+    let dir = TempDirectory::new("camera-refocus");
+    let (mut bench, _) = camera_bench(&dir, false, false);
+    let grid = type_center(&mut bench, "model_optical_x", with_transcript_selection);
+    bench.frame_with_focus(
+        vec![egui::Event::WindowFocused(false)],
+        false,
+        with_transcript_selection,
+    );
+    bench.frame(
+        vec![egui::Event::WindowFocused(true), escape_key()],
+        with_transcript_selection,
+    );
+    check_cancelled_center(&mut bench, &grid);
+}
+
+#[test]
+fn escape_cancels_the_optical_center_as_the_window_loses_focus() {
+    let dir = TempDirectory::new("camera-blur");
+    let (mut bench, _) = camera_bench(&dir, false, false);
+    let grid = type_center(&mut bench, "model_optical_y", with_transcript_selection);
+    bench.frame_with_focus(
+        vec![escape_key(), egui::Event::WindowFocused(false)],
+        false,
+        with_transcript_selection,
+    );
+    bench.frame(
+        vec![egui::Event::WindowFocused(true)],
+        with_transcript_selection,
+    );
+    check_cancelled_center(&mut bench, &grid);
+}
+
+#[test]
+fn modified_escape_keeps_the_optical_center_text_for_enter() {
+    let dir = TempDirectory::new("camera-shift-escape");
+    let (mut bench, _) = camera_bench(&dir, false, false);
+    let grid = type_center(&mut bench, "model_optical_x", edit_center);
+    for modifiers in [
+        egui::Modifiers::SHIFT,
+        egui::Modifiers::CTRL,
+        egui::Modifiers::ALT,
+    ] {
+        bench.frame(vec![key_event(egui::Key::Escape, modifiers)], edit_center);
+        assert!(bench.shows("123"), "{modifiers:?}");
     }
+    bench.frame(
+        vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+        edit_center,
+    );
+    bench.frame(Vec::new(), edit_center);
+    assert!(bench.shows("123"));
+    picture(&mut bench);
+    assert_ne!(bench.rects("model_grid"), grid);
+    assert!(bench.app.focused().models.matching.is_some());
 }
 
 fn escape_key() -> egui::Event {
+    key_event(egui::Key::Escape, egui::Modifiers::NONE)
+}
+
+fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
     egui::Event::Key {
-        key: egui::Key::Escape,
+        key,
         physical_key: None,
         pressed: true,
         repeat: false,
-        modifiers: egui::Modifiers::NONE,
+        modifiers,
     }
 }
 
@@ -462,6 +543,9 @@ fn escape_outside_the_inspector_leaves_the_camera_guides_alone() {
     bench.frame(vec![escape_key()], text_field);
     picture(&mut bench);
     assert_eq!(bench.rects("model_guide"), lines);
+    // If the focused widget disappears, the next Escape belongs to the guides.
+    bench.frame(Vec::new(), text_field);
+    bench.frame(Vec::new(), |app, ui| app.end_shape_gestures(ui.ctx()));
     bench.frame(vec![escape_key()], viewer);
     assert!(bench.app.focused().models.matching.is_none());
 }
