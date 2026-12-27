@@ -849,19 +849,14 @@ async fn a_plan_puts_a_shot_on_a_model_screen_and_takes_it_off() {
 
     // A clear is spelled out: leaving the screen out is an error, not a clear.
     let omitted = json!([{"op":"set_model_screen","clip":1}]);
+    let refusal = prepare_plan(client, 4, omitted).await;
+    assert_eq!(refusal.is_error, Some(true), "{refusal:?}");
+    let message = &refusal.content[0].as_text().unwrap().text;
     assert!(
-        client
-            .call_tool(
-                CallToolRequestParams::new("prepare_edit_plan").with_arguments(
-                    json!({"expected_revision":4,"operations":omitted})
-                        .as_object()
-                        .unwrap()
-                        .clone(),
-                ),
-            )
-            .await
-            .map_or(true, |reply| reply.is_error == Some(true))
+        message.contains("screen") && message.contains("missing"),
+        "{message}"
     );
+    assert_eq!(revision(&project).await, 4);
     let keyed = query_document(&project.core);
     mo3_commit(
         client,

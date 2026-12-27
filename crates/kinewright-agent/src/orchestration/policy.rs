@@ -2751,13 +2751,16 @@ mod tests {
         allowed.scope.objects.remove("track:20");
         allowed.scope.tracks.remove("track:20");
         allowed.scope.objects.remove(&format!("composite:{outer}"));
-        // A gain edit can also be made on the video clip's own sound.
-        for source in [2, 1] {
+        // The audio role can only edit the audio track. A director can
+        // also change the gain on the video clip's own sound.
+        for (source, role) in [(2, Role::Audio), (1, Role::Director)] {
+            let mut task = allowed.clone();
+            task.role = role;
             let change = [audio(source, -40).inside(SHOT)];
-            allowed.validate_batch(&document, &change).unwrap();
+            task.validate_batch(&document, &change).unwrap();
             let mut edited = document.clone();
             apply_batch(&mut edited, &change).unwrap();
-            allowed.validate_history_change(&edited, &document).unwrap();
+            task.validate_history_change(&edited, &document).unwrap();
         }
 
         let player = document

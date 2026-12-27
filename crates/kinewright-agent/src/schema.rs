@@ -484,7 +484,7 @@ pub(crate) fn describe_task_shot_operation(name: &str, variant: &mut Value) {
             "Edit inside a composite shot. Frames are the shot's own, and track and clip ids are those listed for that shot in the timeline evidence. Use one in_composite per edit."
         }
         "set_model_screen" => {
-            "Show a composite shot on a surface of a model clip that already shows one, or take it off with a null screen. Repeat the part named in the clip's content."
+            "Show a shot on a model clip using the exact part key for that model. To change shots, reuse the part in the clip’s content. Set screen to null to clear it."
         }
         _ => return,
     };
