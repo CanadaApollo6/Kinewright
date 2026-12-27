@@ -34,11 +34,25 @@ fn separates(character: char) -> bool {
 impl KinewrightApp {
     /// Runs the composer's `/decisions` command. Returns `false` when it holds
     /// other text. A refused command stays in the composer.
-    pub(super) fn submit_decision(&mut self) -> bool {
+    pub(crate) fn submit_decision(&mut self) -> bool {
         let Some(command) = command(&self.active_thread().input) else {
             return false;
         };
-        let result = run(self.focused_mut(), &command);
+        self.show_decision(&command);
+        true
+    }
+
+    pub(super) fn complete_decision(&mut self) {
+        let input = &self.active_thread().input;
+        let prefix = input.trim();
+        if prefix.starts_with('/') && COMMAND.starts_with(prefix) {
+            // Remove only the matched word. The parser must see pasted line breaks.
+            self.show_decision(&input.replacen(prefix, "", 1));
+        }
+    }
+
+    fn show_decision(&mut self, command: &str) {
+        let result = run(self.focused_mut(), command);
         let thread = self.active_thread_mut();
         if result.is_ok() {
             thread.input.clear();
@@ -47,7 +61,6 @@ impl KinewrightApp {
             thread.chat.pop();
         }
         thread.chat.push(ChatEntry::Decisions(result));
-        true
     }
 }
 

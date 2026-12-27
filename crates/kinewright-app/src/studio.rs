@@ -1626,6 +1626,49 @@ impl KinewrightApp {
             });
         });
     }
+    fn studio_composer_input(&mut self, ui: &mut egui::Ui) -> egui::Response {
+        let snapshot = self
+            .presenter
+            .bound()
+            .and_then(|cell| cell.context.map(|c| c.snapshot.clone()));
+        let input_id = egui::Id::new(("studio-composer-input", self.focused().id));
+        let width = (ui.available_width() - 2.0 * 32.0 - 3.0 * space::ONE).max(40.0);
+        let thread = self.active_thread_mut();
+        let edit = crate::chat_ui::composer_edit(&mut thread.input)
+            .desired_rows(1)
+            .id(input_id)
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 8)))
+            .font(egui::FontId::proportional(13.0))
+            .text_color(po0::TEXT)
+            .hint_text(
+                egui::RichText::new("Leave a note at this moment, or ask the team…")
+                    .color(po0::TEXT_3),
+            );
+        let response = ui.allocate_ui_with_layout(
+            egui::vec2(width, 32.0),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(32.0)
+                    .min_scrolled_height(32.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| ui.add(edit))
+                    .inner
+            },
+        );
+        crate::mixer_ui::record_strip_rect("compact-input", response.response.rect);
+        let response = response.inner;
+        if response.changed()
+            && self.focused().studio.draft_snapshot.is_none()
+            && !self.active_thread().input.is_empty()
+        {
+            self.focused_mut().studio.draft_snapshot = snapshot;
+        }
+        if response.changed() && self.active_thread().input.is_empty() {
+            self.focused_mut().studio.draft_snapshot = None;
+        }
+        response
+    }
     fn studio_composer(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
         ui.painter().add(
@@ -1657,34 +1700,7 @@ impl KinewrightApp {
                 ui.spacing_mut().item_spacing.x = space::ONE;
                 time_chip(ui, at, fps, letter);
                 ui.add_space(space::ONE);
-                let snapshot = self
-                    .presenter
-                    .bound()
-                    .and_then(|cell| cell.context.map(|c| c.snapshot.clone()));
-                let input_id = egui::Id::new(("studio-composer-input", self.focused().id));
-                let width = (ui.available_width() - 2.0 * 32.0 - 3.0 * space::ONE).max(40.0);
-                let thread = self.active_thread_mut();
-                let response = ui.add_sized(
-                    [width, 32.0],
-                    egui::TextEdit::singleline(&mut thread.input)
-                        .id(input_id)
-                        .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 8)))
-                        .font(egui::FontId::proportional(13.0))
-                        .text_color(po0::TEXT)
-                        .hint_text(
-                            egui::RichText::new("Leave a note at this moment, or ask the team…")
-                                .color(po0::TEXT_3),
-                        ),
-                );
-                if response.changed()
-                    && self.focused().studio.draft_snapshot.is_none()
-                    && !self.active_thread().input.is_empty()
-                {
-                    self.focused_mut().studio.draft_snapshot = snapshot;
-                }
-                if response.changed() && self.active_thread().input.is_empty() {
-                    self.focused_mut().studio.draft_snapshot = None;
-                }
+                let response = self.studio_composer_input(ui);
                 let can_record = self.can_record();
                 if round_button(
                     ui,
@@ -1705,7 +1721,7 @@ impl KinewrightApp {
                 }
                 let can_send = !self.focused().ja1_read_only()
                     && !self.active_thread().input.trim().is_empty();
-                if round_button(
+                let send = round_button(
                     ui,
                     Icon::ArrowUp,
                     "Send",
@@ -1713,9 +1729,15 @@ impl KinewrightApp {
                     32.0,
                     Round::Send,
                     can_send,
-                )
-                .clicked()
-                {
+                );
+                crate::mixer_ui::record_strip_rect("compact-send", send.rect);
+                let enter = can_send && crate::chat_ui::composer_entered(&response);
+                if (send.clicked() || enter) && self.submit_decision() {
+                    let studio = &mut self.focused_mut().studio;
+                    studio.tab = Tab::Commentary;
+                    studio.jump = true;
+                    studio.draft_snapshot = None;
+                } else if send.clicked() {
                     self.start_agent_turn();
                 }
             },

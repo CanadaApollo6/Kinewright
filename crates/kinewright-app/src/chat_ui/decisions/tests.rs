@@ -400,6 +400,10 @@ fn suggestions_and_longer_words_keep_their_own_meaning() {
 
     write(&mut bench, "/decisions");
     bench.press("slash-suggestion", PANEL);
+    assert!(matches!(
+        bench.app.active_thread().chat.last(),
+        Some(ChatEntry::Decisions(Ok(_)))
+    ));
     assert_eq!(input(&bench), "");
     assert_eq!(prompts(&bench), ["/help"]);
     assert_eq!(heard.try_iter().count(), 0);
@@ -443,4 +447,23 @@ fn times_are_shown_as_utc_dates_across_leap_days_and_year_ends() {
     ] {
         assert_eq!(super::utc(seconds), shown);
     }
+}
+
+#[test]
+fn completing_a_decision_suggestion_keeps_pasted_line_breaks_for_validation() {
+    let dir = TempDirectory::new("composer-decisions-short");
+    let mut bench = saved(&dir);
+    let heard = listen(&mut bench);
+    for text in ["\n/dec", "/dec\n", "/dec\t", "/dec\r\n"] {
+        run(&mut bench, By::Enter, text);
+        assert_eq!(input(&bench), text);
+        assert!(bench.shows("Use one line"), "{text:?}");
+    }
+    write(&mut bench, "/dec\n");
+    bench.press("slash-suggestion", PANEL);
+    assert_eq!(input(&bench), "/dec\n");
+    run(&mut bench, By::Enter, "/dec");
+    assert!(input(&bench).is_empty());
+    assert!(bench.shows("No standing decisions."));
+    assert_eq!(heard.try_iter().count(), 0);
 }

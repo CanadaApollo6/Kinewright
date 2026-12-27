@@ -28,6 +28,29 @@ use crate::{
 
 mod decisions;
 
+pub(crate) fn composer_edit(input: &mut String) -> egui::TextEdit<'_> {
+    // Single-line edits silently turn pasted line breaks into spaces.
+    egui::TextEdit::multiline(input)
+        .return_key(egui::KeyboardShortcut::new(
+            egui::Modifiers::SHIFT,
+            egui::Key::Enter,
+        ))
+        .desired_width(f32::INFINITY)
+}
+
+pub(crate) fn composer_entered(response: &egui::Response) -> bool {
+    response.has_focus()
+        && response.ctx.input(|input| {
+            input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. }
+                        if !modifiers.shift
+                )
+            })
+        })
+}
+
 const AGENT_HARNESS_MEMORY_ID: &str = "kinewright-agent-harness";
 
 /// How many harnesses the app knows about, taken from the agent crate's
@@ -1051,13 +1074,13 @@ impl KinewrightApp {
     /// local commands act instantly and log themselves to the stream.
     fn run_slash_command(&mut self, command: &'static crate::slash::SlashCommand) {
         use crate::slash::SlashAction;
-        let submitted = match command.action {
-            SlashAction::Prompt(template) => Some(template),
-            SlashAction::Decisions => Some(decisions::COMMAND),
-            _ => None,
-        };
-        if let Some(text) = submitted {
-            text.clone_into(&mut self.active_thread_mut().input);
+        if matches!(command.action, SlashAction::Decisions) {
+            self.complete_decision();
+            return;
+        }
+        self.active_thread_mut().input.clear();
+        if let SlashAction::Prompt(template) = command.action {
+            template.clone_into(&mut self.active_thread_mut().input);
             self.start_agent_turn();
             return;
         }
@@ -2501,34 +2524,16 @@ impl KinewrightApp {
             .show(ui, |ui| {
                 ui.add_enabled(
                     !self.projects[project_index].threads[active_thread].running,
-                    egui::TextEdit::multiline(
-                        &mut self.projects[project_index].threads[active_thread].input,
-                    )
-                    .id(composer_id)
-                    // Enter submits, so it must not edit the text first.
-                    .return_key(egui::KeyboardShortcut::new(
-                        egui::Modifiers::SHIFT,
-                        egui::Key::Enter,
-                    ))
-                    .desired_rows(3)
-                    .desired_width(f32::INFINITY)
-                    .frame(egui::Frame::NONE)
-                    .hint_text("Describe an edit, or / for commands"),
+                    composer_edit(&mut self.projects[project_index].threads[active_thread].input)
+                        .id(composer_id)
+                        .desired_rows(3)
+                        .frame(egui::Frame::NONE)
+                        .hint_text("Describe an edit, or / for commands"),
                 )
             });
         let input_response = input_frame.inner;
         crate::mixer_ui::record_strip_rect("agent-composer", input_response.rect);
-        if input_response.has_focus()
-            && ui.input(|input| {
-                input.events.iter().any(|event| {
-                    matches!(
-                        event,
-                        egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. }
-                            if !modifiers.shift
-                    )
-                })
-            })
-        {
+        if composer_entered(&input_response) {
             // This frame may have changed the text since the suggestions were listed.
             let input = &self.projects[project_index].threads[active_thread].input;
             let suggested = crate::slash::matching_commands(input);
@@ -2538,9 +2543,6 @@ impl KinewrightApp {
             }
         }
         if let Some(command) = run_command {
-            self.projects[project_index].threads[active_thread]
-                .input
-                .clear();
             self.run_slash_command(command);
         }
         ui.add_space(-ui.spacing().item_spacing.y);
