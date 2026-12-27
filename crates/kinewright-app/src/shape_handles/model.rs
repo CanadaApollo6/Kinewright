@@ -45,24 +45,29 @@ fn light_handle(
     center: egui::Pos2,
     radius: f32,
     look: &ModelLook,
-) -> (egui::Pos2, f32) {
-    // Map the whole angular range to a strip clear of the rotation ring.
-    let span = (radius * 3.).min(image.width() - REACH * 2.).max(1.);
-    let tenths_per_point = 7200. / span;
-    let gap = radius + 2. * REACH + span / 8.;
-    let side = if center.y - gap - span / 8. < image.top() + REACH {
-        1.
-    } else {
-        -1.
-    };
-    let origin = center + egui::vec2(0., side * gap);
-    let offset = egui::vec2(
-        f32::from_f64(look.light_azimuth_tenths.to_f64()),
-        -f32::from_f64(look.light_elevation_tenths.to_f64()),
-    ) / tenths_per_point;
-    let light = image
-        .shrink(REACH.min(image.size().min_elem() * 0.45))
-        .clamp(origin + offset);
+) -> Option<(egui::Pos2, egui::Vec2)> {
+    // Keep the full range of both angles clear of the ring's hit area.
+    // A short viewer has room beside the ring even when neither end fits.
+    let bounds = image.shrink(REACH);
+    let gap = egui::Vec2::splat(radius + 2. * REACH + 1.);
+    let mut slots = [bounds; 4];
+    slots[0].max.x = bounds.max.x.min(center.x - gap.x);
+    slots[1].min.x = bounds.min.x.max(center.x + gap.x);
+    slots[2].min.y = bounds.min.y.max(center.y + gap.y);
+    slots[3].max.y = bounds.max.y.min(center.y - gap.y);
+    let preferred = egui::vec2(3., 0.75) * radius;
+    let (slot, span) = slots
+        .into_iter()
+        .map(|rect| (rect, rect.size().min(preferred)))
+        .filter(|(_, size)| size.min_elem() >= 4.)
+        .max_by(|(_, a), (_, b)| (a.x * a.y).total_cmp(&(b.x * b.y)))?;
+    let origin = center.max(slot.min + span * 0.5).min(slot.max - span * 0.5);
+    let tenths_per_point = egui::vec2(7200., 1800.) / span;
+    let light = origin
+        + egui::vec2(
+            f32::from_f64(look.light_azimuth_tenths.to_f64()),
+            -f32::from_f64(look.light_elevation_tenths.to_f64()),
+        ) / tenths_per_point;
     let stroke = egui::Stroke::new(1.5, color::STATUS_WARNING);
     painter.circle(light, 10., color::LETTERBOX, egui::Stroke::NONE);
     painter.circle_stroke(light, 4., stroke);
@@ -74,7 +79,9 @@ fn light_handle(
         "model_light",
         egui::Rect::from_center_size(light, egui::Vec2::splat(2. * REACH)),
     );
-    (light, tenths_per_point)
+    // A narrow strip shortens the handle's travel, not the drag needed
+    // for a full turn.
+    Some((light, egui::vec2(7200., 1800.) / preferred))
 }
 
 #[derive(Clone, Copy)]
@@ -134,16 +141,19 @@ impl KinewrightApp {
             egui::Rect::from_center_size(center, egui::Vec2::splat(radius * 2.0)),
         );
 
-        let (light, tenths_per_point) = light_handle(&painter, image, center, radius, &look);
-        let near_light = |p: egui::Pos2| image.contains(p) && p.distance(light) <= REACH;
-        if let Some(origin) = pressed_at(ui, response).filter(|p| near_light(*p)) {
-            self.focused_mut().models.cancel_pick();
-            self.grab_handle(clip, at, origin, Handle::Light { tenths_per_point });
-            return;
-        }
-        if response.hover_pos().is_some_and(near_light) {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-            return;
+        if let Some((light, tenths_per_point)) =
+            light_handle(&painter, image, center, radius, &look)
+        {
+            let near_light = |p: egui::Pos2| image.contains(p) && p.distance(light) <= REACH;
+            if let Some(origin) = pressed_at(ui, response).filter(|p| near_light(*p)) {
+                self.focused_mut().models.cancel_pick();
+                self.grab_handle(clip, at, origin, Handle::Light { tenths_per_point });
+                return;
+            }
+            if response.hover_pos().is_some_and(near_light) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                return;
+            }
         }
         let hit = |p: egui::Pos2| image.contains(p) && p.distance(center) <= radius + REACH;
         let on_ring = |p: egui::Pos2| p.distance(center) >= radius - REACH;

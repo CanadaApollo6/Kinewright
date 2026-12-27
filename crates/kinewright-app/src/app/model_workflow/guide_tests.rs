@@ -304,3 +304,121 @@ fn model_camera_rejects_an_old_picture_and_quits_when_the_open_timeline_changes(
     assert!(bench.app.focused().models.matching.is_none());
     assert_eq!(bench.document(), before);
 }
+
+#[test]
+fn model_camera_match_survives_scrolling_between_the_picture_and_controls() {
+    let dir = TempDirectory::new("camera-dock");
+    let (mut bench, _) = camera_bench(&dir, false, false);
+    bench.screen = egui::vec2(800., 360.);
+    bind_picture(&mut bench);
+    let dock = KinewrightApp::monitor_dock;
+    let scroll = |bench: &mut Bench, y: f32, delta: f32| {
+        let pointer = egui::pos2(100., y);
+        bench.frame(vec![egui::Event::PointerMoved(pointer)], dock);
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0., delta),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        };
+        bench.frame(vec![wheel], dock);
+        for _ in 0..15 {
+            bench.frame(Vec::new(), dock);
+        }
+    };
+    scroll(&mut bench, 70., 0.);
+    let before = bench.document();
+    let program = bench.rect("program_picture").unwrap();
+    let button = bench.rect("model_match").unwrap();
+    assert!(button.center().y > bench.screen.y, "{button:?}");
+    // The inspector has its own scrollbar inside the monitor dock.
+    let reach = |bench: &mut Bench, name: &str| {
+        for y in [70., 305., 305.] {
+            let rect = bench.rect(name).unwrap();
+            if (310. ..350.).contains(&rect.center().y) {
+                return;
+            }
+            scroll(bench, y, 326. - rect.center().y);
+        }
+        let target = bench.rect(name).unwrap();
+        assert!(
+            (310. ..350.).contains(&target.center().y),
+            "{name} {target:?}"
+        );
+    };
+    reach(&mut bench, "model_match");
+    let target = bench.rect("model_match").unwrap();
+    assert!(bench.app.can_match_camera(), "not enabled at {target:?}");
+    bench.press("model_match", dock);
+    assert!(
+        bench.app.focused().models.matching.is_some(),
+        "missed {target:?} now at {:?} ({:?})",
+        bench.rect("model_match"),
+        bench.rect("program_picture")
+    );
+    scroll(&mut bench, 70., 900.);
+    scroll(&mut bench, 70., 900.);
+    assert!(bench.rect("model_cancel").is_some(), "{}", bench.app.status);
+    let image = bench.rect("program_picture").unwrap();
+    assert!((image.center() - program.center()).length() < 1.);
+    let [a, b, c, d] = rectangle(image, 0.);
+    for (from, to) in [(a, b), (d, c), (b, c), (a, d)] {
+        bench.drag(from, to, dock);
+    }
+    bench.frame(Vec::new(), dock);
+    assert_eq!(bench.rects("model_guide").len(), 4);
+    assert!(bench.rects("model_grid").len() > 2);
+    assert_eq!(bench.document(), before);
+    reach(&mut bench, "model_confirm");
+    bench.press("model_confirm", dock);
+    bench.settle();
+    let Some(ModelCamera::Matched(camera)) = model(&bench).content.model_camera() else {
+        panic!("{}", bench.app.status);
+    };
+    assert!(camera.lens_um.abs_diff(36_000) < 5, "{camera:?}");
+    bench.app.undo();
+    bench.settle();
+    assert_eq!(before, bench.document());
+}
+
+#[test]
+fn camera_guides_survive_window_focus_loss() {
+    let dir = TempDirectory::new("camera-focus");
+    let (mut bench, _) = camera_bench(&dir, false, false);
+    let image = start(&mut bench);
+    draw(&mut bench, rectangle(image, 0.));
+    let lines = bench.rects("model_guide");
+    bench.frame(vec![egui::Event::WindowFocused(false)], viewer);
+    bench.frame(vec![egui::Event::WindowFocused(true)], viewer);
+    assert_eq!(bench.rects("model_guide"), lines);
+    assert!(bench.rect("model_grid").is_some());
+}
+
+#[test]
+fn escape_in_the_optical_center_field_preserves_the_draft() {
+    fn edit(app: &mut KinewrightApp, ui: &mut egui::Ui) {
+        app.end_shape_gestures(ui.ctx());
+        app.inspector(ui);
+    }
+    let dir = TempDirectory::new("camera-field");
+    let (mut bench, _) = camera_bench(&dir, false, false);
+    let image = start(&mut bench);
+    draw(&mut bench, rectangle(image, 0.));
+    let lines = bench.rects("model_guide");
+    bench.press("model_optical", edit);
+    bench.press("model_optical_x", edit);
+    bench.frame(vec![egui::Event::Text("123".into())], edit);
+    bench.frame(
+        vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        edit,
+    );
+    picture(&mut bench);
+    assert_eq!(bench.rects("model_guide"), lines);
+    assert!(bench.rect("model_grid").is_some());
+}

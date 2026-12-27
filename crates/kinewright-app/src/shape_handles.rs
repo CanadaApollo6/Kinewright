@@ -249,7 +249,7 @@ enum Handle {
     },
     Ring(model::Ring),
     Light {
-        tenths_per_point: f32,
+        tenths_per_point: egui::Vec2,
     },
     Position {
         placement: Placement,
@@ -359,8 +359,8 @@ impl HandleDrag {
             }
             Handle::Light { tenths_per_point } => {
                 return self.drag_axes([
-                    ("light_azimuth_tenths", step.x * tenths_per_point),
-                    ("light_elevation_tenths", -step.y * tenths_per_point),
+                    ("light_azimuth_tenths", step.x * tenths_per_point.x),
+                    ("light_elevation_tenths", -step.y * tenths_per_point.y),
                 ]);
             }
             Handle::Shape { layout, grip } => (layout, *grip),

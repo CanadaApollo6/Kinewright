@@ -421,3 +421,47 @@ fn model_light_drag_keys_both_angles_in_one_undo() {
     bench.settle();
     assert_eq!(bench.document(), before);
 }
+
+#[test]
+fn compact_model_view_keeps_the_light_clear_of_the_ring() {
+    fn small(app: &mut KinewrightApp, ui: &mut egui::Ui) {
+        app.end_shape_gestures(ui.ctx());
+        app.program_viewer(ui, 110.);
+    }
+    let mut bench = bench();
+    bench.screen = egui::vec2(181., 220.);
+    bench.show_picture([640, 360]);
+    for _ in 0..3 {
+        bench.frame(Vec::new(), small);
+    }
+    let image = bench.rect("program_picture").unwrap();
+    let ring = bench.rect("model_ring").unwrap();
+    let light = bench.rect("model_light").unwrap();
+    assert!(image.width() < 182. && image.height() < 103., "{image:?}");
+    assert!(image.contains_rect(light), "{image:?} {light:?}");
+    assert!(
+        ring.center().distance(light.center()) >= ring.width() * 0.5 + 2. * super::REACH,
+        "{image:?} {ring:?} {light:?}"
+    );
+    let before = bench.document();
+    bench.drag(light.center(), light.center() + egui::vec2(0., 12.), small);
+    bench.settle();
+    bench.frame(Vec::new(), small);
+    let moved = bench.rect("model_light").unwrap();
+    assert!(
+        (moved.center().y - light.center().y - 12.).abs() < 0.2,
+        "{light:?} -> {moved:?}"
+    );
+    assert_ne!(bench.document(), before);
+    bench.app.undo();
+    bench.settle();
+    assert_eq!(before, bench.document());
+    bench.drag(ring.center_bottom(), ring.right_center(), small);
+    bench.settle();
+    let look = ModelLook::at(model(&bench), TimeCode(10));
+    assert_eq!(look.rotation_z_tenths, 900);
+    assert_eq!(
+        look.light_elevation_tenths,
+        ModelLook::default().light_elevation_tenths
+    );
+}

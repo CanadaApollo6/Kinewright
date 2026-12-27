@@ -23,6 +23,7 @@ pub(super) struct Match {
     active: usize,
     stroke: Option<Stroke>,
     center: Option<Point>,
+    optical_field: Option<egui::Id>,
     fit: Option<Result<Fit, String>>,
 }
 
@@ -274,6 +275,9 @@ impl Match {
                         },
                         field.rect,
                     );
+                    if field.has_focus() {
+                        self.optical_field = Some(field.id);
+                    }
                     changed |= field.changed();
                 }
             });
@@ -348,6 +352,7 @@ impl KinewrightApp {
             lines: [None; 4],
             active: 0,
             center: None,
+            optical_field: None,
             stroke: None,
             fit: None,
         });
@@ -360,7 +365,18 @@ impl KinewrightApp {
         if !draft.current(self) {
             self.focused_mut().models.matching = None;
             "Camera match cancelled. The picture changed.".clone_into(&mut self.status);
-        } else if escaped_or_left(ctx) {
+        } else if ctx.input(|input| input.events.contains(&egui::Event::WindowFocused(false))) {
+            // Only a stroke in progress needs to be abandoned on focus loss.
+            if let Some(draft) = &mut self.focused_mut().models.matching {
+                draft.stroke = None;
+            }
+        } else if !ctx.egui_wants_keyboard_input()
+            // Egui clears focus at the start of the Escape frame.
+            && !draft.optical_field.is_some_and(|id| ctx.memory(|m| m.had_focus_last_frame(id)))
+            && escaped_or_left(ctx)
+            && let Some(draft) = &mut self.focused_mut().models.matching
+            && draft.stroke.take().is_none()
+        {
             self.focused_mut().models.matching = None;
         }
     }
