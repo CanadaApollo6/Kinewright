@@ -349,3 +349,54 @@ fn shutter_keeps_a_held_anchor_but_blurs_the_continuous_half_of_a_move() {
         );
     }
 }
+
+#[test]
+fn two_open_shutters_request_the_reversed_screen_video_once_per_frame() {
+    use kinewright_core::ClipContent;
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    crate::initialize_ffmpeg().unwrap();
+    let temp = TempDirectory::new("shutter-video");
+    let mut renderer = FrameRenderer::legacy_fixture(gpu);
+    let mut doc = nested_displays(&temp, &mut renderer);
+    let (_media, asset) = crate::mo4_fixtures::counting((320, 80), 60, 10);
+    let inner = &mut doc.composites[0];
+    inner.fps = asset.fps;
+    inner.duration = asset.duration;
+    inner.tracks[0].clips.truncate(1);
+    let video = &mut inner.tracks[0].clips[0];
+    video.asset = asset.id;
+    video.content = ClipContent::Media;
+    video.source_range.end = asset.duration;
+    doc.media_pool.push(asset);
+    // The same address is revisited after the cut. Count requests, including
+    // a cache hit, to distinguish staging once from decoding per sample.
+    let sharp = reversed_counting_screen(&mut doc);
+    for (id, clip) in [
+        (55, &mut doc.tracks[1].clips[0]),
+        (56, &mut doc.composites[1].tracks[0].clips[0]),
+    ] {
+        clip.effects
+            .push(effect(id, "model_shutter", &[("shutter_degrees", 360)]));
+    }
+    let blurred = reversed_counting_screen(&mut doc);
+    let mut pictures = vec![];
+    for at in [0, 15, 16, 32, 5, 16] {
+        let before = renderer.video_requests;
+        let reference = working(&mut renderer, &sharp, at);
+        assert_eq!(renderer.video_requests - before, 1);
+        let actual = working(&mut renderer, &blurred, at);
+        assert_eq!(renderer.video_requests - before, 2, "nested frame {at}");
+        let max = reference
+            .pixels
+            .iter()
+            .zip(&actual.pixels)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0_f32, f32::max);
+        assert!(max < 0.005, "frame {at}, maximum channel error {max}");
+        pictures.push(reference.pixels);
+    }
+    assert_ne!(pictures[1], pictures[2], "the clock moves across the cut");
+    assert_eq!(pictures[2], pictures[5]);
+}

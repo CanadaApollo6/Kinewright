@@ -57,11 +57,33 @@ fn screen_retains_one_extra_working_texture_until_gpu_completion() {
         look: ModelLook::default(),
         floor: None,
     };
-    let charge = |show| {
+    let charge = |show, exposed| {
+        use crate::{
+            mo2_fixtures::{effect, solid},
+            model::exposure::{Exposure, Shutter},
+        };
+        use kinewright_core::{BlendMode, TimeCode};
+        use std::sync::Arc;
+        let mut model = model.clone();
+        if exposed {
+            let clip = solid(
+                1,
+                [0; 3],
+                BlendMode::Normal,
+                vec![effect(1, "model_shutter", &[("shutter_degrees", 180)])],
+            );
+            let shutter = Shutter::at(&clip, TimeCode(3), &clip.effects).unwrap();
+            model.exposure = Some(Arc::new(Exposure {
+                shutter: Arc::new(shutter),
+                seconds: 0.125,
+                frame_duration: 1. / 24.,
+                camera: None,
+            }));
+        }
         let compositor = Compositor::new(gpu.clone());
         let before = gpu.ledger().live_bytes();
         let input = Display {
-            model: model.clone(),
+            model,
             show,
             size: (57, 39),
         };
@@ -81,8 +103,20 @@ fn screen_retains_one_extra_working_texture_until_gpu_completion() {
                 &mut frame,
             )
             .unwrap();
-        assert_eq!(frame.snapshots.len(), 1 + usize::from(show));
-        assert_eq!(sources.len(), 1 + usize::from(show));
+        let samples = if exposed { 8 } else { 1 };
+        assert_eq!(
+            frame.snapshots.len(),
+            1 + usize::from(show) + usize::from(exposed)
+        );
+        assert_eq!(sources.len(), samples + usize::from(show));
+        assert_eq!(frame.models.len(), samples);
+        for pass in &frame.models {
+            assert_eq!(pass.accumulation.is_some(), exposed);
+            assert_eq!(pass.screen.is_some(), show);
+            assert!(Arc::ptr_eq(&pass.targets, &frame.models[0].targets));
+            assert!(Arc::ptr_eq(&pass.geometry, &frame.models[0].geometry));
+            assert_eq!(pass.resolved, frame.models[0].resolved);
+        }
         assert_eq!(!steps.is_empty(), show);
         // Let the independent identity LUT upload retire before counting
         // the resources the unfinished model frame actually owns.
@@ -106,7 +140,12 @@ fn screen_retains_one_extra_working_texture_until_gpu_completion() {
         assert_eq!(gpu.ledger().live_bytes(), 0);
         held - before
     };
-    assert_eq!(charge(true), charge(false) + 57 * 39 * 8);
+    let single = charge(false, false);
+    assert_eq!(charge(true, false), single + 57 * 39 * 8);
+    let exposed = charge(false, true);
+    // One scratch target and seven additional uniform records plus uploads.
+    assert_eq!(exposed - single, 101 * 81 * 8 + 7 * 2 * 256);
+    assert_eq!(charge(true, true), exposed + 57 * 39 * 8);
 }
 
 #[test]
