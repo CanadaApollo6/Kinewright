@@ -10,7 +10,7 @@ mod cache;
 mod capacity;
 pub mod metrics;
 mod size;
-use capacity::Heap;
+pub(crate) use capacity::{Allocation, Heap};
 pub use metrics::PhaseCounters;
 use size::DocumentBound;
 mod fork;

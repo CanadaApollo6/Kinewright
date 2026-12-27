@@ -3,8 +3,8 @@ use std::cell::Cell;
 use super::super::changed_layers;
 use super::*;
 use crate::enabled_runs::tests::LOOKS;
-use crate::project_format::size_change;
 use crate::project_format::tests::{PORTRAIT, clip, fps, track};
+use crate::project_format::{Resize, size_change};
 use crate::{
     AutomationCurve, Document, KeyframeInterpolation, MatteChannel, SolidColor, TrackMatte,
 };
@@ -110,7 +110,7 @@ fn a_pair_is_what_both_show_at_each_frame() {
                 .collect()
         });
         let document = project(tracks.collect());
-        let layers = changed_layers(&document, PORTRAIT);
+        let layers = changed_layers(&document, &Resize::new(&document, PORTRAIT));
         let mut expected = Vec::new();
         for (user, layer) in layers.iter().enumerate() {
             let Some(matte) = layer.clip.track_matte else {
@@ -165,7 +165,7 @@ fn clips_that_never_meet_are_not_compared() {
     };
     let users = row(1).map(|clip| shaped_by(clip, 2, false)).collect();
     let document = project(vec![users, row(5_000).collect()]);
-    let layers = changed_layers(&document, PORTRAIT);
+    let layers = changed_layers(&document, &Resize::new(&document, PORTRAIT));
     STEPS.set(0);
     let pairs = matte_pairs(&layers);
     assert_eq!(pairs.len(), 1_000);
@@ -184,7 +184,7 @@ fn runs_are_merged_in_one_pass() {
         ((0..1_000).map(short).collect(), 1_000),
     ] {
         let document = project(vec![vec![long()], matte]);
-        let layers = changed_layers(&document, PORTRAIT);
+        let layers = changed_layers(&document, &Resize::new(&document, PORTRAIT));
         STEPS.set(0);
         assert_eq!(matte_pairs(&layers).len(), pairs);
         assert!(STEPS.get() <= 2_000, "{}", STEPS.get());

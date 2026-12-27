@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::composite::Timeline;
 use crate::operation::find_clip;
-use crate::{Clip, ClipContent, ClipId, Document, OpError, TimeCode, Track, TrackId, TrackKind};
+use crate::{Clip, ClipId, Document, OpError, TimeCode, Track, TrackId, TrackKind};
 
 /// How many mattes may follow one another: a clip shaped by a track whose clip
 /// is itself shaped by another track, and so on. Each needs a picture of its own.
@@ -359,10 +359,11 @@ pub(crate) fn most_layers(
         .filter(|other| other.id == track)
         .flat_map(|track| &track.clips);
     for clip in clips {
-        let mut layers = 1;
-        if let ClipContent::Composite(id) = clip.content {
-            layers = shot(id).max(1);
-        }
+        let mut layers = match clip.content.pictured_shot() {
+            Some(id) if clip.content.model_screen().is_some() => shot(id).saturating_add(1),
+            Some(id) => shot(id).max(1),
+            None => 1,
+        };
         if let Some(matte) = clip.matte_track() {
             layers = layers.saturating_add(most_layers(timeline, matte, known, shot));
         }

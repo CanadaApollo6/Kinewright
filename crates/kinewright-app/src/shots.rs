@@ -312,8 +312,9 @@ impl ProjectSession {
     /// Note which shots' pictures `next` may have changed.
     fn note_drawn_shots(&mut self, next: &Document) {
         let previous = Arc::clone(&self.document);
-        let media_changed =
-            previous.media_pool != next.media_pool || previous.lut_assets != next.lut_assets;
+        let media_changed = previous.media_pool != next.media_pool
+            || previous.lut_assets != next.lut_assets
+            || previous.model_assets != next.model_assets;
         for shot in &next.composites {
             if media_changed || previous.composite(shot.id) != Some(shot) {
                 *self.shots.drawn.entry(shot.id).or_default() += 1;
@@ -329,7 +330,7 @@ impl ProjectSession {
 /// timeline. The nearest one when `at` is outside the clip.
 fn frame_shown(document: &Document, clip: ClipId, at: TimeCode) -> Option<(CompositeId, TimeCode)> {
     let clip = document.clip(clip)?;
-    let shot = clip.content.composite()?;
+    let shot = clip.content.pictured_shot()?;
     let last = document
         .clip_duration(clip)
         .ok()?
@@ -337,7 +338,20 @@ fn frame_shown(document: &Document, clip: ClipId, at: TimeCode) -> Option<(Compo
         .saturating_sub(1)
         .max(0);
     let into = at.0.saturating_sub(clip.timeline_start.0).clamp(0, last);
-    let map = clip_time_map(document.composite_fps(shot)?, clip).ok()?;
+    let rate = document.composite_fps(shot)?;
+    if clip.content.model_screen().is_some() {
+        let source = clip.source_range.start.checked_add(TimeCode(into))?;
+        let frame = kinewright_core::map_frames_with_rounding(
+            source,
+            document.fps,
+            rate,
+            kinewright_core::FrameRounding::Floor,
+        )
+        .ok()?;
+        let end = document.composite_timeline(shot)?.duration.0;
+        return Some((shot, TimeCode(frame.0.min(end.saturating_sub(1).max(0)))));
+    }
+    let map = clip_time_map(rate, clip).ok()?;
     let moment = map.moment(&clip.source_range, TimeCode(into), document.fps);
     Some((shot, moment.ok()?.frame))
 }
@@ -396,7 +410,7 @@ fn times_used(document: &Document, shot: CompositeId) -> usize {
                 .tracks
                 .iter()
                 .flat_map(|track| &track.clips)
-                .filter(|clip| clip.content.composite() == Some(shot))
+                .filter(|clip| clip.content.pictured_shot() == Some(shot))
                 .filter(|clip| {
                     clip.link
                         .is_none_or(|link| linked.insert((link, clip.timeline_start)))
@@ -1260,7 +1274,7 @@ fn drawn_stamp(document: &Document, drawn: &BTreeMap<CompositeId, u64>, shot: Co
                     .tracks
                     .iter()
                     .flat_map(|track| &track.clips)
-                    .filter_map(|clip| clip.content.composite()),
+                    .filter_map(|clip| clip.content.pictured_shot()),
             );
         }
     }

@@ -219,6 +219,7 @@ fn class_name(name: &str) -> Option<&'static str> {
         | "set_solid_color"
         | "add_shape_clip"
         | "add_model_clip"
+        | "set_model_screen"
         | "add_particle_clip"
         | "set_shape_kind"
         | "set_track_sync_lock"

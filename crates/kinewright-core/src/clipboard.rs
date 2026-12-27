@@ -14,8 +14,8 @@ use thiserror::Error;
 
 use crate::{
     AssetId, Clip, ClipContent, ClipId, CompositeId, Document, JournalCommand,
-    LUT_ASSET_ID_PARAMETER, LinkId, LutAssetId, OpError, Operation, PastedClip, Rational,
-    ThreePointMode, TimeCode, Timeline, Track, TrackId, TrackKind, is_lut_color_node,
+    LUT_ASSET_ID_PARAMETER, LinkId, LutAssetId, ModelAssetId, OpError, Operation, PastedClip,
+    Rational, ThreePointMode, TimeCode, Timeline, Track, TrackId, TrackKind, is_lut_color_node,
     operation::paste::{coverage, extent},
 };
 
@@ -73,6 +73,8 @@ pub struct CopiedClips {
     timeline: CompositeId,
     /// Tracks with a copied clip, bottom to top.
     tracks: Vec<CopiedTrack>,
+    /// A copied file-specific surface can outlive its original clip.
+    pinned_models: BTreeMap<ModelAssetId, String>,
     /// Where the first clip started.
     start: TimeCode,
     duration: TimeCode,
@@ -142,6 +144,7 @@ impl CopiedClips {
         let mut end = TimeCode::ZERO;
         let mut members = BTreeMap::<LinkId, usize>::new();
         let mut tracks = Vec::new();
+        let mut pinned_models = BTreeMap::new();
         for track in &document.tracks {
             let next = &mut places[usize::from(track.kind == TrackKind::Audio)];
             let place = *next;
@@ -152,6 +155,19 @@ impl CopiedClips {
                 end = end.max(document.clip_end(clip)?);
                 if let Some(link) = clip.link {
                     *members.entry(link).or_default() += 1;
+                }
+                if let ClipContent::Model(model) = &clip.content
+                    && model
+                        .screen()
+                        .is_some_and(crate::ModelScreen::file_specific)
+                {
+                    let id = model.asset();
+                    let asset = document
+                        .model_asset(id)
+                        .ok_or(OpError::UnknownModelAsset(id))?;
+                    pinned_models
+                        .entry(id)
+                        .or_insert_with(|| asset.sha256.clone());
                 }
                 copied.push(clip.clone());
             }
@@ -177,6 +193,7 @@ impl CopiedClips {
             fps: document.fps,
             timeline: document.timeline_id(),
             tracks,
+            pinned_models,
             start,
             duration: TimeCode(end.0 - start.0),
         })
@@ -216,7 +233,7 @@ impl CopiedClips {
         self.clips().all(|clip| {
             !clip.content.references_asset()
                 && !matches!(clip.content, ClipContent::Model(_))
-                && clip.content.composite().is_none()
+                && clip.content.pictured_shot().is_none()
                 && looks(clip).next().is_none()
                 && self.matte_left_behind(clip).is_none()
         }) && self.parents_left_behind().is_empty()
@@ -248,12 +265,17 @@ impl CopiedClips {
             if clip.content.references_asset() && !assets.contains(&clip.asset) {
                 return Err(PasteError::MissingMedia);
             }
-            if let ClipContent::Model(id) = clip.content
-                && document.model_asset(id).is_none()
-            {
-                return Err(OpError::UnknownModelAsset(id).into());
+            if let ClipContent::Model(model) = &clip.content {
+                let asset = document.model_asset(model.asset());
+                model.validate(clip.id, asset)?;
+                if let Some(screen) = model.screen()
+                    && screen.file_specific()
+                    && self.pinned_models.get(&model.asset()) != asset.map(|asset| &asset.sha256)
+                {
+                    return Err(screen.missing(clip.id).into());
+                }
             }
-            if let ClipContent::Composite(shot) = clip.content
+            if let Some(shot) = clip.content.pictured_shot()
                 && !document.has_composite(shot)
             {
                 return Err(PasteError::MissingShot);
@@ -369,13 +391,13 @@ impl CopiedClips {
             Operation::RemoveTrack { track } => left_behind(Some(*track)),
             Operation::RemoveModelAsset { model_asset } => self
                 .clips()
-                .any(|clip| clip.content == ClipContent::Model(*model_asset)),
+                .any(|clip| clip.content.model_asset() == Some(*model_asset)),
             Operation::RemoveLutAsset { lut_asset } => {
                 self.clips().flat_map(looks).any(|look| look == *lut_asset)
             }
             Operation::RemoveComposite { composite } => {
                 self.clips()
-                    .any(|clip| clip.content.composite() == Some(*composite))
+                    .any(|clip| clip.content.pictured_shot() == Some(*composite))
                     || (*composite == self.timeline && left_behind(None))
             }
             _ => false,
@@ -416,7 +438,7 @@ impl CopiedClips {
             {
                 return false;
             }
-            if let ClipContent::Model(id) = clip.content
+            if let Some(id) = clip.content.model_asset()
                 && before
                     .model_asset(id)
                     .zip(after.model_asset(id))
@@ -424,7 +446,7 @@ impl CopiedClips {
             {
                 return false;
             }
-            if let Some(shot) = clip.content.composite()
+            if let Some(shot) = clip.content.pictured_shot()
                 && seen_shots.insert(shot)
             {
                 let (Some(old), Some(new)) = (timeline(before, shot), timeline(after, shot)) else {
@@ -465,7 +487,7 @@ impl CopiedClips {
         }
         self.check_project(document)?;
         let here = document.timeline_id();
-        for shot in self.clips().filter_map(|clip| clip.content.composite()) {
+        for shot in self.clips().filter_map(|clip| clip.content.pictured_shot()) {
             if document.composite_shows(shot, here) {
                 return Err(PasteError::ShotInsideItself(shot));
             }
@@ -686,7 +708,7 @@ impl Document {
                     shot.tracks
                         .iter()
                         .flat_map(|track| &track.clips)
-                        .filter_map(|clip| clip.content.composite()),
+                        .filter_map(|clip| clip.content.pictured_shot()),
                 );
             }
         }

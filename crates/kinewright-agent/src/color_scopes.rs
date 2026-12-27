@@ -742,6 +742,9 @@ fn ensure_match_domain(document: &Document, clip: &Clip, at: TimeCode) -> Result
                 .layers
                 .iter()
                 .try_for_each(|child| check_layer(document, child)),
+            Layer::Model(model) => (model.screen.iter())
+                .flat_map(|screen| &screen.layers)
+                .try_for_each(|child| check_layer(document, child)),
             Layer::Matted(matted) => {
                 check_layer(document, &matted.layer)?;
                 if let Some(matte) = &matted.matte.source {
@@ -751,7 +754,6 @@ fn ensure_match_domain(document: &Document, clip: &Clip, at: TimeCode) -> Result
             }
             Layer::Title(_)
             | Layer::Shape(_)
-            | Layer::Model(_)
             | Layer::Particles(_)
             | Layer::Solid(_)
             | Layer::Adjustment(_) => Ok(()),

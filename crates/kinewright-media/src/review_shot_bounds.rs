@@ -61,6 +61,7 @@ impl<'a> ShotOverlayPlacer<'a> {
         at: TimeCode,
     ) -> Option<ShotOverlayBounds> {
         let mut siblings = layers;
+        let mut projected = false;
         let (mut authored, mut drawn) = (self.document.resolution, self.raster);
         let mut unknown = None;
         let mut steps = Vec::with_capacity(path.len());
@@ -70,6 +71,21 @@ impl<'a> ShotOverlayPlacer<'a> {
             let params = drawn_params(layer);
             if params.opacity <= 0.0 {
                 return None;
+            }
+            // Check ink and cropping in the screen's own raster. A mesh can
+            // bend the picture, so flat placement stops at this boundary.
+            if let TimelineVisualLayer::Model(model) = layer {
+                if params.fade_mix >= 1.0 {
+                    return None;
+                }
+                let screen = model.screen.as_ref()?;
+                drawn = shot_raster(screen.resolution, authored, drawn);
+                authored = screen.resolution;
+                siblings = &screen.layers;
+                steps.clear();
+                unknown = None;
+                projected = true;
+                continue;
             }
             unknown = unknown
                 .or_else(|| own_unknown(layer, path.len() > 1))
@@ -85,10 +101,15 @@ impl<'a> ShotOverlayPlacer<'a> {
                 authored = shot.resolution;
                 siblings = &shot.layers;
             } else {
-                return match self.picture(layer, drawn)? {
-                    Ok(bounds) => follow(bounds, drawn, steps, unknown),
-                    Err(reason) => Some(Err(reason)),
+                let placed = match self.picture(layer, drawn)? {
+                    Ok(bounds) => follow(bounds, drawn, steps, unknown)?,
+                    Err(reason) => Err(reason),
                 };
+                return Some(if projected {
+                    Err(OverlayUnknown::GeometryUnavailable)
+                } else {
+                    placed
+                });
             }
         }
         None

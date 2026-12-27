@@ -5,6 +5,8 @@ use kinewright_core::{
 
 use super::{tests::live_snapshot, *};
 
+mod screens;
+
 const SHOT: CompositeId = CompositeId(1);
 const MODEL: ModelAssetId = ModelAssetId(1);
 
@@ -18,6 +20,7 @@ fn asset(digest: &str) -> ModelAsset {
         triangles: 1,
         animation: None,
         ignored_extensions: vec![],
+        parts: None,
     }
 }
 

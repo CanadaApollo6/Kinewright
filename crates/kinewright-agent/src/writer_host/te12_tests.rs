@@ -711,6 +711,15 @@ fn te12_hidden_operation_is_refused_before_planning() {
     for operation in [
         serde_json::json!({"op":"convert_legacy_look","clip":0,"effect":0,"lut_asset":0,"mix_basis_points":10000}),
         serde_json::json!({"op":"add_model_clip","model_asset":1,"duration":30,"timeline_start":0,"track":1}),
+        serde_json::json!({"op":"set_model_screen","clip":1,"screen":null}),
+        serde_json::json!({"InComposite":{"composite":1,"operation":{
+            "SetModelScreen":{"clip":1,"screen":{"part":"Glass","shot":2}}
+        }}}),
+        serde_json::json!({"op":"add_effect","clip":1,"effect":{"id":2,"name":"model","parameters":{}}}),
+        serde_json::json!({"op":"insert_effect","clip":1,"index":0,
+            "effect":{"id":2,"name":"model_floor","parameters":{}}})
+        .to_string()
+        .into(),
         serde_json::json!({"op":"add_model_asset","asset":{"source_path":"triangle.glb"}}),
     ] {
         let reply = r.editor.wire(

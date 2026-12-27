@@ -12,7 +12,10 @@ use crate::{
     SyncGroup, SyncGroupId, SyncGroupMember, TemplateField, TemplateFields, TimeCode, TimeRemap,
     TimeRemapFractions, Title, Track, TrackId, TrackKind, TrackMix, Transition,
 };
-use crate::{AudioEdit, MotionTiming, SampleAudio, SampleEnvelope, SourceAudioSettings};
+use crate::{
+    AudioEdit, ModelClip, ModelScreen, MotionTiming, SampleAudio, SampleEnvelope,
+    SourceAudioSettings,
+};
 use std::{collections::BTreeMap, mem::size_of, path::PathBuf};
 /// Source capacity and canonical wire replay capacity are both admitted.
 #[derive(Clone, Copy)]
@@ -460,8 +463,31 @@ fields!(ModelAsset {
     source_path,
     triangles,
     animation,
-    ignored_extensions
+    ignored_extensions,
+    parts
 });
+fields!(ModelScreen { part, shot });
+impl Heap for ModelClip {
+    fn measured(&self, layout: Allocation) -> Result<u64, Error> {
+        match self {
+            Self::Plain(asset) => asset.measured(layout),
+            Self::Screen { asset, screen } => {
+                sum([asset.measured(layout), screen.measured(layout)])
+            }
+        }
+    }
+}
+impl Preserve for ModelClip {
+    fn copied(&self, layout: Allocation) -> Self {
+        match self {
+            Self::Plain(asset) => Self::Plain(*asset),
+            Self::Screen { asset, screen } => Self::Screen {
+                asset: *asset,
+                screen: screen.copied(layout),
+            },
+        }
+    }
+}
 fields!(Document {
     tracks,
     media_pool,
@@ -656,13 +682,13 @@ impl Heap for ClipContent {
         match self {
             Self::SampleAudio(v) => v.measured(layout),
             Self::Title(v) => v.measured(layout),
+            Self::Model(v) => v.measured(layout),
             Self::Media
             | Self::Freeze(_)
             | Self::Adjustment
             | Self::Solid(_)
             | Self::Composite(_)
             | Self::Shape(_)
-            | Self::Model(_)
             | Self::Particles(_) => Ok(0),
         }
     }
@@ -1097,6 +1123,9 @@ impl Heap for Operation {
             ]),
             Self::SetClipTrackMatte { clip, matte } => {
                 sum([clip.measured(layout), matte.measured(layout)])
+            }
+            Self::SetModelScreen { clip, screen } => {
+                sum([clip.measured(layout), screen.measured(layout)])
             }
             Self::SetClipParent {
                 clip,

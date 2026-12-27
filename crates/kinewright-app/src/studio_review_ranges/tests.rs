@@ -1,4 +1,6 @@
-use kinewright_core::{Clip, MAIN_TIMELINE, Rational, Title, Track, TrackId, TrackKind};
+use kinewright_core::{
+    Clip, ClipContent, MAIN_TIMELINE, Rational, Title, Track, TrackId, TrackKind,
+};
 
 use super::*;
 use crate::app::in1_tests::{in1_harness, in1_shutdown, in1_silence_media_events};
@@ -244,5 +246,44 @@ fn showing_a_problem_opens_the_shot_and_selects_the_layer() {
         "The working edit no longer has that layer. It was at 0:02.5."
     );
     assert_eq!(app.focused().selected_clip, Some(MAIN));
+    in1_shutdown(&mut app);
+}
+
+#[test]
+fn review_follows_a_model_screen_at_its_trimmed_shot_frame() {
+    use kinewright_core::{ModelScreen, Operation};
+    let mut doc = project();
+    let mut phone = crate::inspector_ui::model_tests::model_project();
+    let part = format!("Display#{}", "1".repeat(32));
+    phone.model_assets[0].parts = Some(vec![part.clone()]);
+    doc.model_assets = phone.model_assets;
+    doc.fps = Rational::new(24, 1).unwrap();
+    let mut model = phone.tracks[1].clips.remove(0);
+    model.id = MAIN;
+    model.timeline_start = TimeCode(60);
+    model.source_range = TimeCode(3)..TimeCode(63);
+    doc.tracks[0].clips[0] = model;
+    Operation::SetModelScreen {
+        clip: MAIN,
+        screen: Some(ModelScreen {
+            part,
+            shot: CompositeId(2),
+        }),
+    }
+    .apply(&mut doc)
+    .unwrap();
+    doc.validate().unwrap();
+    let (mut app, _engine) = in1_harness(doc);
+    in1_silence_media_events(&mut app);
+    app.show_review_place(&ReviewPlace {
+        start_micros: 3_125_000,
+        clips: vec![MAIN, INNER, NAME],
+    })
+    .unwrap();
+    app.take_timeline_step(&egui::Context::default());
+    // Main frame 75 shows source frame 18. At 30 fps that is shot frame 22.
+    assert_eq!(app.focused().open_timeline(), CompositeId(1));
+    assert_eq!(app.focused().selected_clip, Some(NAME));
+    assert_eq!(app.focused().position, TimeCode(22));
     in1_shutdown(&mut app);
 }

@@ -44,6 +44,13 @@ pub const COMPOSITE_LAYERS_MAX: usize = 1024;
 /// otherwise come to a hundred million, and playback has to prepare each one.
 pub const COMPOSITE_CLIPS_MAX: usize = 100_000;
 
+#[derive(Clone, Copy)]
+pub(crate) enum ScreenTracks {
+    Omit,
+    Video,
+    All,
+}
+
 /// The most template fields one shot may expose.
 pub const TEMPLATE_FIELDS_MAX: usize = 128;
 
@@ -424,17 +431,53 @@ impl Document {
     /// own, and those of every shot it reaches.
     #[must_use]
     pub fn reachable_tracks(&self) -> Vec<&Track> {
+        self.dependency_tracks(ScreenTracks::Video)
+    }
+
+    /// Tracks in the open timeline and its ordinary shot placements. This
+    /// excludes shots seen only on silent model screens. Like `reachable_tracks`,
+    /// this includes muted tracks and disabled clips.
+    #[must_use]
+    pub fn sound_reachable_tracks(&self) -> Vec<&Track> {
+        self.dependency_tracks(ScreenTracks::Omit)
+    }
+
+    pub(crate) fn dependency_tracks(&self, include: ScreenTracks) -> Vec<&Track> {
         let mut tracks: Vec<&Track> = self.tracks.iter().collect();
+        let mut screens = Vec::new();
         let mut seen = BTreeSet::new();
         let mut next = 0;
         while let Some(track) = tracks.get(next).copied() {
             next += 1;
             for clip in &track.clips {
-                if let ClipContent::Composite(id) = clip.content
+                if let Some(screen) = clip.content.model_screen() {
+                    if !matches!(include, ScreenTracks::Omit) {
+                        screens.push(screen.shot);
+                    }
+                } else if let Some(id) = clip.content.composite()
                     && seen.insert(id)
                     && let Some(shot) = self.composite(id)
                 {
                     tracks.extend(&shot.tracks);
+                }
+            }
+        }
+        // Visit ordinary placements first. A shot shared with a screen can
+        // still play sound there, including through its own nested shots.
+        while let Some(id) = screens.pop() {
+            if seen.insert(id)
+                && let Some(shot) = self.composite(id)
+            {
+                for track in &shot.tracks {
+                    if matches!(include, ScreenTracks::All) || track.kind == TrackKind::Video {
+                        tracks.push(track);
+                        screens.extend(
+                            track
+                                .clips
+                                .iter()
+                                .filter_map(|clip| clip.content.pictured_shot()),
+                        );
+                    }
                 }
             }
         }
@@ -606,10 +649,7 @@ fn composites_on(tracks: &[Track]) -> impl Iterator<Item = CompositeId> {
     tracks
         .iter()
         .flat_map(|track| &track.clips)
-        .filter_map(|clip| match clip.content {
-            ClipContent::Composite(id) => Some(id),
-            _ => None,
-        })
+        .filter_map(|clip| clip.content.pictured_shot())
 }
 
 fn validate_name(id: CompositeId, name: &str) -> Result<(), OpError> {
@@ -858,7 +898,7 @@ pub(crate) fn remove_composite(doc: &mut Document, id: CompositeId) -> Result<()
     if doc.timeline_id() == id
         || doc
             .every_clip()
-            .any(|clip| clip.content == ClipContent::Composite(id))
+            .any(|clip| clip.content.pictured_shot() == Some(id))
     {
         return Err(OpError::CompositeInUse(id));
     }

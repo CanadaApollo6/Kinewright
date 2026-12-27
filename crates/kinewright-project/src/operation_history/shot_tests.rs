@@ -486,3 +486,188 @@ fn project_colour_choices_survive_shot_commands_and_folding() {
     assert_eq!(story.document().color_context, context);
     assert_eq!(story.document().asset(asset.id), Some(&asset));
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn model_screen_inside_a_shot_keeps_lineage_approvals_and_screen_shot_fonts() {
+    use kinewright_core::{ModelAsset, ModelAssetId, ModelScreen, Track, TrackKind};
+
+    let part = "Display#abcdabcdabcdabcdabcdabcdabcdabcd";
+    let screen_shot = CompositeId(1);
+    let stage_shot = CompositeId(2);
+    let screen_track = TrackId(501);
+    let stage_track = TrackId(502);
+    let model = ModelAsset {
+        id: ModelAssetId(1),
+        sha256: "d".repeat(64),
+        title: "Phone".into(),
+        byte_len: 120,
+        source_path: "phone.glb".into(),
+        triangles: 2,
+        animation: None,
+        ignored_extensions: vec![],
+        parts: Some(vec![part.into()]),
+    };
+    let screen = ModelScreen {
+        part: part.into(),
+        shot: screen_shot,
+    };
+
+    let mut story = Story::new(document());
+    story.run(Operation::AddModelAsset {
+        asset: model.clone(),
+    });
+    story.run(Operation::AddComposite {
+        composite: screen_shot,
+        name: "Screen feed".into(),
+    });
+    story.run(
+        Operation::AddTrack {
+            track: Track {
+                id: screen_track,
+                kind: TrackKind::Video,
+                name: None,
+                sync_lock: true,
+                clips: vec![],
+            },
+        }
+        .inside(screen_shot),
+    );
+    story.run(title(screen_track).inside(screen_shot));
+    let screen_title = story.content(is_title)[0];
+    story.run(Operation::AddComposite {
+        composite: stage_shot,
+        name: "Stage".into(),
+    });
+    story.run(
+        Operation::AddTrack {
+            track: Track {
+                id: stage_track,
+                kind: TrackKind::Video,
+                name: None,
+                sync_lock: true,
+                clips: vec![],
+            },
+        }
+        .inside(stage_shot),
+    );
+    story.run(
+        Operation::AddModelClip {
+            model_asset: model.id,
+            track: stage_track,
+            timeline_start: TimeCode(0),
+            duration: TimeCode(40),
+            effects: vec![],
+        }
+        .inside(stage_shot),
+    );
+    let model_clip = story.document().composite(stage_shot).unwrap().tracks[0].clips[0].id;
+    story.run(
+        Operation::SetModelScreen {
+            clip: model_clip,
+            screen: Some(screen.clone()),
+        }
+        .inside(stage_shot),
+    );
+    story.fold();
+    // Title lives solely inside the screen shot, never on a main track or ordinary composite clip.
+    assert!(
+        story
+            .document()
+            .every_clip()
+            .all(|clip| clip.content.composite().is_none())
+    );
+    assert!(
+        story
+            .owner
+            .resources()
+            .baseline
+            .contains(&Resource::TitleFont),
+        "SCREEN_SHOT_TITLE_KEEPS_ITS_FONT"
+    );
+    assert!(
+        story
+            .owner
+            .resources()
+            .baseline
+            .contains(&Resource::model(&model)),
+        "SCOPED_SCREEN_MODEL_KEEPS_ITS_HASH"
+    );
+
+    let split_batch = story.run(
+        Operation::SplitClip {
+            clip: model_clip,
+            at: TimeCode(20),
+        }
+        .inside(stage_shot),
+    );
+    story.fold();
+    let after_split = story.owner.boundary(1).unwrap();
+    after_split
+        .lineage()
+        .verify(after_split.document())
+        .unwrap();
+    let halves: Vec<_> = after_split.document().composite(stage_shot).unwrap().tracks[0]
+        .clips
+        .iter()
+        .map(|half| {
+            assert_eq!(half.content.model_screen(), Some(&screen));
+            (half.id, after_split.lineage().occurrences[&half.id].clone())
+        })
+        .collect();
+    assert_eq!(halves.len(), 2);
+    for (_, occ) in &halves {
+        assert_eq!(occ.creation_batch_id, origin(split_batch).batch);
+    }
+    drop(after_split);
+
+    // Clearing a screen removes no clip or track, so an approval naming the clip must fail.
+    let mut check_clear = folding(story.document().clone());
+    assert_eq!(
+        check_clear.execute(
+            Command::Do(
+                Operation::SetModelScreen {
+                    clip: halves[0].0,
+                    screen: None,
+                }
+                .inside(stage_shot),
+            ),
+            origin(99),
+            vec![],
+            Some(approved(vec![RemovedTarget::Clip(halves[0].0)])),
+        ),
+        Err(Error::InvalidLedger)
+    );
+
+    // Deleting both screened halves and removing the now-unused screen shot removes its title too.
+    let removal = vec![
+        Operation::DeleteClip { clip: halves[0].0 }.inside(stage_shot),
+        Operation::DeleteClip { clip: halves[1].0 }.inside(stage_shot),
+        Operation::RemoveComposite {
+            composite: screen_shot,
+        },
+    ];
+    let targets = vec![
+        RemovedTarget::Clip(halves[0].0),
+        RemovedTarget::Clip(halves[1].0),
+        RemovedTarget::Clip(screen_title),
+        RemovedTarget::Track(screen_track),
+    ];
+    let batch = story.next;
+    story
+        .owner
+        .execute(
+            Command::DoBatch(removal),
+            origin(batch),
+            vec![],
+            Some(approved(targets)),
+        )
+        .unwrap();
+    story.next += 1;
+    super::roundtrip_tests::saved_open(&story.owner);
+    story.fold();
+    assert!(
+        !story.owner.resources().contains(&Resource::TitleFont),
+        "REMOVING_SCREEN_SHOT_RELEASES_ITS_FONT"
+    );
+}

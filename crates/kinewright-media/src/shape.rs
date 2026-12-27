@@ -213,6 +213,34 @@ pub(crate) fn overhang(
     }))
 }
 
+pub(crate) fn source_pixel(
+    layer: &LayerParams,
+    frame: (u32, u32),
+    pixel: (u32, u32),
+) -> Option<(u32, u32)> {
+    let size = [frame.0, frame.1].map(f64::from);
+    let [x, y] = [pixel.0, pixel.1].map(|v| f64::from(v) + 0.5);
+    let rows = Inverse::of(layer, size);
+    let [[xx, xy, _], [yx, yy, _]] = rows.0;
+    if (xx * yy - xy * yx).abs() <= f64::EPSILON {
+        return None;
+    }
+    let mut uv = [0, 1].map(|axis| {
+        let [a, b, shift] = rows.0[axis];
+        (a * x + b * y + shift) / size[axis] + 0.5
+    });
+    let [left, right, top, bottom] = layer.crop_insets().map(f64::from);
+    if uv[0] < left || uv[0] > 1.0 - right || uv[1] < top || uv[1] > 1.0 - bottom {
+        return None;
+    }
+    if let Some(window) = layer.reframe(frame) {
+        uv[window.axis] = f64::from(window.start) + uv[window.axis] * f64::from(window.visible);
+    }
+    let point = glam::DVec2::from_array(uv) * glam::DVec2::from_array(size);
+    let texel = point.floor().as_uvec2();
+    (texel.x < frame.0 && texel.y < frame.1).then_some((texel.x, texel.y))
+}
+
 impl Inverse {
     /// This undoes the vertex stage's transform.
     fn of(layer: &LayerParams, [width, height]: [f64; 2]) -> Self {

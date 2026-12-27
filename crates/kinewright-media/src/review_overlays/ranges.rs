@@ -207,7 +207,7 @@ fn clip_name(document: &Document, clip: &Clip) -> String {
             .composite(*shot)
             .map_or_else(|| "a shot".into(), |shot| named(&shot.name)),
         ClipContent::Model(id) => document
-            .model_asset(*id)
+            .model_asset(id.asset())
             .map_or_else(|| "a model".into(), |model| named(&model.title)),
         ClipContent::Particles(preset) => {
             format!("a particle layer ({})", preset.label().to_lowercase())

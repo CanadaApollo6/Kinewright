@@ -1082,6 +1082,18 @@ impl KinewrightMcp {
         document: &Document,
         operations: &[Operation],
     ) -> Result<(), crate::runtime::PreparePlanError> {
+        // A screen edit can name only a clip. Check the decoded operation
+        // before task policy, including edits inside a shot.
+        if self.host_scoped
+            && operations
+                .iter()
+                .any(kinewright_project::operation_inputs::requires_model_store)
+        {
+            let reason = kinewright_project::operation_history::Error::StudioModelsUnsupported;
+            return Err(crate::runtime::PreparePlanError::Refused(format!(
+                "root_refused: {reason}"
+            )));
+        }
         if let Some(endpoint) = &self.task_endpoint {
             use crate::orchestration::policy::TaskBatchError;
             use crate::runtime::PreparePlanError;

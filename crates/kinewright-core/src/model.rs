@@ -377,7 +377,7 @@ pub enum ClipContent {
     Shape(crate::ShapeKind),
     /// A generated particle layer with a keyed `particles` effect.
     Particles(crate::ParticlePreset),
-    Model(ModelAssetId),
+    Model(crate::ModelClip),
 }
 
 /// MO2 R3: a solid clip's display-coded sRGB colour.
@@ -482,7 +482,30 @@ impl ClipContent {
         )
     }
 
-    /// The composite shot the clip shows, if it shows one.
+    #[must_use]
+    pub fn model_asset(&self) -> Option<ModelAssetId> {
+        match self {
+            Self::Model(model) => Some(model.asset()),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn model_screen(&self) -> Option<&crate::ModelScreen> {
+        match self {
+            Self::Model(model) => model.screen(),
+            _ => None,
+        }
+    }
+
+    /// A picture dependency, including a silent shot on a model surface.
+    #[must_use]
+    pub fn pictured_shot(&self) -> Option<CompositeId> {
+        self.composite()
+            .or_else(|| self.model_screen().map(|screen| screen.shot))
+    }
+
+    /// The source of an ordinary composite clip.
     #[must_use]
     pub const fn composite(&self) -> Option<CompositeId> {
         match self {

@@ -702,7 +702,8 @@ fn particles_keep_their_age_keys_and_blend_in_a_graphic_copy() {
 }
 
 #[test]
-fn a_trimmed_model_keeps_its_asset_animation_clock_and_lens_keys_in_a_copy() {
+fn a_trimmed_model_keeps_its_animation_clock_lens_screen_and_keyed_floor_in_a_copy() {
+    let part = "Display#abcdabcdabcdabcdabcdabcdabcdabcd";
     let mut document = project();
     let clip = document.next_clip_id().unwrap();
     let model_asset = kinewright_core::ModelAssetId(7);
@@ -715,6 +716,7 @@ fn a_trimmed_model_keeps_its_asset_animation_clock_and_lens_keys_in_a_copy() {
         triangles: 1,
         animation: Some("Turn".into()),
         ignored_extensions: vec![],
+        parts: Some(vec![part.into()]),
     });
     let inside = [
         lane(6, TrackKind::Video, "Triangle"),
@@ -740,6 +742,44 @@ fn a_trimmed_model_keeps_its_asset_animation_clock_and_lens_keys_in_a_copy() {
     let plan = copy(&document, "Copy", &[]).unwrap();
     let after = applied(&document, &plan);
     assert_eq!(after.model_assets, document.model_assets);
+    assert_eq!(look(&after, plan.composite), look(&document, CARD));
+
+    let shot = CompositeId(2);
+    let mut floor = effect(
+        8,
+        kinewright_core::MODEL_FLOOR_EFFECT,
+        "opacity_basis_points",
+        &[(0, 500), (35, 5000)],
+    );
+    floor.enabled_curve = Some(curve(&[(0, 0), (12, 1)]));
+    apply_batch(
+        &mut document,
+        &[
+            Operation::AddComposite {
+                composite: shot,
+                name: "Display".into(),
+            },
+            lane(7, TrackKind::Video, "Screen").inside(shot),
+            solid(7, 0, 60, RED).inside(shot),
+            Operation::AddEffect {
+                clip,
+                effect: floor,
+            }
+            .inside(CARD),
+            Operation::SetModelScreen {
+                clip,
+                screen: Some(kinewright_core::ModelScreen {
+                    part: part.into(),
+                    shot,
+                }),
+            }
+            .inside(CARD),
+        ],
+    )
+    .unwrap();
+    let plan = copy(&document, "Copy with screen", &[]).unwrap();
+    let after = applied(&document, &plan);
+    assert_eq!(after.composite(shot), document.composite(shot));
     assert_eq!(look(&after, plan.composite), look(&document, CARD));
 }
 

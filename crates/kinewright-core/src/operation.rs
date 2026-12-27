@@ -24,12 +24,13 @@ use crate::{
     ColorContext, ColorDescription, ColorProvenance, CompositeId, Document, Effect, EffectId,
     FrameRounding, FreezeFrame, IncidentCode, IncidentSubject, Keyframe, KeyframeInterpolation,
     LinkId, LutAsset, LutAssetId, MARKER_COLOR_TOKEN_COUNT, Marker, MarkerId, MediaAsset, MediaBin,
-    MediaSourceFingerprint, ModelAsset, ModelAssetId, PanLaw, ParamValue, RelinkCandidate,
-    SolidColor, StringOut, StringOutId, SyncGroup, SyncGroupId, TRACK_AUTOMATION_PARAMETERS,
-    TRACK_MIX_GAIN_MAX, TRACK_MIX_GAIN_MIN, TRACK_MIX_PAN_MAX, TRACK_MIX_PAN_MIN, ThreePointMode,
-    TimeCode, TimeMappingError, Title, TitleAlignment, TitleAnimation, TitleParameterKind,
-    TitlePosition, Track, TrackId, TrackKind, TrackMix, Transition, is_audio_effect,
-    map_frames_with_rounding, map_source_range_to_project, title_parameter_descriptor,
+    MediaSourceFingerprint, ModelAsset, ModelAssetId, ModelClip, ModelScreen, PanLaw, ParamValue,
+    RelinkCandidate, SolidColor, StringOut, StringOutId, SyncGroup, SyncGroupId,
+    TRACK_AUTOMATION_PARAMETERS, TRACK_MIX_GAIN_MAX, TRACK_MIX_GAIN_MIN, TRACK_MIX_PAN_MAX,
+    TRACK_MIX_PAN_MIN, ThreePointMode, TimeCode, TimeMappingError, Title, TitleAlignment,
+    TitleAnimation, TitleParameterKind, TitlePosition, Track, TrackId, TrackKind, TrackMix,
+    Transition, is_audio_effect, map_frames_with_rounding, map_source_range_to_project,
+    title_parameter_descriptor,
 };
 
 #[allow(clippy::large_enum_variant)]
@@ -603,8 +604,8 @@ pub enum Operation {
         remove: Vec<ClipId>,
     },
     /// Set the picture size and frame rate of the whole project, also when it
-    /// is applied inside a shot. Shots that had the project's old size or rate
-    /// take the new one.
+    /// is applied inside a shot. Matching shots follow the new format, except
+    /// that shots used only on model screens keep their picture size.
     SetProjectFormat {
         /// Width and height, each even and from 16 to 8192.
         resolution: (u32, u32),
@@ -679,6 +680,13 @@ pub enum Operation {
         duration: TimeCode,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         effects: Vec<Effect>,
+    },
+    /// Show a shot on one model surface, or restore its material with `null`.
+    SetModelScreen {
+        clip: ClipId,
+        #[serde(deserialize_with = "deserialize_required")]
+        #[schemars(required, with = "RequiredNullable<ModelScreen>")]
+        screen: Option<ModelScreen>,
     },
     /// Place particles on a video track. The preset supplies missing
     /// controls of the `particles` effect. Change and key them there.
@@ -1794,6 +1802,8 @@ pub enum OpError {
         model_asset: ModelAssetId,
         animation: String,
     },
+    #[error("clip {clip} needs model part {part:?}")]
+    ModelPartMissing { clip: ClipId, part: String },
     #[error("clip {clip} still uses model {model_asset}")]
     ModelAssetInUse {
         model_asset: ModelAssetId,
@@ -2264,9 +2274,25 @@ pub(crate) fn apply_edit(operation: &Operation, doc: &mut Document) -> Result<()
             *track,
             *timeline_start,
             *duration,
-            ClipContent::Model(*model_asset),
+            ClipContent::Model((*model_asset).into()),
             crate::model_look::starting_effects(effects.clone())?,
         ),
+        Operation::SetModelScreen { clip, screen } => {
+            let (track, index) = find_clip(doc, *clip)?;
+            let content = &mut doc.tracks[track].clips[index].content;
+            let asset = content.model_asset().ok_or(OpError::InvalidModel {
+                clip: *clip,
+                reason: "only a model clip can show a shot on a surface",
+            })?;
+            *content = ClipContent::Model(match screen {
+                Some(screen) => ModelClip::Screen {
+                    asset,
+                    screen: Box::new(screen.clone()),
+                },
+                None => ModelClip::Plain(asset),
+            });
+            Ok(())
+        }
         Operation::AddParticleClip {
             track,
             timeline_start,
@@ -5358,14 +5384,16 @@ fn copy_clip_attributes(
             }
         }
     }
-    // By default, copy an intrinsic look only to clips that can carry it.
+    // By default, copy a look only to clips that can carry it.
     let destination = &doc.tracks[to_track].clips[to_index].content;
     let in_scope = |effect_name: &str| match names {
         Some(list) => list.iter().any(|name| name == effect_name),
         None => match effect_name {
             crate::SHAPE_EFFECT => matches!(destination, ClipContent::Shape(_)),
             crate::PARTICLE_EFFECT => matches!(destination, ClipContent::Particles(_)),
-            crate::MODEL_EFFECT => matches!(destination, ClipContent::Model(_)),
+            crate::MODEL_EFFECT | crate::MODEL_FLOOR_EFFECT => {
+                matches!(destination, ClipContent::Model(_))
+            }
             _ => true,
         },
     };
@@ -6507,7 +6535,7 @@ pub(crate) fn validate_document(doc: &Document) -> Result<(), OpError> {
         });
     }
 
-    let model_asset_ids = doc.validate_model_assets()?;
+    let model_assets = doc.validate_model_assets()?;
     let mut lut_asset_ids = HashSet::new();
     for asset in &doc.lut_assets {
         if !lut_asset_ids.insert(asset.id) {
@@ -6528,7 +6556,7 @@ pub(crate) fn validate_document(doc: &Document) -> Result<(), OpError> {
     let mut link_ids = HashMap::new();
     let mut decoded = HashMap::new();
     for timeline in doc.timelines() {
-        validate_timeline(timeline, &mut track_ids, &mut clip_ids, &model_asset_ids)?;
+        validate_timeline(timeline, &mut track_ids, &mut clip_ids, &model_assets)?;
         for clip in timeline.tracks.iter().flat_map(|track| &track.clips) {
             if let Some(audio) = clip.sample_audio()
                 && decoded
@@ -6557,7 +6585,7 @@ fn validate_timeline(
     timeline: Timeline<'_>,
     track_ids: &mut HashSet<TrackId>,
     clip_ids: &mut HashSet<ClipId>,
-    model_asset_ids: &HashSet<ModelAssetId>,
+    model_assets: &HashMap<ModelAssetId, &ModelAsset>,
 ) -> Result<(), OpError> {
     let doc = timeline.project;
     if !timeline.fps.is_valid() {
@@ -6636,10 +6664,8 @@ fn validate_timeline(
                     }
                     validate_title_range(&clip.source_range)?;
                 }
-                ClipContent::Model(id) => {
-                    if !model_asset_ids.contains(id) {
-                        return Err(OpError::UnknownModelAsset(*id));
-                    }
+                ClipContent::Model(model) => {
+                    model.validate(clip.id, model_assets.get(&model.asset()).copied())?;
                     if track.kind != TrackKind::Video {
                         return Err(OpError::ModelOnAudioTrack(track.id));
                     }
@@ -7412,6 +7438,7 @@ impl OpError {
             | Self::MissingLutAsset { .. }
             | Self::UnknownModelAsset { .. }
             | Self::ModelAnimationMissing { .. }
+            | Self::ModelPartMissing { .. }
             | Self::UnknownLutAsset { .. }
             | Self::MissingTransition { .. }
             | Self::MissingComposite { .. } => IncidentFamily::Missing,
@@ -7578,6 +7605,7 @@ impl Operation {
             | Self::SetClipTimeRemap { clip, .. }
             | Self::TrimRemappedClip { clip, .. }
             | Self::SetShapeKind { clip, .. }
+            | Self::SetModelScreen { clip, .. }
             | Self::SetClipParent { clip, .. } => IncidentSubject::Clip(*clip),
             // A roll edit addresses two adjacent clips; the left one is the
             // edit's own anchor and is the subject both sides dedup on.
@@ -7773,7 +7801,7 @@ mod tests {
     /// another fails here instead of cancelling out against another move
     /// (review-2 S4, review-1 N2). It is transcribed from
     /// `docs/IN1B-ERROR-MIGRATION.md`'s Appendix A, not from the accessor.
-    const APPENDIX_A: [(&str, &str); 216] = [
+    const APPENDIX_A: [(&str, &str); 217] = [
         ("InvalidMotionTrack", "Malformed"),
         ("MissingMotionTrack", "Missing"),
         ("MotionTrackInUse", "Structure"),
@@ -7986,6 +8014,7 @@ mod tests {
         ("DuplicateModelHash", "Duplicate"),
         ("InvalidModelAsset", "Malformed"),
         ("ModelAnimationMissing", "Missing"),
+        ("ModelPartMissing", "Missing"),
         ("ModelAssetInUse", "Structure"),
         ("ModelAssetIdExhausted", "Internal"),
         ("ModelOnAudioTrack", "Placement"),
@@ -7999,7 +8028,7 @@ mod tests {
     /// Read off `Operation`'s own declaration — which id fields the variant
     /// carries — rather than off the accessor, so a variant that answers with
     /// the wrong kind fails here (review-2 S4).
-    const OPERATION_SUBJECTS: [(&str, &str); 94] = [
+    const OPERATION_SUBJECTS: [(&str, &str); 95] = [
         ("SetMotionTrack", "Project"),
         ("AddAsset", "Asset"),
         ("RelinkAsset", "Asset"),
@@ -8094,6 +8123,7 @@ mod tests {
         ("UpdateModelAsset", "Project"),
         ("RemoveModelAsset", "Project"),
         ("AddModelClip", "Track"),
+        ("SetModelScreen", "Clip"),
     ];
 
     /// `IN1b` §9 clause 1: the match is exhaustive over all `OpError`
@@ -8122,10 +8152,10 @@ mod tests {
             .collect();
         assert_eq!(
             declared.len(),
-            216,
-            "Appendix A names 216 distinct variants"
+            217,
+            "Appendix A names 217 distinct variants"
         );
-        assert_eq!(implemented.len(), 216, "the accessor names 216 variants");
+        assert_eq!(implemented.len(), 217, "the accessor names 217 variants");
         for (variant, family) in &declared {
             assert_eq!(
                 implemented.get(variant),
@@ -8352,8 +8382,8 @@ mod tests {
             .iter()
             .map(|(variant, kind)| ((*variant).to_owned(), (*kind).to_owned()))
             .collect();
-        assert_eq!(declared.len(), 94, "`Operation` has 94 distinct variants");
-        assert_eq!(implemented.len(), 94, "the accessor covers every variant");
+        assert_eq!(declared.len(), 95, "`Operation` has 95 distinct variants");
+        assert_eq!(implemented.len(), 95, "the accessor covers every variant");
         for (variant, kind) in &declared {
             assert_eq!(
                 implemented.get(variant),

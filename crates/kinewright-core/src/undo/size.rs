@@ -113,7 +113,8 @@ fn crop_fan_out(document: &Document, resolution: (u32, u32)) -> Result<(u64, u64
     let owned = crop.measured(capacity::Allocation::ReplaySafe)?;
     let saved = encoded_bytes(&crop)?.saturating_add(1);
     let (mut live, mut encoded) = (0_u64, 0_u64);
-    for clip in crate::project_format::clips_that_grow(document, resolution) {
+    let resize = crate::project_format::Resize::new(document, resolution);
+    for clip in crate::project_format::clips_that_grow(document, &resize) {
         // A first effect also gives the list a block of its own.
         let block = if clip.effects.is_empty() { 16 } else { 0 };
         live = (live.saturating_add(array_growth(&clip.effects)))
@@ -252,6 +253,7 @@ pub(super) fn reservation(
     let growth = match operation {
         O::SetMotionTrack { .. }
         | O::UpdateModelAsset { .. }
+        | O::SetModelScreen { .. }
         | O::SetColorContext { .. }
         | O::SetEffectParam { .. }
         | O::SetEffectKeyframes { .. }

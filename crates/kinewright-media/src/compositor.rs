@@ -759,6 +759,13 @@ pub trait CompositorInput {
     fn particles(&self) -> Option<(ParticlePreset, TimeCode, Rational)> {
         None
     }
+    /// A shot drawn on one surface of this model, separate from a flat shot layer.
+    fn model_screen(&self) -> Option<(&str, CompositeSource<'_, Self>)>
+    where
+        Self: Sized,
+    {
+        None
+    }
     fn model(&self) -> Option<&crate::model::ModelFrame> {
         None
     }
@@ -933,7 +940,7 @@ pub struct Compositor {
     domain_frame: Option<i64>,
     replace_pipeline: wgpu::RenderPipeline,
     picture_pipelines: picture_passes::PicturePipelines,
-    model_pipeline: OnceLock<wgpu::RenderPipeline>,
+    model_pipelines: model::Pipelines,
     particle_pipeline: OnceLock<wgpu::RenderPipeline>,
     particle_tile_pipeline: OnceLock<wgpu::RenderPipeline>,
     lut_cache: Mutex<HashMap<PathBuf, CachedCubeLut>>,
@@ -1335,6 +1342,7 @@ struct FrameResources {
     pictures: Vec<picture_passes::PictureJob>,
     particles: Vec<particles::Draw>,
     models: Vec<model::Pass>,
+    _pick: Option<model::PickResources>,
     /// MO2 R28 (ME16): set when the readback wait ended without completion
     /// (a poll error, device loss); true once the submission completes.
     pending: Option<Arc<AtomicBool>>,
@@ -1359,11 +1367,11 @@ enum Step {
     Picture(usize),
 }
 
-/// MO3: one composite shot's picture, drawn before the layers that show it.
-struct ShotPass {
-    /// Its raster, in `FrameResources::snapshots`.
-    raster: usize,
-    steps: Vec<Step>,
+/// A shot can contain a model and a model can show a shot. Stage both
+/// after their inputs so every texture is finished before its first use.
+enum SourcePass {
+    Shot { raster: usize, steps: Vec<Step> },
+    Model(usize),
 }
 
 /// Where one raster's layers are staged. A shot's layers stage into the same
@@ -1374,8 +1382,7 @@ struct Staging<'f> {
     upload_batch: &'f mut Option<upload_ring::UploadLease>,
     flags: &'f wgpu::Buffer,
     domains: Option<&'f mut domains::Measurements>,
-    /// Every shot drawn for this frame, each after the shots it shows.
-    shots: Vec<ShotPass>,
+    sources: Vec<SourcePass>,
     pictures: &'f mut Vec<picture_passes::PictureJob>,
     particles: &'f mut Vec<particles::Draw>,
     models: &'f mut Vec<model::Pass>,
@@ -1404,6 +1411,12 @@ impl Raster {
             domain: GradeDomain::Sdr709,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum Readback {
+    Frame(u32, u32),
+    Pixel(u32, u32),
 }
 
 /// What a frame's layers are drawn onto.
@@ -1890,7 +1903,7 @@ impl Compositor {
             pipeline,
             replace_pipeline,
             picture_pipelines: picture_passes::PicturePipelines::default(),
-            model_pipeline: OnceLock::new(),
+            model_pipelines: model::Pipelines::default(),
             particle_pipeline: OnceLock::new(),
             particle_tile_pipeline: OnceLock::new(),
             lut_cache: Mutex::new(HashMap::new()),
@@ -2310,7 +2323,7 @@ impl Compositor {
             ..Raster::frame(width, height)
         };
         let staged = self.stage_frame(raster, layers, library, matte_debug, &mut frame);
-        let (steps, shots) = match staged {
+        let (steps, sources) = match staged {
             Ok(staged) => staged,
             Err(error) => {
                 self.retire_failed(frame, frame_poll);
@@ -2328,18 +2341,18 @@ impl Compositor {
         }
         copy_uploads(&mut encoder, &frame);
         self.encode_particles(&mut encoder, &frame);
-        self.encode_models(&mut encoder, &frame);
-        // MO3: every shot's picture is finished before a layer samples it.
-        for shot in shots {
-            let raster = &frame.snapshots[shot.raster].1;
-            self.encode_raster(
-                &mut encoder,
-                &frame,
-                raster,
-                wgpu::Color::TRANSPARENT,
-                shot.steps,
-                false,
-            );
+        for source in sources {
+            match source {
+                SourcePass::Shot { raster, steps } => self.encode_raster(
+                    &mut encoder,
+                    &frame,
+                    &frame.snapshots[raster].1,
+                    wgpu::Color::TRANSPARENT,
+                    steps,
+                    false,
+                ),
+                SourcePass::Model(index) => self.encode_model(&mut encoder, &frame.models[index]),
+            }
         }
         // MO2 R12: no schedule is an all-Normal frame, drawn in order.
         let steps = if steps.is_empty() {
@@ -2453,7 +2466,7 @@ impl Compositor {
         library: Option<&LutLibrary>,
         matte_debug: Option<MatteDebugSelection>,
         frame: &mut FrameResources,
-    ) -> Result<(Vec<Step>, Vec<ShotPass>), MediaError> {
+    ) -> Result<(Vec<Step>, Vec<SourcePass>), MediaError> {
         self.maintain();
         // MO2 R10 (ME11): one sticky flag slot per layer, every layer. An
         // all-`Normal` frame recycles its slots instead of allocating them.
@@ -2481,7 +2494,7 @@ impl Compositor {
                 .as_ref()
                 .or(frame.pooled_flags.as_ref())
                 .unwrap_or(&self.dummy_validity),
-            shots: Vec::new(),
+            sources: Vec::new(),
             pictures: &mut frame.pictures,
             particles: &mut frame.particles,
             models: &mut frame.models,
@@ -2491,9 +2504,9 @@ impl Compositor {
         let (steps, has_glow) =
             self.stage_layers(raster, layers, library, matte_debug, &mut staging)?;
         frame.has_glow = has_glow;
-        let shots = staging.shots;
+        let sources = staging.sources;
         frame.validity = validity;
-        Ok((steps, shots))
+        Ok((steps, sources))
     }
 
     /// Stage one raster's layers, returning its draw/snapshot schedule and
@@ -2550,8 +2563,11 @@ impl Compositor {
         }
         let scheduled = snapshots > 0
             || inside_shot
-            || (layers.iter())
-                .any(|layer| shot_of(layer).is_some() || layer.frame.matte().is_some())
+            || (layers.iter()).any(|layer| {
+                shot_of(layer).is_some()
+                    || layer.frame.matte().is_some()
+                    || layer.frame.model_screen().is_some()
+            })
             || (layers.iter()).any(|layer| picture_passes::has_picture_effects(layer.effects));
         let mut mattes = BTreeMap::new();
         let mut steps = Vec::new();
@@ -2571,8 +2587,17 @@ impl Compositor {
                 && let Some(model) = layer.frame.model()
             {
                 let size = (layer.frame.width(), layer.frame.height());
+                let screen = layer.frame.model_screen().map(|(key, shot)| {
+                    let draw = move |staging: &mut Staging<'_>| {
+                        self.stage_shot(&shot, library, validity, raster.domain, staging)
+                            .map(|(view, _)| view)
+                    };
+                    (key, draw)
+                });
+                // The screen keeps the shot's light, including glow outside
+                // alpha. Its black backing gives that light opaque coverage.
                 Some((
-                    self.stage_model(model, size, raster.domain, staging)?,
+                    self.stage_model(model, size, raster.domain, screen, staging)?,
                     false,
                 ))
             } else if !adjustment(layer)
@@ -2724,6 +2749,11 @@ impl Compositor {
                 "composite shot resolution must be non-zero".to_owned(),
             ));
         }
+        if width.max(height) > self.gpu.device.limits().max_texture_dimension_2d {
+            return Err(MediaError::Backend(format!(
+                "Shot size {width}×{height} exceeds the GPU texture limit"
+            )));
+        }
         let key = TexturePoolKey {
             width,
             height,
@@ -2746,7 +2776,7 @@ impl Compositor {
             None,
             staging,
         )?;
-        staging.shots.push(ShotPass { raster, steps });
+        staging.sources.push(SourcePass::Shot { raster, steps });
         Ok((view, lit))
     }
 
@@ -3681,21 +3711,26 @@ impl Compositor {
         })
     }
 
-    /// Submit the composite + full-frame readback, verify per-layer non-finite
+    /// Submit the composite and readback, verify per-layer non-finite
     /// validity flags, and pass the mapped pixel slice and row geometry to `f`.
     #[allow(clippy::too_many_lines)]
     fn with_mapped_readback<R>(
         &self,
-        width: u32,
-        height: u32,
+        area: Readback,
         output: &wgpu::Texture,
         mut encoder: wgpu::CommandEncoder,
         frame: &mut FrameResources,
         f: impl FnOnce(&[u8], usize, usize, usize) -> Result<R, MediaError>,
     ) -> Result<R, MediaError> {
-        self.gpu
-            .full_frame_readbacks
-            .fetch_add(1, Ordering::Relaxed);
+        let (width, height, origin) = match area {
+            Readback::Frame(width, height) => {
+                self.gpu
+                    .full_frame_readbacks
+                    .fetch_add(1, Ordering::Relaxed);
+                (width, height, wgpu::Origin3d::ZERO)
+            }
+            Readback::Pixel(x, y) => (1, 1, wgpu::Origin3d { x, y, z: 0 }),
+        };
         let row_bytes = width.saturating_mul(8);
         let padded_row_bytes = row_bytes.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
             * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -3728,7 +3763,7 @@ impl Compositor {
             wgpu::TexelCopyTextureInfo {
                 texture: output,
                 mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
+                origin,
                 aspect: wgpu::TextureAspect::All,
             },
             wgpu::TexelCopyBufferInfo {
@@ -3824,8 +3859,7 @@ impl Compositor {
         mut visit: impl FnMut([u16; 4]) -> Result<(), MediaError>,
     ) -> Result<(), MediaError> {
         self.with_mapped_readback(
-            width,
-            height,
+            Readback::Frame(width, height),
             output,
             encoder,
             frame,
@@ -3877,8 +3911,7 @@ impl Compositor {
             let total_rows = usize::try_from(height).unwrap_or_default();
             let mut rgba = vec![0_u8; out_row_bytes.saturating_mul(total_rows)];
             self.with_mapped_readback(
-                width,
-                height,
+                Readback::Frame(width, height),
                 output,
                 encoder,
                 frame,
@@ -4014,8 +4047,7 @@ impl Compositor {
         }
         if delivery.transfer == ColorTransfer::Bt709 {
             return self.with_mapped_readback(
-                width,
-                height,
+                Readback::Frame(width, height),
                 output,
                 encoder,
                 frame,
@@ -4151,6 +4183,36 @@ impl Compositor {
     ) -> Result<(LinearRgbaImage, Vec<NodeDomainReport>), MediaError> {
         self.render_linear(Ground::Black, resolution, layers, library, reference)
             .map(|(frame, rows)| (frame.image, rows))
+    }
+
+    pub(crate) fn layer_covers_pixel<F: CompositorInput>(
+        &self,
+        resolution: (u32, u32),
+        layer: CompositorLayer<'_, F>,
+        library: &LutLibrary,
+        reference: WorkingReference,
+        (x, y): (u32, u32),
+    ) -> Result<bool, MediaError> {
+        let (output, mut frame, encoder) = self.composite_on(
+            Ground::Transparent,
+            resolution,
+            &[layer],
+            Some(library),
+            None,
+            reference,
+        )?;
+        let result = self.with_mapped_readback(
+            Readback::Pixel(x, y),
+            &output,
+            encoder,
+            &mut frame,
+            |bytes, _, _, _| {
+                let alpha = f16::from_le_bytes([bytes[6], bytes[7]]);
+                Ok(alpha > f16::ZERO)
+            },
+        );
+        self.finish_frame(output, frame);
+        result
     }
 
     /// [`Self::render_working_with_luts`] on nothing instead of black.

@@ -111,6 +111,7 @@ struct DecodedLayer {
 enum Drawing {
     Model {
         frame: crate::ModelFrame,
+        screen: Option<Box<(String, DecodedShot)>>,
         resolution: (u32, u32),
     },
     Shape(ShapeKind),
@@ -194,6 +195,23 @@ impl CompositorInput for DecodedLayer {
             Some(Drawing::Model { frame, .. }) => Some(frame),
             _ => None,
         }
+    }
+    fn model_screen(&self) -> Option<(&str, CompositeSource<'_, Self>)> {
+        let Drawing::Model {
+            screen: Some(screen),
+            ..
+        } = self.drawing.as_ref()?
+        else {
+            return None;
+        };
+        let (part, shot) = screen.as_ref();
+        Some((
+            part,
+            CompositeSource {
+                resolution: shot.resolution,
+                layers: compositor_layers(&shot.layers),
+            },
+        ))
     }
     fn particles(&self) -> Option<(ParticlePreset, TimeCode, Rational)> {
         match self.drawing {
@@ -2056,14 +2074,14 @@ impl FrameRenderer {
             });
             return Ok(staged);
         }
-        if let TimelineVisualLayer::Composite(layer) = layer {
-            let raster = shot_raster(layer.resolution, authored, resolution);
-            let mut layers = Vec::with_capacity(layer.layers.len());
-            for inner in layer.layers {
+        let mut stage_shot = |size, picture: Vec<TimelineVisualLayer>| {
+            let raster = shot_raster(size, authored, resolution);
+            let mut layers = Vec::with_capacity(picture.len());
+            for inner in picture {
                 layers.push(self.stage_one_layer(
                     document,
                     inner,
-                    (layer.resolution, raster),
+                    (size, raster),
                     scale,
                     video,
                     slots,
@@ -2071,6 +2089,12 @@ impl FrameRenderer {
                     reports.as_deref_mut(),
                 )?);
             }
+            Ok::<_, MediaError>(DecodedShot {
+                resolution: raster,
+                layers,
+            })
+        };
+        if let TimelineVisualLayer::Composite(layer) = layer {
             return Ok(DecodedLayer {
                 identity: None,
                 clip: layer.clip,
@@ -2079,14 +2103,24 @@ impl FrameRenderer {
                 transition: layer.transition,
                 mode: pixels(layer.blend_mode),
                 recycle_on_drop: false,
-                shot: Some(DecodedShot {
-                    resolution: raster,
-                    layers,
-                }),
+                shot: Some(stage_shot(layer.resolution, layer.layers)?),
                 matte: None,
                 drawing: None,
             });
         }
+        // The decoder plan walks a screen before consuming its model slot.
+        let mut layer = layer;
+        let screen = match &mut layer {
+            TimelineVisualLayer::Model(model) => model
+                .screen
+                .take()
+                .map(|screen| {
+                    let part = screen.part;
+                    stage_shot(screen.resolution, screen.layers).map(|shot| Box::new((part, shot)))
+                })
+                .transpose()?,
+            _ => None,
+        };
         let slot = slots.next().unwrap_or(0);
         match layer {
             TimelineVisualLayer::Video(layer) => {
@@ -2232,7 +2266,11 @@ impl FrameRenderer {
                     recycle_on_drop: false,
                     shot: None,
                     matte: None,
-                    drawing: Some(Drawing::Model { frame, resolution }),
+                    drawing: Some(Drawing::Model {
+                        frame,
+                        resolution,
+                        screen,
+                    }),
                 })
             }
             TimelineVisualLayer::Particles(layer) => Ok(DecodedLayer {
@@ -2861,6 +2899,7 @@ pub(crate) struct StagedDeliveryLayers {
 
 mod backwards;
 mod isolated;
+mod model_pick;
 mod staged_shots;
 #[cfg(test)]
 mod still_titles;
@@ -3049,6 +3088,13 @@ fn content_rasters(
                     if let Some(source) = &matted.matte.source {
                         add(slice::from_ref(source), authored, drawn, found);
                     }
+                }
+                TimelineVisualLayer::Model(model) => {
+                    if let Some(screen) = &model.screen {
+                        let raster = shot_raster(screen.resolution, authored, drawn);
+                        add(&screen.layers, screen.resolution, raster, found);
+                    }
+                    found.push((layer, drawn));
                 }
                 _ => found.push((layer, drawn)),
             }

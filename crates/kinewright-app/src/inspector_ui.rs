@@ -1649,8 +1649,8 @@ impl KinewrightApp {
             ClipContent::Solid(_) => "Solid",
             ClipContent::Shape(shape) => shape.label(),
             ClipContent::Particles(preset) => preset.label(),
-            ClipContent::Model(id) => document
-                .model_asset(*id)
+            ClipContent::Model(model) => document
+                .model_asset(model.asset())
                 .map_or("Model", |asset| asset.title.as_str()),
             _ => "Adjustment",
         };
@@ -1676,6 +1676,7 @@ impl KinewrightApp {
                 particle_section(ui, clip, playhead_local, duration, &mut pending);
             }
             ClipContent::Model(_) => {
+                self.model_screen_controls(ui, clip);
                 model_section(ui, clip, playhead_local, duration, &mut pending);
             }
             _ => {}
@@ -5616,12 +5617,27 @@ fn motion_enabled_row(
         // parked flag — clicking writes the opposite of what is shown.
         let mut enabled =
             enabled_toggle_displayed(effect.enabled, effect.enabled_curve.as_ref(), at);
-        ui.monospace(egui::RichText::new("enabled").size(type_size::CAPTION));
+        let floor = effect.name == kinewright_core::MODEL_FLOOR_EFFECT;
+        if !floor {
+            ui.monospace(egui::RichText::new("enabled").size(type_size::CAPTION));
+        }
         // N5 K4: a keyed toggle auto-keys, so it disables outside the clip;
         // a static toggle is not keying and stays live.
         let keyable = frame_in_clip(at, clip_duration) || effect.enabled_curve.is_none();
-        let toggle = ui.add_enabled(keyable, egui::Checkbox::new(&mut enabled, ""));
+        let label = if floor { "Floor" } else { "" };
+        let toggle = ui.add_enabled(keyable, egui::Checkbox::new(&mut enabled, label));
         crate::mixer_ui::record_strip_rect("motion_toggle", toggle.rect);
+        if floor {
+            crate::mixer_ui::record_strip_rect("model_floor", toggle.rect);
+            let remove = ui.small_button("Remove");
+            crate::mixer_ui::record_strip_rect("motion_remove", remove.rect);
+            if remove.clicked() {
+                pending.push(Operation::RemoveEffect {
+                    clip,
+                    effect: effect.id,
+                });
+            }
+        }
         if effect.enabled_curve.is_some() {
             ui.colored_label(color::STATUS_WARNING, "KEYFRAMED");
         }
@@ -6237,6 +6253,7 @@ pub(crate) fn effect_display_name(name: &str) -> &str {
         "mask" => "Mask",
         "chroma_key" => "Chroma key",
         kinewright_core::MODEL_EFFECT => "Model",
+        kinewright_core::MODEL_FLOOR_EFFECT => "Floor",
         "gaussian_blur" => "Gaussian blur",
         "glow" => "Glow",
         "drop_shadow" => "Drop shadow",

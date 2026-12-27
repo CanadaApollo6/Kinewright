@@ -9,6 +9,7 @@ mod mattes;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::Resize;
 use crate::composite::Timeline;
 use crate::{
     Clip, ClipContent, ClipId, CompositeId, Document, Effect, EffectId, MAIN_TIMELINE, ParamValue,
@@ -66,9 +67,9 @@ pub enum FormatCheck {
 /// What a new picture size changes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SizeChange {
-    /// Composite shots that take the new size too, because they had the old one.
+    /// Composite shots that follow the project to its new size.
     pub shots: Vec<CompositeId>,
-    /// Shots of another size, which keep it.
+    /// Shots that keep their size, including those used only on model screens.
     pub other_shots: Vec<CompositeId>,
     /// Footage, stills and shots that are stretched, unless the change keeps
     /// their shape by cropping or fitting them again.
@@ -93,20 +94,21 @@ pub fn size_change(document: &Document, to: (u32, u32), keep_shapes: bool) -> Si
     if document.resolution == to {
         return SizeChange::default();
     }
-    let layers = changed_layers(document, to);
+    let resize = Resize::new(document, to);
+    let layers = changed_layers(document, &resize);
     let mattes = matte_pairs(&layers);
     let remedies = remedies(&layers, &mattes);
     let mut change = SizeChange::default();
     for shot in &document.composites {
-        if shot.resolution == document.resolution {
-            change.shots.push(shot.id);
-        } else {
+        if resize.size(shot.id, shot.resolution) == shot.resolution {
             change.other_shots.push(shot.id);
+        } else {
+            change.shots.push(shot.id);
         }
     }
     let mut after = Vec::with_capacity(layers.len());
-    let fitted = refitted(document, to, keep_shapes);
-    let parents = carried(document, fitted.as_ref().unwrap_or(document), to);
+    let fitted = refitted(document, &resize, keep_shapes);
+    let parents = carried(document, fitted.as_ref().unwrap_or(document), &resize);
     for layer in &layers {
         let remedy = remedies.get(&layer.key());
         if remedy.is_some() {
@@ -171,10 +173,9 @@ pub fn layer_places(
     places
 }
 
-/// Crop or fit again what a frame of size `to` would stretch. `document` is at
-/// its main timeline.
-pub(super) fn keep_shapes(document: &mut Document, to: (u32, u32)) {
-    let layers = changed_layers(document, to);
+/// Crop or fit again what the resize would stretch. The main timeline is open.
+pub(super) fn keep_shapes(document: &mut Document, resize: &Resize) {
+    let layers = changed_layers(document, resize);
     let remedies = remedies(&layers, &matte_pairs(&layers));
     let main = std::iter::once((MAIN_TIMELINE, &mut document.tracks));
     let shots = (document.composites.iter_mut()).map(|shot| (shot.id, &mut shot.tracks));
@@ -200,31 +201,18 @@ struct Layer<'a> {
     picture: [(u32, u32); 2],
 }
 
-fn every_layer(document: &Document, to: (u32, u32)) -> impl Iterator<Item = Layer<'_>> {
-    (document.timelines()).flat_map(move |timeline| layers_on(document, timeline, to))
-}
-
-fn layers_on<'a>(
-    document: &'a Document,
-    timeline: Timeline<'a>,
-    to: (u32, u32),
-) -> impl Iterator<Item = Layer<'a>> {
-    let resized = move |size| {
-        if size == document.resolution {
-            to
-        } else {
-            size
-        }
-    };
-    let frame = [timeline.resolution, resized(timeline.resolution)];
+fn layers_on<'a>(timeline: Timeline<'a>, resize: &Resize) -> impl Iterator<Item = Layer<'a>> {
+    let document = timeline.project;
+    let sizes = move |t: Timeline<'_>| [t.resolution, resize.size(t.id, t.resolution)];
+    let frame = sizes(timeline);
     (timeline.tracks.iter())
         .filter(|track| track.kind == TrackKind::Video)
         .flat_map(|track| track.clips.iter().map(move |clip| (track, clip)))
         .map(move |(track, clip)| {
             let picture = match clip.content {
-                ClipContent::Composite(shot) => document
-                    .composite_timeline(shot)
-                    .map_or(frame, |shot| [shot.resolution, resized(shot.resolution)]),
+                ClipContent::Composite(shot) => {
+                    document.composite_timeline(shot).map_or(frame, sizes)
+                }
                 // Of unknown size, it is taken to fit the frame it is in now.
                 _ if clip.content.references_asset() => {
                     let size = document
@@ -247,10 +235,10 @@ fn layers_on<'a>(
 
 /// The layers whose frame or picture takes another size. In a timeline with
 /// track mattes, the others are there too, because one may shape the other.
-fn changed_layers(document: &Document, to: (u32, u32)) -> Vec<Layer<'_>> {
+fn changed_layers<'a>(document: &'a Document, resize: &Resize) -> Vec<Layer<'a>> {
     let mut changed = Vec::new();
     for timeline in document.timelines() {
-        let layers: Vec<_> = layers_on(document, timeline, to).collect();
+        let layers: Vec<_> = layers_on(timeline, resize).collect();
         if layers.iter().any(Layer::resized) {
             let shapes = layers.iter().any(|layer| layer.clip.track_matte.is_some());
             changed.extend((layers.into_iter()).filter(|layer| shapes || layer.resized()));
@@ -261,8 +249,13 @@ fn changed_layers(document: &Document, to: (u32, u32)) -> Vec<Layer<'_>> {
 
 /// The clips a new size may add something to, found without copying any. None
 /// takes more than [`largest_crop`].
-pub(crate) fn clips_that_grow(document: &Document, to: (u32, u32)) -> impl Iterator<Item = &Clip> {
-    every_layer(document, to)
+pub(crate) fn clips_that_grow<'a>(
+    document: &'a Document,
+    resize: &Resize,
+) -> impl Iterator<Item = &'a Clip> {
+    document
+        .timelines()
+        .flat_map(move |timeline| layers_on(timeline, resize))
         .filter(|layer| {
             layer.resized()
                 && (matches!(layer.remedy(), Some(Ok(Remedy::Crop(_))))

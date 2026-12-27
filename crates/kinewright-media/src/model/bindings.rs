@@ -144,9 +144,7 @@ impl Cached {
             && self.stamp == stamp
             && asset.byte_len == stamp.length
             && self.hash == asset.sha256
-            && self.scene.triangles == asset.triangles
-            && self.scene.animation == asset.animation
-            && self.scene.ignored_extensions == asset.ignored_extensions
+            && self.scene.matches_asset(asset)
     }
 }
 
@@ -246,6 +244,7 @@ impl ModelCache {
             scene,
             draws,
             look: ModelLook::of(&layer.effects),
+            floor: kinewright_core::ModelFloorLook::of(&layer.effects),
         })
     }
 }
@@ -264,6 +263,29 @@ mod tests {
     use kinewright_core::{MediaSourceOrigin, ModelAssetId};
 
     #[test]
+    fn a_cached_model_must_still_match_the_requested_parts() {
+        let dir = crate::test_support::TempDirectory::new("model-cache-parts");
+        let store = ModelStore::for_project(&dir.path("saved.kinewright")).unwrap();
+        let source = dir.path("display.glb");
+        std::fs::write(&source, crate::model_screen_fixture()).unwrap();
+        let mut asset = store.import(&source, ModelAssetId(1)).unwrap();
+        let mut cache = ModelCache::default();
+        let scene = cache.resolve(&store, &asset, &|| false).unwrap();
+        asset.parts = None;
+        assert_eq!(
+            cache.resolve(&store, &asset, &|| false).unwrap().triangles,
+            2
+        );
+        asset.parts = Some(scene.screen_parts());
+        let valid = cache.resolve(&store, &asset, &|| false).unwrap();
+        if store.stamp(&asset).unwrap().supports_digest_reuse() {
+            assert!(Arc::ptr_eq(&scene, &valid));
+        }
+        asset.parts = Some(vec![]);
+        assert!(cache.resolve(&store, &asset, &|| false).is_err());
+    }
+
+    #[test]
     fn branch_preview_keeps_the_live_catalog_bound_to_its_own_directory() {
         let dir = crate::test_support::TempDirectory::new("model-live-branch");
         let store = ModelStore::for_project(&dir.path("project.kinewright")).unwrap();
@@ -277,6 +299,7 @@ mod tests {
                 byte_len: 100,
                 title: "A".into(),
                 source_path: "/example.glb".into(),
+                parts: None,
                 triangles: 1,
                 animation: None,
                 ignored_extensions: vec![],

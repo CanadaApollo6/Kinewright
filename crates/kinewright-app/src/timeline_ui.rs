@@ -3739,10 +3739,10 @@ fn paint_generated_clip(
         ClipContent::Solid(color) => (egui::Color32::from_rgb(color.r, color.g, color.b), "Solid"),
         ClipContent::Shape(kind) => (raised, kind.label()),
         ClipContent::Particles(preset) => (raised, preset.label()),
-        ClipContent::Model(id) => (
+        ClipContent::Model(model) => (
             raised,
             document
-                .model_asset(*id)
+                .model_asset(model.asset())
                 .map_or("Model", |asset| asset.title.as_str()),
         ),
         _ => (raised, "Adjustment"),

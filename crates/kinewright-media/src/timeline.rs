@@ -90,11 +90,56 @@ pub struct TimelineModelLayer {
     pub track: TrackId,
     pub clip: ClipId,
     pub model_asset: kinewright_core::ModelAssetId,
+    pub screen: Option<Box<TimelineModelScreen>>,
     pub at: TimeCode,
     pub fps: Rational,
     pub effects: Vec<Effect>,
     pub transition: TransitionRenderParams,
     pub blend_mode: BlendMode,
+}
+
+/// A silent shot sampled on the source clock of the model that shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimelineModelScreen {
+    pub part: String,
+    pub shot: CompositeId,
+    pub at: TimeCode,
+    pub resolution: (u32, u32),
+    pub layers: Vec<TimelineVisualLayer>,
+}
+
+impl TimelineModelScreen {
+    fn resolve(
+        timeline: Timeline<'_>,
+        screen: &kinewright_core::ModelScreen,
+        source: TimeCode,
+        depth: usize,
+    ) -> Result<Box<Self>, MediaError> {
+        let id = screen.shot;
+        if depth >= COMPOSITE_DEPTH_MAX {
+            return Err(MediaError::Backend(format!(
+                "model screen shot {id} exceeds the nesting limit"
+            )));
+        }
+        let shot = timeline
+            .project
+            .composite_timeline(id)
+            .ok_or_else(|| MediaError::Backend(format!("model screen shows missing shot {id}")))?;
+        let at = map_frames_with_rounding(source, timeline.fps, shot.fps, FrameRounding::Floor)
+            .map_err(|error| MediaError::Backend(error.to_string()))?;
+        let layers = if at < shot.duration {
+            visual_layers_on(shot, at, depth + 1)?
+        } else {
+            Vec::new()
+        };
+        Ok(Box::new(Self {
+            part: screen.part.clone(),
+            shot: id,
+            at,
+            resolution: shot.resolution,
+            layers,
+        }))
+    }
 }
 
 /// MO2 R18: an adjustment instruction. It has no pixels of its own: the
@@ -440,7 +485,11 @@ fn clip_layer(
             TimelineVisualLayer::Model(TimelineModelLayer {
                 track,
                 clip: clip.id,
-                model_asset: *model_asset,
+                model_asset: model_asset.asset(),
+                screen: model_asset
+                    .screen()
+                    .map(|screen| TimelineModelScreen::resolve(timeline, screen, at, depth))
+                    .transpose()?,
                 at,
                 fps: timeline.fps,
                 effects,

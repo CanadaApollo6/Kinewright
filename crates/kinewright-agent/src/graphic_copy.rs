@@ -608,23 +608,29 @@ fn copy_animated_layer(
             }
         }
     }
-    operations.push(match clip.content {
-        ClipContent::Model(model_asset) => Operation::AddModelClip {
+    operations.push(match &clip.content {
+        ClipContent::Model(model) => Operation::AddModelClip {
             track,
             timeline_start: clip.timeline_start,
             duration,
-            model_asset,
+            model_asset: model.asset(),
             effects,
         },
         ClipContent::Particles(preset) => Operation::AddParticleClip {
             track,
             timeline_start: clip.timeline_start,
             duration,
-            preset,
+            preset: *preset,
             effects,
         },
         _ => unreachable!("only models and particles have an animation clock"),
     });
+    if let Some(screen) = clip.content.model_screen() {
+        operations.push(Operation::SetModelScreen {
+            clip: id,
+            screen: Some(screen.clone()),
+        });
+    }
     if start != TimeCode::ZERO {
         operations.push(Operation::TrimClip {
             clip: id,

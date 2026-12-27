@@ -98,6 +98,7 @@ impl ModelStore {
             title: title.to_owned(),
             byte_len: bytes.len() as u64,
             source_path: source_path.to_owned(),
+            parts: Some(scene.screen_parts()),
             triangles: scene.triangles,
             animation: scene.animation,
             ignored_extensions: scene.ignored_extensions,
@@ -189,10 +190,7 @@ impl ModelStore {
         let bytes = self.checked_bytes(&asset.sha256, asset.byte_len, cancelled)?;
         let scene = super::decode(&bytes, cancelled)?;
         files::check(cancelled)?;
-        if scene.triangles != asset.triangles
-            || scene.animation != asset.animation
-            || scene.ignored_extensions != asset.ignored_extensions
-        {
+        if !scene.matches_asset(asset) {
             return Err(backend("The saved model has different scene metadata"));
         }
         Ok(scene)

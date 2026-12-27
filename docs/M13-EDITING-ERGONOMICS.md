@@ -153,7 +153,9 @@ it does to this project.
 - **Titles and captions** are laid out again in the new frame.
 - **Composite shots** that have the project's old size take the new one at every depth,
   saved graphics included. Shots of another size keep it, and a resized shot inside one of
-  them is cropped to the shape it had there.
+  them is cropped to the shape it had there. A shot seen only on a
+  [model screen](BL1-3D-LAYERS.md#slice-2-a-phone-with-a-playing-screen) keeps its original
+  size, as do shots seen only inside it. Placing the sound separately leaves that picture alone.
 - **Preview, Studio and export** read the size from the project. The export dialog starts
   from it, and follows a new size or rate while it is open. A delivery preset of the
   project's own shape now exports the picture as it previews, so it has no focal point.

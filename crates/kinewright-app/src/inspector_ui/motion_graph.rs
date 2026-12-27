@@ -1664,6 +1664,41 @@ mod tests {
     }
 
     #[test]
+    fn model_floor_graph_and_selected_keys_use_inspector_units() {
+        for (name, from, to, labels) in [
+            (
+                "tilt_tenths",
+                -120,
+                -40,
+                ["5 f · -12.0°", "-13.1°", "-2.9°"],
+            ),
+            (
+                "height_basis_points",
+                125,
+                205,
+                ["5 f · 1.25 %", "1.14 %", "2.16 %"],
+            ),
+            (
+                "opacity_basis_points",
+                125,
+                205,
+                ["5 f · 1.25 %", "1.14 %", "2.16 %"],
+            ),
+            (
+                "softness_basis_points",
+                125,
+                205,
+                ["5 f · 1.25 %", "1.14 %", "2.16 %"],
+            ),
+        ] {
+            let mut effect = motion_opacity_effect();
+            effect.name = kinewright_core::MODEL_FLOOR_EFFECT.to_owned();
+            effect.parameters = kinewright_core::ModelFloorLook::default().parameters();
+            check_graph_units(effect, name, from, to, labels);
+        }
+    }
+
+    #[test]
     fn particle_graph_labels_and_selected_keys_use_inspector_units() {
         use kinewright_core::{PARTICLE_EFFECT, ParticlePreset};
         for (name, from, to, low, high, caption) in [

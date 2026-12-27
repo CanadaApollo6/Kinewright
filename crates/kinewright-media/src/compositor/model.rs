@@ -8,17 +8,22 @@ use std::{
 use kinewright_core::MediaError;
 
 use super::{
-    Compositor, FrameResources, GpuContext, HeldTexture, Ledgered, OUTPUT_FORMAT, RESIDENT_EXPIRY,
+    Compositor, GpuContext, HeldTexture, Ledgered, OUTPUT_FORMAT, RESIDENT_EXPIRY, SourcePass,
     Staging, TEXTURE_POOL_MAX_BYTES, TexturePoolKey,
 };
 use crate::{color_pipeline::GradeDomain, model::ModelFrame};
 use geometry::{Geometry, Upload};
 use pipeline::{Camera, DEPTH, SAMPLES, STRIDE};
 
+mod floor;
 mod geometry;
+mod pick;
 mod pipeline;
 #[cfg(test)]
 mod tests;
+
+pub(super) use pick::PickResources;
+pub(super) use pipeline::Pipelines;
 
 const MAX_SCENES: usize = 8;
 const MAX_GEOMETRY_BYTES: u64 = 256 * 1024 * 1024;
@@ -38,17 +43,25 @@ impl Cache {
         }
         let now = Instant::now();
         for pass in passes {
-            self.scenes
-                .retain(|(_, scene)| !scene.source.ptr_eq(&pass.geometry.source));
-            self.scenes.push_back((now, pass.geometry.clone()));
-            while self.scenes.len() > MAX_SCENES
-                || self.scenes.iter().map(|(_, g)| g.bytes()).sum::<u64>() > MAX_GEOMETRY_BYTES
-            {
-                self.scenes.pop_front();
-            }
+            self.publish_scene_at(&pass.geometry, now);
             if pass.targets.bytes() <= TEXTURE_POOL_MAX_BYTES {
                 self.targets = Some((now, pass.targets.clone()));
             }
+        }
+    }
+
+    fn publish_scene(&mut self, geometry: &Arc<Geometry>) {
+        self.publish_scene_at(geometry, Instant::now());
+    }
+
+    fn publish_scene_at(&mut self, geometry: &Arc<Geometry>, now: Instant) {
+        self.scenes
+            .retain(|(_, scene)| !scene.source.ptr_eq(&geometry.source));
+        self.scenes.push_back((now, geometry.clone()));
+        while self.scenes.len() > MAX_SCENES
+            || self.scenes.iter().map(|(_, g)| g.bytes()).sum::<u64>() > MAX_GEOMETRY_BYTES
+        {
+            self.scenes.pop_front();
         }
     }
 
@@ -108,6 +121,8 @@ impl Targets {
 }
 
 pub(super) struct Pass {
+    floor: Option<floor::Pass>,
+    screen: Option<Screen>,
     geometry: Arc<Geometry>,
     upload: Option<Upload>,
     targets: Arc<Targets>,
@@ -118,14 +133,87 @@ pub(super) struct Pass {
     _staging: Ledgered<()>,
 }
 
+/// Bound for one compacted draw in one frame, never on the shared mesh.
+struct Screen {
+    index: usize,
+    picture: wgpu::BindGroup,
+}
+
+struct DrawRecords {
+    primitives: Vec<usize>,
+    records: Vec<pipeline::Uniform>,
+    screen_index: Option<usize>,
+}
+
 impl Compositor {
-    pub(super) fn stage_model(
+    fn screen_binding(&self, index: usize, view: &wgpu::TextureView) -> Screen {
+        let device = &self.gpu.device;
+        let pipeline = self.model_pipelines.screen(device);
+        let picture = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Shot on a model"),
+            layout: &pipeline.get_bind_group_layout(2),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+        Screen { index, picture }
+    }
+
+    fn draw_records(
+        model: &ModelFrame,
+        camera: &Camera,
+        part: Option<&str>,
+    ) -> Result<DrawRecords, MediaError> {
+        let requested = part
+            .map(|key| {
+                model
+                    .scene
+                    .screen_draw(key)
+                    .ok_or_else(|| MediaError::Backend(format!("Missing model surface {key}")))
+            })
+            .transpose()?;
+        let mut primitives = Vec::with_capacity(model.draws.len());
+        let mut records = Vec::with_capacity(model.draws.len());
+        let mut screen_index = None;
+        for (slot, draw) in model.draws.iter().enumerate() {
+            let material = &model.scene.primitives[draw.primitive].material;
+            let Some(mut uniform) = camera.uniform(draw.transform, draw.mirrored, material) else {
+                continue;
+            };
+            if requested == Some(slot)
+                && let Some(part) = model.scene.screen_part(slot)
+            {
+                uniform.show_screen(part.uv, part.bounds);
+                screen_index = Some(records.len());
+            }
+            primitives.push(draw.primitive);
+            records.push(uniform);
+        }
+        Ok(DrawRecords {
+            primitives,
+            records,
+            screen_index,
+        })
+    }
+
+    pub(super) fn stage_model<F>(
         &self,
         model: &ModelFrame,
         size: (u32, u32),
         domain: GradeDomain,
+        picture: Option<(&str, F)>,
         staging: &mut Staging<'_>,
-    ) -> Result<wgpu::TextureView, MediaError> {
+    ) -> Result<wgpu::TextureView, MediaError>
+    where
+        F: FnOnce(&mut Staging<'_>) -> Result<wgpu::TextureView, MediaError>,
+    {
         let (width, height) = size;
         if width.min(height) == 0
             || width.max(height) > self.gpu.device.limits().max_texture_dimension_2d
@@ -133,21 +221,21 @@ impl Compositor {
             return Err(MediaError::Backend("Invalid model layer size".into()));
         }
         let camera = Camera::new(model.look, size, domain);
-        let (primitives, records): (Vec<_>, Vec<_>) = model
-            .draws
-            .iter()
-            .filter_map(|draw| {
-                let material = &model.scene.primitives[draw.primitive].material;
-                camera
-                    .uniform(draw.transform, draw.mirrored, material)
-                    .map(|u| (draw.primitive, u))
-            })
-            .unzip();
+        let DrawRecords {
+            primitives,
+            records,
+            screen_index,
+        } = Self::draw_records(model, &camera, picture.as_ref().map(|p| p.0))?;
         if records.is_empty() {
             return Ok(self.dummy_accumulator.0.clone());
         }
+        let screen = if let Some((index, (_, draw))) = screen_index.zip(picture) {
+            Some(self.screen_binding(index, &draw(staging)?))
+        } else {
+            None
+        };
         let device = &self.gpu.device;
-        let pipeline = self.model_pipeline.get_or_init(|| pipeline::create(device));
+        let (uniform_layout, material_layout) = self.model_pipelines.render(device);
         let (geometry, targets) = {
             let pool = self
                 .texture_pool
@@ -174,11 +262,11 @@ impl Compositor {
         let (geometry, upload) = if let Some(scene) = geometry {
             (scene, None)
         } else {
-            let (scene, upload) =
-                Geometry::stage(self, &model.scene, &pipeline.get_bind_group_layout(1))?;
+            let (scene, upload) = Geometry::stage(self, &model.scene, material_layout)?;
             (scene, Some(upload))
         };
         let targets = targets.unwrap_or_else(|| Arc::new(Targets::new(&self.gpu, size)));
+        let floor = floor::stage(self, model, &camera, staging.models)?;
         let bytes = bytemuck::cast_slice(&records);
         let buffer = self
             .gpu
@@ -190,7 +278,7 @@ impl Compositor {
             }));
         let uniforms = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Model pose"),
-            layout: &pipeline.get_bind_group_layout(0),
+            layout: uniform_layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -208,7 +296,12 @@ impl Compositor {
         };
         let (_, view) = self.snapshot(key, staging, None);
         self.gpu.queue.write_buffer(&buffer, 0, bytes);
+        staging
+            .sources
+            .push(SourcePass::Model(staging.models.len()));
         staging.models.push(Pass {
+            screen,
+            floor,
             geometry,
             upload,
             targets,
@@ -221,45 +314,57 @@ impl Compositor {
         Ok(view)
     }
 
-    pub(super) fn encode_models(&self, encoder: &mut wgpu::CommandEncoder, frame: &FrameResources) {
-        for model in &frame.models {
-            if let Some(upload) = &model.upload {
-                model.geometry.upload(upload, encoder);
-            }
-            let color = model
-                .targets
-                .color
-                .create_view(&wgpu::TextureViewDescriptor::default());
-            let depth = model
-                .targets
-                .depth
-                .create_view(&wgpu::TextureViewDescriptor::default());
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Kinewright model layer"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &color,
-                    depth_slice: None,
-                    resolve_target: Some(&model.resolved),
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Discard,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &depth,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0.0),
-                        store: wgpu::StoreOp::Discard,
-                    }),
-                    stencil_ops: None,
+    pub(super) fn encode_model(&self, encoder: &mut wgpu::CommandEncoder, model: &Pass) {
+        if let Some(upload) = &model.upload {
+            model.geometry.upload(upload, encoder);
+        }
+        if let Some(floor) = &model.floor {
+            floor.encode(encoder, model);
+        }
+        let color = model
+            .targets
+            .color
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let depth = model
+            .targets
+            .depth
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Kinewright model layer"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &color,
+                depth_slice: None,
+                resolve_target: Some(&model.resolved),
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Discard,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0.0),
+                    store: wgpu::StoreOp::Discard,
                 }),
-                ..Default::default()
-            });
-            pass.set_pipeline(self.model_pipeline.get().expect("staged model"));
-            for (index, &primitive) in model.primitives.iter().enumerate() {
-                let offset = u32::try_from(index as u64 * STRIDE).expect("bounded model draws");
-                pass.set_bind_group(0, &model.uniforms, &[offset]);
-                model.geometry.draw(&mut pass, primitive);
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        if let Some(floor) = &model.floor {
+            floor.draw(&mut pass);
+        }
+        pass.set_pipeline(self.model_pipelines.render_ready());
+        for (index, &primitive) in model.primitives.iter().enumerate() {
+            let offset = u32::try_from(index as u64 * STRIDE).expect("bounded model draws");
+            let screen = model.screen.as_ref().filter(|s| s.index == index);
+            if let Some(screen) = screen {
+                pass.set_pipeline(self.model_pipelines.screen(&self.gpu.device));
+                pass.set_bind_group(2, &screen.picture, &[]);
+            }
+            pass.set_bind_group(0, &model.uniforms, &[offset]);
+            model.geometry.draw(&mut pass, primitive);
+            if screen.is_some() {
+                pass.set_pipeline(self.model_pipelines.render_ready());
             }
         }
     }

@@ -391,11 +391,22 @@ fn layer_map(layers: &[TimelineVisualLayer], remaining: &mut usize) -> Result<Ve
                     "asset_id": video.source.asset,
                     "source_frame": video.source.source_at,
                 }),
-                TimelineVisualLayer::Model(model) => json!({
-                    "clip_id": model.clip,
-                    "model_asset_id": model.model_asset,
-                    "model_frame": model.at,
-                }),
+                TimelineVisualLayer::Model(model) => {
+                    let mut entry = json!({
+                        "clip_id": model.clip,
+                        "model_asset_id": model.model_asset,
+                        "model_frame": model.at,
+                    });
+                    if let Some(screen) = &model.screen {
+                        entry["screen"] = json!({
+                            "part": screen.part,
+                            "shot_id": screen.shot,
+                            "shot_frame": screen.at,
+                            "layers": layer_map(&screen.layers, remaining)?,
+                        });
+                    }
+                    entry
+                }
                 TimelineVisualLayer::Composite(shot) => json!({
                     "clip_id": shot.clip,
                     "shot_id": shot.composite,
@@ -420,4 +431,26 @@ fn layer_map(layers: &[TimelineVisualLayer], remaining: &mut usize) -> Result<Ve
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_landmark_names_what_a_model_screen_shows() {
+        let (document, model, inner) = crate::shots::tests::screen_document();
+        let found = landmarks(&document, &[TimeCode(4)], false).unwrap();
+        let layer = &found[0]["layers"][0];
+        assert_eq!(layer["clip_id"], model.0);
+        assert_eq!(
+            layer["screen"],
+            json!({
+                "part": crate::shots::tests::surface(),
+                "shot_id": 1,
+                "shot_frame": 4,
+                "layers": [{"clip_id": inner.0}],
+            })
+        );
+    }
 }

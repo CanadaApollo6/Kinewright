@@ -902,7 +902,7 @@ fn manual_warm_edit_and_full_outbox_keep_the_actor_atomic() {
     );
 }
 
-fn model_import() -> Command {
+fn model_import(parts: Option<Vec<String>>) -> Command {
     let asset = kinewright_core::ModelAsset {
         id: kinewright_core::ModelAssetId(1),
         title: "Triangle".into(),
@@ -912,6 +912,7 @@ fn model_import() -> Command {
         triangles: 1,
         animation: None,
         ignored_extensions: Vec::new(),
+        parts,
     };
     Command::Do(Operation::AddModelAsset { asset })
 }
@@ -953,10 +954,15 @@ fn manual_input_admission_is_atomic_after_kernel_validation_and_keeps_external_l
     };
     let before = core.change_id().unwrap();
     let before_identity = core.export_history().unwrap().identity().unwrap();
-    assert_eq!(
-        permit.request(model_import()).unwrap_err().error,
-        Error::History(HistoryError::StudioModelsUnsupported)
-    );
+    for parts in [
+        None,
+        Some(vec!["Display#abcdabcdabcdabcdabcdabcdabcdabcd".into()]),
+    ] {
+        assert_eq!(
+            permit.request(model_import(parts)).unwrap_err().error,
+            Error::History(HistoryError::StudioModelsUnsupported)
+        );
+    }
     assert_eq!(
         permit
             .request(Command::Do(Operation::AddAsset { asset: owned() }))
@@ -1947,4 +1953,167 @@ fn an_undo_and_a_redo_name_the_edit_they_went_through() {
         "a new edit drops what was undone"
     );
     assert_eq!(send(Command::Undo), Some(vec![lock(true)]));
+}
+
+fn nested_phone() -> (
+    Core,
+    TimelineRevision,
+    kinewright_core::ClipId,
+    kinewright_core::ModelScreen,
+) {
+    use kinewright_core::{CompositeId, ModelAsset, ModelAssetId, ModelScreen, TimeCode};
+
+    let part = "Display#abcdabcdabcdabcdabcdabcdabcdabcd";
+    let asset = ModelAsset {
+        id: ModelAssetId(1),
+        title: "Phone".into(),
+        source_path: "phone.glb".into(),
+        sha256: "c".repeat(64),
+        byte_len: 120,
+        triangles: 2,
+        animation: None,
+        ignored_extensions: Vec::new(),
+        parts: Some(vec![part.into()]),
+    };
+    let screen = ModelScreen {
+        part: part.into(),
+        shot: CompositeId(1),
+    };
+    let core = Core::for_test(document()).unwrap();
+    let Event::DocumentChanged { doc, revision, .. } = core
+        .request(Command::DoBatch(vec![
+            Operation::AddModelAsset { asset },
+            Operation::AddComposite {
+                composite: CompositeId(1),
+                name: "Screen".into(),
+            },
+            Operation::AddComposite {
+                composite: CompositeId(2),
+                name: "Stage".into(),
+            },
+            Operation::AddTrack {
+                track: Track {
+                    id: TrackId(90),
+                    name: None,
+                    kind: TrackKind::Video,
+                    sync_lock: true,
+                    clips: Vec::new(),
+                },
+            }
+            .inside(CompositeId(2)),
+            Operation::AddModelClip {
+                model_asset: ModelAssetId(1),
+                track: TrackId(90),
+                timeline_start: TimeCode(0),
+                duration: TimeCode(45),
+                effects: Vec::new(),
+            }
+            .inside(CompositeId(2)),
+        ]))
+        .unwrap()
+    else {
+        panic!("setup batch rejected");
+    };
+    let clip = doc.composite(CompositeId(2)).unwrap().tracks[0].clips[0].id;
+    (core, revision, clip, screen)
+}
+
+#[test]
+fn actor_runs_scoped_model_screen_edits_with_revision_guards_and_undo_replay() {
+    use kinewright_core::{
+        BatchError, ClipContent, CompositeId, ModelAssetId, ModelClip, ModelScreen, OpError,
+    };
+
+    let (core, revision, clip, screen) = nested_phone();
+    let scoped = Operation::SetModelScreen {
+        clip,
+        screen: Some(screen.clone()),
+    }
+    .inside(CompositeId(2));
+
+    assert!(matches!(
+        core.request(Command::DoIfRevision {
+            expected: TimelineRevision(revision.0 + 1),
+            operation: scoped.clone(),
+            token: None,
+        })
+        .unwrap(),
+        Event::RevisionConflict { .. }
+    ));
+
+    let Event::DocumentChanged { revision, .. } = core
+        .request(Command::DoIfRevision {
+            expected: revision,
+            operation: scoped.clone(),
+            token: None,
+        })
+        .unwrap()
+    else {
+        panic!("scoped SetModelScreen rejected");
+    };
+    let Event::QueryResult(QueryResult::Clip(Some(found))) =
+        core.request(Command::Query(Query::Clip(clip))).unwrap()
+    else {
+        panic!("nested model clip query");
+    };
+    assert_eq!(
+        found.content,
+        ClipContent::Model(ModelClip::Screen {
+            asset: ModelAssetId(1),
+            screen: Box::new(screen.clone()),
+        })
+    );
+
+    let bad_batch = vec![
+        Operation::SetTrackSyncLock {
+            track: TrackId(1),
+            locked: true,
+        },
+        Operation::SetModelScreen {
+            clip,
+            screen: Some(ModelScreen {
+                part: "Wrong#abcdabcdabcdabcdabcdabcdabcdabcd".into(),
+                shot: CompositeId(1),
+            }),
+        }
+        .inside(CompositeId(2)),
+    ];
+    assert!(matches!(
+        core.request(Command::DoBatchIfRevision {
+            expected: revision,
+            operations: bad_batch,
+        })
+        .unwrap(),
+        Event::BatchRejected {
+            error: BatchError::OperationFailed {
+                error: OpError::ModelPartMissing { clip: failed, .. },
+                ..
+            },
+            ..
+        } if failed == clip
+    ));
+    assert!(!locked(&core));
+    assert_eq!(core.change_id().unwrap().revision, revision);
+
+    let wire = serde_json::to_vec(&core.portable_history().unwrap()).unwrap();
+    let portable: PortableHistory = serde_json::from_slice(&wire).unwrap();
+    let peer = Core::peer_for_test(portable).unwrap();
+    let Event::DocumentChanged { doc, replayed, .. } = peer.request(Command::Undo).unwrap() else {
+        panic!("peer undo");
+    };
+    assert_eq!(replayed.as_deref(), Some(std::slice::from_ref(&scoped)));
+    assert_eq!(
+        doc.composite(CompositeId(2)).unwrap().tracks[0].clips[0].content,
+        ClipContent::Model(ModelAssetId(1).into())
+    );
+    let Event::DocumentChanged { doc, replayed, .. } = peer.request(Command::Redo).unwrap() else {
+        panic!("peer redo");
+    };
+    assert_eq!(replayed.as_deref(), Some(std::slice::from_ref(&scoped)));
+    assert_eq!(
+        doc.composite(CompositeId(2)).unwrap().tracks[0].clips[0]
+            .content
+            .model_screen(),
+        Some(&screen)
+    );
 }

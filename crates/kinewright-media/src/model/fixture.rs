@@ -34,6 +34,68 @@ fn triangle(moving: bool) -> Vec<u8> {
             "channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}]
         }]);
     }
+    glb(json, points)
+}
+
+/// A front-facing white display with UV0 running from top left to bottom right.
+#[must_use]
+pub fn model_screen_fixture() -> Vec<u8> {
+    let (json, points) = display();
+    glb(json, points)
+}
+
+fn display() -> (serde_json::Value, Vec<f32>) {
+    let mut points = vec![
+        -1., -1., 0., 1., -1., 0., 1., 1., 0., -1., -1., 0., 1., 1., 0., -1., 1., 0.,
+    ];
+    points.extend_from_slice(&[0., 1., 1., 1., 1., 0., 0., 1., 1., 0., 0., 0.]);
+    let json = serde_json::json!({
+        "asset":{"version":"2.0"}, "scene":0, "scenes":[{"nodes":[0]}],
+        "nodes":[{"name":"Display","mesh":0}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1}}]}],
+        "buffers":[{"byteLength":120}],
+        "bufferViews":[{"buffer":0,"byteLength":72},{"buffer":0,"byteOffset":72,"byteLength":48}],
+        "accessors":[
+            {"bufferView":0,"componentType":5126,"count":6,"type":"VEC3","min":[-1,-1,0],"max":[1,1,0]},
+            {"bufferView":1,"componentType":5126,"count":6,"type":"VEC2"}
+        ]
+    });
+    (json, points)
+}
+
+/// Two instances of one panel. Its left quarter is cut out and its UV1
+/// occupies only the lower right of a larger atlas.
+#[cfg(test)]
+pub(crate) fn two_panels() -> Vec<u8> {
+    use serde_json::json;
+    let (mut json, mut points) = display();
+    json["scenes"][0]["nodes"] = json!([0, 1]);
+    json["nodes"] = json!([
+        {"name":"First","mesh":0,"translation":[-1.25,0,0]},
+        {"name":"Second","mesh":0,"translation":[1.25,0,0]}
+    ]);
+    json["meshes"][0]["primitives"][0] =
+        json!({"material":0,"attributes":{"POSITION":0,"TEXCOORD_1":1,"COLOR_0":2}});
+    json["materials"] = json!([{"alphaMode":"MASK","alphaCutoff":0.25}]);
+    for uv in &mut points[18..] {
+        *uv = *uv * 0.25 + 0.5;
+    }
+    for i in 0..6 {
+        let alpha = f32::midpoint(points[3 * i], 1.);
+        points.extend([1., 1., 1., alpha]);
+    }
+    json["bufferViews"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"buffer":0,"byteOffset":120,"byteLength":96}));
+    json["accessors"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"bufferView":2,"componentType":5126,"count":6,"type":"VEC4"}));
+    glb(json, points)
+}
+
+fn glb(mut json: serde_json::Value, points: Vec<f32>) -> Vec<u8> {
     let size = u32::try_from(points.len() * 4).unwrap();
     json["buffers"][0]["byteLength"] = size.into();
     let mut json = json.to_string().into_bytes();

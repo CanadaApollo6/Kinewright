@@ -12,7 +12,7 @@ use kinewright_core::{
 use crate::render::shot_raster;
 use crate::review_shot_bounds::ShotOverlayPlacer;
 use crate::review_stills::clips_with_mattes;
-use crate::timeline::{TimelineCompositeLayer, TimelineVisualLayer, visual_layers_at};
+use crate::timeline::{TimelineVisualLayer, visual_layers_at};
 
 /// What one clip inside a shot draws. An adjustment draws nothing of its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,9 +99,8 @@ pub fn shot_picture_runs<E: From<MediaError>>(
             let next = TimeCode(at.0 + 1);
             for (clip_path, picture, raster) in drawn {
                 let bounds = match &mut placer {
-                    Some(placer) if has_matte(&clip_path) => {
-                        (placer.is_graphic(&picture)).then_some(Err(OverlayUnknown::TrackMatte))
-                    }
+                    Some(placer) if !placer.is_graphic(&picture) => None,
+                    Some(_) if has_matte(&clip_path) => Some(Err(OverlayUnknown::TrackMatte)),
                     Some(placer) => {
                         charge(clip_path.len())?;
                         placer.place(&layers, &clip_path, at)
@@ -168,7 +167,8 @@ fn frames_with_shots(document: &Document) -> Result<Vec<Range<TimeCode>>, MediaE
     let mut spans = Vec::new();
     let tracks = (document.tracks.iter()).filter(|track| track.kind == TrackKind::Video);
     for clip in tracks.flat_map(|track| &track.clips) {
-        if clip.content.composite().is_some() && (clip.enabled || clip.enabled_curve.is_some()) {
+        if clip.content.pictured_shot().is_some() && (clip.enabled || clip.enabled_curve.is_some())
+        {
             let end = (document.clip_duration(clip).ok())
                 .and_then(|duration| clip.timeline_start.checked_add(duration))
                 .ok_or_else(|| {
@@ -210,23 +210,38 @@ fn drawn_by(layers: &[TimelineVisualLayer], rasters: Rasters) -> Vec<Drawn> {
 /// included.
 fn collect_shots(layer: &TimelineVisualLayer, rasters: Rasters, drawn: &mut Vec<Drawn>) {
     match layer {
-        TimelineVisualLayer::Composite(shot) => {
-            let inside = inside(shot, rasters);
-            collect(&shot.layers, inside, &mut vec![shot.clip], drawn);
-        }
         TimelineVisualLayer::Matted(matted) => {
             collect_shots(&matted.layer, rasters, drawn);
             if let Some(source) = &matted.matte.source {
                 collect_shots(source, rasters, drawn);
             }
         }
-        _ => {}
+        _ => collect_picture(layer, rasters, &mut Vec::new(), drawn),
     }
 }
 
-fn inside(shot: &TimelineCompositeLayer, (authored, drawn): Rasters) -> Rasters {
-    let raster = shot_raster(shot.resolution, authored, drawn);
-    (shot.resolution, raster)
+fn collect_picture(
+    layer: &TimelineVisualLayer,
+    (authored, output): Rasters,
+    path: &mut Vec<ClipId>,
+    drawn: &mut Vec<Drawn>,
+) {
+    let (size, children) = match layer {
+        TimelineVisualLayer::Composite(shot) => (shot.resolution, &shot.layers),
+        TimelineVisualLayer::Model(model) => {
+            let Some(screen) = &model.screen else { return };
+            (screen.resolution, &screen.layers)
+        }
+        _ => return,
+    };
+    path.push(layer.clip());
+    collect(
+        children,
+        (size, shot_raster(size, authored, output)),
+        path,
+        drawn,
+    );
+    path.pop();
 }
 
 fn collect(
@@ -248,13 +263,15 @@ fn collect(
             TimelineVisualLayer::Title(title) => (title.clip, ShotPicture::Title),
             TimelineVisualLayer::Solid(solid) => (solid.clip, ShotPicture::Solid),
             TimelineVisualLayer::Shape(shape) => (shape.clip, ShotPicture::Shape),
-            TimelineVisualLayer::Model(model) => (model.clip, ShotPicture::Model),
+            TimelineVisualLayer::Model(model) => {
+                // The object draws its own geometry even when the screen is black.
+                collect_picture(layer, rasters, clip_path, drawn);
+                (model.clip, ShotPicture::Model)
+            }
             TimelineVisualLayer::Particles(field) => (field.clip, ShotPicture::Particles),
             TimelineVisualLayer::Adjustment(_) => continue,
-            TimelineVisualLayer::Composite(shot) => {
-                clip_path.push(shot.clip);
-                collect(&shot.layers, inside(shot, rasters), clip_path, drawn);
-                clip_path.pop();
+            TimelineVisualLayer::Composite(_) => {
+                collect_picture(layer, rasters, clip_path, drawn);
                 continue;
             }
             // What shapes a layer is seen through it: title letters filled

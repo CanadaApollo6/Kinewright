@@ -32,6 +32,7 @@ fn selected_source_changes_only_affect_the_digest_check() {
         source_path: source.to_str().unwrap().into(),
         byte_len: 3,
         sha256: sha256_bytes(b"old"),
+        parts: None,
         triangles: 1,
         animation: None,
         ignored_extensions: Vec::new(),
@@ -78,6 +79,7 @@ fn imports_are_content_addressed_and_load_checks_the_record_and_stored_bytes() {
     let asset = store.import(&source, ModelAssetId(7)).unwrap();
     assert_eq!(asset.id, ModelAssetId(7));
     assert_eq!(asset.title, "Triangle");
+    assert_eq!(asset.parts, Some(vec![]));
     assert_eq!(asset.triangles, 1);
     assert_eq!(asset.sha256, sha256_bytes(&bytes));
     assert_eq!(asset.byte_len, bytes.len() as u64);
@@ -180,4 +182,25 @@ fn changed_file_identity_and_revocation_refuse_otherwise_valid_bytes() {
     assert!(store.import(&source, asset.id).is_err());
     assert!(store.source_changed(&asset).is_err());
     assert!(store.verify(&asset).is_err());
+}
+
+#[test]
+fn the_stored_glb_defines_the_catalog_and_accepts_an_older_record() {
+    let dir = TempDirectory::new("model-surfaces");
+    let store = ModelStore::for_project(&dir.path("saved.kinewright")).unwrap();
+    let source = dir.path("display.glb");
+    fs::write(&source, crate::model_screen_fixture()).unwrap();
+    let mut asset = store.import(&source, ModelAssetId(11)).unwrap();
+    fs::remove_file(&source).unwrap();
+    let keys = store.load(&asset, &|| false).unwrap().screen_parts();
+    assert_eq!(keys.len(), 1);
+    assert!(keys[0].starts_with("Display#"));
+    assert_eq!(asset.parts.as_ref(), Some(&keys));
+    asset.parts = None;
+    assert_eq!(store.load(&asset, &|| false).unwrap().screen_parts(), keys);
+    for incorrect in [Vec::new(), vec![keys[0].replace("Display", "Lens")]] {
+        asset.parts = Some(incorrect);
+        validate_model_asset(&asset).unwrap();
+        assert!(store.verify(&asset).is_err());
+    }
 }

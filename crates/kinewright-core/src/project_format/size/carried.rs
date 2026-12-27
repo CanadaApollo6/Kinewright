@@ -2,16 +2,16 @@
 
 use std::collections::BTreeMap;
 
-use super::{Affine, keep_shapes, pixels, shape, view_effects};
+use super::{Affine, Resize, keep_shapes, pixels, shape, view_effects};
 use crate::{Clip, CompositeId, Document, Parents, Placement, TimeCode};
 
 /// Only a change to a parent's fit needs another copy of its effects.
-pub(super) fn refitted(document: &Document, to: (u32, u32), keep: bool) -> Option<Document> {
+pub(super) fn refitted(document: &Document, resize: &Resize, keep: bool) -> Option<Document> {
     if !keep || !document.every_clip().any(|clip| clip.parent.is_some()) {
         return None;
     }
     let mut after = document.clone();
-    keep_shapes(&mut after, to);
+    keep_shapes(&mut after, resize);
     Some(after)
 }
 
@@ -21,13 +21,11 @@ pub(super) type Carriers<'a> = [Parents<'a>; 2];
 pub(super) fn carried<'a>(
     document: &'a Document,
     after: &'a Document,
-    to: (u32, u32),
+    resize: &Resize,
 ) -> BTreeMap<CompositeId, Carriers<'a>> {
     let mut found = BTreeMap::new();
     for (old, mut new) in document.timelines().zip(after.timelines()) {
-        if old.resolution == document.resolution {
-            new.resolution = to;
-        }
+        new.resolution = resize.size(old.id, old.resolution);
         let clips = || old.video_clips().filter(|clip| clip.parent.is_some());
         if clips().next().is_some() {
             found.insert(

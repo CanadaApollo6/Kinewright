@@ -273,10 +273,13 @@ fn only_the_picture(project: Document) -> Document {
 
 /// The shots the open timeline shows, directly or inside one another.
 fn shots_shown(document: &Document) -> BTreeSet<CompositeId> {
-    let clips = document.reachable_tracks().into_iter();
+    // Retained shots must still resolve every reference on their audio tracks.
+    let clips = document
+        .dependency_tracks(crate::composite::ScreenTracks::All)
+        .into_iter();
     clips
         .flat_map(|track| &track.clips)
-        .filter_map(|clip| clip.content.composite())
+        .filter_map(|clip| clip.content.pictured_shot())
         .collect()
 }
 

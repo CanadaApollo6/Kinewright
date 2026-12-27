@@ -43,20 +43,42 @@ const MAIN_TIMELINE_READERS: [&str; 11] = [
     "plan_beat_pacing",
 ];
 
+/// Those of them that only follow sound, which a model screen does not play.
+const SOUND_READERS: [&str; 6] = [
+    "get_timeline_transcript",
+    "check_dialogue_cut",
+    "get_timeline_silences",
+    "get_timeline_beats",
+    "add_styled_captions",
+    "plan_beat_pacing",
+];
+
 /// What to add to one of those answers when the timeline shows shots.
 pub(crate) fn unread_note(tool: &str, document: &Document) -> Option<String> {
     if !MAIN_TIMELINE_READERS.contains(&tool) {
         return None;
     }
-    let shown = shown(document);
-    if shown.is_empty() {
-        return None;
-    }
-    let clips = shown
+    let clips = document
+        .tracks
         .iter()
-        .map(|(clip, shot)| format!("clip {clip} (composite {shot})"))
+        .flat_map(|track| &track.clips)
+        .filter_map(|clip| {
+            if let Some(shot) = clip.content.composite() {
+                return Some(format!("clip {} (composite {shot})", clip.id));
+            }
+            let screen = clip.content.model_screen()?;
+            (!SOUND_READERS.contains(&tool)).then(|| {
+                format!(
+                    "clip {} (composite {} on a model screen)",
+                    clip.id, screen.shot
+                )
+            })
+        })
         .collect::<Vec<_>>()
         .join(", ");
+    if clips.is_empty() {
+        return None;
+    }
     Some(format!(
         "Not included: what is inside composite shots, shown by {clips}. Open a shot with get_composite_shot."
     ))
@@ -158,8 +180,115 @@ fn numbers(value: &Value) -> Vec<u64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use kinewright_core::{
+        ModelAsset, ModelAssetId, ModelScreen, Operation, SolidColor, TimeCode, Track, TrackKind,
+    };
+
+    pub(crate) const PANEL: CompositeId = CompositeId(1);
+
+    pub(crate) fn surface() -> String {
+        format!("Display#{}", "a".repeat(32))
+    }
+
+    pub(crate) fn model_with_a_screen() -> ModelAsset {
+        ModelAsset {
+            id: ModelAssetId(1),
+            title: "Monitor".into(),
+            sha256: "b".repeat(64),
+            source_path: "Monitor.glb".into(),
+            byte_len: 24,
+            triangles: 2,
+            animation: None,
+            ignored_extensions: vec![],
+            parts: Some(vec![surface()]),
+        }
+    }
+
+    pub(crate) fn screen(shot: CompositeId) -> ModelScreen {
+        ModelScreen {
+            part: surface(),
+            shot,
+        }
+    }
+
+    /// One model clip on the main timeline, and nothing else, shows the shot
+    /// "panel". Returns the model clip and the solid inside the shot.
+    pub(crate) fn screen_document() -> (Document, ClipId, ClipId) {
+        let mut document = Document {
+            model_assets: vec![model_with_a_screen()],
+            ..Document::default()
+        };
+        let track = TrackId(1);
+        let mut run = |operation: Operation| {
+            kinewright_core::apply_batch(&mut document, &[operation]).unwrap();
+            document.tracks[0].clips.first().map(|clip| clip.id)
+        };
+        run(Operation::AddTrack {
+            track: Track {
+                id: track,
+                kind: TrackKind::Video,
+                name: None,
+                sync_lock: false,
+                clips: vec![],
+            },
+        });
+        let inner = run(Operation::AddSolidClip {
+            track,
+            timeline_start: TimeCode(0),
+            duration: TimeCode(10),
+            color: SolidColor { r: 1, g: 2, b: 3 },
+        })
+        .unwrap();
+        let placed = run(Operation::MakeComposite {
+            composite: PANEL,
+            name: "panel".into(),
+            clips: vec![inner],
+        })
+        .unwrap();
+        run(Operation::DeleteClip { clip: placed });
+        let model = run(Operation::AddModelClip {
+            model_asset: ModelAssetId(1),
+            track,
+            timeline_start: TimeCode(0),
+            duration: TimeCode(10),
+            effects: vec![],
+        })
+        .unwrap();
+        run(Operation::SetModelScreen {
+            clip: model,
+            screen: Some(screen(PANEL)),
+        });
+        (document, model, inner)
+    }
+
+    #[test]
+    fn picture_readers_name_a_model_screen_and_sound_readers_do_not() {
+        let (document, model, _) = screen_document();
+        for tool in [
+            "get_captions",
+            "get_timeline_scene_changes",
+            "get_qa_report",
+        ] {
+            let note = unread_note(tool, &document).unwrap_or_else(|| panic!("{tool}"));
+            assert!(
+                note.contains(&format!("clip {model} (composite 1 on a model screen)")),
+                "{note}"
+            );
+        }
+        for tool in [
+            "get_timeline_transcript",
+            "check_dialogue_cut",
+            "get_timeline_silences",
+            "get_timeline_beats",
+            "add_styled_captions",
+            "plan_beat_pacing",
+        ] {
+            assert_eq!(unread_note(tool, &document), None, "{tool}");
+        }
+        assert!(shown(&document).is_empty());
+    }
 
     /// Clips and tracks are found by whatever name a tool takes them, and other
     /// numbers are not taken for them.

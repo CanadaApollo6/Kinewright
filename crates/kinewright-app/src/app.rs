@@ -265,6 +265,20 @@ fn startup_project_observation(observed: String) -> IncidentObservation {
     )
 }
 
+pub(crate) fn batch_observation(
+    error: &kinewright_core::BatchError,
+    subject: IncidentSubject,
+    revision: TimelineRevision,
+) -> IncidentObservation {
+    let mut observation = IncidentObservation::from_batch_error(error, subject, revision);
+    if let kinewright_core::BatchError::OperationFailed { op_number, error } = error
+        && let Some(message) = model_workflow::missing_part(error)
+    {
+        observation.observed = format!("Edit {op_number} failed. {message}");
+    }
+    observation
+}
+
 /// The subject a refused **edit plan** is about (`IN1b` §3.3 rule 20).
 ///
 /// The common subject when every operation in the batch agrees, and `Project`
@@ -3303,9 +3317,9 @@ impl KinewrightApp {
                     }
                     ClipContent::Shape(shape) => Some(shape.label().to_owned()),
                     ClipContent::Particles(preset) => Some(preset.label().to_owned()),
-                    ClipContent::Model(id) => {
-                        document.model_asset(*id).map(|asset| asset.title.clone())
-                    }
+                    ClipContent::Model(model) => document
+                        .model_asset(model.asset())
+                        .map(|asset| asset.title.clone()),
                     ClipContent::Adjustment | ClipContent::Solid(_) => None,
                 }
             }
@@ -3540,7 +3554,10 @@ impl KinewrightApp {
                     None => op.incident_subject(),
                 };
                 let revision = self.projects[project_index].revision;
-                let observation = IncidentObservation::from_op_error(error, subject, revision);
+                let mut observation = IncidentObservation::from_op_error(error, subject, revision);
+                if let Some(message) = model_workflow::missing_part(error) {
+                    observation.observed = message;
+                }
                 // The investigator replays the refused operation into its
                 // opening message; the incident id does not exist until the
                 // observation routes, so the operation waits beside it
@@ -4268,8 +4285,7 @@ impl KinewrightApp {
                 Event::BatchRejected { operations, error } => {
                     let revision = self.projects[project_index].revision;
                     let subject = batch_incident_subject(&operations);
-                    let observation =
-                        IncidentObservation::from_batch_error(&error, subject, revision);
+                    let observation = batch_observation(&error, subject, revision);
                     // The investigator needs the refused plan in its opening
                     // message just as it needs a refused single operation.
                     // Keep the first operation beside the observation before
@@ -4303,6 +4319,7 @@ impl KinewrightApp {
             ctx.request_repaint();
         }
         self.poll_model_imports(ctx);
+        self.poll_model_pick(ctx);
         self.forget_dropped_pastes();
 
         if self.projects.iter().any(|project| {
@@ -4452,6 +4469,7 @@ impl KinewrightApp {
     }
     /// The preview texture is gone: nothing describes or marks it (R-2).
     pub(crate) fn clear_preview(&mut self) {
+        self.focused_mut().models.cancel_pick();
         self.texture = None;
         if let Some(display) = &mut self.native_display {
             display.clear();
@@ -5497,6 +5515,10 @@ pub(crate) fn operation_status(operation: &Operation) -> String {
         } => {
             format!("Added model {model_asset} to track {track}")
         }
+        Operation::SetModelScreen { clip, screen } => match screen {
+            Some(screen) => format!("Showing shot {} on model clip {clip}", screen.shot),
+            None => format!("Cleared screen on model clip {clip}"),
+        },
         Operation::RemoveLutAsset { lut_asset } => {
             format!("Removed LUT asset {lut_asset}")
         }

@@ -989,9 +989,7 @@ pub fn document_for_delivery_variant(
     };
     let mut output = document.clone();
     output.resolution = resolution;
-    for clip in output.tracks.iter_mut().flat_map(|track| &mut track.clips) {
-        reframes.apply(clip)?;
-    }
+    reframes.apply_to_video(&mut output.tracks)?;
     for shot in &mut output.composites {
         if !reframes.laid_out.contains(&shot.id) {
             continue;
@@ -1005,9 +1003,7 @@ pub fn document_for_delivery_variant(
             scaled(width, shot.resolution.0, document.resolution.0),
             scaled(height, shot.resolution.1, document.resolution.1),
         );
-        for clip in shot.tracks.iter_mut().flat_map(|track| &mut track.clips) {
-            reframes.apply(clip)?;
-        }
+        reframes.apply_to_video(&mut shot.tracks)?;
     }
     output.validate()?;
     Ok(output)
@@ -1036,15 +1032,20 @@ fn shots_laid_out_again(document: &Document, aspect_basis_points: i64) -> BTreeS
     let mut pictures = BTreeSet::new();
     let mut waiting = vec![document.timeline()];
     while let Some(timeline) = waiting.pop() {
-        for clip in timeline.tracks.iter().flat_map(|track| &track.clips) {
-            let ClipContent::Composite(id) = clip.content else {
+        for clip in timeline.video_clips() {
+            let Some(id) = clip.content.pictured_shot() else {
                 continue;
             };
-            if authored_reframe(clip, aspect_basis_points).is_some() {
-                pictures.insert(id);
-            }
+            // Visit the contents of screens, but only ordinary placements
+            // can cause the shot itself to take on the delivery aspect.
             let first = !shown.contains_key(&id);
-            shown.entry(id).or_default().insert(timeline.id);
+            let parents = shown.entry(id).or_default();
+            if clip.content.composite().is_some() {
+                parents.insert(timeline.id);
+                if authored_reframe(clip, aspect_basis_points).is_some() {
+                    pictures.insert(id);
+                }
+            }
             if first && let Some(shot) = document.composite_timeline(id) {
                 let (width, height) = shot.resolution;
                 if u64::from(width) * u64::from(document.resolution.1)
@@ -1057,9 +1058,8 @@ fn shots_laid_out_again(document: &Document, aspect_basis_points: i64) -> BTreeS
         }
     }
     let mut laid_out: BTreeSet<_> = shown
-        .keys()
-        .copied()
-        .filter(|id| !pictures.contains(id))
+        .iter()
+        .filter_map(|(&id, parents)| (!parents.is_empty() && !pictures.contains(&id)).then_some(id))
         .collect();
     loop {
         let kept: BTreeSet<_> = laid_out
@@ -1086,6 +1086,14 @@ struct DeliveryReframes {
 }
 
 impl DeliveryReframes {
+    fn apply_to_video(&mut self, tracks: &mut [crate::Track]) -> Result<(), DeliveryVariantError> {
+        tracks
+            .iter_mut()
+            .filter(|track| track.kind == crate::TrackKind::Video)
+            .flat_map(|track| &mut track.clips)
+            .try_for_each(|clip| self.apply(clip))
+    }
+
     fn apply(&mut self, clip: &mut Clip) -> Result<(), DeliveryVariantError> {
         let laid_out = match clip.content {
             ClipContent::Composite(shot) => self.laid_out.contains(&shot),

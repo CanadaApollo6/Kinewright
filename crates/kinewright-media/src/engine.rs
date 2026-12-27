@@ -482,7 +482,37 @@ impl std::ops::Deref for SessionMedia {
     }
 }
 
+/// A visible model surface and, for a model imported before screens, the
+/// verified catalog to publish with its first assignment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelPartPick {
+    pub part: String,
+    pub parts: Option<Vec<String>>,
+}
+
 impl SessionMedia {
+    /// Pick a surface on the selected model at a top-left pixel of the open
+    /// timeline. Call on a worker. This may decode media and wait for the GPU.
+    ///
+    /// # Errors
+    ///
+    /// Returns the session, document, decode or render failure if the picture
+    /// cannot be verified.
+    pub fn pick_model_part(
+        &self,
+        document: &Arc<Document>,
+        at: TimeCode,
+        clip: ClipId,
+        pixel: (u32, u32),
+    ) -> Result<Option<ModelPartPick>, MediaError> {
+        let grant = self.legacy_grant()?;
+        let result = self
+            .renderer_for(document)?
+            .pick_model_part(document, at, clip, pixel)?;
+        grant.check()?;
+        Ok(result)
+    }
+
     fn refuse_document(&self) {
         let mut coalesced = self.coalesced();
         coalesced.bound_document = None;
@@ -2198,6 +2228,18 @@ impl Analysis for SessionMedia {
     ) -> Result<kinewright_core::ModelAsset, MediaError> {
         let _access = self.locator_access()?;
         crate::ModelStore::for_project(project_path)?.import(source, id)
+    }
+
+    fn model_parts(
+        &self,
+        project_path: &std::path::Path,
+        asset: &kinewright_core::ModelAsset,
+    ) -> Result<Vec<String>, MediaError> {
+        let _access = self.locator_access()?;
+        let store = crate::ModelStore::for_project(project_path)?;
+        let scene = store.load(asset, &|| false)?;
+        crate::locator::check()?;
+        Ok(scene.screen_parts())
     }
 
     fn publish_model_store(&self, document: &Document, project_path: &std::path::Path) {

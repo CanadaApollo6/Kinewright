@@ -198,6 +198,10 @@ goes through the clip's effects, transition and blend mode like a decoded frame.
   the footage inside a shot and sets its titles for the new frame, as it does flat. A shot
   whose shape differs from the project's is cropped like footage instead, and so is one
   whose clip has a reframe animated by hand for that shape.
+- A [model screen](BL1-3D-LAYERS.md#slice-2-a-phone-with-a-playing-screen) plays a shot's
+  picture without its sound. The picture follows the model's source time and stays in its
+  original shape on portrait or square export if it appears only on screens. You can place the
+  shot on an audio track to hear it without changing the screen layout.
 
 ## Sound
 

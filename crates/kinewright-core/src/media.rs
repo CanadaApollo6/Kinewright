@@ -2541,6 +2541,18 @@ pub trait Analysis: Send + Sync {
         Err(MediaError::MediaAdmissionRequired)
     }
 
+    /// Inspect the verified project copy of a previously imported model.
+    ///
+    /// # Errors
+    /// Refuses a missing grant or an unavailable or invalid stored model.
+    fn model_parts(
+        &self,
+        _project_path: &std::path::Path,
+        _asset: &crate::ModelAsset,
+    ) -> Result<Vec<String>, MediaError> {
+        Err(MediaError::MediaAdmissionRequired)
+    }
+
     /// Give previews the store of the saved project these models belong to.
     fn publish_model_store(&self, _document: &Document, _project_path: &std::path::Path) {}
 
@@ -3853,6 +3865,18 @@ mod tests {
         analysis.publish_model_store(&document_with_video_audio_and_unused(), path);
         assert_eq!(
             analysis.import_model(path, Path::new("scene.glb"), crate::ModelAssetId(1)),
+            Err(MediaError::MediaAdmissionRequired)
+        );
+        let cases: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/support/history_operation_cases.json"
+        ))
+        .unwrap();
+        let asset = serde_json::from_value(
+            cases["AddModelAsset"]["operation"]["AddModelAsset"]["asset"].clone(),
+        )
+        .unwrap();
+        assert_eq!(
+            analysis.model_parts(path, &asset),
             Err(MediaError::MediaAdmissionRequired)
         );
     }
