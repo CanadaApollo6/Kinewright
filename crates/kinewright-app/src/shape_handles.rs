@@ -274,6 +274,7 @@ pub(crate) struct HandleDrag {
     at: TimeCode,
     origin: egui::Pos2,
     handle: Handle,
+    moved_axes: [bool; 2],
 }
 
 /// A value a drag gives one of the clip's effects.
@@ -316,7 +317,7 @@ impl HandleDrag {
 
     /// What the clip stores with the pointer here. `even` keeps the shape's
     /// proportions, or a line on an eighth of a circle.
-    fn writes(&self, pointer: egui::Pos2, even: bool) -> Vec<Write> {
+    fn writes(&mut self, pointer: egui::Pos2, even: bool) -> Vec<Write> {
         let step = pointer - self.origin;
         let (layout, grip) = match &self.handle {
             Handle::Ring(ring) => return vec![ring.write()],
@@ -326,9 +327,17 @@ impl HandleDrag {
                 else {
                     return Vec::new();
                 };
-                return self
-                    .moved(effect, placement.undone(step), placement.image)
-                    .to_vec();
+                let writes = self.moved(effect, placement.undone(step), placement.image);
+                // Keep sending a changed axis if the pointer returns to its start.
+                // An untouched axis must not acquire a new key in a held segment.
+                return writes
+                    .into_iter()
+                    .zip(&mut self.moved_axes)
+                    .filter_map(|(write, moved)| {
+                        *moved |= effect.integer_parameter_at(write.1, self.at) != Some(write.2);
+                        (*moved).then_some(write)
+                    })
+                    .collect();
             }
             Handle::Shape { layout, grip } => (layout, *grip),
         };
@@ -588,6 +597,7 @@ impl KinewrightApp {
                 at,
                 origin,
                 handle,
+                moved_axes: [false; 2],
             });
         }
     }
