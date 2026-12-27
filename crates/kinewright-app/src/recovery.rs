@@ -1758,7 +1758,6 @@ impl Recovery {
     }
 
     fn try_remove_pending(&self, entry: &PendingJournal) -> Result<bool, String> {
-        use std::io::Read as _;
         if matches!(entry.state, PendingState::Unchecked(_)) {
             return Ok(false);
         }
@@ -1769,13 +1768,26 @@ impl Recovery {
         let path = directory
             .io_path()
             .join(entry.journal_path.file_name().ok_or("journal filename")?);
-        let mut file = match LockedJournal::open_for_removal(&path) {
+        let file = match LockedJournal::open_for_removal(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
             Err(error) if journal_removal_contended(&error) => return Ok(false),
             Err(error) => return Err(error.to_string()),
         };
-        let _owner = self.writer_for(entry.project_path.as_deref())?;
+        let owner = self.writer_for(entry.project_path.as_deref())?;
+        let result = Self::unlink_pending(entry, &path, file);
+        if let Some(owner) = owner {
+            owner.release_if_last();
+        }
+        result
+    }
+
+    fn unlink_pending(
+        entry: &PendingJournal,
+        path: &Path,
+        mut file: LockedJournal,
+    ) -> Result<bool, String> {
+        use std::io::Read as _;
         let mut bytes = vec![];
         file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
         if entry.sha256.as_deref() != Some(&kinewright_media::sha256_bytes(&bytes)) {
@@ -1783,7 +1795,7 @@ impl Recovery {
                 "journal changed after the recovery scan; scan it again before discarding".into(),
             );
         }
-        match file.unlink(&path) {
+        match file.unlink(path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
             Err(error) if journal_removal_contended(&error) => Ok(false),
             result => result.map_err(|e| e.to_string()),
@@ -3439,6 +3451,33 @@ mod tests {
         recovery.consume_pending(&journal_path);
         assert_eq!(recovery.pending.len(), 1);
         assert!(!journal_path.exists());
+        assert!(
+            !kinewright_project::discovery_path_for_project(Some(&project))
+                .unwrap()
+                .exists(),
+            "retiring a journal left a false reclaim"
+        );
+    }
+
+    #[test]
+    fn a_journal_changed_after_scan_keeps_its_contents_but_no_temporary_claim() {
+        let directory = TestDirectory::new("changed-after-scan");
+        let project = directory.0.join("Interview.kinewright");
+        let journal = directory.journal();
+        let bytes = encoded_journal_for(Some(&project), &Document::default(), &[]);
+        fs::write(&journal, bytes).unwrap();
+        let entries = scan_directory(&directory.0);
+        let recovery = Recovery::read_only();
+        fs::write(&journal, b"other data").unwrap();
+        let error = recovery.try_remove_pending(&entries[0]).unwrap_err();
+        assert!(error.contains("changed after the recovery scan"), "{error}");
+        assert_eq!(fs::read(&journal).unwrap(), b"other data");
+        assert!(
+            !kinewright_project::discovery_path_for_project(Some(&project))
+                .unwrap()
+                .exists(),
+            "refused retirement left a false reclaim"
+        );
     }
 
     #[test]
