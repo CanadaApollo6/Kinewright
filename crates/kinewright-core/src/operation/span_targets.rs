@@ -38,13 +38,13 @@ impl Operation {
                 };
                 ripple(
                     timeline,
-                    clips.iter().map(|clip| clip.track).collect(),
+                    &clips.iter().map(|clip| clip.track).collect(),
                     at,
                     true,
                 )
             }
             Self::RippleInsertGap { track, at, .. } => {
-                ripple(timeline, HashSet::from([*track]), *at, false)
+                ripple(timeline, &HashSet::from([*track]), *at, false)
             }
             Self::RippleDeleteClip { clip } => {
                 for track in timeline.tracks {
@@ -52,7 +52,7 @@ impl Operation {
                         && let Ok(duration) = timeline.clip_duration(removed)
                         && let Some(end) = removed.timeline_start.checked_add(duration)
                     {
-                        return ripple(timeline, HashSet::from([track.id]), end, false);
+                        return ripple(timeline, &HashSet::from([track.id]), end, false);
                     }
                 }
                 vec![]
@@ -80,7 +80,7 @@ fn covered(result: Result<overwrite::Covered, super::OpError>) -> Vec<ClipId> {
 
 fn ripple(
     timeline: Timeline<'_>,
-    targets: HashSet<TrackId>,
+    targets: &HashSet<TrackId>,
     at: TimeCode,
     split: bool,
 ) -> Vec<ClipId> {
@@ -141,7 +141,7 @@ fn three_point(timeline: Timeline<'_>, edit: &Operation, tracks: HashSet<TrackId
         return vec![];
     };
     match mode {
-        ThreePointMode::Insert => ripple(timeline, tracks, span.start, true),
+        ThreePointMode::Insert => ripple(timeline, &tracks, span.start, true),
         ThreePointMode::Overwrite => {
             let targets = tracks
                 .into_iter()
