@@ -1489,13 +1489,12 @@ impl KinewrightApp {
             result: result_rx,
             budgets: settings.budgets,
         };
-        let project = &mut self.projects[project_index];
-        let session = project
+        let incidents = Arc::clone(&self.projects[project_index].incidents);
+        let session = self.projects[project_index]
             .investigator
             .as_mut()
             .expect("a session state exists while its session starts");
-        let log = project
-            .incidents
+        let log = incidents
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         session.proposal_origins.retain(|id, _| {
