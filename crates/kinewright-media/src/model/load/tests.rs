@@ -792,10 +792,13 @@ fn unchanged_parent_rotation_keeps_the_distant_child_at_its_bind_center() {
         "samplers":[{"input":input,"output":output,"interpolation":"STEP"}]
     }]);
     let scene = file.load().unwrap();
-    close(
-        scene.pose(0.5).unwrap()[0]
-            .transform
-            .transform_point3(Vec3::ZERO),
-        Vec3::ZERO,
-    );
+    let transform = scene.pose(0.5).unwrap()[0].transform;
+    let mut low = Vec3::splat(f32::INFINITY);
+    let mut high = Vec3::splat(f32::NEG_INFINITY);
+    for vertex in &scene.primitives[0].vertices {
+        let point = transform.transform_point3(vertex.position.into());
+        low = low.min(point);
+        high = high.max(point);
+    }
+    close(low + high, Vec3::ZERO);
 }
