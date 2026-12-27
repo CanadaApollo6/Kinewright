@@ -220,7 +220,7 @@ impl Compositor {
         {
             return Err(MediaError::Backend("Invalid model layer size".into()));
         }
-        let camera = Camera::new(model.look, size, domain);
+        let camera = Camera::new(model, size, domain)?;
         let DrawRecords {
             primitives,
             records,

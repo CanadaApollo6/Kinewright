@@ -55,9 +55,9 @@ fn floor_vertex(@builtin(vertex_index) index: u32) -> Quad {
     let uv = receiver.mask.xy + st * receiver.mask.z;
     let plane = receiver.plane;
     let p = vec3f(uv.x, plane.z + plane.x * uv.y, plane.y * uv.y);
-    let distance = plane.w - p.z;
-    let xy = p.xy * receiver.projection.xy + distance * receiver.projection.zw;
-    return Quad(vec4f(xy, 0.01, distance), st);
+    let depth = vec2f(plane.w, receiver.eye.w);
+    let clip = project_point(p, receiver.eye.xyz, receiver.rotation, receiver.projection, depth);
+    return Quad(clip, st);
 }
 
 @fragment

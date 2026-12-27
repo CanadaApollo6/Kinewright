@@ -50,6 +50,7 @@ fn screen_retains_one_extra_working_texture_until_gpu_completion() {
     let bytes = crate::model_screen_fixture();
     let scene = crate::model::decode(&bytes, &|| false).unwrap();
     let model = ModelFrame {
+        camera: None,
         draws: scene.pose(0.).unwrap().into(),
         scene: scene.into(),
         look: ModelLook::default(),
@@ -116,6 +117,7 @@ fn only_drawable_surfaces_need_a_shot_texture_and_it_must_fit_the_device() {
     let scene = crate::model::decode(&crate::model_screen_fixture(), &|| false).unwrap();
     let mut input = Display {
         model: ModelFrame {
+            camera: None,
             draws: scene.pose(0.).unwrap().into(),
             scene: scene.into(),
             look: ModelLook::default(),

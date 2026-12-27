@@ -52,6 +52,7 @@ impl Graphics {
         let project = shader(
             "Floor projection",
             concat!(
+                include_str!("../view.wgsl"),
                 include_str!("../../model.wgsl"),
                 include_str!("parameters.wgsl"),
                 include_str!("project.wgsl"),
@@ -60,6 +61,7 @@ impl Graphics {
         let receive = shader(
             "Floor filter and receiver",
             concat!(
+                include_str!("../view.wgsl"),
                 include_str!("parameters.wgsl"),
                 include_str!("receive.wgsl"),
             ),

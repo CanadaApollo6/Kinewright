@@ -52,6 +52,7 @@ impl Input {
         Self {
             size: (101, 81),
             frame: ModelFrame {
+                camera: None,
                 floor: None,
                 scene: Arc::new(scene),
                 draws,
@@ -1479,6 +1480,7 @@ fn pick_handles_corners_4k_and_animated_glb_poses() {
         crate::model::decode(&crate::model::fixture::animated_triangle(), &|| false).unwrap(),
     );
     let pose = |seconds| ModelFrame {
+        camera: None,
         floor: None,
         scene: Arc::clone(&animated),
         draws: Arc::from(animated.pose(seconds).unwrap()),

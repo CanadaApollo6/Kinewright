@@ -33,7 +33,7 @@ impl Plane {
         let (sin, cos) = angle.to_radians().sin_cos();
         let light = Vec3::from_slice(&camera.key);
         let incidence = cos * light.y - sin * light.z;
-        let eye_height = -height * cos - camera.distance * sin;
+        let eye_height = (camera.eye.y - height) * cos - camera.eye.z * sin;
         if incidence <= 0.001 || eye_height <= 0.0 {
             return None;
         }
@@ -104,7 +104,9 @@ impl Plane {
         let (center, pairs) = gaussian(self.sigma / pitch);
         Some(Parameters {
             projection: camera.projection,
-            plane: [self.sin, self.cos, self.height, camera.distance],
+            plane: [self.sin, self.cos, self.height, camera.depth[0]],
+            eye: camera.eye.extend(camera.depth[1]).to_array(),
+            rotation: camera.rotation.to_array(),
             light: self.ray.extend(self.opacity).to_array(),
             mask: [origin.x, origin.y, extent, center],
             region: [region.x, region.y, 0.0, 0.0],
@@ -118,6 +120,8 @@ impl Plane {
 pub(super) struct Parameters {
     projection: [f32; 4],
     plane: [f32; 4],
+    eye: [f32; 4],
+    rotation: [f32; 4],
     light: [f32; 4],
     mask: [f32; 4],
     region: [f32; 4],

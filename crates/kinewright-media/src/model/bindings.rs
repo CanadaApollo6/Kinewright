@@ -239,10 +239,17 @@ impl ModelCache {
         let seconds =
             layer.at.frames() as f64 * f64::from(fps.denominator()) / f64::from(fps.numerator());
         let draws = scene.pose(seconds)?.into();
+        let camera = match &layer.camera {
+            Some(kinewright_core::ModelCamera::File { key }) => {
+                Some(scene.camera_pose(key, seconds, seconds)?)
+            }
+            _ => None,
+        };
         check(grant, cancelled())?;
         Ok(ModelFrame {
             scene,
             draws,
+            camera,
             look: ModelLook::of(&layer.effects),
             floor: kinewright_core::ModelFloorLook::of(&layer.effects),
         })

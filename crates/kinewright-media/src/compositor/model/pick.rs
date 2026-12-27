@@ -39,7 +39,7 @@ fn prepare_pick_draws(
     pixel: (u32, u32),
     max_buffer_size: u64,
 ) -> Result<Option<PreparedDraws>, MediaError> {
-    let camera = Camera::for_pick(model.look, size, pixel);
+    let camera = Camera::for_pick(model, size, pixel)?;
     let mut primitives = Vec::new();
     let mut records = Vec::new();
     for (slot, draw) in model.draws.iter().enumerate() {

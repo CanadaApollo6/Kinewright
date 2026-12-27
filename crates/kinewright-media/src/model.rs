@@ -9,7 +9,7 @@ pub use store::ModelStore;
 mod bindings;
 pub(crate) use bindings::{ModelBindings, ModelCache, PublishedModels};
 mod load;
-pub(crate) use load::decode;
+pub(crate) use load::{CameraPose, decode};
 
 #[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
@@ -84,6 +84,7 @@ pub(crate) struct Draw {
 pub struct ModelFrame {
     pub(crate) scene: Arc<Scene>,
     pub(crate) draws: Arc<[Draw]>,
+    pub(crate) camera: Option<CameraPose>,
     pub(crate) look: kinewright_core::ModelLook,
     pub(crate) floor: Option<kinewright_core::ModelFloorLook>,
 }
