@@ -31,6 +31,9 @@ fn triangle(dir: &TempDirectory) -> PathBuf {
 
 fn change(path: &Path) {
     let mut glb = model_fixture();
+    // Move the tip of the triangle but leave its bounding box unchanged.
+    let tip = glb.len() - 12;
+    glb[tip..tip + 4].copy_from_slice(&0.85_f32.to_le_bytes());
     let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap());
     let extra = br#""extensionsUsed":["VENDOR_finish"],"#;
     let mut add = extra.to_vec();
@@ -261,17 +264,25 @@ fn source_change_waits_for_update_and_save_as_retains_both_versions_for_undo() {
             .analysis()
             .monitor_proof_for_document(bench.document(), TimeCode(10))
             .unwrap()
+            .image
     };
-    proof(&bench);
+    let latest = proof(&bench);
     bench.app.undo();
     bench.settle();
     assert_eq!(bench.document(), original);
     store.verify(&original.model_assets[0]).unwrap();
-    proof(&bench);
+    let restored = proof(&bench);
+    assert!(
+        restored
+            .pixels
+            .iter()
+            .zip(&latest.pixels)
+            .any(|(a, b)| a.abs_diff(*b) > 80)
+    );
     bench.app.redo();
     bench.settle();
     assert_eq!(bench.document(), updated);
-    proof(&bench);
+    assert!(latest == proof(&bench));
 
     let missing = dir.path("without-assets.kinewright");
     std::fs::copy(&copy, &missing).unwrap();
