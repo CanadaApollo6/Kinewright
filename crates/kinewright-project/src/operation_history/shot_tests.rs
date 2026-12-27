@@ -507,6 +507,7 @@ fn model_screen_inside_a_shot_keeps_lineage_approvals_and_screen_shot_fonts() {
         animation: None,
         ignored_extensions: vec![],
         parts: Some(vec![part.into()]),
+        cameras: None,
     };
     let screen = ModelScreen {
         part: part.into(),
@@ -670,4 +671,246 @@ fn model_screen_inside_a_shot_keeps_lineage_approvals_and_screen_shot_fonts() {
         !story.owner.resources().contains(&Resource::TitleFont),
         "REMOVING_SCREEN_SHOT_RELEASES_ITS_FONT"
     );
+}
+
+fn setup_camera_shot_story() -> (
+    Story,
+    kinewright_core::ModelAsset,
+    kinewright_core::ModelScreen,
+    kinewright_core::ModelCamera,
+    ClipId,
+    ClipId,
+) {
+    use kinewright_core::{
+        Effect, EffectId, MODEL_SHUTTER_EFFECT, ModelAsset, ModelAssetId, ModelCamera, ModelScreen,
+        ModelShutterLook, Track, TrackKind,
+    };
+
+    let part = "Display#abcdabcdabcdabcdabcdabcdabcdabcd";
+    let key = "Dolly#123456789abcdef0123456789abcdef0";
+    let screen_shot = CompositeId(1);
+    let stage_shot = CompositeId(2);
+    let screen_track = TrackId(501);
+    let stage_track = TrackId(502);
+    let model = ModelAsset {
+        id: ModelAssetId(1),
+        sha256: "e".repeat(64),
+        title: "Rig".into(),
+        byte_len: 152,
+        source_path: "rig.glb".into(),
+        triangles: 2,
+        animation: Some("Move".into()),
+        ignored_extensions: vec![],
+        parts: Some(vec![part.into()]),
+        cameras: Some(vec![key.into()]),
+    };
+    let screen = ModelScreen {
+        part: part.into(),
+        shot: screen_shot,
+    };
+    let camera = ModelCamera::File { key: key.into() };
+
+    let mut story = Story::new(document());
+    story.run(Operation::AddModelAsset {
+        asset: model.clone(),
+    });
+    story.run(Operation::AddComposite {
+        composite: screen_shot,
+        name: "Screen feed".into(),
+    });
+    story.run(
+        Operation::AddTrack {
+            track: Track {
+                id: screen_track,
+                kind: TrackKind::Video,
+                name: None,
+                sync_lock: true,
+                clips: vec![],
+            },
+        }
+        .inside(screen_shot),
+    );
+    story.run(title(screen_track).inside(screen_shot));
+    let screen_title = story.content(is_title)[0];
+    story.run(Operation::AddComposite {
+        composite: stage_shot,
+        name: "Stage".into(),
+    });
+    story.run(
+        Operation::AddTrack {
+            track: Track {
+                id: stage_track,
+                kind: TrackKind::Video,
+                name: None,
+                sync_lock: true,
+                clips: vec![],
+            },
+        }
+        .inside(stage_shot),
+    );
+    story.run(
+        Operation::AddModelClip {
+            model_asset: model.id,
+            track: stage_track,
+            timeline_start: TimeCode(0),
+            duration: TimeCode(40),
+            effects: vec![Effect {
+                id: EffectId(2),
+                name: MODEL_SHUTTER_EFFECT.into(),
+                parameters: ModelShutterLook {
+                    shutter_degrees: 180,
+                }
+                .parameters(),
+                keyframes: std::collections::BTreeMap::new(),
+                enabled: true,
+                enabled_curve: None,
+            }],
+        }
+        .inside(stage_shot),
+    );
+    let model_clip = story.document().composite(stage_shot).unwrap().tracks[0].clips[0].id;
+    (story, model, screen, camera, screen_title, model_clip)
+}
+
+fn assert_camera_shot_clear_and_remove_approvals(
+    story: &mut Story,
+    halves: [ClipId; 2],
+    screen_title: ClipId,
+) {
+    let screen_shot = CompositeId(1);
+    let stage_shot = CompositeId(2);
+    let screen_track = TrackId(501);
+    // Clearing a camera removes no clip or track, so an approval naming the clip must fail.
+    let mut check_clear = folding(story.document().clone());
+    assert_eq!(
+        check_clear.execute(
+            Command::Do(
+                Operation::SetModelCamera {
+                    clip: halves[0],
+                    camera: None,
+                }
+                .inside(stage_shot),
+            ),
+            origin(99),
+            vec![],
+            Some(approved(vec![RemovedTarget::Clip(halves[0])])),
+        ),
+        Err(Error::InvalidLedger)
+    );
+
+    let removal = vec![
+        Operation::DeleteClip { clip: halves[0] }.inside(stage_shot),
+        Operation::DeleteClip { clip: halves[1] }.inside(stage_shot),
+        Operation::RemoveComposite {
+            composite: screen_shot,
+        },
+    ];
+    let targets = vec![
+        RemovedTarget::Clip(halves[0]),
+        RemovedTarget::Clip(halves[1]),
+        RemovedTarget::Clip(screen_title),
+        RemovedTarget::Track(screen_track),
+    ];
+    let batch = story.next;
+    story
+        .owner
+        .execute(
+            Command::DoBatch(removal),
+            origin(batch),
+            vec![],
+            Some(approved(targets)),
+        )
+        .unwrap();
+    story.next += 1;
+    super::roundtrip_tests::saved_open(&story.owner);
+    story.fold();
+    assert!(!story.owner.resources().contains(&Resource::TitleFont));
+}
+
+#[test]
+fn model_camera_and_shutter_inside_a_shot_keep_lineage_approvals_and_replay() {
+    use kinewright_core::{EffectId, Keyframe, KeyframeInterpolation, ModelShutterLook};
+
+    let stage_shot = CompositeId(2);
+    let (mut story, model, screen, camera, screen_title, model_clip) = setup_camera_shot_story();
+    story.run(
+        Operation::UpsertEffectKeyframe {
+            clip: model_clip,
+            effect: EffectId(2),
+            name: "shutter_degrees".into(),
+            key: Keyframe {
+                at: TimeCode(20),
+                value: 300,
+                interpolation: KeyframeInterpolation::Linear,
+                tangent_in: 0,
+                tangent_out: 0,
+            },
+        }
+        .inside(stage_shot),
+    );
+    story.run(
+        Operation::SetModelScreen {
+            clip: model_clip,
+            screen: Some(screen.clone()),
+        }
+        .inside(stage_shot),
+    );
+    story.run(
+        Operation::SetModelCamera {
+            clip: model_clip,
+            camera: Some(camera.clone()),
+        }
+        .inside(stage_shot),
+    );
+    story.fold();
+    assert!(
+        story
+            .owner
+            .resources()
+            .baseline
+            .contains(&Resource::TitleFont)
+    );
+    assert!(
+        story
+            .owner
+            .resources()
+            .baseline
+            .contains(&Resource::model(&model))
+    );
+
+    let split_batch = story.run(
+        Operation::SplitClip {
+            clip: model_clip,
+            at: TimeCode(20),
+        }
+        .inside(stage_shot),
+    );
+    story.fold();
+    let after_split = story.owner.boundary(1).unwrap();
+    after_split
+        .lineage()
+        .verify(after_split.document())
+        .unwrap();
+    let halves: Vec<_> = after_split.document().composite(stage_shot).unwrap().tracks[0]
+        .clips
+        .iter()
+        .map(|half| {
+            assert_eq!(half.content.model_camera(), Some(&camera));
+            assert_eq!(half.content.model_screen(), Some(&screen));
+            assert_eq!(
+                ModelShutterLook::of(&half.effects),
+                Some(ModelShutterLook {
+                    shutter_degrees: 180
+                })
+            );
+            (half.id, after_split.lineage().occurrences[&half.id].clone())
+        })
+        .collect();
+    assert_eq!(halves.len(), 2);
+    for (_, occ) in &halves {
+        assert_eq!(occ.creation_batch_id, origin(split_batch).batch);
+    }
+    let pair = [halves[0].0, halves[1].0];
+    drop(after_split);
+    assert_camera_shot_clear_and_remove_approvals(&mut story, pair, screen_title);
 }
