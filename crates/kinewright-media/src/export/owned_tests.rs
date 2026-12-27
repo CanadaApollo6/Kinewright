@@ -1650,6 +1650,71 @@ fn cc8_s4_owned_hlg_retains_audio_and_matches_ordinary() {
 }
 
 #[test]
+fn particle_cut_matches_uncut_movie_and_keeps_the_same_audio_in_studio() {
+    let mut fixture = Fixture::new();
+    let gpu = fallback_gpu().context();
+    let settings = fixture.settings();
+    let plate = fixture.dir.path("plate.mp4");
+    let flat = fixture.dir.path("particles.mp4");
+    let split = fixture.dir.path("studio.mp4");
+    ordinary(&fixture.document, &fixture.library, &settings, &plate, &gpu);
+
+    let doc = Arc::make_mut(&mut fixture.document);
+    let track = TrackId(4);
+    Operation::AddTrack {
+        track: Track {
+            id: track,
+            kind: TrackKind::Video,
+            name: None,
+            sync_lock: true,
+            clips: Vec::new(),
+        },
+    }
+    .apply(doc)
+    .unwrap();
+    Operation::AddParticleClip {
+        track,
+        timeline_start: TimeCode(2),
+        duration: TimeCode(14),
+        preset: kinewright_core::ParticlePreset::Confetti,
+        effects: vec![],
+    }
+    .apply(doc)
+    .unwrap();
+    let field = &mut doc.tracks.last_mut().unwrap().clips[0];
+    let clip = field.id;
+    field.effects[0]
+        .parameters
+        .insert("size_basis_points".into(), ParamValue::Integer(400));
+    doc.validate().unwrap();
+    ordinary(doc, &fixture.library, &settings, &flat, &gpu);
+
+    Operation::SplitClip {
+        clip,
+        at: TimeCode(9),
+    }
+    .apply(doc)
+    .unwrap();
+    doc.validate().unwrap();
+    let (progress, _) = crossbeam_channel::bounded(0);
+    let inputs = Arc::new(fixture.inputs());
+    let OwnedExport::Clean(_receipt) =
+        export_owned_document(&inputs, target(&split), &settings, &progress, gpu).unwrap()
+    else {
+        panic!("expected a completed Studio export")
+    };
+    let actual = decoded(&fixture, &split);
+    let reference = decoded(&fixture, &flat);
+    let control = decoded(&fixture, &plate);
+    assert!(reference.pictures != control.pictures, "missing emitter");
+    assert!(
+        actual.pictures == reference.pictures,
+        "the split changed an encoded frame"
+    );
+    assert_eq!(aac_packets(&split), aac_packets(&plate));
+}
+
+#[test]
 fn sample_split_retains_aac_across_sdr_and_owned_hlg_delivery() {
     let mut fixture = Fixture::new();
     let gpu = fallback_gpu().context();

@@ -1,22 +1,23 @@
 //! MO9 integration through the ordinary clip, shot and delivery paths.
 
 use kinewright_core::{
-    AutomationCurve, BlendMode, Document, Keyframe, KeyframeInterpolation, Operation,
-    ParticlePreset, Rational, TimeCode, Track, TrackId, TrackKind,
+    AutomationCurve, BlendMode, ClipContent, ColorContext, Document, Keyframe,
+    KeyframeInterpolation, MatteChannel, Operation, ParamValue, ParticlePreset, Rational,
+    SolidColor, TimeCode, Track, TrackId, TrackKind, TrackMatte,
 };
 
 use crate::{
     gpu_test_support::fixture_gpu_or_skip,
-    mo2_fixtures::{document_sized, solid},
+    mo2_fixtures::{blend3, document_sized, opacity, solid},
     mo3_fixtures::{grouped, working},
     render::{DecodeStrategy, FrameRenderer, RenderScale},
     timeline::{TimelineVisualLayer, visual_layers_at},
 };
 
 fn project(preset: ParticlePreset) -> Document {
-    let mut plate = solid(1, [40, 57, 88], BlendMode::Normal, vec![]);
-    plate.source_range.end = TimeCode(90);
+    let plate = solid(1, [40, 57, 88], BlendMode::Normal, vec![]);
     let mut doc = document_sized((256, 144), vec![plate]);
+    doc.tracks[0].clips[0].source_range.end = TimeCode(90);
     doc.duration = TimeCode(90);
     doc.fps = Rational::new(30_000, 1_001).unwrap();
     Operation::AddTrack {
@@ -116,6 +117,13 @@ fn emitter_time_and_keys_follow_the_original_through_trim_and_split() {
     }
 }
 
+fn same_pixels<T: PartialEq>(actual: &[T], reference: &[T], label: &str) {
+    assert_eq!(actual.len(), reference.len(), "{label}");
+    if let Some(i) = actual.iter().zip(reference).position(|(a, b)| a != b) {
+        panic!("{label} differs at element {i}");
+    }
+}
+
 #[test]
 fn all_presets_draw_and_survive_a_shot_on_the_same_raster() {
     let Some(gpu) = fixture_gpu_or_skip() else {
@@ -136,7 +144,7 @@ fn all_presets_draw_and_survive_a_shot_on_the_same_raster() {
         );
         let shot = grouped(&doc, 1, &[1, 2]);
         let nested = working(&mut r, &shot, 31);
-        assert_eq!(image.pixels, nested.pixels, "in a shot: {preset:?}");
+        same_pixels(&image.pixels, &nested.pixels, preset.label());
         pictures.push(image.pixels);
     }
 }
@@ -168,7 +176,7 @@ fn scrubbed_cut_matches_sequential_delivery_at_each_edge() {
             stride,
         )
         .unwrap();
-        assert_eq!(bytes, delivery.rgba64le, "export frame {at}");
+        same_pixels(&bytes, &delivery.rgba64le, &format!("export frame {at}"));
         let reference = working(&mut r, &doc, at);
         saved.push((at, reference.pixels));
     }
@@ -176,10 +184,96 @@ fn scrubbed_cut_matches_sequential_delivery_at_each_edge() {
     for index in [6, 5, 4, 3, 2, 1, 0, 4, 0, 6, 3] {
         let (at, expected) = &saved[index];
         let actual = working(&mut cold, &cut, *at);
-        assert_eq!(
+        same_pixels(
             bytemuck::cast_slice::<f32, u32>(&actual.pixels),
             bytemuck::cast_slice::<f32, u32>(expected),
-            "seek frame {at}"
+            &format!("seek frame {at}"),
         );
+    }
+}
+
+fn paint_plate(doc: &mut Document, rgb: [u8; 3]) {
+    let [r, g, b] = rgb;
+    doc.tracks[0].clips[0].content = ClipContent::Solid(SolidColor { r, g, b });
+}
+
+#[test]
+fn every_blend_uses_the_same_particle_coverage_as_an_alpha_matte() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let mut r = FrameRenderer::legacy_fixture(gpu);
+    let mut doc = project(ParticlePreset::Confetti);
+    let at = 46;
+    let mut mask = doc.clone();
+    paint_plate(&mut mask, [255; 3]);
+    mask.tracks[0].clips[0].track_matte = Some(TrackMatte {
+        track: TrackId(2),
+        channel: MatteChannel::Alpha,
+        invert: false,
+    });
+    mask.validate().unwrap();
+    let alpha = working(&mut r, &mask, at);
+    let mut black = doc.clone();
+    paint_plate(&mut black, [0; 3]);
+    let source = working(&mut r, &black, at);
+    assert!(alpha.pixels.chunks_exact(4).any(|p| p[0] > 0.5));
+    assert!(alpha.pixels.chunks_exact(4).any(|p| p[0] == 0.0));
+    let background = [75, 148, 220];
+    paint_plate(&mut doc, background);
+    let plate = crate::mo2_fixtures::working(background);
+    doc.tracks[1].clips[0].effects.push(opacity(2, 60));
+    for blend in BlendMode::ALL {
+        doc.tracks[1].clips[0].blend_mode = blend;
+        doc.validate().unwrap();
+        let actual = working(&mut r, &doc, at);
+        for ((pixel, s), a) in actual
+            .pixels
+            .chunks_exact(4)
+            .zip(source.pixels.chunks_exact(4))
+            .zip(alpha.pixels.chunks_exact(4))
+        {
+            let unassociated = std::array::from_fn(|c| if a[0] > 0.0 { s[c] / a[0] } else { 0.0 });
+            let expected = blend3(blend, unassociated, plate, 0.6 * a[0]);
+            for c in 0..3 {
+                assert!(
+                    (expected[c] - pixel[c]).abs() <= 0.002,
+                    "{blend:?}: expected {expected:?}, actual {pixel:?}, alpha {}",
+                    a[0]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_full_hdr_emitter_clears_at_zero_with_one_readback_per_frame() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let mut r = FrameRenderer::legacy_fixture(gpu.clone());
+    let mut doc = project(ParticlePreset::Snow);
+    doc.color_context = ColorContext::hdr_rec2020();
+    let control = working(&mut r, &doc, 0);
+    let mut first: Option<Vec<f32>> = None;
+    for amount in [4096, 0, 4096] {
+        doc.tracks[1].clips[0].effects[0]
+            .parameters
+            .insert("amount".into(), ParamValue::Integer(amount));
+        doc.validate().unwrap();
+        let count = gpu.full_frame_readbacks();
+        let pixels = working(&mut r, &doc, 37).pixels;
+        assert_eq!(gpu.full_frame_readbacks() - count, 1);
+        assert!(pixels.iter().all(|v| v.is_finite()));
+        if amount == 0 {
+            assert!(pixels == control.pixels, "stale particles at zero amount");
+        } else {
+            assert!(pixels != control.pixels, "empty maximum field");
+            if let Some(reference) = &first {
+                same_pixels(&pixels, reference, "full count after zero");
+            } else {
+                first = Some(pixels);
+            }
+        }
     }
 }
