@@ -31,13 +31,7 @@ pub fn match_model_camera(
             .transform_point2(DVec2::from_array(p))
             .to_array()
     };
-    let principal = match center {
-        Some(center) => {
-            require_similarity(model.to_source)?;
-            point(center)
-        }
-        None => plate_center(document, below, model.to_source)?,
-    };
+    let principal = plate_center(document, below, model.to_source, center)?;
     let mapped = pairs.map(|lines| lines.map(|line| line.map(point)));
     perspective::solve(size, principal, mapped)
         .map_err(|reason| MediaError::Backend(format!("Cannot match this camera. {reason}")))
@@ -100,6 +94,7 @@ fn plate_center(
     document: &Document,
     below: &[Layer],
     to_model: DAffine2,
+    center: Option<[f64; 2]>,
 ) -> Result<[f64; 2], MediaError> {
     let frame = document.resolution;
     let mut plate = None;
@@ -120,7 +115,7 @@ fn plate_center(
         if params.opacity <= 0. || params.fade_mix >= 1. {
             continue;
         }
-        if plate.is_some() {
+        if center.is_none() && plate.is_some() {
             return Err(MediaError::Backend(
                 "Choose an optical centre for these overlapping pictures.".into(),
             ));
@@ -128,10 +123,21 @@ fn plate_center(
         let source =
             source.ok_or_else(|| MediaError::Backend("The plate size is unknown.".into()))?;
         let map = Mapping::new(&params, frame, source)?;
-        plate = Some((to_model * map.to_source.inverse(), source));
+        // Choosing a point resolves ambiguity about the lens centre only.
+        // Every possible reference must preserve angles in model space.
+        let relative = to_model * map.to_source.inverse();
+        require_similarity(relative)?;
+        plate = Some((relative, source));
+    }
+    if plate.is_none() {
+        require_similarity(to_model)?;
+    }
+    if let Some(point) = center {
+        return Ok(to_model
+            .transform_point2(DVec2::from_array(point))
+            .to_array());
     }
     let (relative, size) = plate.unwrap_or((to_model, frame));
-    require_similarity(relative)?;
     Ok(relative.transform_point2(0.5 * dimensions(size)).to_array())
 }
 
@@ -140,12 +146,13 @@ fn plate_center(
 fn require_similarity(map: DAffine2) -> Result<(), MediaError> {
     let x = map.matrix2.x_axis;
     let y = map.matrix2.y_axis;
-    let scale = x.length().max(y.length());
+    let scale = x.abs().max(y.abs()).max_element();
+    let (x, y) = (x / scale, y / scale);
     // Allow for f32 placement rows and a reframe aspect rounded to 1/10000.
     if !(map.is_finite()
         && x.perp_dot(y) > 0.
-        && x.dot(y).abs() < 1e-5 * scale * scale
-        && (x.length() - y.length()).abs() < 0.0002 * scale)
+        && x.dot(y).abs() < 1e-5 * x.length() * y.length()
+        && (x.length() - y.length()).abs() < 0.0002 * x.length().max(y.length()))
     {
         return Err(MediaError::Backend(
             "The picture is stretched or reflected.".into(),
@@ -192,6 +199,9 @@ impl Mapping {
 
 fn clipped([a, b]: [DVec2; 2], low: DVec2, high: DVec2) -> Option<[DVec2; 2]> {
     let delta = b - a;
+    if !a.is_finite() || !delta.is_finite() {
+        return None;
+    }
     let (mut enter, mut leave) = (0.0_f64, 1.0_f64);
     for axis in 0..2 {
         if low[axis] >= high[axis] {

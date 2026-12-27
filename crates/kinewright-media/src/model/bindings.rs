@@ -309,6 +309,8 @@ mod tests {
         }
         asset.cameras = Some(vec![]);
         assert!(cache.resolve(&store, &asset, &|| false).is_err());
+        asset.cameras = Some(vec![format!("Other#{}", "0".repeat(32))]);
+        assert!(cache.resolve(&store, &asset, &|| false).is_err());
     }
 
     #[test]

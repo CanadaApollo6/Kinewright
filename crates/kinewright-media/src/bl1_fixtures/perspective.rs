@@ -202,6 +202,43 @@ fn explicit_center_cannot_turn_stretched_guides_into_a_pinhole() {
     }
 }
 
+#[test]
+fn a_manual_center_still_checks_the_shape_of_the_reference_picture() {
+    let mut doc = stage();
+    plate(&mut doc);
+    doc.tracks[0].clips[0]
+        .effects
+        .push(effect(48, "transform", &[("scale_x_percent", 90)]));
+    doc.validate().unwrap();
+    let lines = guides(CORNERS.map(|[x, y]| [960. + 0.9 * (x - 960.), y]));
+    for center in [None, Some([960., 540.])] {
+        let result = match_model_camera(&doc, MODEL, AT, center, lines);
+        assert!(
+            matches!(&result,Err(kinewright_core::MediaError::Backend(reason)) if reason.contains("stretched")),
+            "{center:?}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn a_manual_center_preserves_a_common_layer_transform() {
+    let mut doc = stage();
+    plate(&mut doc);
+    for (track, id) in [(0, 48), (1, 49)] {
+        doc.tracks[track].clips[0].effects.push(effect(
+            id,
+            "transform",
+            &[("scale_x_percent", 90)],
+        ));
+    }
+    doc.validate().unwrap();
+    let lines = guides(CORNERS.map(|[x, y]| [960. + 0.9 * (x - 960.), y]));
+    for center in [None, Some([960., 540.])] {
+        let fit = match_model_camera(&doc, MODEL, AT, center, lines).unwrap();
+        assert_eq!(fit.camera, expected(500_000));
+    }
+}
+
 fn moving_product() -> Document {
     use kinewright_core::{CompositeId, ModelScreen};
     let mut doc = stage();
