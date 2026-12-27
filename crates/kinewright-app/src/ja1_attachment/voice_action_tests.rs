@@ -56,7 +56,7 @@ fn fixture(hosted: bool) -> (TempDirectory, Ja1Attachment, VoiceTakeTarget) {
         );
     }
     let path = temp.path("recording.wav");
-    std::fs::write(&path, wav(&vec![0.25; 19_200]).unwrap()).unwrap();
+    std::fs::write(&path, recording_wav()).unwrap();
     app.apply(Action::ImportMedia(path.clone())).unwrap();
     std::fs::remove_file(path).unwrap();
     let asset = document(&app).media_pool[0].clone();
@@ -88,6 +88,10 @@ fn fixture(hosted: bool) -> (TempDirectory, Ja1Attachment, VoiceTakeTarget) {
         fingerprint: asset.source_fingerprint,
     };
     (temp, app, target)
+}
+
+fn recording_wav() -> Vec<u8> {
+    wav(&vec![0.25; 19_200]).unwrap()
 }
 
 fn take_wav() -> Vec<u8> {
@@ -169,64 +173,94 @@ fn hosted_retry_after_a_lost_grant_replaces_the_cut_once() {
     check_publication(&mut app, &before);
 }
 
-fn staged_take(project: &std::path::Path) -> PathBuf {
-    project
-        .with_extension("kinewright-assets")
-        .join("studio/objects")
-        .join(kinewright_media::sha256_bytes(&take_wav()))
+#[derive(Clone, Copy)]
+enum VoiceInput {
+    Recording,
+    Take,
 }
 
-fn change_staged_take(project: &std::path::Path) {
-    let object = staged_take(project);
-    let mut changed = std::fs::read(&object).unwrap();
-    assert_eq!(changed, take_wav());
-    changed[44] ^= 1;
-    std::fs::write(object, changed).unwrap();
+impl VoiceInput {
+    fn bytes(self) -> Vec<u8> {
+        match self {
+            Self::Recording => recording_wav(),
+            Self::Take => take_wav(),
+        }
+    }
+
+    fn object(self, project: &std::path::Path) -> PathBuf {
+        project
+            .with_extension("kinewright-assets")
+            .join("studio/objects")
+            .join(kinewright_media::sha256_bytes(&self.bytes()))
+    }
+
+    fn change(self, project: &std::path::Path) {
+        let object = self.object(project);
+        let mut changed = std::fs::read(&object).unwrap();
+        assert_eq!(changed, self.bytes());
+        changed[44] ^= 1;
+        std::fs::write(object, changed).unwrap();
+    }
 }
 
-fn check_changed_take(lost_reply: bool) {
+fn check_changed_input(input: VoiceInput, lost_reply: bool) {
     let (_temp, mut app, target) = fixture(true);
     let before = document(&app);
     let history = serde_json::to_value(app.owner.core().export_history().unwrap()).unwrap();
     let project = app.project_path().unwrap();
-    let proxy = lost_reply.then(|| {
-        app.host
-            .as_mut()
-            .unwrap()
-            .drop_http_reply("prepare_voice_take", false)
-    });
-    if let Some(proxy) = &proxy {
+    let proxy = lost_reply.then(|| app.drop_host_reply("prepare_voice_take", false));
+    let result = if let Some(proxy) = &proxy {
         assert!(app.apply(take(&target)).is_err());
         assert!(proxy.dropped.load(std::sync::atomic::Ordering::Acquire));
-        change_staged_take(&project);
-        assert!(app.apply(Action::Retry).is_err());
+        input.change(&project);
+        app.apply(Action::Retry)
     } else {
-        app.before_host_reply = Some(|reply| {
-            change_staged_take(reply.status.association.as_ref().unwrap());
+        app.before_host_reply = Some(match input {
+            VoiceInput::Recording => {
+                |reply| VoiceInput::Recording.change(reply.status.association.as_ref().unwrap())
+            }
+            VoiceInput::Take => {
+                |reply| VoiceInput::Take.change(reply.status.association.as_ref().unwrap())
+            }
         });
-        assert!(app.apply(take(&target)).is_err());
-    }
+        app.apply(take(&target))
+    };
+    assert!(
+        matches!(result, Err(BundleError::Identity(_))),
+        "{result:?}"
+    );
     app.poll_host();
     assert!(app.read_only());
+    assert_eq!(document(&app), before);
     assert_eq!(
         serde_json::to_value(app.owner.core().export_history().unwrap()).unwrap(),
         history
     );
     assert!(app.imported_media.is_none());
     assert_eq!(app.host.as_ref().unwrap().pending_count(), 0);
-    std::fs::write(staged_take(&project), take_wav()).unwrap();
+    std::fs::write(input.object(&project), input.bytes()).unwrap();
     app.apply(Action::Retry).unwrap();
     check_publication(&mut app, &before);
 }
 
 #[test]
 fn hosted_retry_refuses_a_changed_take_until_restored() {
-    check_changed_take(true);
+    check_changed_input(VoiceInput::Take, true);
 }
 
 #[test]
 fn hosted_apply_refuses_a_changed_take_until_restored() {
-    check_changed_take(false);
+    check_changed_input(VoiceInput::Take, false);
+}
+
+#[test]
+fn hosted_retry_refuses_a_changed_recording_until_restored() {
+    check_changed_input(VoiceInput::Recording, true);
+}
+
+#[test]
+fn hosted_apply_refuses_a_changed_recording_until_restored() {
+    check_changed_input(VoiceInput::Recording, false);
 }
 
 #[test]

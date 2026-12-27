@@ -138,7 +138,10 @@ fn only_the_current_foreground_editor_can_prepare_valid_audio() {
 }
 
 fn assert_refused_replay(reply: HostReply) {
-    assert_eq!(reply.error.unwrap().code, "operation_changed");
+    assert_eq!(
+        reply.error.map(|error| error.code).as_deref(),
+        Some("operation_changed")
+    );
     assert!(reply.manual_lease.is_none() && reply.manual_inputs.is_none());
     assert!(reply.owned_media.is_none() && reply.owned_voice_take.is_none());
 }
@@ -176,17 +179,20 @@ fn lost_voice_take_grant_replays_once_and_certifies_one_manual_batch() {
         true,
     );
     assert_refused_replay(conflict);
-    let object = temp
-        .path("a.kinewright-assets/studio/objects")
-        .join(kinewright_media::sha256_bytes(&bytes));
-    let mut changed = std::fs::read(&object).unwrap();
-    assert_eq!(changed, bytes);
-    changed[44] ^= 1;
-    std::fs::write(&object, changed).unwrap();
-    let refused = foreground_request(&host, &editor, prepare(&bytes), Some(2), true);
-    assert_refused_replay(refused);
-    assert_eq!(state(&host), before_retry);
-    std::fs::write(&object, &bytes).unwrap();
+    let objects = temp.path("a.kinewright-assets/studio/objects");
+    let recording = target.fingerprint.content_sha256.as_ref().unwrap();
+    for digest in [&kinewright_media::sha256_bytes(&bytes), recording] {
+        let object = objects.join(digest);
+        let mut stored = std::fs::read(&object).unwrap();
+        assert_eq!(&kinewright_media::sha256_bytes(&stored), digest);
+        stored[44] ^= 1;
+        std::fs::write(&object, &stored).unwrap();
+        let refused = foreground_request(&host, &editor, prepare(&bytes), Some(2), true);
+        assert_refused_replay(refused);
+        assert_eq!(state(&host), before_retry);
+        stored[44] ^= 1;
+        std::fs::write(&object, stored).unwrap();
+    }
     let grant = accepted(editor.request_operation(prepare(&bytes), Some(2)).unwrap());
     assert_original_foreground(grant.clone(), &original, "same certificate on retry");
     assert_eq!(state(&host), before_retry);
