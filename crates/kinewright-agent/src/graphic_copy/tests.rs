@@ -701,9 +701,10 @@ fn particles_keep_their_age_keys_and_blend_in_a_graphic_copy() {
     );
 }
 
-#[test]
-fn a_trimmed_model_keeps_its_animation_clock_lens_screen_and_keyed_floor_in_a_copy() {
-    let part = "Display#abcdabcdabcdabcdabcdabcdabcdabcd";
+const DISPLAY_PART: &str = "Display#abcdabcdabcdabcdabcdabcdabcdabcd";
+const FILE_CAMERA: &str = "Orbit@0123456789abcdef0123456789abcdef";
+
+fn trimmed_model() -> (Document, ClipId) {
     let mut document = project();
     let clip = document.next_clip_id().unwrap();
     let model_asset = kinewright_core::ModelAssetId(7);
@@ -716,7 +717,8 @@ fn a_trimmed_model_keeps_its_animation_clock_lens_screen_and_keyed_floor_in_a_co
         triangles: 1,
         animation: Some("Turn".into()),
         ignored_extensions: vec![],
-        parts: Some(vec![part.into()]),
+        parts: Some(vec![DISPLAY_PART.into()]),
+        cameras: Some(vec![FILE_CAMERA.into()]),
     });
     let inside = [
         lane(6, TrackKind::Video, "Triangle"),
@@ -739,6 +741,12 @@ fn a_trimmed_model_keeps_its_animation_clock_lens_screen_and_keyed_floor_in_a_co
     ];
     apply_batch(&mut document, &inside.map(|op| op.inside(CARD))).unwrap();
     assert!(hold(document.composite(CARD).unwrap()).is_err());
+    (document, clip)
+}
+
+#[test]
+fn a_trimmed_model_keeps_its_animation_clock_lens_screen_and_keyed_floor_in_a_copy() {
+    let (mut document, clip) = trimmed_model();
     let plan = copy(&document, "Copy", &[]).unwrap();
     let after = applied(&document, &plan);
     assert_eq!(after.model_assets, document.model_assets);
@@ -769,7 +777,7 @@ fn a_trimmed_model_keeps_its_animation_clock_lens_screen_and_keyed_floor_in_a_co
             Operation::SetModelScreen {
                 clip,
                 screen: Some(kinewright_core::ModelScreen {
-                    part: part.into(),
+                    part: DISPLAY_PART.into(),
                     shot,
                 }),
             }
@@ -781,6 +789,93 @@ fn a_trimmed_model_keeps_its_animation_clock_lens_screen_and_keyed_floor_in_a_co
     let after = applied(&document, &plan);
     assert_eq!(after.composite(shot), document.composite(shot));
     assert_eq!(look(&after, plan.composite), look(&document, CARD));
+}
+
+#[test]
+fn copied_cameras_keep_the_trimmed_shutter_keys_and_screen_when_the_shot_is_opened() {
+    use kinewright_core::{MODEL_SHUTTER_EFFECT, MatchedCamera, ModelCamera, ModelScreen};
+
+    let (mut document, clip) = trimmed_model();
+    let shot = CompositeId(2);
+    let screen = ModelScreen {
+        shot,
+        part: DISPLAY_PART.into(),
+    };
+    let mut shutter = effect(
+        9,
+        MODEL_SHUTTER_EFFECT,
+        "shutter_degrees",
+        &[(0, 60), (32, 300)],
+    );
+    shutter.enabled_curve = Some(curve(&[(0, 0), (7, 0), (8, 1)]));
+    apply_batch(
+        &mut document,
+        &[
+            Operation::AddComposite {
+                composite: shot,
+                name: "Screen".into(),
+            },
+            lane(7, TrackKind::Video, "Picture").inside(shot),
+            solid(7, 0, 60, RED).inside(shot),
+            Operation::SetModelScreen {
+                clip,
+                screen: Some(screen.clone()),
+            }
+            .inside(CARD),
+            Operation::AddEffect {
+                clip,
+                effect: shutter,
+            }
+            .inside(CARD),
+        ],
+    )
+    .unwrap();
+    for camera in [
+        ModelCamera::File {
+            key: FILE_CAMERA.into(),
+        },
+        ModelCamera::Matched(MatchedCamera {
+            lens_um: 35_125,
+            tilt_mdeg: -12_000,
+            yaw_mdeg: -3_000,
+            roll_mdeg: 250,
+            center_x_ppm: 1_100_000,
+            center_y_ppm: 500_000,
+        }),
+    ] {
+        Operation::SetModelCamera {
+            clip,
+            camera: Some(camera.clone()),
+        }
+        .inside(CARD)
+        .apply(&mut document)
+        .unwrap();
+        let plan = copy(&document, "Camera copy", &[]).unwrap();
+        let after = applied(&document, &plan);
+        let opened = after.opened_at(plan.composite).unwrap();
+        let model = opened
+            .tracks
+            .iter()
+            .flat_map(|track| &track.clips)
+            .find(|clip| clip.content.model_asset().is_some())
+            .unwrap();
+        assert_ne!(model.id, clip);
+        assert_eq!(model.content.model_camera(), Some(&camera));
+        assert_eq!(model.content.model_screen(), Some(&screen));
+        assert_eq!(model.source_range, TimeCode(10)..TimeCode(70));
+        let saved = model
+            .effects
+            .iter()
+            .find(|effect| effect.name == MODEL_SHUTTER_EFFECT)
+            .unwrap();
+        assert!(!saved.is_enabled_at(TimeCode(7)));
+        assert!(saved.is_enabled_at(TimeCode(8)));
+        assert_eq!(
+            saved.integer_parameter_at("shutter_degrees", TimeCode(16)),
+            Some(180)
+        );
+        assert_eq!(look(&after, plan.composite), look(&document, CARD));
+    }
 }
 
 #[test]
