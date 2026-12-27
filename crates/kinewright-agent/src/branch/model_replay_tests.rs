@@ -566,3 +566,70 @@ fn three_point_routes_check_models_under_the_destination_and_across_sync_locks()
         assert_eq!(live_snapshot(&live), before);
     }
 }
+
+#[test]
+fn overwriting_footage_checks_only_model_children_moved_to_another_fragment() {
+    for at in [0, 20] {
+        let (live, _) = scene();
+        let mut video = tests::asset(1);
+        video.fps = live_snapshot(&live).1.fps;
+        let asset_id = video.id;
+        commit(
+            &live,
+            vec![
+                Operation::AddAsset { asset: video },
+                Operation::AddClip {
+                    track: TrackId(1),
+                    asset: asset_id,
+                    at: TimeCode(0),
+                    source: TimeCode(0)..TimeCode(30),
+                },
+                Operation::AddTrack { track: track(3) },
+                import("a"),
+                Operation::AddModelClip {
+                    track: TrackId(3),
+                    timeline_start: TimeCode(at),
+                    duration: TimeCode(5),
+                    model_asset: MODEL,
+                    effects: vec![],
+                },
+                Operation::SetClipParent {
+                    clip: ClipId(2),
+                    parent: Some(ClipId(1)),
+                    keep_at: None,
+                    offset: None,
+                },
+            ],
+        );
+        let branch = TimelineBranch::fork("Cut under a model", &live, false).unwrap();
+        let cut = Operation::ThreePointEdit {
+            track: TrackId(1),
+            asset: asset_id,
+            source_in: Some(TimeCode(0)),
+            source_out: None,
+            timeline_in: Some(TimeCode(5)),
+            timeline_out: Some(TimeCode(10)),
+            mode: ThreePointMode::Overwrite,
+        };
+        commit(&branch.core(), vec![cut]);
+        let doc = branch.compare().unwrap().document;
+        let parent = doc.clip(ClipId(2)).unwrap().parent_clip().unwrap();
+        assert_eq!(
+            doc.clip(parent).unwrap().timeline_start,
+            TimeCode(if at == 0 { 0 } else { 10 })
+        );
+        if at == 0 {
+            commit(
+                &live,
+                vec![Operation::UpdateModelAsset { asset: asset("b") }],
+            );
+            let (revision, _) = live_snapshot(&live);
+            assert!(matches!(
+                branch.cherry_pick_into(&live, revision, &[1]),
+                Ok(BranchApplyOutcome::Applied { .. })
+            ));
+        } else {
+            refuse_after_change(&live, &branch);
+        }
+    }
+}
