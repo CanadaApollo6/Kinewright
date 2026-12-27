@@ -5162,6 +5162,41 @@ mod tests {
         );
     }
 
+    #[test]
+    fn certified_still_orientation_survives_probe_and_decode() {
+        use crate::audio::packet_index::tests::certify;
+
+        let directory = crate::test_support::TempDirectory::new("certified-oriented-still");
+        for (name, codec) in [("rotated.png", "png"), ("rotated.jpg", "mjpeg")] {
+            let path = still_fixture(&directory, name, "color=s=64x36:r=1:d=1", codec);
+            if codec == "png" {
+                insert_png_chunk_after_ihdr(&path, &png_chunk(*b"eXIf", &tiff_orientation(6)));
+            } else {
+                inject_jpeg_orientation(&path, 6);
+            }
+            let source = certify(&path, Arc::new(|_| Ok(Arc::new(()))));
+            let probe = source.probe_with_cancellation(None).unwrap();
+            assert_eq!(probe.kind, MediaKind::Image);
+            assert_eq!(probe.resolution, Some((36, 64)));
+            let mut decoder = VideoDecoder::open_scaled_internal(
+                &directory.path("missing"),
+                probe.fps,
+                None,
+                None,
+                1,
+                None,
+                Some(&source),
+            )
+            .unwrap();
+            let mut frames = FrameCache::<FrameTexture>::new(1);
+            decoder
+                .decode_window(TimeCode::ZERO, TimeCode::ZERO, &mut frames)
+                .unwrap();
+            let frame = frames.frame_at_or_before(TimeCode::ZERO).unwrap();
+            assert_eq!((frame.width, frame.height), (36, 64));
+        }
+    }
+
     /// Amendment R43 (RS-1): a reader's decoder carries its interrupt into
     /// every packet read. Held inside a read's IO (the seam) and its flag
     /// then set, the read fails with `AVERROR_EXIT` and the decode ends
