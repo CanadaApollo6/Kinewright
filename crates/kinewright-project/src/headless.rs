@@ -43,7 +43,7 @@ pub fn save_headless(
     sidecar: &mut SidecarSession,
     previous_digest: &str,
     revision: TimelineRevision,
-    _recovery_dir: &Path,
+    recovery_dir: &Path,
     lock: Option<&LockfileHandle>,
 ) -> Result<HeadlessSaveReport, ProjectSaveError> {
     if lock.is_some_and(|writer| writer.verify().is_err()) {
@@ -75,6 +75,19 @@ pub fn save_headless(
     #[cfg(any(test, feature = "test-util"))]
     crate::test_hook("legacy_save_verified");
     let old_authority = sidecar.authority.replace(writer.clone());
+    let prior_decisions = sidecar.decisions.clone();
+    let borrowed = if old_authority.is_none() {
+        sidecar
+            .decisions
+            .open_source(&writer, admission, recovery_dir)
+    } else {
+        None
+    };
+    let source = old_authority
+        .as_ref()
+        .or(borrowed.as_ref())
+        .unwrap_or(&writer);
+    sidecar.decisions.load(source, admission);
     let result = save_legacy_owned(
         document,
         previous_store,
@@ -82,9 +95,11 @@ pub fn save_headless(
         previous_digest,
         revision,
         &writer,
+        source,
     );
     if result.is_err() {
         sidecar.authority = old_authority;
+        sidecar.decisions = prior_decisions;
     }
     result.map(|mut report| {
         report.project.path = path.to_path_buf();
@@ -99,6 +114,7 @@ fn save_legacy_owned(
     previous_digest: &str,
     revision: TimelineRevision,
     writer: &LockfileHandle,
+    source: &LockfileHandle,
 ) -> Result<HeadlessSaveReport, ProjectSaveError> {
     let path = writer.project_path();
     let json = serialize_project_document(document)?;
@@ -157,14 +173,21 @@ fn save_legacy_owned(
         }
         outcome => outcome,
     };
-    let project =
-        match crate::project::write_project_bytes_owned(&json, document, writer, previous_store) {
-            Ok(report) => report,
-            Err(error) => {
-                rollback_sidecar_write(rollback_snapshot, sidecar);
-                return Err(error);
-            }
-        };
+    let project = match crate::project::write_local_project(
+        &json,
+        document,
+        writer,
+        previous_store,
+        &[],
+        Some(source),
+        &mut sidecar.decisions,
+    ) {
+        Ok(report) => report,
+        Err(error) => {
+            rollback_sidecar_write(rollback_snapshot, sidecar);
+            return Err(error);
+        }
+    };
     // Landed bytes establish the stem (as in `adopt_saved_path`), even past
     // a benign skipped flush — later saves pair.
     if let Some(stem) = sidecar_path_for_project(Some(path)) {
@@ -208,6 +231,201 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn headless_decisions_survive_a_save_and_fork_with_their_project() {
+        use crate::decisions::{Author, Log, Request, parse, read_local_project};
+        let dir = TempDirectory::new("headless-decisions");
+        let path = dir.path("turnover.kinewright");
+        let second = dir.path("alternate.kinewright");
+        let recovery = dir.path("recovery");
+        std::fs::create_dir(&recovery).unwrap();
+        let doc = Document::default();
+        write_project_document(&doc, &path, None).unwrap();
+        let writer = crate::lockfile::acquire_gui_project_lock(&path)
+            .unwrap()
+            .handle;
+        let (mut sidecar, admission) = loaded_session(&path);
+        let Request::Change(change) =
+            parse("avoid Freeze during the pass | Hides the ball").unwrap()
+        else {
+            unreachable!()
+        };
+        let log = Log::open(&writer, &admission)
+            .unwrap()
+            .apply(&writer, &admission, change, Author::Terminal)
+            .unwrap();
+        let (head, history) = log.view(&writer).unwrap();
+        sidecar.authority = Some(writer.clone());
+
+        for target in [&path, &second] {
+            let prev = sidecar.saved_digest.clone();
+            let report = save_headless(
+                &doc,
+                &admission,
+                target,
+                None,
+                &mut sidecar,
+                &prev,
+                TimelineRevision::default(),
+                &recovery,
+                None,
+            )
+            .unwrap();
+            assert_eq!(report.project.decision_notice, None);
+            let owner = sidecar.authority.as_ref().unwrap();
+            let admitted = read_local_project(owner).unwrap();
+            let (token, events) = Log::open(owner, &admitted).unwrap().view(owner).unwrap();
+            assert_eq!(token == head, target == &path);
+            assert_eq!(events.encode(), history.encode());
+        }
+        let on_disk = read_local_project(&writer).unwrap();
+        assert_eq!(
+            Log::open(&writer, &on_disk)
+                .unwrap()
+                .view(&writer)
+                .unwrap()
+                .0,
+            head
+        );
+    }
+
+    #[test]
+    fn headless_save_as_keeps_occupied_decisions_separate_and_reports_the_saved_timeline() {
+        let dir = TempDirectory::new("headless-assigned-stem");
+        let path = dir.path("old.kinewright");
+        let target = dir.path("new.kinewright");
+        let log = dir.path("new.kinewright-decisions.jsonl");
+        let recovery = dir.path("recovery");
+        std::fs::create_dir(&recovery).unwrap();
+        let doc = Document::default();
+        write_project_document(&doc, &path, None).unwrap();
+        let (mut session, admission) = loaded_session(&path);
+        session.authority = Some(
+            crate::lockfile::acquire_gui_project_lock(&path)
+                .unwrap()
+                .handle,
+        );
+        std::fs::write(&log, b"keep this file").unwrap();
+        let report = save_headless(
+            &doc,
+            &admission,
+            &target,
+            None,
+            &mut session,
+            "",
+            TimelineRevision::default(),
+            &recovery,
+            None,
+        )
+        .unwrap();
+        assert!(report.project.decision_notice.is_some());
+        assert_eq!(std::fs::read(log).unwrap(), b"keep this file");
+        assert_eq!(load_document(&target).unwrap().0, doc);
+    }
+
+    #[test]
+    fn headless_save_as_can_claim_the_source_before_its_first_save() {
+        use crate::decisions::{Author, Log, Request, parse, read_local_project};
+        let dir = TempDirectory::new("decisions-save-as-source");
+        let a = dir.path("source.kinewright");
+        let b = dir.path("copy.kinewright");
+        let recovery = dir.path("recovery");
+        std::fs::create_dir(&recovery).unwrap();
+        let doc = Document::default();
+        write_project_document(&doc, &a, None).unwrap();
+        let (mut sidecar, admission) = loaded_session(&a);
+        assert!(sidecar.authority.is_none());
+        let writer = crate::lockfile::acquire_gui_project_lock(&a)
+            .unwrap()
+            .handle;
+        let Request::Change(change) = parse("style Sentence case").unwrap() else {
+            unreachable!()
+        };
+        let initial = Log::open(&writer, &admission)
+            .unwrap()
+            .apply(&writer, &admission, change, Author::Composer)
+            .unwrap();
+        let (head, entries) = initial.view(&writer).unwrap();
+        writer.release().unwrap();
+        let before = std::fs::read(dir.path("source.kinewright-decisions.jsonl")).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        assert!(matches!(
+            save_headless(
+                &doc,
+                &admission,
+                &b,
+                None,
+                &mut sidecar,
+                "",
+                TimelineRevision::default(),
+                &recovery,
+                None
+            ),
+            Err(ProjectSaveError::Write(_))
+        ));
+        assert!(sidecar.authority.is_none());
+        std::fs::remove_dir(&b).unwrap();
+        let report = save_headless(
+            &doc,
+            &admission,
+            &b,
+            None,
+            &mut sidecar,
+            "",
+            TimelineRevision::default(),
+            &recovery,
+            None,
+        )
+        .unwrap();
+        assert_eq!(report.project.decision_notice, None);
+        let target = sidecar.authority.as_ref().unwrap();
+        let (actual, copied) = Log::open(target, &read_local_project(target).unwrap())
+            .unwrap()
+            .view(target)
+            .unwrap();
+        assert_ne!(actual, head);
+        assert_eq!(copied.encode(), entries.encode());
+        assert_eq!(
+            std::fs::read(dir.path("source.kinewright-decisions.jsonl")).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn headless_save_with_damaged_decisions_does_not_replace_the_history() {
+        let dir = TempDirectory::new("decisions-invalid-save");
+        let project = dir.path("broken.kinewright");
+        let log = dir.path("broken.kinewright-decisions.jsonl");
+        let recovery = dir.path("recovery");
+        std::fs::create_dir(&recovery).unwrap();
+        write_project_document(&Document::default(), &project, None).unwrap();
+        let (mut sidecar, admission) = loaded_session(&project);
+        std::fs::write(&log, b"truncated").unwrap();
+        let mut changed = Document::default();
+        changed.markers.push(kinewright_core::Marker {
+            id: kinewright_core::MarkerId(1),
+            position: kinewright_core::TimeCode::ZERO,
+            label: "New title".into(),
+            color_token: 0,
+        });
+        let previous = sidecar.saved_digest.clone();
+        let report = save_headless(
+            &changed,
+            &admission,
+            &project,
+            None,
+            &mut sidecar,
+            &previous,
+            TimelineRevision::default(),
+            &recovery,
+            None,
+        )
+        .unwrap();
+        assert!(report.project.decision_notice.is_some());
+        assert_eq!(std::fs::read(log).unwrap(), b"truncated");
+        assert_eq!(load_document(&project).unwrap().0, changed);
+    }
 
     fn exact_tree(path: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
         fn visit(

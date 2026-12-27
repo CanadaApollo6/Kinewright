@@ -15,12 +15,14 @@ use std::fmt;
 
 mod admission;
 mod command;
+mod local;
 mod log;
 #[cfg(test)]
 mod tests;
 
 pub use admission::read_local_project;
 pub use command::{Request, parse};
+pub use local::Local;
 pub use log::Log;
 
 /// Events and standing entries together never exceed this, which leaves one

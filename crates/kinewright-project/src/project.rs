@@ -21,6 +21,8 @@ use crate::sidecar::{RefuseRename, digest_bytes};
 /// What one dialog-free project write did (CC4 §2.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectSaveReport {
+    /// The project was saved, but its editorial decisions could not follow it.
+    pub decision_notice: Option<String>,
     /// Where the project JSON was written.
     pub path: PathBuf,
     /// The store root derived from `path`, absent only when the path yields no
@@ -479,11 +481,35 @@ fn overwrite_synced(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     file.sync_all()
 }
 
+fn write_local_file(
+    target: &Path,
+    contents: &[u8],
+    rename: Option<&RefuseRename>,
+    require_vacant: bool,
+) -> std::io::Result<()> {
+    write_file_checked(target, target, contents, rename, || {
+        if require_vacant {
+            crate::decision_file::require_vacant(target)?;
+        }
+        Ok(())
+    })
+}
+
 pub(crate) fn write_file_at(
     target: &Path,
     fallback: &Path,
     contents: &[u8],
     rename: Option<&RefuseRename>,
+) -> std::io::Result<()> {
+    write_file_checked(target, fallback, contents, rename, || Ok(()))
+}
+
+fn write_file_checked(
+    target: &Path,
+    fallback: &Path,
+    contents: &[u8],
+    rename: Option<&RefuseRename>,
+    before_overwrite: impl FnOnce() -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     // The write targets the symlink's resolved path — the temp lands
     // beside the real file and the rename replaces it, so the link
@@ -511,6 +537,10 @@ pub(crate) fn write_file_at(
     };
     if let Err(error) = renamed {
         if !is_permission_or_sharing(&error) {
+            let _ = fs::remove_file(&temp);
+            return Err(error);
+        }
+        if let Err(error) = before_overwrite() {
             let _ = fs::remove_file(&temp);
             return Err(error);
         }
@@ -547,7 +577,7 @@ pub fn write_project_bytes(
     path: &Path,
     previous_store: Option<&LutStore>,
 ) -> Result<ProjectSaveReport, ProjectSaveError> {
-    write_project_bytes_at(json, document, path, previous_store, None, &[])
+    write_project_bytes_at(json, document, path, previous_store, None, &[], false)
 }
 
 /// Write through the real lock's pinned parent, including sidecar/asset siblings.
@@ -559,7 +589,7 @@ pub fn write_project_bytes_owned(
     writer: &crate::LockfileHandle,
     previous_store: Option<&LutStore>,
 ) -> Result<ProjectSaveReport, ProjectSaveError> {
-    write_pinned(json, document, writer, previous_store, &[])
+    write_pinned(json, document, writer, previous_store, &[], false)
 }
 
 /// Save a local session, including models and Blender scenes retained by Undo, Redo and open agent branches.
@@ -573,7 +603,35 @@ pub fn write_project_bytes_with_history(
     previous_store: Option<&LutStore>,
     cores: &[crate::operation_actor::Core],
 ) -> Result<ProjectSaveReport, ProjectSaveError> {
-    write_pinned(json, document, writer, previous_store, cores)
+    write_pinned(json, document, writer, previous_store, cores, false)
+}
+
+/// Publish a local edit, then pair its decisions while both project locks are held.
+/// A decision error leaves the timeline saved and is reported separately.
+///
+/// # Errors
+/// Refuses lost write authority or a project that could not be saved.
+pub fn write_local_project(
+    json: &str,
+    document: &Document,
+    writer: &crate::LockfileHandle,
+    previous_store: Option<&LutStore>,
+    cores: &[crate::operation_actor::Core],
+    source: Option<&crate::LockfileHandle>,
+    decisions: &mut crate::decisions::Local,
+) -> Result<ProjectSaveReport, ProjectSaveError> {
+    let selected = decisions.source(source);
+    let same_project = matches!(&selected, Ok(Some((_, old))) if old.resolved_identity() == writer.resolved_identity());
+    let mut report = write_pinned(json, document, writer, previous_store, cores, !same_project)?;
+    let next = selected.and_then(|previous| match previous {
+        Some((log, old)) => log.after_save(old, writer, json.as_bytes()),
+        None => crate::decisions::Log::first_save(writer, json.as_bytes()),
+    });
+    if let Err(reason) = &next {
+        report.decision_notice = Some(format!("Project saved. Decisions unavailable. {reason}"));
+    }
+    decisions.saved(next);
+    Ok(report)
 }
 
 fn write_pinned(
@@ -582,6 +640,7 @@ fn write_pinned(
     writer: &crate::LockfileHandle,
     previous_store: Option<&LutStore>,
     cores: &[crate::operation_actor::Core],
+    require_vacant: bool,
 ) -> Result<ProjectSaveReport, ProjectSaveError> {
     writer.verify().map_err(|_| ProjectSaveError::LockLost {
         path: writer.project_path().to_path_buf(),
@@ -595,6 +654,7 @@ fn write_pinned(
         previous_store,
         Some(writer.resolved_identity()),
         cores,
+        require_vacant,
     )?;
     report.path = writer.project_path().to_path_buf();
     report.lut_store_root = report.lut_store_root.map(|_| {
@@ -683,6 +743,7 @@ fn write_project_bytes_at(
     previous_store: Option<&LutStore>,
     pinned_identity: Option<&Path>,
     cores: &[crate::operation_actor::Core],
+    require_vacant: bool,
 ) -> Result<ProjectSaveReport, ProjectSaveError> {
     let pinned = pinned_identity.is_some();
     let incoming = crate::bundle::BundleWriteAdmission::from_bytes(None, json.as_bytes().to_vec())
@@ -712,7 +773,7 @@ fn write_project_bytes_at(
         transfer_scenes(doc, cores, previous_store, next_store.as_ref())?;
     }
     (if pinned {
-        write_file_at(path, path, json.as_bytes(), None)
+        write_local_file(path, json.as_bytes(), None, require_vacant)
     } else {
         write_file_atomic(path, json.as_bytes())
     })
@@ -774,6 +835,7 @@ fn write_project_bytes_at(
         }
     }
     Ok(ProjectSaveReport {
+        decision_notice: None,
         path: path.to_path_buf(),
         lut_store_root: next_store.map(|store| store.root().to_path_buf()),
         store_root_changed,
@@ -812,6 +874,53 @@ mod tests {
     use kinewright_media::test_support::TempDirectory;
 
     use super::*;
+
+    #[test]
+    fn save_as_cannot_reuse_an_occupied_identity_after_a_refused_rename() {
+        use crate::decisions::{Author, Log, Request, parse, read_local_project};
+        let dir = TempDirectory::new("decisions-save-as-fallback");
+        let path = dir.path("turnover.kinewright");
+        let bytes = serialize_project_document(&Document::default()).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let writer = crate::lockfile::acquire_gui_project_lock(&path)
+            .unwrap()
+            .handle;
+        let admitted = read_local_project(&writer).unwrap();
+        let Request::Change(change) = parse("goal Follow the pass").unwrap() else {
+            unreachable!();
+        };
+        let io = writer.io_path();
+        let refused = |_: &Path, _: &Path| Err(std::io::ErrorKind::PermissionDenied.into());
+        write_local_file(&io, bytes.as_bytes(), Some(&refused), true).unwrap();
+        let saved = Log::open(&writer, &admitted)
+            .unwrap()
+            .apply(&writer, &admitted, change, Author::Composer)
+            .unwrap();
+        let log = dir.path("turnover.kinewright-decisions.jsonl");
+        let before = fs::read(&log).unwrap();
+        let error = write_local_file(&io, bytes.as_bytes(), Some(&refused), true).unwrap_err();
+        assert!(error.to_string().contains("decisions"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), bytes.as_bytes());
+        assert_eq!(fs::read(&log).unwrap(), before);
+        assert!(saved.view(&writer).is_ok());
+        let new_bytes = format!("{bytes} ");
+        write_local_file(&io, new_bytes.as_bytes(), Some(&refused), false).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), new_bytes.as_bytes());
+        let paired = saved
+            .after_save(&writer, &writer, new_bytes.as_bytes())
+            .unwrap();
+        assert_eq!(paired.view(&writer).unwrap().1.len(), 1);
+        let paired_bytes = fs::read(&log).unwrap();
+        write_local_file(&io, new_bytes.as_bytes(), None, true).unwrap();
+        assert_eq!(fs::read(&log).unwrap(), paired_bytes);
+        let replaced = read_local_project(&writer).unwrap();
+        assert!(
+            Log::open(&writer, &replaced)
+                .unwrap()
+                .view(&writer)
+                .is_err()
+        );
+    }
 
     /// N6.1/J6: a permission/sharing rename failure falls back to the
     /// pre-H12 in-place write — never worse than before H12 — while any

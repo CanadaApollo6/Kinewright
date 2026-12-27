@@ -33,6 +33,7 @@ pub type IncidentLogHandle = Arc<RwLock<IncidentLog>>;
 /// The UI-free half of a project session: everything the sidecar load and
 /// flush need, with the investigator context passed per call.
 pub struct SidecarSession {
+    pub decisions: crate::decisions::Local,
     /// Shared real writer; queued jobs retain its lock and pinned directory.
     pub authority: Option<crate::LockfileHandle>,
     pub saved_digest: String,
@@ -270,6 +271,9 @@ impl SidecarSession {
         );
         LoadedSidecarSession {
             session: Self {
+                decisions: crate::decisions::Local::new(
+                    matches!(mode, SidecarMode::Load { .. }) && !loaded.suspended,
+                ),
                 authority,
                 saved_digest: loaded.saved_digest,
                 sidecar_writer: writer.unwrap_or_else(SidecarWriter::new),

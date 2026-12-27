@@ -260,3 +260,16 @@ impl Snapshot {
         })
     }
 }
+
+/// An in-place fallback can preserve the entire identity of an unrelated project.
+pub(crate) fn require_vacant(project: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    match std::fs::symlink_metadata(log_path(project).map_err(Error::other)?) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+        Ok(_) => Err(Error::new(
+            ErrorKind::AlreadyExists,
+            "A file with this name already has decisions. Choose another name.",
+        )),
+    }
+}
