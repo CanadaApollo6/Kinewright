@@ -857,3 +857,5 @@ fn a_part_is_pickable_while_a_colour_fade_still_shows_its_picture() {
         None
     );
 }
+
+mod camera;

@@ -1,0 +1,255 @@
+//! Independent projection and exposure controls on a stored, screened GLB.
+
+use super::*;
+use crate::mo2_fixtures::effect;
+use kinewright_core::{MatchedCamera, ModelCamera, ModelLook};
+
+fn display(temp: &TempDirectory, renderer: &mut FrameRenderer, bytes: Vec<u8>) -> Document {
+    let mut doc = screen_with(temp, renderer, bytes);
+    doc.fps = Rational::new(24, 1).unwrap();
+    doc.tracks[1].clips[0].effects[0].keyframes.clear();
+    doc
+}
+
+fn set_camera(doc: &mut Document, camera: ModelCamera) {
+    Operation::SetModelCamera {
+        clip: doc.tracks[1].clips[0].id,
+        camera: Some(camera),
+    }
+    .apply(doc)
+    .unwrap();
+    doc.validate().unwrap();
+}
+
+fn file_camera(temp: &TempDirectory, renderer: &mut FrameRenderer, bytes: Vec<u8>) -> Document {
+    let mut doc = display(temp, renderer, bytes);
+    let key = doc.model_assets[0].cameras.as_ref().unwrap()[0].clone();
+    set_camera(&mut doc, ModelCamera::File { key });
+    doc
+}
+
+fn isolated(renderer: &mut FrameRenderer, doc: &Document, frame: i64) -> Vec<f32> {
+    renderer
+        .render_isolated(doc, doc.tracks[1].clips[0].id, TimeCode(frame))
+        .unwrap()
+        .unwrap()
+        .image
+        .pixels
+}
+
+fn check_pick(renderer: &mut FrameRenderer, doc: &Document, at: i64, pixel: (u32, u32), hit: bool) {
+    let key = &doc.model_assets[0].parts.as_ref().unwrap()[0];
+    let picked = renderer
+        .pick_model_part(doc, TimeCode(at), doc.tracks[1].clips[0].id, pixel)
+        .unwrap();
+    assert_eq!(
+        picked.as_ref().map(|pick| pick.part.as_str()),
+        hit.then_some(key.as_str()),
+        "frame {at} pixel {pixel:?}"
+    );
+}
+
+#[test]
+fn file_camera_and_inverse_object_motion_agree_on_the_exact_rectangle_and_picks() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let temp = TempDirectory::new("camera-display");
+    let mut renderer = FrameRenderer::legacy_fixture(gpu);
+    // The authored 4:3 camera sees 4 units vertically at z = 4. Centred
+    // cover at width 240 gives 45 pixels per unit. The panel is 2x2.
+    for inverse in [false, true] {
+        let bytes = crate::model::fixture::camera_panel(inverse, 1., 8.);
+        let doc = file_camera(&temp, &mut renderer, bytes);
+        for (at, left) in [(15, 75_u32), (18, 27), (12, 123), (15, 75)] {
+            let image = isolated(&mut renderer, &doc, at);
+            for (i, pixel) in image.as_chunks::<4>().0.iter().enumerate() {
+                let x = u32::try_from(i % 240).unwrap();
+                let y = i / 240;
+                let covered = (left..left + 90).contains(&x) && (27..117).contains(&y);
+                let expected = if covered { 1. } else { 0. };
+                assert!(
+                    (pixel[3] - expected).abs() < 0.001 && (pixel[0] > 0.75) == covered,
+                    "inverse {inverse} at {at} ({x},{y}): {pixel:?}"
+                );
+            }
+            for (x, hit) in [
+                (left - 1, false),
+                (left, true),
+                (left + 89, true),
+                (left + 90, false),
+            ] {
+                check_pick(&mut renderer, &doc, at, (x, 72), hit);
+            }
+        }
+    }
+}
+
+#[test]
+fn file_camera_clip_planes_apply_to_the_screen_and_its_pick() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let temp = TempDirectory::new("camera-planes");
+    let mut renderer = FrameRenderer::legacy_fixture(gpu);
+    for (near, far, hit) in [(4.1, 8., false), (1., 3.9, false), (3.9, 4.1, true)] {
+        let bytes = crate::model::fixture::camera_panel(false, near, far);
+        let doc = file_camera(&temp, &mut renderer, bytes);
+        assert_eq!(center(&isolated(&mut renderer, &doc, 15))[3] > 0.99, hit);
+        check_pick(&mut renderer, &doc, 15, (120, 72), hit);
+    }
+}
+
+#[test]
+fn the_shutter_averages_linear_light_and_coverage_without_looking_across_a_cut() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let temp = TempDirectory::new("camera-exposure");
+    let mut renderer = FrameRenderer::legacy_fixture(gpu);
+    let mut scene = file_camera(&temp, &mut renderer, crate::model_camera_fixture());
+    let sharp = isolated(&mut renderer, &scene, 15);
+    let red = center(&sharp);
+    assert!(red[0] > 0.75 && red[3] > 0.99);
+    let clip = &mut scene.tracks[1].clips[0];
+    let id = clip.id;
+    clip.effects
+        .push(effect(45, "model_shutter", &[("shutter_degrees", 0)]));
+    assert_eq!(isolated(&mut renderer, &scene, 15), sharp);
+    scene.tracks[1].clips[0].effects.pop();
+    scene.tracks[1].clips[0]
+        .effects
+        .push(effect(45, "model_shutter", &[("shutter_degrees", 360)]));
+    for (start, end) in [(0, 24), (12, 24), (0, 13), (12, 13)] {
+        let mut doc = scene.clone();
+        Operation::TrimClip {
+            clip: id,
+            new_source: TimeCode(start)..TimeCode(end),
+        }
+        .apply(&mut doc)
+        .unwrap();
+        let image = isolated(&mut renderer, &doc, 15);
+        // The camera travels 16 px/frame. Eight exposure midpoints at
+        // source frame 12 shift the left edge by the odd pixels from −7 to 7.
+        for x in 0..240 {
+            let mut covered = 0_u8;
+            for mut left in [68, 70, 72, 74, 76, 78, 80, 82] {
+                if (start == 12 && left > 75) || (end == 13 && left < 75) {
+                    left = 75;
+                }
+                covered += u8::from((left..left + 90).contains(&x));
+            }
+            let weight = f32::from(covered) / 8.;
+            let pixel = image.as_chunks::<4>().0[72 * 240 + x];
+            for (actual, reference) in pixel.into_iter().zip(red) {
+                assert!(
+                    (actual - weight * reference).abs() < 0.002,
+                    "{start}..{end} at {x}: {pixel:?}, expected {weight} × {red:?}"
+                );
+            }
+        }
+        check_pick(&mut renderer, &doc, 15, (74, 72), false);
+        check_pick(&mut renderer, &doc, 15, (75, 72), true);
+    }
+}
+
+// The convex polygons below come from projecting the four corners of
+// [-1,1]² with f = 215.73 px, centre (132,66.24) and scale 0.45/sqrt(2).
+// The shadow projects the top edge down along the key at (-35°, 45°).
+// Check interiors and exteriors, leaving one pixel for edge sampling.
+fn inside(quad: [[f64; 2]; 4], x: u32, y: u32) -> Option<bool> {
+    let x = f64::from(x) + 0.5;
+    let y = f64::from(y) + 0.5;
+    let mut distance = f64::INFINITY;
+    for i in 0..4 {
+        let [u, v] = quad[i];
+        let [a, b] = quad[(i + 1) % 4];
+        distance = distance.min(((b - v) * (x - u) - (a - u) * (y - v)) / (a - u).hypot(b - v));
+    }
+    (distance.abs() > 1.).then_some(distance > 0.)
+}
+
+#[test]
+fn matched_display_and_hard_shadow_follow_the_contact_on_a_fixed_table() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let temp = TempDirectory::new("camera-table");
+    let mut renderer = FrameRenderer::legacy_fixture(gpu);
+    let mut doc = display(&temp, &mut renderer, crate::model_screen_fixture());
+    set_camera(
+        &mut doc,
+        ModelCamera::Matched(MatchedCamera {
+            lens_um: 35_955,
+            tilt_mdeg: 23_049,
+            yaw_mdeg: -3000,
+            roll_mdeg: 8049,
+            center_x_ppm: 550_000,
+            center_y_ppm: 460_000,
+        }),
+    );
+    doc.tracks[1].clips[0].effects.push(effect(
+        45,
+        "model_floor",
+        &[
+            ("opacity_basis_points", 7500),
+            ("softness_basis_points", 0),
+            ("tilt_tenths", 500),
+        ],
+    ));
+    for (y_basis_points, panel, back_edge) in [
+        (
+            7500,
+            [
+                [82.258, 112.206],
+                [158.396, 103.721],
+                [151.081, 27.519],
+                [62.845, 38.875],
+            ],
+            [[187.810, 71.845], [126.818, 79.030]],
+        ),
+        (
+            5000,
+            [
+                [92.428, 75.297],
+                [147.919, 68.662],
+                [141.632, 11.623],
+                [79.980, 19.795],
+            ],
+            [[172.259, 49.688], [125.271, 55.475]],
+        ),
+    ] {
+        let shadow = [panel[0], panel[1], back_edge[0], back_edge[1]];
+        doc.tracks[1].clips[0].effects[0].parameters = ModelLook {
+            scale_basis_points: 4500,
+            y_basis_points,
+            lens_mm: 200,
+            ..ModelLook::default()
+        }
+        .parameters();
+        let image = isolated(&mut renderer, &doc, 3);
+        let mut shadow_pixels = 0;
+        for (i, pixel) in image.as_chunks::<4>().0.iter().enumerate() {
+            let x = u32::try_from(i % 240).unwrap();
+            let y = u32::try_from(i / 240).unwrap();
+            let (Some(hit), Some(dark)) = (inside(panel, x, y), inside(shadow, x, y)) else {
+                continue;
+            };
+            let alpha = if hit {
+                1.
+            } else if dark {
+                shadow_pixels += 1;
+                0.75
+            } else {
+                0.
+            };
+            assert!(
+                (pixel[3] - alpha).abs() < 0.002 && (pixel[0] > 0.75) == hit,
+                "anchor {y_basis_points} at ({x},{y}): {pixel:?}, expected alpha {alpha}"
+            );
+        }
+        assert!(shadow_pixels > 100);
+        check_pick(&mut renderer, &doc, 3, (120, 92), y_basis_points == 7500);
+        check_pick(&mut renderer, &doc, 3, (120, 54), true);
+    }
+}
