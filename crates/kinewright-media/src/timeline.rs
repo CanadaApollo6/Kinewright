@@ -984,6 +984,7 @@ mod tests {
             color_context: kinewright_core::ColorContext::default(),
             lut_assets: Vec::new(),
             model_assets: Vec::new(),
+            blender_scenes: Vec::new(),
             tracks: vec![Track {
                 id: TrackId(7),
                 kind: TrackKind::Video,
