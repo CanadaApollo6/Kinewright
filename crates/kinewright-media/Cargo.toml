@@ -33,7 +33,9 @@ crossbeam-channel.workspace = true
 earshot = "=1.2.2"
 ffmpeg-next.workspace = true
 half = { workspace = true, features = ["bytemuck"] }
-image.workspace = true
+glam.workspace = true
+gltf.workspace = true
+image = { workspace = true, features = ["jpeg"] }
 bytemuck.workspace = true
 kinewright-core = { path = "../kinewright-core" }
 pollster.workspace = true

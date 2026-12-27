@@ -45,6 +45,8 @@ fs2 = "=0.4.3"
 gethostname = "=1.1.0"
 flate2 = "=1.1.9"
 getrandom = "=0.3.4"
+glam = "=0.30.9"
+gltf = { version = "=1.4.1", default-features = false, features = ["names", "utils"] }
 image = { version = "=0.25.9", default-features = false, features = ["png"] }
 libc = "=0.2.189"
 landlock = "=0.4.7"
