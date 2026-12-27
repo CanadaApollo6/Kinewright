@@ -905,6 +905,12 @@ enum ClaimFor<'a> {
 fn possible_project(path: &Path) -> io::Result<bool> {
     use std::io::Read as _;
 
+    if path
+        .extension()
+        .is_some_and(|ext| ext == crate::sidecar::SIDECAR_SUFFIX)
+    {
+        return Ok(false);
+    }
     if path.extension().is_some_and(|extension| {
         extension.eq_ignore_ascii_case("kinewright") || extension.eq_ignore_ascii_case("json")
     }) {

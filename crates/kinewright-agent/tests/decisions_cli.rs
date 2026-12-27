@@ -442,6 +442,10 @@ fn an_ambiguous_unreadable_claim_is_left_for_the_editor() {
         assert!(!fixture.log.exists());
         fs::remove_file(sibling).unwrap();
     }
+    let incidents = kinewright_project::sidecar_path_for_project(Some(&fixture.project)).unwrap();
+    let digest = kinewright_project::digest_bytes(PROJECT);
+    let bytes = kinewright_project::build_sidecar_bytes(&[], &digest, &digest).unwrap();
+    fs::write(&incidents, &bytes).unwrap();
     fs::write(fixture.project.with_extension("txt"), b"unrelated text").unwrap();
     let result = fixture.run(&[]);
     assert!(result.status.success(), "{result:?}");
@@ -449,5 +453,6 @@ fn an_ambiguous_unreadable_claim_is_left_for_the_editor() {
         serde_json::from_slice::<Value>(&result.stderr).unwrap()["previous_unreadable"],
         true
     );
+    assert_eq!(fs::read(incidents).unwrap(), bytes);
     fixture.released();
 }
