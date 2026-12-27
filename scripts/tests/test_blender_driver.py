@@ -1,8 +1,9 @@
 """Tests for Kinewright's Blender scene driver.
 
 Request checks run anywhere. The rest needs KINEWRIGHT_BLENDER_JAIL, a launcher that takes
-$script, $request and $scene, and prints "output <folder>" first. Logs and frames stay in
-KINEWRIGHT_BLENDER_WORK when it is set. Inside Blender this file writes the scenes it tests.
+$script, $request and $scene, and prints "output <folder>" first. EEVEE also needs
+KINEWRIGHT_BLENDER_GPU. Logs and frames stay in KINEWRIGHT_BLENDER_WORK when it is set.
+Inside Blender this file writes the scenes it tests.
 """
 import json
 import math
@@ -44,7 +45,7 @@ def build_scenes():
         scene.render.resolution_percentage = 50
         scene.render.fps, scene.render.fps_base = 24, 1.001
         scene.render.film_transparent = True
-        scene.frame_start, scene.frame_end = -2, 3
+        scene.frame_start, scene.frame_end = 0, 3
         return scene
 
     def add(scene, name, value, location=(0, 0, 0)):
@@ -80,6 +81,8 @@ def build_scenes():
         for frame in (-2, 3):
             thing.location.x = frame * 0.3
             thing.keyframe_insert('location', index=0, frame=frame)
+            thing.animation_data.action.layers[0].strips[0].channelbags[0].fcurves[0] \
+                .keyframe_points[-1].interpolation = 'LINEAR'
         for name, height in (('Wide', 6), ('Close', 3), ('close', 9)):
             add(scene, name, data.cameras.new(name), (0, 0, height))
         scene.camera = data.objects['Wide']
@@ -103,6 +106,8 @@ def build_scenes():
     render.border_max_x = render.border_max_y = 0.5
     render.pixel_aspect_x = 2
     render.filepath = '/out/scene-####'
+    render.image_settings.color_management = 'OVERRIDE'
+    render.image_settings.view_settings.view_transform = 'Standard'
     render.image_settings.media_type = 'VIDEO'
     scene.cycles.time_limit = 0.001
     scene.cycles.use_layer_samples = 'USE'
@@ -125,6 +130,7 @@ def build_scenes():
 
     scene, thing, material, glow = shot()
     scene.render.film_transparent = False
+    scene.view_settings.view_transform = 'Standard'
     world = scene.world = data.worlds.new('Sky')
     world.color = (0.2, 0.2, 0.2)
     save('opaque')
@@ -163,6 +169,12 @@ def build_scenes():
     cloth = thing.modifiers.new('Cloth', 'CLOTH').point_cache
     cloth.use_external = True
     save('caches')
+    thing.modifiers.clear()
+    cloth = thing.modifiers.new('Cloth', 'CLOTH').point_cache
+    cloth.use_disk_cache, cloth.frame_end = True, 3
+    save('baked')
+    bpy.ops.ptcache.bake_all(bake=True)
+    save('baked')
     for index in range(40):
         picture = data.images.new(f'{index}', 4, 4)
         picture.source, picture.filepath, picture.use_fake_user = 'FILE', f'//{index}.png', True
@@ -191,6 +203,7 @@ def build_scenes():
     style.modules.new().script = text
     save('freestyle')
     scene.render.use_freestyle = False
+    style.modules.remove(style.modules[0])
     material.node_tree.nodes.new('ShaderNodeScript').script = text
     save('osl')
 
@@ -199,8 +212,28 @@ def build_scenes():
     thing, material, glow = cube(scene)
     bpy.ops.rigidbody.object_add()
     add(scene, 'Wide', data.cameras.new('Wide'), (0, 0, 6)).rotation_euler.x = 0.2
-    scene.rigidbody_world.point_cache.frame_start = -2
+    scene.rigidbody_world.point_cache.frame_start = 0
+    scene.rigidbody_world.point_cache.frame_end = 20
     save('physics')
+
+    scene, thing, material, glow = shot()
+    modifier = thing.modifiers.new('Nodes', 'NODES')
+    group = modifier.node_group = data.node_groups.new('Grow', 'GeometryNodeTree')
+    for way in ('INPUT', 'OUTPUT'):
+        group.interface.new_socket('Geometry', in_out=way, socket_type='NodeSocketGeometry')
+    first = group.nodes.new('GeometryNodeSimulationInput')
+    last = group.nodes.new('GeometryNodeSimulationOutput')
+    first.pair_with_output(last)
+    begin, end = group.nodes.new('NodeGroupInput'), group.nodes.new('NodeGroupOutput')
+    move = group.nodes.new('GeometryNodeTransform')
+    move.inputs['Translation'].default_value = (0, 0.1, 0)
+    for source, target in ((begin.outputs[0], first.inputs[0]), (first.outputs[1], move.inputs[0]),
+                           (move.outputs[0], last.inputs[1]), (last.outputs[0], end.inputs[0])):
+        group.links.new(source, target)
+    save('simulation')
+    modifier.bake_target = 'DISK'
+    modifier.bake_directory = '//bakes'
+    save('simulation-disk')
 
     scene = new('Bare')
     scene.render.engine = 'BLENDER_WORKBENCH'
@@ -216,6 +249,7 @@ def build_scenes():
     scene, *_ = shot()
     scene.display_settings.display_device = 'Display P3'
     save('display')
+    Path('/out/broken.blend').write_bytes(b'not a scene')
     print('SCENES READY')
 
 
@@ -317,12 +351,14 @@ class SceneTests(unittest.TestCase):
             work = folder.name
         cls.work = Path(work).resolve()
         cls.work.mkdir(parents=True, exist_ok=True)
-        cls.rendered = {}
+        cls.rendered, cls.count = {}, 0
         code, cls.scenes, log = cls.launch('scenes', __file__)
         assert code == 0 and 'SCENES READY' in log, log
 
     @classmethod
     def launch(cls, name, script, scene=None, request=None, device='cpu'):
+        cls.count += 1
+        name = f'{cls.count:02}-{name}'
         env = {key: value for key, value in os.environ.items()
                if key not in ('script', 'scene', 'request')} | {'script': str(script)}
         if request is not None:
@@ -337,13 +373,13 @@ class SceneTests(unittest.TestCase):
         return run.returncode, Path(out[7:]), run.stdout
 
     def succeed(self, scene, request, device='cpu'):
-        code, out, log = self.launch(self.id().split('.')[-1] + '-' + scene, DRIVER, scene, request, device)
+        code, out, log = self.launch(scene, DRIVER, scene, request, device)
         self.assertEqual(code, 0, log)
         self.assertNotIn('CANARY', log)
         return json.loads((out / 'result.json').read_text()), out, log
 
     def refuse(self, scene, request, reason, device='cpu'):
-        code, out, log = self.launch(self.id().split('.')[-1] + '-' + scene, DRIVER, scene, request, device)
+        code, out, log = self.launch(scene, DRIVER, scene, request, device)
         self.assertEqual(code, 4, log)
         self.assertRegex(log, f'(?m)^kinewright: .*{reason}')
         self.assertEqual(list(out.iterdir()), [])
@@ -359,7 +395,7 @@ class SceneTests(unittest.TestCase):
     def test_inspect_reports_the_default_scene(self):
         self.assertEqual(self.inspect('basic'), {
             'scene': 'Shot', 'cameras': ['Close', 'Wide', 'close'], 'camera': 'Wide',
-            'start': -2, 'end': 3, 'fps_num': 24000, 'fps_den': 1001, 'width': 64, 'height': 36,
+            'start': 0, 'end': 3, 'fps_num': 24000, 'fps_den': 1001, 'width': 64, 'height': 36,
             'view': 'AgX', 'engine': 'cycles', 'samples': 7, 'scripts': False, 'blocked': False,
             'unpacked': []})
 
@@ -377,7 +413,10 @@ class SceneTests(unittest.TestCase):
                          ['beep.wav', 'prop-library.blend', 'wood.png'])
         self.assertEqual(len(names), 4)
         self.assertEqual(self.inspect('packed')['unpacked'], [])
-        self.assertEqual(self.inspect('caches')['unpacked'], ['Cube', 'mesh.obj'])
+        for scene, names in (('caches', ['Cube', 'mesh.obj']), ('baked', ['Cube']),
+                             ('simulation', []), ('simulation-disk', ['bakes'])):
+            with self.subTest(scene=scene):
+                self.assertEqual(self.inspect(scene)['unpacked'], names)
         self.assertEqual(len(self.inspect('crowded')['unpacked']), 32)
         self.refuse('unpacked', RENDER, 'wood.png')
         self.succeed('packed', RENDER | {'end': -1})
@@ -385,7 +424,7 @@ class SceneTests(unittest.TestCase):
     def test_scripts_are_reported_and_never_run(self):
         for scene, scripts, blocked in (('driver', True, True), ('simple', False, False),
                                         ('nested', True, True), ('text', False, False),
-                                        ('module', True, True), ('freestyle', True, False),
+                                        ('module', True, True), ('freestyle', True, True),
                                         ('osl', True, False)):
             with self.subTest(scene=scene):
                 found = self.inspect(scene)
@@ -410,17 +449,22 @@ class SceneTests(unittest.TestCase):
             path = out / f'frame-{index:06}.png'
             self.assertEqual(read_png(path)[:4], (64, 36, 16, 6))
             centres.append(centre(path))
-        # The cube starts at -0.6 and moves 0.3 a frame; the camera sees 4.32 units across 64 pixels.
-        self.assertLess(centres[0], centres[1])
-        self.assertLess(centres[1], centres[2])
-        self.assertAlmostEqual(centres[1], 31.5, delta=1)
+        # The cube moves 0.3 units a frame and is at the centre on scene frame 0.
+        self.assertAlmostEqual(centres[1], 31.5, delta=0.5)
+        self.assertAlmostEqual(centres[0] + centres[2], 63, delta=1)
+        self.assertGreater(centres[2] - centres[1], 2)
 
     def test_alpha_follows_the_scene(self):
         rows = read_png(self.basic()[1] / 'frame-000001.png')[5]
-        self.assertEqual((rows[0][0][3], rows[18][32][3]), (0, 65535))
+        red, green, blue, alpha = rows[18][32]
+        self.assertEqual((rows[0][0][3], alpha), (0, 65535))
+        self.assertGreater(green, 2 * max(red, blue), 'the packed picture is missing')
         out = self.succeed('opaque', RENDER | {'end': -1})[1]
         self.assertEqual({pixel[3] for row in read_png(out / 'frame-000000.png')[5] for pixel in row},
                          {65535})
+        # Standard keeps white. AgX would darken it.
+        self.assertEqual(self.inspect('opaque')['view'], 'Standard')
+        self.assertEqual(read_png(out / 'frame-000000.png')[5][18][24], (65535,) * 4)
 
     def test_scene_settings_cannot_change_the_output(self):
         result, out, _ = self.succeed('hostile', RENDER)
@@ -442,7 +486,7 @@ class SceneTests(unittest.TestCase):
         self.refuse('basic', RENDER | {'camera': 'CLOSE'}, 'camera')
 
     def test_a_resumed_render_matches_the_whole_one(self):
-        for scene in ('basic', 'physics'):
+        for scene in ('basic', 'physics', 'simulation'):
             with self.subTest(scene=scene):
                 whole = self.succeed(scene, RENDER | {'end': 6})[1]
                 part = self.succeed(scene, RENDER | {'start': 6, 'end': 6})[1]
@@ -455,6 +499,16 @@ class SceneTests(unittest.TestCase):
         self.refuse('basic', RENDER | {'engine': 'cycles_gpu'}, 'GPU')
         self.refuse('bare', RENDER, 'engine')
         self.refuse('display', RENDER, 'display')
+        self.refuse('broken', RENDER, 'format is not supported')
+
+    @unittest.skipUnless(os.environ.get('KINEWRIGHT_BLENDER_GPU'), 'KINEWRIGHT_BLENDER_GPU is not set')
+    def test_eevee_renders_moving_transparent_frames(self):
+        result, out, _ = self.succeed('hostile', RENDER | {'engine': 'eevee', 'end': 0}, 'gpu')
+        self.assertEqual(result, {'frames': 2, 'blocked': False})
+        frames = [out / f'frame-{index:06}.png' for index in range(2)]
+        self.assertGreater(centre(frames[1]) - centre(frames[0]), 2)
+        rows = read_png(frames[1])[5]
+        self.assertEqual((rows[0][0][3], rows[18][32][3]), (0, 65535))
 
 
 if __name__ == '__main__':
