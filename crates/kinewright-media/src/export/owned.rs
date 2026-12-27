@@ -312,8 +312,8 @@ fn peak_generated_layers(
                         peak
                     }
                 }
-                // The compositor draws a shape itself, so it holds no picture.
                 ClipContent::Shape(_)
+                | ClipContent::Particles(_)
                 | ClipContent::Adjustment
                 | ClipContent::Media
                 | ClipContent::SampleAudio(_)

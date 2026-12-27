@@ -2,9 +2,9 @@ use std::ops::Range;
 
 use kinewright_core::{
     AssetId, BlendMode, COMPOSITE_DEPTH_MAX, Clip, ClipContent, ClipId, CompositeId, Document,
-    Effect, FrameRounding, MediaError, Parents, Rational, ShapeKind, SolidColor, SourceMoment,
-    TimeCode, Timeline, Title, Track, TrackId, TrackKind, TransitionAxis, TransitionShading,
-    clip_time_map, map_frames_with_rounding, transition_descriptor,
+    Effect, FrameRounding, MediaError, Parents, ParticlePreset, Rational, ShapeKind, SolidColor,
+    SourceMoment, TimeCode, Timeline, Title, Track, TrackId, TrackKind, TransitionAxis,
+    TransitionShading, clip_time_map, map_frames_with_rounding, transition_descriptor,
 };
 
 use crate::carrier::Carrier;
@@ -65,6 +65,20 @@ pub struct TimelineShapeLayer {
     pub track: TrackId,
     pub clip: ClipId,
     pub kind: ShapeKind,
+    pub effects: Vec<Effect>,
+    pub transition: TransitionRenderParams,
+    pub blend_mode: BlendMode,
+}
+
+/// A particle field sampled on the clock of its containing timeline.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimelineParticleLayer {
+    pub track: TrackId,
+    pub clip: ClipId,
+    pub preset: ParticlePreset,
+    /// Frame in the original emission sequence, including any trimmed head.
+    pub at: TimeCode,
+    pub fps: Rational,
     pub effects: Vec<Effect>,
     pub transition: TransitionRenderParams,
     pub blend_mode: BlendMode,
@@ -151,6 +165,7 @@ pub enum TimelineVisualLayer {
     /// MO5: any of the others, shaped by another track.
     Matted(TimelineMattedLayer),
     Shape(TimelineShapeLayer),
+    Particles(TimelineParticleLayer),
 }
 
 impl TimelineVisualLayer {
@@ -165,6 +180,7 @@ impl TimelineVisualLayer {
             Self::Composite(layer) => layer.clip,
             Self::Matted(layer) => layer.layer.clip(),
             Self::Shape(layer) => layer.clip,
+            Self::Particles(layer) => layer.clip,
         }
     }
 
@@ -179,6 +195,7 @@ impl TimelineVisualLayer {
             Self::Composite(layer) => &layer.effects,
             Self::Matted(layer) => layer.layer.effects(),
             Self::Shape(layer) => &layer.effects,
+            Self::Particles(layer) => &layer.effects,
         }
     }
 }
@@ -399,6 +416,22 @@ fn clip_layer(
             transition,
             blend_mode,
         }),
+        ClipContent::Particles(preset) => {
+            let at = project_at
+                .checked_sub(clip.timeline_start)
+                .and_then(|local| clip.source_range.start.checked_add(local))
+                .ok_or_else(|| MediaError::Backend("particle frame overflowed".into()))?;
+            TimelineVisualLayer::Particles(TimelineParticleLayer {
+                track,
+                clip: clip.id,
+                preset: *preset,
+                at,
+                fps: timeline.fps,
+                effects,
+                transition,
+                blend_mode,
+            })
+        }
         ClipContent::Adjustment => TimelineVisualLayer::Adjustment(TimelineAdjustmentLayer {
             track,
             clip: clip.id,
