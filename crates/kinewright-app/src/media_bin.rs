@@ -238,6 +238,36 @@ impl KinewrightApp {
         }
     }
 
+    fn particle_menu(&mut self, ui: &mut egui::Ui) {
+        let menu = ui.menu_button("Add particles", |ui| {
+            for preset in kinewright_core::ParticlePreset::ALL {
+                let item = ui.button(preset.label());
+                crate::mixer_ui::record_strip_rect(preset.label(), item.rect);
+                if item.clicked() {
+                    let session = self.focused();
+                    let at = session.position;
+                    let plan =
+                        crate::shapes_ui::add_layer(session.view(), at, |track, duration| {
+                            Operation::AddParticleClip {
+                                track,
+                                timeline_start: at,
+                                duration,
+                                preset,
+                                effects: Vec::new(),
+                            }
+                        });
+                    if self.send_paste(plan.map_err(Into::into), None) {
+                        self.focused_mut().shapes.stop();
+                        self.close_viewer_tool();
+                        self.status = format!("Adding {}…", preset.label().to_lowercase());
+                    }
+                    ui.close();
+                }
+            }
+        });
+        crate::mixer_ui::record_strip_rect("Add particles", menu.response.rect);
+    }
+
     // The media-bin immediate-mode pass keeps filtering, selection, and actions together.
     #[allow(clippy::too_many_lines)]
     pub(crate) fn media_bin(&mut self, ui: &mut egui::Ui) {
@@ -282,6 +312,7 @@ impl KinewrightApp {
         ui.add_space(space::ONE);
         ui.separator();
         ui.add_space(space::ONE);
+        self.particle_menu(ui);
         self.color_settings(ui, None);
         self.source_monitor_controls(ui);
         self.shot_list(ui);

@@ -42,7 +42,13 @@ pub(crate) fn bench(kind: ShapeKind, look: &[(&str, i64)], place: &[(&str, i64)]
 }
 
 fn layout(bench: &Bench) -> Layout {
-    let (clip, kind, at) = bench.app.shape_on_picture().expect("it is on the picture");
+    let (clip, at) = bench
+        .app
+        .generated_on_picture()
+        .expect("it is on the picture");
+    let ClipContent::Shape(kind) = clip.content else {
+        panic!("expected a shape")
+    };
     Layout::of(bench.app.focused().view(), &clip, kind, at, image()).unwrap()
 }
 
@@ -152,7 +158,10 @@ fn reframed(kind: ShapeKind, width: i64, place: &[(&str, i64)]) -> Bench {
 #[test]
 fn a_reframed_side_resizes_from_the_visible_edge() {
     let mut bench = reframed(ShapeKind::Rectangle, 4_000, &[]);
-    let (clip, kind, at) = bench.app.shape_on_picture().unwrap();
+    let (clip, at) = bench.app.generated_on_picture().unwrap();
+    let ClipContent::Shape(kind) = clip.content else {
+        panic!("expected a shape")
+    };
     let frame = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
     let full = Layout::of(bench.app.focused().view(), &clip, kind, at, frame).unwrap();
     let middle = egui::pos2(1_301.33, 540.0);
@@ -466,16 +475,16 @@ fn a_keyed_side_takes_a_key_and_leaves_other_frames_alone() {
 #[test]
 fn a_shape_off_the_playhead_has_no_handles() {
     let mut bench = bench(ShapeKind::Rectangle, &BOX, &[]);
-    assert!(bench.app.shape_on_picture().is_some());
+    assert!(bench.app.generated_on_picture().is_some());
     for at in [19, 80] {
         bench.app.focused_mut().position = TimeCode(at);
-        assert!(bench.app.shape_on_picture().is_none(), "{at}");
+        assert!(bench.app.generated_on_picture().is_none(), "{at}");
     }
     // The plate is not a shape.
     let session = bench.app.focused_mut();
     session.position = TimeCode(30);
     session.selected_clip = Some(crate::shapes_ui::tests::PLATE);
-    assert!(bench.app.shape_on_picture().is_none());
+    assert!(bench.app.generated_on_picture().is_none());
 }
 
 /// Press on a side of a box and pull it half way.

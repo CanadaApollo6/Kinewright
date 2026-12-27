@@ -2479,6 +2479,7 @@ pub(crate) fn clip_label(document: &Document, clip: &kinewright_core::Clip) -> S
             .unwrap_or("Composite shot")
             .to_owned(),
         kinewright_core::ClipContent::Shape(shape) => shape.label().to_owned(),
+        kinewright_core::ClipContent::Particles(preset) => preset.label().to_owned(),
         #[allow(unreachable_patterns, reason = "future clip kinds read as plain clips")]
         _ => "Clip".to_owned(),
     }

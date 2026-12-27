@@ -1023,11 +1023,11 @@ impl KinewrightApp {
         }
         let drawing = self.drawing_a_shape();
         let overlay = (self.matte_overlay_context()).filter(|_| !drawing);
-        let shape = (!drawing && overlay.is_none())
-            .then(|| self.shape_on_picture())
+        let handles = (!drawing && overlay.is_none())
+            .then(|| self.generated_on_picture())
             .flatten();
-        // MO2 R26: the transform overlay yields to an open matte section.
-        let transform_target = (!drawing && overlay.is_none() && shape.is_none())
+        // The transform overlay yields to matte and generated layer handles.
+        let transform_target = (!drawing && overlay.is_none() && handles.is_none())
             .then(|| self.transform_drag_target())
             .flatten();
         let matte_texture = overlay
@@ -1059,7 +1059,7 @@ impl KinewrightApp {
             } else {
                 color::TEXT_MUTED
             },
-            if drawing || shape.is_some() {
+            if drawing || handles.is_some() {
                 egui::Sense::click_and_drag()
             } else {
                 viewer_sense(overlay.is_some() || transform_target.is_some())
@@ -1082,8 +1082,8 @@ impl KinewrightApp {
         if let Some(image_rect) = frame.image_rect {
             crate::mixer_ui::record_strip_rect("program_picture", image_rect);
             self.shapes_have_a_picture();
-            if let Some(shape) = &shape {
-                self.handle_shape_drag(ui, &frame.response, image_rect, shape);
+            if let Some(layer) = &handles {
+                self.handle_layer_drag(ui, &frame.response, image_rect, layer);
             }
             self.draw_shape_on_picture(ui, &frame.response, image_rect);
         }

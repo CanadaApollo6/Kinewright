@@ -1,10 +1,9 @@
-//! The handles of a shape on the Program picture: its size, its corner radius,
-//! a line's two ends, and its place.
+//! Shape handles and particle emitters on the Program picture.
 
 use eframe::egui;
 use kinewright_core::{
-    Clip, CompositeId, Document, Effect, EffectId, SHAPE_CORNER_RADIUS, SHAPE_HEIGHT, SHAPE_WIDTH,
-    ShapeKind, ShapeLook, TimeCode, shape_effect,
+    Clip, ClipContent, CompositeId, Document, Effect, EffectId, ParticleLook, SHAPE_CORNER_RADIUS,
+    SHAPE_HEIGHT, SHAPE_WIDTH, ShapeKind, ShapeLook, TimeCode, particle_effect, shape_effect,
 };
 
 use crate::{
@@ -38,7 +37,7 @@ pub(crate) enum Grip {
     Body,
 }
 
-/// Where a shape's own space lands on the picture. Its unit is a point on
+/// Where a layer's own space lands on the picture. Its unit is a point on
 /// screen of a frame that nothing moved, and its zero is the frame's middle.
 #[derive(Debug, Clone, Copy)]
 struct Placement {
@@ -74,7 +73,7 @@ impl Placement {
         self.across * step.x + self.down * step.y
     }
 
-    /// The step in the shape's space that shows as `step` on screen.
+    /// The step in the layer's space that shows as `step` on screen.
     fn undone(&self, step: egui::Vec2) -> egui::Vec2 {
         let area = self.across.x * self.down.y - self.across.y * self.down.x;
         if area.abs() < 1e-6 {
@@ -229,20 +228,39 @@ fn longest(image: egui::Rect) -> f32 {
     most as f32 * image.width().min(image.height()) / WHOLE
 }
 
-/// One handle being dragged, and the shape as it was when the button went down.
-pub(crate) struct ShapeDrag {
+enum Handle {
+    Shape {
+        layout: Layout,
+        grip: Grip,
+    },
+    Emitter {
+        placement: Placement,
+        carrying: Carrying,
+    },
+}
+
+impl Handle {
+    fn own(&self, pointer: egui::Pos2) -> Option<egui::Pos2> {
+        match self {
+            Self::Shape { layout, .. } => layout.carrying.own(pointer),
+            Self::Emitter { carrying, .. } => carrying.own(pointer),
+        }
+    }
+}
+
+/// Keep the clip, frame and geometry from the press for the entire drag.
+pub(crate) struct HandleDrag {
     pub(crate) timeline: CompositeId,
     pub(crate) clip: Clip,
     at: TimeCode,
-    grip: Grip,
     origin: egui::Pos2,
-    layout: Layout,
+    handle: Handle,
 }
 
 /// A value a drag gives one of the clip's effects.
 type Write = (EffectId, &'static str, i64);
 
-impl ShapeDrag {
+impl HandleDrag {
     fn placing(&self) -> Option<&Effect> {
         placing(&self.clip, self.at)
     }
@@ -262,53 +280,76 @@ impl ShapeDrag {
         keyed.all(|other| other == first).then_some(place)
     }
 
-    fn moved(&self, place: &Effect, by: egui::Vec2) -> [Write; 2] {
-        let size = self.layout.placement.image.size();
-        let delta = by / size.max(egui::Vec2::splat(1.0)) * WHOLE;
+    fn moved(&self, place: &Effect, by: egui::Vec2, image: egui::Rect) -> [Write; 2] {
+        let delta = by / image.size().max(egui::Vec2::splat(1.0)) * WHOLE;
         [(X, delta.x), (Y, delta.y)].map(|(name, change)| {
-            let from = place.integer_parameter_at(name, self.at).unwrap_or(0);
+            let from = place
+                .integer_parameter_at(name, self.at)
+                .unwrap_or_else(|| {
+                    kinewright_core::effect_descriptor(&place.name)
+                        .and_then(|effect| effect.parameter(name))
+                        .map_or(0, |parameter| parameter.neutral)
+                });
             let to = from.saturating_add(whole(change));
-            (place.id, name, to.clamp(-10_000, 10_000))
+            (place.id, name, to)
         })
     }
 
     /// What the clip stores with the pointer here. `even` keeps the shape's
     /// proportions, or a line on an eighth of a circle.
     fn writes(&self, pointer: egui::Pos2, even: bool) -> Vec<Write> {
+        let step = pointer - self.origin;
+        let (layout, grip) = match &self.handle {
+            Handle::Emitter { placement, .. } => {
+                let Some(emitter) = particle_effect(&self.clip) else {
+                    return Vec::new();
+                };
+                return self
+                    .moved(emitter, placement.undone(step), placement.image)
+                    .to_vec();
+            }
+            Handle::Shape { layout, grip } => (layout, *grip),
+        };
         let Some(look) = shape_effect(&self.clip) else {
             return Vec::new();
         };
-        let step = pointer - self.origin;
-        match self.grip {
+        match grip {
             Grip::Body => (self.placing())
-                .map(|place| self.moved(place, step).to_vec())
+                .map(|place| self.moved(place, step, layout.placement.image).to_vec())
                 .unwrap_or_default(),
             Grip::Radius => {
-                let inside = self.layout.placement.undone(step);
-                let by = match self.layout.kind {
+                let inside = layout.placement.undone(step);
+                let by = match layout.kind {
                     ShapeKind::Rectangle => f32::midpoint(inside.x, inside.y),
                     _ => inside.y,
                 };
-                let largest = largest_radius(self.layout.kind, self.layout.half);
-                let radius = (self.layout.radius + by).clamp(0.0, largest);
-                let radius = length(radius, self.layout.placement.image);
+                let largest = largest_radius(layout.kind, layout.half);
+                let radius = (layout.radius + by).clamp(0.0, largest);
+                let radius = length(radius, layout.placement.image);
                 vec![(look.id, SHAPE_CORNER_RADIUS, radius)]
             }
-            Grip::Side(side) => self.resized(look, side, step, even),
-            Grip::End(end) => self.stretched(look, end, step, even),
+            Grip::Side(side) => self.resized(layout, look, side, step, even),
+            Grip::End(end) => self.stretched(layout, look, end, step, even),
         }
     }
 
-    fn resized(&self, look: &Effect, [x, y]: [f32; 2], step: egui::Vec2, even: bool) -> Vec<Write> {
+    fn resized(
+        &self,
+        layout: &Layout,
+        look: &Effect,
+        [x, y]: [f32; 2],
+        step: egui::Vec2,
+        even: bool,
+    ) -> Vec<Write> {
         let names: Vec<_> = [(x, SHAPE_WIDTH), (y, SHAPE_HEIGHT)]
             .into_iter()
             .filter_map(|(way, name)| (way != 0.0).then_some(name))
             .collect();
         let held = self.held(&names, &[X, Y]);
-        let placement = &self.layout.placement;
+        let placement = &layout.placement;
         // From the middle, both sides move.
         let share = if held.is_some() { 1.0 } else { 2.0 };
-        let old = self.layout.half * 2.0;
+        let old = layout.half * 2.0;
         let pulled = placement.undone(step) * egui::vec2(x, y) * share;
         let longest = longest(placement.image);
         let mut new = (old + pulled).clamp(egui::Vec2::ZERO, egui::Vec2::splat(longest));
@@ -322,14 +363,21 @@ impl ShapeDrag {
             .collect();
         if let Some(place) = held {
             let shift = (new - old) * egui::vec2(x, y) / 2.0;
-            writes.extend(self.moved(place, placement.turned(shift)));
+            writes.extend(self.moved(place, placement.turned(shift), placement.image));
         }
         writes
     }
 
-    fn stretched(&self, look: &Effect, end: f32, step: egui::Vec2, even: bool) -> Vec<Write> {
-        let placement = &self.layout.placement;
-        let half = self.layout.half.x;
+    fn stretched(
+        &self,
+        layout: &Layout,
+        look: &Effect,
+        end: f32,
+        step: egui::Vec2,
+        even: bool,
+    ) -> Vec<Write> {
+        let placement = &layout.placement;
+        let half = layout.half.x;
         let Some(place) = self.held(&[SHAPE_WIDTH], &[X, Y, TURN]) else {
             let width = 2.0 * (half + placement.undone(step).x * end).max(0.0);
             return vec![(look.id, SHAPE_WIDTH, length(width, placement.image))];
@@ -337,7 +385,7 @@ impl ShapeDrag {
         let fixed = placement.place(egui::vec2(-end * half, 0.0));
         let target = placement.place(egui::vec2(end * half, 0.0)) + step;
         let mut reach = if even {
-            let carrying = &self.layout.carrying;
+            let carrying = &layout.carrying;
             let start = carrying.seen(fixed);
             let direction = snapped(carrying.seen(target) - start);
             let Some(point) = carrying.own(start + direction) else {
@@ -372,7 +420,7 @@ impl ShapeDrag {
             (look.id, SHAPE_WIDTH, length(width, placement.image)),
             (place.id, TURN, turned),
         ];
-        writes.extend(self.moved(place, fixed + reach / 2.0 - landed));
+        writes.extend(self.moved(place, fixed + reach / 2.0 - landed, placement.image));
         writes
     }
 }
@@ -390,31 +438,46 @@ fn grip_cursor(grip: Grip, can_move: bool) -> Option<egui::CursorIcon> {
 }
 
 impl KinewrightApp {
-    /// The selected shape, when it is on the picture.
-    pub(crate) fn shape_on_picture(&self) -> Option<(Clip, ShapeKind, TimeCode)> {
+    pub(crate) fn generated_on_picture(&self) -> Option<(Clip, TimeCode)> {
         let (clip, at) = self.clip_on_picture()?;
-        let kinewright_core::ClipContent::Shape(kind) = clip.content else {
-            return None;
-        };
-        Some((clip.clone(), kind, at))
+        matches!(
+            clip.content,
+            ClipContent::Shape(_) | ClipContent::Particles(_)
+        )
+        .then(|| (clip.clone(), at))
     }
 
-    /// Show the selected shape's handles and follow a drag on them. A drag is
-    /// one step to undo.
-    pub(crate) fn handle_shape_drag(
+    pub(crate) fn handle_layer_drag(
         &mut self,
         ui: &egui::Ui,
         response: &egui::Response,
         image: egui::Rect,
-        (clip, kind, at): &(Clip, ShapeKind, TimeCode),
+        (clip, at): &(Clip, TimeCode),
     ) {
-        let Some(layout) = Layout::of(self.focused().view(), clip, *kind, *at, image) else {
-            self.focused_mut().shapes.drag = None;
-            return;
-        };
+        match clip.content {
+            ClipContent::Shape(kind) => {
+                let Some(layout) = Layout::of(self.focused().view(), clip, kind, *at, image) else {
+                    self.focused_mut().shapes.drag = None;
+                    return;
+                };
+                self.shape_handles(ui, response, clip, *at, layout);
+            }
+            ClipContent::Particles(_) => self.emitter_handle(ui, response, image, clip, *at),
+            _ => return,
+        }
+        self.follow_handle(ui, response, clip);
+    }
+
+    fn shape_handles(
+        &mut self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        clip: &Clip,
+        at: TimeCode,
+        layout: Layout,
+    ) {
         layout.paint(&ui.painter_at(response.rect));
-        let timeline = self.focused().open_timeline();
-        let can_move = placing(clip, *at).is_some();
+        let can_move = placing(clip, at).is_some();
         if let Some(pointer) = response.hover_pos()
             && let Some(icon) =
                 (layout.grip_at(pointer)).and_then(|grip| grip_cursor(grip, can_move))
@@ -423,18 +486,87 @@ impl KinewrightApp {
         }
         if let Some(origin) = pressed_at(ui, response)
             && let Some(grip) = layout.grip_at(origin)
-            && let Some(origin) = layout.carrying.own(origin)
         {
-            self.hold_the_picture();
-            self.focused_mut().shapes.drag = Some(ShapeDrag {
-                timeline,
-                clip: clip.clone(),
-                at: *at,
-                grip,
+            self.grab_handle(clip, at, origin, Handle::Shape { layout, grip });
+        }
+    }
+
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "emitter coordinates fit in an f32"
+    )]
+    fn emitter_handle(
+        &mut self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        image: egui::Rect,
+        clip: &Clip,
+        at: TimeCode,
+    ) {
+        let session = self.focused();
+        let document = session.view();
+        let carrying = Carrying::of(document, clip, session.position, image);
+        let placement = Placement::of(clip, at, image, document.resolution);
+        let look = ParticleLook::at(clip, at);
+        let offset = egui::vec2(look.x_basis_points as f32, look.y_basis_points as f32) / WHOLE
+            - egui::Vec2::splat(0.5);
+        let centre = offset * image.size();
+        let seen = |point| carrying.seen(placement.place(point));
+        let spot = seen(centre);
+        let painter = ui.painter_at(response.rect);
+        if look.line_basis_points > 0 {
+            let half = egui::vec2(
+                image.width() * look.line_basis_points as f32 / (2.0 * WHOLE),
+                0.0,
+            );
+            ui.painter_at(image.intersect(response.rect)).line_segment(
+                [seen(centre - half), seen(centre + half)],
+                egui::Stroke::new(1.0, color::ACCENT),
+            );
+        }
+        painter.circle(
+            spot,
+            6.0,
+            color::LETTERBOX,
+            egui::Stroke::new(1.5, color::ACCENT),
+        );
+        painter.circle_filled(spot, 2.0, color::ACCENT);
+        crate::mixer_ui::record_strip_rect(
+            "particle_emitter",
+            egui::Rect::from_center_size(spot, egui::Vec2::splat(2.0 * REACH)),
+        );
+        let near = |pointer: egui::Pos2| pointer.distance(spot) <= REACH;
+        if response.hover_pos().is_some_and(near) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
+        }
+        if let Some(origin) = pressed_at(ui, response).filter(|point| near(*point)) {
+            self.grab_handle(
+                clip,
+                at,
                 origin,
-                layout,
+                Handle::Emitter {
+                    placement,
+                    carrying,
+                },
+            );
+        }
+    }
+
+    fn grab_handle(&mut self, clip: &Clip, at: TimeCode, pointer: egui::Pos2, handle: Handle) {
+        if let Some(origin) = handle.own(pointer) {
+            self.hold_the_picture();
+            self.focused_mut().shapes.drag = Some(HandleDrag {
+                timeline: self.focused().open_timeline(),
+                clip: clip.clone(),
+                at,
+                origin,
+                handle,
             });
         }
+    }
+
+    fn follow_handle(&mut self, ui: &egui::Ui, response: &egui::Response, clip: &Clip) {
+        let timeline = self.focused().open_timeline();
         let mut pending = InspectorEdits::default();
         if response.drag_started() {
             pending.begin_gesture();
@@ -444,7 +576,7 @@ impl KinewrightApp {
             && let Some(drag) = &self.focused().shapes.drag
             && let Some((pointer, even)) = drag_sample(ui, response)
             && (drag.timeline, drag.clip.id) == (timeline, clip.id)
-            && let Some(pointer) = drag.layout.carrying.own(pointer)
+            && let Some(pointer) = drag.handle.own(pointer)
         {
             drag.follow(clip, drag.writes(pointer, even), &mut pending);
         }
@@ -455,7 +587,7 @@ impl KinewrightApp {
     }
 }
 
-impl ShapeDrag {
+impl HandleDrag {
     /// Give `clip`, as the project has it now, these values.
     fn follow(&self, clip: &Clip, writes: Vec<Write>, pending: &mut InspectorEdits) {
         let mut unchanged = true;
@@ -477,7 +609,7 @@ impl ShapeDrag {
                 Some(operation)
             })
             .collect();
-        pending.extend_live_value(operations, format!("shape:{}", clip.id.0), unchanged);
+        pending.extend_live_value(operations, format!("handle:{}", clip.id.0), unchanged);
     }
 }
 

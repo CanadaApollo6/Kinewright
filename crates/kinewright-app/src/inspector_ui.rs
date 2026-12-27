@@ -33,6 +33,8 @@ use crate::{
 };
 
 mod color_keys;
+mod generated_section;
+use generated_section::{particle_section, shape_section};
 mod hdr;
 pub(crate) use hdr::HdrLut;
 pub(crate) mod key_card;
@@ -41,7 +43,6 @@ mod motion_graph;
 mod sample_editor;
 #[cfg(test)]
 mod sample_editor_tests;
-mod shape_section;
 pub(crate) use motion_graph::graph_has_focus;
 pub(crate) use sample_editor::SampleEditor;
 
@@ -1246,7 +1247,10 @@ impl KinewrightApp {
                 }
                 ClipContent::Title(title) => self.title_inspector(ui, &clip, title),
                 ClipContent::Freeze(freeze) => self.freeze_clip_inspector(ui, &clip, freeze),
-                ClipContent::Adjustment | ClipContent::Solid(_) | ClipContent::Shape(_) => {
+                ClipContent::Adjustment
+                | ClipContent::Solid(_)
+                | ClipContent::Shape(_)
+                | ClipContent::Particles(_) => {
                     self.generated_clip_inspector(ui, &clip);
                 }
                 ClipContent::Composite(shot) => self.shot_clip_inspector(ui, &clip, *shot),
@@ -1641,6 +1645,7 @@ impl KinewrightApp {
             ClipContent::Solid(_) if crate::parent_ui::is_controller(clip) => "Controller",
             ClipContent::Solid(_) => "Solid",
             ClipContent::Shape(shape) => shape.label(),
+            ClipContent::Particles(preset) => preset.label(),
             _ => "Adjustment",
         };
         ui.label(egui::RichText::new(kind).font(theme::semibold(type_size::BODY)));
@@ -1657,8 +1662,14 @@ impl KinewrightApp {
                 .and_then(|attachment| attachment.desired_solid_color(clip.id));
             solid_color_row(ui, clip.id, color, desired, &mut pending);
         }
-        if let ClipContent::Shape(shape) = clip.content {
-            shape_section::shape_section(ui, clip, shape, playhead_local, duration, &mut pending);
+        match clip.content {
+            ClipContent::Shape(shape) => {
+                shape_section(ui, clip, shape, playhead_local, duration, &mut pending);
+            }
+            ClipContent::Particles(_) => {
+                particle_section(ui, clip, playhead_local, duration, &mut pending);
+            }
+            _ => {}
         }
         let availability = &self.focused().lut_availability;
         let qc_clipping = self.color_qc.node_clipping();
@@ -2048,7 +2059,7 @@ fn effects_section(
         }
         // MO1 R22: motion effects live on MOTION cards, whose sliders
         // auto-key; the generic static slider would write shadowed statics.
-        if is_motion_effect(&effect.name) || effect.name == kinewright_core::SHAPE_EFFECT {
+        if is_motion_effect(&effect.name) || generated_section::owns(&effect.name) {
             continue;
         }
 
@@ -4797,6 +4808,18 @@ pub(crate) fn keyframe_row(
     min_frame: i64,
     focused: bool,
 ) -> KeyframeRowAction {
+    keyframe_row_with_easing(ui, key, curve, index, min_frame, focused, true)
+}
+
+fn keyframe_row_with_easing(
+    ui: &mut egui::Ui,
+    key: &str,
+    curve: &AutomationCurve,
+    index: usize,
+    min_frame: i64,
+    focused: bool,
+    can_ease: bool,
+) -> KeyframeRowAction {
     let mut action = KeyframeRowAction::default();
     let Some(stored) = curve.keyframes.get(index) else {
         return action;
@@ -4825,7 +4848,9 @@ pub(crate) fn keyframe_row(
                 },
             ));
             crate::mixer_ui::record_strip_rect("keyframe_row_value", level.rect);
-            if let Some(easing) = interpolation_choice(ui, Some(interpolation)) {
+            if !can_ease {
+                ui.label(interpolation_label(interpolation));
+            } else if let Some(easing) = interpolation_choice(ui, Some(interpolation)) {
                 interpolation = easing;
                 changed = true;
             }
@@ -5333,7 +5358,15 @@ fn motion_curve_list(
                     .get(index)
                     .is_some_and(|key| key.at == frame)
             });
-            let action = keyframe_row(ui, &row_key, curve, index, -MAX_KEY_FRAME_OFFSET, focused);
+            let action = keyframe_row_with_easing(
+                ui,
+                &row_key,
+                curve,
+                index,
+                -MAX_KEY_FRAME_OFFSET,
+                focused,
+                !is_hold_only_parameter(&effect.name, name),
+            );
             if action.gesture_started {
                 pending.begin_gesture();
             }
@@ -6203,10 +6236,8 @@ pub(crate) fn is_effect_insertable(name: &str) -> bool {
     kinewright_core::effect_descriptor(name).is_some()
         && !is_audio_effect(name)
         && !is_legacy_display_effect(name)
-        && !matches!(
-            name,
-            "cube_lut" | "look_lut" | kinewright_core::SHAPE_EFFECT
-        )
+        && !generated_section::owns(name)
+        && !matches!(name, "cube_lut" | "look_lut")
 }
 
 /// Keep internal, high-precision reframe storage out of the generic inspector
