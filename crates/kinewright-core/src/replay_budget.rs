@@ -223,6 +223,14 @@ pub(crate) fn operation_owned_bytes(operation: &crate::Operation) -> Result<u64,
             ..
         } => remap_vector_bytes(gain)?,
         Operation::EditSampleAudio {
+            clip,
+            edit:
+                crate::AudioEdit::ReplaceTake {
+                    asset,
+                    decoded_frames,
+                },
+        } => inline_command_bytes((*clip, *asset, *decoded_frames)),
+        Operation::EditSampleAudio {
             edit: crate::AudioEdit::SpectralRepair { .. },
             ..
         } => 0,

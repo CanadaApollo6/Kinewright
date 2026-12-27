@@ -1208,6 +1208,175 @@ fn w08_focus_and_status_close_preserve_originating_context() {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn retry_local_voice_take_shows_the_saved_cut_and_allows_save() {
+    use kinewright_core::{ClipId, MAIN_TIMELINE};
+    use kinewright_media::voice_take::wav;
+    use kinewright_project::io_observer;
+
+    let temp = temp();
+    let mut audio = doc();
+    audio.tracks[0].kind = TrackKind::Audio;
+    let core = Core::for_test(audio).unwrap();
+    let mut app = AppSession::activate(
+        &temp.path("take.kinewright"),
+        BundleWriteAdmission::new_document(),
+        &core,
+        None,
+    )
+    .unwrap()
+    .0;
+    app.apply(Action::Save).unwrap();
+    let path = temp.path("recording.wav");
+    std::fs::write(&path, wav(&vec![0.25; 19_200]).unwrap()).unwrap();
+    app.apply(Action::ImportMedia(path)).unwrap();
+    let source = app.imported_media.take().unwrap();
+    let fingerprint = app.view.take().unwrap().document.media_pool[0]
+        .source_fingerprint
+        .clone();
+    let frames = 101..4902;
+    assert!(matches!(
+        core.request(Command::Do(Operation::AddSampleAudio {
+            track: TrackId(1),
+            asset: source,
+            at: 3203,
+            source: frames.clone(),
+            decoded_frames: 9600,
+        }))
+        .unwrap(),
+        Event::DocumentChanged { .. }
+    ));
+    app.apply(Action::Save).unwrap();
+    let previous = app.last_save.take().unwrap();
+    let action = Action::ApplyVoiceTake {
+        target: VoiceTakeTarget {
+            revision: core.change_id().unwrap().revision,
+            timeline: MAIN_TIMELINE,
+            clip: ClipId(1),
+            source,
+            frames,
+            fingerprint,
+        },
+        wav: Arc::new(wav(&vec![-0.125; 9602]).unwrap()),
+    };
+    assert!(matches!(
+        io_observer::fail_once("root_parent_sync", || app.apply(action)),
+        Err(BundleError::DurabilityUnknown)
+    ));
+    app.apply(Action::Retry).unwrap();
+    let saved = app.owner.association().unwrap();
+    assert_ne!(saved.saved_position(), Some(previous.position));
+    assert_eq!(
+        saved.saved_position(),
+        Some(core.change_id().unwrap().position)
+    );
+    assert!(!app.is_dirty());
+    let retry_message = app.message.clone();
+    let recovered_view = app.view.take();
+    app.apply(Action::Save).unwrap();
+    assert!(app.last_save.is_some(), "{retry_message} {}", app.message);
+    assert!(retry_message.starts_with("Saved "), "{retry_message}");
+    let view = recovered_view.expect("Retry must show the saved take");
+    assert_ne!(view.document.clip(ClipId(1)).unwrap().asset, source);
+    assert_eq!(
+        view.document,
+        core.export_history().unwrap().history().document
+    );
+    assert!(app.imported_media.is_none());
+    assert!(app.close());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn retry_local_import_shows_the_saved_media_without_an_agent_warning() {
+    let (temp, mut app) = named();
+    let path = temp.path("recording.wav");
+    std::fs::write(
+        &path,
+        kinewright_media::voice_take::wav(&vec![0.25; 19_200]).unwrap(),
+    )
+    .unwrap();
+    app.view.take();
+    assert!(matches!(
+        kinewright_project::io_observer::fail_once("root_parent_sync", || app
+            .apply(Action::ImportMedia(path))),
+        Err(BundleError::DurabilityUnknown)
+    ));
+    kinewright_project::io_observer::fail_once("directory_sync_native", || {
+        app.apply(Action::Retry)
+    })
+    .unwrap();
+    assert!(!app.is_dirty());
+    assert!(app.message.starts_with("Saved "), "{}", app.message);
+    assert_eq!(app.view.take().unwrap().document.media_pool.len(), 1);
+    app.apply(Action::SaveAs(temp.path("copy.kinewright")))
+        .unwrap();
+    assert_eq!(app.project_path(), Some(temp.path("copy.kinewright")));
+    assert!(app.close());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn retry_agent_edit_still_requires_confirmation_before_save() {
+    use kinewright_project::receipts::{CommandEnvelope, CommandId};
+
+    let temp = temp();
+    let core = Core::for_test(doc()).unwrap();
+    let mut bundle = ProjectBundle::activate(
+        &temp.path("agent.kinewright"),
+        BundleWriteAdmission::new_document(),
+        core.history_pool(),
+    )
+    .unwrap();
+    let inputs = bundle.empty_inputs().unwrap().reference.clone();
+    bundle.save(&core, &inputs).unwrap();
+    let issuer = bundle.issue_issuer(&core, &inputs, 1).unwrap();
+    let envelope = CommandEnvelope {
+        version: 1,
+        action: "edit".into(),
+        id: CommandId {
+            issuer,
+            sequence: 1,
+        },
+        project_id: bundle.project_id().clone(),
+        target_branch: bundle.manual_branch_id().clone(),
+        owner_epoch: bundle.store().owner_epoch(),
+        expected_head: bundle.manual_head().cloned(),
+        expected_revision: core.change_id().unwrap().revision,
+        command: Some(kinewright_core::JournalCommand::Do(
+            Operation::SetTrackSyncLock {
+                track: TrackId(1),
+                locked: false,
+            },
+        )),
+        switch: None,
+        context: None,
+        lease: None,
+        comment_text: None,
+        comment_strokes: None,
+        evidence: vec![],
+    };
+    assert!(
+        kinewright_project::io_observer::fail_once("root_parent_sync", || bundle.command(
+            &envelope,
+            &core,
+            &inputs,
+            &[]
+        ))
+        .is_err()
+    );
+    let mut app = AppSession::from_bundle(bundle, &core, inputs).unwrap().0;
+    app.apply(Action::Retry).unwrap();
+    assert!(app.message.contains("agent command"), "{}", app.message);
+    app.apply(Action::Save).unwrap();
+    assert!(rendered(&app).contains("omits that effect"));
+    assert!(app.last_save.is_none());
+    app.apply(Action::ConfirmSuccessorSave).unwrap();
+    assert!(app.last_save.is_some());
+    assert!(app.close());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn w10_reconciliation_preserves_live_and_sealed_edits() {
     rescue_cases::w10_pending_command_exclusion_and_original_id_lookup();
 }

@@ -719,6 +719,7 @@ impl Heap for Operation {
                 AudioEdit::Shape { gain, .. } => gain.measured(layout),
                 AudioEdit::SpectralRepair { repair } => repair.measured(layout),
                 AudioEdit::Convert { .. }
+                | AudioEdit::ReplaceTake { .. }
                 | AudioEdit::Split { .. }
                 | AudioEdit::Join { .. }
                 | AudioEdit::Slip { .. }

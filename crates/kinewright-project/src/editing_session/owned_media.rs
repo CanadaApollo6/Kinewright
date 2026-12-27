@@ -1,13 +1,46 @@
 use super::{BundleError, Ja1EditingSession};
 use crate::{
-    bundle::BundleSaveReport,
+    bundle::{BundleSaveReport, ProjectBundle, PublicationState},
     bundle_records::ObjectRef,
     operation_protocol::Lease as ManualLease,
-    owned_inputs::{OwnedInputEntry, OwnedInputManifest, PreparedOwnedMedia},
+    owned_inputs::{
+        OwnedInputEntry, OwnedInputLease, OwnedInputManifest, OwnedInputRef, PreparedOwnedMedia,
+    },
     store::{ProjectStore, SealedObject},
 };
-use kinewright_core::{AssetId, Command, Event, Operation};
+use kinewright_core::{
+    AssetId, Command, Document, Event, JournalCommand, MediaAsset, Operation, TimelineRevision,
+};
 use std::path::Path;
+
+// A fresh local issuer cannot have an earlier result. If the final history
+// lookup fails, only the receipt installed with this exact manual checkpoint
+// can confirm the edit. An unsettled root must still go through reconciliation.
+fn installed_media_edit(
+    bundle: &ProjectBundle,
+    envelope: &crate::receipts::CommandEnvelope,
+    inputs: &ObjectRef,
+) -> Result<bool, BundleError> {
+    if bundle.unsettled
+        || bundle.pending_command.is_some()
+        || bundle.publication_state() != PublicationState::Committed
+    {
+        return Ok(false);
+    }
+    let Some(receipt) = bundle
+        .receipts
+        .detailed
+        .iter()
+        .find(|r| r.id == envelope.id)
+    else {
+        return Ok(false);
+    };
+    let checkpoint = bundle.checkpoint(bundle.manual_branch_id())?;
+    Ok(receipt.generation == bundle.generation
+        && receipt.head_id == checkpoint.head_id
+        && checkpoint.input_manifest_ref == *inputs
+        && receipt.digest == envelope.digest()?)
+}
 
 impl Ja1EditingSession {
     #[must_use]
@@ -15,10 +48,7 @@ impl Ja1EditingSession {
         &self.inputs
     }
 
-    pub fn prepare_media_interpretation(
-        &mut self,
-        asset: &kinewright_core::MediaAsset,
-    ) -> Result<PreparedOwnedMedia, BundleError> {
+    pub(super) fn require_media_admission(&self) -> Result<(), BundleError> {
         if self.destination.is_some() {
             self.require_local_writer()?;
         } else if self.host_retention_lost {
@@ -31,6 +61,14 @@ impl Ja1EditingSession {
         {
             return Err(BundleError::Unsettled);
         }
+        Ok(())
+    }
+
+    pub fn prepare_media_interpretation(
+        &mut self,
+        asset: &kinewright_core::MediaAsset,
+    ) -> Result<PreparedOwnedMedia, BundleError> {
+        self.require_media_admission()?;
         let document = self.current_document()?;
         let current = document
             .media_pool
@@ -60,92 +98,110 @@ impl Ja1EditingSession {
     }
 
     /// The local writer stages colour admission before publishing the matching Core command.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "Saved command publication and unsaved checkpoint installation retain their own atomic boundaries"
-    )]
     pub fn apply_owned_media_interpretation(
         &mut self,
         asset: &kinewright_core::MediaAsset,
     ) -> Result<(), BundleError> {
         self.require_local_writer()?;
         let prepared = self.prepare_media_interpretation(asset)?;
-        let retained_entry = prepared
-            .manifest
+        let operation = Operation::SetAssetColorDescription {
+            asset: asset.id,
+            color_description: asset.color_description.clone(),
+        };
+        if self.destination.is_some() {
+            let revision = self
+                .attachment
+                .capture()
+                .map_err(crate::bundle::operation_error)?
+                .change()
+                .revision;
+            self.publish_saved_media(&prepared, JournalCommand::Do(operation), Some(revision))
+        } else {
+            self.apply_unsaved_media(&prepared, operation)
+        }
+    }
+
+    pub(super) fn lease_media(
+        &self,
+        inputs: &ObjectRef,
+        manifest: &OwnedInputManifest,
+        asset: &MediaAsset,
+    ) -> Result<OwnedInputLease, BundleError> {
+        let entry = manifest
             .entries
             .iter()
             .find(|entry| entry.matches_media_asset(asset))
-            .ok_or(BundleError::HistoryBarrierInvariant)?
-            .clone();
+            .ok_or(BundleError::HistoryBarrierInvariant)?;
         let store = self.store()?;
-        let retained = store.lease_input_for_owner(
-            &crate::owned_inputs::OwnedInputRef {
-                manifest_ref: prepared.inputs_ref.clone(),
-                entry: retained_entry,
+        store.lease_input_for_owner(
+            &OwnedInputRef {
+                manifest_ref: inputs.clone(),
+                entry: entry.clone(),
             },
             &store.input_owner(),
             Some(&asset.path),
-        )?;
-        if self.destination.is_none() {
-            self.apply_local_input_operation(
-                Operation::SetAssetColorDescription {
-                    asset: asset.id,
-                    color_description: asset.color_description.clone(),
+        )
+    }
+
+    pub(super) fn publish_saved_media(
+        &mut self,
+        prepared: &PreparedOwnedMedia,
+        command: JournalCommand,
+        expected_revision: Option<TimelineRevision>,
+    ) -> Result<(), BundleError> {
+        let retained =
+            self.lease_media(&prepared.inputs_ref, &prepared.manifest, &prepared.asset)?;
+        let core = self.core.clone();
+        let inputs = self.inputs.clone();
+        let bundle = self.active_bundle_mut()?;
+        let expected_revision = match expected_revision {
+            Some(revision) => revision,
+            None => {
+                core.change_id()
+                    .map_err(crate::bundle::operation_error)?
+                    .revision
+            }
+        };
+        let mut pending = false;
+        let result = bundle.publish_with_fresh_issuer(&core, &inputs, 1, |bundle, issuer| {
+            let envelope = crate::receipts::CommandEnvelope {
+                switch: None,
+                context: None,
+                version: 1,
+                action: "edit".into(),
+                id: crate::receipts::CommandId {
+                    issuer,
+                    sequence: 1,
                 },
-                &prepared.inputs_ref,
-            )?;
+                project_id: bundle.project_id().clone(),
+                target_branch: bundle.manual_branch_id().clone(),
+                owner_epoch: bundle.store().owner_epoch(),
+                lease: None,
+                expected_head: bundle.manual_head().cloned(),
+                expected_revision,
+                command: Some(command),
+                comment_text: None,
+                comment_strokes: None,
+                evidence: vec![],
+            };
+            let result = bundle.command(&envelope, &core, &prepared.inputs_ref, &[]);
+            pending = bundle.pending_command.is_some();
+            match result {
+                Ok(crate::receipts::ReceiptLookup::Committed(_)) => Ok(()),
+                Ok(_) => Err(BundleError::HistoryChanged),
+                Err(_) if installed_media_edit(bundle, &envelope, &prepared.inputs_ref)? => bundle
+                    .store()
+                    .with_namespace(|owner| owner.verify_read_authority()),
+                Err(error) => Err(error),
+            }
+        });
+        if pending {
+            self.pending_media = Some(Box::new(retained));
+        } else if result.is_ok() {
             self.inputs.clone_from(&prepared.inputs_ref);
             self.input_leases.push(retained);
-            return Ok(());
         }
-        let core = self.core.clone();
-        let revision = self
-            .attachment
-            .capture()
-            .map_err(crate::bundle::operation_error)?
-            .change()
-            .revision;
-        let bundle = self
-            .destination
-            .as_mut()
-            .ok_or_else(|| BundleError::Identity("choose a first-save destination".into()))?
-            .bundle_mut()?;
-        let issuer = bundle.issue_issuer(&core, &self.inputs, 1)?;
-        let envelope = crate::receipts::CommandEnvelope {
-            switch: None,
-            context: None,
-            version: 1,
-            action: "edit".into(),
-            id: crate::receipts::CommandId {
-                issuer,
-                sequence: 1,
-            },
-            project_id: bundle.project_id().clone(),
-            target_branch: bundle.manual_branch_id().clone(),
-            owner_epoch: bundle.store().owner_epoch(),
-            lease: None,
-            expected_head: bundle.manual_head().cloned(),
-            expected_revision: revision,
-            command: Some(kinewright_core::JournalCommand::Do(
-                Operation::SetAssetColorDescription {
-                    asset: asset.id,
-                    color_description: asset.color_description.clone(),
-                },
-            )),
-            comment_text: None,
-            comment_strokes: None,
-            evidence: vec![],
-        };
-        crate::bundle_commit::BundleCommit::command(
-            bundle,
-            &envelope,
-            &core,
-            &prepared.inputs_ref,
-            &[],
-        )?;
-        self.inputs.clone_from(&prepared.inputs_ref);
-        self.input_leases.push(retained);
-        Ok(())
+        result.map(|_| ())
     }
 
     pub fn prepare_owned_media(
@@ -161,18 +217,7 @@ impl Ja1EditingSession {
         asset_id: AssetId,
         color: Option<kinewright_core::ColorDescription>,
     ) -> Result<PreparedOwnedMedia, BundleError> {
-        if self.destination.is_some() {
-            self.require_local_writer()?;
-        } else if self.host_retention_lost {
-            return Err(BundleError::HistoryChanged);
-        }
-        if self.prepared.is_some()
-            || self.pending_import_source.is_some()
-            || self.recovery_save_pending
-            || !self.retained_destinations.is_empty()
-        {
-            return Err(BundleError::Unsettled);
-        }
+        self.require_media_admission()?;
         if self
             .current_document()?
             .media_pool
@@ -190,7 +235,9 @@ impl Ja1EditingSession {
                 .ok_or(BundleError::HistoryBarrierInvariant)?
                 .store_mut()
         };
-        prepare(store, &previous, path, asset_id, color)
+        prepare(store, &previous, |store| {
+            admit_source(store, path, asset_id, color)
+        })
     }
 
     pub fn issue_manual_lease_for_inputs(
@@ -233,10 +280,6 @@ impl Ja1EditingSession {
     ) -> Result<(kinewright_core::MediaAsset, Option<BundleSaveReport>), BundleError> {
         self.import_owned_media_with_color(path, None)
     }
-    #[allow(
-        clippy::too_many_lines,
-        reason = "Admission and rollback stay ordered with the document publication"
-    )]
     pub fn import_owned_media_with_color(
         &mut self,
         path: &Path,
@@ -245,15 +288,7 @@ impl Ja1EditingSession {
         if self.destination.is_some() {
             self.require_local_writer()?;
         }
-        let next = self
-            .current_document()?
-            .media_pool
-            .iter()
-            .map(|asset| asset.id.0)
-            .max()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or(BundleError::Capacity("asset ID overflow"))?;
+        let next = next_asset_id(self.current_document()?.as_ref())?;
         // A foreground source replacement consumes a retained attempt. Refuse
         // that fixed admission before accepting any document operation.
         if self.host_attached && self.destination.is_none() {
@@ -262,81 +297,32 @@ impl Ja1EditingSession {
                 .ok_or(BundleError::HistoryBarrierInvariant)?
                 .check_borrowed_source_room()?;
         }
-        let prepared = self.prepare_owned_media_with_color(path, AssetId(next), color)?;
-        let entry = prepared
-            .manifest
-            .entries
-            .iter()
-            .find(|entry| entry.matches_media_asset(&prepared.asset))
-            .ok_or(BundleError::HistoryBarrierInvariant)?
-            .clone();
-        let store = self.store()?;
-        let retained = store.lease_input_for_owner(
-            &crate::owned_inputs::OwnedInputRef {
-                manifest_ref: prepared.inputs_ref.clone(),
-                entry,
-            },
-            &store.input_owner(),
-            Some(path),
-        )?;
+        let prepared = self.prepare_owned_media_with_color(path, next, color)?;
         let operation = Operation::AddAsset {
             asset: prepared.asset.clone(),
         };
-        let report = if let Some(destination) = &mut self.destination {
-            let core = self.core.clone();
-            let bundle = destination.bundle_mut()?;
-            let issuer = bundle.issue_issuer(&core, &self.inputs, 1)?;
-            let envelope = crate::receipts::CommandEnvelope {
-                switch: None,
-                context: None,
-                version: 1,
-                action: "edit".into(),
-                id: crate::receipts::CommandId {
-                    issuer,
-                    sequence: 1,
-                },
-                project_id: bundle.project_id().clone(),
-                target_branch: bundle.manual_branch_id().clone(),
-                owner_epoch: bundle.store().owner_epoch(),
-                lease: None,
-                expected_head: bundle.manual_head().cloned(),
-                expected_revision: core
-                    .change_id()
-                    .map_err(crate::bundle::operation_error)?
-                    .revision,
-                command: Some(kinewright_core::JournalCommand::Do(operation)),
-                comment_text: None,
-                comment_strokes: None,
-                evidence: vec![],
-            };
-            crate::bundle_commit::BundleCommit::command(
-                bundle,
-                &envelope,
-                &core,
-                &prepared.inputs_ref,
-                &[],
-            )?;
-            Some(bundle.current_save_report()?)
+        let report = if self.destination.is_some() {
+            self.publish_saved_media(&prepared, JournalCommand::Do(operation), None)?;
+            Some(self.record_media_save()?)
         } else {
-            self.apply_local_input_operation(operation, &prepared.inputs_ref)?;
+            self.apply_unsaved_media(&prepared, operation)?;
+            if self.host_attached {
+                self.pending_import_source = Some(self.prepare_unsaved_transfer()?);
+            }
             None
         };
-        // Pin the new immutable bytes and publish the local input identity before
-        // any fallible host transfer. A failed transfer leaves the accepted edit
-        // and its media available for the explicit refresh retry.
-        self.inputs = prepared.inputs_ref.clone();
-        self.input_leases.push(retained);
-        if let Some(report) = &report
-            && let Some(association) = &mut self.association
-        {
+        Ok((prepared.asset, report))
+    }
+
+    pub(super) fn record_media_save(&mut self) -> Result<BundleSaveReport, BundleError> {
+        let report = self.active_bundle()?.current_save_report()?;
+        if let Some(association) = &mut self.association {
             association.saved = Some(report.history_sha256.clone());
             association.saved_position = Some(report.position);
         }
-        if self.host_attached && self.destination.is_none() {
-            self.pending_import_source = Some(self.prepare_unsaved_transfer()?);
-        }
-        Ok((prepared.asset, report))
+        Ok(report)
     }
+
     pub(super) fn current_document(
         &self,
     ) -> Result<std::sync::Arc<kinewright_core::Document>, BundleError> {
@@ -349,11 +335,13 @@ impl Ja1EditingSession {
             _ => Err(BundleError::HistoryChanged),
         }
     }
-    fn apply_local_input_operation(
+    fn apply_unsaved_media(
         &mut self,
+        prepared: &PreparedOwnedMedia,
         operation: Operation,
-        inputs: &ObjectRef,
     ) -> Result<(), BundleError> {
+        let inputs = &prepared.inputs_ref;
+        let retained = self.lease_media(inputs, &prepared.manifest, &prepared.asset)?;
         let certificate = crate::operation_inputs::ManualInputs::read(self.store()?, inputs)?;
         certificate.check(std::slice::from_ref(&operation))?;
         let frozen = self
@@ -391,7 +379,12 @@ impl Ja1EditingSession {
             );
         }
         match result? {
-            Event::DocumentChanged { .. } => Ok(()),
+            Event::DocumentChanged { .. } => {
+                // Keep the accepted edit available even if the host transfer needs a retry.
+                self.inputs.clone_from(inputs);
+                self.input_leases.push(retained);
+                Ok(())
+            }
             _ => Err(BundleError::HistoryChanged),
         }
     }
@@ -460,12 +453,24 @@ impl Ja1EditingSession {
     }
 }
 
-fn prepare(
+pub(super) fn next_asset_id(document: &Document) -> Result<AssetId, BundleError> {
+    document
+        .media_pool
+        .iter()
+        .map(|asset| asset.id.0)
+        .max()
+        .unwrap_or(0)
+        .checked_add(1)
+        .map(AssetId)
+        .ok_or(BundleError::Capacity("asset ID overflow"))
+}
+
+type AdmittedMedia = (MediaAsset, OwnedInputEntry, Vec<SealedObject>);
+
+pub(super) fn prepare(
     store: &mut ProjectStore,
     previous: &ObjectRef,
-    path: &Path,
-    id: AssetId,
-    color: Option<kinewright_core::ColorDescription>,
+    admit: impl FnOnce(&mut ProjectStore) -> Result<AdmittedMedia, BundleError>,
 ) -> Result<PreparedOwnedMedia, BundleError> {
     let prior = store.read_input_manifest(previous)?;
     let charge = store.reserve(
@@ -481,7 +486,7 @@ fn prepare(
     if (manifest.project_id.clone(), manifest.session_id.clone()) != store.input_owner() {
         return Err(BundleError::Identity("import manifest owner".into()));
     }
-    let (asset, entry, mut pins) = admit_source(store, path, id, color)?;
+    let (asset, entry, mut pins) = admit(store)?;
     if !manifest.entries.contains(&entry) {
         manifest.entries.push(entry);
     }
@@ -505,14 +510,7 @@ pub(super) fn admit_source(
     path: &Path,
     id: AssetId,
     color: Option<kinewright_core::ColorDescription>,
-) -> Result<
-    (
-        kinewright_core::MediaAsset,
-        OwnedInputEntry,
-        Vec<SealedObject>,
-    ),
-    BundleError,
-> {
+) -> Result<AdmittedMedia, BundleError> {
     let mut file = open_import_source(path)?;
     let metadata = file.metadata()?;
     let identity = crate::namespace::FileIdentity::of_file(&file)?;

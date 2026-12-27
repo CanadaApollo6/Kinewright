@@ -11,7 +11,7 @@ use kinewright_project::{
     bundle_recovery::RecoverySelection,
     bundle_rescue::{RescueConsent, RescueEligibility, RescueProbe, RescueSelection},
     bundle_switch::ProjectSelectionResult,
-    editing_session::Ja1EditingSession,
+    editing_session::{Ja1EditingSession, VoiceTakeTarget},
     editorial::{EditorialAudit, RulebookDecision, RulebookProposal},
     storage_budget::StorageLimits,
     studio_records::SnapshotKey,
@@ -98,6 +98,10 @@ pub(crate) enum Action {
     StudioEditCopy(kinewright_project::studio_records::SnapshotKey),
     ImportMedia(PathBuf),
     ChangeMediaInterpretation(Box<kinewright_core::Operation>),
+    ApplyVoiceTake {
+        target: VoiceTakeTarget,
+        wav: Arc<Vec<u8>>,
+    },
     Save,
     ConfirmSuccessorSave,
     SaveAs(PathBuf),
@@ -130,6 +134,7 @@ impl Action {
             | Self::StudioEditCopy(_)
             | Self::ImportMedia(_)
             | Self::ChangeMediaInterpretation(_)
+            | Self::ApplyVoiceTake { .. }
             | Self::Save
             | Self::ConfirmSuccessorSave
             | Self::SaveAs(_)
@@ -178,6 +183,7 @@ impl Action {
                 | Self::StudioNotificationSelect(_)
                 | Self::ImportMedia(_)
                 | Self::ChangeMediaInterpretation(_)
+                | Self::ApplyVoiceTake { .. }
                 | Self::PreviewRecovery(_)
                 | Self::PreviewRescue
                 | Self::PreviewRetirement(_)
@@ -503,6 +509,12 @@ impl Ja1Attachment {
             self.message = crate::manual_edits::PENDING_WORDS.into();
             return Err(BundleError::Unsettled);
         }
+        if let Action::ApplyVoiceTake { target, .. } = &action
+            && let Err(error) = self.check_voice_take(target)
+        {
+            self.message = error.to_string();
+            return Err(error);
+        }
         self.end_manual_gestures();
         if let Action::StudioReview(review) = action {
             let result = self.studio_review(*review);
@@ -724,6 +736,37 @@ impl Ja1Attachment {
         self.refresh();
         result
     }
+    fn check_voice_take(&self, target: &VoiceTakeTarget) -> Result<(), BundleError> {
+        let core = self.owner.core();
+        let association = self
+            .owner
+            .association()
+            .filter(|site| site.saved_digest().is_some())
+            .ok_or(BundleError::Unsettled)?;
+        if self.read_only() || core.attachment_state() != Ok(AttachmentState::Live) {
+            return Err(BundleError::Unsettled);
+        }
+        if core.change_id().map_err(BundleError::Operation)?.revision != target.revision {
+            return Err(BundleError::HistoryChanged);
+        }
+        if let Some(host) = &self.host {
+            let gate = host.manual.as_ref().ok_or(BundleError::Unsettled)?;
+            if host.pending_foreground()
+                || host.status.association.as_deref() != Some(association.path())
+                || host.status.project_id.is_none()
+                || host.status.saved_digest.is_none()
+                || !host.status.retention_proven
+                || host.status.unresolved
+                || host.status.prepared_selection
+                || gate.actor != core.actor_identity()
+                || !gate.permit.is_current().map_err(BundleError::Operation)?
+            {
+                return Err(BundleError::Unsettled);
+            }
+        }
+        Ok(())
+    }
+
     fn require_retention(&self) -> Result<(), BundleError> {
         if self.retention_lost {
             return Err(BundleError::Identity(RETENTION_LOST_TEXT.into()));
@@ -1332,7 +1375,15 @@ impl Ja1Attachment {
             .expect("attached host")
             .request(action, &mut self.owner);
         let known_refusal = result.as_ref().is_ok_and(|reply| reply.error.is_some());
-        let result = result.and_then(|reply| {
+        let result = result.and_then(|mut reply| {
+            #[cfg(all(test, target_os = "linux"))]
+            if let Some(hook) = self.before_host_reply.take() {
+                hook(&mut reply);
+            }
+            self.host
+                .as_ref()
+                .expect("attached host")
+                .confirm_voice_take(&mut reply)?;
             self.accept_host_reply(reply)?;
             self.start_host_manual()
         });
@@ -1408,10 +1459,6 @@ impl Ja1Attachment {
         &mut self,
         mut reply: kinewright_agent::writer_host::HostReply,
     ) -> Result<(), BundleError> {
-        #[cfg(all(test, target_os = "linux"))]
-        if let Some(hook) = self.before_host_reply.take() {
-            hook(&mut reply);
-        }
         self.host_reply_failed = reply.error.is_some();
         if !reply.status.retention_proven
             || reply
@@ -1423,12 +1470,14 @@ impl Ja1Attachment {
             return Err(BundleError::Identity(RETENTION_LOST_TEXT.into()));
         }
         let host = self.host.as_mut().expect("attached host");
+        let voice_batch = host.voice_take_batch(&reply, &self.owner)?;
         if reply.unsaved_inputs_refreshed && reply.error.is_none() {
             self.imported_media = host.accept_unsaved_inputs()?;
         }
         if let Some(asset) = reply.owned_media.take() {
             let media_edit = reply.owned_media_edit.take();
-            let is_import = media_edit.is_none();
+            let is_voice = voice_batch.is_some();
+            let is_import = !is_voice && media_edit.is_none();
             if reply.error.is_some() || host.unknown_operation {
                 return Err(BundleError::HistoryChanged);
             }
@@ -1455,16 +1504,22 @@ impl Ja1Attachment {
             host.edits.dismiss_notice();
             // This authority-installation step already runs on the action worker. Its fresh
             // permit has no pending prefix: confirm the local installation before announcing it.
+            let command = if let Some(batch) = voice_batch {
+                host.complete_voice_take();
+                batch
+            } else {
+                Command::Do(
+                    media_edit.unwrap_or_else(|| kinewright_core::Operation::AddAsset {
+                        asset: asset.clone(),
+                    }),
+                )
+            };
             let event = host
                 .manual
                 .as_ref()
                 .ok_or(BundleError::HistoryChanged)?
                 .permit
-                .request(Command::Do(media_edit.unwrap_or_else(|| {
-                    kinewright_core::Operation::AddAsset {
-                        asset: asset.clone(),
-                    }
-                })))
+                .request(command)
                 .map_err(BundleError::from)?;
             match event {
                 Event::DocumentChanged { .. } => {}
@@ -1476,7 +1531,9 @@ impl Ja1Attachment {
             if is_import {
                 self.imported_media = Some(asset.id);
             }
-            self.message = if is_import {
+            self.message = if is_voice {
+                "Voice take applied. Saving is pending.".into()
+            } else if is_import {
                 format!("Imported {}. Saving is pending.", asset.name)
             } else {
                 "Colour interpretation changed. Saving is pending.".into()
@@ -1757,6 +1814,11 @@ impl Ja1Attachment {
             | Action::StudioEditCopy(_) => {
                 return Err(BundleError::HistoryChanged);
             }
+            Action::ApplyVoiceTake { target, wav } => {
+                self.owner.apply_voice_take(&target, &wav)?;
+                self.view = Some(PreparedView::prepare(self.owner.core())?);
+                self.message = "Voice take applied.".into();
+            }
             Action::ChangeMediaInterpretation(operation) => {
                 let kinewright_core::Operation::SetAssetColorDescription { asset: id, .. } =
                     operation.as_ref()
@@ -1894,7 +1956,8 @@ impl Ja1Attachment {
             }
             Action::Retry => {
                 let destination = self.owner.association().map(|a| a.path().to_path_buf());
-                let pending = self.owner.pending_agent_command();
+                let local_media = self.owner.pending_local_media_edit();
+                let pending_agent = !local_media && self.owner.pending_agent_command();
                 let reconciliation = if self.owner.has_prepared_selection() {
                     self.apply_inner(Action::OpenRecovery)?;
                     Ok(())
@@ -1905,7 +1968,18 @@ impl Ja1Attachment {
                 };
                 // A failed ordinary/first-save Retry must still reach the phase-aware probe.
                 self.offer = self.owner.probe_active()?;
-                if pending && !self.owner.has_unresolved_publication() {
+                if local_media
+                    && self.offer.is_none()
+                    && !self.owner.has_unresolved_publication()
+                    && self.owner.active_publication_state()? == PublicationState::Committed
+                    && !self.owner.dirty()?
+                    && let Some(path) = destination
+                {
+                    self.view = Some(PreparedView::prepare(self.owner.core())?);
+                    self.message = format!("Saved {}.", path.display());
+                    return Ok(());
+                }
+                if pending_agent && !self.owner.has_unresolved_publication() {
                     if self.owner.active_publication_state()? == PublicationState::Committed {
                         self.message.push_str(" A contains the agent command's effect as of its proven save; your current edits are unchanged. A later Save is a separate successor and will disclose that omission.");
                         if let Some(path) = destination {
@@ -2525,3 +2599,6 @@ impl Ja1Attachment {
 #[cfg(all(test, target_os = "linux"))]
 #[path = "manual_value_tests.rs"]
 mod manual_value_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod voice_action_tests;

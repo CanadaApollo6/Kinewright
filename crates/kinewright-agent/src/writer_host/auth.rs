@@ -371,6 +371,15 @@ impl super::HostCommandOwner {
                 )
                 .into());
             }
+            if request.operation.is_none()
+                && matches!(request.command, super::HostCommand::PrepareVoiceTake { .. })
+            {
+                return Err(HostRefusal::new(
+                    "manual_client",
+                    "Voice takes require a foreground operation.",
+                )
+                .into());
+            }
             if let Some(retained) = self.detached_handoff_client()
                 && (request.operation.is_some()
                     || !super::manual::connector_command(&request.command))

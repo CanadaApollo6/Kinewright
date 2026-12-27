@@ -1,5 +1,5 @@
 //! A sample is a whole stereo frame. Both clocks run at 48 kHz.
-use crate::{Clip, ClipContent, ClipId, OpError, Rational, TimeCode, Timeline, TrackId};
+use crate::{AssetId, Clip, ClipContent, ClipId, OpError, Rational, TimeCode, Timeline, TrackId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
@@ -106,6 +106,11 @@ pub struct SampleGain {
 pub enum AudioEdit {
     /// Keep the audible part of an existing real-time audio track clip.
     Convert {
+        decoded_frames: u64,
+    },
+    /// Use an entire audio-only recording measured to match the current cut.
+    ReplaceTake {
+        asset: AssetId,
         decoded_frames: u64,
     },
     /// Absolute timeline sample at which the right piece starts.

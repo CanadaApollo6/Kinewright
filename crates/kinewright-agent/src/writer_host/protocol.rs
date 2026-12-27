@@ -1,6 +1,8 @@
 //! Bounded foreground commands and the C9 accepted manual-history stream.
 #![allow(clippy::missing_errors_doc)]
 use super::HostAuth;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use kinewright_project::editing_session::VoiceTakeTarget;
 use kinewright_project::operation_actor::PortableHistory;
 use kinewright_project::{
     bundle::{BundleError, BundleSaveReport, PublicationState},
@@ -10,6 +12,22 @@ use kinewright_project::{
 };
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::PathBuf};
+
+pub(super) fn json_digest(data: &impl Serialize) -> Result<[u8; 32], serde_json::Error> {
+    struct HashWriter(kinewright_hash::Sha256);
+    impl std::io::Write for HashWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut writer = HashWriter(kinewright_hash::Sha256::new());
+    serde_json::to_writer(&mut writer, data)?;
+    Ok(writer.0.finalize())
+}
 
 pub const HOST_PROTOCOL: u32 = 1;
 pub const HOST_BODY_BYTES: usize = 40 * 1024 * 1024;
@@ -70,7 +88,36 @@ pub(crate) struct SnapshotDoor<'a> {
     pub cap: u64,
     pub snapshots: [Option<&'a HostSnapshot>; 3],
 }
+// Canonical float WAV has a 44-byte header and two f32 samples per frame.
+const MAX_TAKE_FRAMES: u64 = 1_440_000;
+const fn take_bytes(frames: u64) -> u64 {
+    44 + 8 * frames
+}
+
+pub(super) fn invalid_voice_take() -> HostRefusal {
+    HostRefusal::new("voice_take", "Invalid voice take.")
+}
+
 impl HostCommand {
+    #[must_use]
+    pub fn prepare_voice_take(
+        client: String,
+        target: VoiceTakeTarget,
+        wav: &[u8],
+        snapshot: HostSnapshot,
+    ) -> Self {
+        Self::PrepareVoiceTake {
+            client,
+            target,
+            wav_base64: if wav.len() as u64 <= take_bytes(MAX_TAKE_FRAMES) {
+                STANDARD.encode(wav)
+            } else {
+                String::new()
+            },
+            snapshot,
+        }
+    }
+
     /// Maximum serialized request size at the foreground host endpoint.
     #[must_use]
     pub fn ingress_bytes(&self) -> usize {
@@ -117,6 +164,14 @@ impl HostCommand {
             | Self::PrepareMediaInterpretation { snapshot, .. } => {
                 (SNAPSHOT_DOOR_BYTES, [Some(snapshot), None, None])
             }
+            Self::PrepareVoiceTake {
+                snapshot,
+                wav_base64,
+                ..
+            } => (
+                SNAPSHOT_DOOR_BYTES.saturating_sub(wav_base64.len() as u64),
+                [Some(snapshot), None, None],
+            ),
             Self::BeginRecovery { frozen, .. } => {
                 (BEGIN_RECOVERY_SNAPSHOT_BYTES, [frozen.as_ref(), None, None])
             }
@@ -134,6 +189,26 @@ impl HostCommand {
     }
     /// Refuses a snapshot over its share before serializing the full request.
     pub(crate) fn check_snapshot_capacity(&self) -> Result<(), HostRefusal> {
+        if let Self::PrepareVoiceTake {
+            target, wav_base64, ..
+        } = self
+        {
+            let frames = target.frames.end.saturating_sub(target.frames.start);
+            if !(4_800..=MAX_TAKE_FRAMES).contains(&frames) {
+                return Err(invalid_voice_take());
+            }
+            let bytes = take_bytes(frames);
+            if wav_base64.len() as u64 != bytes.div_ceil(3) * 4
+                || wav_base64.trim_end_matches('=').len() as u64 != (bytes * 4).div_ceil(3)
+                || target
+                    .fingerprint
+                    .content_sha256
+                    .as_ref()
+                    .is_some_and(|s| s.len() > 64)
+            {
+                return Err(invalid_voice_take());
+            }
+        }
         let Some(door) = self.snapshot_door() else {
             return Ok(());
         };
@@ -502,6 +577,12 @@ pub enum HostCommand {
         client: String,
         path: PathBuf,
         asset_id: kinewright_core::AssetId,
+        snapshot: HostSnapshot,
+    },
+    PrepareVoiceTake {
+        client: String,
+        target: VoiceTakeTarget,
+        wav_base64: String,
         snapshot: HostSnapshot,
     },
     PrepareMediaInterpretation {
@@ -953,6 +1034,8 @@ pub struct HostReply {
     #[serde(default)]
     pub unsaved_inputs_refreshed: bool,
     pub owned_media: Option<kinewright_core::MediaAsset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owned_voice_take: Option<VoiceTakeTarget>,
     pub owned_media_edit: Option<kinewright_core::Operation>,
     pub switch_preview: Option<kinewright_project::bundle_switch::SwitchPayload>,
     pub switch_envelope: Option<kinewright_project::receipts::CommandEnvelope>,

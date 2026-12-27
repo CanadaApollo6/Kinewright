@@ -1,4 +1,5 @@
 mod spectrum;
+mod voice;
 
 use std::{
     sync::Arc,
@@ -81,7 +82,7 @@ struct Inspector {
     ctx: egui::Context,
     time: f64,
     _retire: crate::studio::tests::Retire,
-    _root: TempDirectory,
+    root: TempDirectory,
 }
 
 impl Inspector {
@@ -111,7 +112,7 @@ impl Inspector {
             ctx,
             time: 0.0,
             _retire: retire,
-            _root: root,
+            root,
         };
         inspector.frame(vec![]);
         drop(std::mem::take(&mut inspector.app.media_workers));

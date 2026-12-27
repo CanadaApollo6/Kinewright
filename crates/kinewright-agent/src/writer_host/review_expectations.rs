@@ -6,6 +6,7 @@ mod transcripts;
 
 pub use transcripts::{SourceTranscripts, load_source_transcripts};
 
+use super::protocol::json_digest as digest;
 use kinewright_core::dialogue::Word;
 use kinewright_core::output_review::{
     AbsenceProof, MAX_REVIEW_CLIPS, MAX_REVIEW_DERIVATION_WORK, MAX_REVIEW_PAUSES,
@@ -19,7 +20,6 @@ use kinewright_core::{
 };
 use kinewright_project::operation_history::SnapshotIdentity;
 use kinewright_project::owned_inputs::{OwnedInputEntry, OwnedInputManifest};
-use serde::Serialize;
 use std::{collections::BTreeMap, ops::Range};
 use thiserror::Error;
 
@@ -374,22 +374,6 @@ fn parse_digest(hex: &str) -> Option<[u8; 32]> {
         *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).ok()?;
     }
     Some(digest)
-}
-
-fn digest(data: &impl Serialize) -> Result<[u8; 32], serde_json::Error> {
-    struct HashWriter(kinewright_hash::Sha256);
-    impl std::io::Write for HashWriter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.update(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut writer = HashWriter(kinewright_hash::Sha256::new());
-    serde_json::to_writer(&mut writer, data)?;
-    Ok(writer.0.finalize())
 }
 
 #[cfg(test)]

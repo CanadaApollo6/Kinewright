@@ -442,6 +442,7 @@ mod programme_light;
 mod sample_inspector;
 mod shot_proof;
 mod spectral_read;
+mod voice_take;
 pub use comparison::{ComparisonPlayer, ComparisonSide, ComparisonSource, PreparedComparison};
 pub use spectral_read::SpectralAudio;
 

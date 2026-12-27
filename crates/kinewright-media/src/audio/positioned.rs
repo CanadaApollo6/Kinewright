@@ -80,17 +80,17 @@ pub(super) fn count(
 }
 
 /// Read interleaved 48 kHz frames from a pinned source. Allows a 30 second
-/// edit plus up to a second of context. The caller verifies source identity.
+/// edit plus 2 s of preroll and 100 ms of postroll. The caller verifies source identity.
 pub(crate) fn read_positioned_stereo(
     path: &Path,
     source: Option<&CertifiedSource>,
     frames: Range<u64>,
     cancellation: &ExportCancellation,
 ) -> Result<PositionedStereo, MediaError> {
+    const MAX_WINDOW: u64 = BLOCK + 2 * RATE + RATE / 10;
     let signal = cancellation.shared_signal();
     packet_index::check_wanted(Some(&signal))?;
-    if frames.is_empty() || frames.end - frames.start > BLOCK + RATE || frames.end > MAX_SEEK_FRAME
-    {
+    if frames.is_empty() || frames.end - frames.start > MAX_WINDOW || frames.end > MAX_SEEK_FRAME {
         return Err(MediaError::Backend("Invalid audio sample range".into()));
     }
     let len = usize::try_from(2 * (frames.end - frames.start)).map_err(backend)?;
