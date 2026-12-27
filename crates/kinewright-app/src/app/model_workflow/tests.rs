@@ -470,3 +470,34 @@ fn a_rejected_model_names_the_file_and_does_not_block_the_next_import() {
             .any(|incident| incident.observed.contains("Broken.glb"))
     );
 }
+
+#[test]
+fn ordinary_save_keeps_the_in_flight_model_import() {
+    let dir = TempDirectory::new("model-save-in-flight");
+    let mut bench = saved(&dir, project());
+    let grant = bench.app.focused().legacy_media().unwrap();
+    let hold = grant.hold_work();
+    bench.app.import_media_path(triangle(&dir));
+    hold.wait(1);
+    let path = bench.app.focused().agent_project_path.clone();
+    let peer = path.read().unwrap();
+    bench
+        .app
+        .write_project(&dir.path("edit.kinewright"))
+        .unwrap();
+    assert_eq!(
+        peer.as_ref(),
+        bench.app.focused().project_io_path().as_ref()
+    );
+    drop(peer);
+    drop(hold);
+    until(&mut bench, |b| {
+        !b.document().model_assets.is_empty() || b.app.status.contains("unavailable")
+    });
+    assert_eq!(
+        bench.document().model_assets.len(),
+        1,
+        "{}",
+        bench.app.status
+    );
+}

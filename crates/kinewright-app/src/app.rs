@@ -47,8 +47,6 @@ use crate::{
     transcript_ui::TranscriptScope,
 };
 
-#[cfg(test)]
-mod bl1_save_tests;
 pub(crate) mod model_workflow;
 mod motion_dialog;
 mod motion_library;
@@ -1867,12 +1865,16 @@ impl KinewrightApp {
             report.digest, new_digest,
             "one serialisation serves both files"
         );
+        let previous_grant = self.focused().legacy_media();
         self.focused_mut().set_source_admission(
             kinewright_project::bundle::BundleWriteAdmission::from_written_legacy(
                 writer.resolved_identity(),
                 json.as_bytes(),
             )?,
         );
+        if !save_as && let Some(previous) = previous_grant {
+            self.focused_mut().renew_model_imports(&previous);
+        }
         report.path = path.to_path_buf();
         self.adopt_saved_path(path, &new_digest, document);
         if let Some(reason) = &report.lut_store_error {
@@ -2049,7 +2051,6 @@ impl KinewrightApp {
             investigator.note_mutes_saved();
         }
         let library = session.rebuild_lut_library();
-        session.publish_project_path_to_agents();
         let core = session.core.clone();
         session.recovery.checkpoint_owned(
             &core,
@@ -6270,6 +6271,9 @@ fn write_noise_profile(
     }
     Some(())
 }
+
+#[cfg(test)]
+mod bl1_save_tests;
 
 #[cfg(test)]
 mod tests {

@@ -114,6 +114,19 @@ impl ModelWorkflow {
 const UNAVAILABLE: &str = "Models are unavailable in this session.";
 
 impl ProjectSession {
+    pub(super) fn renew_model_imports(&mut self, previous: &LegacyMediaGrant) {
+        let (Ok((_, current)), Some(path)) = (self.model_access(), self.project_io_path()) else {
+            return;
+        };
+        if previous.check().is_ok() {
+            for request in &mut self.models.queue {
+                if request.project == path && &request.grant == previous {
+                    request.grant = current.clone();
+                }
+            }
+        }
+    }
+
     fn model_access(&self) -> Result<(ModelStore, LegacyMediaGrant), String> {
         if self.ja1_read_only() || self.source_admission.refusal().is_some() {
             return Err(UNAVAILABLE.into());
