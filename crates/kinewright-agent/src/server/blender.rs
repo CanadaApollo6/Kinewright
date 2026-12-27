@@ -19,7 +19,7 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 
 use super::{
-    BASE64, KinewrightMcp, McpError, core_refusal_text, encode_png, error_structured,
+    BASE64, BlenderSetup, KinewrightMcp, McpError, core_refusal_text, encode_png, error_structured,
     lut_revision_conflict, success_structured,
 };
 
@@ -346,7 +346,7 @@ impl Held<'_> {
         if matches!(refusal, Refusal::NotApproved) {
             self.server
                 .confirmations
-                .request_blender_setup(&self.project, false);
+                .request_blender_setup(&self.project, BlenderSetup::Installation);
         }
         match refusal {
             Refusal::NotApproved => rejected(
@@ -597,7 +597,7 @@ impl KinewrightMcp {
                 // an installation choice already waiting in the editor.
                 if decision.is_none() {
                     self.confirmations
-                        .request_blender_setup(&held.project, true);
+                        .request_blender_setup(&held.project, BlenderSetup::Scripts);
                 }
                 refuse(
                     "scripts_not_allowed",

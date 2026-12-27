@@ -417,9 +417,26 @@ pub(crate) enum ConfirmationDecision {
 type TaskConfirmationHook = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
 #[cfg(test)]
 type TaskBindingHook = Arc<Mutex<Option<Arc<dyn Fn(&mut serde_json::Value) + Send + Sync>>>>;
+
+/// Setup choices a local chat asks the editor to offer. These grant no permission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlenderSetup {
+    Installation,
+    Scripts,
+    Both,
+}
+
+impl BlenderSetup {
+    /// Preserve independent requests that arrive before the editor can show them.
+    #[must_use]
+    pub fn combine(self, other: Self) -> Self {
+        if self == other { self } else { Self::Both }
+    }
+}
+
 struct ConfirmationInbox {
     requests: crossbeam_channel::Receiver<ConfirmationRequest>,
-    blender_setup: Mutex<Option<(PathBuf, bool)>>,
+    blender_setup: Mutex<Option<(PathBuf, BlenderSetup)>>,
 }
 
 #[derive(Clone)]
@@ -451,18 +468,16 @@ impl Default for ConfirmationBroker {
 
 impl ConfirmationBroker {
     /// Take a local setup request for the editor. The path identifies the project.
-    /// The flag asks to show script choices. Neither value grants permission.
     #[must_use]
-    pub fn take_blender_setup(&self) -> Option<(PathBuf, bool)> {
+    pub fn take_blender_setup(&self) -> Option<(PathBuf, BlenderSetup)> {
         self.inbox.blender_setup.lock().ok()?.take()
     }
 
-    fn request_blender_setup(&self, project: &Path, scripts: bool) {
+    fn request_blender_setup(&self, project: &Path, need: BlenderSetup) {
         if let Ok(mut request) = self.inbox.blender_setup.lock() {
-            let prior = request
-                .as_ref()
-                .is_some_and(|(path, needs_scripts)| path == project && *needs_scripts);
-            *request = Some((project.to_owned(), prior || scripts));
+            let prior = request.as_ref().filter(|(path, _)| path == project);
+            let combined = prior.map_or(need, |(_, pending)| need.combine(*pending));
+            *request = Some((project.to_owned(), combined));
         }
     }
 

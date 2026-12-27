@@ -1,4 +1,5 @@
 use super::*;
+use kinewright_agent::BlenderSetup;
 use kinewright_project::blender;
 use rmcp::{
     ServiceExt as _, model::CallToolRequestParams, transport::StreamableHttpClientTransport,
@@ -290,10 +291,14 @@ fn chat_setup_never_probes_a_replacement_executable_before_the_person_chooses_it
     selected.approve().unwrap();
     std::fs::write(&selected.path, b"replacement executable identity").unwrap();
     let session = bench.app.focused();
-    for reason in [Setup::Scripts, Setup::Installation] {
+    for reason in [
+        BlenderSetup::Scripts,
+        BlenderSetup::Installation,
+        BlenderSetup::Both,
+    ] {
         let request = Request {
             access: Access::capture(session).unwrap(),
-            action: Action::Setup(reason),
+            action: Action::Setup(Setup::Agent(reason)),
         };
         let output = request
             .execute(Start::Discover(None), session.analysis().as_ref(), &|| {
@@ -333,7 +338,37 @@ fn a_declined_script_cannot_hide_a_pending_installation_choice() {
         }
         let session = bench.app.focused();
         let request = session.take_blender_setup().unwrap();
-        assert!(matches!(request.action, Action::Setup(Setup::Installation)));
-        assert!(session.take_blender_setup().is_none());
+        assert!(matches!(
+            request.action,
+            Action::Setup(Setup::Agent(BlenderSetup::Installation))
+        ));
     }
+}
+
+#[test]
+fn deciding_about_scripts_while_setup_waits_keeps_the_installation_choice() {
+    if !isolated_settings() {
+        return;
+    }
+    let dir = TempDirectory::new("blender-setup-late-choice");
+    let bench = saved(&dir);
+    refused_script(&bench.app);
+    refused_inspection(
+        &bench.app,
+        &serde_json::json!({"path": "/synthetic/first.blend", "expected_revision": 0}),
+        "blender_not_approved",
+    );
+    let session = bench.app.focused();
+    let request = session.take_blender_setup().unwrap();
+    blender::set_scripts_allowed(&request.access.project, false).unwrap();
+    let output = request
+        .execute(Start::Discover(None), session.analysis().as_ref(), &|| {
+            false
+        })
+        .unwrap();
+    assert!(matches!(output, Output::Setup(Err(_))));
+    assert_eq!(
+        blender::script_decision(&request.access.project),
+        Some(false)
+    );
 }

@@ -5,7 +5,7 @@ mod blender_tools {
         blender::{Cancelled, Refusal, Service, Work, Worker},
     };
     use crate::{
-        BranchApplyOutcome, TimelineBranch,
+        BlenderSetup, BranchApplyOutcome, TimelineBranch,
         orchestration::{orchestration_records::Role, policy::TaskPolicy, tasks::TaskEndpoint},
     };
     use kinewright_core::{
@@ -591,17 +591,20 @@ mod blender_tools {
     fn setup_is_coalesced_per_project_and_dropped_with_other_requests() {
         let broker = ConfirmationBroker::default();
         let project = Path::new(PROJECT);
-        broker.request_blender_setup(project, true);
-        broker.request_blender_setup(project, false);
+        broker.request_blender_setup(project, BlenderSetup::Scripts);
+        broker.request_blender_setup(project, BlenderSetup::Installation);
         assert_eq!(
             broker.take_blender_setup(),
-            Some((project.to_owned(), true))
+            Some((project.to_owned(), BlenderSetup::Both))
         );
-        broker.request_blender_setup(project, true);
+        broker.request_blender_setup(project, BlenderSetup::Scripts);
         let next = project.with_file_name("next.kinewright");
-        broker.request_blender_setup(&next, false);
-        assert_eq!(broker.take_blender_setup(), Some((next, false)));
-        broker.request_blender_setup(project, true);
+        broker.request_blender_setup(&next, BlenderSetup::Installation);
+        assert_eq!(
+            broker.take_blender_setup(),
+            Some((next, BlenderSetup::Installation))
+        );
+        broker.request_blender_setup(project, BlenderSetup::Scripts);
         broker.reject_all("Project closed");
         assert_eq!(broker.take_blender_setup(), None);
     }
@@ -613,7 +616,10 @@ mod blender_tools {
         let refused = bench.body("inspect_blender_scene", &script);
         assert_eq!(refused["code"], "scripts_not_allowed");
         let editor = bench.handler.confirmations.clone();
-        assert_eq!(editor.take_blender_setup(), Some((PROJECT.into(), true)));
+        assert_eq!(
+            editor.take_blender_setup(),
+            Some((PROJECT.into(), BlenderSetup::Scripts))
+        );
         assert_eq!(editor.take_blender_setup(), None);
         assert_eq!(bench.calls(), Vec::<String>::new());
         bench.fake.scripts.store(true, Ordering::SeqCst);
@@ -697,7 +703,7 @@ mod blender_tools {
                 assert_eq!(bench.body(tool, &args)["code"], "blender_not_approved");
                 assert_eq!(
                     bench.handler.confirmations.take_blender_setup(),
-                    Some((PROJECT.into(), false))
+                    Some((PROJECT.into(), BlenderSetup::Installation))
                 );
             }
         }

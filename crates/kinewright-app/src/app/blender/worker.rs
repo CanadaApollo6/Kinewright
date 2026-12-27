@@ -7,6 +7,7 @@ use std::{
     },
 };
 
+use kinewright_agent::BlenderSetup;
 use kinewright_core::{Analysis, BlenderScene, BlenderSceneId, LegacyMediaGrant, MediaAsset};
 use kinewright_project::blender::{self, Installation, Job, RenderSettings, SceneInfo};
 
@@ -121,8 +122,7 @@ pub(super) enum Render {
 
 #[derive(Clone, Copy)]
 pub(super) enum Setup {
-    Installation,
-    Scripts,
+    Agent(BlenderSetup),
     Manual,
 }
 
@@ -212,8 +212,10 @@ impl Request {
             blender::set_scripts_allowed(project, allow)?;
             return Ok(Output::Scripts(allow));
         }
-        if matches!(self.action, Action::Setup(Setup::Scripts))
-            && matches!(start, Start::Discover(None))
+        if matches!(
+            self.action,
+            Action::Setup(Setup::Agent(BlenderSetup::Scripts))
+        ) && matches!(start, Start::Discover(None))
             && let Some(allowed) = blender::script_decision(project)
         {
             return Ok(Output::Configured(Some(allowed)));
@@ -223,12 +225,7 @@ impl Request {
                 installation.approve()?;
                 installation
             }
-            Start::Discover(None)
-                if matches!(
-                    self.action,
-                    Action::Setup(Setup::Installation | Setup::Scripts)
-                ) =>
-            {
+            Start::Discover(None) if matches!(self.action, Action::Setup(Setup::Agent(_))) => {
                 let Some(confirmed) = Installation::confirmed(cancelled)? else {
                     return Ok(Output::Setup(Err("Choose Blender 5.2 LTS or 5.3.".into())));
                 };

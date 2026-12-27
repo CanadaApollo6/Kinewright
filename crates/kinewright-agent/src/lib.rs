@@ -141,7 +141,7 @@ pub use scripted::{
     SCRIPTED_HARNESS_ID, ScriptedCall, ScriptedCost, ScriptedDriver, ScriptedSession, ScriptedTurn,
 };
 pub use server::{
-    ConfirmationBroker, ConfirmationRequest, IN1_INCIDENT_SERIALIZED_BYTES,
+    BlenderSetup, ConfirmationBroker, ConfirmationRequest, IN1_INCIDENT_SERIALIZED_BYTES,
     IN1_INCIDENT_SERIALIZED_CEILING_BYTES, INVESTIGATOR_BROKER_TIMEOUT,
     INVESTIGATOR_CAPABILITY_DENYLIST, INVESTIGATOR_WORKER_THREADS, IncidentLogHandle,
     InvestigatorSessionContext, MIX_MEASUREMENT_SAMPLE_RATE, McpServer, McpServerError,

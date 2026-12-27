@@ -6,6 +6,7 @@ use std::{
 };
 
 use eframe::egui;
+use kinewright_agent::BlenderSetup;
 use kinewright_core::{
     Analysis, AssetId, BlenderScene, BlenderSceneId, Command, CommandToken, Event,
     LegacyMediaIdentity, MAIN_TIMELINE, MediaAsset, Operation, TimelineRevision,
@@ -160,27 +161,22 @@ impl ProjectSession {
         if self.blender_busy() {
             return None;
         }
-        let mut setup = None;
+        let mut pending = None;
         for thread in &self.threads {
             if let Some(broker) = &thread.confirmations
-                && let Some((project, scripts)) = broker.take_blender_setup()
+                && let Some((project, need)) = broker.take_blender_setup()
                 && let Ok(access) = Access::capture(self)
                 && access.project == project
                 && self.studio.mode == crate::studio::Mode::Editor
-                && (scripts || setup.is_none())
             {
-                let need = if scripts {
-                    Setup::Scripts
-                } else {
-                    Setup::Installation
-                };
-                setup = Some(Request {
-                    access,
-                    action: Action::Setup(need),
-                });
+                let combined = pending.map_or(need, |(_, prior)| need.combine(prior));
+                pending = Some((access, combined));
             }
         }
-        setup
+        pending.map(|(access, need)| Request {
+            access,
+            action: Action::Setup(Setup::Agent(need)),
+        })
     }
 
     fn blender_progress(&self) -> Option<(LegacyMediaIdentity, Progress)> {
@@ -275,7 +271,13 @@ impl ProjectSession {
                 let scripts = match (&request.action, decision) {
                     (Action::Setup(Setup::Manual), Some(true)) => Scripts::Allowed,
                     (Action::Setup(Setup::Manual), Some(false)) => Scripts::Off,
-                    (Action::Setup(Setup::Manual | Setup::Scripts), None) => Scripts::Ask,
+                    (
+                        Action::Setup(
+                            Setup::Manual
+                            | Setup::Agent(BlenderSetup::Scripts | BlenderSetup::Both),
+                        ),
+                        None,
+                    ) => Scripts::Ask,
                     _ => return Ok(None),
                 };
                 return Ok(Some(Stage::Scripts(scripts)));
