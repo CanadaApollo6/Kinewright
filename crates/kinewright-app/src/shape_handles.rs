@@ -1,4 +1,6 @@
-//! Shape handles and particle emitters on the Program picture.
+//! Handles for generated layers on the Program picture.
+
+mod model;
 
 use eframe::egui;
 use kinewright_core::{
@@ -73,9 +75,21 @@ impl Placement {
         self.across * step.x + self.down * step.y
     }
 
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "layer coordinates fit in an f32"
+    )]
+    fn offset(&self, x: i64, y: i64) -> egui::Vec2 {
+        (egui::vec2(x as f32, y as f32) / WHOLE - egui::Vec2::splat(0.5)) * self.image.size()
+    }
+
+    fn area(&self) -> f32 {
+        self.across.x * self.down.y - self.across.y * self.down.x
+    }
+
     /// The step in the layer's space that shows as `step` on screen.
     fn undone(&self, step: egui::Vec2) -> egui::Vec2 {
-        let area = self.across.x * self.down.y - self.across.y * self.down.x;
+        let area = self.area();
         if area.abs() < 1e-6 {
             return egui::Vec2::ZERO;
         }
@@ -233,17 +247,22 @@ enum Handle {
         layout: Layout,
         grip: Grip,
     },
-    Emitter {
+    Ring(model::Ring),
+    Position {
         placement: Placement,
         carrying: Carrying,
     },
 }
 
 impl Handle {
-    fn own(&self, pointer: egui::Pos2) -> Option<egui::Pos2> {
+    fn sample(&mut self, pointer: egui::Pos2) -> Option<egui::Pos2> {
         match self {
             Self::Shape { layout, .. } => layout.carrying.own(pointer),
-            Self::Emitter { carrying, .. } => carrying.own(pointer),
+            Self::Position { carrying, .. } => carrying.own(pointer),
+            Self::Ring(ring) => {
+                ring.turn(pointer);
+                Some(pointer)
+            }
         }
     }
 }
@@ -300,12 +319,15 @@ impl HandleDrag {
     fn writes(&self, pointer: egui::Pos2, even: bool) -> Vec<Write> {
         let step = pointer - self.origin;
         let (layout, grip) = match &self.handle {
-            Handle::Emitter { placement, .. } => {
-                let Some(emitter) = particle_effect(&self.clip) else {
+            Handle::Ring(ring) => return vec![ring.write()],
+            Handle::Position { placement, .. } => {
+                let Some(effect) = particle_effect(&self.clip)
+                    .or_else(|| kinewright_core::model_effect(&self.clip))
+                else {
                     return Vec::new();
                 };
                 return self
-                    .moved(emitter, placement.undone(step), placement.image)
+                    .moved(effect, placement.undone(step), placement.image)
                     .to_vec();
             }
             Handle::Shape { layout, grip } => (layout, *grip),
@@ -442,7 +464,7 @@ impl KinewrightApp {
         let (clip, at) = self.clip_on_picture()?;
         matches!(
             clip.content,
-            ClipContent::Shape(_) | ClipContent::Particles(_)
+            ClipContent::Shape(_) | ClipContent::Particles(_) | ClipContent::Model(_)
         )
         .then(|| (clip.clone(), at))
     }
@@ -463,6 +485,13 @@ impl KinewrightApp {
                 self.shape_handles(ui, response, clip, *at, layout);
             }
             ClipContent::Particles(_) => self.emitter_handle(ui, response, image, clip, *at),
+            ClipContent::Model(_) => {
+                if !response.enabled() || self.manual_edit_refusal().is_some() {
+                    self.focused_mut().shapes.drag = None;
+                    return;
+                }
+                self.model_handles(ui, response, image, clip, *at);
+            }
             _ => return,
         }
         self.follow_handle(ui, response, clip);
@@ -508,9 +537,7 @@ impl KinewrightApp {
         let carrying = Carrying::of(document, clip, session.position, image);
         let placement = Placement::of(clip, at, image, document.resolution);
         let look = ParticleLook::at(clip, at);
-        let offset = egui::vec2(look.x_basis_points as f32, look.y_basis_points as f32) / WHOLE
-            - egui::Vec2::splat(0.5);
-        let centre = offset * image.size();
+        let centre = placement.offset(look.x_basis_points, look.y_basis_points);
         let seen = |point| carrying.seen(placement.place(point));
         let spot = seen(centre);
         let painter = ui.painter_at(response.rect);
@@ -544,7 +571,7 @@ impl KinewrightApp {
                 clip,
                 at,
                 origin,
-                Handle::Emitter {
+                Handle::Position {
                     placement,
                     carrying,
                 },
@@ -552,8 +579,8 @@ impl KinewrightApp {
         }
     }
 
-    fn grab_handle(&mut self, clip: &Clip, at: TimeCode, pointer: egui::Pos2, handle: Handle) {
-        if let Some(origin) = handle.own(pointer) {
+    fn grab_handle(&mut self, clip: &Clip, at: TimeCode, pointer: egui::Pos2, mut handle: Handle) {
+        if let Some(origin) = handle.sample(pointer) {
             self.hold_the_picture();
             self.focused_mut().shapes.drag = Some(HandleDrag {
                 timeline: self.focused().open_timeline(),
@@ -573,12 +600,12 @@ impl KinewrightApp {
         }
         if is_live_drag(response)
             && gesture_value_changed(response)
-            && let Some(drag) = &self.focused().shapes.drag
+            && let Some(drag) = &mut self.focused_mut().shapes.drag
             && let Some((pointer, even)) = drag_sample(ui, response)
             && (drag.timeline, drag.clip.id) == (timeline, clip.id)
-            && let Some(pointer) = drag.handle.own(pointer)
+            && let Some(pointer) = drag.handle.sample(pointer)
         {
-            drag.follow(clip, drag.writes(pointer, even), &mut pending);
+            follow(clip, drag.at, drag.writes(pointer, even), &mut pending);
         }
         if !response.is_pointer_button_down_on() {
             self.focused_mut().shapes.drag = None;
@@ -587,32 +614,33 @@ impl KinewrightApp {
     }
 }
 
-impl HandleDrag {
-    /// Give `clip`, as the project has it now, these values.
-    fn follow(&self, clip: &Clip, writes: Vec<Write>, pending: &mut InspectorEdits) {
-        let mut unchanged = true;
-        let operations: Vec<_> = writes
-            .into_iter()
-            .filter_map(|(effect, name, value)| {
-                let effect = clip.effects.iter().find(|stored| stored.id == effect)?;
-                let limits = kinewright_core::effect_descriptor(&effect.name)?.parameter(name)?;
-                let operation = motion_static_operation(
-                    clip.id,
-                    effect.id,
-                    name,
-                    value.clamp(limits.min, limits.max),
-                    effect.keyframes.get(name),
-                    self.at,
-                    limits.min..=limits.max,
-                );
-                unchanged &= effect_value_matches(effect, &operation, self.at);
-                Some(operation)
-            })
-            .collect();
-        pending.extend_live_value(operations, format!("handle:{}", clip.id.0), unchanged);
-    }
+/// Give `clip`, as the project has it now, these values.
+fn follow(clip: &Clip, at: TimeCode, writes: Vec<Write>, pending: &mut InspectorEdits) {
+    let mut unchanged = true;
+    let operations: Vec<_> = writes
+        .into_iter()
+        .filter_map(|(effect, name, value)| {
+            let effect = clip.effects.iter().find(|stored| stored.id == effect)?;
+            let limits = kinewright_core::effect_descriptor(&effect.name)?.parameter(name)?;
+            let operation = motion_static_operation(
+                clip.id,
+                effect.id,
+                name,
+                value.clamp(limits.min, limits.max),
+                effect.keyframes.get(name),
+                at,
+                limits.min..=limits.max,
+            );
+            unchanged &= effect_value_matches(effect, &operation, at);
+            Some(operation)
+        })
+        .collect();
+    pending.extend_live_value(operations, format!("handle:{}", clip.id.0), unchanged);
 }
 
 #[cfg(test)]
 #[path = "shape_handles_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod model_tests;
