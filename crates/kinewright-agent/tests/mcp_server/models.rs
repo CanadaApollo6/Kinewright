@@ -1,13 +1,16 @@
 use super::{
-    Arc, CallToolRequestParams, Command, Core, Document, Duration, FfmpegMediaEngine, McpServer,
-    PathBuf, RoleClient, RunningService, StreamableHttpClientTransport, TimeCode,
-    cc7_approve_confirmations, invoke_capability, json, mo2_solo_png, mo3_commit, mo3_open_shot,
-    prepare_plan, query_document,
+    Arc, BASE64, CallToolRequestParams, CallToolResult, Command, Core, Document, Duration,
+    FfmpegMediaEngine, McpServer, PathBuf, RoleClient, RunningService,
+    StreamableHttpClientTransport, TimeCode, cc7_approve_confirmations, invoke_capability, json,
+    mo2_solo_png, mo3_commit, mo3_open_shot, prepare_plan, query_document,
 };
+use base64::Engine as _;
 use kinewright_core::{MODEL_EFFECT, MediaSourceOrigin, ModelAsset, ModelLook};
 use rmcp::ServiceExt as _;
 use serde_json::Value;
 
+#[path = "models/camera_match.rs"]
+mod camera_match;
 #[path = "models/cameras.rs"]
 mod cameras;
 
@@ -495,7 +498,7 @@ async fn stored_project(bytes: Vec<u8>, forget: impl FnOnce(&mut ModelAsset)) ->
 async fn screen_project(legacy: bool) -> (Project, String) {
     let mut found = None;
     let root = stored_project(kinewright_media::model_screen_fixture(), |asset| {
-        found = asset.parts.clone();
+        found.clone_from(&asset.parts);
         assert_eq!(asset.cameras, Some(vec![]));
         if legacy {
             (asset.parts, asset.cameras) = (None, None);

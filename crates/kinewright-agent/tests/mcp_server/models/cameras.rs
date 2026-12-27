@@ -4,7 +4,7 @@ use super::*;
 use kinewright_core::{MODEL_SHUTTER_EFFECT, MatchedCamera, ModelCamera};
 
 /// The fixture has one surface, "Display", and one camera, "Dolly".
-async fn camera_project(forget: impl FnOnce(&mut ModelAsset)) -> (Project, ModelAsset) {
+pub(super) async fn camera_project(forget: impl FnOnce(&mut ModelAsset)) -> (Project, ModelAsset) {
     let mut whole = None;
     let project = stored_project(kinewright_media::model_camera_fixture(), |asset| {
         whole = Some(asset.clone());
@@ -147,7 +147,10 @@ async fn a_missing_list_is_read_once_and_the_other_one_stays() {
             ),
             (&json!(1), &json!(1))
         );
-        assert_eq!(query_document(&project.core).model_assets, [whole.clone()]);
+        assert_eq!(
+            query_document(&project.core).model_assets,
+            std::slice::from_ref(&whole)
+        );
         let listed = list(&project, "get_model_cameras", json!({"model_asset":1})).await;
         assert_eq!(
             listed["cameras"][0]["camera"],
@@ -230,7 +233,7 @@ async fn search_finds_the_camera_capabilities_outside_the_served_tools() {
 }
 
 /// The model clip of `document`, wherever it is.
-fn model(document: &Document) -> &kinewright_core::Clip {
+pub(super) fn model(document: &Document) -> &kinewright_core::Clip {
     document
         .every_clip()
         .find(|clip| clip.content.model_asset().is_some())
@@ -287,8 +290,8 @@ async fn a_plan_chooses_matches_and_resets_a_camera_beside_a_screen_and_a_shutte
             ] {
                 assert!(text.contains(&words), "{words}: {text}");
             }
-            let status = list(&project, "get_color_context", json!({})).await;
-            let row = (status["clips"].as_array().unwrap().iter())
+            let context = list(&project, "get_color_context", json!({})).await;
+            let row = (context["clips"].as_array().unwrap().iter())
                 .find(|row| row["model_asset_id"] == 1)
                 .unwrap();
             assert_eq!(row["model_camera"], json!(camera));
