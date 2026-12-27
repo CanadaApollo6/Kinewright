@@ -81,6 +81,17 @@ fn check_pixel(pixel: [f32; 4], expected: [f32; 4], index: u32, x: u32) {
     );
 }
 
+fn check_seek(decoder: &mut VideoDecoder, index: u32) {
+    let mut cache = FrameCache::<WorkingFrame>::new(2);
+    let at = TimeCode(i64::from(index));
+    decoder.decode_window(at, at, &mut cache).unwrap();
+    let frame = cache.frame_at_or_before(at).unwrap();
+    for x in 0..SIZE.0 {
+        let pixel = frame.pixels.as_chunks::<4>().0[x as usize].map(half::f16::to_f32);
+        check_pixel(pixel, straight_linear(index, x), index, x);
+    }
+}
+
 #[test]
 fn moving_png_alpha_survives_probe_seek_and_working_composite() {
     let dir = TempDirectory::new("bl1-alpha");
@@ -115,14 +126,7 @@ fn moving_png_alpha_survives_probe_seek_and_working_composite() {
     )
     .unwrap();
     for index in [3, 0, 2, 1] {
-        let mut cache = FrameCache::<WorkingFrame>::new(2);
-        let at = TimeCode(i64::from(index));
-        decoder.decode_window(at, at, &mut cache).unwrap();
-        let frame = cache.frame_at_or_before(at).unwrap();
-        for x in 0..SIZE.0 {
-            let pixel = frame.pixels.as_chunks::<4>().0[x as usize].map(half::f16::to_f32);
-            check_pixel(pixel, straight_linear(index, x), index, x);
-        }
+        check_seek(&mut decoder, index);
     }
 
     let Some(gpu) = fixture_gpu_or_skip() else {
@@ -431,4 +435,44 @@ fn one_pixel_movie_keeps_more_than_32_bits_of_duration() {
     assert_eq!(stream.frames(), 100_000);
     assert_eq!(stream.time_base(), ffmpeg::Rational(1, 999_999));
     assert_eq!(stream.duration(), 10_000_000_000);
+}
+
+#[test]
+fn certified_png_movie_matches_the_file_probe_and_seeks_to_the_last_frame() {
+    use crate::audio::packet_index::tests::certify;
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    let dir = TempDirectory::new("bl1-certified");
+    for count in [1, COUNT] {
+        let path = dir.path(&format!("frames-{count}.mov"));
+        mux_png_movie(
+            File::create_new(&path).unwrap(),
+            SIZE,
+            Rational::new(30_000, 1001).unwrap(),
+            count,
+            |index| Ok(png(index, true)),
+            || false,
+        )
+        .unwrap();
+        let asset = probe_path(&path, AssetId(1)).unwrap();
+        let source = certify(&path, Arc::new(|_| Ok(Arc::new(()))));
+        let probe = source.probe(Arc::new(AtomicBool::new(false))).unwrap();
+        assert_eq!(probe.kind, asset.kind, "{count} PNG packets");
+        assert_eq!(probe.duration, asset.duration);
+        assert_eq!(probe.fps, asset.fps);
+        assert_eq!(probe.resolution, asset.resolution);
+        assert_eq!(probe.color_description, asset.color_description);
+
+        let mut decoder = VideoDecoder::open_certified(
+            &dir.path("missing.mov"),
+            probe.fps,
+            None,
+            &probe.color_description,
+            Some(ColorSourceProfileAssumption::D65),
+            &source,
+            None,
+        )
+        .unwrap();
+        check_seek(&mut decoder, count - 1);
+    }
 }

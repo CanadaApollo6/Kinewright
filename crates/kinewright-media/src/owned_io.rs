@@ -753,7 +753,10 @@ impl CertifiedSource {
             let charge = (self.0.reserve)(bound.bytes).map_err(OwnedIoError::Capacity)?;
             let context = bridge::decoder_context(parameters, bound)?;
             let decoder = context.decoder().video().map_err(decoder_error)?;
-            let still = audio_index.is_none() && crate::decode::is_still_image_codec(decoder.id());
+            let png_sequence = decoder.id() == ffmpeg::codec::Id::PNG && stream.frames() > 1;
+            let still = audio_index.is_none()
+                && crate::decode::is_still_image_codec(decoder.id())
+                && !png_sequence;
             let mut video = CertifiedVideoDecoder {
                 decoder,
                 input,
