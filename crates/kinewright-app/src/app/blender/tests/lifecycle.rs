@@ -184,7 +184,7 @@ fn moving_a_clip_does_not_invalidate_an_import_or_update() {
 fn replacing_a_branch_after_save_keeps_its_running_job_reachable() {
     let dir = TempDirectory::new("blender-retire");
     let mut bench = saved(&dir);
-    let running = bench.app.focused().blender.branches[0].upgrade().unwrap();
+    let running = bench.app.focused().blender.owners[0].upgrade().unwrap();
     let owner = running.visual_cache_identity().unwrap();
     let progress = Progress {
         id: 42,
@@ -285,4 +285,44 @@ fn a_failed_source_check_waits_five_seconds_before_another_attempt() {
     bench.app.focused_mut().blender.sources.next = Some(Instant::now());
     bench.frame(Vec::new(), KinewrightApp::media_bin);
     assert_eq!(bench.app.status, "Blender worker unavailable");
+}
+
+#[test]
+fn save_as_keeps_a_cancelling_ui_job_visible_until_the_worker_exits() {
+    let dir = TempDirectory::new("blender-save-as-cancel");
+    let mut bench = saved(&dir);
+    let owner = bench.app.focused().legacy_media().unwrap().identity();
+    let (started, ready) = crossbeam_channel::bounded(1);
+    let (finish, wait) = crossbeam_channel::bounded(1);
+    bench.app.focused_mut().blender.responder = Some(Arc::new(move |_, _, cancelled| {
+        started.send(()).unwrap();
+        wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(cancelled());
+        Err("Blender cancelled.".into())
+    }));
+    bench.app.import_media_path(scene().source_path.into());
+    ready.recv_timeout(Duration::from_secs(10)).unwrap();
+    bench.app.focused_mut().blender.active_job = Some((
+        owner,
+        Progress {
+            id: 19,
+            completed: 3,
+            total: 7,
+        },
+    ));
+    bench
+        .app
+        .write_project(&dir.path("copy.kinewright"))
+        .unwrap();
+    assert!(bench.app.focused().blender.pending.is_none());
+    bench.press("Cancel", chat_job);
+    assert!(bench.shows("3 / 7"));
+    assert_eq!(bench.app.status, "cancel sent");
+    crate::recovery::with_ja_directory(dir.path("recovery"), || bench.app.enable_ja1());
+    assert!(bench.app.studio_copy.is_none());
+    assert!(bench.app.status.contains("Blender"));
+    finish.send(()).unwrap();
+    drop(std::mem::take(&mut bench.app.media_workers));
+    assert!(!bench.app.focused().blender_busy());
+    assert!(bench.document().blender_scenes.is_empty());
 }

@@ -30,7 +30,7 @@ pub(crate) struct Workflow {
     choices: BTreeMap<(BlenderSceneId, String), RenderSettings>,
     error: Option<String>,
     sources: Sources,
-    branches: Vec<Weak<dyn Analysis>>,
+    owners: Vec<Weak<dyn Analysis>>,
     #[cfg(test)]
     responder: Option<tests::Responder>,
     #[cfg(test)]
@@ -100,13 +100,11 @@ impl ProjectSession {
         }
     }
 
-    // A retiring server can still be finishing a job under its pre-Save grant.
+    // Workers and retiring servers can outlive the grant change on Save As.
     pub(crate) fn branch_media(&mut self) -> crate::media_access::MediaPorts {
         let ports = self.media();
-        self.blender
-            .branches
-            .retain(|port| port.strong_count() != 0);
-        self.blender.branches.push(Arc::downgrade(&ports.analysis));
+        self.blender.owners.retain(|port| port.strong_count() != 0);
+        self.blender.owners.push(Arc::downgrade(&ports.analysis));
         ports
     }
 
@@ -119,20 +117,10 @@ impl ProjectSession {
             return None;
         }
         let grant = self.legacy_media()?;
-        // Save rotates the grant. Workers and open branches keep their original analysis ports.
-        let worker = self
-            .blender
-            .pending
-            .as_ref()
-            .and_then(|pending| match &pending.stage {
-                Stage::Working(worker) => Some(worker.grant.identity()),
-                _ => None,
-            });
         std::iter::once(grant.identity())
-            .chain(worker)
             .chain(
                 self.blender
-                    .branches
+                    .owners
                     .iter()
                     .filter_map(Weak::upgrade)
                     .filter_map(|port| port.visual_cache_identity()),
@@ -341,13 +329,13 @@ impl KinewrightApp {
     }
 
     fn launch_blender(&mut self, request: Request, start: Start) {
-        let session = self.focused();
+        let session = self.focused_mut();
         if !request.current(session) {
             self.status = STALE.into();
             return;
         }
         let work = request.clone();
-        let analysis = session.analysis();
+        let analysis = session.branch_media().analysis;
         #[cfg(test)]
         let responder = session.blender.responder.clone();
         let result = self.blender_worker(request.access.clone(), move |cancelled| {
