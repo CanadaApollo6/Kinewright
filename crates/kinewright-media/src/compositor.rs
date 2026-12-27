@@ -933,7 +933,7 @@ pub struct Compositor {
     domain_frame: Option<i64>,
     replace_pipeline: wgpu::RenderPipeline,
     picture_pipelines: picture_passes::PicturePipelines,
-    model_pipeline: OnceLock<wgpu::RenderPipeline>,
+    model_pipelines: model::Pipelines,
     particle_pipeline: OnceLock<wgpu::RenderPipeline>,
     particle_tile_pipeline: OnceLock<wgpu::RenderPipeline>,
     lut_cache: Mutex<HashMap<PathBuf, CachedCubeLut>>,
@@ -1335,6 +1335,7 @@ struct FrameResources {
     pictures: Vec<picture_passes::PictureJob>,
     particles: Vec<particles::Draw>,
     models: Vec<model::Pass>,
+    _pick: Option<model::PickResources>,
     /// MO2 R28 (ME16): set when the readback wait ended without completion
     /// (a poll error, device loss); true once the submission completes.
     pending: Option<Arc<AtomicBool>>,
@@ -1890,7 +1891,7 @@ impl Compositor {
             pipeline,
             replace_pipeline,
             picture_pipelines: picture_passes::PicturePipelines::default(),
-            model_pipeline: OnceLock::new(),
+            model_pipelines: model::Pipelines::default(),
             particle_pipeline: OnceLock::new(),
             particle_tile_pipeline: OnceLock::new(),
             lut_cache: Mutex::new(HashMap::new()),
