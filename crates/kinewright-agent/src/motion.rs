@@ -1156,6 +1156,7 @@ mod tests {
             duration: TimeCode(duration),
             color_context: ColorContext::default(),
             lut_assets: Vec::new(),
+            model_assets: Vec::new(),
         }
     }
 

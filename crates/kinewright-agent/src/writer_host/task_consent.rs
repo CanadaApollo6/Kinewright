@@ -218,6 +218,7 @@ fn class_name(name: &str) -> Option<&'static str> {
         | "add_solid_clip"
         | "set_solid_color"
         | "add_shape_clip"
+        | "add_model_clip"
         | "add_particle_clip"
         | "set_shape_kind"
         | "set_track_sync_lock"
@@ -240,6 +241,7 @@ fn inverse_class(op: &Operation) -> Option<&'static str> {
         | "add_title"
         | "add_solid_clip"
         | "add_shape_clip"
+        | "add_model_clip"
         | "add_particle_clip"
         | "add_adjustment_clip"
         | "add_freeze_frame" => "clip_removal",

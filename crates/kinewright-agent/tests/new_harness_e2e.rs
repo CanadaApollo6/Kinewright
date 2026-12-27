@@ -262,5 +262,6 @@ fn fixture_document() -> Document {
         duration: TimeCode(150),
         color_context: kinewright_core::ColorContext::default(),
         lut_assets: Vec::new(),
+        model_assets: Vec::new(),
     }
 }

@@ -345,7 +345,10 @@ impl<'a> Layer<'a> {
     /// Where the layer changes. Its start, its end and each key split a still
     /// part, so whatever moves with the ending is never inside one.
     fn moves(&self, title: Option<&Title>) -> Vec<Range<i64>> {
-        if matches!(self.clip.content, ClipContent::Particles(_)) {
+        if matches!(
+            self.clip.content,
+            ClipContent::Model(_) | ClipContent::Particles(_)
+        ) {
             return vec![self.span(0, self.length)];
         }
         let mut spans = vec![self.span(0, 0), self.span(self.length, self.length)];

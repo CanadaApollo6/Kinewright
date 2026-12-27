@@ -751,6 +751,7 @@ fn ensure_match_domain(document: &Document, clip: &Clip, at: TimeCode) -> Result
             }
             Layer::Title(_)
             | Layer::Shape(_)
+            | Layer::Model(_)
             | Layer::Particles(_)
             | Layer::Solid(_)
             | Layer::Adjustment(_) => Ok(()),
@@ -2465,6 +2466,7 @@ mod tests {
             duration: TimeCode(60),
             color_context: ColorContext::default(),
             lut_assets: Vec::new(),
+            model_assets: Vec::new(),
         }
     }
 
