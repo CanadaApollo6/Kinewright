@@ -114,6 +114,12 @@ fn a_failed_save_keeps_the_current_decisions_and_a_fork_can_revise_them() {
         "revise d1.1 Focus on the receiver | For the short version",
     );
     assert_eq!(std::fs::read(original_log).unwrap(), bytes);
+    assert!(
+        !kinewright_project::discovery_path_for_project(Some(&original))
+            .unwrap()
+            .exists(),
+        "Original claim survived Save As"
+    );
     editor.app.open_project(&original);
     let reopened = editor.app.focused().standing_decisions().unwrap();
     assert_eq!(reopened.encode(), history.encode());
@@ -197,4 +203,40 @@ fn discarding_and_merging_local_chat_edits_leave_decisions_alone() {
             "Show the pass"
         );
     }
+}
+
+#[test]
+fn a_busy_save_as_releases_its_claim_and_preserves_the_original_project() {
+    let dir = TempDirectory::new("decisions-busy");
+    let mut editor = Bench::on(project());
+    let old = dir.path("original.kinewright");
+    let new = dir.path("copy.kinewright");
+    editor.app.write_project(&old).unwrap();
+    record(&mut editor, "style Leave the pauses");
+    let slot = std::sync::Arc::clone(&editor.app.focused().agent_project_path);
+    let busy = slot.read().unwrap();
+    let error = editor.app.write_project(&new).unwrap_err();
+    assert!(error.to_string().contains("busy"), "{error}");
+    assert_eq!(busy.as_ref(), Some(&old));
+    drop(busy);
+    assert!(!new.exists());
+    let discovery = kinewright_project::lockfile::discovery_path_for_project(Some(&new)).unwrap();
+    assert!(
+        !discovery.exists(),
+        "Save As left its temporary claim behind"
+    );
+    let history = editor.app.focused().standing_decisions().unwrap();
+    assert_eq!(history.standing()[0]["text"], "Leave the pauses");
+    editor.app.write_project(&new).unwrap();
+    let log = editor.app.focused().sidecar.decisions.log().unwrap();
+    assert_eq!(log.warning(), None);
+    assert_eq!(
+        editor
+            .app
+            .focused()
+            .standing_decisions()
+            .unwrap()
+            .standing(),
+        history.standing()
+    );
 }

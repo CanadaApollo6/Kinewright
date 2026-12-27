@@ -1411,6 +1411,9 @@ impl Recovery {
             {
                 self.journal = JournalLifecycle::Recording(successor);
                 self.remove_journal(&predecessor);
+                if let Some(previous) = predecessor.authority {
+                    previous.release_if_last();
+                }
             }
         }
         Ok(())

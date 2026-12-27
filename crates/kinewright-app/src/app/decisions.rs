@@ -24,9 +24,9 @@ impl ProjectSession {
             .project_path
             .as_deref()
             .is_some_and(|path| writer.names_project(path))
-            || !self
+            || self
                 .legacy_media()
-                .is_some_and(|grant| grant.check().is_ok())
+                .is_none_or(|grant| grant.check().is_err())
         {
             return Err("Reopen the project to use decisions.".into());
         }

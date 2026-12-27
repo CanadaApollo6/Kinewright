@@ -115,6 +115,8 @@ pub fn save_headless(
             release_temporary_writer(writer);
         }
         sidecar.decisions = prior_decisions;
+    } else if let Some(previous) = old_authority {
+        previous.release_if_last();
     }
     result.map(|mut report| {
         report.project.path = path.to_path_buf();
@@ -300,6 +302,10 @@ mod tests {
             assert_eq!(token == head, target == &path);
             assert_eq!(events.encode(), history.encode());
         }
+        assert!(
+            writer.discovery.exists(),
+            "the caller still holds the source"
+        );
         let on_disk = read_local_project(&writer).unwrap();
         assert_eq!(
             Log::open(&writer, &on_disk)
@@ -309,6 +315,43 @@ mod tests {
                 .0,
             head
         );
+    }
+
+    #[test]
+    fn save_as_releases_the_source_held_by_the_session_alone() {
+        let dir = TempDirectory::new("decisions-save-retire");
+        let path = dir.path("original.kinewright");
+        let second = dir.path("copy.kinewright");
+        let recovery = dir.path("recovery");
+        std::fs::create_dir(&recovery).unwrap();
+        let doc = Document::default();
+        write_project_document(&doc, &path, None).unwrap();
+        let (mut sidecar, mut admission) = loaded_session(&path);
+        for target in [&path, &second] {
+            let prev = sidecar.saved_digest.clone();
+            let report = save_headless(
+                &doc,
+                &admission,
+                target,
+                None,
+                &mut sidecar,
+                &prev,
+                TimelineRevision::default(),
+                &recovery,
+                None,
+            )
+            .unwrap();
+            assert_eq!(report.project.decision_notice, None);
+            let owner = sidecar.authority.as_ref().unwrap();
+            assert!(owner.discovery.exists());
+            admission = crate::decisions::read_local_project(owner).unwrap();
+        }
+        let reopened = crate::lockfile::acquire_gui_project_lock(&path).unwrap();
+        assert!(
+            reopened.reclaimed.is_none(),
+            "Save As left the source claim behind"
+        );
+        reopened.handle.release().unwrap();
     }
 
     #[test]

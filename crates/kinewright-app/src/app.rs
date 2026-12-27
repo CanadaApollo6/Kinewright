@@ -1663,10 +1663,6 @@ impl KinewrightApp {
     /// Returns the typed serialization, write or authority refusal. A store-root refusal is
     /// not fatal: the project is saved and its imported looks report `missing`
     /// until the root is usable.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "one save path, like `new` and `create`"
-    )]
     pub(crate) fn write_project(
         &mut self,
         path: &Path,
@@ -1720,6 +1716,23 @@ impl KinewrightApp {
             .writer_for(Some(path))
             .map_err(ProjectSaveError::Write)?
             .ok_or_else(|| ProjectSaveError::Write("missing legacy writer".into()))?;
+        let result = self.write_locked_project(path, save_as, &writer);
+        if result.is_err() {
+            writer.release_if_last();
+        }
+        result
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one save path, like `new` and `create`"
+    )]
+    fn write_locked_project(
+        &mut self,
+        path: &Path,
+        save_as: bool,
+        writer: &kinewright_project::LockfileHandle,
+    ) -> Result<ProjectSaveReport, ProjectSaveError> {
         writer.verify().map_err(|_| ProjectSaveError::LockLost {
             path: path.to_path_buf(),
         })?;
@@ -1866,7 +1879,7 @@ impl KinewrightApp {
             let report = kinewright_project::project::write_local_project(
                 &json,
                 to_write,
-                &writer,
+                writer,
                 previous_store.as_ref(),
                 &histories,
                 old_writer.as_ref(),
@@ -1908,6 +1921,9 @@ impl KinewrightApp {
         }
         report.path = path.to_path_buf();
         self.adopt_saved_path(path, &new_digest, document);
+        if let Some(previous) = old_writer {
+            previous.release_if_last();
+        }
 
         if let Some(reason) = &report.lut_store_error {
             // Appendix B row 3: the project **was** saved.

@@ -326,6 +326,16 @@ impl LockfileHandle {
         }
     }
 
+    /// Retire this writer after a failed save or a completed handoff.
+    /// A caller or journal that still holds the writer keeps its discovery.
+    pub fn release_if_last(self) {
+        if Arc::strong_count(&self.file) == 1
+            && let Err(error) = self.release()
+        {
+            eprintln!("Could not release the project claim. {error}");
+        }
+    }
+
     /// Release: remove the discovery while holding the flock, then drop —
     /// the drop unlocks explicitly, so the release lands even when a
     /// forked child still holds a duplicate of the open description.
