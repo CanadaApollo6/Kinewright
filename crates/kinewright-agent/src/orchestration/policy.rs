@@ -2686,10 +2686,16 @@ mod tests {
                 allowed.scope.objects.insert(format!("clip:{}", clip.id));
             }
         }
-        allowed.scope.objects.insert(format!("composite:{outer}"));
-        allowed
-            .validate_batch(&document, &[audio(2, -40).inside(SHOT)])
-            .unwrap();
+        // No permission to edit the silent screen or its containing shot.
+        allowed.scope.objects.remove(&format!("clip:{clip}"));
+        allowed.scope.objects.remove("track:20");
+        allowed.scope.tracks.remove("track:20");
+        allowed.scope.objects.remove(&format!("composite:{outer}"));
+        let change = [audio(2, -40).inside(SHOT)];
+        allowed.validate_batch(&document, &change).unwrap();
+        let mut edited = document.clone();
+        apply_batch(&mut edited, &change).unwrap();
+        allowed.validate_history_change(&edited, &document).unwrap();
     }
 
     #[test]
