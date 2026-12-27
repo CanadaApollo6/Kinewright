@@ -567,84 +567,112 @@ fn three_point_routes_check_models_under_the_destination_and_across_sync_locks()
     }
 }
 
+fn cut_under_model(at: i64, depth: u64) -> (Core, TimelineBranch, TimelineBranch, Operation) {
+    let (live, _) = scene();
+    let mut video = tests::asset(1);
+    video.fps = live_snapshot(&live).1.fps;
+    let asset = video.id;
+    commit(
+        &live,
+        vec![
+            Operation::AddAsset { asset: video },
+            Operation::AddClip {
+                track: TrackId(1),
+                asset,
+                at: TimeCode(0),
+                source: TimeCode(0)..TimeCode(30),
+            },
+        ],
+    );
+    let early = TimelineBranch::fork("Before the overlay", &live, false).unwrap();
+    let mut layers = vec![import("a")];
+    for i in 1..=depth {
+        let layer = i + 2;
+        layers.push(Operation::AddTrack {
+            track: track(layer),
+        });
+        layers.push(if i == depth {
+            Operation::AddModelClip {
+                track: TrackId(layer),
+                timeline_start: TimeCode(at),
+                duration: TimeCode(5),
+                model_asset: MODEL,
+                effects: vec![],
+            }
+        } else {
+            solid(layer, at)
+        });
+        layers.push(Operation::SetClipParent {
+            clip: ClipId(i + 1),
+            parent: Some(ClipId(i)),
+            keep_at: None,
+            offset: None,
+        });
+    }
+    commit(&live, layers);
+    let branch = TimelineBranch::fork("Cut under a model", &live, false).unwrap();
+    let cut = Operation::ThreePointEdit {
+        track: TrackId(1),
+        asset,
+        source_in: Some(TimeCode(0)),
+        source_out: None,
+        timeline_in: Some(TimeCode(5)),
+        timeline_out: Some(TimeCode(10)),
+        mode: ThreePointMode::Overwrite,
+    };
+    commit(&early.core(), vec![cut.clone()]);
+    commit(&branch.core(), vec![cut.clone()]);
+    let doc = branch.compare().unwrap().document;
+    let parent = doc.clip(ClipId(2)).unwrap().parent_clip().unwrap();
+    assert_eq!(
+        doc.clip(parent).unwrap().timeline_start,
+        TimeCode(if at == 0 { 0 } else { 10 })
+    );
+    if depth > 1 {
+        // Only the top link changes. The model still follows the same solid.
+        assert_eq!(
+            doc.clip(ClipId(depth + 1)).unwrap().parent_clip(),
+            Some(ClipId(depth))
+        );
+    }
+    (live, early, branch, cut)
+}
+
 #[test]
 fn overwriting_footage_checks_only_model_children_moved_to_another_fragment() {
-    for at in [0, 20] {
-        let (live, _) = scene();
-        let mut video = tests::asset(1);
-        video.fps = live_snapshot(&live).1.fps;
-        let asset_id = video.id;
+    for depth in [1, 2, kinewright_core::PARENT_DEPTH_MAX as u64] {
+        let (live, _, branch, _) = cut_under_model(0, depth);
         commit(
             &live,
-            vec![
-                Operation::AddAsset { asset: video },
-                Operation::AddClip {
-                    track: TrackId(1),
-                    asset: asset_id,
-                    at: TimeCode(0),
-                    source: TimeCode(0)..TimeCode(30),
-                },
-                Operation::AddTrack { track: track(3) },
-            ],
+            vec![Operation::UpdateModelAsset { asset: asset("b") }],
         );
-        let early = TimelineBranch::fork("Before the overlay", &live, false).unwrap();
-        commit(
-            &live,
-            vec![
-                import("a"),
-                Operation::AddModelClip {
-                    track: TrackId(3),
-                    timeline_start: TimeCode(at),
-                    duration: TimeCode(5),
-                    model_asset: MODEL,
-                    effects: vec![],
-                },
-                Operation::SetClipParent {
-                    clip: ClipId(2),
-                    parent: Some(ClipId(1)),
-                    keep_at: None,
-                    offset: None,
-                },
-            ],
-        );
-        let branch = TimelineBranch::fork("Cut under a model", &live, false).unwrap();
-        let cut = Operation::ThreePointEdit {
-            track: TrackId(1),
-            asset: asset_id,
-            source_in: Some(TimeCode(0)),
-            source_out: None,
-            timeline_in: Some(TimeCode(5)),
-            timeline_out: Some(TimeCode(10)),
-            mode: ThreePointMode::Overwrite,
-        };
-        commit(&early.core(), vec![cut.clone()]);
-        commit(&branch.core(), vec![cut.clone()]);
-        let doc = branch.compare().unwrap().document;
-        let parent = doc.clip(ClipId(2)).unwrap().parent_clip().unwrap();
-        assert_eq!(
-            doc.clip(parent).unwrap().timeline_start,
-            TimeCode(if at == 0 { 0 } else { 10 })
-        );
-        if at == 0 {
-            commit(
-                &live,
-                vec![Operation::UpdateModelAsset { asset: asset("b") }],
-            );
-            let (revision, _) = live_snapshot(&live);
-            assert!(matches!(
-                branch.cherry_pick_into(&live, revision, &[1]),
-                Ok(BranchApplyOutcome::Applied { .. })
-            ));
-        } else {
-            refuse_after_change(&live, &branch);
+        let (revision, _) = live_snapshot(&live);
+        assert!(matches!(
+            branch.cherry_pick_into(&live, revision, &[1]),
+            Ok(BranchApplyOutcome::Applied { .. })
+        ));
+
+        let (live, _, branch, _) = cut_under_model(20, depth);
+        refuse_after_change(&live, &branch);
+    }
+}
+
+#[test]
+fn overwriting_footage_on_retry_checks_models_carried_by_a_later_overlay() {
+    for depth in [1, 2, kinewright_core::PARENT_DEPTH_MAX as u64] {
+        for at in [0, 20] {
+            let (live, early, _, cut) = cut_under_model(at, depth);
             let before = live_snapshot(&live);
-            assert_eq!(
+            let result =
                 early
                     .proposal_origin()
-                    .rebase(&live, before.0, early.base_revision(), vec![cut]),
-                Err(BranchError::ModelDependencyChanged)
-            );
-            assert_eq!(live_snapshot(&live), before);
+                    .rebase(&live, before.0, early.base_revision(), vec![cut]);
+            if at == 0 {
+                assert!(matches!(result, Ok(BranchApplyOutcome::Applied { .. })));
+            } else {
+                assert_eq!(result, Err(BranchError::ModelDependencyChanged));
+                assert_eq!(live_snapshot(&live), before);
+            }
         }
     }
 }

@@ -282,7 +282,7 @@ fn source_change_waits_for_update_and_save_as_retains_both_versions_for_undo() {
     bench.app.redo();
     bench.settle();
     assert_eq!(bench.document(), updated);
-    assert!(latest == proof(&bench));
+    assert_eq!(latest, proof(&bench));
 
     let missing = dir.path("without-assets.kinewright");
     std::fs::copy(&copy, &missing).unwrap();
