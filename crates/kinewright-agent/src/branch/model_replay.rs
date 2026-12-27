@@ -113,8 +113,8 @@ fn binding(document: &Document, clip: Option<ClipId>, model: ModelAssetId) -> Mo
 }
 
 /// A split or removal can send a child to another fragment, even on a
-/// different track. Compare the links Core actually rewrote. A child still
-/// following its original parent is independent of the cut.
+/// different track. Inspect the links Core rewrote and every layer carried
+/// by those links. Layers on the untouched side of a cut stay independent.
 pub(super) fn advance<'a>(
     document: &'a mut Document,
     operation: &Operation,
@@ -130,17 +130,30 @@ pub(super) fn advance<'a>(
     operation.apply_to_unpublished(document).ok()?;
     let mut moved = BTreeSet::new();
     if !previous.is_empty() {
-        let children = document
+        let changed: BTreeSet<_> = document
             .every_clip()
             .filter(|clip| {
                 previous
                     .get(&clip.id)
                     .is_some_and(|id| Some(*id) != clip.parent_clip())
             })
+            .map(|clip| clip.id)
             .collect();
-        visit_sources(document, children, vec![], vec![], |clip, model| {
-            moved.insert(binding(document, clip, model));
-        });
+        if !changed.is_empty() {
+            let children = document
+                .every_clip()
+                .filter(|clip| {
+                    // The first changed link in a chain is reachable through
+                    // the old links, including when its new parent is absent.
+                    std::iter::successors(Some(clip.id), |id| previous.get(id).copied())
+                        .take(kinewright_core::PARENT_DEPTH_MAX + 1)
+                        .any(|id| changed.contains(&id))
+                })
+                .collect();
+            visit_sources(document, children, vec![], vec![], |clip, model| {
+                moved.insert(binding(document, clip, model));
+            });
+        }
     }
     Some(moved)
 }
