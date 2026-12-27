@@ -27,6 +27,7 @@ pub(crate) fn model_project() -> Document {
                 sha256: "a".repeat(64),
                 byte_len: 128,
                 triangles: 1,
+                parts: None,
                 animation: None,
                 ignored_extensions: Vec::new(),
             },
@@ -164,4 +165,60 @@ fn keyed_model_values_edit_in_display_units_and_respect_clip_bounds() {
             assert_eq!(bench.document(), before);
         }
     }
+}
+
+#[test]
+fn model_floor_is_optional_and_preserves_keys_when_switched_off() {
+    use kinewright_core::{MODEL_FLOOR_EFFECT, ModelFloorLook};
+    let mut bench = bench();
+    bench.screen.y = 2200.0;
+    let before = bench.document();
+    bench.frame(Vec::new(), KinewrightApp::inspector);
+    assert!(bench.shows("Floor"));
+    assert!(!super::is_effect_insertable(MODEL_FLOOR_EFFECT));
+    assert!(bench.rect("tilt_tenths").is_none());
+    bench.press("model_floor", KinewrightApp::inspector);
+    bench.settle();
+    let added = bench.document();
+    assert_eq!(
+        ModelFloorLook::of(&model(&bench).effects),
+        Some(ModelFloorLook::default())
+    );
+    bench.app.undo();
+    bench.settle();
+    assert_eq!(bench.document(), before);
+    bench.app.redo();
+    bench.settle();
+    assert_eq!(bench.document(), added);
+    for (name, input, expected) in [
+        ("height_basis_points", "-12.34 %", -1234),
+        ("tilt_tenths", "-15.6°", -156),
+        ("opacity_basis_points", "51.43 %", 5143),
+        ("softness_basis_points", "7.45 %", 745),
+    ] {
+        enter(&mut bench, name, input);
+        key(&mut bench, name);
+        let effect = model(&bench)
+            .effects
+            .iter()
+            .find(|e| e.name == MODEL_FLOOR_EFFECT)
+            .unwrap();
+        let keys = &effect.keyframes[name].keyframes;
+        assert_eq!(keys.len(), 1);
+        assert_eq!((keys[0].at, keys[0].value), (TimeCode(10), expected));
+    }
+    let keyed = bench.document();
+    for expected in [false, true] {
+        bench.press("model_floor", KinewrightApp::inspector);
+        bench.settle();
+        assert_eq!(
+            ModelFloorLook::of(&model(&bench).effects).is_some(),
+            expected
+        );
+    }
+    assert_eq!(bench.document(), keyed);
+    bench.app.focused_mut().selected_clip = Some(PLATE);
+    bench.frame(Vec::new(), KinewrightApp::inspector);
+    assert!(!bench.shows("Floor"));
+    assert!(bench.rect("tilt_tenths").is_none());
 }

@@ -3303,9 +3303,9 @@ impl KinewrightApp {
                     }
                     ClipContent::Shape(shape) => Some(shape.label().to_owned()),
                     ClipContent::Particles(preset) => Some(preset.label().to_owned()),
-                    ClipContent::Model(id) => {
-                        document.model_asset(*id).map(|asset| asset.title.clone())
-                    }
+                    ClipContent::Model(model) => document
+                        .model_asset(model.asset())
+                        .map(|asset| asset.title.clone()),
                     ClipContent::Adjustment | ClipContent::Solid(_) => None,
                 }
             }
@@ -5497,6 +5497,10 @@ pub(crate) fn operation_status(operation: &Operation) -> String {
         } => {
             format!("Added model {model_asset} to track {track}")
         }
+        Operation::SetModelScreen { clip, screen } => match screen {
+            Some(screen) => format!("Showing shot {} on model clip {clip}", screen.shot),
+            None => format!("Cleared screen on model clip {clip}"),
+        },
         Operation::RemoveLutAsset { lut_asset } => {
             format!("Removed LUT asset {lut_asset}")
         }

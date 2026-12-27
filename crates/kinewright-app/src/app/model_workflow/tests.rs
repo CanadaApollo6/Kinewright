@@ -171,7 +171,10 @@ fn card_drag_places_selects_and_renders_the_layer_only_in_the_open_timeline() {
             .unwrap_or_else(|| panic!("{}", bench.app.status));
         let view = session.view();
         let clip = view.clip(selected).unwrap();
-        assert_eq!(clip.content, ClipContent::Model(before.model_assets[0].id));
+        assert_eq!(
+            clip.content,
+            ClipContent::Model(before.model_assets[0].id.into())
+        );
         assert_eq!(clip.timeline_start, TimeCode(10));
         assert_eq!(view.clip_duration(clip).unwrap(), TimeCode(60));
         assert_eq!(session.position, TimeCode(10));
