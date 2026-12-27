@@ -1779,3 +1779,5 @@ fn pick_concurrent_workers_share_compositor_and_retire_cleanly() {
 }
 
 mod floor_tests;
+
+mod screen;
