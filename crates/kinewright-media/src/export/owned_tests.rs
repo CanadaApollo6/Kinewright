@@ -1690,7 +1690,18 @@ fn sample_split_retains_aac_across_sdr_and_owned_hlg_delivery() {
     }
     .apply(&mut doc)
     .unwrap();
-    assert_eq!(last_track_clip_ids(&doc).len(), 2);
+    let pieces: Vec<_> = doc
+        .tracks
+        .last()
+        .unwrap()
+        .clips
+        .iter()
+        .map(|clip| {
+            let audio = clip.sample_audio().unwrap();
+            (audio.at, audio.source.clone())
+        })
+        .collect();
+    assert_eq!(pieces, [(3203, 37..4842), (8008, 4842..24_037)]);
     doc.color_context = kinewright_core::ColorContext::hdr_rec2020();
     let still = &mut doc.media_pool[1].color_description;
     still.matrix = kinewright_core::ColorMatrix::Rgb;
