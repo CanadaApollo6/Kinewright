@@ -16,6 +16,7 @@ use crate::{TimelineModelLayer, sha256::FileStamp};
 #[derive(Debug, Default)]
 pub(crate) struct PublishedModels {
     stores: VecDeque<PublishedStore>,
+    previews: VecDeque<PublishedStore>,
 }
 
 #[derive(Debug)]
@@ -34,6 +35,8 @@ impl PublishedModels {
     ) {
         let owner = grant.identity();
         self.stores.retain(|entry| entry.owner != owner);
+        self.previews
+            .retain(|entry| entry.owner != owner || entry.store.as_ref() == store);
         if !assets.is_empty() {
             self.stores.push_front(PublishedStore {
                 owner,
@@ -44,25 +47,60 @@ impl PublishedModels {
         }
     }
 
+    pub(crate) fn publish_preview(
+        &mut self,
+        grant: &LegacyMediaGrant,
+        assets: &[ModelAsset],
+        store: &ModelStore,
+    ) {
+        let owner = grant.identity();
+        if assets.is_empty()
+            || self
+                .stores
+                .iter()
+                .any(|entry| entry.owner == owner && entry.store.as_ref() != store)
+        {
+            return;
+        }
+        let hashes = assets.iter().map(|asset| asset.sha256.clone()).collect();
+        self.previews.retain(|entry| {
+            entry.owner != owner || (entry.store.as_ref() == store && entry.hashes != hashes)
+        });
+        self.previews.push_front(PublishedStore {
+            owner,
+            store: Arc::new(store.clone()),
+            hashes,
+        });
+        self.previews.truncate(64);
+    }
+
     pub(crate) fn bind(
         &self,
         grant: Option<&LegacyMediaGrant>,
         assets: &[ModelAsset],
     ) -> ModelBindings {
-        let Some(entry) = grant.and_then(|grant| {
-            self.stores
-                .iter()
-                .find(|entry| entry.owner == grant.identity())
-        }) else {
+        let Some(grant) = grant else {
             return ModelBindings::default();
         };
-        let locations = assets
+        let owner = grant.identity();
+        let mut locations = HashMap::new();
+        for entry in self
+            .stores
             .iter()
-            .filter(|a| entry.hashes.contains(&a.sha256))
-            .map(|a| (a.sha256.clone(), Arc::clone(&entry.store)))
-            .collect();
+            .chain(&self.previews)
+            .filter(|entry| entry.owner == owner)
+        {
+            for asset in assets {
+                if entry.hashes.contains(&asset.sha256) {
+                    locations.insert(asset.sha256.clone(), Arc::clone(&entry.store));
+                }
+            }
+            if locations.len() == assets.len() {
+                break;
+            }
+        }
         ModelBindings {
-            owner: Some(entry.owner),
+            owner: Some(owner),
             locations,
         }
     }
@@ -201,4 +239,46 @@ fn check(grant: &LegacyMediaGrant, cancelled: bool) -> Result<(), MediaError> {
     }
     grant.check()?;
     crate::locator::check()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kinewright_core::{MediaSourceOrigin, ModelAssetId};
+
+    #[test]
+    fn branch_preview_keeps_the_live_catalog_bound_to_its_own_directory() {
+        let dir = crate::test_support::TempDirectory::new("model-live-branch");
+        let store = ModelStore::for_project(&dir.path("project.kinewright")).unwrap();
+        let elsewhere = ModelStore::for_project(&dir.path("other.kinewright")).unwrap();
+        let owner = MediaSourceOrigin::new_project().legacy_media().unwrap();
+        let mut table = PublishedModels::default();
+        let catalog = |hash: &str| {
+            [ModelAsset {
+                id: ModelAssetId(1),
+                sha256: hash.repeat(64),
+                byte_len: 100,
+                title: "A".into(),
+                source_path: "/example.glb".into(),
+                triangles: 1,
+                animation: None,
+                ignored_extensions: vec![],
+            }]
+        };
+        let live = catalog("a");
+        let branch = catalog("b");
+        table.publish(&owner, &live, &store);
+        assert!(table.bind(Some(&owner), &branch).locations.is_empty());
+        table.publish_preview(&owner, &branch, &store);
+        for assets in [&live, &branch] {
+            let binding = table.bind(Some(&owner), assets);
+            assert_eq!(*binding.locations[&assets[0].sha256], store);
+        }
+        table.publish(&owner, &live, &elsewhere);
+        assert!(table.bind(Some(&owner), &branch).locations.is_empty());
+        assert_eq!(
+            *table.bind(Some(&owner), &live).locations[&live[0].sha256],
+            elsewhere
+        );
+    }
 }

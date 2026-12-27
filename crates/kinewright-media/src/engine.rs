@@ -2149,9 +2149,11 @@ impl Analysis for SessionMedia {
         if let Ok(grant) = self.legacy_grant()
             && let Ok(_access) = self.locator_access()
             && let Ok(store) = crate::ModelStore::for_project(project_path)
+            && let Ok(mut published) = self.engine.lut_lattices.write()
         {
-            self.engine
-                .set_model_store(&grant, &document.model_assets, &store);
+            published
+                .models
+                .publish_preview(&grant, &document.model_assets, &store);
         }
     }
 
