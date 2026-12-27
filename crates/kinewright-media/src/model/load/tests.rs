@@ -774,3 +774,28 @@ fn sub_key_motion_at_a_large_offset_is_continuous() {
         close(at(0.25), end * if cubic { 0.15625 } else { 0.25 });
     }
 }
+
+#[test]
+fn unchanged_parent_rotation_keeps_the_distant_child_at_its_bind_center() {
+    let mut file = Fixture::triangle();
+    let rotation = [0., 0., 3_f32.sqrt() / 2., 0.5];
+    file.root["nodes"] = json!([
+        {"rotation":rotation,"children":[1]},
+        {"mesh":0,"translation":[1_000_000,0,0],"scale":[0.01,0.01,0.01]}
+    ]);
+    let input = file.floats("SCALAR", &[0., 1.]);
+    file.root["accessors"][input]["min"] = json!([0]);
+    file.root["accessors"][input]["max"] = json!([1]);
+    let output = file.floats("VEC4", &rotation.repeat(2));
+    file.root["animations"] = json!([{
+        "channels":[{"target":{"node":0,"path":"rotation"},"sampler":0}],
+        "samplers":[{"input":input,"output":output,"interpolation":"STEP"}]
+    }]);
+    let scene = file.load().unwrap();
+    close(
+        scene.pose(0.5).unwrap()[0]
+            .transform
+            .transform_point3(Vec3::ZERO),
+        Vec3::ZERO,
+    );
+}
