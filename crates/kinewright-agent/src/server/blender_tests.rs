@@ -136,7 +136,11 @@ mod blender_tools {
                 name: "phone Wide".into(),
                 duration: TimeCode(count.into()),
                 fps: Rational::new(24, 1).unwrap(),
-                kind: MediaKind::Video,
+                kind: if count == 1 {
+                    MediaKind::Image
+                } else {
+                    MediaKind::Video
+                },
                 resolution: Some((settings.width, settings.height)),
                 source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
                 color_description: kinewright_core::ColorDescription::default(),
@@ -438,6 +442,7 @@ mod blender_tools {
                 }
                 assert_eq!(bench.calls(), Vec::<String>::new(), "{kind}");
                 bench.asked_nothing();
+                assert_eq!(bench.handler.confirmations.take_blender_setup(), None);
                 assert_eq!(bench.document(), before);
             }
         }
@@ -533,11 +538,58 @@ mod blender_tools {
     }
 
     #[test]
+    fn a_full_catalog_still_recognizes_a_file_already_in_the_project() {
+        let bench = Bench::new();
+        let limit = u64::try_from(BlenderScene::PROJECT_LIMIT).unwrap();
+        for id in 1..=limit {
+            let mut operation = set_scene("a", None);
+            let Operation::SetBlenderScene { scene, .. } = &mut operation else {
+                unreachable!()
+            };
+            scene.id = BlenderSceneId(id);
+            bench.edit(operation);
+        }
+        let before = bench.document();
+        let (reply, _) = bench.answering(true, || (), || bench.body(TOOLS[0], &import(limit)));
+        assert_eq!(reply["reused_existing_scene"], true, "{reply}");
+        assert_eq!(reply["applied"], false);
+        bench.fake.scripts.store(true, Ordering::SeqCst);
+        let full = bench.body(
+            TOOLS[0],
+            &json!({"script": "import bpy", "expected_revision": limit}),
+        );
+        assert_eq!(full["code"], "too_many_blender_scenes");
+        assert_eq!(bench.document(), before);
+    }
+
+    #[test]
+    fn setup_is_coalesced_per_project_and_dropped_with_other_requests() {
+        let broker = ConfirmationBroker::default();
+        let project = Path::new(PROJECT);
+        broker.request_blender_setup(project, true);
+        broker.request_blender_setup(project, false);
+        assert_eq!(
+            broker.take_blender_setup(),
+            Some((project.to_owned(), true))
+        );
+        broker.request_blender_setup(project, true);
+        let next = project.with_file_name("next.kinewright");
+        broker.request_blender_setup(&next, false);
+        assert_eq!(broker.take_blender_setup(), Some((next, false)));
+        broker.request_blender_setup(project, true);
+        broker.reject_all("Project closed");
+        assert_eq!(broker.take_blender_setup(), None);
+    }
+
+    #[test]
     fn a_script_runs_only_where_a_person_already_allowed_it() {
         let bench = Bench::new();
         let script = json!({"script": "import bpy", "expected_revision": 0});
         let refused = bench.body("inspect_blender_scene", &script);
         assert_eq!(refused["code"], "scripts_not_allowed");
+        let editor = bench.handler.confirmations.clone();
+        assert_eq!(editor.take_blender_setup(), Some((PROJECT.into(), true)));
+        assert_eq!(editor.take_blender_setup(), None);
         assert_eq!(bench.calls(), Vec::<String>::new());
         bench.fake.scripts.store(true, Ordering::SeqCst);
         let made = bench.body("inspect_blender_scene", &script);
@@ -548,6 +600,38 @@ mod blender_tools {
             bench.document().blender_scenes[0].source_path,
             "Generated in Blender"
         );
+    }
+
+    #[test]
+    fn revoking_scripts_during_creation_discards_the_result() {
+        let bench = Bench::new();
+        let fake = Arc::clone(&bench.fake);
+        fake.scripts.store(true, Ordering::SeqCst);
+        bench.during(move || fake.scripts.store(false, Ordering::SeqCst));
+        let reply = bench.body(
+            TOOLS[0],
+            &json!({"script": "import bpy", "expected_revision": 0}),
+        );
+        assert_eq!(reply["code"], "scripts_not_allowed", "{reply}");
+        assert_eq!(bench.calls(), ["create import bpy"]);
+        assert!(bench.document().blender_scenes.is_empty());
+        assert_eq!(bench.handler.confirmations.take_blender_setup(), None);
+    }
+
+    #[test]
+    fn a_single_frame_range_adds_a_still_while_a_preview_does_not() {
+        let bench = Bench::with_scene();
+        let reply = bench.body(TOOLS[1], &json!({"scene": 1, "frame": 5}));
+        assert!(reply.get("code").is_none(), "{reply}");
+        let before = bench.document();
+        assert!(before.media_pool.is_empty());
+        let result = bench.body(TOOLS[2], &json!({"scene": 1, "start": 5, "end": 5}));
+        assert_eq!(result["applied"], true, "{result}");
+        let after = bench.document();
+        assert_eq!(after.media_pool.len(), 1);
+        assert_eq!(after.media_pool[0].kind, MediaKind::Image);
+        assert_eq!(after.media_pool[0].duration, TimeCode(1));
+        assert_eq!(after.tracks, before.tracks);
     }
 
     #[test]
@@ -580,10 +664,15 @@ mod blender_tools {
         ] {
             assert_eq!(bench.body(tool, &args)["code"], code, "{args}");
         }
+        assert_eq!(bench.handler.confirmations.take_blender_setup(), None);
         bench.fake.approved.store(false, Ordering::SeqCst);
         for tool in TOOLS {
             for args in arguments(tool) {
                 assert_eq!(bench.body(tool, &args)["code"], "blender_not_approved");
+                assert_eq!(
+                    bench.handler.confirmations.take_blender_setup(),
+                    Some((PROJECT.into(), false))
+                );
             }
         }
         assert_eq!(bench.calls(), Vec::<String>::new());
@@ -742,7 +831,6 @@ mod blender_tools {
             with(json!({"samples": 0})),
             with(json!({"start": 0})),
             with(json!({"end": 49})),
-            with(json!({"start": 5, "end": 5})),
             with(json!({"start": 6, "end": 5})),
         ] {
             assert_eq!(

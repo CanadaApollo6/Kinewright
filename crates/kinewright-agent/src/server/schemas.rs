@@ -2281,7 +2281,7 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         .with_annotations(rendering()),
         Tool::new(
             super::blender::CLIP,
-            "Render a frame range of a Blender scene in the project as one silent clip and add it to the bin. It is not placed: use the returned asset id in prepare_edit_plan. The same settings return the stored clip, unless fresh is true. A render can take many minutes. If it is stopped, the same call continues after the finished frames.",
+            "Render an inclusive frame range for a stored Blender scene and add the silent clip to the bin. A single frame adds a still. Place either with the returned asset id in prepare_edit_plan. Repeat with fresh set to false to reuse a clip or resume after user cancellation. Set fresh to true to render a separate take from the start.",
             schema_object::<super::blender::ClipArgs>(),
         )
         .with_annotations(rendering()),

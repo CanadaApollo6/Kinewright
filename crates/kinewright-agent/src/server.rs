@@ -417,15 +417,20 @@ pub(crate) enum ConfirmationDecision {
 type TaskConfirmationHook = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
 #[cfg(test)]
 type TaskBindingHook = Arc<Mutex<Option<Arc<dyn Fn(&mut serde_json::Value) + Send + Sync>>>>;
+struct ConfirmationInbox {
+    requests: crossbeam_channel::Receiver<ConfirmationRequest>,
+    blender_setup: Mutex<Option<(PathBuf, bool)>>,
+}
+
 #[derive(Clone)]
 pub struct ConfirmationBroker {
+    inbox: Arc<ConfirmationInbox>,
     task_pending: Arc<Mutex<HashMap<u64, String>>>,
     #[cfg(test)]
     pub(crate) task_hook: TaskConfirmationHook,
     #[cfg(test)]
     pub(crate) task_binding_hook: TaskBindingHook,
     requests_tx: crossbeam_channel::Sender<ConfirmationRequest>,
-    requests_rx: crossbeam_channel::Receiver<ConfirmationRequest>,
     pending: Arc<Mutex<HashMap<u64, crossbeam_channel::Sender<ConfirmationDecision>>>>,
     next_id: Arc<AtomicU64>,
     timeout: Duration,
@@ -445,6 +450,22 @@ impl Default for ConfirmationBroker {
 }
 
 impl ConfirmationBroker {
+    /// Take a local setup request for the editor. The path identifies the project.
+    /// The flag asks to show script choices. Neither value grants permission.
+    #[must_use]
+    pub fn take_blender_setup(&self) -> Option<(PathBuf, bool)> {
+        self.inbox.blender_setup.lock().ok()?.take()
+    }
+
+    fn request_blender_setup(&self, project: &Path, scripts: bool) {
+        if let Ok(mut request) = self.inbox.blender_setup.lock() {
+            let prior = request
+                .as_ref()
+                .is_some_and(|(path, needs_scripts)| path == project && *needs_scripts);
+            *request = Some((project.to_owned(), prior || scripts));
+        }
+    }
+
     #[must_use]
     pub fn with_timeout(timeout: Duration) -> Self {
         Self::build(timeout, None)
@@ -467,13 +488,16 @@ impl ConfirmationBroker {
     fn build(timeout: Duration, incident: Option<IncidentId>) -> Self {
         let (requests_tx, requests_rx) = crossbeam_channel::unbounded();
         Self {
+            inbox: Arc::new(ConfirmationInbox {
+                requests: requests_rx,
+                blender_setup: Mutex::default(),
+            }),
             task_pending: Arc::default(),
             #[cfg(test)]
             task_hook: Arc::default(),
             #[cfg(test)]
             task_binding_hook: Arc::default(),
             requests_tx,
-            requests_rx,
             pending: Arc::new(Mutex::new(HashMap::new())),
             next_id: Arc::new(AtomicU64::new(1)),
             timeout,
@@ -502,7 +526,8 @@ impl ConfirmationBroker {
 
     #[must_use]
     pub fn pending_requests(&self) -> Vec<ConfirmationRequest> {
-        self.requests_rx
+        self.inbox
+            .requests
             .try_iter()
             .filter(|request| self.is_pending(request.id))
             .collect()
@@ -525,6 +550,7 @@ impl ConfirmationBroker {
     }
 
     pub fn reject_all(&self, reason: impl Into<String>) {
+        let _ = self.take_blender_setup();
         let mut bound = self
             .task_pending
             .lock()

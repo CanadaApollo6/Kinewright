@@ -230,6 +230,8 @@ Keep the editable Blender scene in a local project. You can import the finished 
 Local agents have `inspect_blender_scene`, `render_blender_still` and `render_blender_clip`.
 A chat agent’s changes appear on its branch until you merge them. You must approve the Blender
 installation yourself. Creating a scene from a script also requires permission in that project.
+If setup is missing, local chat can ask the editor to open it before the first scene exists.
+After making your choices, ask the agent to try again.
 
 Blender writes 16-bit PNG frames with the scene’s display transform already applied. Kinewright
 checks each frame and copies its compressed image data into a QuickTime movie. Transparency
@@ -326,8 +328,9 @@ whether scripts ran.
 
 The hash of that record identifies the render. The movie name also includes the file digest.
 Save As copies stored scenes. As with other imported media, the new project still points to the original
-movie paths. Keep those movies in place. Asking for the same render again returns the stored one, and a Blender
-update leaves old ones intact. After a cancellation, **Render** resumes at the first missing frame.
+movie paths. Keep those movies in place. The new project starts with an empty render cache.
+Within a project, asking for the same render again returns the stored movie. A Blender update leaves old
+movies intact. If you cancel **Render**, the next **Render** resumes at the first missing frame.
 **Re-render** always starts at the first requested frame and makes a new clip beside the first.
 
 **When the source file changes,** nothing on the timeline changes. The card says **Newer file found**. **Update**

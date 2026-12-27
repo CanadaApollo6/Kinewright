@@ -190,12 +190,6 @@ impl Look {
         settings
             .validate(info)
             .map_err(|reason| ("invalid_render", reason))?;
-        if matches!(self.frames, Frames::Range(..)) && settings.count() < 2 {
-            return Err((
-                "invalid_render",
-                "A clip needs at least two frames. Use render_blender_still for one.".into(),
-            ));
-        }
         Ok(settings)
     }
 }
@@ -259,12 +253,9 @@ pub(super) struct Local;
 
 impl Local {
     fn installation(cancelled: Cancelled) -> Result<Installation, Refusal> {
-        let installation = Installation::discover(None, cancelled).map_err(Refusal::Failed)?;
-        if installation.approved() {
-            Ok(installation)
-        } else {
-            Err(Refusal::NotApproved)
-        }
+        Installation::confirmed(cancelled)
+            .map_err(Refusal::Failed)?
+            .ok_or(Refusal::NotApproved)
     }
 }
 
@@ -300,6 +291,7 @@ struct Held<'a> {
     project: PathBuf,
     identity: LegacyMediaIdentity,
     cancel: Option<AgentCancel>,
+    requires_scripts: bool,
 }
 
 impl Held<'_> {
@@ -323,13 +315,27 @@ impl Held<'_> {
                 "The saved project changed. Send the request again.",
             ));
         }
-        (self.server.model_authority() != Some(self.identity)).then(|| unavailable(self.tool))
+        if self.server.model_authority() != Some(self.identity) {
+            return Some(unavailable(self.tool));
+        }
+        (self.requires_scripts && !self.server.blender.scripts_allowed(&self.project)).then(|| {
+            rejected(
+                self.tool,
+                "scripts_not_allowed",
+                "Blender scripts are disabled for this project.",
+            )
+        })
     }
 
     fn refuse(&self, refusal: Refusal) -> CallToolResult {
         // A cancelled job reports its own stop. Say why it was stopped.
         if let Some(stopped) = self.stopped() {
             return stopped;
+        }
+        if matches!(refusal, Refusal::NotApproved) {
+            self.server
+                .confirmations
+                .request_blender_setup(&self.project, false);
         }
         match refusal {
             Refusal::NotApproved => rejected(
@@ -410,6 +416,7 @@ impl KinewrightMcp {
             project,
             identity,
             cancel: AgentCancel::current(),
+            requires_scripts: false,
         })
     }
 
@@ -429,7 +436,7 @@ impl KinewrightMcp {
         };
         let answer = match (scene, source) {
             (Some(id), _) => self.inspect_stored(&held, id)?,
-            (_, Some(source)) => self.add_scene(&held, &source, args.expected_revision)?,
+            (_, Some(source)) => self.add_scene(held, &source, args.expected_revision)?,
             _ => Err(rejected(
                 INSPECT,
                 "invalid_source",
@@ -463,7 +470,7 @@ impl KinewrightMcp {
     /// allowed scripts. One undoable edit registers it.
     fn add_scene(
         &self,
-        held: &Held,
+        mut held: Held,
         source: &Source,
         expected: Option<TimelineRevision>,
     ) -> Result<Result<CallToolResult, CallToolResult>, McpError> {
@@ -478,22 +485,30 @@ impl KinewrightMcp {
         if revision != expected {
             return Ok(Err(lut_revision_conflict(INSPECT, expected, revision)));
         }
-        let Some(id) = next_scene_id(&document) else {
-            return Ok(Err(rejected(
+        let full = || {
+            rejected(
                 INSPECT,
                 "too_many_blender_scenes",
                 "The project cannot hold another Blender scene.",
-            )));
+            )
         };
-        if let Err(refusal) = self.permit(held, source) {
+        let id = next_scene_id(&document);
+        if id.is_none() && matches!(source, Source::Script(_)) {
+            return Ok(Err(full()));
+        }
+        if let Err(refusal) = self.permit(&held, source) {
             return Ok(Err(refusal));
         }
+        held.requires_scripts = matches!(source, Source::Script(_));
         // A person may have edited while they were being asked.
         let (revision, _) = self.snapshot()?;
         if revision != expected {
             return Ok(Err(lut_revision_conflict(INSPECT, expected, revision)));
         }
         let read = held.run(|worker| {
+            // A full catalog can still reuse an existing file by digest. Its
+            // provisional ID is never registered unless there was a free slot.
+            let id = id.unwrap_or(BlenderSceneId(1));
             match source {
                 Source::File(path) => worker.import(path, id),
                 Source::Script(script) => worker.create(script, id),
@@ -522,6 +537,8 @@ impl KinewrightMcp {
             .find(|entry| entry.sha256 == scene.sha256);
         let (scene, revision, reused) = if let Some(same) = same {
             (same.clone(), revision, true)
+        } else if id.is_none() {
+            return Ok(Err(full()));
         } else {
             let edit = Operation::SetBlenderScene {
                 scene: scene.clone(),
@@ -534,7 +551,7 @@ impl KinewrightMcp {
         };
         drop(saved);
         Ok(Ok(self.inspected(
-            held,
+            &held,
             &scene,
             &info,
             revision,
@@ -550,10 +567,17 @@ impl KinewrightMcp {
                 refuse("invalid_source", "The script is empty.")
             }
             Source::Script(_) if self.blender.scripts_allowed(&held.project) => Ok(()),
-            Source::Script(_) => refuse(
-                "scripts_not_allowed",
-                "A person has to allow Blender scripts for this project in Kinewright first.",
-            ),
+            Source::Script(_) => {
+                if let Some(stopped) = held.stopped() {
+                    return Err(stopped);
+                }
+                self.confirmations
+                    .request_blender_setup(&held.project, true);
+                refuse(
+                    "scripts_not_allowed",
+                    "A person has to allow scripts in this project's Blender settings first.",
+                )
+            }
             Source::File(path) => {
                 if !path
                     .extension()
@@ -695,7 +719,7 @@ impl KinewrightMcp {
         };
         Ok(success_structured(
             format!(
-                "asset={} {:?} is {}, {} frames at {}x{}. timeline_revision={revision}{}",
+                "asset={} {:?} is {}, {} {} at {}x{}. timeline_revision={revision}{}",
                 asset.id,
                 asset.name,
                 if added {
@@ -704,6 +728,11 @@ impl KinewrightMcp {
                     "already in the bin"
                 },
                 settings.count(),
+                if settings.count() == 1 {
+                    "frame"
+                } else {
+                    "frames"
+                },
                 settings.width,
                 settings.height,
                 blocked_note(&rendered)
