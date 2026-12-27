@@ -1,7 +1,7 @@
 //! Operation arguments contain project-local IDs. A selection can omit the
 //! import that assigned one, or replay against a different import at that ID.
 
-use kinewright_core::{Clip, ClipId, CompositeId, ModelAssetId};
+use kinewright_core::{Clip, ClipId, CompositeId, ModelAssetId, ModelCamera};
 
 use super::{BTreeSet, BranchComparison, BranchError, Document, IncidentSubject, Operation};
 
@@ -10,7 +10,7 @@ impl BranchComparison {
     /// any edits left on a branch after a partial cherry-pick.
     ///
     /// # Errors
-    /// Refuses invalid indices or a change to the model file or screen an edit depends on.
+    /// Refuses invalid indices or a change to the model file, camera or screen an edit depends on.
     /// Core still validates the complete transaction and gates its live revision.
     pub fn check_model_replay(
         &self,
@@ -97,6 +97,7 @@ pub(super) fn unverified(
 pub(super) struct ModelInput<'a> {
     clip: Option<ClipId>,
     model: ModelAssetId,
+    camera: Option<&'a ModelCamera>,
     screen: Option<(CompositeId, &'a str)>,
     // The same identity as the model store and history grant. Paths and
     // display names are provenance and need not match.
@@ -111,6 +112,7 @@ fn binding<'a>(
     ModelInput {
         clip: clip.map(|clip| clip.id),
         model,
+        camera: clip.and_then(|clip| clip.content.model_camera()),
         screen: clip
             .and_then(|clip| clip.content.model_screen())
             .map(|screen| (screen.shot, screen.part.as_str())),
