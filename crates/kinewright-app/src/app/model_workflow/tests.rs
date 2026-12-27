@@ -8,7 +8,7 @@ use kinewright_core::{ClipContent, CompositeId, Document, Operation, TimeCode};
 use kinewright_media::{ModelStore, model_fixture, test_support::TempDirectory};
 
 use crate::{
-    app::KinewrightApp,
+    app::{KinewrightApp, tests::wait_for_worker},
     graphic_copy_ui::tests::{Bench, button},
     shapes_ui::tests::{PLATE, project},
 };
@@ -496,10 +496,10 @@ fn ordinary_save_keeps_the_in_flight_model_import() {
     let reader = std::thread::spawn(move || {
         let peer = path.read().unwrap();
         locked.send(peer.clone()).unwrap();
-        release.recv_timeout(Duration::from_secs(20)).unwrap();
+        wait_for_worker(&release);
         drop(peer);
     });
-    let destination = ready.recv_timeout(Duration::from_secs(20)).unwrap();
+    let destination = wait_for_worker(&ready);
     bench
         .app
         .write_project(&dir.path("edit.kinewright"))

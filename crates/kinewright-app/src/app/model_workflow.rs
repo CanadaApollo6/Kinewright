@@ -21,9 +21,6 @@ use crate::{
     theme::{self, color, radius, space, type_size},
 };
 
-#[cfg(test)]
-mod tests;
-
 #[derive(Default)]
 pub(crate) struct ModelWorkflow {
     queue: VecDeque<Import>,
@@ -555,3 +552,6 @@ impl KinewrightApp {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

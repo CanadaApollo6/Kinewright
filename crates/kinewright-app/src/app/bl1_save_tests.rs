@@ -3,7 +3,7 @@ use kinewright_core::{
     Command, Document, ModelAssetId, Operation, TimeCode, Track, TrackId, TrackKind,
 };
 use kinewright_media::{ModelStore, model_fixture, test_support::TempDirectory};
-use std::{fs, time::Duration};
+use std::fs;
 
 #[test]
 fn a_branch_can_review_and_merge_its_first_model_after_save_as() {
@@ -55,11 +55,7 @@ fn a_branch_can_review_and_merge_its_first_model_after_save_as() {
     let document = proposal.compare().unwrap().document;
     assert_eq!(document.model_assets, [asset]);
     app.review_agent_branch(&ctx, 0, 0, document);
-    let reply = app
-        .ui_replies
-        .1
-        .recv_timeout(Duration::from_secs(20))
-        .unwrap();
+    let reply = super::tests::wait_for_worker(&app.ui_replies.1);
     reply(app, &ctx);
     let texture = app.texture.as_ref().expect(&app.status).id();
     let updates = ctx

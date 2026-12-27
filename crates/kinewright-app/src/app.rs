@@ -6279,6 +6279,13 @@ mod bl1_save_tests;
 
 #[cfg(test)]
 mod tests {
+    #[track_caller]
+    pub(super) fn wait_for_worker<T>(receiver: &std::sync::mpsc::Receiver<T>) -> T {
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("worker reply within 20 seconds")
+    }
+
     #[test]
     fn native_renderer_excludes_the_unsupported_gl_backend() {
         let configuration = super::native_wgpu_configuration();
