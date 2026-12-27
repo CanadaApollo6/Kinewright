@@ -9,6 +9,9 @@ use super::{
 use kinewright_core::{AssetTranscript, SilenceStatus, TranscriptWord};
 use rmcp::ServiceExt as _;
 
+#[path = "take_comparison.rs"]
+mod take_comparison;
+
 /// Words of eight frames, two frames apart. `<40>` adds a 40-frame pause.
 fn words(text: &str) -> Vec<TranscriptWord> {
     let mut at = 10;
@@ -30,12 +33,12 @@ fn words(text: &str) -> Vec<TranscriptWord> {
 }
 
 /// A ten-second recording with a tone wherever a word is.
-fn record(words: &[TranscriptWord]) -> GeneratedMedia {
+fn record(words: &[TranscriptWord], fps: u32) -> GeneratedMedia {
     let spoken: Vec<_> = words
         .iter()
         .map(|word| {
             format!(
-                "between(t*30,{},{})",
+                "between(t*{fps},{},{})",
                 word.source_start.0, word.source_end.0
             )
         })
@@ -44,16 +47,8 @@ fn record(words: &[TranscriptWord]) -> GeneratedMedia {
         "aevalsrc='0.4*sin(2*PI*330*t)*({})':s=48000:d=10",
         spoken.join("+")
     );
-    let mut args = vec![
-        "-f",
-        "lavfi",
-        "-i",
-        "color=gray:s=160x90:r=30:d=10",
-        "-f",
-        "lavfi",
-        "-i",
-        &tone,
-    ];
+    let picture = format!("color=gray:s=160x90:r={fps}:d=10");
+    let mut args = vec!["-f", "lavfi", "-i", &picture, "-f", "lavfi", "-i", &tone];
     args.extend(MANAGED_BT709_ENCODE_ARGUMENTS);
     args.extend(["-c:a", "aac", "-t", "10"]);
     GeneratedMedia::ffmpeg("script-takes", &args, "mp4")
@@ -64,8 +59,17 @@ async fn add(
     id: u64,
     text: &str,
 ) -> (GeneratedMedia, MediaAsset) {
+    add_at(media, id, text, 30).await
+}
+
+async fn add_at(
+    media: &kinewright_media::SessionMedia,
+    id: u64,
+    text: &str,
+    fps: u32,
+) -> (GeneratedMedia, MediaAsset) {
     let words = words(text);
-    let recording = record(&words);
+    let recording = record(&words, fps);
     let mut asset = media.probe(recording.path()).unwrap();
     asset.id = AssetId(id);
     let transcript = AssetTranscript {
