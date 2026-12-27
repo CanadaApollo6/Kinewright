@@ -211,8 +211,8 @@ fn screen(input: &Input, position: [f32; 3]) -> DVec2 {
     let look = input.frame.look;
     let control = |n| f64::from(i32::try_from(n).unwrap());
     let rotate = |a, b, angle| {
-        let (s, c) = (control(angle) / 10.0).to_radians().sin_cos();
-        (a * c - b * s, a * s + b * c)
+        let (sin, cos) = (control(angle) / 10.0).to_radians().sin_cos();
+        (a * cos - b * sin, a * sin + b * cos)
     };
     (y, z) = rotate(y, z, look.rotation_x_tenths);
     (z, x) = rotate(z, x, look.rotation_y_tenths);
@@ -360,7 +360,7 @@ fn studio_pixel(key: f64, surround: f64) -> DVec3 {
     let direct = ((1.0 - fresnel) * diffuse * nl + fresnel * distribution * masking / (4.0 * nv))
         / std::f64::consts::PI;
     let ambient =
-        |y| DVec3::new(0.18, 0.15, 0.13).lerp(DVec3::new(0.54, 0.63, 0.78), (y + 1.0) / 2.0);
+        |y| DVec3::new(0.18, 0.15, 0.13).lerp(DVec3::new(0.54, 0.63, 0.78), f64::midpoint(y, 1.0));
     let reflected = 2.0 * nv * n - DVec3::Z;
     let panel = DVec3::new(-0.35, 0.75, 0.55).normalize();
     let spread = 1.0 + 12.0 * roughness.powi(2);
@@ -700,7 +700,7 @@ fn nonuniform_scale_keeps_a_metal_panel_reflection_in_both_working_spaces() {
         input.frame.look.surround_basis_points = 10_000;
         Arc::make_mut(&mut input.frame.draws)[0].transform = Mat4::from_scale(scale.as_vec3());
         let rough = f64::from(roughness);
-        let sky = (1.0 + panel.y * (1.0 - rough)) / 2.0;
+        let sky = f64::midpoint(1.0, panel.y * (1.0 - rough));
         let radiance = DVec3::new(0.18, 0.15, 0.13).lerp(DVec3::new(0.54, 0.63, 0.78), sky)
             + 5.0 / (1.0 + 12.0 * rough.powi(2));
         for working in references() {
