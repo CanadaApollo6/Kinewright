@@ -113,3 +113,40 @@ impl Tile {
         self.slots.iter().map(|word| word.count_ones()).sum()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Grid, Instance};
+
+    #[test]
+    fn a_full_diagonal_keeps_the_streak_in_each_direction() {
+        let grid = Grid {
+            edge: 32,
+            cols: 128,
+            rows: 128,
+        };
+        let k = std::f32::consts::FRAC_1_SQRT_2;
+        for (axis, ascending) in [
+            ([k, k], false),
+            ([-k, -k], false),
+            ([-k, k], true),
+            ([k, -k], true),
+        ] {
+            let streak = Instance {
+                center: [2048.0; 2],
+                axis,
+                radii: [6000.0, 1.0],
+                tint: [1.0; 4],
+            };
+            let mut covered = vec![false; grid.len()];
+            for cell in grid.touched(&streak) {
+                covered[cell as usize] = true;
+            }
+            for row in 0..128 {
+                let col = if ascending { 127 - row } else { row };
+                assert!(covered[row * 128 + col], "axis {axis:?}, row {row}");
+                assert!(!covered[row * 128 + ((col + 64) % 128)]);
+            }
+        }
+    }
+}
