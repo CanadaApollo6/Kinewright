@@ -308,3 +308,48 @@ fn undo_between_wheel_ticks_starts_from_the_restored_scale() {
     bench.settle();
     assert_eq!(bench.document(), once);
 }
+
+#[test]
+fn horizontal_model_drag_preserves_the_held_vertical_channel() {
+    use kinewright_core::{Keyframe, KeyframeInterpolation};
+    let mut doc = model_project();
+    let effect = model_effect(doc.clip(MODEL).unwrap()).unwrap().id;
+    for (at, value) in [(0, 5000), (20, 7000)] {
+        Operation::UpsertEffectKeyframe {
+            clip: MODEL,
+            effect,
+            name: "y_basis_points".into(),
+            key: Keyframe {
+                at: TimeCode(at),
+                value,
+                interpolation: KeyframeInterpolation::Hold,
+                tangent_in: 0,
+                tangent_out: 0,
+            },
+        }
+        .apply(&mut doc)
+        .unwrap();
+    }
+    let mut bench = Bench::on(doc);
+    bench.app.focused_mut().selected_clip = Some(MODEL);
+    bench.app.focused_mut().position = TimeCode(30);
+    bench.screen.y = 1_600.;
+    let before = bench.document();
+    let image = picture(&mut bench);
+    let start = image.center();
+    bench.drag(start, start + egui::vec2(image.width() * 0.1, 0.), viewer);
+    bench.settle();
+    let moved = model_effect(model(&bench)).unwrap();
+    assert_eq!(moved.static_integer_parameter("x_basis_points"), Some(6000));
+    assert_eq!(
+        moved.integer_parameter_at("y_basis_points", TimeCode(15)),
+        Some(5000)
+    );
+    assert_eq!(
+        moved.keyframes,
+        model_effect(before.clip(MODEL).unwrap()).unwrap().keyframes
+    );
+    bench.app.undo();
+    bench.settle();
+    assert_eq!(bench.document(), before);
+}
