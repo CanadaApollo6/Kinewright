@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use eframe::egui;
 use kinewright_core::{
-    ClipContent, ClipId, CompositeId, Document, TimeCode,
+    ClipId, CompositeId, Document, TimeCode,
     output_review::{RequiredReviewRow, ReviewRowResult, ReviewedRange},
 };
 use kinewright_project::review_job::{
@@ -248,9 +248,7 @@ fn shots_to(document: &Document, path: &[ClipId]) -> Option<Vec<CompositeId>> {
             .flat_map(|track| &track.clips)
             .find(|clip| clip.id == *id)?;
         if depth + 1 < path.len() {
-            let ClipContent::Composite(shot) = clip.content else {
-                return None;
-            };
+            let shot = clip.content.pictured_shot()?;
             tracks = &document.composite(shot)?.tracks;
             shots.push(shot);
         }

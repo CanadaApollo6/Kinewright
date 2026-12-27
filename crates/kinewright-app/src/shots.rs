@@ -330,7 +330,7 @@ impl ProjectSession {
 /// timeline. The nearest one when `at` is outside the clip.
 fn frame_shown(document: &Document, clip: ClipId, at: TimeCode) -> Option<(CompositeId, TimeCode)> {
     let clip = document.clip(clip)?;
-    let shot = clip.content.composite()?;
+    let shot = clip.content.pictured_shot()?;
     let last = document
         .clip_duration(clip)
         .ok()?
@@ -338,7 +338,20 @@ fn frame_shown(document: &Document, clip: ClipId, at: TimeCode) -> Option<(Compo
         .saturating_sub(1)
         .max(0);
     let into = at.0.saturating_sub(clip.timeline_start.0).clamp(0, last);
-    let map = clip_time_map(document.composite_fps(shot)?, clip).ok()?;
+    let rate = document.composite_fps(shot)?;
+    if clip.content.model_screen().is_some() {
+        let source = clip.source_range.start.checked_add(TimeCode(into))?;
+        let frame = kinewright_core::map_frames_with_rounding(
+            source,
+            document.fps,
+            rate,
+            kinewright_core::FrameRounding::Floor,
+        )
+        .ok()?;
+        let end = document.composite_timeline(shot)?.duration.0;
+        return Some((shot, TimeCode(frame.0.min(end.saturating_sub(1).max(0)))));
+    }
+    let map = clip_time_map(rate, clip).ok()?;
     let moment = map.moment(&clip.source_range, TimeCode(into), document.fps);
     Some((shot, moment.ok()?.frame))
 }
