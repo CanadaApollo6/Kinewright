@@ -68,9 +68,10 @@ Whole lifetimes since then determine which flight to draw, and the remaining fra
 gives the age. Lowering the amount removes the highest numbers first. The particles
 that remain keep their ages and trajectories. A seek can draw its destination directly.
 
-Each particle contributes one instance to a transparent layer. The compositor mixes
-overlapping particles in linear light with premultiplied alpha, then applies the clip's
-effects, opacity, matte and blend. The same layer can supply a track matte. The clip
+The compositor draws a transparent layer in linear light with premultiplied alpha.
+Where many particles overlap, it blends up to 512 at a time in 32-bit precision
+so even faint flakes contribute. It then applies the clip's effects, opacity,
+matte and blend. The same layer can supply a track matte. The clip
 has no audio or media file of its own.
 
 This first version works in two dimensions. It has no collisions, depth test against

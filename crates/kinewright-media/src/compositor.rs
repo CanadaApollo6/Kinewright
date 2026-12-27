@@ -928,6 +928,7 @@ pub struct Compositor {
     replace_pipeline: wgpu::RenderPipeline,
     picture_pipelines: picture_passes::PicturePipelines,
     particle_pipeline: OnceLock<wgpu::RenderPipeline>,
+    particle_tile_pipeline: OnceLock<wgpu::RenderPipeline>,
     lut_cache: Mutex<HashMap<PathBuf, CachedCubeLut>>,
     /// The `S = 2` identity lattice bound in the legacy slot when no layer
     /// effect supplies one.  Held once, not rebuilt per frame, so its `Arc`
@@ -1877,6 +1878,7 @@ impl Compositor {
             replace_pipeline,
             picture_pipelines: picture_passes::PicturePipelines::default(),
             particle_pipeline: OnceLock::new(),
+            particle_tile_pipeline: OnceLock::new(),
             lut_cache: Mutex::new(HashMap::new()),
             identity_lut: Arc::new(CubeLut::identity()),
             lut_atlas_cache: Mutex::new(Vec::new()),

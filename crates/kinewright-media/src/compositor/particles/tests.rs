@@ -412,7 +412,8 @@ fn a_failed_frame_keeps_the_particle_allocations_until_completion() {
             )
             .is_err()
     );
-    let particle_bytes = 2 * (16 + 40 * 4096);
+    assert_eq!(frame.particles[0].tiles, [9; 8]);
+    let particle_bytes = 2 * (16 + 40 * 4096 + 8 * 9 * 72);
     assert_eq!(
         frame.buffers.iter().map(|b| b.size()).sum::<u64>(),
         particle_bytes
@@ -595,5 +596,40 @@ fn faint_overlaps_still_build_up_coverage_at_the_particle_limit() {
             "dense snow {:?} {center:?} vs {expected:?} max_abs={worst:.8}",
             working.space
         );
+    }
+}
+
+#[test]
+fn packed_tiles_keep_slot_order_and_support_through_a_partial_batch() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let compositor = Compositor::new(gpu);
+    let size = (21, 17);
+    for working in references() {
+        for preset in [ParticlePreset::Confetti, ParticlePreset::Sparks] {
+            let look = ParticleLook {
+                x_basis_points: 3725,
+                y_basis_points: 4625,
+                line_basis_points: 7200,
+                speed_basis_points: 3200,
+                size_basis_points: 735,
+                ..centered(preset, 545)
+            };
+            let expected = control(size, preset, look, working);
+            assert!(expected.iter().any(|rgba| rgba[3] > 0.75));
+            let input = field(size, preset);
+            let actual = compositor
+                .render_transparent_with_reference(
+                    size,
+                    &[layer(&input, &[emitter(look)])],
+                    None,
+                    working,
+                )
+                .unwrap();
+            assert_clear_outside(&actual.image.pixels, &expected);
+            let worst = compare(&actual.image.pixels, &expected, 0.004);
+            println!("dense {preset:?} {:?} max_abs={worst:.8}", working.space);
+        }
     }
 }
