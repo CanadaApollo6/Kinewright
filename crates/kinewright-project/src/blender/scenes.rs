@@ -48,7 +48,15 @@ pub(crate) fn copy_scene(
     digest: &str,
     length: u64,
 ) -> Result<(), String> {
-    let input = stored(previous.root(), digest, length)?;
+    let mut input = stored(previous.root(), digest, length)?;
+    if previous.root() == next.root() {
+        if input.metadata().map_err(err)?.len() != length
+            || files::sha(&mut input, length, &|| false)? != digest
+        {
+            return Err("The stored Blender scene has changed.".into());
+        }
+        return Ok(());
+    }
     Directory::under(next.root(), "scenes", true)?.copy_scene(input, digest, length, &|| false)
 }
 

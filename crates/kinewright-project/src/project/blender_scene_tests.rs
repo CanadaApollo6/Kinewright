@@ -838,3 +838,32 @@ fn max_scene_catalog_updates_and_roundtrips_through_portable_history() {
         byte_len: 4096,
     }));
 }
+
+#[test]
+fn first_save_verifies_existing_scenes_without_a_second_copy() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let temp = TempDirectory::new("blender-in-place");
+    let target = temp.path("first.kinewright");
+    let store = LutStore::for_project(&target).unwrap();
+    let scene = store_scene(&store, 1, "Cube", b"BLENDER-cube");
+    let path = scene_path(&store, &scene.sha256);
+    let dir = path.parent().unwrap();
+    let mut doc = Document {
+        blender_scenes: vec![scene],
+        ..Document::default()
+    };
+
+    let original = fs::metadata(dir).unwrap().permissions();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let saved = write_project_document(&doc, &target, None);
+    fs::set_permissions(dir, original).unwrap();
+    saved.unwrap();
+    assert_eq!(load_document(&target).unwrap().0, doc);
+
+    doc.blender_scenes[0].byte_len += 1;
+    assert!(write_project_document(&doc, &target, None).is_err());
+    doc.blender_scenes[0].byte_len -= 1;
+    fs::write(path, b"BLENDER-edit").unwrap();
+    assert!(write_project_document(&doc, &target, None).is_err());
+    assert_eq!(load_document(&target).unwrap().0, doc);
+}

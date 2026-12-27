@@ -69,7 +69,6 @@ pub fn requires_model_store(operation: &Operation) -> bool {
 }
 
 /// Whether this edit introduces or updates a local Blender scene.
-/// Studio checks the same operation when planning and recording an edit.
 #[must_use]
 pub fn requires_blender_scene_store(operation: &Operation) -> bool {
     match operation {

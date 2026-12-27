@@ -225,6 +225,8 @@ The optional `model_shutter` effect takes `shutter_degrees` from 0 to 360.
    bin entry in one step. **Cancel** preserves completed frames for a retry with the same settings.
    **Re-render** makes a separate take and leaves the earlier movie alone.
 
+Keep the editable Blender scene in a local project. You can import the finished movie into Studio as ordinary media.
+
 Local agents have `inspect_blender_scene`, `render_blender_still` and `render_blender_clip`.
 A chat agent’s changes appear on its branch until you merge them. You must approve the Blender
 installation yourself. Creating a scene from a script also requires permission in that project.
