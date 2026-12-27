@@ -61,7 +61,15 @@ fn a_branch_can_review_and_merge_its_first_model_after_save_as() {
         .recv_timeout(Duration::from_secs(20))
         .unwrap();
     reply(app, &ctx);
-    assert!(app.texture.is_some(), "{}", app.status);
+    let texture = app.texture.as_ref().expect(&app.status).id();
+    let updates = ctx
+        .run_ui(eframe::egui::RawInput::default(), |_| {})
+        .textures_delta;
+    let (_, upload) = updates.set.iter().find(|(id, _)| *id == texture).unwrap();
+    let eframe::egui::ImageData::Color(image) = &upload.image;
+    let [width, height] = image.size;
+    let center = image.pixels[(height / 2) * width + width / 2];
+    assert!(center.r() > 80 && image.pixels[0].r() < 10, "{center:?}");
     assert!(matches!(
         proposal.merge_into(&app.focused().core).unwrap(),
         kinewright_agent::BranchApplyOutcome::Applied { .. }
