@@ -1315,12 +1315,8 @@ impl KinewrightApp {
                 operation_count,
             }) => {
                 let selected_set = selected.iter().copied().collect::<BTreeSet<_>>();
-                let remaining = comparison
-                    .operations
-                    .iter()
-                    .enumerate()
-                    .filter(|(index, _)| !selected_set.contains(&(index + 1)))
-                    .map(|(_, operation)| operation.clone())
+                let remaining = (1..=comparison.operations.len())
+                    .filter(|index| !selected_set.contains(index))
                     .collect::<Vec<_>>();
                 self.projects[project_index].threads[thread_index]
                     .provenance
@@ -1342,14 +1338,21 @@ impl KinewrightApp {
                     Arc::clone(&document),
                 ) && !remaining.is_empty()
                 {
-                    let event = self.projects[project_index].threads[thread_index]
-                        .branch
-                        .core()
-                        .request(Command::DoBatchIfRevision {
-                            expected: TimelineRevision::default(),
-                            operations: remaining,
-                        });
-                    if !matches!(event, Ok(Event::DocumentChanged { .. })) {
+                    let valid = comparison.check_model_replay(&document, &remaining).is_ok()
+                        && matches!(
+                            self.projects[project_index].threads[thread_index]
+                                .branch
+                                .core()
+                                .request(Command::DoBatchIfRevision {
+                                    expected: TimelineRevision::default(),
+                                    operations: remaining
+                                        .into_iter()
+                                        .map(|i| comparison.operations[i - 1].clone())
+                                        .collect(),
+                                }),
+                            Ok(Event::DocumentChanged { .. })
+                        );
+                    if !valid {
                         self.projects[project_index].threads[thread_index]
                             .chat
                             .push(ChatEntry::Text(
