@@ -229,6 +229,11 @@ fn source_change_waits_for_update_and_save_as_retains_both_versions_for_undo() {
     until(&mut bench, |b| b.shows("Newer file found"));
     assert_eq!(original, bench.document());
     bench.press("Update", KinewrightApp::media_bin);
+    assert!(
+        bench.app.status.starts_with("Importing"),
+        "{}",
+        bench.app.status
+    );
     until(&mut bench, |b| {
         b.shows("VENDOR_finish") && !b.shows("Newer file found")
     });
@@ -336,6 +341,11 @@ fn a_pending_update_cannot_overwrite_a_later_edit() {
     until(&mut bench, |b| b.shows("Newer file found"));
     let hold = bench.app.focused().legacy_media().unwrap().hold_work();
     bench.press("Update", KinewrightApp::media_bin);
+    assert!(
+        bench.app.status.starts_with("Importing"),
+        "{}",
+        bench.app.status
+    );
     hold.wait(1);
     bench.add_marker();
     bench.settle();

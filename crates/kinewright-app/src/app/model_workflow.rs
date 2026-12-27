@@ -396,6 +396,7 @@ impl KinewrightApp {
         for asset in &session.document.model_assets {
             let status = session.models.checks.status.get(&asset.id);
             let missing = status.and_then(|s| s.missing.as_deref());
+            let mut update_top = None;
             let frame = theme::card_frame(false).show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.label(egui::RichText::new(&asset.title).font(theme::semibold(type_size::BODY)));
@@ -422,6 +423,7 @@ impl KinewrightApp {
                             .on_hover_text(reason);
                     }
                     if status.is_some_and(|s| s.newer) && session.models.authorized(asset) {
+                        update_top = Some(ui.cursor().top());
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Newer file found");
                             let button = ui.small_button("Update");
@@ -433,8 +435,11 @@ impl KinewrightApp {
                     }
                 }
             });
-            let rect = frame.response.rect;
+            let mut rect = frame.response.rect;
             theme::paint_raised_lighting(ui.painter(), rect, radius::px(radius::MD));
+            if let Some(top) = update_top {
+                rect.set_bottom(top);
+            }
             record_strip_rect("model_card", rect);
             if unavailable.is_none() && missing.is_none() {
                 let card = ui.interact(
