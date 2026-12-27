@@ -14,9 +14,9 @@ use kinewright_core::{
     Marker, MarkerId, MatteParams, MatteQualifierParams, MatteWindowParams, MediaKind, Operation,
     ParamValue, ResolvedCurves, TITLE_COLORS, TITLE_FONT_SIZES, TITLE_MAX_WORDS,
     TRANSITION_DESCRIPTORS, TimeCode, Title, TitleAlignment, TitlePosition, TrackKind, Transition,
-    color_node_inactive_reason, effect_compatibility_stage, envelope_coalesce_key, is_audio_effect,
-    is_hold_only_parameter, is_legacy_display_effect, is_lut_color_node,
-    is_matte_capable_color_node, is_matte_parameter,
+    WorkingReference, WorkingSpace, color_node_inactive_reason, effect_compatibility_stage,
+    envelope_coalesce_key, is_audio_effect, is_hold_only_parameter, is_legacy_display_effect,
+    is_lut_color_node, is_matte_capable_color_node, is_matte_parameter,
 };
 use kinewright_media::BuiltinLook;
 
@@ -26,13 +26,15 @@ use crate::{
     curve_editor_widget::{self, curve_editor},
     display_text::{DETAIL_CHARS, ROW_CHARS, copyable_label, display_text},
     matte_overlay_ui::{MatteHit, MatteTarget},
-    media_workflow::{paint_source_status, source_display_state},
+    media_workflow::{LutReplacement, paint_source_status, source_display_state},
     theme::{self, color, size, space, type_size},
     timeline_ui::{is_internal_marker, linked_members, linked_transition_operations},
     viewer_tool::{ToolChoice, ViewerTool},
 };
 
 mod color_keys;
+mod hdr;
+pub(crate) use hdr::HdrLut;
 pub(crate) mod key_card;
 pub(crate) mod mask_card;
 mod motion_graph;
@@ -144,11 +146,15 @@ pub(crate) struct MirroredAbHold {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LookRequest {
     /// Import a `.cube` and bind a new node of this stage to it.
-    Import { clip: ClipId, stage: ColorStage },
+    Import {
+        clip: ClipId,
+        stage: ColorStage,
+        authored_space: WorkingSpace,
+    },
     /// `Locate file…`: hash-checked restore of an asset's store bytes.
     Locate { lut_asset: LutAssetId },
     /// `Replace…`: import a different LUT and retarget this node.
-    Replace { clip: ClipId, effect: EffectId },
+    Replace(LutReplacement),
     /// Open the look browser for one clip, optionally targeting a node.
     Browse {
         clip: ClipId,
@@ -508,7 +514,7 @@ pub(crate) fn lut_asset_param_operation(
 ///
 /// Ids are bounded by `2^53 - 1`, so the saturation is unreachable; it exists
 /// so a hand-built id can never wrap into a different asset.
-fn lut_asset_parameter_value(asset: LutAssetId) -> i64 {
+pub(crate) fn lut_asset_parameter_value(asset: LutAssetId) -> i64 {
     i64::try_from(asset.0).unwrap_or(i64::MAX)
 }
 
@@ -743,13 +749,12 @@ pub(crate) fn builtin_look_operations(
 /// Returns the human reason when the LUT asset id space is exhausted.
 pub(crate) fn builtin_retarget_operations(
     document: &Document,
-    clip: ClipId,
-    effect: EffectId,
+    target: LutReplacement,
     builtin: BuiltinLook,
 ) -> Result<Vec<Operation>, String> {
     let mut operations = Vec::with_capacity(2);
     let asset = ensure_builtin_registered(document, builtin, &mut operations)?;
-    operations.push(lut_asset_param_operation(clip, effect, asset));
+    operations.push(target.operation(asset));
     Ok(operations)
 }
 
@@ -1177,12 +1182,17 @@ impl KinewrightApp {
     /// Perform one look action the inspector or the browser asked for.
     fn handle_look_request(&mut self, request: LookRequest) {
         match request {
-            LookRequest::Import { clip, stage } => {
+            LookRequest::Import {
+                clip,
+                stage,
+                authored_space,
+            } => {
                 let Some(path) = crate::media_workflow::choose_lut_file() else {
                     return;
                 };
-                self.start_lut_import(
+                self.start_lut_import_as(
                     path,
+                    authored_space,
                     crate::media_workflow::LutImportIntent::Apply {
                         clip: Some(clip),
                         stage,
@@ -1190,8 +1200,8 @@ impl KinewrightApp {
                 );
             }
             LookRequest::Locate { lut_asset } => self.choose_lut_restore(lut_asset),
-            LookRequest::Replace { clip, effect } => self.choose_lut_replacement(clip, effect),
-            LookRequest::Browse { clip, effect } => self.look_browser.open_for(clip, effect),
+            LookRequest::Replace(target) => self.choose_lut_replacement(target),
+            LookRequest::Browse { clip, effect } => self.open_look_browser(clip, effect),
             LookRequest::ConvertLegacyCube { clip, effect, path } => {
                 self.start_legacy_cube_conversion(clip, effect, path);
             }
@@ -1330,6 +1340,7 @@ impl KinewrightApp {
         let availability = &self.focused().lut_availability;
         let qc_clipping = self.color_qc.node_clipping();
         let looks = LookInspectorContext {
+            at: TimeCode(playhead_local),
             document: &document,
             availability,
             qc_clipping: &qc_clipping,
@@ -1529,6 +1540,7 @@ impl KinewrightApp {
             let availability = &self.focused().lut_availability;
             let qc_clipping = self.color_qc.node_clipping();
             let looks = LookInspectorContext {
+                at: TimeCode(playhead_local),
                 document: &document,
                 availability,
                 qc_clipping: &qc_clipping,
@@ -1575,6 +1587,7 @@ impl KinewrightApp {
         let availability = &self.focused().lut_availability;
         let qc_clipping = self.color_qc.node_clipping();
         let looks = LookInspectorContext {
+            at: TimeCode(playhead_local),
             document: &document,
             availability,
             qc_clipping: &qc_clipping,
@@ -1632,6 +1645,7 @@ impl KinewrightApp {
         let availability = &self.focused().lut_availability;
         let qc_clipping = self.color_qc.node_clipping();
         let looks = LookInspectorContext {
+            at: TimeCode(playhead_local),
             document: &document,
             availability,
             qc_clipping: &qc_clipping,
@@ -1919,6 +1933,8 @@ impl KinewrightApp {
 /// exactly as M41 injects media availability rather than being read back out
 /// of the `Document`.
 pub(crate) struct LookInspectorContext<'a> {
+    /// Clip-local frame for reporting animated colour nodes.
+    at: TimeCode,
     pub(crate) document: &'a Document,
     pub(crate) availability: &'a BTreeMap<LutAssetId, LutAvailabilityStatus>,
     /// The last `ColorQcReport`'s per-node clipping attribution (CC6 §8.3).
@@ -1940,6 +1956,14 @@ pub(crate) struct LookInspectorContext<'a> {
 }
 
 impl LookInspectorContext<'_> {
+    fn reference(&self) -> WorkingReference {
+        self.document.color_context.management.working_reference
+    }
+
+    fn is_hdr(&self) -> bool {
+        self.reference().space == WorkingSpace::Hdr2020
+    }
+
     fn reset_button(
         &self,
         ui: &mut egui::Ui,
@@ -2069,6 +2093,15 @@ fn effects_section(
             }
         });
     }
+    add_effect_menu(ui, clip, looks, pending);
+}
+
+fn add_effect_menu(
+    ui: &mut egui::Ui,
+    clip: &Clip,
+    looks: &LookInspectorContext<'_>,
+    pending: &mut InspectorEdits,
+) {
     ui.menu_button("+ Effect", |ui| {
         for descriptor in EFFECT_DESCRIPTORS {
             if !is_effect_insertable(descriptor.name) {
@@ -2081,17 +2114,19 @@ fn effects_section(
             {
                 continue;
             }
-            if ui.button(effect_display_name(descriptor.name)).clicked() {
-                if let Some(kind) =
-                    ColorNodeKind::from_effect_name(descriptor.name).filter(|kind| kind.is_lut())
-                {
+            let label = effect_display_name(descriptor.name);
+            if let Some(kind) =
+                ColorNodeKind::from_effect_name(descriptor.name).filter(|kind| kind.is_lut())
+            {
+                if let Some(authored_space) = lut_insert_button(ui, label, None, looks) {
                     pending.push_look(LookRequest::Import {
                         clip: clip.id,
                         stage: kind.stage(),
+                        authored_space,
                     });
-                } else {
-                    pending.push(add_effect_operation(clip, descriptor));
                 }
+            } else if ui.button(label).clicked() {
+                pending.push(add_effect_operation(clip, descriptor));
                 ui.close();
             }
         }
@@ -2150,27 +2185,26 @@ fn stage_insert_controls(
     looks: &LookInspectorContext<'_>,
     pending: &mut InspectorEdits,
 ) {
-    let index = color_stage_insert_index(&clip.effects, stage);
     match stage {
-        ColorStage::Input => {
-            if lut_insert_button(ui, "+ Technical LUT…", index, looks).clicked() {
+        ColorStage::Input | ColorStage::Look => {
+            let label = if stage == ColorStage::Input {
+                "+ Technical LUT…"
+            } else {
+                "+ Import look…"
+            };
+            let index = color_stage_insert_index(&clip.effects, stage);
+            if let Some(authored_space) = lut_insert_button(ui, label, Some(index), looks) {
                 pending.push_look(LookRequest::Import {
                     clip: clip.id,
                     stage,
+                    authored_space,
                 });
             }
-        }
-        ColorStage::Look => {
-            if lut_insert_button(ui, "+ Import look…", index, looks).clicked() {
-                pending.push_look(LookRequest::Import {
-                    clip: clip.id,
-                    stage,
-                });
-            }
-            if ui
-                .small_button("Browse looks…")
-                .on_hover_text("Built-in looks and this project's imported LUT assets")
-                .clicked()
+            if stage == ColorStage::Look
+                && ui
+                    .small_button("Browse looks…")
+                    .on_hover_text("Built-in looks and this project's imported LUT assets")
+                    .clicked()
             {
                 pending.push_look(LookRequest::Browse {
                     clip: clip.id,
@@ -2201,22 +2235,41 @@ fn stage_insert_controls(
     }
 }
 
-/// A stage's import button, disabled with the `project_not_saved` reason when
-/// the project cannot own LUT bytes yet (CC4 §2.2).
+/// The SDR stage buttons include an insertion hint. The + Effect menu omits it.
 fn lut_insert_button(
     ui: &mut egui::Ui,
     label: &str,
-    index: usize,
+    index: Option<usize>,
     looks: &LookInspectorContext<'_>,
-) -> egui::Response {
-    let button = ui.add_enabled(looks.has_store(), egui::Button::new(label).small());
-    if looks.has_store() {
-        button.on_hover_text(format!(
-            "Inserts at position {index} in this clip's effect stack"
-        ))
-    } else {
-        button.on_hover_text(looks.store_reason().to_owned())
+) -> Option<WorkingSpace> {
+    if !looks.has_store() {
+        ui.add_enabled(false, egui::Button::new(label).small())
+            .on_disabled_hover_text(looks.store_reason());
+        return None;
     }
+    if looks.is_hdr() {
+        let mut choice = None;
+        ui.menu_button(label, |ui| {
+            choice = crate::media_workflow::lut_space_buttons(ui);
+            if choice.is_some() {
+                ui.close();
+            }
+        });
+        return choice;
+    }
+    let button = match index {
+        Some(index) => ui.small_button(label).on_hover_text(format!(
+            "Inserts at position {index} in this clip's effect stack"
+        )),
+        None => ui.button(label),
+    };
+    if !button.clicked() {
+        return None;
+    }
+    if index.is_none() {
+        ui.close();
+    }
+    Some(WorkingSpace::Sdr709)
 }
 
 /// One availability state rendered as the media card's warning treatment.
@@ -2261,7 +2314,10 @@ fn lut_node_section(
         return;
     };
     let params = LutNodeParams::from_effect(effect);
-    let asset = looks.document.lut_asset(params.lut_asset_id);
+    let hdr = HdrLut::for_node(looks.document, clip, effect, looks.at);
+    let binding = LutReplacement::sample(clip.id, effect, looks.at);
+    let asset_id = binding.asset;
+    let asset = looks.document.lut_asset(asset_id);
     let availability = asset.map(|asset| looks.availability.get(&asset.id));
     ui.group(|ui| {
         ui.horizontal_wrapped(|ui| {
@@ -2339,8 +2395,7 @@ fn lut_node_section(
                 );
                 lut_recovery_banner(
                     ui,
-                    clip,
-                    effect,
+                    binding,
                     asset,
                     availability.flatten(),
                     looks,
@@ -2351,35 +2406,55 @@ fn lut_node_section(
                 ui.colored_label(
                     color::STATUS_DANGER,
                     format!(
-                        "This node references LUT asset {}, which this project does not record.",
-                        params.lut_asset_id
+                        "This node references LUT asset {asset_id}, which this project does not record."
                     ),
                 );
             }
         }
 
+        // Export still needs the base binding even when a Hold covers the entire clip.
+        if params.lut_asset_id != asset_id
+            && let Some(base) = looks.document.lut_asset(params.lut_asset_id)
+            && let Some(status) = looks.availability.get(&base.id)
+            && status.kind != LutAvailabilityKind::Verified
+        {
+            ui.label("Base LUT");
+            lut_recovery_banner(
+                ui,
+                LutReplacement::base(clip.id, effect),
+                base,
+                Some(status),
+                looks,
+                pending,
+            );
+        }
+
         if kind == ColorNodeKind::CreativeLook {
             look_mix_row(ui, clip, effect, params, pending);
             look_ab_row(ui, clip, effect, params, pending);
-        } else {
+        } else if !looks.is_hdr() {
             ui.colored_label(
                 color::TEXT_MUTED,
                 "Mix is pinned at full strength: a partially applied technical normalization is \
                  not a meaningful state (CC4 §5.1).",
             );
         }
-        ui.colored_label(
-            color::TEXT_MUTED,
-            format!(
-                "Input encoding: {}",
-                input_encoding_label(params.input_encoding_token)
-            ),
-        );
-        if let Some(reason) = color_node_inactive_reason(effect) {
+        if let Some(hdr) = hdr {
+            hdr.show(ui);
+        } else {
             ui.colored_label(
                 color::TEXT_MUTED,
-                format!("Inactive for this frame: {}", reason.as_str()),
+                format!(
+                    "Input encoding: {}",
+                    input_encoding_label(params.input_encoding_token)
+                ),
             );
+            if let Some(reason) = color_node_inactive_reason(effect) {
+                ui.colored_label(
+                    color::TEXT_MUTED,
+                    format!("Inactive for this frame: {}", reason.as_str()),
+                );
+            }
         }
         color_node_clipping_line(ui, clip, effect, looks);
         let names: Vec<&'static str> = descriptor
@@ -2560,8 +2635,7 @@ const fn input_encoding_label(token: i64) -> &'static str {
 /// references it, with its two typed recovery actions (CC4 §2.3, §7).
 fn lut_recovery_banner(
     ui: &mut egui::Ui,
-    clip: &Clip,
-    effect: &Effect,
+    binding: LutReplacement,
     asset: &LutAsset,
     availability: Option<&LutAvailabilityStatus>,
     looks: &LookInspectorContext<'_>,
@@ -2617,10 +2691,7 @@ fn lut_recovery_banner(
             )
             .clicked()
         {
-            pending.push_look(LookRequest::Replace {
-                clip: clip.id,
-                effect: effect.id,
-            });
+            pending.push_look(LookRequest::Replace(binding));
         }
         if let Some(reason) = &looks.store_unavailable {
             ui.colored_label(color::TEXT_MUTED, reason);
@@ -2713,6 +2784,53 @@ fn legacy_look_conversion_row(
     });
 }
 
+fn primary_header(
+    ui: &mut egui::Ui,
+    clip: &Clip,
+    effect: &Effect,
+    descriptor: &kinewright_core::EffectDescriptor,
+    looks: &LookInspectorContext<'_>,
+    pending: &mut InspectorEdits,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("Primary correction").strong());
+        ui.colored_label(
+            color::TEXT_MUTED,
+            if looks.is_hdr() {
+                "Linear Rec.2020"
+            } else {
+                "Managed SDR"
+            },
+        );
+        if ui.small_button("Remove").clicked() {
+            pending.push(Operation::RemoveEffect {
+                clip: clip.id,
+                effect: effect.id,
+            });
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        if looks.is_hdr() {
+            let white = looks.reference().reference_white_nits;
+            ui.colored_label(
+                color::TEXT_MUTED,
+                format!("Tone weights hold above reference white ({white} nits)"),
+            );
+        } else {
+            ui.colored_label(
+                color::TEXT_MUTED,
+                "Exposure · white balance · tone · saturation",
+            );
+        }
+        if looks
+            .reset_button(ui, clip.id, effect.id, "Reset Primary")
+            .clicked()
+        {
+            pending.extend(color_node_reset_operations(clip.id, effect, descriptor));
+        }
+    });
+}
+
 fn primary_correction_section(
     ui: &mut egui::Ui,
     clip: &Clip,
@@ -2728,29 +2846,7 @@ fn primary_correction_section(
     };
 
     ui.group(|ui| {
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Primary correction").strong());
-            ui.colored_label(color::TEXT_MUTED, "Managed SDR");
-            if ui.small_button("Remove").clicked() {
-                pending.push(Operation::RemoveEffect {
-                    clip: clip.id,
-                    effect: effect.id,
-                });
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.colored_label(
-                color::TEXT_MUTED,
-                "Exposure · white balance · tone · saturation",
-            );
-            if looks
-                .reset_button(ui, clip.id, effect.id, "Reset Primary")
-                .clicked()
-            {
-                pending.extend(color_node_reset_operations(clip.id, effect, descriptor));
-            }
-        });
-
+        primary_header(ui, clip, effect, descriptor, looks, pending);
         for parameter in descriptor.parameters {
             if !should_render_effect_parameter(descriptor, parameter.name) {
                 continue;
@@ -3285,14 +3381,7 @@ fn matte_section(
             ui.colored_label(color::TEXT_MUTED, "Secondary");
         })
         .body(|ui| {
-            matte_section_body(
-                ui,
-                clip,
-                effect,
-                &params,
-                document.has_linked_windows(clip.id, effect.id),
-                pending,
-            );
+            matte_section_body(ui, clip, effect, &params, document, pending);
         });
     if matte_section_is_open(ui, id) {
         let node = MatteTarget::new(clip.id, effect.id);
@@ -3328,17 +3417,20 @@ fn matte_section_body(
     clip: &Clip,
     effect: &Effect,
     params: &MatteParams,
-    linked_windows: bool,
+    document: &Document,
     pending: &mut InspectorEdits,
 ) {
+    let linked_windows = document.has_linked_windows(clip.id, effect.id);
     ui.colored_label(
         color::TEXT_MUTED,
         "Gates this correction only. The layer Mask (layer alpha) is a compositing operation and \
          is not a secondary (CC5 §1).",
     );
     let mut enabled = params.is_enabled();
+    let blocked =
+        !enabled && hdr::skin_unavailable(ui, document, clip, effect, MATTE_ENABLED_PARAMETER);
     if ui
-        .checkbox(&mut enabled, "Enable matte")
+        .add_enabled(!blocked, egui::Checkbox::new(&mut enabled, "Enable matte"))
         .on_hover_text(MATTE_HOLD_ONLY_NOTE)
         .changed()
     {
@@ -3350,6 +3442,9 @@ fn matte_section_body(
         ));
     }
 
+    if blocked {
+        ui.colored_label(color::STATUS_WARNING, "Skin preset · SDR only");
+    }
     let degenerate = params.degenerate_bands();
     if !degenerate.is_empty() {
         ui.colored_label(
@@ -3369,7 +3464,7 @@ fn matte_section_body(
         ));
         if ui
             .add_enabled(
-                params.window_count < MATTE_WINDOW_LIMIT,
+                !blocked && params.window_count < MATTE_WINDOW_LIMIT,
                 egui::Button::new("Add window"),
             )
             .on_hover_text("Add a centred rect window and enable the matte.")
@@ -3405,7 +3500,7 @@ fn matte_section_body(
         );
     }
 
-    matte_qualifier_rows(ui, clip, effect, params, pending);
+    matte_qualifier_rows(ui, clip, effect, params, document, pending);
 
     let mut invert = params.is_inverted();
     if ui
@@ -3642,12 +3737,32 @@ fn matte_integer_control(
         &mut edited,
         |field| field.range(matte_parameter_range(effect, name, value)),
     ));
+    record_matte_edit(
+        &response,
+        clip,
+        effect.id,
+        name,
+        (value, edited),
+        coalesce_key,
+        pending,
+    );
+}
+
+fn record_matte_edit(
+    response: &egui::Response,
+    clip: ClipId,
+    effect: EffectId,
+    name: &str,
+    (value, edited): (i64, i64),
+    coalesce_key: &str,
+    pending: &mut InspectorEdits,
+) {
     if response.drag_started() {
         pending.begin_gesture();
     }
-    if relative_value_changed(&response) {
-        let operation = effect_param_operation(clip, effect.id, name, edited);
-        if is_live_drag(&response) {
+    if relative_value_changed(response) {
+        let operation = effect_param_operation(clip, effect, name, edited);
+        if is_live_drag(response) {
             pending.push_live_value(operation, coalesce_key.to_owned(), edited == value);
         } else {
             pending.push_value(operation, edited == value);
@@ -3661,13 +3776,20 @@ fn matte_qualifier_rows(
     clip: &Clip,
     effect: &Effect,
     params: &MatteParams,
+    document: &Document,
     pending: &mut InspectorEdits,
 ) {
+    let reference = document.color_context.management.working_reference;
     let qualifier = params.qualifier;
+    let blocked = !qualifier.is_enabled()
+        && hdr::skin_unavailable(ui, document, clip, effect, MATTE_QUALIFIER_PARAMETERS[0]);
     ui.horizontal_wrapped(|ui| {
         let mut enabled = qualifier.is_enabled();
         if ui
-            .checkbox(&mut enabled, "Qualifier (HSL)")
+            .add_enabled(
+                !blocked,
+                egui::Checkbox::new(&mut enabled, "Qualifier (HSL)"),
+            )
             .on_hover_text(
                 "Judged on the value entering this node, in the grade709 encoding (CC5 §2.4).",
             )
@@ -3680,17 +3802,6 @@ fn matte_qualifier_rows(
                 i64::from(enabled),
             ));
         }
-        if ui
-            .small_button("Reset qualifier")
-            .on_hover_text("Return every qualifier control to its neutral.")
-            .clicked()
-        {
-            pending.extend(matte_qualifier_operations(
-                clip.id,
-                effect.id,
-                &MatteQualifierParams::NEUTRAL,
-            ));
-        }
         if qualifier.hue_leg_disabled() {
             ui.colored_label(
                 color::TEXT_MUTED,
@@ -3698,6 +3809,16 @@ fn matte_qualifier_rows(
             );
         }
     });
+    if blocked {
+        ui.colored_label(color::STATUS_WARNING, "Skin preset · SDR only");
+    }
+    hdr::qualifier_actions(ui, reference.space, clip.id, effect, params, pending);
+    let mut labels = MATTE_QUALIFIER_LABELS;
+    let mut groups = ["Hue", "Saturation", "Luma"];
+    if reference.space == WorkingSpace::Hdr2020 {
+        groups[2] = "Luma · neutral reference";
+        labels[6..].copy_from_slice(&["Low (nits)", "High (nits)", "Softness (selector bp)"]);
+    }
     let values = [
         qualifier.hue_center_cd,
         qualifier.hue_width_cd,
@@ -3712,18 +3833,23 @@ fn matte_qualifier_rows(
     for (index, ((name, label), value)) in MATTE_QUALIFIER_PARAMETERS
         .iter()
         .skip(1)
-        .zip(MATTE_QUALIFIER_LABELS)
+        .zip(labels)
         .zip(values)
         .enumerate()
     {
         if index % 3 == 0 {
             ui.label(
-                egui::RichText::new(["Hue", "Saturation", "Luma"][index / 3])
+                egui::RichText::new(groups[index / 3])
                     .size(type_size::CAPTION)
                     .strong(),
             );
         }
         ui.horizontal(|ui| {
+            if reference.space == WorkingSpace::Hdr2020 && matches!(index, 6 | 7) {
+                ui.label(label);
+                hdr::endpoint(ui, reference, clip.id, effect, name, value, pending);
+                return;
+            }
             matte_integer_control(
                 ui,
                 clip.id,
@@ -3778,6 +3904,12 @@ fn color_wheels_section(
             looks,
             pending,
         );
+        if looks.is_hdr() {
+            ui.colored_label(
+                color::TEXT_MUTED,
+                "Rec.2020 · grade709 · unbounded signed CDL",
+            );
+        }
         ui.horizontal_wrapped(|ui| {
             for control in ColorWheelControl::ALL {
                 let state = wheel_state(effect, params, control);
@@ -3900,6 +4032,12 @@ fn color_curves_section(
             looks,
             pending,
         );
+        if looks.is_hdr() {
+            ui.colored_label(
+                color::TEXT_MUTED,
+                "Rec.2020 · grade709 · endpoint extrapolation",
+            );
+        }
 
         let truncated = automation_truncated_curves_cached(ui, effect, &resolved);
         if !truncated.is_empty() {
@@ -4337,7 +4475,7 @@ fn color_node_header(
     looks: &LookInspectorContext<'_>,
     pending: &mut InspectorEdits,
 ) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(egui::RichText::new(title).strong());
         ui.colored_label(color::TEXT_MUTED, format!("Stage {stage_index}"));
         let mut bypass = bypass_token(effect) >= 1;
@@ -5501,7 +5639,7 @@ fn motion_reset_operations(
 /// N5 K6 (M1): the playhead in clip-local frames — one pure definition for
 /// the media/freeze/title inspectors (and the audio target's), so a dropped
 /// `- timeline_start` fails in the unit test instead of drifting one surface.
-fn clip_playhead_local(clip: &Clip, position: TimeCode) -> i64 {
+pub(crate) fn clip_playhead_local(clip: &Clip, position: TimeCode) -> i64 {
     position.0 - clip.timeline_start.0
 }
 
@@ -6665,6 +6803,8 @@ fn range_readout(range: &std::ops::Range<TimeCode>, fps: kinewright_core::Ration
 
 #[cfg(test)]
 mod tests {
+    mod hdr_inspector;
+
     use std::path::PathBuf;
 
     use kinewright_core::{
@@ -6757,6 +6897,7 @@ mod tests {
             },
         )]);
         let context = LookInspectorContext {
+            at: TimeCode::ZERO,
             document: &document,
             availability: &availability,
             qc_clipping: &crate::color_qc_ui::ColorQcNodeClipping::default(),
@@ -7388,6 +7529,7 @@ mod tests {
                     resolution: Some((1920, 1080)),
                     source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
                     color_description: kinewright_core::ColorDescription::default(),
+                    hdr_source_metadata: Vec::new(),
                     assumed_from: None,
                 },
                 MediaAsset {
@@ -7401,6 +7543,7 @@ mod tests {
                     resolution: None,
                     source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
                     color_description: kinewright_core::ColorDescription::default(),
+                    hdr_source_metadata: Vec::new(),
                     assumed_from: None,
                 },
             ],
@@ -7458,6 +7601,7 @@ mod tests {
                 resolution: Some((1920, 1080)),
                 source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
                 color_description: kinewright_core::ColorDescription::default(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             }
         }
@@ -7581,6 +7725,7 @@ mod tests {
                 resolution: Some((1920, 1080)),
                 source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
                 color_description: kinewright_core::ColorDescription::default(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             }
         }
@@ -7755,6 +7900,7 @@ mod tests {
                 resolution: Some((1920, 1080)),
                 source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
                 color_description: kinewright_core::ColorDescription::default(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             }
         }
@@ -7808,6 +7954,7 @@ mod tests {
                 resolution: Some((1920, 1080)),
                 source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
                 color_description: kinewright_core::ColorDescription::default(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             }],
             tracks: vec![Track {
@@ -8797,6 +8944,7 @@ mod tests {
                 resolution: Some((1920, 1080)),
                 source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
                 color_description: kinewright_core::ColorDescription::default(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             }],
             tracks: vec![Track {
@@ -9617,6 +9765,7 @@ mod tests {
         pending.push_look(LookRequest::Import {
             clip: ClipId(10),
             stage: ColorStage::Look,
+            authored_space: WorkingSpace::Sdr709,
         });
         assert_eq!(pending.coalesce_key(), Some("look:10:2:mix"));
         assert_eq!(pending.operations().len(), 1);
@@ -9628,7 +9777,8 @@ mod tests {
                 },
                 LookRequest::Import {
                     clip: ClipId(10),
-                    stage: ColorStage::Look
+                    stage: ColorStage::Look,
+                    authored_space: WorkingSpace::Sdr709,
                 },
             ]
         );
@@ -9854,7 +10004,7 @@ mod tests {
         }
     }
 
-    /// CC5 §6: the 47 matte integers never reach the generic slider loop, on
+    /// CC5 §6: the 48 matte integers never reach the generic slider loop, on
     /// any of the four kinds that carry them.
     #[test]
     fn the_generic_loop_hides_every_matte_parameter() {
@@ -9874,7 +10024,7 @@ mod tests {
             assert_eq!(
                 hidden,
                 kinewright_core::MATTE_PARAMETER_COUNT,
-                "{name} must carry all 47 matte parameters"
+                "{name} must carry all 48 matte parameters"
             );
         }
         // The node's own controls are untouched by the matte rule.
@@ -9986,7 +10136,7 @@ mod tests {
     }
 
     /// CC5 §2.2: an omitted matte parameter already resolves to its neutral, so
-    /// resetting a node that never carried a matte must not write 47 entries
+    /// resetting a node that never carried a matte must not write 48 entries
     /// into a CC4-era project's JSON. The bound the reviewer cared about is the
     /// stored size, so that is what this measures.
     #[test]
@@ -10786,6 +10936,7 @@ mod tests {
 
         let draw = |ui: &mut egui::Ui, edits: &mut InspectorEdits| {
             let looks = LookInspectorContext {
+                at: TimeCode::ZERO,
                 document: &document,
                 availability: &availability,
                 qc_clipping: &qc_clipping,
@@ -10843,6 +10994,7 @@ mod tests {
 
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let looks = LookInspectorContext {
+                at: TimeCode::ZERO,
                 document: &document,
                 availability: &availability,
                 qc_clipping,
@@ -10966,6 +11118,7 @@ mod tests {
                 resolution: Some((CC7_SOURCE_WIDTH, CC7_SOURCE_HEIGHT)),
                 source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
                 color_description: kinewright_core::ColorDescription::default(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             });
             clips.push(Clip {
@@ -11153,6 +11306,7 @@ mod tests {
         let mut edits = InspectorEdits::default();
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let looks = LookInspectorContext {
+                at: TimeCode::ZERO,
                 document,
                 availability: &availability,
                 qc_clipping: &qc_clipping,
@@ -11196,6 +11350,7 @@ mod tests {
         let mut edits = InspectorEdits::default();
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let looks = LookInspectorContext {
+                at: TimeCode::ZERO,
                 document,
                 availability: &availability,
                 qc_clipping: &qc_clipping,
@@ -11244,7 +11399,7 @@ mod tests {
         let params = MatteParams::from_effect(effect);
         let mut edits = InspectorEdits::default();
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            matte_section_body(ui, clip, effect, &params, false, &mut edits);
+            matte_section_body(ui, clip, effect, &params, &Document::default(), &mut edits);
         });
         assert!(
             edits.operations().is_empty(),
@@ -11549,6 +11704,7 @@ mod tests {
         let batch = crate::media_workflow::lut_import_operations(
             &document,
             import,
+            WorkingSpace::Sdr709,
             &crate::media_workflow::LutImportIntent::Apply {
                 clip: Some(clip),
                 stage: ColorStage::Input,
@@ -13535,6 +13691,7 @@ mod tests {
                 resolution: Some((1920, 1080)),
                 source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
                 color_description: kinewright_core::ColorDescription::default(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             }],
             tracks: vec![Track {
@@ -13702,6 +13859,7 @@ mod tests {
                 resolution: Some((1920, 1080)),
                 source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
                 color_description: kinewright_core::ColorDescription::default(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             }],
             tracks: vec![Track {
@@ -14289,6 +14447,7 @@ mod tests {
             },
             |ui| {
                 let looks = LookInspectorContext {
+                    at: TimeCode::ZERO,
                     document: &document,
                     availability: &availability,
                     qc_clipping: &qc_clipping,
@@ -14533,6 +14692,7 @@ pub(crate) mod mo2_parity {
                 resolution: Some((1920, 1080)),
                 source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
                 color_description: kinewright_core::ColorDescription::default(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             }],
             tracks: vec![Track {

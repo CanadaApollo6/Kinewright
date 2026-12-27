@@ -575,6 +575,13 @@ The revised `relink_media` description adds 60 B. Stage 2a grows the registry by
 serialized, 996 B of schema and 506 B of description. The served quad remains
 7 / 5,660 B / 3,510 B / 998 B.
 
+CC8 adds HDR input and delivery choices to existing capabilities. The
+internal registry contains 186 entries and occupies 588,139 B, including
+405,207 B of input schemas and 152,286 B of descriptions. Relative to the
+shot matching build, the schemas grew by 8,743 B and shorter descriptions
+saved 12,870 B. The seven served tools still occupy 5,660 B, including
+3,510 B of input schemas and 998 B of descriptions.
+
 ## Token telemetry
 
 `AgentEvent::Cost`, the chat UI, JSONL eval records, suite totals, and the

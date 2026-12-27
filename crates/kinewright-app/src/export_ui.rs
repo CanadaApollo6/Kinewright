@@ -7,14 +7,14 @@ use std::{
 
 use eframe::egui;
 use kinewright_core::{
-    CaptionCue, ColorDescription, DELIVERY_VERIFICATION_FRAME_COUNT, DeliveryAspect,
-    DeliveryAudioVerification, DeliveryBudgets, DeliveryConformanceReport, DeliveryEncodeDepth,
-    DeliveryProfile, DeliveryVariant, DeliveryVariantError, DeliveryVerification,
-    DeliveryVerificationRequest, Document, ExportAudioReport, ExportCancellation,
-    ExportLutPreflightReport, ExportMediaPreflightReport, ExportProgress, ExportReport,
-    ExportSettings, IncidentObservation, IncidentSubject, LabelIncident, LoudnessTarget, LutAsset,
-    LutAssetSource, LutAvailabilityKind, LutAvailabilityStatus, MediaError, Operation, QaIssue,
-    QaSeverity, Rational, TimeCode, TimelineRevision, delivery_conformance,
+    CaptionCue, DeliveryAspect, DeliveryAudioVerification, DeliveryBudgets,
+    DeliveryConformanceReport, DeliveryEncodeDepth, DeliveryProfile, DeliveryVariant,
+    DeliveryVariantError, DeliveryVerification, DeliveryVerificationRequest, Document,
+    ExportAudioReport, ExportCancellation, ExportLutPreflightReport, ExportMediaPreflightReport,
+    ExportProgress, ExportReport, ExportSettings, IncidentObservation, IncidentSubject,
+    LabelIncident, LoudnessTarget, LutAsset, LutAssetSource, LutAvailabilityKind,
+    LutAvailabilityStatus, MediaError, Operation, QaIssue, QaSeverity, Rational, TimeCode,
+    TimelineRevision, delivery_conformance_for_settings, document_for_delivery_profile,
     document_for_delivery_variant, export_lut_preflight_with, export_media_preflight, srt, vtt,
 };
 use kinewright_media::{BuiltinLook, LutStore, LutStoreError, LutStoreErrorCode};
@@ -27,6 +27,9 @@ use crate::{
     mixer_ui::record_strip_rect,
     theme::{self, color, size, space},
 };
+
+mod delivery;
+use delivery::{DeliveryPreview, MovieDelivery, MovieReview};
 
 /// Advisory findings shown before the list is summarized.
 ///
@@ -57,21 +60,9 @@ pub(crate) struct ExportDialog {
     pub(crate) delivery_aspect: Option<DeliveryAspect>,
     pub(crate) focus_x_percent: u8,
     pub(crate) focus_y_percent: u8,
-    /// Last conformance result and the exact inputs that produced it.
-    ///
-    /// The gate clones the document, materializes the delivery reframe, and
-    /// stats every source file. That is far too much to redo on every
-    /// immediate-mode repaint of an open dialog, and none of it can change
-    /// unless one of the keyed inputs does.
-    pub(crate) conformance_cache: Option<(
-        ConformanceKey,
-        Result<ExportConformance, DeliveryVariantError>,
-    )>,
-    /// The delivery lane the next export encodes (CC6 §4.1/§8.4).
-    ///
-    /// A **job** parameter, not a document edit: the project keeps declaring
-    /// its own 8-bit delivery contract and only
-    /// `ExportSettings.delivery_color.bit_depth` moves.
+    /// The focused project's delivery selection and its last conformance check.
+    pub(crate) conformance_cache: Option<DeliveryPreview>,
+    /// The depth preference for plain SDR projects.
     pub(crate) delivery_bit_depth: DeliveryEncodeDepth,
     /// Whether the next export brings the finished master to the delivery
     /// profile's loudness target before encoding (AU3 §6.5).
@@ -82,12 +73,8 @@ pub(crate) struct ExportDialog {
     /// because normalizing a master nobody asked to normalize is a change to
     /// the delivered file.
     pub(crate) normalize_loudness: bool,
-    /// The last finished export's verification (CC6 §6, §8.4).
-    ///
-    /// A measurement of a file that already exists. Whatever it says, the
-    /// encode succeeded and the file is where the operator asked for it: a
-    /// verification never blocks, moves, renames, or alters an export.
-    pub(crate) verification: Option<ExportVerification>,
+    /// The running job's settings and the finished file's review.
+    pub(crate) verification: Option<MovieReview>,
     /// The last finished export's decoded audio verification (AU3 §6.6).
     ///
     /// Measured on the written file, with the same target the job ran under,
@@ -127,17 +114,16 @@ pub(crate) enum ExportAudioVerification {
 /// to have validated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ConformanceKey {
+    project: u64,
     revision: u64,
     aspect: Option<DeliveryAspect>,
     focus_x_percent: u8,
     focus_y_percent: u8,
     width: u32,
     height: u32,
-    /// CC6 §0: the conformance carries the depth, so a cached 8-bit report
-    /// cannot be served for a 10-bit export. `delivery_conformance` validates
-    /// `settings.delivery_color`, whose `bit_depth` this selects, so the two
-    /// lanes genuinely produce different reports.
-    delivery_bit_depth: DeliveryEncodeDepth,
+    delivery: MovieDelivery,
+    fps: (u32, u32),
+    normalize: bool,
 }
 
 /// One finished export: where it went, whether it encoded and what the encode
@@ -369,49 +355,50 @@ fn cached_conformance(
     conformance
 }
 
-/// Run the exact structural, pipeline, and source-colour contract the export
-/// will render against.
-#[allow(clippy::similar_names)]
+impl ConformanceKey {
+    fn settings(
+        self,
+        document: &Document,
+        fps: Rational,
+        cancellation: ExportCancellation,
+    ) -> ExportSettings {
+        let mut settings =
+            self.delivery
+                .settings(export_delivery_profile(self.aspect), document, cancellation);
+        settings.fps = fps;
+        settings.resolution = export_frame_size(self.aspect, self.width, self.height);
+        settings.loudness_normalization = export_loudness_target(self.normalize, self.aspect);
+        settings
+    }
+}
+
+/// Check the materialized picture and the exact grid that will sample it.
 fn export_conformance(
     document: &Document,
-    aspect: Option<DeliveryAspect>,
-    depth: DeliveryEncodeDepth,
-    focus_x_percent: u8,
-    focus_y_percent: u8,
+    key: ConformanceKey,
 ) -> Result<ExportConformance, DeliveryVariantError> {
-    delivery_conformance(
-        document,
-        export_delivery_profile(aspect),
-        depth,
-        focus_x_percent,
-        focus_y_percent,
-    )
-    .map(|report| ExportConformance::from_report(&report))
+    let fps = Rational::new(key.fps.0, key.fps.1)
+        .map_err(|_| kinewright_core::OpError::InvalidProjectRate)?;
+    let settings = key.settings(document, fps, ExportCancellation::default());
+    let report =
+        delivery_conformance_for_settings(document, export_delivery_profile(key.aspect), &settings);
+    Ok(ExportConformance::from_report(&report))
 }
 
-/// The delivery colour description this dialog carries at one lane
-/// (CC6 §8.4, R11).
-///
-/// Bitrates and this colour come from the profile's `export_settings`. Frame
-/// size and FPS stay the dialog's overlay — routing those through the
-/// profile would silently disable those controls. Only `bit_depth` moves
-/// here, and a test asserts this agrees with `delivery_color_for_depth`.
-#[must_use]
-fn dialog_delivery_color(document: &Document, depth: DeliveryEncodeDepth) -> ColorDescription {
-    let mut delivery_color = document.color_context.delivery.clone();
-    delivery_color.bit_depth = depth.color_bit_depth();
-    delivery_color
-}
-
-/// The already-materialized delivery document re-checked as a master.
-///
-/// No reframe is applied twice and the colour contract is measured on the exact
-/// rendered document.
-fn export_conformance_report(
+fn worker_conformance(
     document: &Document,
-    depth: DeliveryEncodeDepth,
-) -> Result<DeliveryConformanceReport, DeliveryVariantError> {
-    delivery_conformance(document, DeliveryProfile::SourceMaster, depth, 50, 50)
+    profile: DeliveryProfile,
+    settings: &ExportSettings,
+) -> Result<ExportConformance, MediaError> {
+    if settings.cancellation.is_cancelled() {
+        return Err(MediaError::Cancelled);
+    }
+    settings.managed_lane(document)?;
+    let report = delivery_conformance_for_settings(document, profile, settings);
+    if settings.cancellation.is_cancelled() {
+        return Err(MediaError::Cancelled);
+    }
+    Ok(ExportConformance::from_report(&report))
 }
 
 /// Re-check every fail-closed gate on the worker, against the exact documents
@@ -837,14 +824,9 @@ fn dialog_export_settings(
     fps: Rational,
     cancellation: ExportCancellation,
 ) -> ExportSettings {
-    let profile = export_delivery_profile(dialog.delivery_aspect);
-    let mut settings = profile.export_settings(document, dialog.delivery_bit_depth, cancellation);
-    settings.fps = fps;
-    settings.resolution = export_frame_size(dialog.delivery_aspect, dialog.width, dialog.height);
-    settings.delivery_color = dialog_delivery_color(document, dialog.delivery_bit_depth);
-    settings.loudness_normalization =
-        export_loudness_target(dialog.normalize_loudness, dialog.delivery_aspect);
-    settings
+    dialog
+        .conformance_key(0, 0)
+        .settings(document, fps, cancellation)
 }
 
 /// The `Loudness` checkbox's label for one delivery profile (AU3 §6.5).
@@ -1320,9 +1302,8 @@ struct ExportDialogBodyContext<'a> {
     job_progress: Option<&'a ExportProgress>,
     /// An export of another kind is running.
     other_export: bool,
-    verification: Option<&'a ExportVerification>,
-    audio_verification: Option<&'a ExportAudioVerification>,
-    audio_report: Option<&'a ExportAudioReport>,
+    project: u64,
+    revision: u64,
 }
 
 /// One thing the body's widgets asked for on this frame.
@@ -1359,9 +1340,8 @@ fn export_dialog_body(
         caption_cues,
         job_progress,
         other_export,
-        verification,
-        audio_verification,
-        audio_report,
+        project,
+        revision,
     } = cx;
     let (project_size, _) = dialog.project_format;
     let mut requests = Vec::new();
@@ -1370,6 +1350,9 @@ fn export_dialog_body(
         egui::RichText::new("H.264 video · AAC audio · MP4 container").color(color::TEXT_SECONDARY),
     );
     ui.add_space(space::TWO);
+    if let Some(delivery) = dialog.hdr_delivery() {
+        delivery.show(ui, job_progress.is_some());
+    }
     ui.label(theme::caps_label("COLOR PIPELINE", color::TEXT_MUTED));
     for stage in project_color_pipeline {
         ui.add(egui::Label::new(egui::RichText::new(stage).color(color::TEXT_SECONDARY)).wrap());
@@ -1473,20 +1456,22 @@ fn export_dialog_body(
         (dialog.width, dialog.height) =
             (dialog.delivery_aspect).map_or(project_size, DeliveryAspect::resolution);
     }
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Delivery depth");
-        for depth in DeliveryEncodeDepth::ALL {
-            ui.radio_value(
-                &mut dialog.delivery_bit_depth,
-                depth,
-                match depth {
-                    DeliveryEncodeDepth::Eight => "8-bit H.264",
-                    DeliveryEncodeDepth::Ten => "10-bit H.264",
-                },
-            );
-        }
-        ui.colored_label(color::TEXT_MUTED, "a job parameter, not a document edit");
-    });
+    if dialog.hdr_delivery().is_none() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Delivery depth");
+            for depth in DeliveryEncodeDepth::ALL {
+                ui.radio_value(
+                    &mut dialog.delivery_bit_depth,
+                    depth,
+                    match depth {
+                        DeliveryEncodeDepth::Eight => "8-bit H.264",
+                        DeliveryEncodeDepth::Ten => "10-bit H.264",
+                    },
+                );
+            }
+            ui.colored_label(color::TEXT_MUTED, "a job parameter, not a document edit");
+        });
+    }
     let loudness_profile = export_delivery_profile(dialog.delivery_aspect);
     loudness_row(ui, &mut dialog.normalize_loudness, loudness_profile);
     ui.add_space(space::TWO);
@@ -1583,14 +1568,16 @@ fn export_dialog_body(
             }
         });
     }
-    // Nothing to report before the first export of the session.
-    if verification.is_some() || audio_verification.is_some() {
+    if !export_blocked && let Some(review) = dialog.current_review(project, revision) {
         ui.separator();
+        if let Some(text) = review.light_label() {
+            ui.colored_label(color::TEXT_SECONDARY, text);
+        }
         verification_block(
             ui,
-            verification,
-            audio_verification,
-            audio_report,
+            review.picture.as_ref(),
+            dialog.audio_verification.as_ref(),
+            dialog.audio_report.as_ref(),
             loudness_profile,
         );
         if color_qc_link(ui).clicked() {
@@ -1678,13 +1665,14 @@ impl KinewrightApp {
         } else {
             Arc::clone(&self.focused().document)
         };
-        let conformance = match export_conformance(
-            &self.focused().document,
-            self.export_dialog.delivery_aspect,
-            self.export_dialog.delivery_bit_depth,
-            self.export_dialog.focus_x_percent,
-            self.export_dialog.focus_y_percent,
-        ) {
+        let key = self
+            .export_dialog
+            .conformance_key(self.focused().id, self.focused().revision.0);
+        let conformance = match document
+            .validate()
+            .map_err(DeliveryVariantError::from)
+            .and_then(|()| export_conformance(&document, key))
+        {
             Ok(conformance) => conformance,
             // Appendix B row 51.
             Err(error) => {
@@ -1750,7 +1738,7 @@ impl KinewrightApp {
     /// The conformance report for the dialog's current settings, recomputed
     /// only when one of its inputs actually changes.
     ///
-    /// `delivery_conformance` clones the document, materializes the delivery
+    /// Conformance clones the document, materializes the delivery
     /// reframe, and touches the filesystem once per source asset. An open
     /// dialog repaints continuously, so running it unconditionally put all of
     /// that on the UI thread every frame. `start_export` re-validates
@@ -1761,32 +1749,32 @@ impl KinewrightApp {
     /// returns, and the render interpolates its `Display` — the same text
     /// the label shows today.
     fn cached_export_conformance(&mut self) -> Result<ExportConformance, DeliveryVariantError> {
-        let key = ConformanceKey {
-            revision: self.focused().revision.0,
-            aspect: self.export_dialog.delivery_aspect,
-            focus_x_percent: self.export_dialog.focus_x_percent,
-            focus_y_percent: self.export_dialog.focus_y_percent,
-            width: self.export_dialog.width,
-            height: self.export_dialog.height,
-            delivery_bit_depth: self.export_dialog.delivery_bit_depth,
-        };
+        let key = self
+            .export_dialog
+            .conformance_key(self.focused().id, self.focused().revision.0);
         // Site 7's edge (`IN2B` §7 rule 3): a cache hit re-serves
         // silently — same key, same episode. Only a miss computes, and
         // only a failed compute notes.
-        if let Some((cached_key, cached)) = self.export_dialog.conformance_cache.as_ref()
+        let document = Arc::clone(&self.focused().document);
+        let cache = &mut self
+            .export_dialog
+            .conformance_cache
+            .as_mut()
+            .expect("the dialog follows the focused project before preflight")
+            .checked;
+        if let Some((cached_key, cached)) = cache.as_ref()
             && *cached_key == key
         {
             return cached.clone();
         }
-        let document = Arc::clone(&self.focused().document);
-        let result = cached_conformance(&mut self.export_dialog.conformance_cache, key, |key| {
-            export_conformance(
+        let result = cached_conformance(cache, key, |key| {
+            let delivery = document_for_delivery_profile(
                 &document,
-                key.aspect,
-                key.delivery_bit_depth,
+                export_delivery_profile(key.aspect),
                 key.focus_x_percent,
                 key.focus_y_percent,
-            )
+            )?;
+            export_conformance(&delivery, key)
         });
         if let Err(error) = &result {
             let revision = self.focused().revision;
@@ -1795,11 +1783,24 @@ impl KinewrightApp {
         result
     }
 
+    fn export_edit_pending(&self) -> bool {
+        let session = self.focused();
+        session.history_pending()
+            || session
+                .ja1
+                .as_ref()
+                .is_some_and(crate::ja1_attachment::Ja1Attachment::manual_edits_pending)
+    }
+
     #[allow(clippy::too_many_lines)]
     pub(crate) fn start_export(&mut self) {
-        if self.export_job.is_some() {
+        if self.export_job.is_some() || self.export_edit_pending() {
             return;
         }
+        // A retry can fail preflight before it has a worker or a new review.
+        self.export_dialog.verification = None;
+        self.export_dialog.audio_report = None;
+        self.export_dialog.audio_verification = None;
         self.lock_frame_size_to_delivery_aspect();
         if self.focused().document.duration <= TimeCode::ZERO {
             self.note_export_refusal("Add a clip to the timeline before exporting");
@@ -1834,7 +1835,8 @@ impl KinewrightApp {
         let Some(document) = self.export_delivery_document() else {
             return;
         };
-        let depth = self.export_dialog.delivery_bit_depth;
+        let depth = self.export_dialog.delivery().depth();
+        let profile = export_delivery_profile(self.export_dialog.delivery_aspect);
         let settings =
             dialog_export_settings(&document, &self.export_dialog, fps, cancellation.clone());
         let (progress_tx, progress_rx) = crossbeam_channel::unbounded();
@@ -1857,11 +1859,10 @@ impl KinewrightApp {
                 );
                 let verify_document = Arc::clone(&worker_document);
                 let verify_settings = settings.clone();
-                let result = export_conformance_report(&worker_document, depth)
-                    .map_err(|error| MediaError::Backend(error.to_string()))
-                    .and_then(|report| {
+                let result = worker_conformance(&worker_document, profile, &settings).and_then(
+                    |conformance| {
                         run_export_after_preflight(
-                            &ExportConformance::from_report(&report),
+                            &conformance,
                             &media_preflight,
                             &lut_preflight,
                             || {
@@ -1873,12 +1874,10 @@ impl KinewrightApp {
                                 )
                             },
                         )
-                    });
-                let request = DeliveryVerificationRequest {
-                    frame_count: DELIVERY_VERIFICATION_FRAME_COUNT,
-                    budgets: DeliveryBudgets::for_depth(depth),
-                    expected_delivery: verify_settings.delivery_color.clone(),
-                };
+                    },
+                );
+                let request =
+                    DeliveryVerificationRequest::new(depth, verify_settings.delivery_color.clone());
                 let verification =
                     worker_verification(&result, &verify_settings.cancellation, || {
                         worker_analysis.verify_delivery_output(
@@ -1911,9 +1910,8 @@ impl KinewrightApp {
             }
         };
         self.status = format!("Exporting {}…", output.display());
-        self.export_dialog.verification = None;
-        self.export_dialog.audio_verification = None;
-        self.export_dialog.audio_report = None;
+        self.export_dialog
+            .begin_review(self.focused().id, self.focused().revision.0);
         self.export_job = Some(ExportJob {
             destination: output,
             project: self.focused().id,
@@ -2026,14 +2024,12 @@ impl KinewrightApp {
             }
             match result {
                 Ok(report) => {
-                    self.export_dialog.verification = verification;
                     self.export_dialog.audio_verification = audio_verification;
                     // Sites 8–9 (`IN2B` §7 rule 3): the job landed once,
                     // so a stored `Unavailable` notes once — `Measured`
                     // notes never, `Cancelled` notes nothing (rule 7).
                     let revision = self.focused().revision;
-                    if let Some(ExportVerification::Unavailable(error)) =
-                        self.export_dialog.verification.as_ref()
+                    if let Some(ExportVerification::Unavailable(error)) = verification.as_ref()
                         && let Some(observation) = export_panel_observation(
                             error,
                             ExportVerificationKind::Verification,
@@ -2056,10 +2052,14 @@ impl KinewrightApp {
                     self.status = format!(
                         "Exported {} · {} · {}",
                         path.display(),
-                        verification_status(self.export_dialog.verification.as_ref()).label,
+                        verification_status(verification.as_ref()).label,
                         audio_verification_status(self.export_dialog.audio_verification.as_ref())
                             .label
                     );
+                    if let Some(review) = self.export_dialog.verification.as_mut() {
+                        review.picture = verification;
+                        review.light = report.programme_light;
+                    }
                 }
                 Err(MediaError::Cancelled) => {
                     "Export cancelled".clone_into(&mut self.status);
@@ -2091,15 +2091,15 @@ impl KinewrightApp {
             managed_sdr_reset_needed(&self.focused().document.color_context);
         let document = Arc::clone(&self.focused().document);
         self.export_dialog.follow(&document);
+        self.export_dialog
+            .follow_delivery(self.focused().id, &document);
         self.lock_frame_size_to_delivery_aspect();
         let conformance = self.cached_export_conformance();
         let conformance_ready = conformance
             .as_ref()
             .is_ok_and(ExportConformance::export_ready);
-        let export_blocked = color_pipeline_reset_needed || !conformance_ready;
-        let verification = self.export_dialog.verification.clone();
-        let audio_verification = self.export_dialog.audio_verification.clone();
-        let audio_report = self.export_dialog.audio_report.clone();
+        let export_blocked =
+            color_pipeline_reset_needed || !conformance_ready || self.export_edit_pending();
         let job = self.export_job.as_ref();
         let job_progress = job.filter(|job| !job.transparent).map(|job| &job.progress);
         let body = ExportDialogBodyContext {
@@ -2110,9 +2110,8 @@ impl KinewrightApp {
             caption_cues: &caption_cues,
             job_progress,
             other_export: job.is_some_and(|job| job.transparent),
-            verification: verification.as_ref(),
-            audio_verification: audio_verification.as_ref(),
-            audio_report: audio_report.as_ref(),
+            project: self.focused().id,
+            revision: self.focused().revision.0,
         };
         let mut requests = Vec::new();
         egui::Window::new("Export")
@@ -2211,9 +2210,12 @@ mod tests {
             color_description: ColorDescription {
                 primaries: ColorPrimaries::Bt2020,
                 transfer: ColorTransfer::Smpte2084,
+                matrix: kinewright_core::ColorMatrix::Bt2020Ncl,
+                bit_depth: kinewright_core::ColorBitDepth::Ten,
                 provenance: ColorProvenance::UserOverride,
                 ..ColorContext::sdr_rec709().delivery
             },
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         Document {
@@ -2254,26 +2256,29 @@ mod tests {
 
     #[test]
     fn unsupported_source_colour_refuses_the_export_with_its_code_and_field() {
-        let conformance = export_conformance(
-            &document_with_hdr_source(),
-            None,
-            DeliveryEncodeDepth::Eight,
-            50,
-            50,
-        )
-        .expect("source colour findings are reported, not returned as an error");
+        let mut document = document_with_hdr_source();
+        let check = |document: &Document| {
+            export_conformance(
+                document,
+                master_key(document, MovieDelivery::Sdr(DeliveryEncodeDepth::Eight)),
+            )
+            .expect("source colour findings are reported, not returned as an error")
+        };
 
+        assert!(check(&document).export_ready(), "valid PQ can feed SDR");
+        document.media_pool[0].color_description.primaries = ColorPrimaries::DisplayP3;
+        let conformance = check(&document);
         assert!(!conformance.export_ready());
         let issue = conformance
             .blocking
             .iter()
             .find(|issue| issue.code == "unsupported_source_color")
-            .expect("BT.2020/PQ source must block the export");
+            .expect("Display P3/PQ source must block the export");
         assert_eq!(issue.asset, Some(AssetId(1)));
         assert!(issue.message.contains("hdr-master.mov"));
         assert!(issue.message.contains("code=unsupported_source_primaries"));
         assert!(issue.message.contains("field=primaries"));
-        assert!(issue.message.contains("observed=Bt2020"));
+        assert!(issue.message.contains("observed=DisplayP3"));
         assert!(issue.message.contains("allowed="));
         assert!(
             issue
@@ -2321,8 +2326,11 @@ mod tests {
                 keyframes: std::collections::BTreeMap::new(),
             });
 
-        let conformance = export_conformance(&document, None, DeliveryEncodeDepth::Eight, 50, 50)
-            .expect("conformance must run");
+        let conformance = export_conformance(
+            &document,
+            master_key(&document, MovieDelivery::Sdr(DeliveryEncodeDepth::Eight)),
+        )
+        .expect("conformance must run");
 
         assert!(conformance.export_ready());
         assert!(
@@ -2440,7 +2448,7 @@ mod tests {
     fn conformance_report_shell() -> DeliveryConformanceReport {
         let mut document = document_with_hdr_source();
         document.media_pool[0].color_description = ColorContext::sdr_rec709().delivery;
-        delivery_conformance(
+        kinewright_core::delivery_conformance(
             &document,
             DeliveryProfile::SourceMaster,
             DeliveryEncodeDepth::Eight,
@@ -2550,6 +2558,7 @@ mod tests {
                 resolution: Some((1920, 1080)),
                 source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
                 color_description: ColorDescription::default(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             }],
             fps: Rational::new(24, 1).expect("valid fps"),
@@ -3341,16 +3350,19 @@ mod tests {
     #[test]
     fn cc6_conformance_cache_does_not_cross_delivery_lanes() {
         let eight = ConformanceKey {
+            project: 1,
             revision: 3,
             aspect: None,
             focus_x_percent: 50,
             focus_y_percent: 50,
             width: 1920,
             height: 1080,
-            delivery_bit_depth: DeliveryEncodeDepth::Eight,
+            fps: (30, 1),
+            normalize: false,
+            delivery: MovieDelivery::Sdr(DeliveryEncodeDepth::Eight),
         };
         let ten = ConformanceKey {
-            delivery_bit_depth: DeliveryEncodeDepth::Ten,
+            delivery: MovieDelivery::Sdr(DeliveryEncodeDepth::Ten),
             ..eight
         };
         assert_ne!(eight, ten, "the lane is part of the cache identity");
@@ -3363,7 +3375,7 @@ mod tests {
                 advisory: vec![QaIssue {
                     severity: QaSeverity::Warning,
                     code: "lane".to_owned(),
-                    message: key.delivery_bit_depth.as_str().to_owned(),
+                    message: key.delivery.depth().as_str().to_owned(),
                     asset: None,
                     track: None,
                     clip: None,
@@ -3388,9 +3400,20 @@ mod tests {
             "the 8-bit report was not served for the 10-bit key"
         );
 
+        let hlg = ConformanceKey {
+            delivery: MovieDelivery::YoutubeHlg,
+            ..ten
+        };
+        cached_conformance(&mut cache, hlg, compute).unwrap();
+        assert_eq!(
+            computed.get(),
+            3,
+            "HLG and SDR 10-bit have different checks"
+        );
+
         // And going back is a recompute too: the cache holds one entry.
         let back = cached_conformance(&mut cache, eight, compute).expect("recomputed");
-        assert_eq!(computed.get(), 3);
+        assert_eq!(computed.get(), 4);
         assert_eq!(back.advisory[0].message, "eight");
     }
 
@@ -3400,13 +3423,16 @@ mod tests {
     #[test]
     fn the_conformance_cache_serves_a_typed_refusal() {
         let key = ConformanceKey {
+            project: 1,
             revision: 3,
             aspect: None,
             focus_x_percent: 50,
             focus_y_percent: 50,
             width: 1920,
             height: 1080,
-            delivery_bit_depth: DeliveryEncodeDepth::Eight,
+            fps: (30, 1),
+            normalize: false,
+            delivery: MovieDelivery::Sdr(DeliveryEncodeDepth::Eight),
         };
         let computed = Cell::new(0_usize);
         let compute = |_: ConformanceKey| {
@@ -3425,13 +3451,25 @@ mod tests {
         assert_eq!(cached, first);
     }
 
-    /// CC6 §11.2.19 (R11): the dialog keeps its inline `ExportSettings` and
-    /// still agrees with the one function that owns the delivery depth.
+    /// CC6 §11.2.19 (R11): the SDR dialog and queue use the same depth contract.
     #[test]
     fn cc6_export_dialog_and_queue_agree_on_delivery_color() {
         let document = Document {
             color_context: ColorContext::sdr_rec709(),
             ..Document::default()
+        };
+        let dialog_delivery_color = |document: &Document, depth| {
+            let dialog = ExportDialog {
+                delivery_bit_depth: depth,
+                ..fresh_export_dialog()
+            };
+            dialog_export_settings(
+                document,
+                &dialog,
+                document.fps,
+                ExportCancellation::default(),
+            )
+            .delivery_color
         };
         for depth in DeliveryEncodeDepth::ALL {
             assert_eq!(
@@ -3831,7 +3869,22 @@ mod tests {
     ///
     /// The raster and the rate are read from `Document` rather than
     /// transcribed, so a re-defaulted project moves the fixture with it.
-    fn fresh_export_dialog() -> ExportDialog {
+    pub(super) fn master_key(document: &Document, delivery: MovieDelivery) -> ConformanceKey {
+        ConformanceKey {
+            project: 1,
+            revision: 0,
+            aspect: None,
+            focus_x_percent: 50,
+            focus_y_percent: 50,
+            width: document.resolution.0,
+            height: document.resolution.1,
+            fps: (document.fps.numerator(), document.fps.denominator()),
+            normalize: false,
+            delivery,
+        }
+    }
+
+    pub(super) fn fresh_export_dialog() -> ExportDialog {
         let document = Document::default();
         ExportDialog {
             open: true,
@@ -3883,6 +3936,10 @@ mod tests {
             let conformance = Ok(ready_conformance());
             let caption_cues = Ok(Vec::new());
             let mut dialog = fresh_export_dialog();
+            dialog.begin_review(1, 1);
+            dialog.verification.as_mut().unwrap().picture = verification.cloned();
+            dialog.audio_verification = audio.cloned();
+            dialog.audio_report = report.cloned();
             let mut measured = 0.0;
             let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
                 ui.vertical(|ui| {
@@ -3901,9 +3958,8 @@ mod tests {
                                     caption_cues: &caption_cues,
                                     job_progress: None,
                                     other_export: false,
-                                    verification,
-                                    audio_verification: audio,
-                                    audio_report: report,
+                                    project: 1,
+                                    revision: 1,
                                 },
                             )
                         });
@@ -4250,3 +4306,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod hdr_tests;

@@ -19,6 +19,7 @@ use super::{
 use crate::cache::FrameCache;
 use crate::decode::{VideoDecoder, backend};
 use crate::frame::WorkingFrame;
+use crate::managed_output::ReviewLuma;
 
 /// Width source pictures are decoded at; the grid is coarser still, each
 /// cell the mean of a 4×4 block at 16:9 (R7).
@@ -301,7 +302,7 @@ impl Picture<'_, '_> {
                 part,
                 source_frame,
                 ref masked,
-            } => self.compare(part, source_frame, &out, masked, cancellation)?,
+            } => self.compare(index, part, source_frame, &out, masked, cancellation)?,
         };
         if !matches!(record.state, FrameState::Compared) {
             self.previous_src = None;
@@ -315,6 +316,7 @@ impl Picture<'_, '_> {
 
     fn compare(
         &mut self,
+        frame: u64,
         part: usize,
         source_frame: i64,
         out: &[f32],
@@ -350,7 +352,12 @@ impl Picture<'_, '_> {
             self.plan.raster,
             &mut self.scan.source_seeks,
         ) {
-            Ok(source) => source,
+            Ok(grid) if grid.uses_backdrop && self.plan.has_backdrop(video, frame) => {
+                return Ok(FrameRecord::new(FrameState::Excluded(
+                    ExclusionReason::Composited,
+                )));
+            }
+            Ok(grid) => grid.cells,
             Err(reason) => return Ok(not_compared(&mut self.scan, reason)),
         };
         let src_diff = match &self.previous_src {
@@ -378,6 +385,7 @@ impl Picture<'_, '_> {
 struct SourceVideo {
     asset: AssetId,
     decoder: VideoDecoder,
+    luma: Option<ReviewLuma>,
     cache: FrameCache<WorkingFrame>,
     window: Option<Range<i64>>,
     used: u64,
@@ -407,7 +415,7 @@ impl Sources {
         frame: i64,
         raster: (u32, u32),
         seeks: &mut u64,
-    ) -> Result<Vec<f32>, String> {
+    ) -> Result<grid::SourceGrid, String> {
         if let Some((_, reason)) = self.failed.iter().find(|(id, _)| *id == asset.id) {
             return Err(reason.clone());
         }
@@ -470,7 +478,14 @@ impl Sources {
             .cache
             .frame_at_or_before(TimeCode(frame))
             .ok_or_else(|| "the source has no frame at the mapped time".to_owned())?;
+        if let Some(luma) = &source.luma {
+            return grid::from_hdr_working(&texture, luma).map_err(|e| super::reason(&e));
+        }
         grid::from_working(texture.width, texture.height, &texture.pixels)
+            .map(|cells| grid::SourceGrid {
+                cells,
+                uses_backdrop: false,
+            })
             .ok_or_else(|| "the source frame is empty".to_owned())
     }
 
@@ -486,15 +501,26 @@ impl Sources {
         // R7: the export's own managed decode (scene-linear working frames
         // from the asset's colour description), so range, depth and matrix
         // are handled as the export handles them.
-        if inputs.settings.delivery_color.transfer != ColorTransfer::Bt709 {
+        let management = &inputs.document.color_context.management;
+        let luma = if management.working_reference.space == kinewright_core::WorkingSpace::Hdr2020 {
+            let lane = inputs
+                .settings
+                .managed_lane(inputs.document)
+                .map_err(|e| super::reason(&e))?
+                .ok_or_else(|| "the HDR delivery transform is unavailable".to_owned())?;
+            Some(ReviewLuma::new(management, lane).map_err(|e| super::reason(&e))?)
+        } else if inputs.settings.delivery_color.transfer == ColorTransfer::Bt709 {
+            None
+        } else {
             return Err("the delivery transfer is not modelled".into());
-        }
-        let decoder = VideoDecoder::open_certified(
+        };
+        let input = crate::render::resolve_input(management, asset)
+            .map_err(|error| format!("source colour is unavailable: {}", super::reason(&error)))?;
+        let decoder = VideoDecoder::open_resolved_certified(
             &asset.path,
             asset.fps,
             Some(SOURCE_WIDTH),
-            &asset.color_description,
-            crate::render::d65_assumption(&asset.color_description),
+            &input,
             &certified,
             None,
         )
@@ -510,6 +536,7 @@ impl Sources {
         Ok(SourceVideo {
             asset: asset.id,
             decoder,
+            luma,
             cache: FrameCache::new(SOURCE_CACHE_FRAMES),
             window: None,
             used: 0,

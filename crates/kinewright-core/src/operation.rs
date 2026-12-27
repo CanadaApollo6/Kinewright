@@ -872,10 +872,7 @@ fn apply_batch_unpublished(
     };
     for (index, operation) in operations.iter().enumerate() {
         if let Some(effect) = apply_validated_step(candidate, operation, capture_identities)
-            .map_err(|error| BatchError::OperationFailed {
-                op_number: index + 1,
-                error,
-            })?
+            .map_err(|error| BatchError::from_step_error(&operations[..index], error))?
         {
             effects.push(effect);
         }
@@ -920,9 +917,7 @@ pub(crate) fn apply_validated_step(
         } else {
             None
         };
-    apply_unchecked(operation, candidate)?;
-    candidate.recompute_duration()?;
-    validate_document(candidate)?;
+    apply_and_validate(operation, candidate)?;
     Ok(before.map(|(clips, mut tracks)| {
         let kept: std::collections::BTreeSet<_> =
             candidate.every_track().map(|track| track.id).collect();
@@ -984,13 +979,33 @@ fn identity_effect(
     }
 }
 
+fn apply_and_validate(operation: &Operation, candidate: &mut Document) -> Result<(), OpError> {
+    apply_unchecked(operation, candidate)?;
+    candidate.recompute_duration()?;
+    validate_document(candidate).map_err(|mut error| {
+        // A context change leaves every clip and effect in place on rollback.
+        if let OpError::UnsupportedColorNodeDomain {
+            clip,
+            qualifier_animated: false,
+            disable_in,
+            ..
+        } = &mut error
+            && matches!(operation.edit(), Operation::SetColorContext { .. })
+        {
+            // A bare edit addresses the open timeline. InComposite only accepts shots.
+            *disable_in = candidate.timeline_of_clip(*clip).filter(|owner| {
+                *owner != crate::MAIN_TIMELINE || candidate.timeline_id() == *owner
+            });
+        }
+        error
+    })
+}
+
 impl ApplyOp for Operation {
     fn apply(&self, doc: &mut Document) -> Result<(), OpError> {
         validate_document(doc)?;
         let mut candidate = doc.clone();
-        apply_unchecked(self, &mut candidate)?;
-        candidate.recompute_duration()?;
-        validate_document(&candidate)?;
+        apply_and_validate(self, &mut candidate)?;
         *doc = candidate;
         Ok(())
     }
@@ -998,6 +1013,26 @@ impl ApplyOp for Operation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum OpError {
+    #[error("invalid colour setting {field}={observed}, expected {allowed}")]
+    InvalidColorManagement {
+        field: &'static str,
+        observed: String,
+        allowed: &'static str,
+        asset: Option<AssetId>,
+    },
+    #[error(
+        "clip {clip}, effect {effect}: {node} cannot run in {space:?}, supported in {supported:?}"
+    )]
+    UnsupportedColorNodeDomain {
+        clip: ClipId,
+        effect: EffectId,
+        node: &'static str,
+        qualifier_animated: bool,
+        /// Timeline where a static disable still targets this effect after rollback.
+        disable_in: Option<CompositeId>,
+        space: crate::WorkingSpace,
+        supported: crate::WorkingSpace,
+    },
     #[error("invalid motion track: {0}")]
     InvalidMotionTrack(&'static str),
     #[error("motion track {0} does not exist")]
@@ -1701,6 +1736,54 @@ pub enum BatchError {
         #[source]
         error: OpError,
     },
+}
+
+impl BatchError {
+    /// Report a failed step against the document before `previous` was applied.
+    /// A matching effect ID alone cannot rule out removal and replacement.
+    #[must_use]
+    pub fn from_step_error(previous: &[Operation], mut error: OpError) -> Self {
+        if let OpError::UnsupportedColorNodeDomain {
+            clip,
+            effect,
+            disable_in,
+            ..
+        } = &mut error
+            && disable_in.is_some()
+            && !previous
+                .iter()
+                .all(|op| preserves_qualifier(op.edit(), *clip, *effect))
+        {
+            *disable_in = None;
+        }
+        Self::OperationFailed {
+            op_number: previous.len() + 1,
+            error,
+        }
+    }
+}
+
+fn preserves_qualifier(edit: &Operation, target_clip: ClipId, target_effect: EffectId) -> bool {
+    match edit {
+        Operation::SetEffectParam { clip, effect, .. }
+        | Operation::SetEffectEnabled { clip, effect, .. }
+        | Operation::SetEffectKeyframes { clip, effect, .. }
+        | Operation::ClearEffectKeyframes { clip, effect, .. }
+        | Operation::UpsertEffectKeyframe { clip, effect, .. }
+        | Operation::RemoveEffectKeyframe { clip, effect, .. }
+        | Operation::RemoveEffect { clip, effect } => {
+            *clip != target_clip || *effect != target_effect
+        }
+        Operation::AddEffect { clip, effect } | Operation::InsertEffect { clip, effect, .. } => {
+            *clip != target_clip || effect.id != target_effect
+        }
+        Operation::SetColorContext { .. }
+        | Operation::AddMarker { .. }
+        | Operation::RemoveMarker { .. }
+        | Operation::MoveMarker { .. }
+        | Operation::SetMarkerParam { .. } => true,
+        _ => false,
+    }
 }
 
 fn apply_unchecked(operation: &Operation, doc: &mut Document) -> Result<(), OpError> {
@@ -6208,12 +6291,20 @@ pub(crate) fn validate_document(doc: &Document) -> Result<(), OpError> {
         validate_color_description(color_description)?;
     }
 
+    doc.color_context.validate_management()?;
+    let management = &doc.color_context.management;
     let mut asset_ids = HashSet::new();
     for asset in &doc.media_pool {
         if !asset_ids.insert(asset.id) {
             return Err(OpError::DuplicateAsset(asset.id));
         }
         validate_asset(asset)?;
+        if matches!(
+            management.sources.get(&asset.id),
+            Some(crate::SourceInterpretation::Explicit { .. })
+        ) {
+            management.resolve_source(asset)?;
+        }
         if asset.remote_locator.is_some()
             && (!asset.path.as_os_str().is_empty()
                 || !asset.source_fingerprint.is_unknown()
@@ -6226,6 +6317,15 @@ pub(crate) fn validate_document(doc: &Document) -> Result<(), OpError> {
                 "a preserved remote locator requires an estimated asset, empty playback path and unknown fingerprint",
             ));
         }
+    }
+
+    if let Some(&asset) = management.sources.keys().find(|id| !asset_ids.contains(id)) {
+        return Err(OpError::InvalidColorManagement {
+            field: "sources",
+            observed: asset.to_string(),
+            allowed: "an asset in the media pool",
+            asset: Some(asset),
+        });
     }
 
     let mut lut_asset_ids = HashSet::new();
@@ -6386,6 +6486,11 @@ fn validate_timeline(
                 validate_lut_node_references(doc, clip.id, effect)?;
                 validate_color_curve_points(effect)?;
                 validate_effect_automation(clip.id, clip_duration, effect)?;
+                if doc.color_context.management.working_reference.space
+                    == crate::WorkingSpace::Hdr2020
+                {
+                    crate::color_domain::validate_qualifier(clip, effect, clip_duration)?;
+                }
             }
             crate::shape::validate(clip)?;
             let color_nodes = crate::managed_color_node_count(&clip.effects);
@@ -7156,7 +7261,9 @@ impl OpError {
             | Self::LinkIdExhausted { .. }
             | Self::LutAssetIdExhausted { .. }
             | Self::TimeOverflow { .. } => IncidentFamily::Internal,
-            Self::ZeroConfidenceColorOverride { .. }
+            Self::InvalidColorManagement { .. }
+            | Self::UnsupportedColorNodeDomain { .. }
+            | Self::ZeroConfidenceColorOverride { .. }
             | Self::InvalidColorOverrideProvenance { .. }
             | Self::AssumedFromNotSuppliable { .. } => IncidentFamily::ColorPolicy,
             // IN1b §3.1 rule 4: six of the seven `TimeMappingError` variants
@@ -7169,17 +7276,16 @@ impl OpError {
 impl OpError {
     /// The incident code this rejection carries (`IN1b` §3.1 rule 6).
     ///
-    /// Two variants earn a per-variant code: an allowlist refusal whose
-    /// recovery is the LUT store's own import rather than "supply a different
-    /// field" (N1.5 §9). [`Self::incident_family`] stays **total** and answers
-    /// `Malformed` for both, so Appendix A remains a partition of 154 and this
-    /// is the override.
+    /// The two LUT policy errors and two colour-management refusals have
+    /// specific recoveries. [`Self::incident_family`] remains total.
     #[must_use]
     pub const fn incident_code(&self) -> IncidentCode {
         match self {
             Self::InvalidLutAssetHash { .. } | Self::InvalidLutAssetMetadata { .. } => {
                 IncidentCode::LutAssetPolicy
             }
+            Self::UnsupportedColorNodeDomain { .. } => IncidentCode::ColorNodeDomainUnsupported,
+            Self::InvalidColorManagement { .. } => IncidentCode::ColorContextInvalid,
             other => IncidentCode::Operation(other.incident_family()),
         }
     }
@@ -7448,7 +7554,7 @@ mod tests {
     /// another fails here instead of cancelling out against another move
     /// (review-2 S4, review-1 N2). It is transcribed from
     /// `docs/IN1B-ERROR-MIGRATION.md`'s Appendix A, not from the accessor.
-    const APPENDIX_A: [(&str, &str); 200] = [
+    const APPENDIX_A: [(&str, &str); 202] = [
         ("InvalidMotionTrack", "Malformed"),
         ("MissingMotionTrack", "Missing"),
         ("MotionTrackInUse", "Structure"),
@@ -7609,6 +7715,8 @@ mod tests {
         ("LutAssetIdExhausted", "Internal"),
         ("TimeOverflow", "Internal"),
         ("TimeMapping", "Internal"),
+        ("InvalidColorManagement", "ColorPolicy"),
+        ("UnsupportedColorNodeDomain", "ColorPolicy"),
         ("ZeroConfidenceColorOverride", "ColorPolicy"),
         ("InvalidColorOverrideProvenance", "ColorPolicy"),
         ("AssumedFromNotSuppliable", "ColorPolicy"),
@@ -7774,10 +7882,10 @@ mod tests {
             .collect();
         assert_eq!(
             declared.len(),
-            200,
-            "Appendix A names 200 distinct variants"
+            202,
+            "Appendix A names 202 distinct variants"
         );
-        assert_eq!(implemented.len(), 200, "the accessor names 200 variants");
+        assert_eq!(implemented.len(), 202, "the accessor names 202 variants");
         for (variant, family) in &declared {
             assert_eq!(
                 implemented.get(variant),
@@ -7926,22 +8034,21 @@ mod tests {
     }
 
     /// `IN1b` §3.1 rule 6: `incident_code()` agrees with
-    /// `IncidentCode::Operation(incident_family())` everywhere except the two
-    /// LUT-asset variants, which are the only per-variant codes.
+    /// `IncidentCode::Operation(incident_family())` except for the named overrides.
     #[test]
-    fn in1b_the_two_lut_asset_variants_are_the_only_per_variant_codes() {
+    fn in1b_only_lut_policy_and_colour_management_have_per_variant_codes() {
         let body = single_fn_impl_body("pub const fn incident_code(&self) -> IncidentCode {");
         let overrides = arms_by_result(&body, "IncidentCode");
         assert_eq!(
             overrides.get("LutAssetPolicy").map(Vec::len),
             Some(2),
-            "exactly two variants earn a per-variant code"
+            "exactly two LUT variants earn a per-variant code"
         );
+        assert_eq!(overrides.len(), 3);
+        assert_eq!(overrides["ColorContextInvalid"], ["InvalidColorManagement"]);
         assert_eq!(
-            overrides.len(),
-            1,
-            "the only override is `LutAssetPolicy`, got {:?}",
-            overrides.keys().collect::<Vec<_>>()
+            overrides["ColorNodeDomainUnsupported"],
+            ["UnsupportedColorNodeDomain"]
         );
 
         for error in [

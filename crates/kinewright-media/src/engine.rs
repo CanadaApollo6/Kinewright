@@ -17,15 +17,15 @@ use kinewright_core::{
     AudioRepairReport, AudioRepairRequest, BeatStatus, ClipContent, ClipId, CompositeShot,
     DeliveryAudioVerification, DeliveryVerification, DeliveryVerificationRequest, Document,
     EffectId, Export, ExportCancellation, ExportReport, ExportSettings, FrameStamp,
-    LiveAudioChange, LoudnessSnapshot, LoudnessTarget, LutAvailabilityKind, LutAvailabilityStatus,
-    MATTE_COVERAGE_ENCODING, MATTE_COVERAGE_SCALE, MatteParams, MatteProof, MatteProofError,
-    MatteProofMetadata, MediaAsset, MediaAvailabilityKind, MediaAvailabilityStatus,
-    MediaCacheClearResult, MediaCacheFamily, MediaCacheFamilyStatus, MediaCacheInventory,
-    MediaError, MediaEvent, MediaKind, MixLevelReport, MixLevelRequest, MixNoiseProfileRequest,
-    MixPeaks, MixSpectrumReport, MixSpectrumRequest, MixWindowLevelReport, MixWindowRequest,
-    MonitorProof, NoiseProfileReport, Playback, PlaybackState, PlaybackStats, PreviewFrame,
-    ProbeObserver, ProgressSink, Rational, RgbaImage, SceneStatus, SilenceStatus, TimeCode,
-    TimelineBeat, TimelineSceneChange, TimelineSilenceSpan, TimelineTranscriptWord,
+    InputTransformEvidence, LiveAudioChange, LoudnessSnapshot, LoudnessTarget, LutAvailabilityKind,
+    LutAvailabilityStatus, MATTE_COVERAGE_ENCODING, MATTE_COVERAGE_SCALE, MatteParams, MatteProof,
+    MatteProofError, MatteProofMetadata, MediaAsset, MediaAvailabilityKind,
+    MediaAvailabilityStatus, MediaCacheClearResult, MediaCacheFamily, MediaCacheFamilyStatus,
+    MediaCacheInventory, MediaError, MediaEvent, MediaKind, MixLevelReport, MixLevelRequest,
+    MixNoiseProfileRequest, MixPeaks, MixSpectrumReport, MixSpectrumRequest, MixWindowLevelReport,
+    MixWindowRequest, MonitorProof, NoiseProfileReport, Playback, PlaybackState, PlaybackStats,
+    PreviewFrame, ProbeObserver, ProgressSink, Rational, RgbaImage, SceneStatus, SilenceStatus,
+    TimeCode, TimelineBeat, TimelineSceneChange, TimelineSilenceSpan, TimelineTranscriptWord,
     TranscriptStatus, VisualAssetResult, WORKING_PROOF_ENCODING, WORKING_PROOF_STAGE, WorkingProof,
     WorkingProofMetadata, audio_qc_technical_pass, delivery_audio_exceptions,
     export_lut_preflight_with,
@@ -50,7 +50,7 @@ use crate::{
         AgentJob, AgentWork, CancelOnDrop, JobKind, Lane, Preview, Scene, TransportJob, Wakeup,
         worker_stopped,
     },
-    render::{DecodeStrategy, FrameRenderer, PREVIEW_MAX_WIDTH, RenderScale},
+    render::{DecodeStrategy, FrameRenderer, InputReports, PREVIEW_MAX_WIDTH, RenderScale},
     sha256::source_fingerprint,
     stats::Ack,
     transcript::TranscriptService,
@@ -438,6 +438,7 @@ impl Control {
 }
 
 mod comparison;
+mod programme_light;
 mod shot_proof;
 pub use comparison::{ComparisonPlayer, ComparisonSide, ComparisonSource, PreparedComparison};
 
@@ -734,9 +735,63 @@ impl SessionMedia {
         }
     }
 
+    fn working_proof(
+        &self,
+        document: &Arc<Document>,
+        at: TimeCode,
+        measure_domains: bool,
+        inputs: Option<&mut InputReports>,
+    ) -> Result<(WorkingProof, Vec<kinewright_core::NodeDomainReport>), MediaError> {
+        use kinewright_core::{HDR_WORKING_PROOF_ENCODING, WorkingSpace};
+
+        let frame = (measure_domains
+            && document.color_context.management.working_reference.space == WorkingSpace::Hdr2020)
+            .then_some(at.0);
+        let mut renderer = self.proof_renderer(document, frame)?;
+        let resolution = document.resolution;
+        let scale = RenderScale::FullResolution;
+        let (image, rows) = renderer.render_working_report(
+            document,
+            at,
+            resolution,
+            scale,
+            DecodeStrategy::Seek,
+            inputs,
+        )?;
+        let raster_aspect_millionths = raster_aspect_millionths(image.width, image.height);
+        let proof = WorkingProof {
+            metadata: WorkingProofMetadata {
+                render: self.gpu.monitor_proof_metadata_for(
+                    scale,
+                    (image.width, image.height),
+                    resolution,
+                ),
+                stage: WORKING_PROOF_STAGE.to_owned(),
+                encoding: match document.color_context.management.working_reference.space {
+                    WorkingSpace::Sdr709 => WORKING_PROOF_ENCODING,
+                    WorkingSpace::Hdr2020 => HDR_WORKING_PROOF_ENCODING,
+                }
+                .to_owned(),
+                raster_aspect_millionths,
+            },
+            image,
+        };
+        Ok((proof, rows))
+    }
+
     fn renderer_for(&self, document: &Arc<Document>) -> Result<FrameRenderer, MediaError> {
+        self.proof_renderer(document, None)
+    }
+
+    fn proof_renderer(
+        &self,
+        document: &Arc<Document>,
+        domain_frame: Option<i64>,
+    ) -> Result<FrameRenderer, MediaError> {
         let inputs = self.inputs_for(Arc::clone(document))?;
-        let mut renderer = self.decoders.scope(|| FrameRenderer::new(self.gpu.clone()));
+        let mut renderer = self
+            .decoders
+            .scope(|| FrameRenderer::for_proof(self.gpu.clone(), domain_frame));
         if let Some(inputs) = inputs {
             renderer.set_lut_library(Arc::clone(&inputs.lut));
             renderer.set_inputs(Some(inputs));
@@ -775,6 +830,7 @@ pub struct FfmpegMediaEngine {
     data_dir: PathBuf,
     gpu: GpuContext,
     export_document: Arc<RwLock<Arc<Document>>>,
+    programme_light: programme_light::Cache,
     /// Every verified lattice any open project has published, by content hash.
     ///
     /// Shared with the playback worker, so the worker, a proof, and an export
@@ -807,7 +863,7 @@ impl FfmpegMediaEngine {
         settings: &ExportSettings,
         progress: &ProgressSink,
     ) -> Result<crate::OwnedExport, crate::OwnedExportError> {
-        self.decoders.scope(|| {
+        let outcome = self.decoders.scope(|| {
             crate::export::export_owned_document(
                 inputs,
                 target,
@@ -815,7 +871,10 @@ impl FfmpegMediaEngine {
                 progress,
                 self.gpu.clone(),
             )
-        })
+        })?;
+        self.programme_light
+            .record_owned(inputs, settings, &outcome);
+        Ok(outcome)
     }
 
     /// Run L14 with/without-overlay verification against a verified review artifact using this
@@ -1216,6 +1275,7 @@ impl FfmpegMediaEngine {
             test_data_owner: None,
             gpu,
             export_document: Arc::new(RwLock::new(Arc::new(Document::default()))),
+            programme_light: programme_light::Cache::default(),
             lut_lattices,
             transcripts: TranscriptService::new(data_dir)?,
             visual_assets,
@@ -2475,25 +2535,27 @@ impl Analysis for SessionMedia {
         document: Arc<Document>,
         at: TimeCode,
     ) -> Result<WorkingProof, MediaError> {
-        let mut renderer = self.renderer_for(&document)?;
-        let resolution = document.resolution;
-        let scale = RenderScale::FullResolution;
-        let image =
-            renderer.render_working(&document, at, resolution, scale, DecodeStrategy::Seek)?;
-        let raster_aspect_millionths = raster_aspect_millionths(image.width, image.height);
-        Ok(WorkingProof {
-            metadata: WorkingProofMetadata {
-                render: self.gpu.monitor_proof_metadata_for(
-                    scale,
-                    (image.width, image.height),
-                    resolution,
-                ),
-                stage: WORKING_PROOF_STAGE.to_owned(),
-                encoding: WORKING_PROOF_ENCODING.to_owned(),
-                raster_aspect_millionths,
-            },
-            image,
-        })
+        self.working_proof(&document, at, false, None)
+            .map(|(proof, _)| proof)
+    }
+
+    fn working_proof_with_inputs_for_document(
+        &self,
+        document: Arc<Document>,
+        at: TimeCode,
+    ) -> Result<(WorkingProof, Option<InputTransformEvidence>), MediaError> {
+        let mut inputs = InputReports::default();
+        let (proof, _) = self.working_proof(&document, at, false, Some(&mut inputs))?;
+        Ok((proof, Some(inputs)))
+    }
+
+    fn working_proof_with_domains_for_document(
+        &self,
+        document: Arc<Document>,
+        at: TimeCode,
+    ) -> Result<(WorkingProof, Option<Vec<kinewright_core::NodeDomainReport>>), MediaError> {
+        self.working_proof(&document, at, true, None)
+            .map(|(proof, rows)| (proof, Some(rows)))
     }
 
     fn verify_delivery_output(
@@ -2515,6 +2577,14 @@ impl Analysis for SessionMedia {
             settings,
             &request,
         )
+    }
+
+    fn programme_light_for_document(
+        &self,
+        document: Arc<Document>,
+        settings: &ExportSettings,
+    ) -> Result<Option<kinewright_core::ProgrammeLight>, MediaError> {
+        self.cached_programme_light(&document, settings)
     }
 
     fn verify_delivery_audio(
@@ -2765,28 +2835,12 @@ impl Export for SessionMedia {
         settings: ExportSettings,
         progress: ProgressSink,
     ) -> Result<(), MediaError> {
-        let _access = self.locator_access()?;
         let document = self
             .document
             .read()
             .map_err(|_| MediaError::Backend("export document lock was poisoned".to_owned()))?
             .clone();
-        let library = self.document_lut_library(&document)?;
-        self.decoders
-            .scope(|| {
-                crate::export::export_document_with_luts(
-                    &document,
-                    out,
-                    &settings,
-                    &progress,
-                    self.gpu.clone(),
-                    crate::export::LegacyRenderContext {
-                        library,
-                        grant: self.legacy_grant()?,
-                    },
-                )
-            })
-            .map(|_| ())
+        self.export_document(document, out, settings, progress)
     }
 
     fn export_document(
@@ -2812,7 +2866,8 @@ impl Export for SessionMedia {
     ) -> Result<ExportReport, MediaError> {
         let _access = self.locator_access()?;
         let library = self.document_lut_library(&document)?;
-        self.decoders.scope(|| {
+        let grant = self.legacy_grant()?;
+        let report = self.decoders.scope(|| {
             crate::export::export_document_with_luts(
                 &document,
                 out,
@@ -2821,10 +2876,13 @@ impl Export for SessionMedia {
                 self.gpu.clone(),
                 crate::export::LegacyRenderContext {
                     library,
-                    grant: self.legacy_grant()?,
+                    grant: grant.clone(),
                 },
             )
-        })
+        })?;
+        self.programme_light
+            .record_legacy(&document, &settings, &grant, &report);
+        Ok(report)
     }
 
     fn export_transparent(
@@ -4392,6 +4450,7 @@ mod tests {
             resolution: Some((320, 180)),
             source_fingerprint: fingerprint,
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         }
     }
@@ -4428,6 +4487,7 @@ mod tests {
             byte_len: text.len() as u64,
             domain_min_millionths,
             domain_max_millionths,
+            authored_space: kinewright_core::WorkingSpace::Sdr709,
             source: LutAssetSource::Imported {
                 source_path: format!("/fixtures/green-{green}.cube"),
             },
@@ -4639,6 +4699,7 @@ mod tests {
             byte_len: 0,
             domain_min_millionths,
             domain_max_millionths,
+            authored_space: kinewright_core::WorkingSpace::Sdr709,
             source: LutAssetSource::Builtin {
                 name: look.name().to_owned(),
             },
@@ -4784,6 +4845,156 @@ mod tests {
         document.tracks[0].clips[0].effects = effects;
         assert_eq!(document.resolution, (64, 36));
         Arc::new(document)
+    }
+
+    #[test]
+    fn cc8_domains_follow_two_placements_at_different_child_frames() {
+        use crate::{
+            mo2_fixtures::{document_sized, effect, solid},
+            mo3_fixtures::{grouped, shot_clip},
+        };
+        use kinewright_core::{BlendMode, ColorContext, NodeDomainReport, NodeDomainStage};
+
+        let mut primary = effect(2, "primary_correction", &[]);
+        primary.keyframes.insert(
+            "exposure_milli_stops".into(),
+            AutomationCurve {
+                motion: None,
+                keyframes: [(1, 1000), (5, -1000)]
+                    .map(|(at, value)| Keyframe {
+                        at: TimeCode(at),
+                        value,
+                        interpolation: KeyframeInterpolation::Linear,
+                        tangent_in: 0,
+                        tangent_out: 0,
+                    })
+                    .into(),
+            },
+        );
+        let grade = vec![
+            primary,
+            effect(3, "color_curves", &[("master_y1", 5000)]),
+            wheels_node(4, CENTERED_RECT),
+        ];
+        let mut off = solid(20, [255; 3], BlendMode::Normal, vec![wheels_node(5, &[])]);
+        off.enabled = false;
+        let flat = document_sized(
+            (64, 36),
+            vec![solid(10, [255; 3], BlendMode::Normal, grade), off],
+        );
+        let mut document = grouped(&flat, 1, &[10]);
+        let mut second = shot_clip(&mut document, 1).clone();
+        second.id = ClipId(90);
+        second.source_range = TimeCode(4)..TimeCode(9);
+        document.tracks.push(Track {
+            id: document.next_track_id().unwrap(),
+            clips: vec![second],
+            ..document.tracks[0].clone()
+        });
+        let engine = FfmpegMediaEngine::new_with_test_data_dir(
+            fallback_gpu().context(),
+            TempDirectory::new("cc8-domains"),
+        )
+        .unwrap();
+        let at = TimeCode(1);
+        assert!(matches!(
+            engine.working_proof_with_domains_for_document(Arc::new(document.clone()), at),
+            Err(MediaError::MediaAdmissionRequired)
+        ));
+        let session = engine.into_legacy_fixture();
+        let measured = |doc: Document| {
+            doc.validate().unwrap();
+            let doc = Arc::new(doc);
+            let (proof, reports) = session
+                .working_proof_with_domains_for_document(Arc::clone(&doc), at)
+                .unwrap();
+            assert!(proof.metadata.render.full_resolution);
+            assert_eq!(proof, session.working_proof_for_document(doc, at).unwrap());
+            reports.expect("the production renderer measures node domains")
+        };
+        assert!(measured(document.clone()).is_empty());
+        document.color_context = ColorContext::hdr_rec2020();
+
+        // White reaches Curves at working 2 and 0.5. The half-slope master
+        // puts both back below white before the windowed Wheels draw.
+        let row = |id, stage, evaluated_pixels, above_pixels| NodeDomainReport {
+            clip: ClipId(10),
+            effect: EffectId(id),
+            project_frame: 1,
+            stage,
+            evaluated_pixels,
+            below_pixels: 0,
+            above_pixels,
+            outside_pixels: above_pixels,
+        };
+        assert_eq!(
+            measured(document),
+            [
+                row(2, NodeDomainStage::PrimaryTonal, 4608, 2304),
+                row(3, NodeDomainStage::Curves, 4608, 2304),
+                row(4, NodeDomainStage::Wheels, 1152, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn cc8_input_proof_skips_ordinary_sdr_sources() {
+        initialize_ffmpeg().unwrap();
+        let media = matte_source("cc8-sdr-input");
+        let document = matte_document(&media, vec![]);
+        let engine = FfmpegMediaEngine::new_with_test_data_dir(
+            fallback_gpu().context(),
+            TempDirectory::new("cc8-sdr-input-engine"),
+        )
+        .unwrap()
+        .into_legacy_fixture();
+        let (proof, rows) = engine
+            .working_proof_with_inputs_for_document(Arc::clone(&document), TimeCode::ZERO)
+            .unwrap();
+        assert_eq!(rows, Some(InputReports::default()));
+        assert_eq!(
+            proof,
+            engine
+                .working_proof_for_document(document, TimeCode::ZERO)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn cc8_working_proof_identifies_the_composited_signal_before_monitor_conversion() {
+        use kinewright_core::{ColorContext, HDR_WORKING_PROOF_ENCODING};
+
+        initialize_ffmpeg().unwrap();
+        let media = matte_source("working-proof-encoding");
+        let mut document = matte_document(&media, vec![]);
+        let engine = FfmpegMediaEngine::new_with_test_data_dir(
+            fallback_gpu().context(),
+            crate::test_support::TempDirectory::new("cc8-proof-engine"),
+        )
+        .unwrap()
+        .into_legacy_fixture();
+
+        let mut sdr = None;
+        for (context, encoding) in [
+            (ColorContext::default(), WORKING_PROOF_ENCODING),
+            (ColorContext::hdr_rec2020(), HDR_WORKING_PROOF_ENCODING),
+            (ColorContext::default(), WORKING_PROOF_ENCODING),
+        ] {
+            Arc::make_mut(&mut document).color_context = context;
+            let proof = engine
+                .working_proof_for_document(Arc::clone(&document), TimeCode::ZERO)
+                .unwrap();
+            assert_eq!(proof.metadata.stage, WORKING_PROOF_STAGE);
+            assert_eq!(proof.metadata.encoding, encoding);
+            assert_eq!(proof.image.pixels.len(), 64 * 36 * 4);
+            if encoding == HDR_WORKING_PROOF_ENCODING {
+                assert_ne!(sdr.as_ref(), Some(&proof.image.pixels));
+            } else if let Some(before) = &sdr {
+                assert_eq!(before, &proof.image.pixels);
+            } else {
+                sdr = Some(proof.image.pixels);
+            }
+        }
     }
 
     /// The set of pixel indices the proof reports as covered, asserting the

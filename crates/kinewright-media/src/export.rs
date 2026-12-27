@@ -20,8 +20,8 @@ use kinewright_core::{
     MixSpectrumRequest, MixWindowLevelReport, MixWindowRequest, NOISE_PROFILE_BAND_COUNT,
     NoiseProfileReport, PROFILE_BAND_NEUTRAL_TENTH_DB, ParamValue, ProgressSink,
     REPAIR_MINIMUM_WINDOWS, REPAIR_WINDOW_MILLISECONDS, TimeCode, Timeline, TrackId, TrackLevels,
-    audio_qc_exceptions, audio_qc_technical_pass, audio_repair_exceptions,
-    delivery_color_mismatches, hum_excess_hundredths, map_frames_with_rounding,
+    audio_qc_exceptions, audio_qc_technical_pass, audio_repair_exceptions, hum_excess_hundredths,
+    map_frames_with_rounding,
 };
 
 use crate::{
@@ -45,7 +45,13 @@ use crate::{
     timeline::{SoundSegment, SoundSource, sound_segments},
 };
 
+mod legacy_light;
+pub use legacy_light::legacy_programme_light_matches;
+mod output;
 mod owned;
+use output::{Output, Tags};
+#[cfg(test)]
+mod managed_tests;
 mod review;
 mod transparent;
 pub(crate) use owned::export_owned_document;
@@ -253,7 +259,10 @@ fn export_document_inner(
         packet_duration,
         || ffmpeg::format::output(&temporary).map_err(backend),
     );
-    let report = match result {
+    let report = match result.and_then(|report| {
+        output::check_staged(fs::File::open(&temporary).map_err(backend)?, settings)?;
+        Ok(report)
+    }) {
         Ok(report) => report,
         Err(error) => {
             let _ = fs::remove_file(&temporary);
@@ -526,6 +535,16 @@ fn encode_document(
             .map_err(|error| MediaError::Backend(error.to_string()))?;
     let total_frames = u64::try_from(total_frames.0)
         .map_err(|_| MediaError::Backend("export frame count is invalid".to_owned()))?;
+    let mut output = Output::preflight(
+        document,
+        checks,
+        checks
+            .review
+            .clone()
+            .unwrap_or(TimeCode::ZERO..document.duration),
+    )?;
+    let tags = output.tags;
+    let lane = output.lane;
     send_progress(progress, 0, total_frames);
 
     let mut audio_mix = match &checks.review {
@@ -582,12 +601,16 @@ fn encode_document(
     if global_header {
         video_encoder.set_flags(ffmpeg::codec::Flags::GLOBAL_HEADER);
     }
-    video_encoder.set_colorspace(ffmpeg::color::Space::BT709);
+    video_encoder.set_colorspace(tags.matrix);
+    if lane.is_some() {
+        video_encoder.set_color_primaries(tags.primaries);
+        video_encoder.set_color_transfer_characteristic(tags.transfer);
+    }
     video_encoder.set_color_range(ffmpeg::color::Range::MPEG);
     let mut video_options = ffmpeg::Dictionary::new();
     if settings.video_codec == DELIVERY_VIDEO_CODEC {
         video_options.set("preset", "medium");
-        video_options.set("x264-params", DELIVERY_X264_PARAMS);
+        video_options.set("x264-params", tags.x264_params);
         let threads = delivery_x264_threads(delivery_depth).to_string();
         video_options.set("threads", &threads);
     }
@@ -647,10 +670,9 @@ fn encode_document(
         .ok_or_else(|| MediaError::Backend("audio output stream disappeared".to_owned()))?
         .time_base();
 
-    let mut delivery_filter = delivery_filter_graph(settings.resolution, delivery_depth)?;
+    let mut delivery_filter = delivery_filter_graph(settings.resolution, delivery_depth, tags)?;
     if total_frames > 0 {
-        let (rendered_tx, rendered_rx) =
-            crossbeam_channel::bounded::<Result<(u64, ffmpeg::frame::Video), MediaError>>(2);
+        let (rendered_tx, rendered_rx) = crossbeam_channel::bounded(2);
         let (recycle_tx, recycle_rx) = crossbeam_channel::bounded::<ffmpeg::frame::Video>(2);
         for _ in 0..2 {
             let mut rgba = ffmpeg::frame::Video::new(
@@ -658,7 +680,7 @@ fn encode_document(
                 settings.resolution.0,
                 settings.resolution.1,
             );
-            stamp_rgba_color(&mut rgba);
+            tags.stamp_rgb(&mut rgba);
             let _ = recycle_tx.send(rgba);
         }
         let abort = std::sync::atomic::AtomicBool::new(false);
@@ -722,18 +744,19 @@ fn encode_document(
                         }
                     };
                     let stride = rgba.stride(0);
-                    let render_res = renderer.render_delivery_into(
+                    let render_res = renderer.render_output_into(
                         document,
                         project_at,
                         settings.resolution,
                         crate::render::RenderScale::FullResolution,
                         crate::render::DecodeStrategy::Sequential,
+                        lane,
                         rgba.data_mut(0),
                         stride,
                     );
                     match render_res {
-                        Ok(()) => {
-                            if rendered_tx.send(Ok((output_frame, rgba))).is_err() {
+                        Ok(light) => {
+                            if rendered_tx.send(Ok((output_frame, rgba, light))).is_err() {
                                 break;
                             }
                         }
@@ -756,13 +779,17 @@ fn encode_document(
                     worker_disconnected = true;
                     break;
                 };
-                let (output_frame, rgba) = match item {
+                let (output_frame, rgba, light) = match item {
                     Ok(pair) => pair,
                     Err(error) => {
                         main_result = Err(error);
                         break;
                     }
                 };
+                if let Err(error) = output.record(light) {
+                    main_result = Err(error);
+                    break;
+                }
                 let mut yuv = match delivery_filter.run(&rgba) {
                     Ok(frame) => frame,
                     Err(error) => {
@@ -771,7 +798,7 @@ fn encode_document(
                     }
                 };
                 let _ = recycle_tx.send(rgba);
-                stamp_delivery_yuv_color(&mut yuv);
+                tags.stamp_yuv(&mut yuv);
                 yuv.set_pts(Some(i64::try_from(output_frame).unwrap_or(i64::MAX)));
                 if let Err(error) = video_encoder.send_frame(&yuv).map_err(backend) {
                     main_result = Err(error);
@@ -837,7 +864,10 @@ fn encode_document(
     }
     muxer.write_trailer().map_err(backend)?;
     send_progress(progress, total_frames, total_frames);
-    Ok(ExportReport { audio })
+    Ok(ExportReport {
+        audio,
+        programme_light: output.light,
+    })
 }
 
 struct DeliveryFilter {
@@ -865,7 +895,7 @@ impl DeliveryFilter {
             let mut sink = sink_context.sink();
             sink.frame(&mut output).map_err(|error| {
                 MediaError::Backend(format!(
-                    "explicit BT.709 limited-range delivery conversion failed: {error}"
+                    "explicit limited-range delivery conversion failed: {error}"
                 ))
             })?;
         }
@@ -880,7 +910,7 @@ impl DeliveryFilter {
     }
 }
 
-/// Build the explicit BT.709 full-to-limited delivery conversion for one lane.
+/// Build the full-to-limited delivery conversion for one lane.
 ///
 /// `depth` drives the `format` node exactly as it drives
 /// `video_encoder.set_format`, so the graph output and the encoder input are
@@ -888,6 +918,7 @@ impl DeliveryFilter {
 fn delivery_filter_graph(
     resolution: (u32, u32),
     depth: DeliveryEncodeDepth,
+    tags: Tags,
 ) -> Result<DeliveryFilter, MediaError> {
     let source_filter = ffmpeg::filter::find("buffer")
         .ok_or_else(|| MediaError::Backend("FFmpeg buffer filter is unavailable".to_owned()))?;
@@ -908,8 +939,8 @@ fn delivery_filter_graph(
             MediaError::Backend(format!("could not configure delivery source: {error}"))
         })?;
     let scale_args = format!(
-        "w={}:h={}:flags={DELIVERY_SCALER_FLAGS}:in_range=jpeg:out_range=mpeg:out_color_matrix=bt709",
-        resolution.0, resolution.1
+        "w={}:h={}:flags={DELIVERY_SCALER_FLAGS}:in_range=jpeg:out_range=mpeg:out_color_matrix={}",
+        resolution.0, resolution.1, tags.scaler_matrix
     );
     let mut scale_context = graph
         .add(&scale_filter, "scale", &scale_args)
@@ -937,7 +968,7 @@ fn delivery_filter_graph(
     format_context.link(0, &mut sink_context, 0);
     graph.validate().map_err(|error| {
         MediaError::Backend(format!(
-            "could not configure explicit BT.709 limited-range delivery conversion (scale_args={scale_args:?}): {error}"
+            "could not configure explicit limited-range delivery conversion (scale_args={scale_args:?}): {error}"
         ))
     })?;
     Ok(DeliveryFilter {
@@ -1021,13 +1052,6 @@ fn delivery_x264_threads(depth: DeliveryEncodeDepth) -> usize {
             .min(8),
     }
 }
-
-/// The x264 parameter string both delivery lanes encode with (CC6 4.3).
-///
-/// Identical at 8 and 10 bits. `range=tv` is deliberately absent: it is not an
-/// x264 parameter in x264 core 165, and `set_color_range(Range::MPEG)` on the
-/// codec context is measured to reach the SPS on its own.
-const DELIVERY_X264_PARAMS: &str = "colorprim=bt709:transfer=bt709:colormatrix=bt709";
 
 /// The `libswscale` flags the delivery scaler runs with (CC6 5.3).
 ///
@@ -1124,28 +1148,6 @@ fn checked_delivery_pixel_format(
         .into());
     }
     Ok(requested)
-}
-
-/// Stamp the full-range RGB intermediate produced by the compositor. RGB has
-/// identity matrix coefficients and full-range samples; its primaries and
-/// transfer still describe the explicit Rec.709 SDR working/display contract.
-fn stamp_rgba_color(frame: &mut ffmpeg::frame::Video) {
-    frame.set_color_space(ffmpeg::color::Space::RGB);
-    frame.set_color_range(ffmpeg::color::Range::JPEG);
-    frame.set_color_primaries(ffmpeg::color::Primaries::BT709);
-    frame.set_color_transfer_characteristic(ffmpeg::color::TransferCharacteristic::BT709);
-}
-
-/// Stamp the limited-range `Y'CbCr` delivery frame with the exact metadata
-/// emitted by the current H.264 path.
-///
-/// Identical on both delivery lanes: the lane changes the frame's pixel format
-/// (`yuv420p` or `yuv420p10le`), never its colour description (CC6 4.3).
-fn stamp_delivery_yuv_color(frame: &mut ffmpeg::frame::Video) {
-    frame.set_color_space(ffmpeg::color::Space::BT709);
-    frame.set_color_range(ffmpeg::color::Range::MPEG);
-    frame.set_color_primaries(ffmpeg::color::Primaries::BT709);
-    frame.set_color_transfer_characteristic(ffmpeg::color::TransferCharacteristic::BT709);
 }
 
 /// How long one coded video picture lasts, as muxed.
@@ -2458,7 +2460,7 @@ fn validate_settings(
     out: &Path,
     settings: &ExportSettings,
 ) -> Result<(), MediaError> {
-    validate_delivery_color(settings)?;
+    settings.managed_lane(document)?;
     if document.duration <= TimeCode::ZERO {
         return Err(MediaError::Backend(
             "cannot export an empty timeline".to_owned(),
@@ -2492,45 +2494,6 @@ fn validate_settings(
         ));
     }
     Ok(())
-}
-
-/// The current encoder/scaler path supports one explicit delivery contract:
-/// **8-bit or 10-bit SDR Rec.709** (BT.709 primaries, transfer, and matrix;
-/// limited range; D65; nonzero confidence; `application_default` or
-/// `user_override` provenance) in limited-range YUV420P/YUV420P10LE. Keep this
-/// gate in front of encoder setup so an unknown or future colour description
-/// cannot be mislabeled with today's tags.
-///
-/// Rejections are typed (CC6 4.2): every one carries `code`, `field`,
-/// `observed`, `allowed`, and a recovery action, so an agent or a UI never has
-/// to parse a sentence to learn which field was wrong.
-fn validate_delivery_color(settings: &ExportSettings) -> Result<(), MediaError> {
-    if settings.video_codec != DELIVERY_VIDEO_CODEC {
-        return Err(DeliveryColorError::UnsupportedCodec {
-            observed: settings.video_codec.clone(),
-            allowed: DELIVERY_VIDEO_CODEC,
-        }
-        .into());
-    }
-    validate_delivery_description(&settings.delivery_color)
-}
-
-/// Gate one delivery colour description against the **8-bit or 10-bit SDR
-/// Rec.709** delivery contract.
-///
-/// The accepted set is Core's, never a second transcription of it: the fields
-/// and their allowed values come from `delivery_color_mismatches`, so this gate
-/// and `delivery_conformance` cannot disagree -- including on
-/// [`kinewright_core::ColorBitDepth`]'s canonical equality, which makes
-/// `Integer(8)`/`Integer(10)` the same declared depths as `Eight`/`Ten`.
-///
-/// The first mismatch in Core's fixed check order is the reported one; a caller
-/// that wants all of them calls `delivery_color_mismatches` directly.
-fn validate_delivery_description(color: &ColorDescription) -> Result<(), MediaError> {
-    match delivery_color_mismatches(color).into_iter().next() {
-        Some(mismatch) => Err(DeliveryColorError::UnsupportedField(mismatch).into()),
-        None => Ok(()),
-    }
 }
 
 fn check_cancelled(settings: &ExportSettings) -> Result<(), MediaError> {
@@ -2593,6 +2556,17 @@ mod tests {
     use std::collections::BTreeSet;
     use std::process::Command;
     use std::sync::Arc;
+
+    fn validate_delivery_description(color: &ColorDescription) -> Result<(), MediaError> {
+        let document = Document::default();
+        let mut settings = DeliveryProfile::SourceMaster.export_settings(
+            &document,
+            DeliveryEncodeDepth::Eight,
+            ExportCancellation::default(),
+        );
+        settings.delivery_color.clone_from(color);
+        settings.managed_lane(&document).map(|_| ())
+    }
 
     /// The timing fixture: long enough that libx264's B-frame delay is in play
     /// and the mov muxer writes the negative-DTS edit list.
@@ -2716,7 +2690,8 @@ mod tests {
         depth: DeliveryEncodeDepth,
     ) -> ffmpeg::frame::Video {
         crate::initialize_ffmpeg().expect("FFmpeg initializes");
-        let mut filter = delivery_filter_graph(resolution, depth).expect("delivery filter graph");
+        let mut filter =
+            delivery_filter_graph(resolution, depth, Tags::SDR).expect("delivery filter graph");
         let count = usize::try_from(resolution.0 * resolution.1).expect("raster size");
         let pixels = std::iter::repeat_n(code, count)
             .flatten()
@@ -2724,7 +2699,7 @@ mod tests {
             .collect::<Vec<_>>();
         let mut rgba =
             ffmpeg::frame::Video::new(DELIVERY_INTERMEDIATE_PIXEL, resolution.0, resolution.1);
-        stamp_rgba_color(&mut rgba);
+        Tags::SDR.stamp_rgb(&mut rgba);
         copy_rgba64_to_frame(&pixels, &mut rgba).expect("RGBA64LE frame copy");
         let yuv = filter
             .run(&rgba)
@@ -3005,7 +2980,7 @@ mod tests {
             ExportCancellation::default(),
         );
         assert_eq!(settings.delivery_color.bit_depth, ColorBitDepth::Ten);
-        assert!(validate_delivery_color(&settings).is_ok());
+        assert!(settings.managed_lane(&Document::default()).is_ok());
     }
 
     #[test]
@@ -3186,7 +3161,8 @@ mod tests {
                 ExportCancellation::default(),
             );
             settings.video_codec = "h264_nvenc".to_owned();
-            let error = validate_delivery_color(&settings)
+            let error = settings
+                .managed_lane(&Document::default())
                 .expect_err("unmapped H.264 encoders must not claim tagged output");
             assert_delivery_rejection(
                 &error,
@@ -3212,7 +3188,8 @@ mod tests {
             );
         }
         assert_eq!(
-            DELIVERY_X264_PARAMS, "colorprim=bt709:transfer=bt709:colormatrix=bt709",
+            Tags::SDR.x264_params,
+            "colorprim=bt709:transfer=bt709:colormatrix=bt709",
             "the x264 parameter string is identical on both lanes and carries no range= key"
         );
         assert_eq!(DELIVERY_SCALER_FLAGS, "bicubic");
@@ -3304,7 +3281,7 @@ mod tests {
     #[test]
     fn stamps_rgb_and_yuv_frames_with_their_explicit_ranges() {
         let mut rgba = ffmpeg::frame::Video::new(DELIVERY_INTERMEDIATE_PIXEL, 2, 2);
-        stamp_rgba_color(&mut rgba);
+        Tags::SDR.stamp_rgb(&mut rgba);
         assert_eq!(rgba.color_space(), ffmpeg::color::Space::RGB);
         assert_eq!(rgba.color_range(), ffmpeg::color::Range::JPEG);
         assert_eq!(rgba.color_primaries(), ffmpeg::color::Primaries::BT709);
@@ -3315,7 +3292,7 @@ mod tests {
 
         for depth in DeliveryEncodeDepth::ALL {
             let mut yuv = ffmpeg::frame::Video::new(delivery_lane_pixel_format(depth), 2, 2);
-            stamp_delivery_yuv_color(&mut yuv);
+            Tags::SDR.stamp_yuv(&mut yuv);
             assert_eq!(pixel_format_name(yuv.format()), depth.pixel_format());
             assert_eq!(yuv.color_space(), ffmpeg::color::Space::BT709);
             assert_eq!(yuv.color_range(), ffmpeg::color::Range::MPEG);
@@ -3486,11 +3463,11 @@ mod tests {
         );
 
         crate::initialize_ffmpeg().expect("FFmpeg initializes");
-        let mut filter = delivery_filter_graph(resolution, DeliveryEncodeDepth::Eight)
+        let mut filter = delivery_filter_graph(resolution, DeliveryEncodeDepth::Eight, Tags::SDR)
             .expect("delivery filter graph");
         let mut rgba =
             ffmpeg::frame::Video::new(DELIVERY_INTERMEDIATE_PIXEL, resolution.0, resolution.1);
-        stamp_rgba_color(&mut rgba);
+        Tags::SDR.stamp_rgb(&mut rgba);
         copy_rgba64_to_frame(&composed.rgba64le, &mut rgba).expect("RGBA64LE frame copy");
         let yuv = filter.run(&rgba).expect("delivery conversion");
         assert_eq!(
@@ -3499,11 +3476,11 @@ mod tests {
             "every luma sample of a rendered white frame must be legal white 235"
         );
 
-        let mut filter = delivery_filter_graph(resolution, DeliveryEncodeDepth::Ten)
+        let mut filter = delivery_filter_graph(resolution, DeliveryEncodeDepth::Ten, Tags::SDR)
             .expect("10-bit delivery filter graph");
         let mut rgba =
             ffmpeg::frame::Video::new(DELIVERY_INTERMEDIATE_PIXEL, resolution.0, resolution.1);
-        stamp_rgba_color(&mut rgba);
+        Tags::SDR.stamp_rgb(&mut rgba);
         copy_rgba64_to_frame(&composed.rgba64le, &mut rgba).expect("RGBA64LE frame copy");
         let yuv = filter.run(&rgba).expect("10-bit delivery conversion");
         assert_eq!(

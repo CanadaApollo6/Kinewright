@@ -61,6 +61,7 @@ fn video_asset() -> MediaAsset {
         resolution: Some((1920, 1080)),
         source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
         color_description: kinewright_core::ColorDescription::default(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     }
 }
@@ -619,6 +620,7 @@ fn still_doc(resolution: (u32, u32)) -> (Document, MediaAsset) {
         resolution: Some(resolution),
         source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
         color_description: kinewright_core::ColorDescription::default(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     };
     doc.media_pool.push(still.clone());

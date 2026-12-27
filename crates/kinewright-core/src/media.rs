@@ -18,6 +18,28 @@ use crate::{
     TrackId, TrackKind, TrackMix,
 };
 
+/// Location of a failed colour transform. Kept off the hot error path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColorRenderLocation {
+    pub asset: Option<AssetId>,
+    pub frame: Option<TimeCode>,
+}
+
+impl ColorRenderLocation {
+    fn suffix(location: Option<&Self>) -> String {
+        let mut text = String::new();
+        if let Some(asset) = location.and_then(|l| l.asset) {
+            use std::fmt::Write as _;
+            let _ = write!(text, ", asset {asset}");
+        }
+        if let Some(frame) = location.and_then(|l| l.frame) {
+            use std::fmt::Write as _;
+            let _ = write!(text, ", frame {}", frame.0);
+        }
+        text
+    }
+}
+
 /// The runtime truth about whether an imported source can currently be read.
 ///
 /// This is deliberately not persisted in [`MediaAsset`]: availability depends
@@ -617,9 +639,12 @@ pub struct LinearRgbaImage {
 /// vocabulary, two consumers (CC6 §2.1).
 pub const WORKING_PROOF_STAGE: &str = "working_linear_post_composite";
 
-/// Always `"scene_linear_bt709_f32"`: BT.709 primaries, D65, linear light, no
+/// SDR working proofs use `"scene_linear_bt709_f32"`: BT.709 primaries, D65, linear light, no
 /// clamp.
 pub const WORKING_PROOF_ENCODING: &str = "scene_linear_bt709_f32";
+
+/// Scene-linear Rec.2020 working RGB, before monitoring or delivery.
+pub const HDR_WORKING_PROOF_ENCODING: &str = "scene_linear_bt2020_f32";
 
 /// Provenance for one full-raster scene-linear working proof.
 ///
@@ -635,7 +660,7 @@ pub struct WorkingProofMetadata {
     pub render: MonitorProofMetadata,
     /// Always [`WORKING_PROOF_STAGE`].
     pub stage: String,
-    /// Always [`WORKING_PROOF_ENCODING`].
+    /// [`WORKING_PROOF_ENCODING`] or [`HDR_WORKING_PROOF_ENCODING`].
     pub encoding: String,
     /// Rendered raster aspect ratio (`width / height`) in millionths.
     pub raster_aspect_millionths: i64,
@@ -646,6 +671,112 @@ pub struct WorkingProofMetadata {
 pub struct WorkingProof {
     pub image: LinearRgbaImage,
     pub metadata: WorkingProofMetadata,
+}
+
+/// One HDR source read by an SDR working proof. Counts cover the native
+/// decoded raster before scaling, cropping, compositing or ROI selection.
+/// Pixel counts use `decoded_pixels` as their denominator. Channel counts
+/// use three times that many RGB samples.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InputTransformReport {
+    pub asset: AssetId,
+    /// Requested position on the source clock, including a freeze's held frame.
+    pub source_frame: TimeCode,
+    pub decoded_pixels: u64,
+    /// Negative PQ signal channels set to zero before transfer decoding.
+    pub below_black_channels: u64,
+    /// Channels above the resolved input EETF source ceiling.
+    pub clipped_channels: u64,
+    /// Pixels compressed to fit the Rec.709 gamut.
+    pub compressed_pixels: u64,
+    /// Pixels whose luminance was clamped during gamut fitting.
+    pub clamped_luma_pixels: u64,
+}
+
+/// Native pictures contributing to one SDR proof. Keep the first 64
+/// distinct (asset, source frame) pairs in identifier order even if the
+/// renderer traverses their layers in another order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InputTransformEvidence {
+    rows: Vec<InputTransformReport>,
+    truncated: bool,
+}
+
+impl InputTransformEvidence {
+    pub const LIMIT: usize = 64;
+
+    pub fn record(&mut self, report: InputTransformReport) {
+        let key = (report.asset, report.source_frame);
+        let Err(index) = self
+            .rows
+            .binary_search_by_key(&key, |row| (row.asset, row.source_frame))
+        else {
+            return;
+        };
+        if self.rows.len() == Self::LIMIT {
+            self.truncated = true;
+            if index == Self::LIMIT {
+                return;
+            }
+            self.rows.pop();
+        }
+        self.rows.insert(index, report);
+    }
+
+    #[must_use]
+    pub fn into_parts(self) -> (Vec<InputTransformReport>, bool) {
+        (self.rows, self.truncated)
+    }
+}
+
+/// The input and reference interval measured by an HDR working proof.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeDomainStage {
+    /// Incoming grade709 RGB against the allowed curve point range [-0.2, 1.2].
+    Curves,
+    /// Incoming grade709 RGB against nominal black and white [0, 1].
+    /// The sign-preserving CDL itself has no input limit.
+    Wheels,
+    /// Grade709 RGB before the selector clamps to [0, Gmax].
+    Qualifier,
+    /// Working RGB after exposure and white balance, before the tonal
+    /// weights saturate at nominal black and reference white [0, 1].
+    PrimaryTonal,
+}
+
+/// Full-proof evaluations of one HDR stage, summed across all placements
+/// of the clip at this project frame. Each evaluated pixel counts once per
+/// placement, before later compositing, independent of the final visibility.
+/// Qualifiers count even where their coverage prevents the transform.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct NodeDomainReport {
+    pub clip: ClipId,
+    pub effect: EffectId,
+    pub project_frame: i64,
+    pub stage: NodeDomainStage,
+    pub evaluated_pixels: u64,
+    /// At least one channel strictly below the interval.
+    pub below_pixels: u64,
+    /// At least one channel strictly above the interval.
+    pub above_pixels: u64,
+    /// Union of the two counts. A pixel may cross both boundaries.
+    pub outside_pixels: u64,
 }
 
 /// Stable coverage encoding recorded in every [`MatteProofMetadata`].
@@ -1192,14 +1323,9 @@ pub struct ExportSettings {
     /// Colour metadata declared for the encoded delivery, and the authority
     /// for the delivery encode itself.
     ///
-    /// This is **not** a tag-only contract. Since CC1 the export path performs
-    /// the managed delivery transform — the compositor's delivery readback
-    /// encodes through `encode_delivery_for_description` and quantizes through
-    /// `quantize_delivery16`, and the export filter graph performs the
-    /// full-to-limited range and RGB-to-`Y'CbCr` conversion. `bit_depth` is the
-    /// single authority for the delivery encode depth (CC6 §4.1/§4.4): the
-    /// codec pixel format and the filter graph's `format` node are both driven
-    /// from it, so they cannot diverge.
+    /// [`Self::managed_lane`] selects the transform. On an HDR timeline use
+    /// [`ColorDescription::youtube_hlg`] for HLG or a Rec.709 description
+    /// for SDR. The graph and encoder share the requested bit depth.
     pub delivery_color: ColorDescription,
     pub video_codec: String,
     pub audio_codec: String,
@@ -1296,6 +1422,10 @@ pub struct ExportReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(default)]
     pub audio: Option<ExportAudioReport>,
+    /// Full-frame display light on managed deliveries. Absent for legacy SDR.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(default)]
+    pub programme_light: Option<Box<crate::ProgrammeLight>>,
 }
 
 /// A measurement of the written file's audio (AU3 §5.3).
@@ -2060,6 +2190,15 @@ pub enum MediaError {
     /// entirely — silent — and nothing else.
     #[error("mix loudness needs at least {required} sample frames; got {sample_frames}")]
     MixLoudnessRangeTooShort { sample_frames: u64, required: u64 },
+    /// A colour failure after source classification, with its render location.
+    #[error("colour context: {field}={observed}, expected {allowed}{}", ColorRenderLocation::suffix(.location.as_deref()))]
+    ColorContextInvalid {
+        field: &'static str,
+        observed: String,
+        allowed: &'static str,
+        location: Option<Box<ColorRenderLocation>>,
+        reason: crate::ColorFailureKind,
+    },
     /// CC1's typed source rejection, carried intact out of the decoder.
     ///
     /// Its `Display` is never observed on the production path: every
@@ -2156,7 +2295,7 @@ const _: () = assert!(std::mem::size_of::<MediaError>() == 80);
 impl MediaError {
     /// Return the machine-readable recovery code, when this error has one.
     ///
-    /// `Some` for **9 of 17** variants after `IN1b` §3.9 rule 36, the
+    /// `Some` for **10 of 18** variants after `IN1b` §3.9 rule 36, the
     /// N4/CR-D1 addendum, `IN2B` §6 rule 2 and MO2 R8/R10: the eight that
     /// answer `None` are `NotImplemented`, `Cancelled`, the two mix-range
     /// refusals, `Backend`, `Scope`, `NonFiniteRender` and `InvalidDocument`,
@@ -2170,6 +2309,7 @@ impl MediaError {
             Self::DeliveryColor(error) => Some(error.code()),
             Self::DeliveryVerification(error) => Some(error.code()),
             Self::ColorQc(error) => Some(error.code()),
+            Self::ColorContextInvalid { .. } => Some("color_context_invalid"),
             Self::SourceColor(error) => Some(error.code()),
             Self::SourceColorForAsset(refusal) => Some(refusal.error.code()),
             Self::MatteProof(error) => Some(error.code()),
@@ -2553,6 +2693,38 @@ pub trait Analysis: Send + Sync {
     ) -> Result<WorkingProof, MediaError> {
         Err(MediaError::NotImplemented)
     }
+    /// Report the HDR inputs converted to SDR in this proof render, once per
+    /// asset and requested source frame, including conversions with zero counts.
+    /// A truncated report still describes only the retained source frames.
+    /// An empty list means no conversions ran. Backends without measurement
+    /// return the ordinary proof and `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a media error if the proof or its requested measurement fails.
+    fn working_proof_with_inputs_for_document(
+        &self,
+        document: Arc<Document>,
+        at: TimeCode,
+    ) -> Result<(WorkingProof, Option<InputTransformEvidence>), MediaError> {
+        self.working_proof_for_document(document, at)
+            .map(|proof| (proof, None))
+    }
+    /// Render a working proof and measure the HDR stages evaluated in that
+    /// same render. An empty list means no stages ran, including on SDR.
+    /// Backends without measurement return the ordinary proof and `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a media error if the proof or its requested measurement fails.
+    fn working_proof_with_domains_for_document(
+        &self,
+        document: Arc<Document>,
+        at: TimeCode,
+    ) -> Result<(WorkingProof, Option<Vec<NodeDomainReport>>), MediaError> {
+        self.working_proof_for_document(document, at)
+            .map(|proof| (proof, None))
+    }
     /// Decode a finished delivery encode and compare it against a freshly
     /// rendered delivery reference (CC6 §6.1).
     ///
@@ -2576,6 +2748,19 @@ pub trait Analysis: Send + Sync {
         _request: DeliveryVerificationRequest,
     ) -> Result<DeliveryVerification, MediaError> {
         Err(MediaError::NotImplemented)
+    }
+    /// Look up rendered light for a complete export of this document and job.
+    /// Run on a worker. A candidate hit can require reading source files.
+    /// A missing or stale measurement yields `None`.
+    ///
+    /// # Errors
+    /// Returns an error on cancellation, lost authority or unreadable inputs.
+    fn programme_light_for_document(
+        &self,
+        _document: Arc<Document>,
+        _settings: &ExportSettings,
+    ) -> Result<Option<crate::ProgrammeLight>, MediaError> {
+        Ok(None)
     }
     /// Measure the audio of a written delivery file and raise the delivery
     /// exceptions its target asks for (AU3 §5.3).
@@ -3423,6 +3608,7 @@ mod tests {
             resolution: Some((1920, 1080)),
             source_fingerprint: MediaSourceFingerprint::unknown(),
             color_description: ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         }
     }
@@ -3665,6 +3851,18 @@ mod tests {
         );
         assert_eq!(
             analysis
+                .working_proof_with_inputs_for_document(Arc::clone(&document), TimeCode::ZERO)
+                .err(),
+            Some(MediaError::NotImplemented)
+        );
+        assert_eq!(
+            analysis
+                .working_proof_with_domains_for_document(Arc::clone(&document), TimeCode::ZERO)
+                .err(),
+            Some(MediaError::NotImplemented)
+        );
+        assert_eq!(
+            analysis
                 .verify_delivery_output(
                     document,
                     Path::new("never-read.mp4"),
@@ -3826,6 +4024,13 @@ mod tests {
                 code: "lut_store_root_invalid",
                 message: String::new(),
             },
+            MediaError::ColorContextInvalid {
+                field: "peak_nits",
+                observed: "0".to_owned(),
+                allowed: "400..=10000",
+                location: None,
+                reason: crate::ColorFailureKind::Settings,
+            },
             MediaError::NonFiniteRender {
                 layer: 0,
                 clip: None,
@@ -3834,13 +4039,13 @@ mod tests {
             MediaError::InvalidDocument(Box::new(crate::OpError::InvalidResolution)),
             MediaError::Backend(String::new()),
         ];
-        assert_eq!(every_variant.len(), 17);
+        assert_eq!(every_variant.len(), 18);
         assert_eq!(
             every_variant
                 .iter()
                 .filter(|error| error.recovery_code().is_some())
                 .count(),
-            9
+            10
         );
     }
 

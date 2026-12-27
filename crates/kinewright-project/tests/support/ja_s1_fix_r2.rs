@@ -272,6 +272,7 @@ fn floor_retains_lut_context_across_multi_edit_save_reuse_and_retirement() {
         kind: LutAssetKind::Cube3d,
         size: 2,
         domain_min_millionths: [0; 3],
+        authored_space: kinewright_core::WorkingSpace::Sdr709,
         domain_max_millionths: [1_000_000; 3],
         source: LutAssetSource::Imported {
             source_path: "unavailable.cube".into(),
@@ -544,6 +545,7 @@ fn over_quota_reopen_keeps_inventory_only_owned_graph_until_retirement() {
                 kind: LutAssetKind::Cube3d,
                 size: 2,
                 domain_min_millionths: [0; 3],
+                authored_space: kinewright_core::WorkingSpace::Sdr709,
                 domain_max_millionths: [1_000_000; 3],
                 source: LutAssetSource::Imported {
                     source_path: "gone.cube".into(),
@@ -770,6 +772,7 @@ fn wrong_lut_length_refuses_even_when_sha_and_entry_id_match() {
         kind: LutAssetKind::Cube3d,
         size: 2,
         domain_min_millionths: [0; 3],
+        authored_space: kinewright_core::WorkingSpace::Sdr709,
         domain_max_millionths: [1_000_000; 3],
         source: LutAssetSource::Imported {
             source_path: "gone.cube".into(),

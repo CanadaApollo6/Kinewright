@@ -137,6 +137,7 @@ impl Analysis for RecordingMedia {
                 byte_len: Some(128),
             },
             color_description: ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         })
     }

@@ -29,6 +29,8 @@ pub mod cc7_scenarios;
 mod cc8_kernel;
 mod clipboard;
 mod color;
+mod color_domain;
+mod color_management;
 mod color_qc;
 mod composite;
 mod creator;
@@ -37,6 +39,7 @@ pub mod dialogue;
 mod editorial;
 mod effect;
 mod enabled_runs;
+mod hdr_metadata;
 mod import_record;
 mod incident;
 mod journal;
@@ -141,7 +144,11 @@ pub use color::{
     COLOR_CONFIDENCE_MAX_BASIS_POINTS, ColorBitDepth, ColorContext, ColorDescription, ColorMatrix,
     ColorPipelineState, ColorPrimaries, ColorProvenance, ColorRange, ColorSourceError,
     ColorSourceProfile, ColorSourceProfileAssumption, ColorTransfer, ColorWhitePoint,
-    classify_source, classify_source_with_assumption,
+    classify_source, classify_source_with_assumption, normative_d65_assumption,
+};
+pub use color_management::{
+    ColorManagement, DeliveryLane, Insertion, IntentId, IntentParams, OutputTarget, ResolvedSource,
+    SourceInterpretation, VersionedIntent, WorkingReference, WorkingSpace,
 };
 pub use color_qc::{
     BT709_CB_DENOMINATOR, BT709_CR_DENOMINATOR, BT709_KB, BT709_KR, COLOR_QC_ENGINE,
@@ -155,8 +162,8 @@ pub use color_qc::{
     SKIN_MIN_CHROMA_MILLIONTHS, SKIN_PATCH_HUE_CENTIDEGREES, SkinDiagnostics,
     YCBCR_CHROMA_LEGAL_HIGH, YCBCR_CHROMA_OFFSET, YCBCR_CHROMA_SPAN, YCBCR_LUMA_LEGAL_HIGH,
     YCBCR_LUMA_OFFSET, YCBCR_LUMA_SPAN, YCbCrLegalReport, YCbCrLegalSource,
-    attach_node_contributions, bt709_limited_ycbcr, encode_bt709_delivery, measure_color_qc, nodes,
-    validate_node_budget,
+    attach_node_contributions, bt709_limited_ycbcr, encode_bt709_delivery, hdr as hdr_qc,
+    measure_color_qc, nodes, validate_node_budget,
 };
 pub use command::{
     Command, CommandToken, CoreDisconnected, Event, Query, QueryResult, TimelineRevision,
@@ -189,10 +196,11 @@ pub use delivery::{
     DeliveryVariantError, DeliveryVerification, DeliveryVerificationError,
     DeliveryVerificationRequest, EBU_R128_PROGRAMME_TARGET,
     H264_WHITE_POINT_NOT_REPRESENTABLE_REASON, LOSSY_CODEC_TRUE_PEAK_HEADROOM_HUNDREDTHS,
-    LoudnessTarget, OUTPUT_REVIEW_DEFAULT_DELIVERY, STREAMING_PLATFORM_TARGET,
-    delivery_color_for_depth, delivery_color_mismatch, delivery_color_mismatches,
-    delivery_conformance, delivery_tag_check, document_for_delivery_profile,
-    document_for_delivery_variant, output_review_default_settings,
+    LoudnessTarget, OUTPUT_REVIEW_DEFAULT_DELIVERY, ProgrammeLight, ProgrammeLightBinding,
+    STREAMING_PLATFORM_TARGET, delivery_color_for_depth, delivery_color_mismatch,
+    delivery_color_mismatches, delivery_conformance, delivery_conformance_for_settings,
+    delivery_tag_check, document_for_delivery_profile, document_for_delivery_variant,
+    output_review_default_settings,
 };
 pub use editorial::ThreePointMode;
 pub use effect::{
@@ -228,22 +236,26 @@ pub use effect::{
     managed_color_node_count, matte_capable, matte_parameter_names, matte_parameters,
     matte_window_parameter_names, matte_window_parameters, scale_to_frame_fit,
 };
+pub use hdr_metadata::{
+    HdrMetadataKind, HdrMetadataRecord, HdrMetadataReport, HdrMetadataScope, HdrMetadataStatus,
+};
 pub use import_record::{
     DOCUMENT_MAX_IMPORT_RECORDS, Fidelity, IMPORT_RECORD_MAX_BYTES,
     IMPORT_RECORD_MAX_ESTIMATED_RANGES, IMPORT_RECORD_MAX_ROWS, ImportRecord, InterchangeFormat,
     LossBound, LossCode, LossRow, LossSite, MediaCounts, TRACK_NAME_MAX_BYTES,
 };
 pub use incident::{
-    ColorQcIncident, DeliveryColorIncident, DeliveryVerificationIncident, INVESTIGATOR_ALLOWLIST,
-    INVESTIGATOR_EXPLANATION_CEILING_BYTES, INVESTIGATOR_MAX_PROPOSAL_OPERATIONS, Incident,
-    IncidentCode, IncidentEvidence, IncidentId, IncidentLog, IncidentObservation, IncidentOutcome,
-    IncidentProposal, IncidentRecord, IncidentResolver, IncidentSeverity, IncidentState,
-    IncidentSubject, IncidentTelemetry, LabelIncident, MediaIncident, Observed, POLICY,
-    PolicyClass, PolicyEntry, PolicyPredicate, RecordProposalError, RecoveryAction, RecoveryKind,
-    RejectionIncident, RestoreReport, RunningInvestigation, STOPS, SUBJECT_NAME_CEILING_BYTES,
-    SourceColorIncident, WriteReport, assume_rec709_operation, deterministic_recovery,
-    explain_body, from_code, json_escaped_len, persisted_stop, policy_class, policy_recovery,
-    rec709_compatible, recovery_description, should_flush, truncate_to_serialized_bytes,
+    ColorFailureKind, ColorQcIncident, DeliveryColorIncident, DeliveryVerificationIncident,
+    INVESTIGATOR_ALLOWLIST, INVESTIGATOR_EXPLANATION_CEILING_BYTES,
+    INVESTIGATOR_MAX_PROPOSAL_OPERATIONS, Incident, IncidentCode, IncidentEvidence, IncidentId,
+    IncidentLog, IncidentObservation, IncidentOutcome, IncidentProposal, IncidentRecord,
+    IncidentResolver, IncidentSeverity, IncidentState, IncidentSubject, IncidentTelemetry,
+    LabelIncident, MediaIncident, Observed, POLICY, PolicyClass, PolicyEntry, PolicyPredicate,
+    RecordProposalError, RecoveryAction, RecoveryKind, RejectionIncident, RestoreReport,
+    RunningInvestigation, STOPS, SUBJECT_NAME_CEILING_BYTES, SourceColorIncident, WriteReport,
+    assume_rec709_operation, deterministic_recovery, explain_body, from_code, json_escaped_len,
+    persisted_stop, policy_class, policy_recovery, rec709_compatible, recovery_description,
+    should_flush, truncate_to_serialized_bytes,
 };
 pub use journal::JournalCommand;
 pub use mask_windows::{
@@ -270,25 +282,25 @@ pub use composite::{
 pub use media::{
     AgentCancel, Analysis, AnalysisJobStatus, AnalysisKind, AnalysisPhase, AssetBeats,
     AssetSceneChanges, AssetSilences, AssetTranscript, AudioChain, AudioLoudness, BeatMarker,
-    BeatStatus, BusLevels, DeliveryAudioVerification, Export, ExportAudioReport,
-    ExportCancellation, ExportLutPreflightIssue, ExportLutPreflightReport,
+    BeatStatus, BusLevels, ColorRenderLocation, DeliveryAudioVerification, Export,
+    ExportAudioReport, ExportCancellation, ExportLutPreflightIssue, ExportLutPreflightReport,
     ExportMediaPreflightIssue, ExportMediaPreflightReport, ExportProgress, ExportReport,
-    ExportSettings, FrameStamp, FrameTexture, LinearRgbaImage, LiveAudioChange, LoudnessSnapshot,
-    LutAvailabilityKind, LutAvailabilityStatus, MATTE_COVERAGE_ENCODING,
-    MATTE_COVERAGE_HISTOGRAM_BUCKETS, MATTE_COVERAGE_SCALE, MatteCoverageError,
-    MatteCoverageStatistics, MatteProof, MatteProofError, MatteProofMetadata,
-    MediaAvailabilityKind, MediaAvailabilityStatus, MediaCacheClearResult, MediaCacheFamily,
-    MediaCacheFamilyStatus, MediaCacheInventory, MediaError, MediaEvent, MixLevelReport,
-    MixLevelRequest, MixNoiseProfileRequest, MixPeaks, MixSpectrumPoint, MixSpectrumReport,
-    MixSpectrumRequest, MixWindowLevelReport, MixWindowRequest, MonitorProof, MonitorProofMetadata,
-    MonitorProofRenderKind, NoiseProfileReport, Playback, PlaybackState, PlaybackStats,
-    PreviewFrame, ProbeEvent, ProbeObserver, ProgressSink, ReviewFormat, ReviewMedia, RgbaImage,
-    SceneChange, SceneStatus, SilenceSpan, SilenceStatus, SourceColorRefusal, SpectrumBand,
-    ThumbnailFrame, ThumbnailKey, TimelineBeat, TimelineSceneChange, TimelineSilenceSpan,
-    TimelineTranscriptWord, TrackLevels, TranscriptStatus, TranscriptWord, VisualAssetResult,
-    VisualRequestKind, WORKING_PROOF_ENCODING, WORKING_PROOF_STAGE, WaveformData, WaveformPeak,
-    WorkingProof, WorkingProofMetadata, export_lut_preflight_with, export_media_preflight,
-    matte_coverage_statistics,
+    ExportSettings, FrameStamp, FrameTexture, HDR_WORKING_PROOF_ENCODING, InputTransformEvidence,
+    InputTransformReport, LinearRgbaImage, LiveAudioChange, LoudnessSnapshot, LutAvailabilityKind,
+    LutAvailabilityStatus, MATTE_COVERAGE_ENCODING, MATTE_COVERAGE_HISTOGRAM_BUCKETS,
+    MATTE_COVERAGE_SCALE, MatteCoverageError, MatteCoverageStatistics, MatteProof, MatteProofError,
+    MatteProofMetadata, MediaAvailabilityKind, MediaAvailabilityStatus, MediaCacheClearResult,
+    MediaCacheFamily, MediaCacheFamilyStatus, MediaCacheInventory, MediaError, MediaEvent,
+    MixLevelReport, MixLevelRequest, MixNoiseProfileRequest, MixPeaks, MixSpectrumPoint,
+    MixSpectrumReport, MixSpectrumRequest, MixWindowLevelReport, MixWindowRequest, MonitorProof,
+    MonitorProofMetadata, MonitorProofRenderKind, NodeDomainReport, NodeDomainStage,
+    NoiseProfileReport, Playback, PlaybackState, PlaybackStats, PreviewFrame, ProbeEvent,
+    ProbeObserver, ProgressSink, ReviewFormat, ReviewMedia, RgbaImage, SceneChange, SceneStatus,
+    SilenceSpan, SilenceStatus, SourceColorRefusal, SpectrumBand, ThumbnailFrame, ThumbnailKey,
+    TimelineBeat, TimelineSceneChange, TimelineSilenceSpan, TimelineTranscriptWord, TrackLevels,
+    TranscriptStatus, TranscriptWord, VisualAssetResult, VisualRequestKind, WORKING_PROOF_ENCODING,
+    WORKING_PROOF_STAGE, WaveformData, WaveformPeak, WorkingProof, WorkingProofMetadata,
+    export_lut_preflight_with, export_media_preflight, matte_coverage_statistics,
 };
 pub use model::{
     AUDIO_BUS_GAIN_MAX, AUDIO_BUS_GAIN_MIN, AUDIO_MASTER_GAIN_MAX, AUDIO_MASTER_GAIN_MIN, AssetId,
@@ -331,6 +343,7 @@ pub use project_format::{
     frame_rate_use, layer_places, size_change,
 };
 pub use qa::{QaIssue, QaReport, QaSeverity, qa_document};
+pub use scopes::hdr_scopes;
 pub use scopes::{
     ChannelStatistics, ChannelStatisticsDelta, ClippingBasisPoints, ClippingDelta, LumaWaveform,
     MATTE_SCOPE_THRESHOLD, MatteRegionDescription, NormalizedRoi, NormalizedRoiError,

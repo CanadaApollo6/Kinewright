@@ -27,6 +27,7 @@ pub(super) fn asset(id: u64, resolution: Option<(u32, u32)>) -> MediaAsset {
         resolution,
         source_fingerprint: MediaSourceFingerprint::unknown(),
         color_description: ColorDescription::default(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     }
 }

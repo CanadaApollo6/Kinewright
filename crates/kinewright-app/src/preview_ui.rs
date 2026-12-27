@@ -2,14 +2,16 @@ use std::sync::Arc;
 
 use eframe::egui;
 use kinewright_core::{
-    Clip, Effect, EffectId, EffectUniform, IncidentObservation, IncidentSubject, LabelIncident,
-    MatteParams, MatteWindowParams, MediaKind, Operation, ThreePointMode, TimeCode,
+    Clip, DeliveryLane, Effect, EffectId, EffectUniform, IncidentObservation, IncidentSubject,
+    LabelIncident, MatteParams, MatteWindowParams, MediaKind, Operation, ThreePointMode, TimeCode,
     TimelineRevision, TrackId, TrackKind, mask_window_reach,
 };
 
 use crate::{
     app::KinewrightApp,
-    color_qc_ui::{AnalysisColorQcSource, ColorQcSource, WorkingProofCache, WorkingProofKey},
+    color_qc_ui::{
+        AnalysisColorQcSource, ColorQcSource, ProofSource, WorkingProofCache, WorkingProofKey,
+    },
     error_ui::{WorkerError, worker_error_observation},
     icons::Icon,
     inspector_ui::{
@@ -436,6 +438,7 @@ pub(crate) fn mask_panel_observation(
 }
 
 struct QcMaskRequest {
+    hdr_lane: Option<DeliveryLane>,
     generation: u64,
     key: QcMaskKey,
     source: Arc<dyn ColorQcSource>,
@@ -499,6 +502,7 @@ impl Drop for QcMaskCompletion {
 /// so a `NotImplemented` backend is asked once rather than every repaint.
 pub(crate) struct QcMaskState {
     view: QcMaskView,
+    source: Option<(ProofSource, Option<DeliveryLane>)>,
     mask: Option<(QcMaskKey, kinewright_core::RgbaImage)>,
     texture: Option<(QcMaskKey, egui::TextureHandle)>,
     error: Option<WorkerError>,
@@ -534,6 +538,7 @@ impl Default for QcMaskState {
         let (response_tx, response_rx) = std::sync::mpsc::channel();
         Self {
             view: QcMaskView::Off,
+            source: None,
             mask: None,
             texture: None,
             error: None,
@@ -693,6 +698,7 @@ impl QcMaskState {
         self.last_key = Some(key);
         self.error = None;
         let request = QcMaskRequest {
+            hdr_lane: self.source.as_ref().and_then(|(_, lane)| *lane),
             generation,
             key,
             source,
@@ -720,6 +726,7 @@ impl QcMaskState {
         use std::sync::atomic::AtomicBool;
 
         let QcMaskRequest {
+            hdr_lane,
             generation,
             key,
             source,
@@ -743,12 +750,15 @@ impl QcMaskState {
                     completion.delivered = true;
                     return;
                 }
-                completion.deliver(
-                    cache
-                        .proof(source.as_ref(), document, key.proof_key())
-                        .map(|proof| qc_mask_image(&proof.image))
-                        .map_err(WorkerError::from),
-                );
+                let mask = cache
+                    .proof(source.as_ref(), Arc::clone(&document), key.proof_key())
+                    .map_err(WorkerError::from)
+                    .and_then(|proof| match hdr_lane {
+                        Some(lane) => hdr_mask::image(&proof, &document, lane)
+                            .map_err(|error| WorkerError::Untyped(error.to_string())),
+                        None => Ok(qc_mask_image(&proof.image)),
+                    });
+                completion.deliver(mask);
             });
         let Ok(handle) = spawn_result else {
             self.pending = None;
@@ -813,7 +823,7 @@ impl QcMaskState {
         noted
     }
 
-    fn invalidate(&mut self) {
+    pub(crate) fn invalidate(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         if let Some(worker) = self.active.as_ref() {
             worker
@@ -826,6 +836,7 @@ impl QcMaskState {
         self.texture = None;
         self.error = None;
         self.last_key = None;
+        self.source = None;
     }
 }
 
@@ -1006,6 +1017,7 @@ impl KinewrightApp {
         if let Some(observation) = self.matte_overlay.poll(note_revision) {
             self.note_observation(observation);
         }
+        let mask_blocked = self.observe_mask_source();
         if let Some(observation) = self.qc_mask.poll(note_revision) {
             self.note_observation(observation);
         }
@@ -1022,7 +1034,7 @@ impl KinewrightApp {
             .as_ref()
             .and_then(|context| self.matte_view_texture(ui.ctx(), blocked, context));
         let qc_mask_conditions = QcMaskConditions {
-            blocked,
+            blocked: blocked || mask_blocked,
             behind_matte_view: self.matte_overlay.matte_view(),
             playing: self.playing,
             scrubbing: self.qc_mask.is_scrubbing(),
@@ -1055,16 +1067,17 @@ impl KinewrightApp {
         );
         // PF1 R-5: the Program picture is the bound preview frame: mark its
         // paint (over the image rect, clipped to the viewer) for the ack.
-        let program = picture.is_some() && picture == texture.as_ref();
-        if let (true, Some(image_rect)) = (program, frame.image_rect) {
+        if let (Some((id, _)), Some(image_rect)) = (picture, frame.image_rect)
+            && matte.is_none()
+            && mask.is_none()
+        {
             let epoch = ui.ctx().cumulative_frame_nr_for(egui::ViewportId::ROOT);
             let marker = (self.presenter).marker(epoch, self.paint_clock());
-            marker.add_to(&ui.painter_at(frame.response.rect), image_rect);
+            let viewer = frame.response.rect;
+            marker.add_to(&ui.painter_at(viewer), image_rect);
             // Nit: the caption is decided by `finalize_preview`, after every
             // transport call of the pass; it describes the finalized binding.
-            let caption = ui.painter_at(image_rect);
-            let slot = caption.add(egui::Shape::Noop);
-            self.stale_caption = Some((caption, slot, image_rect));
+            self.stale_caption = Some(hdr::Caption::program(ui, *id, viewer, image_rect));
         }
         if let Some(image_rect) = frame.image_rect {
             crate::mixer_ui::record_strip_rect("program_picture", image_rect);
@@ -1203,26 +1216,62 @@ impl KinewrightApp {
         self.submit_inspector_edits(pending);
     }
 
+    fn mask_hdr_lane(&self) -> Option<DeliveryLane> {
+        let reference = self
+            .focused()
+            .view()
+            .color_context
+            .management
+            .working_reference;
+        (reference.space == kinewright_core::WorkingSpace::Hdr2020)
+            .then(|| self.color_qc.hdr_settings().0)
+    }
+
+    fn observe_mask_source(&mut self) -> bool {
+        if !self.qc_mask.is_on() {
+            return false;
+        }
+        let source = ProofSource::for_session(self.focused());
+        if self.focused().studio.selection.is_some() || !source.available() {
+            self.qc_mask.invalidate();
+            return true;
+        }
+        let source = (source, self.mask_hdr_lane());
+        if self
+            .qc_mask
+            .source
+            .as_ref()
+            .is_some_and(|prior| *prior != source)
+        {
+            self.qc_mask.invalidate();
+        }
+        self.qc_mask.source = Some(source);
+        false
+    }
+
     /// The CC6 §8.2 QC mask toggle, its status, and its legend.
-    fn qc_mask_controls(&mut self, ui: &mut egui::Ui, conditions: QcMaskConditions) {
+    fn qc_mask_controls(&mut self, ui: &mut egui::Ui, mut conditions: QcMaskConditions) {
         let key = self.qc_mask_key();
         let mut on = self.qc_mask.is_on();
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("QC MASK").font(theme::semibold(type_size::CAPTION)));
-            if ui
-                .checkbox(&mut on, "Clipping")
-                .on_hover_text(
+            let toggle = ui.checkbox(&mut on, "Clipping");
+            let toggle = if self.mask_hdr_lane().is_none() {
+                toggle.on_hover_text(
                     "Replace the picture with the delivery clipping mask measured at \
                      working_linear_post_composite (CC6 §8.2). Evidence only: nothing about \
                      the grade or the export changes.",
                 )
-                .changed()
-            {
+            } else {
+                toggle
+            };
+            if toggle.changed() {
                 self.qc_mask.set_view(if on {
                     QcMaskView::Clipping
                 } else {
                     QcMaskView::Off
                 });
+                conditions.blocked |= self.observe_mask_source();
             }
             self.request_qc_mask_view(ui.ctx(), conditions);
             let current = self.qc_mask.status(key, conditions);
@@ -1258,10 +1307,14 @@ impl KinewrightApp {
             }
         });
         if self.qc_mask.is_on() {
-            ui.add(
-                egui::Label::new(egui::RichText::new(QC_MASK_LEGEND).color(color::TEXT_MUTED))
-                    .wrap(),
-            );
+            let legend = match self.mask_hdr_lane() {
+                Some(DeliveryLane::YoutubeHlg) => {
+                    "Blue · Outside Rec.2020     Red · HLG EETF clips"
+                }
+                Some(_) => "Blue · Outside Rec.2020     Red · SDR EETF clips",
+                None => QC_MASK_LEGEND,
+            };
+            ui.add(egui::Label::new(egui::RichText::new(legend).color(color::TEXT_MUTED)).wrap());
         }
     }
 
@@ -1288,8 +1341,8 @@ impl KinewrightApp {
         }
         let key = self.qc_mask_key();
         let cache = Arc::clone(&self.working_proof_cache);
-        let source = Arc::new(AnalysisColorQcSource::new(
-            Arc::clone(&self.focused().analysis()),
+        let source = Arc::new(AnalysisColorQcSource::for_session(
+            self.focused(),
             Arc::clone(&cache),
         ));
         let document = Arc::clone(self.focused().view());
@@ -2096,6 +2149,7 @@ mod tests {
             resolution: Some((1920, 1080)),
             source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         }];
         document.tracks[0].clips = vec![kinewright_core::Clip {
@@ -2812,6 +2866,7 @@ pub(crate) mod mo2_tests {
                 resolution: Some((1920, 1080)),
                 source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
                 color_description: kinewright_core::ColorDescription::default(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             }],
             tracks: vec![Track {
@@ -3501,3 +3556,8 @@ pub(crate) fn stale_caption(painter: &egui::Painter, image_rect: egui::Rect) -> 
 #[cfg(test)]
 mod mask_handles_tests;
 mod pick;
+
+pub(crate) mod hdr;
+mod hdr_mask;
+#[cfg(test)]
+mod hdr_tests;

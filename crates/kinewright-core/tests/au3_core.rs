@@ -103,6 +103,7 @@ fn asset(id: u64, fps: Rational, kind: MediaKind) -> MediaAsset {
         resolution: Some((1_920, 1_080)),
         source_fingerprint: MediaSourceFingerprint::default(),
         color_description: ColorDescription::default(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     }
 }
@@ -734,6 +735,7 @@ fn export_document_reporting_defaults_to_the_plain_export_and_an_empty_report() 
         ..audio.clone()
     };
     let report = ExportReport {
+        programme_light: None,
         audio: Some(skipped.clone()),
     };
     let encoded = serde_json::to_value(&report).unwrap();

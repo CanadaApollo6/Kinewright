@@ -5,6 +5,7 @@ use crate::{
     app::KinewrightApp,
     icons::{self, Icon},
     presenter::PresentationContext,
+    preview_ui::hdr::Preview,
     theme::{self, color, space},
     timeline_ui::format_timecode,
 };
@@ -153,6 +154,7 @@ impl Cache {
 struct Sources {
     media: [Arc<SessionMedia>; 2],
     labels: [String; 2],
+    previews: [Option<Preview>; 2],
     owners: Option<[Arc<FrozenContext>; 2]>,
     fps: Rational,
     duration: TimeCode,
@@ -305,6 +307,7 @@ impl KinewrightApp {
                 };
                 Some(Sources {
                     media: [media(live)?, media(candidate)?],
+                    previews: [live, candidate].map(|cut| Preview::resolve(&cut.0)),
                     labels: [
                         format!("Live edit · r{}", key.revision),
                         format!("Agent branch · r{revision}"),
@@ -317,6 +320,7 @@ impl KinewrightApp {
             Cuts::Studio { contexts, owners } => {
                 let [a, b] = contexts.each_ref().map(|c| c.0.inputs.document());
                 Some(Sources {
+                    previews: [a, b].map(Preview::resolve),
                     media: contexts
                         .each_ref()
                         .map(|c| self.lut_publisher.certified_media(Arc::clone(&c.0.inputs))),
@@ -777,7 +781,7 @@ impl Monitor {
         );
         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
         let shown = (p.side(), p.position());
-        self.picture(ui, rect);
+        self.picture(ui, rect, sources.previews[usize::from(shown.0 == Side::B)]);
         let p = &mut self.player;
         ui.add_space(space::TWO);
         peaks(ui, p);
@@ -870,7 +874,7 @@ impl Monitor {
         reload
     }
 
-    fn picture(&mut self, ui: &egui::Ui, rect: egui::Rect) {
+    fn picture(&mut self, ui: &egui::Ui, rect: egui::Rect, preview: Option<Preview>) {
         let p = &self.player;
         ui.painter().rect_filled(rect, 4, color::LETTERBOX);
         let Some((id, size)) = self.texture.current(ui.ctx(), p, Duration::ZERO) else {
@@ -888,6 +892,9 @@ impl Monitor {
             ui,
             egui::Rect::from_center_size(rect.center(), size * scale),
         );
+        if let Some(preview) = preview {
+            preview.above_waveform(ui, rect);
+        }
     }
 }
 

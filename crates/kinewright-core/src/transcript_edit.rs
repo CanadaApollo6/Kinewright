@@ -204,6 +204,7 @@ mod tests {
                 resolution: None,
                 source_fingerprint: crate::MediaSourceFingerprint::default(),
                 color_description: crate::ColorDescription::default(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             };
             clips.push(Clip {

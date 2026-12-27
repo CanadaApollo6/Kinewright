@@ -1,6 +1,6 @@
 //! Human-facing colour scopes and reference-shot inspection.
 //!
-//! A worker renders an immutable, full-resolution monitor proof and tags the
+//! A worker renders an immutable, full-resolution monitor or working proof and tags the
 //! response with the project, revision, playhead, ROI, and a monotonic
 //! generation.  A response that no longer describes the live editor context
 //! is discarded before it can reach the paint path.
@@ -18,12 +18,15 @@ use eframe::egui;
 use kinewright_core::{
     Analysis, Document, IncidentObservation, IncidentSubject, MatteRegionDescription, MediaError,
     MonitorProof, NormalizedRoi, RgbaImage, ScopeComparison, ScopeEvidence, ScopeRequest,
-    ScopeResolution, ScopeStage, TimeCode, TimelineRevision, compare_scope_evidence,
+    ScopeResolution, ScopeStage, TimeCode, TimelineRevision, WorkingSpace, compare_scope_evidence,
     matte_coverage_statistics, matte_scoped_frame, measure_scope,
 };
 
+mod hdr;
 mod matching;
+mod source;
 use matching::{MatchIntent, MatchPlan};
+use source::ScopeSource;
 
 use crate::{
     app::KinewrightApp,
@@ -34,23 +37,26 @@ use crate::{
 
 const ROI_MAX: u16 = 10_000;
 
-/// One of the three CC2 monitor views.
+/// The histogram uses HDR light. The vectorscope uses monitor codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum ScopeKind {
     #[default]
     Waveform,
     RgbParade,
     Vectorscope,
+    Histogram,
 }
 
 impl ScopeKind {
-    const ALL: [Self; 3] = [Self::Waveform, Self::RgbParade, Self::Vectorscope];
+    const SDR: [Self; 3] = [Self::Waveform, Self::RgbParade, Self::Vectorscope];
+    const HDR: [Self; 3] = [Self::Waveform, Self::RgbParade, Self::Histogram];
 
     const fn label(self) -> &'static str {
         match self {
             Self::Waveform => "Waveform",
             Self::RgbParade => "RGB parade",
             Self::Vectorscope => "Vectorscope",
+            Self::Histogram => "Histogram",
         }
     }
 }
@@ -162,7 +168,13 @@ pub(crate) struct ScopeMeasurement {
     pub(crate) evidence: ScopeEvidence,
 }
 
-type ScopeResult = Result<(ScopeMeasurement, Option<MatchPlan>), WorkerError>;
+#[derive(Debug)]
+enum Sample {
+    Monitor(Box<ScopeMeasurement>, Option<MatchPlan>),
+    Hdr(Arc<hdr::Measurement>),
+}
+
+type ScopeResult = Result<Sample, WorkerError>;
 
 #[derive(Debug)]
 struct ScopeResponse {
@@ -334,6 +346,8 @@ pub(crate) struct ColorScopesState {
     current_context: Option<ScopeRequestKey>,
     pub(crate) current: Option<ScopeMeasurement>,
     reference: Option<Arc<ScopeMeasurement>>,
+    hdr: Box<hdr::Shots>,
+    source: ScopeSource,
     pending: Option<PendingScope>,
     active: Option<ActiveWorker>,
     /// The newest request accepted while `active` was still rendering. It
@@ -366,6 +380,8 @@ impl Default for ColorScopesState {
             current_context: None,
             current: None,
             reference: None,
+            hdr: Box::default(),
+            source: ScopeSource::default(),
             pending: None,
             active: None,
             queued: None,
@@ -385,7 +401,11 @@ impl Default for ColorScopesState {
 impl ColorScopesState {
     #[must_use]
     pub(crate) const fn has_reference(&self) -> bool {
-        self.reference.is_some()
+        self.reference.is_some() || self.hdr.reference.is_some()
+    }
+
+    fn has_sample(&self) -> bool {
+        self.current.is_some() || self.hdr.current.is_some()
     }
 
     #[must_use]
@@ -513,6 +533,20 @@ impl ColorScopesState {
         revision: u64,
         frame: TimeCode,
     ) {
+        self.observe_context(screen, revision, frame);
+        if document.color_context.management.working_reference.space == WorkingSpace::Hdr2020 {
+            let key = ScopeRequestKey {
+                screen,
+                revision,
+                frame,
+                roi: self.roi,
+            };
+            let target = self.effective_matte_region();
+            self.queue_sample(key, None, move || {
+                hdr::sample(analysis.as_ref(), &document, key, target).map(Sample::Hdr)
+            });
+            return;
+        }
         let matte = self.effective_matte_region().map(|target| MatteSample {
             source: Arc::new(AnalysisMatteProofSource(Arc::clone(&analysis))),
             target,
@@ -574,7 +608,7 @@ impl ColorScopesState {
             let measurement =
                 scope_measurement_from_proof(proof, key, key.roi, document.resolution, coverage)
                     .map_err(WorkerError::from)?;
-            Ok((measurement, None))
+            Ok(Sample::Monitor(Box::new(measurement), None))
         });
     }
 
@@ -584,6 +618,7 @@ impl ColorScopesState {
         matching: Option<MatchIntent>,
         run: impl FnOnce() -> ScopeResult + Send + 'static,
     ) {
+        self.source.bind_media();
         self.current_context = Some(key);
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
@@ -593,6 +628,7 @@ impl ColorScopesState {
             key,
         });
         self.current = None;
+        self.hdr.set_current(None);
         self.error = None;
         let sample = QueuedSample {
             generation,
@@ -706,9 +742,13 @@ impl ColorScopesState {
             }
             let intent = self.pending.take().and_then(|request| request.matching);
             match response.result {
-                Ok((measurement, matched)) => {
+                Ok(Sample::Monitor(measurement, matched)) => {
                     plan = intent.zip(matched);
-                    self.current = Some(measurement);
+                    self.current = Some(*measurement);
+                    self.error = None;
+                }
+                Ok(Sample::Hdr(measurement)) => {
+                    self.hdr.set_current(Some(measurement));
                     self.error = None;
                 }
                 Err(error) => {
@@ -736,15 +776,17 @@ impl ColorScopesState {
     }
 
     pub(crate) fn capture_reference(&mut self) -> bool {
-        let Some(measurement) = self.current.clone() else {
+        if !self.has_sample() {
             return false;
-        };
-        self.reference = Some(Arc::new(measurement));
+        }
+        self.reference = self.current.clone().map(Arc::new);
+        self.hdr.set_reference(self.hdr.current.clone());
         true
     }
 
     pub(crate) fn clear_reference(&mut self) {
         self.reference = None;
+        self.hdr.set_reference(None);
     }
 
     #[must_use]
@@ -794,48 +836,49 @@ impl ColorScopesState {
         self.queued = None;
         self.pending = None;
         self.current = None;
+        self.hdr.set_current(None);
         self.error = None;
         if !retain_reference {
-            self.reference = None;
+            self.clear_reference();
         }
     }
 }
 
 impl KinewrightApp {
     /// Measure and compare independently of the explicit match action.
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn color_scopes_panel(&mut self, ui: &mut egui::Ui) {
         let screen = (self.focused().id, self.focused().open_timeline());
         let revision = self.focused().revision.0;
         let frame = self.focused().position;
+        let reference = self
+            .focused()
+            .view()
+            .color_context
+            .management
+            .working_reference;
+        self.color_scopes
+            .observe_source(&self.projects[self.focused_project]);
         self.color_scopes.observe_context(screen, revision, frame);
-
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("SCOPES").font(theme::semibold(type_size::CAPTION)));
-            ui.separator();
-            for kind in ScopeKind::ALL {
-                if ui
-                    .selectable_label(self.color_scopes.kind == kind, kind.label())
-                    .clicked()
-                {
-                    self.color_scopes.set_kind(kind);
-                }
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.colored_label(color::TEXT_MUTED, "Stage:");
-            ui.monospace("monitoring / post-composite");
-            ui.colored_label(color::TEXT_MUTED, "·");
-            ui.colored_label(color::TEXT_MUTED, "full-resolution proof required");
-            ui.colored_label(color::TEXT_MUTED, format!("· frame {frame}"));
-        });
+        let hdr = reference.space == WorkingSpace::Hdr2020;
+        self.scope_view_controls(ui, hdr);
+        if hdr {
+            hdr::heading(ui, reference, frame);
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(color::TEXT_MUTED, "Stage:");
+                ui.monospace("monitoring / post-composite");
+                ui.colored_label(color::TEXT_MUTED, "·");
+                ui.colored_label(color::TEXT_MUTED, "full-resolution proof required");
+                ui.colored_label(color::TEXT_MUTED, format!("· frame {frame}"));
+            });
+        }
         self.scope_roi_controls(ui);
         self.scope_matte_controls(ui);
         self.poll_scopes(ui);
 
-        let can_sample = !self.color_scopes.is_pending();
+        let can_sample = self.color_scopes.source.available() && !self.color_scopes.is_pending();
         let mut sample = false;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(can_sample, egui::Button::new("Sample current frame"))
                 .clicked()
@@ -851,7 +894,7 @@ impl KinewrightApp {
                 ui.colored_label(color::STATUS_WARNING, status);
             } else if let Some(error) = &self.color_scopes.error {
                 ui.colored_label(color::STATUS_DANGER, format!("Scope unavailable: {error}"));
-            } else if self.color_scopes.current.is_none() {
+            } else if !self.color_scopes.has_sample() {
                 ui.colored_label(color::TEXT_MUTED, "No frame sampled");
             }
         });
@@ -862,7 +905,11 @@ impl KinewrightApp {
                 .request_sample(analysis, document, screen, revision, frame);
         }
 
-        if let Some(measurement) = self.color_scopes.current.as_ref() {
+        if hdr {
+            if let Some(measurement) = self.color_scopes.hdr.current.as_ref() {
+                hdr::paint(ui, self.color_scopes.kind, measurement);
+            }
+        } else if let Some(measurement) = self.color_scopes.current.as_ref() {
             self.paint_scope_measurement(ui, measurement);
         } else {
             let (rect, _) = ui.allocate_exact_size(
@@ -879,8 +926,40 @@ impl KinewrightApp {
             );
         }
 
+        self.scope_reference_controls(ui);
+        if hdr {
+            self.color_scopes.hdr.paint_comparison(ui);
+        } else {
+            self.paint_monitor_comparison(ui);
+        }
+    }
+
+    fn scope_view_controls(&mut self, ui: &mut egui::Ui, hdr: bool) {
+        let kinds = if hdr { ScopeKind::HDR } else { ScopeKind::SDR };
+        if !kinds.contains(&self.color_scopes.kind) {
+            self.color_scopes.set_kind(ScopeKind::Waveform);
+        }
         ui.horizontal_wrapped(|ui| {
-            let capture_enabled = self.color_scopes.current.is_some() && self.scopes_paused();
+            if hdr && ui.available_width() < 360.0 {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().button_padding.x = 5.0;
+            }
+            ui.label(egui::RichText::new("SCOPES").font(theme::semibold(type_size::CAPTION)));
+            ui.separator();
+            for kind in kinds {
+                if ui
+                    .selectable_label(self.color_scopes.kind == kind, kind.label())
+                    .clicked()
+                {
+                    self.color_scopes.set_kind(kind);
+                }
+            }
+        });
+    }
+
+    fn scope_reference_controls(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            let capture_enabled = self.color_scopes.has_sample() && self.scopes_paused();
             if ui
                 .add_enabled(capture_enabled, egui::Button::new("Capture reference shot"))
                 .clicked()
@@ -896,14 +975,22 @@ impl KinewrightApp {
             {
                 self.color_scopes.clear_reference();
             }
-            if let Some(reference) = self.color_scopes.reference() {
+            let scopes = &self.color_scopes;
+            if let Some(key) = scopes
+                .reference()
+                .map(|m| m.key)
+                .or_else(|| scopes.hdr.reference.as_ref().map(|m| m.key))
+            {
                 ui.colored_label(
                     color::TEXT_MUTED,
-                    format!("Reference · frame {}", reference.key.frame),
+                    format!("Reference · frame {}", key.frame),
                 );
             }
         });
         self.scope_match_controls(ui);
+    }
+
+    fn paint_monitor_comparison(&self, ui: &mut egui::Ui) {
         let comparison_dimensions = self.color_scopes.comparison_dimensions();
         if let Some(delta) = self.color_scopes.delta() {
             ui.group(|ui| {
@@ -944,11 +1031,7 @@ impl KinewrightApp {
         }
     }
 
-    /// The CC5 §4.3 matte-scoped toggle.
-    ///
-    /// The stage is unchanged — a matte-scoped measurement is still taken at
-    /// `monitoring/post-composite` — and so is the ROI, which composes with it:
-    /// the measured set is their intersection.
+    /// The measured region is the intersection of the ROI and the matte.
     fn scope_matte_controls(&mut self, ui: &mut egui::Ui) {
         let target = self.matte_overlay.colour_target();
         // What the *toggle* holds, not what it currently achieves
@@ -1084,6 +1167,7 @@ impl KinewrightApp {
         painter.rect_filled(rect, radius::SM, color::LETTERBOX);
         theme::paint_inset_well(&painter, rect, radius::px(radius::SM));
         match self.color_scopes.kind {
+            ScopeKind::Histogram => unreachable!("the histogram requires an HDR proof"),
             ScopeKind::Waveform => paint_waveform(&painter, rect, &measurement.evidence.waveform),
             ScopeKind::RgbParade => paint_parade(&painter, rect, &measurement.evidence.parade),
             ScopeKind::Vectorscope => {
@@ -1736,7 +1820,10 @@ mod tests {
         let late_response = ScopeResponse {
             generation: 1,
             key,
-            result: Ok((test_measurement(key, [10, 20, 30]), None)),
+            result: Ok(Sample::Monitor(
+                Box::new(test_measurement(key, [10, 20, 30])),
+                None,
+            )),
         };
         assert!(!state.response_matches_pending(&late_response));
         state
@@ -1807,7 +1894,10 @@ mod tests {
                 .send(ScopeResponse {
                     generation,
                     key,
-                    result: Ok((test_measurement(key, [1, 2, 3]), None)),
+                    result: Ok(Sample::Monitor(
+                        Box::new(test_measurement(key, [1, 2, 3])),
+                        None,
+                    )),
                 })
                 .expect("an unbounded channel never refuses an abandoned worker");
         }
@@ -1816,7 +1906,10 @@ mod tests {
             .send(ScopeResponse {
                 generation: 3,
                 key,
-                result: Ok((test_measurement(key, [10, 20, 30]), None)),
+                result: Ok(Sample::Monitor(
+                    Box::new(test_measurement(key, [10, 20, 30])),
+                    None,
+                )),
             })
             .expect("the live response must always be deliverable");
 
@@ -2026,7 +2119,10 @@ mod tests {
             .send(ScopeResponse {
                 generation: 1,
                 key,
-                result: Ok((test_measurement(key, [10, 20, 30]), None)),
+                result: Ok(Sample::Monitor(
+                    Box::new(test_measurement(key, [10, 20, 30])),
+                    None,
+                )),
             })
             .expect("synthetic worker response");
 

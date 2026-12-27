@@ -2716,11 +2716,12 @@ fn cc1_source_profile_classification_is_typed_and_actionable() {
     // The decoder cases call `VideoDecoder` directly, with no asset in play,
     // so the production wrap gets the same asset id the test probes below.
     const CC1_EVIDENCE_ASSET: AssetId = AssetId(7);
-    const PRIMARIES_ALLOWED: &str = "bt709 or srgb in a supported CC1 profile";
-    const TRANSFER_ALLOWED: &str = "bt709, bt1886, or srgb in a matching profile";
-    const MATRIX_ALLOWED: &str = "bt709/rgb or rgb/identity in a matching profile";
-    const DEPTH_ALLOWED: &str = "integer depth 8..=16";
-    const WHITE_POINT_ALLOWED: &str = "d65, or an explicit D65 assumption for BT.709";
+    const PRIMARIES_ALLOWED: &str = "bt709, srgb or bt2020 in a supported profile";
+    const TRANSFER_ALLOWED: &str =
+        "bt709, bt1886, srgb, smpte2084 or arib_std_b67 in a matching profile";
+    const MATRIX_ALLOWED: &str = "bt709/rgb, rgb/identity or bt2020_ncl/rgb in a matching profile";
+    const DEPTH_ALLOWED: &str = "integer depth 8..=16 for SDR or 10..=16 for HDR";
+    const WHITE_POINT_ALLOWED: &str = "d65, or an explicit D65 assumption for BT.709 or BT.2020";
 
     initialize_ffmpeg().expect("FFmpeg must initialize for the source-classification fixture");
     let directory = TempDirectory::new("cc1-source-classification");
@@ -2866,7 +2867,7 @@ fn cc1_source_profile_classification_is_typed_and_actionable() {
         "unknown_source_primaries",
         "primaries",
         "unknown",
-        PRIMARIES_ALLOWED,
+        "bt709 or srgb in a supported CC1 profile",
     );
     assert_case(
         &|description| description.transfer = ColorTransfer::Unknown,
@@ -2896,7 +2897,7 @@ fn cc1_source_profile_classification_is_typed_and_actionable() {
         "unknown_source_primaries",
         "primaries",
         "unknown",
-        PRIMARIES_ALLOWED,
+        "bt709 or srgb in a supported CC1 profile",
     );
     let unknown_decode_error = match VideoDecoder::open_scaled_managed(
         &actual_path,

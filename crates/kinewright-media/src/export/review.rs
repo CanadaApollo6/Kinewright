@@ -159,6 +159,7 @@ pub(crate) fn review_range(
         return Err(oversize());
     }
     encoded?;
+    super::output::check_staged(file.try_clone().map_err(backend)?, &settings)?;
     file.rewind().map_err(backend)?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(backend)?;

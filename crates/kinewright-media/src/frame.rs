@@ -115,7 +115,18 @@ impl WorkingFrame {
 
     /// Convert a display-coded RGBA8 title or compatibility frame into the
     /// same linear working representation used by managed video sources.
+    #[cfg(test)]
     pub(crate) fn from_display_frame(frame: &FrameTexture) -> Result<Self, MediaError> {
+        Self::from_display_with_reference(frame, kinewright_core::WorkingReference::default())
+    }
+
+    /// Straight sRGB graphics enter working light before coverage. The only
+    /// binary16 rounding happens after the project's insertion transform.
+    pub(crate) fn from_display_with_reference(
+        frame: &FrameTexture,
+        reference: kinewright_core::WorkingReference,
+    ) -> Result<Self, MediaError> {
+        let domain = crate::color_pipeline::GradeDomain::new(reference)?;
         let expected = pixel_count(frame.width, frame.height)
             .and_then(|count| count.checked_mul(4))
             .ok_or_else(|| MediaError::Backend("display source frame is too large".to_owned()))?;
@@ -126,9 +137,8 @@ impl WorkingFrame {
         }
         let mut pixels = Vec::with_capacity(expected);
         for rgba in frame.rgba.as_chunks::<4>().0 {
-            pixels.push(f16::from_f32(decode_srgb(f32::from(rgba[0]) / 255.0)));
-            pixels.push(f16::from_f32(decode_srgb(f32::from(rgba[1]) / 255.0)));
-            pixels.push(f16::from_f32(decode_srgb(f32::from(rgba[2]) / 255.0)));
+            let rgb = [rgba[0], rgba[1], rgba[2]].map(|c| decode_srgb(f32::from(c) / 255.0));
+            pixels.extend(domain.insert_graphic(rgb)?.map(f16::from_f32));
             pixels.push(f16::from_f32(f32::from(rgba[3]) / 255.0));
         }
         Ok(Self {

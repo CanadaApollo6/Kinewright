@@ -916,6 +916,9 @@ impl ProjectSession {
                 .as_ref()
                 .is_some_and(crate::ja1_attachment::Ja1Attachment::history_pending)
     }
+    pub(crate) const fn media_placement_pending(&self) -> bool {
+        self.local_history.media_pending()
+    }
     pub(crate) fn pending_core_events(&mut self) -> crossbeam_channel::TryIter<'_, Notification> {
         self.local_history.poll();
         self.core_events.try_iter()
@@ -1569,6 +1572,7 @@ mod tests {
                 resolution: Some((1920, 1080)),
                 source_fingerprint: MediaSourceFingerprint::default(),
                 color_description: ColorDescription::default(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             }],
             ..Document::default()
@@ -1677,6 +1681,7 @@ mod tests {
                 resolution: Some((1920, 1080)),
                 source_fingerprint: MediaSourceFingerprint::default(),
                 color_description: ColorDescription::default(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             }],
             fps: Rational::new(24, 1).expect("valid fps"),
@@ -2283,6 +2288,7 @@ mod tests {
                 resolution: Some((1920, 1080)),
                 source_fingerprint: MediaSourceFingerprint::default(),
                 color_description: ColorDescription::default(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             }],
             fps,

@@ -197,3 +197,64 @@ fn ja1_s5a_fix2_the_source_grid_is_coded_like_the_export() {
         "{grid:?}"
     );
 }
+
+#[test]
+fn hdr_review_compares_delivered_luma_after_transforming_each_pixel() {
+    use crate::{frame::WorkingFrame, managed_output::ReviewLuma};
+    use half::f16;
+    use kinewright_core::{
+        ColorContext,
+        DeliveryLane::{PreviewSdr, SdrFromHdr, YoutubeHlg},
+    };
+    let mut management = ColorContext::hdr_rec2020().management;
+    management.preview.target_peak_nits = Some(500);
+    assert!(ReviewLuma::new(&management, PreviewSdr).is_err());
+    let white = [f16::ONE; 4];
+    let black = [f16::ZERO, f16::ZERO, f16::ZERO, f16::ONE];
+    let red = [f16::ONE, f16::ZERO, f16::ZERO, f16::ONE];
+    let transparent = [f16::ONE, f16::ONE, f16::ONE, f16::ZERO];
+    let half = f16::from_f32(0.5);
+    for lane in [YoutubeHlg, SdrFromHdr] {
+        let luma = ReviewLuma::new(&management, lane).unwrap();
+        let covered = luma.at([f16::ONE, f16::ONE, f16::ONE, half]).unwrap();
+        let opaque = luma.at([half, half, half, f16::ONE]).unwrap();
+        assert!(opaque > 0.0);
+        assert_eq!(
+            covered.to_bits(),
+            opaque.to_bits(),
+            "{lane:?} at half coverage"
+        );
+    }
+    let width = 128;
+    let height = 72;
+    let pairs = |bright: [f16; 4]| WorkingFrame {
+        width,
+        height,
+        pixels: std::sync::Arc::new(
+            (0..width * height / 2)
+                .flat_map(|_| bright.into_iter().chain(black))
+                .collect(),
+        ),
+    };
+    for (lane, bright, expected) in [
+        (YoutubeHlg, transparent, 0.0),
+        (SdrFromHdr, transparent, 0.0),
+        (YoutubeHlg, white, 0.749_877_365),
+        (YoutubeHlg, red, 0.749_877_365 * 0.2627),
+        (SdrFromHdr, white, 0.882_436_41_f64.powf(1. / 2.4)),
+    ] {
+        let luma = ReviewLuma::new(&management, lane).unwrap();
+        let source = super::super::grid::from_hdr_working(&pairs(bright), &luma).unwrap();
+        assert_eq!(source.uses_backdrop, bright == transparent);
+        let actual = source.cells;
+        assert_eq!(actual.len(), super::super::grid::CELLS);
+        assert!(
+            actual
+                .iter()
+                .all(|&v| (f64::from(v) - expected * 0.5).abs() < 0.000_01),
+            "{lane:?} / {bright:?} expected {}, saw {}",
+            expected * 0.5,
+            actual[0]
+        );
+    }
+}

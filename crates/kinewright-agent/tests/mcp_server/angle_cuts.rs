@@ -17,6 +17,7 @@ fn synced_cameras() -> Document {
         resolution: Some((320, 180)),
         source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
         color_description: kinewright_core::ColorDescription::default(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     };
     let member = |id, offset, name: &str| SyncGroupMember {

@@ -8900,7 +8900,7 @@
         },
         "pipeline_state": "managed_sdr_v1",
         "working": {
-          "bit_depth": 8,
+          "bit_depth": "float16",
           "confidence_basis_points": 10000,
           "matrix": "rgb",
           "primaries": "bt709",

@@ -124,7 +124,7 @@ fn a_stopped_check_does_not_look_for_what_covers_a_graphic() {
         let looked = std::cell::Cell::new(0);
         let result = shots::Cover::default().look(
             &mut renderer,
-            (&document, at, RESOLUTION),
+            FrameTarget::sdr(&document, at, RESOLUTION),
             &mut staged,
             &path(&[10, 22]),
             &stop,

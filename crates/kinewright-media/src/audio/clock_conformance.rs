@@ -64,6 +64,7 @@ fn check(case: Case) {
         resolution: None,
         source_fingerprint: MediaSourceFingerprint::default(),
         color_description: ColorDescription::default(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     });
     let mut clip: Clip = serde_json::from_value(serde_json::json!({"id":1,"asset":1,"source_range":{"start":case.source.start,"end":case.source.end},"timeline_start":case.timeline_start,"effects":[],"transition_in":null})).unwrap();
