@@ -1,0 +1,204 @@
+use std::num::NonZeroU64;
+
+use glam::{DVec3, Mat3, Mat4, Vec3};
+use kinewright_core::ModelLook;
+
+use super::super::OUTPUT_FORMAT;
+use crate::{
+    color_pipeline::GradeDomain,
+    model::{Material, Texture, Vertex},
+};
+
+pub(super) const SAMPLES: u32 = 4;
+pub(super) const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+pub(super) struct Uniform {
+    world: [[f32; 4]; 4],
+    normal: [[f32; 4]; 4],
+    projection: [f32; 4],
+    camera: [f32; 4],
+    key: [f32; 4],
+    base: [f32; 4],
+    emission_cutoff: [f32; 4],
+    surface: [f32; 4],
+    maps: [u32; 4],
+    flags: [u32; 4],
+}
+
+pub(super) const STRIDE: u64 = size_of::<Uniform>() as u64;
+const _: () = assert!(STRIDE == 256);
+
+pub(super) struct Camera {
+    placement: Mat4,
+    projection: [f32; 4],
+    distance: f32,
+    key: [f32; 4],
+    surround: f32,
+    hdr: f32,
+}
+
+impl Camera {
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "frame dimensions and validated controls fit in 24 bits"
+    )]
+    pub(super) fn new(look: ModelLook, size: (u32, u32), domain: GradeDomain) -> Self {
+        let angle = |tenths: i64| (tenths as f32 / 10.0).to_radians();
+        let fraction = |points: i64| points as f32 / 10_000.0;
+        let aspect = size.0 as f32 / size.1 as f32;
+        let focal = look.lens_mm as f32 / 12.0;
+        let fit = 50.0 / (12.0 * 0.75 * aspect.min(1.0));
+        let (az_sin, az_cos) = angle(look.light_azimuth_tenths).sin_cos();
+        let (el_sin, el_cos) = angle(look.light_elevation_tenths).sin_cos();
+        Self {
+            placement: Mat4::from_scale(Vec3::splat(fraction(look.scale_basis_points)))
+                * Mat4::from_rotation_z(angle(look.rotation_z_tenths))
+                * Mat4::from_rotation_y(angle(look.rotation_y_tenths))
+                * Mat4::from_rotation_x(angle(look.rotation_x_tenths)),
+            projection: [
+                focal / aspect,
+                focal,
+                2.0 * fraction(look.x_basis_points) - 1.0,
+                1.0 - 2.0 * fraction(look.y_basis_points),
+            ],
+            distance: fit.hypot(1.0),
+            key: [
+                az_sin * el_cos,
+                el_sin,
+                az_cos * el_cos,
+                fraction(look.light_basis_points),
+            ],
+            surround: fraction(look.surround_basis_points),
+            hdr: match domain {
+                GradeDomain::Sdr709 => 0.0,
+                GradeDomain::Hdr2020 { gamma, .. } => gamma.recip() - 1.0,
+            },
+        }
+    }
+
+    pub(super) fn uniform(&self, transform: Mat4, material: &Material) -> Option<Uniform> {
+        let world = self.placement * transform;
+        // A change of source units cubes the determinant and can exhaust f32
+        // even when both the vertices and their normalized positions fit.
+        let basis = Mat3::from_mat4(world).as_dmat3();
+        let determinant = basis.determinant();
+        if !determinant.is_finite() || determinant == 0.0 {
+            return None;
+        }
+        let inverse = basis.inverse().transpose();
+        let scale = (inverse.abs() * DVec3::ONE).max_element();
+        let normal = (inverse * scale.recip()).as_mat3();
+        let orientation = if determinant < 0.0 { -1.0 } else { 1.0 };
+        let uv = |map: Option<Texture>| map.map_or(0, |map| map.uv + 1);
+        let [r, g, b] = material.emissive;
+        Some(Uniform {
+            world: world.to_cols_array_2d(),
+            normal: Mat4::from_mat3(normal).to_cols_array_2d(),
+            projection: self.projection,
+            camera: [self.distance, self.hdr, self.surround, orientation],
+            key: self.key,
+            base: material.base_color,
+            emission_cutoff: [r, g, b, material.alpha_cutoff.unwrap_or(-1.0)],
+            surface: [
+                material.metallic,
+                material.roughness,
+                material.normal_scale,
+                material.occlusion_strength,
+            ],
+            maps: [
+                uv(material.color_map),
+                uv(material.metallic_roughness_map),
+                uv(material.normal_map),
+                uv(material.emissive_map),
+            ],
+            flags: [
+                uv(material.occlusion_map),
+                u32::from(material.double_sided),
+                0,
+                0,
+            ],
+        })
+    }
+}
+
+pub(super) fn create(device: &wgpu::Device) -> wgpu::RenderPipeline {
+    let uniforms = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("Model draw layout"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: true,
+                min_binding_size: NonZeroU64::new(STRIDE),
+            },
+            count: None,
+        }],
+    });
+    let maps = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("Model material layout"),
+        entries: &std::array::from_fn::<_, 10, _>(|i| wgpu::BindGroupLayoutEntry {
+            binding: u32::try_from(i).unwrap(),
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: if i.is_multiple_of(2) {
+                wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                }
+            } else {
+                wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)
+            },
+            count: None,
+        }),
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("Model pipeline layout"),
+        bind_group_layouts: &[Some(&uniforms), Some(&maps)],
+        immediate_size: 0,
+    });
+    let shader = device.create_shader_module(wgpu::include_wgsl!("../model.wgsl"));
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("Kinewright model layer"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vertex_main"),
+            buffers: &[wgpu::VertexBufferLayout {
+                array_stride: size_of::<Vertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![
+                    0 => Float32x3, 1 => Float32x3, 2 => Float32x4,
+                    3 => Float32x2, 4 => Float32x2, 5 => Float32x4
+                ],
+            }],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fragment_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: OUTPUT_FORMAT,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Greater),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState {
+            count: SAMPLES,
+            ..Default::default()
+        },
+        multiview_mask: None,
+        cache: None,
+    })
+}
