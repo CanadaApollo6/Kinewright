@@ -5941,6 +5941,11 @@ fn validate_curve(
 /// AU4 adds no new entry to it: none of the five curve owners is a switch.
 #[must_use]
 pub fn is_hold_only_parameter(effect_name: &str, name: &str) -> bool {
+    // A seed selects a complete pattern. Interpolating it would replace
+    // the field on every frame and exceed the proven curve value range.
+    if effect_name == crate::PARTICLE_EFFECT {
+        return name == "seed";
+    }
     if crate::is_audio_effect(effect_name) {
         return matches!(name, "bypass" | "detector" | "true_peak" | "harmonic_count");
     }
