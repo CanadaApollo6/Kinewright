@@ -1,9 +1,8 @@
 use std::collections::BTreeSet;
 
 use kinewright_core::{
-    CaptionCue, CaptionPlanError, CaptionPreset, ClipContent, Document, IncidentSubject,
-    LabelIncident, Operation, TranscriptStatus,
-    caption_title_operations as core_caption_title_operations,
+    CaptionCue, CaptionPlanError, CaptionPreset, Document, IncidentSubject, LabelIncident,
+    Operation, TranscriptStatus, caption_title_operations as core_caption_title_operations,
 };
 
 use crate::app::KinewrightApp;
@@ -52,7 +51,11 @@ pub(crate) fn caption_readiness(
         .tracks
         .iter()
         .flat_map(|track| &track.clips)
-        .filter(|clip| matches!(clip.content, ClipContent::Media))
+        .filter(|clip| {
+            (clip.content.is_media() || clip.sample_audio().is_some())
+                && clip.plays_in_real_time()
+                && !clip.picture_only
+        })
         .map(|clip| clip.asset)
         .collect::<BTreeSet<_>>();
     if timeline_assets.is_empty() {

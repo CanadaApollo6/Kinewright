@@ -1,13 +1,14 @@
 //! Placing an imported sound effect so its impact lands on a chosen frame.
 
 use kinewright_core::{
-    AssetId, Clip, Document, MediaKind, Operation, Rational, TimeCode, Track, TrackId, TrackKind,
+    Analysis, AssetId, AudioEdit, Clip, Document, ExportCancellation, MediaAsset, MediaKind,
+    Operation, Rational, TimeCode, Track, TrackId, TrackKind, frames_covering_samples,
     map_source_range_to_project,
 };
 use kinewright_media::{frame_to_samples, samples_to_frame};
 
 /// The clock [`Cue::impact_sample`] and [`Plan::alignment_error_samples`] count in.
-pub const SAMPLE_RATE: u32 = 48_000;
+pub const SAMPLE_RATE: u32 = kinewright_core::AUDIO_EDIT_RATE;
 
 pub const DEFAULT_GAIN_TENTH_DB: i32 = -140;
 
@@ -28,12 +29,59 @@ pub struct Cue {
     pub track: Option<TrackId>,
 }
 
+/// A decoder measurement bound to the imported recording and selected stream.
+#[derive(Debug)]
+pub struct Recording {
+    asset: MediaAsset,
+    stream: u32,
+    samples: u64,
+}
+
+impl Recording {
+    /// Run on a worker with this project's media authority.
+    ///
+    /// # Errors
+    /// Refuses missing source identity, non-audio assets and unsuccessful reads.
+    pub fn measure(
+        analysis: &dyn Analysis,
+        asset: &MediaAsset,
+        cancel: &ExportCancellation,
+    ) -> Result<Self, String> {
+        if asset.kind != MediaKind::Audio || !asset.source_fingerprint.is_verified() {
+            return Err("Choose a verified audio-only file.".into());
+        }
+        let (stream, samples) = analysis
+            .measure_recording(asset, cancel)
+            .map_err(|e| e.to_string())?;
+        if cancel.is_cancelled() {
+            return Err("Sound measurement cancelled.".into());
+        }
+        Ok(Self {
+            asset: asset.clone(),
+            stream,
+            samples,
+        })
+    }
+
+    #[must_use]
+    pub const fn stream(&self) -> u32 {
+        self.stream
+    }
+
+    #[must_use]
+    pub const fn samples(&self) -> u64 {
+        self.samples
+    }
+}
+
 /// One atomic edit that places a [`Cue`].
 #[derive(Debug)]
 pub struct Plan {
     pub operations: Vec<Operation>,
     /// The timeline frame the clip starts on.
     pub at: TimeCode,
+    /// Exact timeline start at 48 kHz, when sample placement was requested.
+    pub at_sample: Option<u64>,
     pub track: TrackId,
     pub creates_track: bool,
     /// Where the impact lands minus the start of the target frame, in samples
@@ -95,8 +143,77 @@ pub fn plan(document: &Document, cue: Cue) -> Result<Plan, String> {
         ));
     }
 
+    let error =
+        i64::try_from(i128::from(lands) - i128::from(target)).map_err(|error| error.to_string())?;
+    finish(document, cue, at, error, Placement::Frames { end, source })
+}
+
+/// Place every decoded sample, aligning the impact with the target boundary.
+///
+/// # Errors
+/// Refuses a stale measurement, a frame fade, or a placement outside the
+/// recording, timeline or chosen track's free space.
+pub fn plan_exact(
+    document: &Document,
+    cue: Cue,
+    recording: &Recording,
+    fade_out: u64,
+) -> Result<Plan, String> {
+    if document.asset(cue.asset) != Some(&recording.asset) {
+        return Err("The recording has changed.".into());
+    }
+    if cue.impact_sample >= recording.samples {
+        return Err("The impact is past the end of the recording.".into());
+    }
+    if cue.fade_out_frames != TimeCode::ZERO || fade_out > recording.samples {
+        return Err("Choose a fade in samples within the recording.".into());
+    }
+    let target = frame_to_samples(cue.target, SAMPLE_RATE, document.fps);
+    if cue.target < TimeCode::ZERO || i64::try_from(target).is_err() {
+        return Err(format!("frame {} is outside the timeline", cue.target));
+    }
+    let start = target
+        .checked_sub(cue.impact_sample)
+        .ok_or("The sound would start before frame 0.")?;
+    let end = start
+        .checked_add(recording.samples)
+        .filter(|&at| i64::try_from(at).is_ok())
+        .ok_or("The sound would run past the timeline clock.")?;
+    let at = frames_covering_samples(&(start..end), SAMPLE_RATE, document.fps).start;
+    finish(
+        document,
+        cue,
+        at,
+        0,
+        Placement::Samples {
+            start,
+            end,
+            fade_out,
+        },
+    )
+}
+
+enum Placement {
+    Frames {
+        end: TimeCode,
+        source: std::ops::Range<TimeCode>,
+    },
+    Samples {
+        start: u64,
+        end: u64,
+        fade_out: u64,
+    },
+}
+
+fn finish(
+    document: &Document,
+    cue: Cue,
+    at: TimeCode,
+    alignment_error_samples: i64,
+    placement: Placement,
+) -> Result<Plan, String> {
     let clip = document.next_clip_id().map_err(|error| error.to_string())?;
-    let existing = cue.track.or_else(|| free_lane(document, at, end));
+    let existing = cue.track.or_else(|| free_lane(document, at, &placement));
     let mut operations = Vec::new();
     let track = if let Some(track) = existing {
         track
@@ -115,20 +232,47 @@ pub fn plan(document: &Document, cue: Cue) -> Result<Plan, String> {
         });
         id
     };
-    operations.extend([
-        Operation::AddClip {
-            track,
-            asset: cue.asset,
-            at,
-            source,
-        },
-        Operation::SetClipAudio {
+    let (at_sample, fade) = match placement {
+        Placement::Frames { source, .. } => {
+            operations.push(Operation::AddClip {
+                track,
+                asset: cue.asset,
+                at,
+                source,
+            });
+            (None, 0)
+        }
+        Placement::Samples {
+            start,
+            end,
+            fade_out,
+        } => {
+            operations.push(Operation::AddSampleAudio {
+                track,
+                asset: cue.asset,
+                at: start,
+                source: 0..end - start,
+                decoded_frames: end - start,
+            });
+            (Some(start), fade_out)
+        }
+    };
+    operations.push(Operation::SetClipAudio {
+        clip,
+        gain_tenth_db: cue.gain_tenth_db,
+        fade_in_frames: TimeCode::ZERO,
+        fade_out_frames: cue.fade_out_frames,
+    });
+    if fade > 0 {
+        operations.push(Operation::EditSampleAudio {
             clip,
-            gain_tenth_db: cue.gain_tenth_db,
-            fade_in_frames: TimeCode::ZERO,
-            fade_out_frames: cue.fade_out_frames,
-        },
-    ]);
+            edit: AudioEdit::Shape {
+                fade_in: 0,
+                fade_out: fade,
+                gain: Vec::new(),
+            },
+        });
+    }
 
     if !document.track_audible(track) {
         return Err(
@@ -147,8 +291,8 @@ pub fn plan(document: &Document, cue: Cue) -> Result<Plan, String> {
         at,
         track,
         creates_track: existing.is_none(),
-        alignment_error_samples: i64::try_from(i128::from(lands) - i128::from(target))
-            .map_err(|error| error.to_string())?,
+        alignment_error_samples,
+        at_sample,
     })
 }
 
@@ -163,15 +307,30 @@ fn nearest_frame(sample: u64, fps: Rational) -> TimeCode {
     }
 }
 
-/// An unmuted SFX lane with nothing between `at` and `end`.
-fn free_lane(document: &Document, at: TimeCode, end: TimeCode) -> Option<TrackId> {
+fn free_lane(document: &Document, at: TimeCode, placement: &Placement) -> Option<TrackId> {
     let clear = |clip: &Clip| {
-        clip.timeline_start >= end
-            || document
+        let clip_end = || {
+            document
                 .clip_duration(clip)
                 .ok()
                 .and_then(|duration| clip.timeline_start.checked_add(duration))
-                .is_some_and(|clip_end| clip_end <= at)
+        };
+        match *placement {
+            Placement::Frames { end, .. } => {
+                clip.timeline_start >= end || clip_end().is_some_and(|last| last <= at)
+            }
+            Placement::Samples { start, end, .. } => {
+                let sample = |frame| frame_to_samples(frame, SAMPLE_RATE, document.fps);
+                if let Some(audio) = clip.sample_audio() {
+                    audio
+                        .project()
+                        .is_ok_and(|span| span.start >= end || span.end <= start)
+                } else {
+                    sample(clip.timeline_start) >= end
+                        || clip_end().is_some_and(|last| sample(last) <= start)
+                }
+            }
+        }
     };
     document
         .tracks
@@ -374,6 +533,82 @@ mod tests {
         assert!(plan(&document, cue(0, 0)).is_ok());
         tick_at(2, 0).apply(&mut document).unwrap();
         assert!(plan(&document, cue(0, 0)).unwrap_err().contains("solo"));
+    }
+
+    fn measured(document: &Document) -> Recording {
+        Recording {
+            asset: document.asset(TICK).unwrap().clone(),
+            stream: 0,
+            samples: 16_013,
+        }
+    }
+
+    #[test]
+    fn exact_start_can_share_both_edge_frames_but_no_samples() {
+        let mut doc = project(rate(30, 1), 10);
+        let recording = measured(&doc);
+        let neighbor = |at| Operation::AddSampleAudio {
+            track: TrackId(1),
+            asset: TICK,
+            at,
+            source: 0..100,
+            decoded_frames: recording.samples(),
+        };
+        apply_batch(
+            &mut doc,
+            &[
+                lane(1, TrackKind::Audio, "SFX"),
+                neighbor(13_596),
+                neighbor(29_709),
+            ],
+        )
+        .unwrap();
+        let exact = |impact, track| {
+            plan_exact(
+                &doc,
+                Cue {
+                    track,
+                    fade_out_frames: TimeCode::ZERO,
+                    ..cue(10, impact)
+                },
+                &recording,
+                0,
+            )
+        };
+        let fit = exact(2_304, None).unwrap();
+        assert!(!fit.creates_track);
+        assert_eq!(fit.track, TrackId(1));
+        assert_eq!(fit.at_sample, Some(13_696));
+        for impact in [2_303, 2_305] {
+            assert!(exact(impact, None).unwrap().creates_track);
+            assert!(exact(impact, Some(TrackId(1))).is_err());
+        }
+        apply_batch(&mut doc, &fit.operations).unwrap();
+        assert_eq!(doc.tracks[0].clips.len(), 3);
+    }
+
+    #[test]
+    fn exact_placement_checks_recording_identity_and_each_sample_boundary() {
+        let mut doc = project(rate(30_000, 1_001), 10);
+        let recording = measured(&doc);
+        let exact = |target, impact| Cue {
+            fade_out_frames: TimeCode::ZERO,
+            ..cue(target, impact)
+        };
+        let tail = plan_exact(&doc, exact(252, 16_012), &recording, 0).unwrap();
+        assert_eq!(tail.at_sample.unwrap() + 16_012, 403_603);
+        for (target, impact, fade) in [
+            (0, 1, 0),
+            (-1, 0, 0),
+            (i64::MAX, 0, 0),
+            (252, 16_013, 0),
+            (252, 0, 16_014),
+        ] {
+            assert!(plan_exact(&doc, exact(target, impact), &recording, fade).is_err());
+        }
+        assert!(plan_exact(&doc, cue(252, 0), &recording, 0).is_err());
+        doc.media_pool[0].path = "another.wav".into();
+        assert!(plan_exact(&doc, exact(252, 0), &recording, 0).is_err());
     }
 
     #[test]

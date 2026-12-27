@@ -6,18 +6,19 @@
 //! (F5): what matters is whether the source is cut inside sound. A segment
 //! that starts at its source's first sample or ends at its last cuts
 //! nothing there.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use kinewright_core::dialogue::measure::ProfileBuilder;
 use kinewright_core::dialogue::{
     AudibleSide, Dialogue, RefusalReason, Settings, SourceRange, Word,
 };
-use kinewright_core::{AssetId, ExactMicros, ExportCancellation, MediaError};
+use kinewright_core::{
+    AUDIO_EDIT_RATE, AssetId, ExactMicros, ExportCancellation, MediaAsset, MediaError,
+};
 
-use super::plan::{Plan, samples_at};
+use super::plan::{Plan, SourceClock, samples_at};
 use super::{MAX_JOIN_EDGES, MAX_JOIN_PROFILE_HOPS, RetainedSpeechConfig, ReviewScanInputs};
-use crate::audio::AudioDecoder;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum JoinVerdict {
@@ -58,40 +59,58 @@ pub(super) fn uncut_edge(source: ExactMicros, duration: Option<ExactMicros>) -> 
         })
 }
 
+impl SourceClock {
+    fn duration(self, media: &MediaAsset) -> Option<ExactMicros> {
+        match self {
+            Self::Stream => Plan::asset_duration(media),
+            Self::Recording { frames } => {
+                ExactMicros::new(u128::from(frames) * 1_000_000, u64::from(AUDIO_EDIT_RATE)).ok()
+            }
+            Self::Unresolved => None,
+        }
+    }
+}
+
+type SourceKey = (AssetId, SourceClock);
+
 /// One audible edge on its source clock.
 struct Edge {
     source: ExactMicros,
     output_us: u64,
 }
 
-pub(super) fn guard_joins(
-    inputs: &ReviewScanInputs<'_>,
+/// Share one profile across all edges of an asset on the same clock.
+#[derive(Default)]
+struct JoinGroup<'a> {
+    words: Vec<(u64, u64, &'a str)>,
+    edges: Vec<Edge>,
+}
+
+fn join_groups<'a>(
+    inputs: &'a ReviewScanInputs<'_>,
     plan: &Plan<'_>,
-    config: &RetainedSpeechConfig,
-    cancellation: &ExportCancellation,
-) -> Result<JoinScan, MediaError> {
-    let mut scan = JoinScan::default();
-    // Kept-word source spans, by asset, deduplicated (F21: one profile per
-    // asset, no per-join copies).
-    let mut words: BTreeMap<AssetId, Vec<(u64, u64, &str)>> = BTreeMap::new();
+    scan: &mut JoinScan,
+) -> BTreeMap<SourceKey, JoinGroup<'a>> {
+    let mut groups = BTreeMap::<SourceKey, JoinGroup>::new();
     for word in inputs.expectations.kept_words.known() {
         let Some((part, heard)) = plan.word_source(word) else {
             continue;
         };
-        let asset = plan.audio[part].segment.asset;
-        words.entry(asset).or_default().push((
-            heard.start.floor(),
-            heard.end.ceil(),
-            word.text.as_str(),
-        ));
+        let part = &plan.audio[part];
+        groups
+            .entry((part.segment.asset, part.clock))
+            .or_default()
+            .words
+            .push((heard.start.floor(), heard.end.ceil(), word.text.as_str()));
     }
-    let mut edges: BTreeMap<AssetId, Vec<Edge>> = BTreeMap::new();
+    // A kept word makes every cut of this asset eligible. Only words on
+    // the same clock can calibrate the profile for a cut.
+    let assets_with_words: BTreeSet<_> = groups.keys().map(|&(asset, _)| asset).collect();
     for part in &plan.audio {
-        let asset = part.segment.asset;
-        if part.muted || !words.contains_key(&asset) {
+        if part.muted || !assets_with_words.contains(&part.segment.asset) {
             continue;
         }
-        let duration = part.asset.and_then(Plan::asset_duration);
+        let duration = part.asset.and_then(|media| part.clock.duration(media));
         let sides = [
             (
                 part.segment.source.start,
@@ -105,7 +124,13 @@ pub(super) fn guard_joins(
             ),
         ];
         for (source, output, continued) in sides {
-            if continued || uncut_edge(source, duration) {
+            let uncut = match part.clock {
+                SourceClock::Recording { .. } => {
+                    source == ExactMicros::ZERO || duration == Some(source)
+                }
+                _ => uncut_edge(source, duration),
+            };
+            if continued || uncut {
                 continue;
             }
             scan.expected += 1;
@@ -113,19 +138,42 @@ pub(super) fn guard_joins(
                 scan.omitted += 1;
                 continue;
             }
-            edges.entry(asset).or_default().push(Edge {
-                source,
-                output_us: output.floor(),
-            });
+            groups
+                .entry((part.segment.asset, part.clock))
+                .or_default()
+                .edges
+                .push(Edge {
+                    source,
+                    output_us: output.floor(),
+                });
         }
     }
+    groups.retain(|_, group| !group.edges.is_empty());
+    groups
+}
+
+pub(super) fn guard_joins(
+    inputs: &ReviewScanInputs<'_>,
+    plan: &Plan<'_>,
+    config: &RetainedSpeechConfig,
+    cancellation: &ExportCancellation,
+) -> Result<JoinScan, MediaError> {
+    let mut scan = JoinScan::default();
     let mut budget = MAX_JOIN_PROFILE_HOPS;
-    for (asset, mut asset_edges) in edges {
+    for ((asset, clock), mut group) in join_groups(inputs, plan, &mut scan) {
         if cancellation.is_cancelled() {
             return Err(MediaError::Cancelled);
         }
-        asset_edges.sort_by_key(|edge| edge.source);
-        let count = u64::try_from(asset_edges.len()).unwrap_or(u64::MAX);
+        if group.words.is_empty() {
+            scan.joins
+                .extend(group.edges.into_iter().map(|edge| JoinResult {
+                    output_us: edge.output_us,
+                    verdict: JoinVerdict::Unmeasured,
+                }));
+            continue;
+        }
+        group.edges.sort_by_key(|edge| edge.source);
+        let count = u64::try_from(group.edges.len()).unwrap_or(u64::MAX);
         let Some(media) = plan
             .document()
             .media_pool
@@ -136,12 +184,19 @@ pub(super) fn guard_joins(
                 .push((asset, "the asset is not in the document".into(), count));
             continue;
         };
-        let duration_us = Plan::asset_duration(media).map_or(u64::MAX, ExactMicros::floor);
-        let asset_words = words.remove(&asset).unwrap_or_default();
+        let duration = clock.duration(media);
+        let (duration_us, voice_limit) = match clock {
+            SourceClock::Recording { .. } => {
+                let end = duration.map_or(u64::MAX, ExactMicros::ceil);
+                (end, end)
+            }
+            _ => (duration.map_or(u64::MAX, ExactMicros::floor), u64::MAX),
+        };
         let windows = with_voice(
-            windows(&asset_edges, config.join_window_us, duration_us),
-            &asset_words,
+            windows(&group.edges, config.join_window_us, duration_us),
+            &group.words,
             config.join_window_us,
+            voice_limit,
         );
         let hops = window_hops(&windows);
         if hops > budget {
@@ -149,9 +204,17 @@ pub(super) fn guard_joins(
             continue;
         }
         budget -= hops;
-        match profile(inputs, media, &windows, &asset_words, config, cancellation) {
+        match profile(
+            inputs,
+            media,
+            clock,
+            &windows,
+            &group.words,
+            config,
+            cancellation,
+        ) {
             Ok((dialogue, offsets)) => {
-                for edge in &asset_edges {
+                for edge in &group.edges {
                     let verdict = guard(
                         &dialogue,
                         config.join_profile_rate,
@@ -177,7 +240,8 @@ fn windows(edges: &[Edge], reach: u64, duration_us: u64) -> Vec<Range<u64>> {
     let mut merged: Vec<Range<u64>> = Vec::new();
     for edge in edges {
         let at = edge.source.floor();
-        let window = at.saturating_sub(reach)..at.saturating_add(reach).min(duration_us);
+        let window =
+            at.saturating_sub(reach).min(duration_us)..at.saturating_add(reach).min(duration_us);
         match merged.last_mut() {
             Some(last) if window.start <= last.end => last.end = last.end.max(window.end),
             _ => merged.push(window),
@@ -201,6 +265,7 @@ fn with_voice(
     mut windows: Vec<Range<u64>>,
     words: &[(u64, u64, &str)],
     reach: u64,
+    limit: u64,
 ) -> Vec<Range<u64>> {
     let heard = |window: &Range<u64>| {
         words
@@ -215,7 +280,10 @@ fn with_voice(
     let Some(&(start, end, _)) = words.iter().min_by_key(|&&(start, _, _)| start) else {
         return windows;
     };
-    windows.push(start..end.max(start.saturating_add(reach.max(1))));
+    if start >= limit {
+        return windows;
+    }
+    windows.push(start..end.max(start.saturating_add(reach.max(1))).min(limit));
     windows.sort_by_key(|window| window.start);
     let mut merged: Vec<Range<u64>> = Vec::with_capacity(windows.len());
     for window in windows {
@@ -235,7 +303,8 @@ type Offset = (u64, u64, u64);
 /// sample on the profile clock and the samples it decoded.
 fn profile(
     inputs: &ReviewScanInputs<'_>,
-    media: &kinewright_core::MediaAsset,
+    media: &MediaAsset,
+    clock: SourceClock,
     windows: &[Range<u64>],
     words: &[(u64, u64, &str)],
     config: &RetainedSpeechConfig,
@@ -252,30 +321,24 @@ fn profile(
     for window in windows {
         let start = samples_at(ExactMicros::integer(window.start), rate);
         let end = samples_at(ExactMicros::integer(window.end), rate);
-        let mut decoder = AudioDecoder::open_cancellable(
-            &media.path,
-            rate,
-            1,
-            start..end,
-            Some(&certified),
-            cancellation,
-        )?;
         let mut taken = 0_u64;
-        while let Some(chunk) = decoder.next_chunk()? {
-            if cancellation.is_cancelled() {
-                return Err(MediaError::Cancelled);
-            }
-            let keep = u64::try_from(chunk.len())
-                .unwrap_or(0)
-                .min(end - start - taken.min(end - start));
-            builder
-                .push(&chunk[..usize::try_from(keep).unwrap_or(0)])
-                .map_err(|e| refuse(&e))?;
-            taken += keep;
-            if taken >= end - start {
-                break;
-            }
-        }
+        clock.read(
+            media,
+            &certified,
+            (rate, 1),
+            start..end,
+            cancellation,
+            |chunk| {
+                let keep = u64::try_from(chunk.len())
+                    .unwrap_or(0)
+                    .min(end - start - taken.min(end - start));
+                builder
+                    .push(&chunk[..usize::try_from(keep).unwrap_or(0)])
+                    .map_err(|e| refuse(&e))?;
+                taken += keep;
+                Ok(taken < end - start)
+            },
+        )?;
         offsets.push((start, position, taken));
         position += taken;
     }

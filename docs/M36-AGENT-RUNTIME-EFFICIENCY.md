@@ -582,6 +582,14 @@ shot matching build, the schemas grew by 8,743 B and shorter descriptions
 saved 12,870 B. The seven served tools still occupy 5,660 B, including
 3,510 B of input schemas and 998 B of descriptions.
 
+AU7 adds sample placement to `plan_sound_cue`. The same 186 capabilities
+occupy 588,081 B, including 405,179 B of input schemas and 152,256 B of
+descriptions. The cue descriptor fell from 2,421 B to 2,363 B. Its schema
+shrank by 28 B and its description by 30 B. The served surface stays at
+7 tools, 5,660 B total, 3,510 B of input schemas and 998 B of descriptions.
+The planner measures the recording before it proposes a sample edit.
+Generic edit plans cannot supply their own decoded length.
+
 ## Token telemetry
 
 `AgentEvent::Cost`, the chat UI, JSONL eval records, suite totals, and the

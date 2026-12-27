@@ -47,6 +47,8 @@ macro_rules! operation_names {
                 Operation::OverwriteMove { .. } => "overwrite_move",
                 Operation::SetMotionTrack { .. } => "set_motion_track",
                 Operation::PasteClips { .. } => "paste_clips",
+                Operation::AddSampleAudio { .. } => "add_sample_audio",
+                Operation::EditSampleAudio { .. } => "edit_sample_audio",
                 $(Operation::$variant { .. } => $name),+
             }
         }
@@ -664,6 +666,9 @@ impl TaskPolicy {
             }
             Operation::OverwriteMove { .. } => {
                 return Err("overwrite drops require the timeline editor".into());
+            }
+            Operation::AddSampleAudio { .. } | Operation::EditSampleAudio { .. } => {
+                return Err("Sample edits require a measured recording.".into());
             }
             Operation::PasteClips { .. } => {
                 return Err("Pasting whole clips requires project-wide editing access.".into());

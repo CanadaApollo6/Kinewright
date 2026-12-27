@@ -325,6 +325,8 @@ pub(super) fn reservation(
         // smaller growth terms need maintained maxima or kernel observations.
         O::RelinkAsset { .. }
         | O::SetAssetBin { .. }
+        | O::AddSampleAudio { .. }
+        | O::EditSampleAudio { .. }
         | O::AddClip { .. }
         | O::AddTitle { .. }
         | O::SplitClip { .. }

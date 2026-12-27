@@ -38,8 +38,12 @@ pub(crate) use hdr::HdrLut;
 pub(crate) mod key_card;
 pub(crate) mod mask_card;
 mod motion_graph;
+mod sample_editor;
+#[cfg(test)]
+mod sample_editor_tests;
 mod shape_section;
 pub(crate) use motion_graph::graph_has_focus;
+pub(crate) use sample_editor::SampleEditor;
 
 const INSPECTOR_MAX_HEIGHT: f32 = 360.0;
 
@@ -1237,7 +1241,9 @@ impl KinewrightApp {
         {
             self.publish_viewer_tool(ui.ctx(), &clip);
             match &clip.content {
-                ClipContent::Media => self.media_clip_inspector(ui, &clip),
+                ClipContent::Media | ClipContent::SampleAudio(_) => {
+                    self.media_clip_inspector(ui, &clip);
+                }
                 ClipContent::Title(title) => self.title_inspector(ui, &clip, title),
                 ClipContent::Freeze(freeze) => self.freeze_clip_inspector(ui, &clip, freeze),
                 ClipContent::Adjustment | ClipContent::Solid(_) | ClipContent::Shape(_) => {
@@ -1262,6 +1268,10 @@ impl KinewrightApp {
 
     #[allow(clippy::too_many_lines)]
     fn media_clip_inspector(&mut self, ui: &mut egui::Ui, clip: &Clip) {
+        let audio = audio_target_clip(self.focused().view(), clip.id);
+        if let Some(recording) = &audio {
+            self.sample_controls(ui, clip.id, recording);
+        }
         let Some(asset) = self.focused().view().asset(clip.asset).cloned() else {
             ui.colored_label(color::STATUS_DANGER, "Media asset is missing");
             return;
@@ -1325,8 +1335,10 @@ impl KinewrightApp {
         let header_document = Arc::clone(self.focused().view());
         let playhead_local = clip_playhead_local(clip, self.focused().position);
         clip_enable_header(ui, &header_document, clip, playhead_local, &mut pending);
-        self.speed_section(ui, clip, &mut pending);
-        if let Some(audio_clip) = audio_target_clip(self.focused().view(), clip.id) {
+        if clip.sample_audio().is_none() {
+            self.speed_section(ui, clip, &mut pending);
+        }
+        if let Some(audio_clip) = audio.filter(|recording| recording.sample_audio().is_none()) {
             clip_audio_controls(
                 ui,
                 self.focused().view(),
@@ -1360,7 +1372,9 @@ impl KinewrightApp {
             );
         }
         effects_section(ui, clip, &looks, &mut pending);
-        transition_section(ui, &document, clip, &mut pending);
+        if clip.sample_audio().is_none() {
+            transition_section(ui, &document, clip, &mut pending);
+        }
         self.submit_inspector_edits(pending);
     }
 
@@ -1485,6 +1499,10 @@ impl KinewrightApp {
         shot: kinewright_core::CompositeId,
     ) {
         let document = Arc::clone(self.focused().view());
+        let audio = audio_target_clip(&document, clip.id);
+        if let Some(recording) = &audio {
+            self.sample_controls(ui, clip.id, recording);
+        }
         ui.colored_label(color::TEXT_MUTED, "Composite shot");
         let width = ui.available_width();
         self.shot_name_field(ui, crate::shots::NameField::Inspector, shot, width);
@@ -1517,7 +1535,7 @@ impl KinewrightApp {
         let playhead_local = clip_playhead_local(clip, self.focused().position);
         clip_enable_header(ui, &document, clip, playhead_local, &mut pending);
         self.speed_section(ui, clip, &mut pending);
-        if let Some(audio_clip) = audio_target_clip(&document, clip.id) {
+        if let Some(audio_clip) = audio.filter(|recording| recording.sample_audio().is_none()) {
             clip_audio_controls(
                 ui,
                 &document,
@@ -5882,6 +5900,9 @@ fn clip_enable_header(
         }
         Some(TrackKind::Audio) => hidden_motion_controls(ui, clip, pending),
         None => {}
+    }
+    if clip.sample_audio().is_some() {
+        return;
     }
     let row_key = format!("clip_enable:{}", clip.id.0);
     let mut next: Option<CurveWrite> = None;

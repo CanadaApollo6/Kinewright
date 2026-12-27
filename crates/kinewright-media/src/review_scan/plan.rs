@@ -1,6 +1,7 @@
 //! The cut's layout on the output clock, from the frozen expectations and
 //! document only: which source each output frame and hop maps, which spans
 //! the picture checks compare, and which they leave to the overlay check.
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 use kinewright_core::output_review::{
@@ -73,9 +74,18 @@ pub(super) struct VideoPart<'a> {
     pub transition: Option<Range<i64>>,
 }
 
+/// A single movie may be heard on both clocks in the same cut.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum SourceClock {
+    Stream,
+    Recording { frames: u64 },
+    Unresolved,
+}
+
 /// One audio segment as the sound checks see it.
 pub(super) struct AudioPart<'a> {
     pub segment: &'a ReviewSegment,
+    pub clock: SourceClock,
     /// The clip on the main timeline, whose gain and fades apply last.
     pub clip: Option<&'a Clip>,
     /// Where a composite shot's sound comes from, outermost level first.
@@ -91,6 +101,27 @@ pub(super) struct AudioPart<'a> {
     /// Why the encode's level here is not a fixed gain of the source, so the
     /// sound comparison does not run on this part.
     pub uncomparable: Option<&'static str>,
+}
+
+/// Equal source times on different clocks need not play adjacent samples.
+fn mark_continuations(parts: &mut [AudioPart<'_>]) {
+    let key = |part: &AudioPart<'_>, output: ExactMicros, source: ExactMicros| {
+        (
+            part.segment.track,
+            part.segment.asset,
+            part.clock,
+            output,
+            source,
+        )
+    };
+    let start =
+        |part: &AudioPart<'_>| key(part, part.segment.output.start, part.segment.source.start);
+    let end = |part: &AudioPart<'_>| key(part, part.segment.output.end, part.segment.source.end);
+    let starts: BTreeSet<_> = parts.iter().map(start).collect();
+    let ends: BTreeSet<_> = parts.iter().map(end).collect();
+    for part in parts {
+        part.continued = [ends.contains(&start(part)), starts.contains(&end(part))];
+    }
 }
 
 /// How the picture checks treat one output frame.
@@ -450,32 +481,11 @@ impl<'a> Plan<'a> {
             })
             .collect();
         let soloed = document.audio_mix.tracks.iter().any(|mix| mix.solo);
-        let audio_segments: Vec<&'a ReviewSegment> = expectations
+        let mut audio: Vec<_> = expectations
             .segments
             .iter()
             .filter(|segment| segment.id.lane == ReviewLane::Audio)
-            .collect();
-        // A source-contiguous continuation shares track, asset, output instant
-        // and source instant.
-        let key = |segment: &ReviewSegment, output: ExactMicros, source: ExactMicros| {
-            (
-                segment.track,
-                segment.asset,
-                (output.numerator(), output.denominator()),
-                (source.numerator(), source.denominator()),
-            )
-        };
-        let ends: std::collections::BTreeSet<_> = audio_segments
-            .iter()
-            .map(|segment| key(segment, segment.output.end, segment.source.end))
-            .collect();
-        let starts: std::collections::BTreeSet<_> = audio_segments
-            .iter()
-            .map(|segment| key(segment, segment.output.start, segment.source.start))
-            .collect();
-        let audio = audio_segments
-            .iter()
-            .map(|&segment| {
+            .map(|segment| {
                 let found = find_clip(document, segment.track, segment.id.clip);
                 let clip = found.map(|(_, clip)| clip);
                 let mix = document
@@ -502,6 +512,16 @@ impl<'a> Plan<'a> {
                         Some(levels) => uncomparable_shot(levels),
                         None => Some("composite shot not found"),
                     });
+                let origin = levels
+                    .as_ref()
+                    .and_then(|path| path.last().map(|level| level.clip).or(clip));
+                let clock = match origin.map(|clip| &clip.content) {
+                    Some(ClipContent::SampleAudio(audio)) => SourceClock::Recording {
+                        frames: audio.decoded_frames,
+                    },
+                    Some(_) => SourceClock::Stream,
+                    None => SourceClock::Unresolved,
+                };
                 let levels = levels.unwrap_or_default();
                 let mut silent = mix.map_or([false; 2], |mix| {
                     if mix.pan_curve.is_some() {
@@ -517,22 +537,20 @@ impl<'a> Plan<'a> {
                         silent = [silent[0] || left, silent[1] || right];
                     }
                 }
-                let continued = [
-                    ends.contains(&key(segment, segment.output.start, segment.source.start)),
-                    starts.contains(&key(segment, segment.output.end, segment.source.end)),
-                ];
                 AudioPart {
                     segment,
+                    clock,
                     clip,
                     asset: asset(document, segment.asset),
                     levels,
                     muted,
                     silent_channels: silent,
-                    continued,
+                    continued: [false; 2],
                     uncomparable,
                 }
             })
             .collect();
+        mark_continuations(&mut audio);
         let overlays = expectations
             .overlays
             .captions

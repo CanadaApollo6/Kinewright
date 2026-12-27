@@ -281,6 +281,14 @@ impl KinewrightApp {
     }
 
     pub(crate) fn toggle_edit_loop(&mut self) {
+        self.toggle_loop_at(None);
+    }
+
+    pub(crate) fn toggle_sample_loop(&mut self, clip: kinewright_core::ClipId, at: u64) {
+        self.toggle_loop_at(Some(EditPoint::sample(clip, at)));
+    }
+
+    fn toggle_loop_at(&mut self, point: Option<EditPoint>) {
         if self.edit_loop.take().is_some() {
             return;
         }
@@ -290,7 +298,8 @@ impl KinewrightApp {
         }
         let project = self.focused();
         let doc = project.view();
-        let Some((point, cut)) = EditPoint::nearest(doc, project.position, project.selected_clip)
+        let Some((point, cut)) = point
+            .or_else(|| EditPoint::nearest(doc, project.position, project.selected_clip))
             .and_then(|point| Some((point, point.position(doc)?)))
         else {
             self.status = "Loop Cut needs an edit inside the timeline.".into();

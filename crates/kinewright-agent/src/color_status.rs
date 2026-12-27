@@ -1513,6 +1513,7 @@ fn resolved_primary_parameters(effect: &Effect) -> Option<BTreeMap<&'static str,
 
 fn clip_content_name(content: &ClipContent) -> &'static str {
     match content {
+        ClipContent::SampleAudio(_) => "sample_audio",
         ClipContent::Media => "media",
         ClipContent::Title(_) => "title",
         ClipContent::Freeze(_) => "freeze",

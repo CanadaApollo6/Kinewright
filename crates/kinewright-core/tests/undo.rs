@@ -114,7 +114,12 @@ fn identities(document: &mut Document, operations: &[Operation]) -> Vec<Operatio
             .map(|clip| (clip.id, std::mem::discriminant(&clip.content)))
             .collect();
         let old: BTreeSet<_> = document.every_clip().map(|clip| clip.id).collect();
-        let parent = if let Operation::SplitClip { clip, .. } = operation.edit() {
+        let parent = if let Operation::SplitClip { clip, .. }
+        | Operation::EditSampleAudio {
+            clip,
+            edit: kinewright_core::AudioEdit::Split { .. },
+        } = operation.edit()
+        {
             document.every_clip().find(|c| c.id == *clip).cloned()
         } else {
             None

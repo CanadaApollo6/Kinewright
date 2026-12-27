@@ -585,3 +585,56 @@ fn mo3_cancelling_reaches_the_sound_inside_a_shot() {
     cancel.store(true, Ordering::Release);
     assert!(matches!(mixer.mix_next(1_024), Err(MediaError::Cancelled)));
 }
+
+#[test]
+fn sample_edits_move_linked_sound_one_sample_without_doubling_or_moving_picture() {
+    use kinewright_core::AudioEdit;
+    let mut fixture = fixture();
+    let doc = &mut fixture.document;
+    doc.tracks[0].clips = vec![sound(1, 1, 3..63, 10)];
+    doc.tracks[1].clips = vec![sound(2, 1, 3..63, 10)];
+    doc.tracks[2].clips.clear();
+    on_clips(doc, &[], |_| {});
+    let linked = applied(
+        doc,
+        &[Operation::LinkClips {
+            clips: vec![ClipId(1), ClipId(2)],
+        }],
+    );
+    let expected = {
+        let mut single = linked.clone();
+        single.tracks[0].clips.clear();
+        single.tracks[1].clips[0].link = None;
+        single.validate().unwrap();
+        let mut samples = exported(&single);
+        assert!(peak(&samples) > 0.05);
+        samples.rotate_left(CHANNELS);
+        samples
+    };
+    let edit = |edit| Operation::EditSampleAudio {
+        clip: ClipId(2),
+        edit,
+    };
+    let cut = applied(
+        &linked,
+        &[
+            edit(AudioEdit::Convert {
+                decoded_frames: u64::from(RATE) * 4,
+            }),
+            edit(AudioEdit::Move {
+                track: TrackId(2),
+                at: 15_999,
+            }),
+            edit(AudioEdit::Split { at: 32_003 }),
+        ],
+    );
+    assert_eq!(cut.tracks[0], linked.tracks[0]);
+    assert_eq!(cut.duration, linked.duration);
+    let difference = worst(&exported(&cut), &expected);
+    assert!(difference <= NULL, "linked export differs by {difference}");
+    for cue in [0, 10, 20, 33] {
+        let live = worst(&played(&cut, cue), &expected[sample(&cut, cue)..]);
+        println!("linked sound from frame {cue}, export error {difference:e}, live error {live:e}");
+        assert!(live <= NULL, "linked playback differs by {live}");
+    }
+}

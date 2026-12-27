@@ -439,6 +439,7 @@ impl Control {
 
 mod comparison;
 mod programme_light;
+mod sample_inspector;
 mod shot_proof;
 pub use comparison::{ComparisonPlayer, ComparisonSide, ComparisonSource, PreparedComparison};
 
@@ -595,6 +596,27 @@ impl SessionMedia {
         }
         let _access = self.locator_access()?;
         self.engine.register_transcript(asset, transcript)
+    }
+
+    /// Count decoded stereo frames at 48 kHz for a sample edit. Run on a
+    /// worker because measuring the complete recording can take time.
+    ///
+    /// # Errors
+    /// Refuses an unadmitted source, a decoder failure or a cancelled read.
+    pub fn decoded_audio_frames(
+        &self,
+        asset: &MediaAsset,
+        cancellation: &ExportCancellation,
+    ) -> Result<u64, MediaError> {
+        if matches!(self.authority, MediaAuthority::Certified(_)) {
+            return crate::audio::count_audio_frames(
+                &asset.path,
+                Some(&self.dialogue_source(asset)?),
+                cancellation,
+            );
+        }
+        let _access = self.locator_access()?;
+        crate::decoded_audio_frames(&asset.path, cancellation)
     }
 
     /// Select audio through the same definition as playback and export.
@@ -2086,6 +2108,42 @@ impl Playback for SessionMedia {
 }
 
 impl Analysis for SessionMedia {
+    fn measure_recording(
+        &self,
+        asset: &MediaAsset,
+        cancellation: &ExportCancellation,
+    ) -> Result<(u32, u64), MediaError> {
+        struct Observer<'a>(&'a ExportCancellation);
+        impl ProbeObserver for Observer<'_> {
+            fn observe(&self, _: kinewright_core::ProbeEvent) -> bool {
+                !self.0.is_cancelled()
+            }
+        }
+
+        let verified_stream = || {
+            if cancellation.is_cancelled() {
+                return Err(MediaError::Cancelled);
+            }
+            if !matches!(self.authority, MediaAuthority::Certified(_)) {
+                let _access = self.locator_access()?;
+                let observed = crate::sha256::source_fingerprint_observed(
+                    &asset.path,
+                    &Observer(cancellation),
+                )?;
+                if observed != asset.source_fingerprint {
+                    return Err(MediaError::Backend("The recording has changed.".into()));
+                }
+            }
+            self.dialogue_audio_stream(asset)
+        };
+        let stream = verified_stream()?;
+        let frames = self.decoded_audio_frames(asset, cancellation)?;
+        if verified_stream()? != stream {
+            return Err(MediaError::Backend("The audio stream has changed.".into()));
+        }
+        Ok((stream, frames))
+    }
+
     fn probe(&self, path: &Path) -> Result<MediaAsset, MediaError> {
         self.probe_observed(path, &())
     }
@@ -2153,6 +2211,18 @@ impl Analysis for SessionMedia {
     ) -> Result<Vec<TimelineTranscriptWord>, MediaError> {
         let _access = self.locator_access()?;
         self.transcripts.timeline_words(document, range)
+    }
+
+    fn selected_word(
+        &self,
+        document: &Document,
+        transcript: &Arc<AssetTranscript>,
+        index: usize,
+        selected: Option<ClipId>,
+    ) -> Result<Option<TimeCode>, MediaError> {
+        let _access = self.locator_access()?;
+        self.transcripts
+            .selected_word(document, transcript, index, selected)
     }
 
     fn request_silence_detection(&self, asset: MediaAsset) {

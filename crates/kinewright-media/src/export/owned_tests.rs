@@ -1648,3 +1648,211 @@ fn cc8_s4_owned_hlg_retains_audio_and_matches_ordinary() {
     }
     assert_ne!(audio[0], audio[1]);
 }
+
+#[test]
+fn sample_split_retains_aac_across_sdr_and_owned_hlg_delivery() {
+    let mut fixture = Fixture::new();
+    let gpu = fallback_gpu().context();
+    let mut settings = fixture.settings();
+    settings.loudness_normalization = None;
+    let ordinary_audio = |doc: &Document, name: &str| {
+        let path = fixture.dir.path(name);
+        ordinary(doc, &fixture.library, &settings, &path, &gpu);
+        aac_packets(&path)
+    };
+
+    let mut doc = (*fixture.document).clone();
+    let track = TrackId(4);
+    doc.tracks.push(Track {
+        id: track,
+        kind: TrackKind::Audio,
+        name: None,
+        sync_lock: true,
+        clips: Vec::new(),
+    });
+    let cue = |at| Operation::AddSampleAudio {
+        track,
+        asset: AssetId(1),
+        at,
+        source: 37..24_037,
+        decoded_frames: 36_000,
+    };
+    let mut shifted = doc.clone();
+    cue(3204).apply(&mut shifted).unwrap();
+    cue(3203).apply(&mut doc).unwrap();
+    let reference = ordinary_audio(&doc, "unsplit.mp4");
+    let moved = ordinary_audio(&shifted, "one-sample-late.mp4");
+    assert!(moved != reference, "one sample must change the encoded mix");
+
+    Operation::EditSampleAudio {
+        clip: last_track_clip_ids(&doc)[0],
+        edit: kinewright_core::AudioEdit::Split { at: 8008 },
+    }
+    .apply(&mut doc)
+    .unwrap();
+    let pieces: Vec<_> = doc
+        .tracks
+        .last()
+        .unwrap()
+        .clips
+        .iter()
+        .map(|clip| {
+            let audio = clip.sample_audio().unwrap();
+            (audio.at, audio.source.clone())
+        })
+        .collect();
+    assert_eq!(pieces, [(3203, 37..4842), (8008, 4842..24_037)]);
+    doc.color_context = kinewright_core::ColorContext::hdr_rec2020();
+    let still = &mut doc.media_pool[1].color_description;
+    still.matrix = kinewright_core::ColorMatrix::Rgb;
+    still.transfer = kinewright_core::ColorTransfer::Srgb;
+    fixture.document = Arc::new(doc);
+    settings.delivery_color = kinewright_core::ColorDescription::youtube_hlg();
+    let out = fixture.dir.path("split.mp4");
+    let (progress, _) = crossbeam_channel::bounded(0);
+    let inputs = Arc::new(fixture.inputs());
+    let OwnedExport::Clean(_) =
+        export_owned_document(&inputs, target(&out), &settings, &progress, gpu).unwrap()
+    else {
+        panic!("expected a clean owned export")
+    };
+    assert_eq!(
+        probe_path(&out, AssetId(90))
+            .unwrap()
+            .color_description
+            .transfer,
+        kinewright_core::ColorTransfer::AribStdB67
+    );
+    assert!(
+        aac_packets(&out) == reference,
+        "the split changed the encoded mix"
+    );
+}
+
+fn last_track_clip_ids(timeline: &Document) -> Vec<ClipId> {
+    timeline
+        .tracks
+        .last()
+        .unwrap()
+        .clips
+        .iter()
+        .map(|clip| clip.id)
+        .collect()
+}
+
+fn budget_gain() -> kinewright_core::AudioEdit {
+    kinewright_core::AudioEdit::Shape {
+        fade_in: 0,
+        fade_out: 0,
+        gain: (0..1024)
+            .map(|at| kinewright_core::SampleGain { at, tenth_db: -20 })
+            .collect(),
+    }
+}
+
+const GAIN_BYTES: u64 = 1024 * size_of::<(u64, f32)>() as u64;
+
+#[test]
+fn sample_review_budget_reserves_gain_anchors_for_each_sound_in_a_shot() {
+    check_sample_reservation(&[budget_gain()], GAIN_BYTES);
+}
+
+fn check_sample_reservation(edits: &[kinewright_core::AudioEdit], bytes: u64) {
+    const CURSOR: u64 = 384 * 1024;
+    let fixture = Fixture::new();
+    let settings = fixture.settings();
+    let mut doc = (*fixture.document).clone();
+    let track = TrackId(4);
+    doc.tracks.push(Track {
+        id: track,
+        kind: TrackKind::Audio,
+        name: None,
+        sync_lock: true,
+        clips: Vec::new(),
+    });
+    for at in [0, 12000] {
+        Operation::AddSampleAudio {
+            track,
+            asset: AssetId(1),
+            at,
+            source: 0..12000,
+            decoded_frames: 36000,
+        }
+        .apply(&mut doc)
+        .unwrap();
+    }
+    let mut reference = doc.clone();
+    let ids = last_track_clip_ids(&doc);
+    for &clip in &ids {
+        for edit in edits {
+            let operation = Operation::EditSampleAudio {
+                clip,
+                edit: edit.clone(),
+            };
+            operation.apply(&mut doc).unwrap();
+            if matches!(edit, kinewright_core::AudioEdit::Slip { .. }) {
+                operation.apply(&mut reference).unwrap();
+            }
+        }
+    }
+    let difference = |doc: &Document, reference: &Document| {
+        working_bytes(doc, &settings, STAGING_BYTES)
+            - working_bytes(reference, &settings, STAGING_BYTES)
+    };
+    let dry_bytes = |project: &Document| {
+        sample_processing_bytes(project.timeline(), false, &mut HashMap::new())
+    };
+    assert_eq!(
+        dry_bytes(&reference),
+        CURSOR,
+        "direct cursors are sequential"
+    );
+    let flat = difference(&doc, &reference);
+    for timeline in [&mut doc, &mut reference] {
+        Operation::MakeComposite {
+            composite: CompositeId(1),
+            name: "Sound".into(),
+            clips: ids.clone(),
+        }
+        .apply(timeline)
+        .unwrap();
+        timeline.validate().unwrap();
+    }
+    assert_eq!(flat, bytes, "root sounds mix one at a time");
+    assert_eq!(difference(&doc, &reference), 2 * bytes);
+    assert_eq!(dry_bytes(&reference), 2 * CURSOR);
+
+    for timeline in [&mut doc, &mut reference] {
+        let placed = &timeline.tracks.last().unwrap().clips[0];
+        Operation::AddCompositeClip {
+            track,
+            composite: CompositeId(1),
+            at: TimeCode(32),
+            source: placed.source_range.clone(),
+        }
+        .apply(timeline)
+        .unwrap();
+        let clips = last_track_clip_ids(timeline);
+        Operation::MakeComposite {
+            composite: CompositeId(2),
+            name: "Repeated".into(),
+            clips,
+        }
+        .apply(timeline)
+        .unwrap();
+        timeline.validate().unwrap();
+    }
+    assert_eq!(difference(&doc, &reference), 4 * bytes);
+    assert_eq!(dry_bytes(&reference), 4 * CURSOR);
+    for timeline in [&mut doc, &mut reference] {
+        Operation::SetClipEnabled {
+            clip: timeline.tracks.last().unwrap().clips[0].id,
+            enabled: false,
+        }
+        .apply(timeline)
+        .unwrap();
+        timeline.validate().unwrap();
+    }
+    assert_eq!(difference(&doc, &reference), 0);
+    assert_eq!(dry_bytes(&reference), 0);
+}

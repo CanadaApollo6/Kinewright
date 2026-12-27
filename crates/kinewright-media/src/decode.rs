@@ -2811,7 +2811,7 @@ impl VideoDecoder {
         };
         let stream_index = stream.index();
         let stream_time_base = stream.time_base();
-        let stream_start = normalized_start(stream.start_time());
+        let stream_start = input.picture_start(&stream, certified)?;
         ensure_decoder(&stream, "video", path)?;
         let mut rotation = stream_rotation(&stream).map_err(|error| {
             MediaError::Backend(format!(

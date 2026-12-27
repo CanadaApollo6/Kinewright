@@ -14,6 +14,37 @@ The sum of the two fades cannot exceed the clip's project duration. These fields
 
 `SetClipAudio` is an idempotent full-set operation. It replaces all three values together. Operation validation and full-document validation enforce the same gain and fade rules, so invalid hand-edited project files are rejected during load. Snapshot undo restores the exact previous document.
 
+## Sample edits on audio tracks
+
+For a real-time recording, measure the selected audio stream with
+`SessionMedia::decoded_audio_frames` on a worker. Both clocks count stereo
+sample frames at 48 kHz. The end is exclusive. At 30000/1001 fps, picture
+frames 2 through 4 cover samples `3203..8008`, or 4,805 pairs of channel
+values. Convert both absolute frame boundaries before subtracting.
+
+Use `AddSampleAudio` for a new cue or `EditSampleAudio` with
+`AudioEdit::Convert` on an existing audio clip. Conversion keeps the audible
+source within its current placement and the measured recording length.
+Converting linked sound leaves its picture in place. To separate embedded
+sound, place the audio clip and link it to the picture in one batch so the
+picture becomes picture-only.
+
+`Split` and `Move` take absolute project samples. `Slip` changes the source
+start. `Trim` changes the source range while keeping surviving samples in
+place. `Join` reunites matching adjacent pieces. `Shape` replaces the clip's
+fades and gain keys. Fades include both endpoints, and a one-sample fade
+silences its edge. Gain keys use local samples and tenths of a dB. The mixer
+interpolates linear amplitudes and holds the outer keys. Without keys it uses
+the scalar gain. A split or trim keeps the original envelope clock. Clear or
+replace the shape before extending beyond that envelope.
+
+Picture editing stays frame-based. Read exact positions with
+`Timeline::audio_samples` and the output end with `Timeline::audio_end`.
+A recording alone in the final picture frame ends on its own sample boundary.
+Retimed clips, frame automation, frame fades and transitions cannot convert.
+A frame edit that would round a sample placement fails. Pasting exact audio
+requires free samples on the destination track.
+
 ## Per-sample composition
 
 `ClipAudioShaping` is constructed once for each playback source or export segment. It owns the constant gain and optional `AudioGainRamp` values for fade-in, fade-out, and the M20 transition ramp. Both real-time mixing and export call the same `gain_at(project_sample)` evaluator with an absolute project-sample index.

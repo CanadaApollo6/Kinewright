@@ -228,7 +228,7 @@ fn an_imported_recording_is_never_scanned_again() {
     decode_audio_peaks(file.path(), &hashed(file.path()), fps, end, 16_000, 64).unwrap();
 
     let found = ready(&named(file.path(), None)).expect("the import counted the packets");
-    assert!(!found.0.is_empty());
+    assert!(!found.ends.is_empty());
     let from = 3 * 48_000 + 1;
     let run = LiveRun::default();
     let live = ReadOptions {
@@ -267,7 +267,7 @@ fn another_session_finds_the_count_on_disk() {
         let Found::Ready(found) = session().find(&name) else {
             panic!("the count is on disk");
         };
-        assert_eq!(found.0, index.0);
+        assert_eq!(found.ends, index.ends);
         let other_stream = Recording { stream: 7, ..name };
         assert!(matches!(session().find(&other_stream), Found::Missing));
     }
@@ -432,7 +432,7 @@ fn a_count_with_a_failed_read_is_not_kept() {
         checks.store(usize::MAX / 2, Ordering::Release);
         if let Some(kept) = ready(&name) {
             assert!(
-                kept.0 == right.0,
+                kept.ends == right.ends,
                 "kept a wrong count after check {failing}"
             );
         } else {
@@ -524,7 +524,7 @@ fn a_drifting_clock_is_followed_without_a_jump() {
         let drifting = GeneratedMedia::ffmpeg("packet-drift", &arguments, "mkv");
         let name = named(drifting.path(), None);
         let index = exact(drifting.path(), &name, &ReadOptions::default()).unwrap();
-        let ends = index.0.iter().map(|(_, end)| *end).collect::<Vec<_>>();
+        let ends = index.ends.iter().map(|(_, end)| *end).collect::<Vec<_>>();
         let packet = ends[0];
         let moves = (ends.windows(2))
             .map(|pair| pair[1] - pair[0] - packet)
@@ -560,10 +560,11 @@ fn the_disk_is_never_used_under_the_lock() {
     };
     hooked(hook, || {
         assert!(matches!(session.find(&name), Found::Missing));
-        session
-            .claim(&name)
-            .unwrap()
-            .finish(PacketIndex(index.0.clone()));
+        session.claim(&name).unwrap().finish(PacketIndex {
+            ends: index.ends.clone(),
+            disputed_from: index.disputed_from,
+            ..PacketIndex::default()
+        });
         let mut renamed = name.clone();
         renamed.names.push("1ock".to_owned());
         assert!(matches!(session.find(&renamed), Found::Ready(_)));
@@ -593,7 +594,7 @@ fn a_stored_count_of_any_size_is_not_read() {
     };
     assert!(store(1_000) < MAX_STORED_BYTES);
     let session = session(Some(data.root()));
-    assert!(matches!(session.find(&name), Found::Ready(index) if index.0.len() == 1_000));
+    assert!(matches!(session.find(&name), Found::Ready(index) if index.ends.len() == 1_000));
     session.state().kept.clear();
     assert!(store(1_700_000) > MAX_STORED_BYTES);
     assert!(matches!(session.find(&name), Found::Missing));
@@ -635,7 +636,7 @@ fn live_playback_waits_for_a_count_that_someone_else_makes() {
         }
     };
     let index = hooked(hook, || LiveRun::default().index(file.path(), &name, None));
-    assert!(!index.0.is_empty());
+    assert!(!index.ends.is_empty());
 }
 
 /// Both halves of a split clip have to be placed the same way.
@@ -683,7 +684,7 @@ fn a_count_that_ends_during_playback_is_used_from_the_next_play() {
         first.extend(playing.next_chunk().unwrap().unwrap());
     }
     let index = count(file.path(), None, None, counting).unwrap();
-    assert!(!index.0.is_empty());
+    assert!(!index.ends.is_empty());
     first.extend(playing.render_remaining().unwrap());
     let exact = play(3..4).render_remaining().unwrap();
     assert!(by_stamps != exact, "the stamps of this file are off");
@@ -719,7 +720,7 @@ fn a_file_replaced_after_it_was_hashed_is_not_counted_as_the_old_one() {
         "the old file has the new count"
     );
     let now = ready(&named(old.path(), None)).expect("the new file was counted");
-    assert!((now.0.last().unwrap().1 - 4 * 48_000).abs() < 1_000);
+    assert!((now.ends.last().unwrap().1 - 4 * 48_000).abs() < 1_000);
 
     // An unchanged file is known by its content too.
     let content = hashed(old.path());
@@ -797,7 +798,7 @@ fn a_count_needs_no_room_for_the_picture() {
     // The next play tries again, and does not need room for two pictures.
     room.most_allowed.store(2 * playing - 1, Ordering::Release);
     play();
-    assert!(!ready(&name).expect("it was counted").0.is_empty());
+    assert!(!ready(&name).expect("it was counted").ends.is_empty());
 }
 
 #[test]
@@ -827,7 +828,7 @@ fn few_files_are_counted_in_the_background_at_once() {
     let options = ReadOptions::default();
     let found = session.find(&names[3]);
     let index = (session.exact(files[3].path(), &names[3], &options, found)).unwrap();
-    assert!(!index.0.is_empty());
+    assert!(!index.ends.is_empty());
 
     gates[0].wait();
     for at in [4, 2] {
@@ -871,6 +872,68 @@ fn a_reader_lets_go_of_the_index_once_it_is_placed() {
     decoder.next_chunk().unwrap().unwrap();
     let after = room.now.load(Ordering::Acquire);
     assert_eq!(held - after, index.bytes());
+}
+
+#[test]
+fn a_live_edit_releases_its_evicted_index_when_the_cursor_retires() {
+    use crate::audio::positioned::{Stream, uncertain};
+
+    let file = recording("live-edit-retirement", 6);
+    let room = Room::default();
+    let source = certify(file.path(), room.reserve());
+    let name = named(file.path(), Some(&source)).for_edits();
+    let run = LiveRun::default();
+    let options = ReadOptions {
+        source: Some(&source),
+        live: Some(&run),
+        ..ReadOptions::default()
+    };
+    let index = exact(file.path(), &name, &options).unwrap();
+    let held = Arc::downgrade(&index);
+    let bytes = index.bytes();
+    drop(index);
+    let at = 3 * 48_000 + 1;
+    let end = at + 2048;
+    let mut stream = Stream::default();
+    let mut pcm = vec![0.; 4096];
+    let baseline = room.now.load(Ordering::Acquire);
+    stream
+        .read(file.path(), &options, at..at + 1024, end, &mut pcm[..2048])
+        .unwrap();
+    INDEXES
+        .state()
+        .kept
+        .retain(|kept| !kept.recording.is(&name));
+    assert!(held.upgrade().is_some());
+    assert!(room.now.load(Ordering::Acquire) >= baseline + bytes);
+    stream
+        .read(file.path(), &options, at + 1024..end, end, &mut pcm[2048..])
+        .unwrap();
+    assert_eq!(room.now.load(Ordering::Acquire), baseline);
+    assert!(
+        held.upgrade().is_none(),
+        "playback kept the evicted packet array"
+    );
+    let counting = INDEXES.claim(&name).unwrap();
+    assert_eq!(
+        stream.read(file.path(), &options, at..end, end, &mut [0.; 4096]),
+        Err(uncertain())
+    );
+    drop(counting);
+    let expected = crate::audio::read_positioned_stereo(
+        file.path(),
+        Some(&source),
+        at..end,
+        &kinewright_core::ExportCancellation::default(),
+    )
+    .unwrap()
+    .samples;
+    assert_eq!(pcm, expected);
+    pcm.fill(0.);
+    stream
+        .read(file.path(), &options, at..end, end, &mut pcm)
+        .unwrap();
+    assert_eq!(pcm, expected);
 }
 
 fn stored(name: &str) -> PathBuf {
@@ -951,10 +1014,10 @@ fn a_count_cancelled_before_the_first_sound_is_not_kept() {
 
     // The next reader counts the file, in memory and on disk.
     let index = (session.exact(file.path(), &name, &options, Found::Missing)).unwrap();
-    assert!(index.0.len() > 100);
+    assert!(index.ends.len() > 100);
     assert_eq!(stored_counts(data.root()), 1);
     session.state().kept.clear();
-    assert!(matches!(session.find(&name), Found::Ready(found) if found.0 == index.0));
+    assert!(matches!(session.find(&name), Found::Ready(found) if found.ends == index.ends));
 }
 
 #[test]
@@ -976,7 +1039,7 @@ fn an_analysis_cancelled_before_the_first_sound_keeps_no_count() {
     let name = named(file.path(), None);
     assert!(ready(&name).is_none());
     analyse(file.path(), &content);
-    assert!(ready(&name).expect("it is counted now").0.len() > 100);
+    assert!(ready(&name).expect("it is counted now").ends.len() > 100);
 }
 
 /// Its timestamps are all there is, so nobody has to read it again for more.
@@ -996,7 +1059,7 @@ fn sound_that_does_not_decode_is_known_to_have_no_count() {
     let name = named(file.path(), None);
     for _ in 0..2 {
         let index = exact(file.path(), &name, &ReadOptions::default()).unwrap();
-        assert!(index.0.is_empty());
+        assert!(index.ends.is_empty());
     }
     assert!(ready(&name).is_some());
     assert_eq!(scans(file.path()), 1);
@@ -1107,11 +1170,112 @@ fn a_known_file_replaced_once_it_is_open_is_not_counted_under_its_stream() {
 fn a_count_with_absurd_timestamps_is_not_stored() {
     let data = TempDirectory::new("packet-index-absurd");
     for ends in [[i64::MIN, i64::MAX], [i64::MAX, i64::MIN], [1, i64::MIN]] {
-        let index = PacketIndex(vec![(10, ends[0]), (20, ends[1])]);
+        let index = PacketIndex {
+            ends: vec![(10, ends[0]), (20, ends[1])],
+            ..PacketIndex::default()
+        };
         save(Some(data.root()), &["ab50".to_owned()], 0, &index);
         assert_eq!(stored_counts(data.root()), 0);
     }
-    let index = PacketIndex(vec![(10, 1_024), (20, 2_048)]);
+    let index = PacketIndex {
+        ends: vec![(10, 1_024), (20, 2_048)],
+        ..PacketIndex::default()
+    };
     save(Some(data.root()), &["ab50".to_owned()], 0, &index);
     assert_eq!(stored_counts(data.root()), 1);
+}
+
+#[test]
+fn a_saved_packet_index_keeps_the_first_disputed_sample() {
+    for disputed_from in [None, Some(-12), Some(0), Some(1_675_680)] {
+        let index = PacketIndex {
+            ends: vec![(77, 1_680_000)],
+            disputed_from,
+            ..PacketIndex::default()
+        };
+        let bytes = index.encode().unwrap();
+        assert_eq!(bytes.starts_with(MAGIC), disputed_from.is_none());
+        let loaded = PacketIndex::decode(&bytes).unwrap();
+        assert_eq!(loaded.ends, index.ends);
+        assert_eq!(loaded.disputed_from, disputed_from);
+        assert!(PacketIndex::decode(&bytes[..bytes.len() - 1]).is_none());
+    }
+}
+
+/// Lower the table limit for just this count. Other readers use the usual cache.
+pub(in crate::audio) fn count_with_limit(path: &Path, limit: usize) -> Arc<PacketIndex> {
+    let recording = named(path, None).for_edits();
+    let mut reader = AudioDecoder::open(path, 48_000, 1, 0, u64::MAX).unwrap();
+    reader
+        .count_with(missing(&recording).unwrap(), None)
+        .unwrap();
+    reader.count.as_mut().unwrap().packet_limit = limit;
+    let index = reader.finish_count(|| Ok(())).unwrap().unwrap();
+    assert_eq!(index.bytes(), 0);
+    index
+}
+
+#[test]
+fn only_a_complete_stamp_record_allows_seeking_without_a_packet_table() {
+    let data = TempDirectory::new("packet-stamps");
+    let index = PacketIndex {
+        stamped_packets: 4_200_000,
+        ..PacketIndex::default()
+    };
+    let name = "ab50".to_owned();
+    save(Some(data.root()), std::slice::from_ref(&name), 0, &index);
+    let root = directory(Some(data.root())).unwrap();
+    let path = file(&root, &name, 0);
+    let loaded = read_index(&path).unwrap();
+    assert!(loaded.exact_stamps());
+    assert!(loaded.all_packets_read(4_200_000));
+    assert!(!loaded.all_packets_read(4_199_999));
+    assert_eq!(loaded.bytes(), 0);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 12);
+
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.pop();
+    assert!(PacketIndex::decode(&bytes).is_none());
+    assert!(PacketIndex::decode(b"KWPKTS03\0").is_none());
+    let old = PacketIndex::decode(b"KWPKTS01\0").unwrap();
+    assert!(old.is_empty());
+    assert!(!old.exact_stamps());
+    assert!(!old.all_packets_read(0));
+}
+
+#[test]
+fn oversized_nut_releases_the_table_before_cancellation_and_keeps_no_proof() {
+    crate::initialize_ffmpeg().unwrap();
+    let file = GeneratedMedia::ffmpeg(
+        "nut-cancel",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.25:s=48000:n=48:d=1",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        "nut",
+    );
+    let room = Room::default();
+    let source = certify(file.path(), room.reserve());
+    let name = named(file.path(), Some(&source)).for_edits();
+    let mut reader =
+        AudioDecoder::open_with_source(file.path(), 48_000, 1, 0, u64::MAX, Some(&source)).unwrap();
+    reader
+        .count_with(missing(&name).unwrap(), Some(&source))
+        .unwrap();
+    reader.count.as_mut().unwrap().packet_limit = 8;
+    reader.next_chunk().unwrap().unwrap();
+    let held = room.now.load(Ordering::Acquire);
+    for _ in 0..8 {
+        reader.next_chunk().unwrap().unwrap();
+    }
+    let released = held - room.now.load(Ordering::Acquire);
+    assert_eq!(released, (GROWTH * size_of::<(u64, i64)>()) as u64);
+    let result = reader.finish_count(|| Err(MediaError::Cancelled));
+    assert_eq!(result.err(), Some(MediaError::Cancelled));
+    drop(reader);
+    assert!(matches!(INDEXES.find(&name), Found::Missing));
 }

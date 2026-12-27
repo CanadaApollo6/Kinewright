@@ -27,7 +27,7 @@ use kinewright_core::{
 use crate::{
     audio::{
         AudioMixProcessor, AudioMixer, ClipAudioShaping, MIX_CHUNK_SAMPLE_FRAMES, MixerSetup,
-        decode_audio_range_with_source, detect_clicks, graph_latency_frames, limit_audio_mix,
+        decode_audio_samples_with_source, detect_clicks, graph_latency_frames, limit_audio_mix,
         process_buffer_static, stage_latency_frames,
     },
     clock::{frame_to_samples, samples_to_frame},
@@ -1409,9 +1409,10 @@ pub(crate) fn mix_audio_stems(
     )
 }
 
-/// What one clip plays, before its own gain and fades.
+/// Audio for one segment. A mixer source applies its own clip shaping.
 enum ClipSound {
     Decoded(Vec<f32>),
+    Recording(Box<crate::audio::AudioMixSource>),
     /// MO3: the live mixer's own code, so a shot sounds the same exported.
     Shot(Box<AudioMixer>),
 }
@@ -1424,15 +1425,24 @@ fn open_segment(
 ) -> Result<ClipSound, MediaError> {
     match segment.source {
         SoundSource::Media(id) => {
+            if let Some(source) = crate::audio::AudioMixSource::recording_export(
+                timeline,
+                segment,
+                checks.inputs,
+                &checks.settings.cancellation,
+            )? {
+                return Ok(ClipSound::Recording(source));
+            }
             let asset = timeline
                 .project
                 .asset(id)
                 .ok_or_else(|| MediaError::Backend(format!("timeline asset {id} disappeared")))?;
             let source = checks.inputs.map(|inputs| inputs.source(id)).transpose()?;
-            decode_audio_range_with_source(
+            let samples = segment.samples(timeline.fps, AUDIO_RATE);
+            decode_audio_samples_with_source(
                 &asset.path,
-                asset.fps,
-                segment.source_range.clone(),
+                samples.source_start..samples.source_end,
+                false,
                 AUDIO_RATE,
                 AUDIO_CHANNELS,
                 &checks.settings.cancellation,
@@ -1482,8 +1492,9 @@ fn add_segment(
     track_mix: &mut [f32],
 ) -> Result<(), MediaError> {
     let channels = usize::from(AUDIO_CHANNELS);
-    let start_frame = frame_to_samples(segment.project.start, AUDIO_RATE, timeline.fps);
-    let end_frame = frame_to_samples(segment.project.end, AUDIO_RATE, timeline.fps);
+    let span = segment.samples(timeline.fps, AUDIO_RATE);
+    let start_frame = span.project_start;
+    let end_frame = span.project_end;
     let interleaved = |frames: u64| {
         usize::try_from(frames)
             .ok()
@@ -1492,12 +1503,16 @@ fn add_segment(
     };
     let start = interleaved(start_frame)?.min(track_mix.len());
     let end = interleaved(end_frame)?.min(track_mix.len());
-    let mut wanted = track_mix[start..end.max(start)].iter_mut().enumerate();
+    let output = &mut track_mix[start..end.max(start)];
+    let mut wanted = output.iter_mut().enumerate();
     let clip_duration = timeline
         .clip_duration(segment.clip)
         .map_err(|error| MediaError::Backend(error.to_string()))?;
-    let shaping = ClipAudioShaping::new(segment.clip, clip_duration, AUDIO_RATE, timeline.fps);
+    let mut shaping = None;
     let mut add = |samples: &[f32]| {
+        let shaping = shaping.get_or_insert_with(|| {
+            ClipAudioShaping::new(segment.clip, clip_duration, AUDIO_RATE, timeline.fps)
+        });
         for (sample, (index, destination)) in samples.iter().zip(wanted.by_ref()) {
             if checks.inputs.is_some() && index % 2_048 == 0 {
                 checks.check()?;
@@ -1509,6 +1524,13 @@ fn add_segment(
     };
     match sound {
         ClipSound::Decoded(samples) => add(&samples),
+        ClipSound::Recording(mut source) => {
+            for chunk in output.chunks_mut(channels * MIX_CHUNK_SAMPLE_FRAMES) {
+                checks.check()?;
+                source.add_samples(chunk)?;
+            }
+            Ok(())
+        }
         ClipSound::Shot(mut shot) => {
             while let Some(chunk) = shot.mix_next(MIX_CHUNK_SAMPLE_FRAMES)? {
                 checks.check()?;
@@ -1544,7 +1566,9 @@ fn mix_pass_with_checks(
     observer: &mut dyn MixObserver,
 ) -> Result<MixStems, MediaError> {
     let latency = graph_latency_frames(&document.audio_mix.lookahead_milliseconds(), AUDIO_RATE);
-    let total_sample_frames = frame_to_samples(range.end, AUDIO_RATE, document.fps)
+    let total_sample_frames = document
+        .timeline()
+        .audio_end(range.end, AUDIO_RATE)
         .saturating_add(u64::try_from(latency).unwrap_or(0));
     let total_samples = usize::try_from(total_sample_frames)
         .map_err(|_| MediaError::Backend("audio mix is too large".to_owned()))?
@@ -1555,10 +1579,14 @@ fn mix_pass_with_checks(
         range.end
     } else {
         TimeCode(
-            samples_to_frame(total_sample_frames - 1, AUDIO_RATE, document.fps)
-                .0
-                .saturating_add(1)
-                .clamp(range.end.0, document.duration.0.max(range.end.0)),
+            kinewright_core::frames_covering_samples(
+                &(0..total_sample_frames),
+                AUDIO_RATE,
+                document.fps,
+            )
+            .end
+            .0
+            .clamp(range.end.0, document.duration.0.max(range.end.0)),
         )
     };
     let timeline = document.timeline();
@@ -1586,11 +1614,10 @@ fn mix_pass_with_checks(
     let keep_from_frames = usize::try_from(frame_to_samples(range.start, AUDIO_RATE, document.fps))
         .unwrap_or(usize::MAX);
     let kept_frames = usize::try_from(
-        frame_to_samples(range.end, AUDIO_RATE, document.fps).saturating_sub(frame_to_samples(
-            range.start,
-            AUDIO_RATE,
-            document.fps,
-        )),
+        document
+            .timeline()
+            .audio_end(range.end, AUDIO_RATE)
+            .saturating_sub(frame_to_samples(range.start, AUDIO_RATE, document.fps)),
     )
     .unwrap_or(usize::MAX);
     let mut track_windows = track_order
@@ -1774,7 +1801,9 @@ fn refuse_short_loudness_range(
     document: &Document,
     range: &std::ops::Range<TimeCode>,
 ) -> Result<(), MediaError> {
-    let sample_frames = frame_to_samples(range.end, AUDIO_RATE, document.fps)
+    let sample_frames = document
+        .timeline()
+        .audio_end(range.end, AUDIO_RATE)
         .saturating_sub(frame_to_samples(range.start, AUDIO_RATE, document.fps));
     if sample_frames < LOUDNESS_GATING_BLOCK_FRAMES {
         return Err(MediaError::MixLoudnessRangeTooShort {
@@ -2100,7 +2129,9 @@ pub(crate) fn measure_mix_spectrum(
     request: &MixSpectrumRequest,
 ) -> Result<MixSpectrumReport, MediaError> {
     let range = clamped_measurement_range(document, request.range.clone(), "mix spectrum")?;
-    let sample_frames = frame_to_samples(range.end, AUDIO_RATE, document.fps)
+    let sample_frames = document
+        .timeline()
+        .audio_end(range.end, AUDIO_RATE)
         .saturating_sub(frame_to_samples(range.start, AUDIO_RATE, document.fps));
     if sample_frames < SPECTRUM_MINIMUM_FRAMES {
         return Err(MediaError::MixSpectrumRangeTooShort {
@@ -2211,7 +2242,9 @@ pub(crate) fn measure_mix_noise_profile(
     request: &MixNoiseProfileRequest,
 ) -> Result<NoiseProfileReport, MediaError> {
     let range = clamped_measurement_range(document, request.range.clone(), "noise profile")?;
-    let requested_frames = frame_to_samples(range.end, AUDIO_RATE, document.fps)
+    let requested_frames = document
+        .timeline()
+        .audio_end(range.end, AUDIO_RATE)
         .saturating_sub(frame_to_samples(range.start, AUDIO_RATE, document.fps));
     if requested_frames < NOISE_PROFILE_MINIMUM_FRAMES {
         return Err(MediaError::MixLoudnessRangeTooShort {
@@ -2309,7 +2342,9 @@ pub(crate) fn measure_mix_window_levels(
     let range = clamped_measurement_range(document, request.range.clone(), "mix window levels")?;
     let window_frames = stage_latency_frames(i64::from(request.window_milliseconds), AUDIO_RATE);
     let hop_frames = stage_latency_frames(i64::from(request.hop_milliseconds), AUDIO_RATE).max(1);
-    let requested_frames = frame_to_samples(range.end, AUDIO_RATE, document.fps)
+    let requested_frames = document
+        .timeline()
+        .audio_end(range.end, AUDIO_RATE)
         .saturating_sub(frame_to_samples(range.start, AUDIO_RATE, document.fps));
     if requested_frames < u64::try_from(window_frames).unwrap_or(u64::MAX) {
         return Err(MediaError::MixLoudnessRangeTooShort {

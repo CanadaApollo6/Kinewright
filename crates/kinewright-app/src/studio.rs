@@ -913,6 +913,8 @@ impl KinewrightApp {
         {
             self.focused_mut().studio.manual_failure = None;
             self.focused_mut().studio.manual_inputs = Some(Arc::clone(&inputs));
+            // An earlier check may have run before admission and cached Unreadable.
+            self.refresh_media_statuses_for_focused_project();
             if self.focused().studio.selection.is_none()
                 && let Some(inputs) = self.focused().certified_view(inputs)
             {
@@ -2453,19 +2455,21 @@ fn clock(at: TimeCode, fps: kinewright_core::Rational) -> (String, String) {
 }
 pub(crate) fn clip_label(document: &Document, clip: &kinewright_core::Clip) -> String {
     match &clip.content {
-        kinewright_core::ClipContent::Media => document
-            .media_pool
-            .iter()
-            .find(|asset| asset.id == clip.asset)
-            .map_or_else(
-                || "Clip".to_owned(),
-                |asset| {
-                    std::path::Path::new(&asset.name).file_stem().map_or_else(
-                        || asset.name.clone(),
-                        |stem| stem.to_string_lossy().into_owned(),
-                    )
-                },
-            ),
+        kinewright_core::ClipContent::Media | kinewright_core::ClipContent::SampleAudio(_) => {
+            document
+                .media_pool
+                .iter()
+                .find(|asset| asset.id == clip.asset)
+                .map_or_else(
+                    || "Clip".to_owned(),
+                    |asset| {
+                        std::path::Path::new(&asset.name).file_stem().map_or_else(
+                            || asset.name.clone(),
+                            |stem| stem.to_string_lossy().into_owned(),
+                        )
+                    },
+                )
+        }
         kinewright_core::ClipContent::Title(_) => "Title".to_owned(),
         kinewright_core::ClipContent::Freeze(_) => "Freeze frame".to_owned(),
         kinewright_core::ClipContent::Solid(_) => "Colour".to_owned(),

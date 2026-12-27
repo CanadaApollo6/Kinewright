@@ -1,15 +1,21 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    ops::Range,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex, Weak},
 };
 
 use eframe::egui;
 use kinewright_core::{
-    Analysis, AssetId, LegacyMediaIdentity, MediaAsset, TimeCode, VisualAssetResult,
-    VisualRequestKind, WaveformData,
+    AUDIO_EDIT_RATE, AgentCancel, Analysis, AssetId, Document, ExportCancellation,
+    LegacyMediaIdentity, MediaAsset, Operation, ReviewFormat, SampleAudio, TimeCode, Track,
+    TrackId, TrackKind, VisualAssetResult, VisualRequestKind, WaveformData, WaveformPeak,
 };
-use kinewright_media::{MAX_THUMBNAIL_BYTES, MAX_THUMBNAIL_FILES};
+use kinewright_media::{
+    MAX_THUMBNAIL_BYTES, MAX_THUMBNAIL_FILES, SessionMedia,
+    owned_io::{CertifiedIdentity, PlaybackInputs},
+    review_scan::ReviewSources,
+};
 
 /// Paths distinguish sources within one authority-bound cache instance.
 type ThumbKey = (PathBuf, TimeCode, u32);
@@ -17,6 +23,7 @@ type ThumbKey = (PathBuf, TimeCode, u32);
 pub(crate) struct VisualCache {
     authority: Option<LegacyMediaIdentity>,
     results: crossbeam_channel::Receiver<VisualAssetResult>,
+    samples: SampleCache,
     waveforms: HashMap<PathBuf, Arc<WaveformData>>,
     requested_waveforms: HashSet<PathBuf>,
     failed_waveforms: HashSet<PathBuf>,
@@ -39,6 +46,7 @@ impl VisualCache {
         Self {
             authority: None,
             results,
+            samples: SampleCache::default(),
             waveforms: HashMap::new(),
             requested_waveforms: HashSet::new(),
             failed_waveforms: HashSet::new(),
@@ -62,7 +70,10 @@ impl VisualCache {
     fn bind(&mut self, media: &dyn Analysis) {
         let authority = media.visual_cache_identity();
         if self.authority != authority {
+            self.samples.cancel();
+            let pending = self.samples.pending.take();
             *self = Self::new(media.visual_asset_results());
+            self.samples.pending = pending;
             self.authority = authority;
         }
     }
@@ -147,7 +158,7 @@ impl VisualCache {
 
     fn poll(&mut self, ctx: &egui::Context) -> Vec<(AssetId, String)> {
         let mut failures = Vec::new();
-        let mut changed = false;
+        let mut changed = self.samples.poll();
         while let Ok(result) = self.results.try_recv() {
             changed = true;
             let (path, request_generation) = match &result {
@@ -231,9 +242,10 @@ impl VisualCache {
     }
 
     pub(crate) fn has_pending(&self) -> bool {
-        self.requested_waveforms
-            .iter()
-            .any(|path| !self.waveforms.contains_key(path) && !self.failed_waveforms.contains(path))
+        self.samples.pending.is_some()
+            || self.requested_waveforms.iter().any(|path| {
+                !self.waveforms.contains_key(path) && !self.failed_waveforms.contains(path)
+            })
             || self.requested_thumbnails.iter().any(|key| {
                 !self.thumbnails.contains_key(key) && !self.failed_thumbnails.contains(key)
             })
@@ -245,6 +257,7 @@ impl VisualCache {
     /// media cache remains content-addressed.
     pub(crate) fn invalidate_path(&mut self, path: &std::path::Path) {
         self.advance_generation(path);
+        self.samples.invalidate_path(path);
         self.waveforms.remove(path);
         self.requested_waveforms.remove(path);
         self.failed_waveforms.remove(path);
@@ -300,6 +313,457 @@ impl VisualCache {
                 self.failed_thumbnails.remove(&oldest);
             }
         }
+    }
+}
+
+mod sample_budget;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct SampleKey {
+    asset: AssetId,
+    frames: u64,
+    start: u64,
+    end: u64,
+}
+
+impl SampleKey {
+    fn new(asset: AssetId, frames: u64, source: Range<u64>) -> Self {
+        Self {
+            asset,
+            frames,
+            start: source.start,
+            end: source.end,
+        }
+    }
+}
+
+#[derive(Default)]
+struct SampleCache {
+    entries: BTreeMap<SampleKey, SampleEntry>,
+    inputs: Weak<PlaybackInputs>,
+    pending: Option<SampleJob>,
+}
+
+struct SampleEntry {
+    asset: MediaAsset,
+    last_pass: u64,
+    state: SampleState,
+}
+
+enum SampleState {
+    Ready(Arc<SamplePeaks>),
+    Recheck(Arc<SamplePeaks>),
+    Unavailable,
+}
+
+struct SampleJob {
+    key: SampleKey,
+    cancel: AgentCancel,
+    reply: crossbeam_channel::Receiver<Option<SampleReply>>,
+}
+
+enum SampleReply {
+    Ready(Arc<SamplePeaks>),
+    Changed,
+}
+
+impl Drop for SampleJob {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl SampleCache {
+    fn cancel(&self) {
+        if let Some(job) = &self.pending {
+            job.cancel.cancel();
+        }
+    }
+
+    fn invalidate_path(&mut self, path: &std::path::Path) {
+        self.entries.retain(|_, entry| entry.asset.path != path);
+        if let Some(job) = &self.pending
+            && !self.entries.contains_key(&job.key)
+        {
+            job.cancel.cancel();
+        }
+    }
+
+    fn poll(&mut self) -> bool {
+        let Some(job) = &self.pending else {
+            return false;
+        };
+        let reply = match job.reply.try_recv() {
+            Ok(reply) => reply,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => None,
+            Err(crossbeam_channel::TryRecvError::Empty) => return false,
+        };
+        if !job.cancel.is_cancelled()
+            && let Some(entry) = self.entries.get_mut(&job.key)
+        {
+            match reply {
+                Some(SampleReply::Ready(peaks)) => entry.state = SampleState::Ready(peaks),
+                Some(SampleReply::Changed) => {
+                    self.entries.remove(&job.key);
+                }
+                None => entry.state = SampleState::Unavailable,
+            }
+        }
+        self.pending = None;
+        true
+    }
+
+    fn bind_studio(&mut self, inputs: Option<Arc<PlaybackInputs>>) -> Option<Arc<PlaybackInputs>> {
+        let Some(inputs) = inputs.filter(|inputs| inputs.check_local_grant().is_ok()) else {
+            self.cancel();
+            self.entries.clear();
+            self.inputs = Weak::new();
+            return None;
+        };
+        let current = Arc::downgrade(&inputs);
+        if !self.inputs.ptr_eq(&current) {
+            self.cancel();
+            self.inputs = current;
+            self.entries.retain(|_, entry| {
+                let (SampleState::Ready(peaks) | SampleState::Recheck(peaks)) = &entry.state else {
+                    return false;
+                };
+                if inputs.document().asset(entry.asset.id) != Some(&entry.asset) {
+                    return false;
+                }
+                entry.state = SampleState::Recheck(Arc::clone(peaks));
+                true
+            });
+        }
+        Some(inputs)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StudioSource {
+    identity: CertifiedIdentity,
+    streams: Option<(Option<usize>, Option<usize>)>,
+}
+
+#[derive(Clone)]
+pub(crate) struct SamplePeaks {
+    source: Range<u64>,
+    width: u64,
+    peaks: Box<[WaveformPeak]>,
+    studio: Option<StudioSource>,
+}
+
+pub(crate) struct SampleView {
+    pub(crate) main: Arc<SamplePeaks>,
+    edges: [Option<Arc<SamplePeaks>>; 2],
+}
+
+impl SampleView {
+    pub(crate) fn peak(&self, audio: &SampleAudio, column: Range<u64>) -> Option<WaveformPeak> {
+        std::iter::once(&self.main)
+            .chain(self.edges.iter().flatten())
+            .filter_map(|peaks| peaks.peak(audio, column.clone()))
+            .reduce(SamplePeaks::merge)
+    }
+}
+
+impl SamplePeaks {
+    // Only complete buckets are safe at a cut. The array's last bucket ends
+    // at the exact end of the decoded excerpt, even after a merge.
+    fn coverage(&self, audio: &SampleAudio) -> Range<u64> {
+        let origin = self.source.start;
+        let skip = audio.source.start.saturating_sub(origin);
+        let start = origin + skip.div_ceil(self.width) * self.width;
+        let end = if audio.source.end >= self.source.end {
+            self.source.end
+        } else {
+            origin + audio.source.end.saturating_sub(origin) / self.width * self.width
+        };
+        start..end
+    }
+
+    pub(crate) fn peak(&self, audio: &SampleAudio, column: Range<u64>) -> Option<WaveformPeak> {
+        let covered = self.coverage(audio);
+        let start = column.start.max(covered.start);
+        let end = column.end.min(covered.end);
+        if start >= end {
+            return None;
+        }
+        let first = (start - self.source.start) / self.width;
+        let end = (end - self.source.start).div_ceil(self.width);
+        self.peaks
+            .get(usize::try_from(first).ok()?..usize::try_from(end).ok()?)?
+            .iter()
+            .copied()
+            .reduce(Self::merge)
+    }
+
+    fn merge(a: WaveformPeak, b: WaveformPeak) -> WaveformPeak {
+        WaveformPeak {
+            minimum: a.minimum.min(b.minimum),
+            maximum: a.maximum.max(b.maximum),
+        }
+    }
+}
+
+struct SampleRequest {
+    media: Arc<SessionMedia>,
+    project: Arc<Document>,
+    inputs: Option<Arc<PlaybackInputs>>,
+    asset: MediaAsset,
+    key: SampleKey,
+    work: SampleWork,
+}
+
+enum SampleWork {
+    Verify(Arc<SamplePeaks>),
+    Decode { width: u64 },
+}
+
+impl SampleRequest {
+    fn read(self, render: &Mutex<()>) -> Option<SampleReply> {
+        let cancel = ExportCancellation::for_agent_request();
+        self.media.verify_sample_source(&self.asset, &cancel).ok()?;
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let studio = if let Some(inputs) = &self.inputs {
+            if inputs.document().media_pool != self.project.media_pool
+                || inputs.document().lut_assets != self.project.lut_assets
+            {
+                return None;
+            }
+            let source = ReviewSources::source(inputs.as_ref(), self.asset.id).ok()?;
+            source.check_quarantine().ok()?;
+            Some(StudioSource {
+                identity: source.identity(),
+                streams: source.selected_streams(),
+            })
+        } else {
+            None
+        };
+        match self.work {
+            SampleWork::Verify(previous) => Some(if previous.studio == studio {
+                SampleReply::Ready(previous)
+            } else {
+                SampleReply::Changed
+            }),
+            SampleWork::Decode { width } => {
+                let peaks = self.decode(render, &cancel, width)?;
+                self.media.verify_sample_source(&self.asset, &cancel).ok()?;
+                Some(SampleReply::Ready(Arc::new(SamplePeaks {
+                    source: self.key.start..self.key.end,
+                    width,
+                    peaks,
+                    studio,
+                })))
+            }
+        }
+    }
+
+    fn decode(
+        &self,
+        render: &Mutex<()>,
+        cancel: &ExportCancellation,
+        width: u64,
+    ) -> Option<Box<[WaveformPeak]>> {
+        let frames = self.key.end - self.key.start;
+        // Studio binds both pools. Only the dry recording goes into the review mix.
+        let track = TrackId(1);
+        let mut isolated = Document {
+            media_pool: self.project.media_pool.clone(),
+            lut_assets: self.project.lut_assets.clone(),
+            tracks: vec![Track {
+                id: track,
+                name: None,
+                kind: TrackKind::Audio,
+                clips: Vec::new(),
+                sync_lock: true,
+            }],
+            ..Document::default()
+        };
+        Operation::AddSampleAudio {
+            track,
+            asset: self.asset.id,
+            at: 0,
+            source: self.key.start..self.key.end,
+            decoded_frames: self.key.frames,
+        }
+        .apply(&mut isolated)
+        .ok()?;
+        let isolated = Arc::new(isolated);
+        let mut peaks = vec![
+            WaveformPeak {
+                minimum: 0,
+                maximum: 0
+            };
+            usize::try_from(frames.div_ceil(width)).ok()?
+        ];
+        let mut offset = 0;
+        let mut start = TimeCode::ZERO;
+        while start < isolated.duration {
+            let end = TimeCode(start.0.saturating_add(180)).min(isolated.duration);
+            let output = {
+                let _guard = render.lock().ok()?;
+                if cancel.is_cancelled() {
+                    return None;
+                }
+                self.media
+                    .review_range(
+                        Arc::clone(&isolated),
+                        start..end,
+                        ReviewFormat::FramesAndAudio,
+                    )
+                    .ok()?
+            };
+            let wav = output.bytes;
+            if output.sample_frames == 0
+                || wav.len() as u64 != 44 + 4 * output.sample_frames
+                || &wav[8..16] != b"WAVEfmt "
+                || wav[20..24] != [1, 0, 2, 0]
+                || wav[24..28] != AUDIO_EDIT_RATE.to_le_bytes()
+                || wav[34..36] != [16, 0]
+                || &wav[36..40] != b"data"
+            {
+                return None;
+            }
+            for &[a, b, c, d] in wav[44..].as_chunks::<4>().0 {
+                let left = i16::from_le_bytes([a, b]);
+                let right = i16::from_le_bytes([c, d]);
+                let peak = peaks.get_mut(usize::try_from(offset / width).ok()?)?;
+                peak.minimum = peak.minimum.min(left).min(right);
+                peak.maximum = peak.maximum.max(left).max(right);
+                offset += 1;
+            }
+            start = end;
+        }
+        (offset == frames).then(|| peaks.into_boxed_slice())
+    }
+}
+
+impl crate::app::KinewrightApp {
+    pub(crate) fn sample_peaks(
+        &mut self,
+        ctx: &egui::Context,
+        analysis: &dyn Analysis,
+        asset: &MediaAsset,
+        audio: &SampleAudio,
+    ) -> Option<SampleView> {
+        self.visual_cache.bind(analysis);
+        if audio.source.is_empty()
+            || audio.source.end > audio.decoded_frames
+            || !asset.source_fingerprint.is_verified()
+            || self.visual_cache.blocked_paths.contains(&asset.path)
+        {
+            return None;
+        }
+        let inputs = if self.visual_cache.authority.is_none() {
+            let inputs = self.focused().studio.manual_inputs.clone();
+            let inputs = self.visual_cache.samples.bind_studio(inputs)?;
+            if inputs.document().asset(asset.id) != Some(asset) {
+                return None;
+            }
+            Some(inputs)
+        } else {
+            None
+        };
+        let overview = self.visual_cache.samples.overview(asset, audio);
+        let main = self.sample_range(ctx, asset, |_| Some(overview), inputs.as_ref())?;
+        let edges = [true, false].map(|opening| {
+            self.sample_range(
+                ctx,
+                asset,
+                |cache| {
+                    let SampleState::Ready(current) = &cache.entries.get(&overview)?.state else {
+                        return None;
+                    };
+                    let covered = current.coverage(audio);
+                    let source = if opening {
+                        audio.source.start..covered.start
+                    } else {
+                        covered.end..audio.source.end
+                    };
+                    (!source.is_empty())
+                        .then(|| SampleKey::new(asset.id, audio.decoded_frames, source))
+                },
+                inputs.as_ref(),
+            )
+        });
+        Some(SampleView { main, edges })
+    }
+
+    fn sample_range(
+        &mut self,
+        ctx: &egui::Context,
+        asset: &MediaAsset,
+        lookup: impl Fn(&SampleCache) -> Option<SampleKey>,
+        inputs: Option<&Arc<PlaybackInputs>>,
+    ) -> Option<Arc<SamplePeaks>> {
+        let pass = ctx.cumulative_pass_nr();
+        let cache = &mut self.visual_cache.samples;
+        let (key, work) = loop {
+            let key = lookup(cache)?;
+            let previous =
+                if let Some(entry) = cache.entries.get_mut(&key).filter(|e| e.asset == *asset) {
+                    entry.last_pass = pass;
+                    match &entry.state {
+                        SampleState::Ready(peaks) => return Some(Arc::clone(peaks)),
+                        SampleState::Unavailable => return None,
+                        SampleState::Recheck(peaks) => Some(Arc::clone(peaks)),
+                    }
+                } else {
+                    None
+                };
+            if cache.pending.is_some() {
+                return None;
+            }
+            let work = if let Some(previous) = previous {
+                SampleWork::Verify(previous)
+            } else {
+                cache.entries.remove(&key);
+                let width = cache.reserve(asset, key.end - key.start, pass)?;
+                // Reserving an edge can merge the overview buckets. Recompute
+                // the cut before any verification or decoding starts.
+                if lookup(cache) != Some(key) {
+                    continue;
+                }
+                cache.entries.insert(
+                    key,
+                    SampleEntry {
+                        asset: asset.clone(),
+                        last_pass: pass,
+                        state: SampleState::Unavailable,
+                    },
+                );
+                SampleWork::Decode { width }
+            };
+            break (key, work);
+        };
+        let request = SampleRequest {
+            media: self.focused().media().session?,
+            project: Arc::clone(&self.focused().document),
+            inputs: inputs.cloned(),
+            asset: asset.clone(),
+            key,
+            work,
+        };
+        let render = Arc::clone(&self.comparison_cache.render);
+        let (tx, reply) = crossbeam_channel::bounded(1);
+        let cancel = AgentCancel::default();
+        let signal = cancel.clone();
+        let ctx = ctx.clone();
+        let worker = self.spawn_media_worker("kinewright-timeline-peaks", move || {
+            let peaks = signal.scope(|| request.read(&render));
+            if tx.send(peaks).is_ok() {
+                ctx.request_repaint();
+            }
+        });
+        if worker.is_ok() {
+            self.visual_cache.samples.pending = Some(SampleJob { key, cancel, reply });
+        } else if let Some(entry) = self.visual_cache.samples.entries.get_mut(&key) {
+            entry.state = SampleState::Unavailable;
+        }
+        None
     }
 }
 

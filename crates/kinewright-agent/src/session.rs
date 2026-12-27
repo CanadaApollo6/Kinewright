@@ -1344,7 +1344,13 @@ mod tests {
                     .and_then(|name| name.to_str())
                     .unwrap_or_default()
                     .to_owned();
-                if ALLOWED.contains(&name.as_str()) {
+                if path.ends_with("server/sound_cues.rs") {
+                    // A single source measurement replies over its private channel.
+                    // While it runs, the planner can cancel it on a revision change.
+                    assert_eq!(waits, 1, "unexpected wait in the cue planner");
+                    assert!(text.contains("rx.recv_timeout("));
+                    allowlisted += 1;
+                } else if ALLOWED.contains(&name.as_str()) {
                     allowlisted += 1;
                 } else {
                     loops.push(name);

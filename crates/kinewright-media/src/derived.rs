@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeMap,
     ops::Range,
+    os::fd::AsRawFd,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -11,21 +12,31 @@ use kinewright_core::{
     ExportCancellation, FrameRounding, FrameTexture, MediaAsset, MediaError, MediaKind, Rational,
     SceneChange, SceneStatus, SilenceSpan, SilenceStatus, TimeCode, TimelineBeat,
     TimelineSceneChange, TimelineSilenceSpan, map_frames_with_rounding,
-    map_source_range_to_project,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    audio::AudioDecoder,
+    audio::{
+        AudioDecoder,
+        analysis_clock::{AnalysisClock, RecordingClock},
+    },
     cache::FrameCache,
     decode::VideoDecoder,
     derived_cache::{
         CacheDirectory, CacheStats, ContentHashes, HashedFile, JobStates, JsonCache, cache_root,
-        spawn_worker,
+        spawn_worker, stamped_name,
     },
 };
 
+pub(crate) mod projection;
+use projection::{AudioProjection, ProjectedSpan};
+
 const CACHE_VERSION: u32 = 1;
+// Older audio entries have no recording timestamps. Leave the scene cache alone.
+const AUDIO_CACHE_VERSION: u32 = 2;
+
+// Publish timing and status under one authority and cancellation token.
+type Timed<S> = (S, Option<Arc<RecordingClock>>);
 
 pub(crate) fn cache_directory(data_dir: &Path) -> Result<CacheDirectory, MediaError> {
     cache_root(data_dir, "derived-analysis", CACHE_VERSION)
@@ -95,9 +106,9 @@ pub struct DerivedAnalysisConfig {
 
 pub(crate) struct DerivedAnalysisService {
     jobs: crate::worker::OwnedWorker<crate::locator::LocatorJob<Job>>,
-    silence_states: JobStates<SilenceStatus>,
+    silence_states: JobStates<Timed<SilenceStatus>>,
     scene_states: JobStates<SceneStatus>,
-    beat_states: JobStates<BeatStatus>,
+    beat_states: JobStates<Timed<BeatStatus>>,
     config: DerivedAnalysisConfig,
     root: CacheDirectory,
 }
@@ -113,9 +124,9 @@ impl Drop for DerivedAnalysisService {
 impl DerivedAnalysisService {
     pub(crate) fn new(data_dir: &Path, config: DerivedAnalysisConfig) -> Result<Self, MediaError> {
         let (jobs, jobs_rx) = unbounded();
-        let silence_states = JobStates::new(SilenceStatus::Cancelled);
+        let silence_states = JobStates::new((SilenceStatus::Cancelled, None));
         let scene_states = JobStates::new(SceneStatus::Cancelled);
-        let beat_states = JobStates::new(BeatStatus::Cancelled);
+        let beat_states = JobStates::new((BeatStatus::Cancelled, None));
         let root = cache_directory(data_dir)?;
         let mut worker = DerivedAnalysisWorker::new(
             root.clone(),
@@ -157,13 +168,13 @@ impl DerivedAnalysisService {
         let _authority = crate::locator::LocatorAuthority::enter(&grant);
         if !matches!(asset.kind, MediaKind::Audio | MediaKind::AudioVideo) {
             self.silence_states
-                .register(&asset.path, SilenceStatus::NoAudio);
+                .register(&asset.path, (SilenceStatus::NoAudio, None));
             return;
         }
         let Some(cancellation) =
             self.silence_states
-                .start(&asset.path, SilenceStatus::Queued, |status| {
-                    matches!(status, SilenceStatus::Ready(_) | SilenceStatus::NoAudio)
+                .start(&asset.path, (SilenceStatus::Queued, None), |status| {
+                    matches!(status.0, SilenceStatus::Ready(_) | SilenceStatus::NoAudio)
                 })
         else {
             return;
@@ -180,7 +191,10 @@ impl DerivedAnalysisService {
             self.silence_states.finish(
                 &path,
                 &cancellation,
-                SilenceStatus::Failed("derived analysis worker stopped".to_owned()),
+                (
+                    SilenceStatus::Failed("derived analysis worker stopped".to_owned()),
+                    None,
+                ),
             );
         }
     }
@@ -223,7 +237,8 @@ impl DerivedAnalysisService {
 
     pub(crate) fn silence_status(&self, path: &Path) -> SilenceStatus {
         self.silence_states
-            .get_or(path, SilenceStatus::NotRequested)
+            .get_or(path, (SilenceStatus::NotRequested, None))
+            .0
     }
 
     pub(crate) fn scene_status(&self, path: &Path) -> SceneStatus {
@@ -237,13 +252,14 @@ impl DerivedAnalysisService {
     ) {
         let _authority = crate::locator::LocatorAuthority::enter(&grant);
         if !matches!(asset.kind, MediaKind::Audio | MediaKind::AudioVideo) {
-            self.beat_states.register(&asset.path, BeatStatus::NoAudio);
+            self.beat_states
+                .register(&asset.path, (BeatStatus::NoAudio, None));
             return;
         }
         let Some(cancellation) =
             self.beat_states
-                .start(&asset.path, BeatStatus::Queued, |status| {
-                    matches!(status, BeatStatus::Ready(_) | BeatStatus::NoAudio)
+                .start(&asset.path, (BeatStatus::Queued, None), |status| {
+                    matches!(status.0, BeatStatus::Ready(_) | BeatStatus::NoAudio)
                 })
         else {
             return;
@@ -260,13 +276,18 @@ impl DerivedAnalysisService {
             self.beat_states.finish(
                 &path,
                 &cancellation,
-                BeatStatus::Failed("derived analysis worker stopped".to_owned()),
+                (
+                    BeatStatus::Failed("derived analysis worker stopped".to_owned()),
+                    None,
+                ),
             );
         }
     }
 
     pub(crate) fn beat_status(&self, path: &Path) -> BeatStatus {
-        self.beat_states.get_or(path, BeatStatus::NotRequested)
+        self.beat_states
+            .get_or(path, (BeatStatus::NotRequested, None))
+            .0
     }
 
     pub(crate) fn cache_stats(&self) -> Result<CacheStats, MediaError> {
@@ -306,8 +327,11 @@ impl DerivedAnalysisService {
         minimum_source_frames: TimeCode,
     ) -> Result<Vec<TimelineSilenceSpan>, MediaError> {
         map_timeline_silences(document, range, minimum_source_frames, |asset| {
-            match self.silence_status(&asset.path) {
-                SilenceStatus::Ready(silences) => Some(silences),
+            match self
+                .silence_states
+                .get_or(&asset.path, (SilenceStatus::NotRequested, None))
+            {
+                (SilenceStatus::Ready(silences), clock) => Some((silences, clock)),
                 _ => None,
             }
         })
@@ -337,8 +361,11 @@ impl DerivedAnalysisService {
             document,
             range,
             minimum_strength_basis_points,
-            |asset| match self.beat_status(&asset.path) {
-                BeatStatus::Ready(beats) => Some(beats),
+            |asset| match self
+                .beat_states
+                .get_or(&asset.path, (BeatStatus::NotRequested, None))
+            {
+                (BeatStatus::Ready(beats), clock) => Some((beats, clock)),
                 _ => None,
             },
         )
@@ -353,18 +380,18 @@ enum Job {
 
 struct DerivedAnalysisWorker {
     root: CacheDirectory,
-    silence_states: JobStates<SilenceStatus>,
+    silence_states: JobStates<Timed<SilenceStatus>>,
     scene_states: JobStates<SceneStatus>,
-    beat_states: JobStates<BeatStatus>,
+    beat_states: JobStates<Timed<BeatStatus>>,
     hashes: ContentHashes,
 }
 
 impl DerivedAnalysisWorker {
     fn new(
         root: CacheDirectory,
-        silence_states: JobStates<SilenceStatus>,
+        silence_states: JobStates<Timed<SilenceStatus>>,
         scene_states: JobStates<SceneStatus>,
-        beat_states: JobStates<BeatStatus>,
+        beat_states: JobStates<Timed<BeatStatus>>,
     ) -> Self {
         Self {
             root,
@@ -381,7 +408,7 @@ impl DerivedAnalysisWorker {
                 Job::Silences(asset, _, token) => worker.silence_states.refuse_admission(
                     &asset.path,
                     &token,
-                    SilenceStatus::Failed(error.to_string()),
+                    (SilenceStatus::Failed(error.to_string()), None),
                 ),
                 Job::Scenes(asset, _, token) => worker.scene_states.refuse_admission(
                     &asset.path,
@@ -391,7 +418,7 @@ impl DerivedAnalysisWorker {
                 Job::Beats(asset, _, token) => worker.beat_states.refuse_admission(
                     &asset.path,
                     &token,
-                    BeatStatus::Failed(error.to_string()),
+                    (BeatStatus::Failed(error.to_string()), None),
                 ),
             }
             true
@@ -403,7 +430,7 @@ impl DerivedAnalysisWorker {
             Job::Silences(asset, config, cancellation) => {
                 let status = self
                     .analyze_silences(&asset, config, &cancellation)
-                    .unwrap_or_else(|error| SilenceStatus::Failed(error.to_string()));
+                    .unwrap_or_else(|error| (SilenceStatus::Failed(error.to_string()), None));
                 self.silence_states
                     .finish(&asset.path, &cancellation, status);
             }
@@ -416,7 +443,7 @@ impl DerivedAnalysisWorker {
             Job::Beats(asset, config, cancellation) => {
                 let status = self
                     .analyze_beats(&asset, config, &cancellation)
-                    .unwrap_or_else(|error| BeatStatus::Failed(error.to_string()));
+                    .unwrap_or_else(|error| (BeatStatus::Failed(error.to_string()), None));
                 self.beat_states.finish(&asset.path, &cancellation, status);
             }
         }
@@ -428,23 +455,23 @@ impl DerivedAnalysisWorker {
         asset: &MediaAsset,
         config: SilenceDetectionConfig,
         cancellation: &ExportCancellation,
-    ) -> Result<SilenceStatus, MediaError> {
+    ) -> Result<Timed<SilenceStatus>, MediaError> {
         if cancellation.is_cancelled() {
             return Err(MediaError::Cancelled);
         }
         self.silence_states
-            .progress(&asset.path, cancellation, SilenceStatus::Hashing);
+            .progress(&asset.path, cancellation, (SilenceStatus::Hashing, None));
         let hash = self.content_hash(&asset.path)?;
         check_cancelled(cancellation)?;
         let store = SilenceStore::new(self.root.child("silences")?, config);
-        if let Some(mut cached) = store.load(&hash.sha256, asset.fps, asset.duration)? {
+        if let Some((mut cached, clock)) = store.load(&hash.sha256, asset.fps, asset.duration)? {
             check_cancelled(cancellation)?;
             cached.asset = asset.id;
-            return Ok(SilenceStatus::Ready(Arc::new(cached)));
+            return Ok((SilenceStatus::Ready(Arc::new(cached)), clock.map(Arc::new)));
         }
         self.silence_states
-            .progress(&asset.path, cancellation, SilenceStatus::Analyzing);
-        let windows = decode_energy_windows(
+            .progress(&asset.path, cancellation, (SilenceStatus::Analyzing, None));
+        let (windows, clock) = decode_energy_windows(
             &asset.path,
             &hash,
             asset.fps,
@@ -473,9 +500,9 @@ impl DerivedAnalysisWorker {
             spans,
         };
         check_cancelled(cancellation)?;
-        store.save(&result)?;
+        store.save(&result, clock.as_ref())?;
         check_cancelled(cancellation)?;
-        Ok(SilenceStatus::Ready(Arc::new(result)))
+        Ok((SilenceStatus::Ready(Arc::new(result)), clock.map(Arc::new)))
     }
 
     fn analyze_scenes(
@@ -520,28 +547,31 @@ impl DerivedAnalysisWorker {
         asset: &MediaAsset,
         config: BeatDetectionConfig,
         cancellation: &ExportCancellation,
-    ) -> Result<BeatStatus, MediaError> {
+    ) -> Result<Timed<BeatStatus>, MediaError> {
         if cancellation.is_cancelled() {
             return Err(MediaError::Cancelled);
         }
         self.beat_states
-            .progress(&asset.path, cancellation, BeatStatus::Hashing);
+            .progress(&asset.path, cancellation, (BeatStatus::Hashing, None));
         let hash = self.content_hash(&asset.path)?;
         check_cancelled(cancellation)?;
         let store = BeatStore::new(self.root.child("beats")?, config);
-        if let Some(mut cached) = store.load(&hash.sha256, asset.fps, asset.duration)? {
+        if let Some((mut cached, clock)) = store.load(&hash.sha256, asset.fps, asset.duration)? {
             check_cancelled(cancellation)?;
             cached.asset = asset.id;
-            return Ok(BeatStatus::Ready(Arc::new(cached)));
+            return Ok((BeatStatus::Ready(Arc::new(cached)), clock.map(Arc::new)));
         }
         self.beat_states.progress(
             &asset.path,
             cancellation,
-            BeatStatus::Analyzing {
-                progress_percent: Some(0),
-            },
+            (
+                BeatStatus::Analyzing {
+                    progress_percent: Some(0),
+                },
+                None,
+            ),
         );
-        let windows = decode_energy_windows(
+        let (windows, clock) = decode_energy_windows(
             &asset.path,
             &hash,
             asset.fps,
@@ -553,9 +583,12 @@ impl DerivedAnalysisWorker {
         self.beat_states.progress(
             &asset.path,
             cancellation,
-            BeatStatus::Analyzing {
-                progress_percent: Some(75),
-            },
+            (
+                BeatStatus::Analyzing {
+                    progress_percent: Some(75),
+                },
+                None,
+            ),
         );
         let (beats, estimated_bpm_milli) = detect_beats(
             &windows,
@@ -574,9 +607,9 @@ impl DerivedAnalysisWorker {
             beats,
         };
         check_cancelled(cancellation)?;
-        store.save(&result)?;
+        store.save(&result, clock.as_ref())?;
         check_cancelled(cancellation)?;
-        Ok(BeatStatus::Ready(Arc::new(result)))
+        Ok((BeatStatus::Ready(Arc::new(result)), clock.map(Arc::new)))
     }
 
     fn content_hash(&mut self, path: &Path) -> Result<HashedFile, MediaError> {
@@ -652,7 +685,7 @@ fn decode_energy_windows(
     duration: TimeCode,
     milliseconds: u32,
     cancellation: &ExportCancellation,
-) -> Result<EnergyWindows, MediaError> {
+) -> Result<(EnergyWindows, Option<RecordingClock>), MediaError> {
     check_cancelled(cancellation)?;
     if milliseconds == 0 {
         return Err(MediaError::Backend(
@@ -661,20 +694,43 @@ fn decode_energy_windows(
     }
     let end = crate::clock::frame_to_samples(duration, ANALYSIS_SAMPLE_RATE, fps);
     let expected = usize::try_from(end).map_err(crate::decode::backend)?;
-    let mut decoder =
-        AudioDecoder::open_counting(path, content, ANALYSIS_SAMPLE_RATE, end, Some(cancellation))?;
+    // Open the decoder on the exact file whose generation we checked. A
+    // path can be replaced temporarily while its packets are being read.
+    crate::locator::before_file_open()?;
+    let (file, _) = crate::sha256::open_regular_file(path)?;
+    let pinned = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+    let generation = stamped_name(&pinned);
+    let changed = || MediaError::Backend("Recording changed during sound analysis".into());
+    if generation
+        .as_ref()
+        .is_some_and(|stamp| !content.was_named(stamp))
+    {
+        return Err(changed());
+    }
+    let mut decoder = AudioDecoder::open_counting(
+        &pinned,
+        content,
+        ANALYSIS_SAMPLE_RATE,
+        end,
+        Some(cancellation),
+    )?;
     let mut windows = EnergyWindows::new(ANALYSIS_SAMPLE_RATE, milliseconds);
     windows
         .rms
         .try_reserve_exact(expected.div_ceil(windows.width))
         .map_err(crate::decode::backend)?;
-    while let Some(chunk) = decoder.next_chunk()? {
+    let mut clock = AnalysisClock::new(&decoder, None);
+    while let Some(chunk) = clock.next_chunk(&mut decoder, None)? {
         check_cancelled(cancellation)?;
         windows.extend(&chunk[..chunk.len().min(expected - windows.samples)]);
     }
     decoder.finish_packets(|| check_cancelled(cancellation))?;
     check_cancelled(cancellation)?;
-    Ok(windows.finish(expected))
+    if generation != stamped_name(&pinned) || generation != stamped_name(path) {
+        return Err(changed());
+    }
+    let clock = generation.and_then(|_| clock.finish(windows.samples as u64));
+    Ok((windows.finish(expected), clock))
 }
 
 fn detect_silences(
@@ -992,7 +1048,7 @@ pub(crate) fn map_timeline_silences<F>(
     mut silences_for: F,
 ) -> Result<Vec<TimelineSilenceSpan>, MediaError>
 where
-    F: FnMut(&MediaAsset) -> Option<Arc<AssetSilences>>,
+    F: FnMut(&MediaAsset) -> Option<Timed<Arc<AssetSilences>>>,
 {
     let requested = validated_range(document, range, "timeline silence")?;
     let minimum = minimum_source_frames.0.max(1);
@@ -1000,87 +1056,44 @@ where
     let mut mapped = Vec::new();
     for track in &document.tracks {
         for clip in &track.clips {
-            if !clip.content.is_media() {
-                continue;
-            }
-            if !clip.plays_in_real_time() || clip.picture_only {
-                continue;
-            }
-            let Some(asset) = document.asset(clip.asset) else {
+            let Some(projection) = AudioProjection::new(document, clip)? else {
                 continue;
             };
-            // MO1 R8: stills carry no transcript, silence, or scenes — skipped
-            // like M23's speeded clips, not mapped.
-            if asset.kind == MediaKind::Image {
-                continue;
-            }
+            let asset = projection.asset;
             let cached_silences = analyses
                 .entry(asset.id)
                 .or_insert_with(|| silences_for(asset));
-            let Some(silences) = cached_silences else {
+            let Some((silences, clock)) = cached_silences else {
                 continue;
             };
-            let clip_duration =
-                map_source_range_to_project(clip.source_range.clone(), asset.fps, document.fps)
-                    .map_err(|error| MediaError::Backend(error.to_string()))?;
-            let clip_end = clip
-                .timeline_start
-                .checked_add(clip_duration)
-                .ok_or_else(|| MediaError::Backend("timeline position overflowed".to_owned()))?;
-            for span in &silences.spans {
-                let source_start = span.source_start.max(clip.source_range.start);
-                let source_end = span.source_end.min(clip.source_range.end);
-                if source_end.0.saturating_sub(source_start.0) < minimum {
-                    continue;
-                }
-                let start_offset = source_start
-                    .checked_sub(clip.source_range.start)
-                    .ok_or_else(|| MediaError::Backend("source position underflowed".to_owned()))?;
-                let end_offset = source_end
-                    .checked_sub(clip.source_range.start)
-                    .ok_or_else(|| MediaError::Backend("source position underflowed".to_owned()))?;
-                let project_start = clip
-                    .timeline_start
-                    .checked_add(
-                        map_frames_with_rounding(
-                            start_offset,
-                            asset.fps,
-                            document.fps,
-                            FrameRounding::Floor,
-                        )
-                        .map_err(|error| MediaError::Backend(error.to_string()))?,
-                    )
-                    .ok_or_else(|| {
-                        MediaError::Backend("timeline position overflowed".to_owned())
-                    })?;
-                let project_end = clip
-                    .timeline_start
-                    .checked_add(
-                        map_frames_with_rounding(
-                            end_offset,
-                            asset.fps,
-                            document.fps,
-                            FrameRounding::Ceil,
-                        )
-                        .map_err(|error| MediaError::Backend(error.to_string()))?,
-                    )
-                    .ok_or_else(|| MediaError::Backend("timeline position overflowed".to_owned()))?
-                    .min(clip_end);
-                if project_end <= requested.start
-                    || project_start >= requested.end
-                    || project_end <= project_start
-                {
-                    continue;
+            if !projection.overlaps(&requested) {
+                continue;
+            }
+            let mut add = |ProjectedSpan { source, project }: ProjectedSpan| {
+                if source.end.0.saturating_sub(source.start.0) < minimum {
+                    return;
                 }
                 mapped.push(TimelineSilenceSpan {
                     asset: asset.id,
                     track: track.id,
                     clip: clip.id,
-                    source_start,
-                    source_end,
-                    project_start,
-                    project_end,
+                    source_start: source.start,
+                    source_end: source.end,
+                    project_start: project.start,
+                    project_end: project.end,
                 });
+            };
+            if clip.sample_audio().is_some() {
+                let timing = clock.as_deref().ok_or_else(missing_timing)?;
+                projection.recorded_silences(timing, &silences.spans, &requested, add);
+            } else {
+                for span in &silences.spans {
+                    if let Some(span) =
+                        projection.span(&(span.source_start..span.source_end), &requested)?
+                    {
+                        add(span);
+                    }
+                }
             }
         }
     }
@@ -1179,54 +1192,44 @@ pub(crate) fn map_timeline_beats<F>(
     mut beats_for: F,
 ) -> Result<Vec<TimelineBeat>, MediaError>
 where
-    F: FnMut(&MediaAsset) -> Option<Arc<AssetBeats>>,
+    F: FnMut(&MediaAsset) -> Option<Timed<Arc<AssetBeats>>>,
 {
     let requested = validated_range(document, range, "timeline beat")?;
     let mut analyses = BTreeMap::new();
     let mut mapped = Vec::new();
     for track in &document.tracks {
         for clip in &track.clips {
-            if !clip.content.is_media() || !clip.plays_in_real_time() || clip.picture_only {
-                continue;
-            }
-            let Some(asset) = document.asset(clip.asset) else {
+            let Some(projection) = AudioProjection::new(document, clip)? else {
                 continue;
             };
-            // MO1 R8: stills carry no beats either (same rule as the named
-            // transcript/silence/scenes mappings) — skipped like M23's
-            // speeded clips, not mapped.
-            if asset.kind == MediaKind::Image {
-                continue;
-            }
+            let asset = projection.asset;
             let cached_beats = analyses.entry(asset.id).or_insert_with(|| beats_for(asset));
-            let Some(beats) = cached_beats else {
+            let Some((beats, clock)) = cached_beats else {
                 continue;
             };
             for beat in &beats.beats {
-                if beat.strength_basis_points < minimum_strength_basis_points
-                    || beat.source_frame < clip.source_range.start
-                    || beat.source_frame >= clip.source_range.end
-                {
+                if beat.strength_basis_points < minimum_strength_basis_points {
                     continue;
                 }
-                let offset = beat
-                    .source_frame
-                    .checked_sub(clip.source_range.start)
-                    .ok_or_else(|| MediaError::Backend("source position underflowed".to_owned()))?;
-                let project_frame = clip
-                    .timeline_start
-                    .checked_add(
-                        map_frames_with_rounding(
-                            offset,
-                            asset.fps,
-                            document.fps,
-                            FrameRounding::Nearest,
-                        )
-                        .map_err(|error| MediaError::Backend(error.to_string()))?,
-                    )
-                    .ok_or_else(|| {
-                        MediaError::Backend("timeline position overflowed".to_owned())
-                    })?;
+                let (source_frame, project_frame) = if clip.sample_audio().is_some() {
+                    let timing = clock.as_deref().ok_or_else(missing_timing)?;
+                    let at = crate::clock::frame_to_samples(
+                        beat.source_frame,
+                        ANALYSIS_SAMPLE_RATE,
+                        asset.fps,
+                    );
+                    let Some(span) =
+                        projection.recorded(timing, at..at.saturating_add(1), &requested)
+                    else {
+                        continue;
+                    };
+                    (span.source.start, span.project.start)
+                } else {
+                    let Some(frame) = projection.beat(beat.source_frame)? else {
+                        continue;
+                    };
+                    (beat.source_frame, frame)
+                };
                 if project_frame < requested.start || project_frame >= requested.end {
                     continue;
                 }
@@ -1234,7 +1237,7 @@ where
                     asset: asset.id,
                     track: track.id,
                     clip: clip.id,
-                    source_frame: beat.source_frame,
+                    source_frame,
                     project_frame,
                     strength_basis_points: beat.strength_basis_points,
                     estimated_bpm_milli: beats.estimated_bpm_milli,
@@ -1244,6 +1247,10 @@ where
     }
     mapped.sort_by_key(|beat| (beat.project_frame, beat.track, beat.clip, beat.source_frame));
     Ok(mapped)
+}
+
+fn missing_timing() -> MediaError {
+    MediaError::Backend("Recording analysis timing is unavailable".into())
 }
 
 fn validated_range(
@@ -1261,6 +1268,40 @@ fn validated_range(
     Ok(requested)
 }
 
+// Keep valid v2 clock objects readable. Only an explicit unavailable result
+// can stand in for a clock, so old nulls and damaged records get one new pass.
+#[derive(Serialize, Deserialize)]
+enum StoredRecording {
+    Unavailable,
+    #[serde(untagged)]
+    Measured(RecordingClock),
+}
+
+impl StoredRecording {
+    fn new(clock: Option<&RecordingClock>, hash: &str) -> Self {
+        match clock {
+            Some(clock) => Self::Measured(clock.clone().bound(hash)),
+            None => Self::Unavailable,
+        }
+    }
+
+    fn restore<T>(
+        self,
+        analysis: T,
+        hash: &str,
+        fps: Rational,
+        frames: TimeCode,
+    ) -> Option<(T, Option<RecordingClock>)> {
+        match self {
+            Self::Unavailable => Some((analysis, None)),
+            Self::Measured(clock) => {
+                let end = crate::clock::frame_to_samples(frames, ANALYSIS_SAMPLE_RATE, fps);
+                clock.valid(hash, end).then_some((analysis, Some(clock)))
+            }
+        }
+    }
+}
+
 struct SilenceStore {
     cache: JsonCache,
     config: SilenceDetectionConfig,
@@ -1269,7 +1310,7 @@ struct SilenceStore {
 impl SilenceStore {
     fn new(root: CacheDirectory, config: SilenceDetectionConfig) -> Self {
         Self {
-            cache: JsonCache::new(root, CACHE_VERSION, "silence"),
+            cache: JsonCache::new(root, AUDIO_CACHE_VERSION, "silence"),
             config,
         }
     }
@@ -1289,7 +1330,7 @@ impl SilenceStore {
         hash: &str,
         fps: Rational,
         frames: TimeCode,
-    ) -> Result<Option<AssetSilences>, MediaError> {
+    ) -> Result<Option<(AssetSilences, Option<RecordingClock>)>, MediaError> {
         self.cache
             .load(&self.path_for(hash), |stored: StoredSilences| {
                 let silences = stored.silences;
@@ -1303,15 +1344,21 @@ impl SilenceStore {
                             || span.source_end <= span.source_start
                             || span.source_end > frames
                     }))
-                .then_some(silences)
+                .then_some(())?;
+                stored.recording.restore(silences, hash, fps, frames)
             })
     }
 
-    fn save(&self, silences: &AssetSilences) -> Result<(), MediaError> {
+    fn save(
+        &self,
+        silences: &AssetSilences,
+        clock: Option<&RecordingClock>,
+    ) -> Result<(), MediaError> {
         self.cache.save(
             &self.path_for(&silences.content_sha256),
             &StoredSilences {
                 silences: silences.clone(),
+                recording: StoredRecording::new(clock, &silences.content_sha256),
             },
         )
     }
@@ -1320,6 +1367,7 @@ impl SilenceStore {
 #[derive(Serialize, Deserialize)]
 struct StoredSilences {
     silences: AssetSilences,
+    recording: StoredRecording,
 }
 
 struct SceneStore {
@@ -1383,7 +1431,7 @@ struct BeatStore {
 impl BeatStore {
     fn new(root: CacheDirectory, config: BeatDetectionConfig) -> Self {
         Self {
-            cache: JsonCache::new(root, CACHE_VERSION, "beat"),
+            cache: JsonCache::new(root, AUDIO_CACHE_VERSION, "beat"),
             config,
         }
     }
@@ -1403,7 +1451,7 @@ impl BeatStore {
         hash: &str,
         fps: Rational,
         frames: TimeCode,
-    ) -> Result<Option<AssetBeats>, MediaError> {
+    ) -> Result<Option<(AssetBeats, Option<RecordingClock>)>, MediaError> {
         self.cache
             .load(&self.path_for(hash), |stored: StoredBeats| {
                 let beats = stored.beats;
@@ -1415,15 +1463,17 @@ impl BeatStore {
                             || beat.source_frame >= frames
                             || beat.strength_basis_points > 10_000
                     }))
-                .then_some(beats)
+                .then_some(())?;
+                stored.recording.restore(beats, hash, fps, frames)
             })
     }
 
-    fn save(&self, beats: &AssetBeats) -> Result<(), MediaError> {
+    fn save(&self, beats: &AssetBeats, clock: Option<&RecordingClock>) -> Result<(), MediaError> {
         self.cache.save(
             &self.path_for(&beats.content_sha256),
             &StoredBeats {
                 beats: beats.clone(),
+                recording: StoredRecording::new(clock, &beats.content_sha256),
             },
         )
     }
@@ -1432,10 +1482,12 @@ impl BeatStore {
 #[derive(Serialize, Deserialize)]
 struct StoredBeats {
     beats: AssetBeats,
+    recording: StoredRecording,
 }
 
 #[cfg(test)]
 mod tests {
+    mod sample_edits;
     use std::{fs, path::PathBuf, process::Command};
 
     use kinewright_core::{
@@ -1562,7 +1614,7 @@ mod tests {
         for sample_rate in [22_050, 48_000] {
             let path = directory.path(&format!("tone-gap-{sample_rate}.wav"));
             write_pcm16_mono(&path, sample_rate, &tone_silence_tone(sample_rate));
-            let decoded = decode_energy_windows(
+            let (decoded, _) = decode_energy_windows(
                 &path,
                 &ContentHashes::default().get(&path).unwrap(),
                 fps,
@@ -1650,8 +1702,8 @@ mod tests {
                 source_end: TimeCode(60),
             }],
         };
-        silence_store.save(&silence).unwrap();
-        let mut loaded = silence_store
+        silence_store.save(&silence, None).unwrap();
+        let (mut loaded, _) = silence_store
             .load(
                 &silence.content_sha256,
                 silence.source_fps,
@@ -1728,12 +1780,13 @@ mod tests {
                 strength_basis_points: 9_000,
             }],
         };
-        beat_store.save(&beats).unwrap();
+        beat_store.save(&beats, None).unwrap();
         assert_eq!(
             beat_store
                 .load(&beats.content_sha256, beats.source_fps, beats.source_frames)
                 .unwrap()
                 .unwrap()
+                .0
                 .beats,
             beats.beats
         );
@@ -1856,7 +1909,7 @@ mod tests {
             }],
         });
         let mapped = map_timeline_silences(&document, None, TimeCode(1), |_| {
-            Some(Arc::clone(&silences))
+            Some((Arc::clone(&silences), None))
         })
         .unwrap();
         assert_eq!(mapped[0].source_start, TimeCode(10));
@@ -1890,7 +1943,8 @@ mod tests {
             }],
         });
         let mapped =
-            map_timeline_beats(&document, None, 5_000, |_| Some(Arc::clone(&beats))).unwrap();
+            map_timeline_beats(&document, None, 5_000, |_| Some((Arc::clone(&beats), None)))
+                .unwrap();
         assert_eq!(mapped[0].project_frame, TimeCode(110));
         assert_eq!(mapped[0].estimated_bpm_milli, 120_000);
     }
@@ -1946,7 +2000,7 @@ mod tests {
             document.tracks[0].clips[0].content = content.clone();
             assert!(
                 map_timeline_silences(&document, None, TimeCode(1), |_| {
-                    Some(Arc::clone(&silences))
+                    Some((Arc::clone(&silences), None))
                 })
                 .unwrap()
                 .is_empty(),
@@ -1961,7 +2015,7 @@ mod tests {
                 "scenes must skip {content:?} over a still"
             );
             assert!(
-                map_timeline_beats(&document, None, 5_000, |_| Some(Arc::clone(&beats)))
+                map_timeline_beats(&document, None, 5_000, |_| Some((Arc::clone(&beats), None)))
                     .unwrap()
                     .is_empty(),
                 "beats must skip {content:?} over a still"
@@ -2043,7 +2097,7 @@ mod tests {
             hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
-        let duration = map_source_range_to_project(
+        let duration = kinewright_core::map_source_range_to_project(
             TimeCode(10)..TimeCode(40),
             asset.fps,
             Rational::new(30, 1).unwrap(),

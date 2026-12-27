@@ -1061,6 +1061,7 @@ impl KinewrightMcp {
                 unreachable!("only video layers include an asset id")
             };
             let content = match &timeline_clip.content {
+                ClipContent::SampleAudio(_) => "sample_audio",
                 ClipContent::Media => "media",
                 ClipContent::Freeze(_) => "freeze",
                 ClipContent::Title(_)
@@ -1466,7 +1467,8 @@ impl KinewrightMcp {
                     "track_id": track_id.0,
                     "clip_id": active_clip.id.0,
                     "content": match &active_clip.content {
-                        ClipContent::Media => "media",
+                        ClipContent::SampleAudio(_) => "sample_audio",
+                ClipContent::Media => "media",
                         ClipContent::Freeze(_) => "freeze",
                         ClipContent::Title(_) => "title",
                         ClipContent::Adjustment => "adjustment",

@@ -4,7 +4,7 @@ use kinewright_core::{
     AssetId, BlendMode, COMPOSITE_DEPTH_MAX, Clip, ClipContent, ClipId, CompositeId, Document,
     Effect, FrameRounding, MediaError, Parents, Rational, ShapeKind, SolidColor, SourceMoment,
     TimeCode, Timeline, Title, Track, TrackId, TrackKind, TransitionAxis, TransitionShading,
-    clip_time_map, map_frames_with_rounding, map_source_range_to_project, transition_descriptor,
+    clip_time_map, map_frames_with_rounding, transition_descriptor,
 };
 
 use crate::carrier::Carrier;
@@ -190,6 +190,9 @@ impl TimelineVisualLayer {
 /// requested project segment without crossing the clip's trim boundaries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimelineAudioSegment {
+    /// Authoritative 48 kHz clocks for a sample edit. Its frame ranges
+    /// cover the requested audio and may overlap a neighbor's frame ranges.
+    pub exact_samples: Option<kinewright_core::AudioSampleSpan>,
     pub track: TrackId,
     pub clip: ClipId,
     pub asset: AssetId,
@@ -324,6 +327,9 @@ fn clip_layer(
     let transition = placed_render_params(parents, clip, project_at);
     let blend_mode = clip.blend_mode;
     Ok(match &clip.content {
+        ClipContent::SampleAudio(_) => {
+            return Err(MediaError::Backend("an audio clip has no picture".into()));
+        }
         ClipContent::Media => {
             let source = media_source_for_clip(timeline, track, clip, project_at)?;
             TimelineVisualLayer::Video(TimelineVideoLayer {
@@ -455,12 +461,24 @@ pub fn timeline_audio_segments(
             let SoundSource::Media(asset) = segment.source else {
                 return None;
             };
+            let exact_samples = segment
+                .clip
+                .sample_audio()
+                .map(|_| segment.samples(document.fps, kinewright_core::AUDIO_EDIT_RATE));
+            let source = exact_samples.map_or(segment.source_range, |span| {
+                kinewright_core::frames_covering_samples(
+                    &(span.source_start..span.source_end),
+                    kinewright_core::AUDIO_EDIT_RATE,
+                    segment.source_fps,
+                )
+            });
             Some(TimelineAudioSegment {
+                exact_samples,
                 track: segment.track.id,
                 clip: segment.clip.id,
                 asset,
                 project: segment.project,
-                source: segment.source_range,
+                source,
             })
         })
         .collect())
@@ -487,6 +505,23 @@ pub(crate) struct SoundSegment<'a> {
     pub(crate) source_range: Range<TimeCode>,
 }
 
+impl SoundSegment<'_> {
+    pub(crate) fn samples(
+        &self,
+        project_rate: Rational,
+        output_rate: u32,
+    ) -> kinewright_core::AudioSampleSpan {
+        kinewright_core::AudioSampleSpan::for_run(
+            self.clip,
+            &self.project,
+            project_rate,
+            &self.source_range,
+            self.source_fps,
+            output_rate,
+        )
+    }
+}
+
 /// What a clip plays and the rate its frames run at, or `None` for a silent one.
 fn clip_sound(
     timeline: Timeline<'_>,
@@ -494,7 +529,7 @@ fn clip_sound(
 ) -> Result<Option<(SoundSource, Rational)>, MediaError> {
     let missing = |what: String| MediaError::Backend(format!("timeline clip {} {what}", clip.id));
     let sound = match clip.content {
-        ClipContent::Media => {
+        ClipContent::Media | ClipContent::SampleAudio(_) => {
             let asset = timeline
                 .project
                 .asset(clip.asset)
@@ -536,9 +571,9 @@ pub(crate) fn sound_segments(
             let Some((source, source_fps)) = clip_sound(timeline, clip)? else {
                 continue;
             };
-            let duration =
-                map_source_range_to_project(clip.source_range.clone(), source_fps, timeline.fps)
-                    .map_err(|error| MediaError::Backend(error.to_string()))?;
+            let duration = timeline
+                .clip_duration(clip)
+                .map_err(|error| MediaError::Backend(error.to_string()))?;
             let clip_end = clip
                 .timeline_start
                 .checked_add(duration)
@@ -580,8 +615,12 @@ pub(crate) fn sound_segments(
                     source,
                     source_fps,
                     project: on_timeline(run_start)?..on_timeline(run_end)?,
-                    source_range: in_source(run_start, FrameRounding::Floor)?
-                        ..in_source(run_end, FrameRounding::Ceil)?,
+                    source_range: if clip.sample_audio().is_some() {
+                        clip.source_range.clone()
+                    } else {
+                        in_source(run_start, FrameRounding::Floor)?
+                            ..in_source(run_end, FrameRounding::Ceil)?
+                    },
                 });
             }
         }
@@ -1422,6 +1461,7 @@ mod tests {
             segments,
             vec![
                 TimelineAudioSegment {
+                    exact_samples: None,
                     track: TrackId(7),
                     clip: ClipId(1),
                     asset: AssetId(1),
@@ -1429,6 +1469,7 @@ mod tests {
                     source: TimeCode(15)..TimeCode(20),
                 },
                 TimelineAudioSegment {
+                    exact_samples: None,
                     track: TrackId(7),
                     clip: ClipId(2),
                     asset: AssetId(2),
@@ -1436,6 +1477,7 @@ mod tests {
                     source: TimeCode(30)..TimeCode(33),
                 },
                 TimelineAudioSegment {
+                    exact_samples: None,
                     track: TrackId(8),
                     clip: ClipId(3),
                     asset: AssetId(3),

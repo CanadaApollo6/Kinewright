@@ -29,6 +29,11 @@ pub(crate) fn coverage(
 ) -> Result<Covered, OpError> {
     let mut targets = BTreeMap::<TrackId, Vec<Range<TimeCode>>>::new();
     for PastedClip { track, clip } in pasted {
+        // A sample selection cannot authorize clearing its entire picture
+        // frame. Let ordinary track validation reject actual collisions.
+        if clip.sample_audio().is_some() {
+            continue;
+        }
         targets
             .entry(*track)
             .or_default()
@@ -101,7 +106,10 @@ pub(super) fn apply(
 }
 
 /// Where the first clip starts, and how long all of them last together.
-fn extent(timeline: Timeline<'_>, pasted: &[PastedClip]) -> Result<(TimeCode, TimeCode), OpError> {
+pub(crate) fn extent(
+    timeline: Timeline<'_>,
+    pasted: &[PastedClip],
+) -> Result<(TimeCode, TimeCode), OpError> {
     let mut start = TimeCode(i64::MAX);
     let mut end = TimeCode::ZERO;
     for PastedClip { clip, .. } in pasted {
@@ -123,9 +131,7 @@ fn place(doc: &mut Document, pasted: &[PastedClip]) -> Result<(), OpError> {
             .push(clip.clone());
     }
     for track in &mut doc.tracks {
-        track
-            .clips
-            .sort_by_key(|clip| (clip.timeline_start, clip.id));
+        track.clips.sort_by_key(Clip::placement_key);
     }
     Ok(())
 }

@@ -2528,6 +2528,18 @@ impl ReviewMedia {
 }
 
 pub trait Analysis: Send + Sync {
+    /// Return the selected stream and decoded stereo frame count at 48 kHz.
+    ///
+    /// # Errors
+    /// Refuses unadmitted, changed or unavailable recordings and cancellation.
+    fn measure_recording(
+        &self,
+        _asset: &MediaAsset,
+        _cancellation: &ExportCancellation,
+    ) -> Result<(u32, u64), MediaError> {
+        Err(MediaError::MediaAdmissionRequired)
+    }
+
     /// Render a short interval without touching playback or publishing an export.
     ///
     /// # Errors
@@ -2806,6 +2818,24 @@ pub trait Analysis: Send + Sync {
         document: &Document,
         range: Option<std::ops::Range<TimeCode>>,
     ) -> Result<Vec<TimelineTranscriptWord>, MediaError>;
+
+    /// Locate a word from the current asset transcript in the open timeline.
+    /// Prefer the selected clip, then its earliest remaining placement.
+    /// An index belongs to the displayed transcript, even for repeated words.
+    /// Return no position if that transcript or its timing cannot be verified.
+    ///
+    /// # Errors
+    /// Returns a media error if access or projection fails.
+    fn selected_word(
+        &self,
+        _document: &Document,
+        _transcript: &Arc<AssetTranscript>,
+        _index: usize,
+        _selected: Option<ClipId>,
+    ) -> Result<Option<TimeCode>, MediaError> {
+        Ok(None)
+    }
+
     /// Queue windowed-RMS silence analysis without blocking the caller.
     fn request_silence_detection(&self, asset: MediaAsset);
     /// See [`Analysis::transcript_status`] for why this takes the full asset.

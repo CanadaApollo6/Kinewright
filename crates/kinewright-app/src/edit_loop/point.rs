@@ -1,11 +1,12 @@
 use std::cmp::Reverse;
 
-use kinewright_core::{Clip, ClipId, Document, TimeCode};
+use kinewright_core::{AUDIO_EDIT_RATE, Clip, ClipId, Document, TimeCode, frames_covering_samples};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Edge {
     Start,
     End,
+    Sample(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,6 +16,13 @@ pub(crate) struct EditPoint {
 }
 
 impl EditPoint {
+    pub(super) const fn sample(clip: ClipId, at: u64) -> Self {
+        Self {
+            clip,
+            edge: Edge::Sample(at),
+        }
+    }
+
     pub(crate) fn nearest(doc: &Document, at: TimeCode, selected: Option<ClipId>) -> Option<Self> {
         interior_edges(doc)
             .min_by_key(|&(point, edit)| (edit.0.abs_diff(at.0), edit, point.rank(selected)))
@@ -39,7 +47,7 @@ impl EditPoint {
 
     pub(crate) fn position(self, doc: &Document) -> Option<TimeCode> {
         let edit = edge_time(doc, doc.clip(self.clip)?, self.edge)?;
-        is_interior(doc, edit).then_some(edit)
+        (matches!(self.edge, Edge::Sample(_)) || is_interior(doc, edit)).then_some(edit)
     }
 
     fn rank(self, preferred: Option<ClipId>) -> (bool, Edge, ClipId) {
@@ -63,6 +71,14 @@ pub(crate) fn adjacent_edit(
 fn edge_time(doc: &Document, clip: &Clip, edge: Edge) -> Option<TimeCode> {
     match edge {
         Edge::Start => Some(clip.timeline_start),
+        Edge::Sample(at) => {
+            let range = clip.sample_audio()?.project().ok()?;
+            if !(range.start..=range.end).contains(&at) {
+                return None;
+            }
+            let sample = at.min(range.end - 1);
+            Some(frames_covering_samples(&(sample..sample + 1), AUDIO_EDIT_RATE, doc.fps).start)
+        }
         Edge::End => doc
             .clip_duration(clip)
             .ok()
