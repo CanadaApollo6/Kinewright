@@ -155,3 +155,46 @@ fn losing_the_decision_file_does_not_claim_the_timeline_failed_to_save() {
     assert!(!editor.app.focused().edit_dirty());
     assert!(editor.app.focused().standing_decisions().is_err());
 }
+
+#[test]
+fn discarding_and_merging_local_chat_edits_leave_decisions_alone() {
+    let dir = TempDirectory::new("decisions-branches");
+    let mut editor = Bench::on(project());
+    editor
+        .app
+        .write_project(&dir.path("cut.kinewright"))
+        .unwrap();
+    record(&mut editor, "goal Show the pass");
+    let file = dir.path("cut.kinewright-decisions.jsonl");
+    let decisions = std::fs::read(&file).unwrap();
+    let count = editor.document().markers.len();
+    for (action, added) in [("discard", 0), ("apply", 1)] {
+        let branch = editor.app.active_thread_mut().branch.clone();
+        let marker = Marker {
+            id: MarkerId(51),
+            position: TimeCode(1),
+            label: "The pass".into(),
+            color_token: 0,
+        };
+        branch
+            .core()
+            .request(kinewright_core::Command::Do(Operation::AddMarker {
+                marker,
+            }))
+            .unwrap();
+        assert_eq!(editor.document().markers.len(), count);
+        editor.app.exit_fix1_branch_action(action);
+        editor.settle();
+        assert_eq!(editor.document().markers.len(), count + added);
+        assert_eq!(std::fs::read(&file).unwrap(), decisions);
+        assert_eq!(
+            editor
+                .app
+                .focused()
+                .standing_decisions()
+                .unwrap()
+                .standing()[0]["text"],
+            "Show the pass"
+        );
+    }
+}
