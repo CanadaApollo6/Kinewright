@@ -6,7 +6,7 @@
 //! (F5): what matters is whether the source is cut inside sound. A segment
 //! that starts at its source's first sample or ends at its last cuts
 //! nothing there.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use kinewright_core::dialogue::measure::ProfileBuilder;
@@ -103,11 +103,11 @@ fn join_groups<'a>(
             .words
             .push((heard.start.floor(), heard.end.ceil(), word.text.as_str()));
     }
+    // A kept word makes every cut of this asset eligible. Only words on
+    // the same clock can calibrate the profile for a cut.
+    let assets_with_words: BTreeSet<_> = groups.keys().map(|&(asset, _)| asset).collect();
     for part in &plan.audio {
-        let Some(group) = groups.get_mut(&(part.segment.asset, part.clock)) else {
-            continue;
-        };
-        if part.muted {
+        if part.muted || !assets_with_words.contains(&part.segment.asset) {
             continue;
         }
         let duration = part.asset.and_then(|media| part.clock.duration(media));
@@ -138,10 +138,14 @@ fn join_groups<'a>(
                 scan.omitted += 1;
                 continue;
             }
-            group.edges.push(Edge {
-                source,
-                output_us: output.floor(),
-            });
+            groups
+                .entry((part.segment.asset, part.clock))
+                .or_default()
+                .edges
+                .push(Edge {
+                    source,
+                    output_us: output.floor(),
+                });
         }
     }
     groups.retain(|_, group| !group.edges.is_empty());
@@ -159,6 +163,14 @@ pub(super) fn guard_joins(
     for ((asset, clock), mut group) in join_groups(inputs, plan, &mut scan) {
         if cancellation.is_cancelled() {
             return Err(MediaError::Cancelled);
+        }
+        if group.words.is_empty() {
+            scan.joins
+                .extend(group.edges.into_iter().map(|edge| JoinResult {
+                    output_us: edge.output_us,
+                    verdict: JoinVerdict::Unmeasured,
+                }));
+            continue;
         }
         group.edges.sort_by_key(|edge| edge.source);
         let count = u64::try_from(group.edges.len()).unwrap_or(u64::MAX);
@@ -310,10 +322,11 @@ fn profile(
         let start = samples_at(ExactMicros::integer(window.start), rate);
         let end = samples_at(ExactMicros::integer(window.end), rate);
         let mut taken = 0_u64;
+        // Calibrate joins from the original words, independent of clip effects.
         clock.read(
-            media,
-            &certified,
+            (media, &certified),
             (rate, 1),
+            None,
             start..end,
             cancellation,
             |chunk| {

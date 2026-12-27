@@ -5,7 +5,8 @@
 use std::fs::File;
 
 use kinewright_core::{
-    AudioLoudness, AudioMix, ExactMicros, ExportCancellation, MediaError, TrackId,
+    AUDIO_EDIT_RATE, AudioLoudness, AudioMix, Clip, ExactMicros, ExportCancellation, MediaError,
+    SampleAudio, SpectralCorrection, TrackId,
 };
 
 use super::plan::{AudioPart, Plan, samples_at};
@@ -375,18 +376,58 @@ fn static_db(mix: &AudioMix, track: TrackId, channels: u16) -> [f64; 2] {
     })
 }
 
+fn shaped_recording(clip: &Clip) -> Option<&SampleAudio> {
+    clip.sample_audio()
+        .filter(|audio| audio.envelope().is_some())
+}
+
 /// [`static_db`] of the main timeline and of every level inside a composite
-/// shot, where the clips' own constant gains count too.
+/// shot. The sample shaper already accounts for its clip's scalar gain.
 fn part_static_db(main: &AudioMix, part: &AudioPart<'_>, channels: u16) -> [f64; 2] {
     let mut total = static_db(main, part.segment.track, channels);
     for level in &part.levels {
-        let clip = f64::from(level.clip.audio_gain_tenth_db) / 10.0;
+        let clip = if shaped_recording(level.clip).is_some() {
+            0.0
+        } else {
+            f64::from(level.clip.audio_gain_tenth_db) / 10.0
+        };
         let mix = static_db(level.mix, level.track.id, channels);
         for (total, mix) in total.iter_mut().zip(mix) {
             *total += mix + clip;
         }
     }
     total
+}
+
+/// A shot may expose only part of the recording. Its source in-point
+/// determines the first sample on the leaf clip's own timeline.
+fn nested_shaping(
+    plan: &Plan<'_>,
+    part: &AudioPart<'_>,
+    rate: u32,
+) -> Result<Option<(ClipAudioShaping, u64)>, MediaError> {
+    let Some(leaf) = part.levels.last() else {
+        return Ok(None);
+    };
+    let Some(audio) = shaped_recording(leaf.clip) else {
+        return Ok(None);
+    };
+    if rate != AUDIO_EDIT_RATE {
+        return Err(MediaError::Backend(
+            "sample envelope inside a shot requires 48 kHz audio".into(),
+        ));
+    }
+    let start = samples_at(part.segment.source.start, rate)
+        .checked_sub(audio.source.start)
+        .and_then(|offset| audio.at.checked_add(offset))
+        .ok_or_else(|| MediaError::Backend("invalid sample envelope position".into()))?;
+    let shaping = ClipAudioShaping::new(
+        leaf.clip,
+        plan.clip_duration(leaf.clip),
+        rate,
+        plan.project_fps,
+    );
+    Ok(Some((shaping, start)))
 }
 
 fn scan_sources(
@@ -443,13 +484,25 @@ fn scan_sources(
     Ok(sources)
 }
 
+// Rounding a trim to the artifact rate can move it across a repair edge.
+// Test the exact half-open interval and keep the original synthesis bounds.
+fn overlaps_repair(
+    repair: &SpectralCorrection,
+    source: &kinewright_core::output_review::ReviewSpan,
+) -> bool {
+    let at =
+        |frame: u64| ExactMicros::new(u128::from(frame) * 1_000_000, u64::from(AUDIO_EDIT_RATE));
+    !(at(repair.frames.end).is_ok_and(|end| end <= source.start)
+        || at(repair.frames.start).is_ok_and(|start| source.end <= start))
+}
+
 #[allow(clippy::too_many_arguments, reason = "one part's decode context")]
 fn decode_part(
     inputs: &ReviewScanInputs<'_>,
     plan: &Plan<'_>,
     index: usize,
     asset: &kinewright_core::MediaAsset,
-    clip: &kinewright_core::Clip,
+    clip: &Clip,
     output: &OutputSound,
     max_hop: u64,
     sources: &mut SourceSound,
@@ -471,6 +524,7 @@ fn decode_part(
         output_start
     };
     let shaping = ClipAudioShaping::new(clip, plan.clip_duration(clip), rate, plan.project_fps);
+    let nested = nested_shaping(plan, &plan.audio[index], rate)?;
     let channels = usize::from(output.channels);
     let mut hops = HopMeter::new(rate, channels, max_hop);
     // Skip to the part's first output sample without keeping the hops
@@ -480,10 +534,14 @@ fn decode_part(
     let first = hops.index;
     let mut written = 0_u64;
     let wanted = output_end.saturating_sub(output_start);
-    plan.audio[index].clock.read(
-        asset,
-        &certified,
+    let part = &plan.audio[index];
+    let leaf = part.levels.last().map_or(clip, |level| level.clip);
+    part.clock.read(
+        (asset, &certified),
         (rate, output.channels),
+        leaf.sample_audio()
+            .and_then(SampleAudio::spectral_repair)
+            .filter(|repair| overlaps_repair(repair, &segment.source)),
         source_start..source_end,
         cancellation,
         |mut chunk| {
@@ -491,9 +549,11 @@ fn decode_part(
             let keep = frames.min(wanted.saturating_sub(written));
             chunk.truncate(usize::try_from(keep).unwrap_or(0) * channels);
             for (offset, frame) in chunk.chunks_exact_mut(channels.max(1)).enumerate() {
-                let at = output_start + written + u64::try_from(offset).unwrap_or(0);
-                let project = (at - output_start).saturating_add(project_start);
-                let gain = shaping.gain_at(project);
+                let elapsed = written + u64::try_from(offset).unwrap_or(0);
+                let mut gain = shaping.gain_at(project_start.saturating_add(elapsed));
+                if let Some((inner, start)) = &nested {
+                    gain *= inner.gain_at(start.saturating_add(elapsed));
+                }
                 for value in frame.iter_mut() {
                     *value *= gain;
                 }
@@ -551,6 +611,27 @@ pub(super) fn first_hop(sample: u64, rate: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::HopMeter;
+
+    #[test]
+    fn touching_a_repair_at_either_edge_keeps_the_segment_dry() {
+        let repair = super::SpectralCorrection {
+            frames: 48_000..96_000,
+            band_hz: 2900..3100,
+            attenuation_tenth_db: 120,
+            enabled: true,
+        };
+        let at =
+            |frame: u64| super::ExactMicros::new(u128::from(frame) * 1_000_000, 44_100).unwrap();
+        for (frames, overlaps) in [
+            (0..44_100, false),
+            (88_200..132_300, false),
+            (0..44_101, true),
+            (88_199..132_300, true),
+        ] {
+            let source = at(frames.start)..at(frames.end);
+            assert_eq!(super::overlaps_repair(&repair, &source), overlaps);
+        }
+    }
 
     /// F22: a PTS jump of any size fills at most the hop cap.
     #[test]

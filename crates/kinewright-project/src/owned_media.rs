@@ -613,6 +613,7 @@ impl ProjectStore {
                 byte_len: Some(length),
             },
             color_description: effective_color.unwrap_or(probe.color_description),
+            hdr_source_metadata: probe.hdr_source_metadata,
             assumed_from: None,
         };
         let video = probe
@@ -800,6 +801,10 @@ impl ProjectStore {
 fn io_error(error: kinewright_media::owned_io::OwnedIoError) -> BundleError {
     BundleError::Corrupt(error.to_string())
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "owned_media_hdr_tests.rs"]
+mod hdr_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {

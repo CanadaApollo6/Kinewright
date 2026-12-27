@@ -33,6 +33,7 @@ fn delayed_recording(path: &std::path::Path) -> Document {
             kind: MediaKind::AudioVideo,
             resolution: Some((32, 32)),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         }],
         tracks: vec![Track {

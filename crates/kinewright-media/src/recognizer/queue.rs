@@ -5,6 +5,7 @@ use super::{
     Session, Update, cancelled, pause, samples_us,
 };
 use crate::audio::analysis_clock::{AnalysisClock, RecordingClock};
+use crate::sound_profile::{Measurement, SoundMeasurement};
 use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use kinewright_core::ExportCancellation;
 use std::{
@@ -59,12 +60,13 @@ impl<C> Models<C> {
     {
         let loaded = self.resolve(key, identity, valid, || load(identity))?;
         match work(loaded) {
-            Ok((recognition, recording)) => {
+            Ok((recognition, recording, profile)) => {
                 cancelled(cancel)?;
                 Ok(Recognized {
                     identity: loaded.identity().clone(),
                     recognition,
                     recording,
+                    profile,
                 })
             }
             Err(error)
@@ -79,12 +81,13 @@ impl<C> Models<C> {
                 cpu_identity.compute_backend = super::ComputeBackend::Cpu;
                 let fallback = load(&cpu_identity)?;
                 let loaded = &mut self.value.insert((key, identity.clone(), fallback)).2;
-                let (recognition, recording) = work(loaded)?;
+                let (recognition, recording, profile) = work(loaded)?;
                 cancelled(cancel)?;
                 Ok(Recognized {
                     identity: loaded.identity().clone(),
                     recognition,
                     recording,
+                    profile,
                 })
             }
             Err(error) => Err(error),
@@ -147,12 +150,17 @@ fn sender() -> Result<&'static Sender<ModelWork>, Error> {
         .map_err(|_| Error::QueueClosed)
 }
 
-type DecodedRecognition = (Recognition, Option<RecordingClock>);
+type DecodedRecognition = (
+    Recognition,
+    Option<RecordingClock>,
+    Option<SoundMeasurement>,
+);
 
 pub(crate) struct Recognized {
     pub identity: Identity,
     pub recognition: Recognition,
     pub recording: Option<RecordingClock>,
+    pub profile: Option<SoundMeasurement>,
 }
 pub(crate) fn queued(
     data_root: PathBuf,
@@ -295,7 +303,7 @@ pub(crate) fn file(
     cancel: ExportCancellation,
     identity: Identity,
     language: Option<String>,
-    mut profile: Option<crate::sound_profile::ProfileTarget>,
+    measure_profile: bool,
     source: Option<crate::owned_io::CertifiedSource>,
     mut progress: impl FnMut(u64) + Send + 'static,
 ) -> Result<Recognized, Error> {
@@ -319,7 +327,7 @@ pub(crate) fn file(
                 end,
                 &request_cancel,
                 language.as_deref(),
-                &mut profile,
+                measure_profile,
                 source.as_ref(),
                 &mut monotonic_progress,
             )
@@ -334,7 +342,7 @@ fn drive_file(
     end: u64,
     cancel: &ExportCancellation,
     language: Option<&str>,
-    profile: &mut Option<crate::sound_profile::ProfileTarget>,
+    measure_profile: bool,
     source: Option<&crate::owned_io::CertifiedSource>,
     progress: &mut dyn FnMut(u64),
 ) -> Result<DecodedRecognition, Error> {
@@ -342,14 +350,12 @@ fn drive_file(
         path,
         SAMPLE_RATE,
         1,
-        0..if profile.is_some() { u64::MAX } else { end },
+        0..if measure_profile { u64::MAX } else { end },
         source,
         cancel,
     )?;
     let mut clock = AnalysisClock::new(&decoder, source);
-    let mut measurement = profile
-        .as_ref()
-        .map(|_| crate::sound_profile::Measurement::new());
+    let mut measurement = measure_profile.then(Measurement::new);
     let mut remaining = end;
     let recognition = drive_with_language(
         recognizer,
@@ -373,10 +379,8 @@ fn drive_file(
         progress,
         true,
     )?;
-    if let (Some(target), Some(measurement)) = (profile.take(), measurement) {
-        target.save(measurement.finish()?, cancel)?;
-    }
-    Ok((recognition, clock.finish(end - remaining)))
+    let profile = measurement.map(Measurement::finish).transpose()?;
+    Ok((recognition, clock.finish(end - remaining), profile))
 }
 
 pub(crate) fn samples(
@@ -412,7 +416,7 @@ pub(crate) fn samples(
                 |_| {},
                 true,
             )
-            .map(|recognition| (recognition, None))
+            .map(|recognition| (recognition, None, None))
         },
     )
 }
@@ -725,6 +729,7 @@ mod tests {
                 words: Vec::new(),
             },
             None,
+            None,
         )
     }
 
@@ -915,7 +920,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod measurement_tests {
+pub(crate) mod measurement_tests {
     use super::*;
     struct RecordedAudio {
         identity: Identity,
@@ -953,12 +958,43 @@ mod measurement_tests {
             Ok(None)
         }
     }
+    pub(crate) fn recognize_fixture(
+        path: &Path,
+        cancel: &ExportCancellation,
+        identity: &Identity,
+        on_load: impl Fn(),
+    ) -> Result<Recognized, Error> {
+        Models::new().run_with_gpu_fallback(
+            "fixture",
+            identity,
+            cancel,
+            |_| true,
+            |id| {
+                on_load();
+                Ok(RecordedAudio {
+                    identity: id.clone(),
+                    fed: Vec::new(),
+                    finished: false,
+                })
+            },
+            |recognizer| {
+                drive_file(
+                    recognizer,
+                    path,
+                    1_600,
+                    cancel,
+                    None,
+                    true,
+                    None,
+                    &mut |_| {},
+                )
+            },
+        )
+    }
+
     #[test]
-    fn dq_media_file_job_preserves_bounded_asr_pcm_and_caches_the_whole_source() {
-        use crate::sound_profile::{
-            ProfileIdentity, ProfileTarget, SoundMeasurement, SoundProfileCache,
-        };
-        use crate::test_support::{GeneratedMedia, TempDirectory, wav_f32};
+    fn dq_media_file_job_preserves_bounded_asr_pcm_and_measures_the_whole_source() {
+        use crate::test_support::{GeneratedMedia, wav_f32};
         crate::initialize_ffmpeg().unwrap();
         let samples: Vec<f32> = (0..3200)
             .map(|i| if i % 17 < 8 { 0.125 } else { -0.125 })
@@ -968,29 +1004,19 @@ mod measurement_tests {
             "wav",
             &wav_f32(&samples, 16_000, 1),
         );
-        let data = TempDirectory::new("dq-media-file-driver-root");
-        let fingerprint = kinewright_core::MediaSourceFingerprint {
-            content_sha256: Some(crate::sha256::sha256_file(source.path()).unwrap()),
-            byte_len: Some(std::fs::metadata(source.path()).unwrap().len()),
-        };
-        let target = ProfileTarget {
-            cache: SoundProfileCache::new(data.root()).unwrap(),
-            identity: ProfileIdentity::new(&fingerprint, 0).unwrap(),
-        };
         let mut backend = RecordedAudio {
             identity: Identity::english(),
             fed: Vec::new(),
             finished: false,
         };
-        let mut target = Some(target);
         let mut progress = |_| {};
-        let (_, clock) = drive_file(
+        let (_, clock, measured) = drive_file(
             &mut backend,
             source.path(),
             1600,
             &ExportCancellation::default(),
             None,
-            &mut target,
+            true,
             None,
             &mut progress,
         )
@@ -1004,12 +1030,8 @@ mod measurement_tests {
             backend.finished,
             "recognizer must finish before cache publication"
         );
-        let cache = SoundProfileCache::new(data.root()).unwrap();
-        let measured = cache
-            .load(&ProfileIdentity::new(&fingerprint, 0).unwrap())
-            .unwrap();
         let Some(SoundMeasurement::Measured { profile }) = measured else {
-            panic!("DQ_MEDIA_FILE_JOB_PROFILE_PUBLICATION")
+            panic!("DQ_MEDIA_FILE_JOB_PROFILE")
         };
         assert_eq!(
             profile.duration_micros(),

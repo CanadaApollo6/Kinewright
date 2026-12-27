@@ -5,7 +5,7 @@ use std::io::Seek as _;
 use std::ops::Range;
 
 use ffmpeg_next as ffmpeg;
-use kinewright_core::{ExportCancellation, MediaAsset, MediaError};
+use kinewright_core::{ExportCancellation, MediaAsset, MediaError, SpectralCorrection};
 
 use super::plan::SourceClock;
 use crate::audio::AudioDecoder;
@@ -16,9 +16,9 @@ impl SourceClock {
     /// Visit interleaved chunks until the requested range ends or the visitor returns false.
     pub(super) fn read(
         self,
-        asset: &MediaAsset,
-        source: &CertifiedSource,
+        (asset, source): (&MediaAsset, &CertifiedSource),
         (rate, channels): (u32, u16),
+        repair: Option<&SpectralCorrection>,
         range: Range<u64>,
         cancellation: &ExportCancellation,
         mut visit: impl FnMut(Vec<f32>) -> Result<bool, MediaError>,
@@ -28,8 +28,8 @@ impl SourceClock {
                 &asset.path,
                 source,
                 range,
-                rate,
-                channels,
+                (rate, channels),
+                repair,
                 cancellation,
                 visit,
             ),

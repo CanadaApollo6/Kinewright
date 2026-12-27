@@ -1,5 +1,5 @@
 //! One clip's picture with its transparency, for an export of it alone.
-use kinewright_core::{BlendMode, ClipId, Document, MediaError, TimeCode};
+use kinewright_core::{BlendMode, ClipId, Document, MediaError, TimeCode, WorkingSpace};
 
 use super::{DecodeStrategy, FrameRenderer, RenderScale, Video, attribute_layer, compositor_layer};
 use crate::compositor::LayerImage;
@@ -30,13 +30,27 @@ impl FrameRenderer {
         };
         layer.mode.blend = BlendMode::Normal;
         layer.transition.backdrop = None;
-        self.compositor
-            .render_transparent(
-                document.resolution,
-                &[compositor_layer(layer)],
-                Some(&self.lut_library),
-            )
-            .map(Some)
-            .map_err(attribute_layer(&layers, at))
+        let management = &document.color_context.management;
+        let reference = management.working_reference;
+        let stack = [compositor_layer(layer)];
+        let library = Some(self.lut_library.as_ref());
+        let result = match reference.space {
+            WorkingSpace::Sdr709 => {
+                self.compositor
+                    .render_transparent(document.resolution, &stack, library)
+            }
+            WorkingSpace::Hdr2020 => self
+                .compositor
+                .render_transparent_with_reference(document.resolution, &stack, library, reference)
+                .and_then(|mut frame| {
+                    crate::managed_output::map_transparent_layer(
+                        &mut frame.image,
+                        frame.has_glow,
+                        management,
+                    )?;
+                    Ok(frame)
+                }),
+        };
+        result.map(Some).map_err(attribute_layer(&layers, at))
     }
 }

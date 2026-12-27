@@ -175,6 +175,8 @@ pub struct MediaAsset {
     ///
     /// Unknown must not be treated as Rec.709 without an explicit decision.
     pub color_description: ColorDescription,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hdr_source_metadata: Vec<crate::HdrMetadataRecord>,
     // Set by the recovery, never supplied: written by a
     // `SetAssetColorDescription` whose provenance is `AgentAssumption`,
     // cleared by the revert that restores it, and refused outright on
@@ -1294,6 +1296,8 @@ pub struct LutAsset {
     pub domain_max_millionths: [i64; 3],
     /// Provenance.
     pub source: LutAssetSource,
+    #[serde(default, skip_serializing_if = "crate::WorkingSpace::is_sdr")]
+    pub authored_space: crate::WorkingSpace,
 }
 
 /// Per-channel field names used by [`validate_lut_asset`]'s domain rejections.

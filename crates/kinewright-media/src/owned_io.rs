@@ -13,8 +13,10 @@ use std::{
 };
 
 use ffmpeg_next as ffmpeg;
-use kinewright_core::{ColorDescription, MediaKind, Rational, TimeCode};
+use kinewright_core::{ColorDescription, HdrMetadataRecord, MediaKind, Rational, TimeCode};
 use kinewright_hash::Sha256;
+
+use crate::decode::hdr_metadata;
 
 #[cfg(test)]
 pub(crate) use bridge::set_decoder_colour_numbers_for_test;
@@ -161,6 +163,32 @@ impl DecodeInput {
             None => Ok(()),
         }
     }
+    pub(crate) fn picture_start(
+        &self,
+        video: &ffmpeg::Stream<'_>,
+        source: Option<&CertifiedSource>,
+    ) -> Result<i64, kinewright_core::MediaError> {
+        let start = crate::decode::normalized_start(video.start_time());
+        let Self::Certified(input) = self else {
+            return Ok(start);
+        };
+        // When the Matroska probe runs out of packets before establishing a
+        // start, FFmpeg fills in the container's start and duration together.
+        if !self
+            .format()
+            .name()
+            .split(',')
+            .any(|name| name == "matroska")
+            || (video.duration() == i64::MIN && video.start_time() != i64::MIN)
+        {
+            return Ok(start);
+        }
+        let cursor = input.avio.cursor();
+        let source = source
+            .filter(|source| Arc::ptr_eq(&source.0, &cursor.source))
+            .ok_or(kinewright_core::MediaError::OwnedMediaOperationUnavailable)?;
+        source.first_picture(video, cursor).map_err(media_io_error)
+    }
     pub(crate) fn video(
         &mut self,
         frame: &ffmpeg::frame::Video,
@@ -283,10 +311,17 @@ pub struct CertifiedIdentity {
     pub table_sha256: [u8; 32],
 }
 
+struct PictureOrigin {
+    codec: ffmpeg::codec::Id,
+    time_base: ffmpeg::Rational,
+    timestamp: i64,
+}
+
 struct Source {
     read_authority: Option<ReadAuthority>,
     file: File,
     verified_identity: OnceLock<memo::FileIdentity>,
+    picture_origins: [OnceLock<PictureOrigin>; MAX_CERTIFIED_STREAMS],
     certified_stamp: memo::FileStamp,
     failure: Mutex<Option<OwnedIoError>>,
     identity: CertifiedIdentity,
@@ -471,6 +506,7 @@ impl CertifiedSource {
                 certified_stamp: memo::FileStamp::of_file(&file)?,
                 file,
                 verified_identity: OnceLock::new(),
+                picture_origins: [const { OnceLock::new() }; MAX_CERTIFIED_STREAMS],
                 failure: Mutex::new(None),
                 identity: CertifiedIdentity {
                     source_sha256,
@@ -593,6 +629,7 @@ impl CertifiedSource {
             position: 0,
             failure: None,
             interrupted: false,
+            picture_budget: None,
             cancel,
             _charge: charge,
             #[cfg(any(test, feature = "test-util"))]
@@ -688,6 +725,7 @@ impl CertifiedSource {
             kind,
             resolution: None,
             color_description: ColorDescription::unknown(),
+            hdr_source_metadata: Vec::new(),
         };
         if let Some(index) = video_index {
             let stream = input.format.stream(index).ok_or_else(|| {
@@ -696,6 +734,7 @@ impl CertifiedSource {
             let time_base = stream.time_base();
             let stream_duration = stream.duration();
             let mut rotation = crate::decode::stream_rotation(&stream).map_err(decoder_error)?;
+            result.hdr_source_metadata = hdr_metadata::stream_records(&stream);
             let rate = [stream.avg_frame_rate(), stream.rate()]
                 .into_iter()
                 .find_map(|rate| {
@@ -727,6 +766,7 @@ impl CertifiedSource {
             let frame = video
                 .next_frame()?
                 .ok_or_else(|| decoder_error("video has no decoded frame"))?;
+            hdr_metadata::append_first_frame(&mut result.hdr_source_metadata, &frame);
             if still {
                 let mut cursor =
                     self.cursor_with_cancellation(video.input.avio.cursor().cancel.clone())?;
@@ -819,8 +859,80 @@ impl CertifiedSource {
                 byte_len: Some(self.0.identity.source_length),
             },
             color_description: probe.color_description,
+            hdr_source_metadata: probe.hdr_source_metadata,
             assumed_from: None,
         })
+    }
+
+    // A second decoder can exceed the shared budget while picture and
+    // sound are open together. Keep just the verified stamp on this pin.
+    fn first_picture(
+        &self,
+        video: &ffmpeg::Stream<'_>,
+        reader: &VerifiedCursor,
+    ) -> Result<i64, OwnedIoError> {
+        let index = video.index();
+        self.check_selected(index, true)?;
+        let slot = self
+            .0
+            .picture_origins
+            .get(index)
+            .ok_or_else(|| decoder_error("missing selected video stream"))?;
+        if let Some(origin) = slot.get() {
+            self.check_read_authority().map_err(authority_error)?;
+            if reader.interrupted {
+                return Err(OwnedIoError::TemporarilyUnavailable);
+            }
+            if let Some(error) = &reader.failure {
+                return Err(error.clone());
+            }
+            if reader
+                .cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+                || kinewright_core::AgentCancel::current()
+                    .is_some_and(|cancel| cancel.is_cancelled())
+            {
+                return Err(OwnedIoError::Cancelled);
+            }
+            self.check_quarantine()?;
+            self.verify_unchanged()?;
+            if origin.codec != video.parameters().id() || origin.time_base != video.time_base() {
+                return Err(decoder_error("selected picture changed"));
+            }
+            return Ok(origin.timestamp);
+        }
+
+        // An independent cursor keeps the admitted stamps and queued audio intact.
+        let mut cursor = self.cursor_with_cancellation(reader.cancel.clone())?;
+        cursor.picture_budget = Some(PictureBudget {
+            bytes: 8 * CHUNK_BYTES,
+            packets: 512,
+        });
+        let (format, avio) = bridge::open(cursor)?;
+        let mut input = CertifiedInput::from_parts(format, avio);
+        input.check_uninterrupted()?;
+        bridge::prepare_stream_table(&mut input.format)?;
+        if input.format.stream(index).is_none_or(|stream| {
+            stream.time_base() != video.time_base()
+                || stream.parameters().id() != video.parameters().id()
+        }) {
+            return Err(decoder_error("selected picture changed"));
+        }
+        let mut decoder = self.video_decoder(index, input)?;
+        let frame = decoder.next_frame();
+        decoder.input.check_uninterrupted()?;
+        let timestamp = frame?
+            .filter(|frame| !frame.is_corrupt() && !frame.has_decode_errors())
+            .and_then(|frame| frame.timestamp())
+            .ok_or_else(|| decoder_error("missing first picture timestamp"))?;
+        self.verify_unchanged()?;
+        let _ = slot.set(PictureOrigin {
+            codec: video.parameters().id(),
+            time_base: video.time_base(),
+            timestamp,
+        });
+        Ok(timestamp)
     }
 
     pub fn open_video(
@@ -829,7 +941,14 @@ impl CertifiedSource {
         cancel: Arc<AtomicBool>,
     ) -> Result<CertifiedVideoDecoder, OwnedIoError> {
         self.check_selected(stream_index, true)?;
-        let mut input = CertifiedInput::open(self, Some(cancel))?;
+        self.video_decoder(stream_index, CertifiedInput::open(self, Some(cancel))?)
+    }
+
+    fn video_decoder(
+        &self,
+        stream_index: usize,
+        mut input: CertifiedInput,
+    ) -> Result<CertifiedVideoDecoder, OwnedIoError> {
         let stream = input
             .format
             .stream(stream_index)
@@ -916,6 +1035,11 @@ struct Slot {
     bytes: Vec<u8>,
 }
 
+struct PictureBudget {
+    bytes: usize,
+    packets: usize,
+}
+
 /// Four private slots, scoped to one complete source/table identity and logical cursor.
 pub struct VerifiedCursor {
     source: Arc<Source>,
@@ -926,6 +1050,7 @@ pub struct VerifiedCursor {
     /// Whether a read was ever refused for a moment. `FFmpeg` may have taken
     /// that for the end of the file.
     interrupted: bool,
+    picture_budget: Option<PictureBudget>,
     cancel: Option<Arc<AtomicBool>>,
     _charge: LifetimeGuard,
     #[cfg(any(test, feature = "test-util"))]
@@ -1016,6 +1141,13 @@ impl VerifiedCursor {
         if output.is_empty() || self.position == self.source.identity.source_length {
             return Ok(0);
         }
+        let length = match &self.picture_budget {
+            Some(budget) if budget.bytes == 0 => {
+                return self.fail(decoder_error("first picture exceeds read limit"));
+            }
+            Some(budget) => output.len().min(budget.bytes),
+            None => output.len(),
+        };
         let index = self.position / CHUNK_BYTES as u64;
         let slot = if let Some(slot) = self.slots.iter().position(|slot| slot.index == Some(index))
         {
@@ -1029,7 +1161,10 @@ impl VerifiedCursor {
             (self.source.identity.source_length - self.position).min(CHUNK_BYTES as u64),
         )
         .expect("bounded remaining bytes");
-        let count = output.len().min(CHUNK_BYTES - offset).min(remaining);
+        let count = length.min(CHUNK_BYTES - offset).min(remaining);
+        if let Some(budget) = &mut self.picture_budget {
+            budget.bytes -= count;
+        }
         output[..count].copy_from_slice(&self.slots[slot].bytes[offset..offset + count]);
         if let Err(error) = self.check() {
             output[..count].fill(0);
@@ -1148,6 +1283,7 @@ pub struct CertifiedProbe {
     pub kind: MediaKind,
     pub resolution: Option<(u32, u32)>,
     pub color_description: ColorDescription,
+    pub hdr_source_metadata: Vec<HdrMetadataRecord>,
 }
 
 /// The format context reads through `avio`'s context and cursor, so it must
@@ -1236,6 +1372,17 @@ impl CertifiedInput {
     fn packet(&mut self, stream_index: usize) -> Result<Option<ffmpeg::Packet>, OwnedIoError> {
         loop {
             self.check()?;
+            if let Some(budget) = &mut self.avio.cursor_mut().picture_budget {
+                if kinewright_core::AgentCancel::current()
+                    .is_some_and(|cancel| cancel.is_cancelled())
+                {
+                    return Err(OwnedIoError::Cancelled);
+                }
+                if budget.packets == 0 {
+                    return Err(decoder_error("first picture exceeds packet limit"));
+                }
+                budget.packets -= 1;
+            }
             let mut packet = ffmpeg::Packet::empty();
             let result = packet.read(&mut self.format);
             self.check()?;
@@ -2094,6 +2241,9 @@ impl TestHooks {
         }
     }
 }
+
+#[cfg(test)]
+mod hdr_metadata_tests;
 
 #[cfg(test)]
 mod tests {

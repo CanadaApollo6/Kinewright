@@ -74,6 +74,9 @@ impl ValidatedProbe {
         {
             return Err(bad);
         }
+        if !valid_hdr(&result.hdr_source_metadata, video) {
+            return Err(bad);
+        }
         let [n, d] = result.fps;
         if !valid_fps(n, d)
             || result.duration_frames <= 0
@@ -99,6 +102,72 @@ impl ValidatedProbe {
         Ok(Self(result))
     }
 }
+
+// Only the selected video and its first decoded frame can supply these records.
+fn valid_hdr(records: &[kinewright_core::HdrMetadataRecord], video: bool) -> bool {
+    use kinewright_core::HdrMetadataScope::{Frame, Stream};
+
+    if records.len() > 4 || (!video && !records.is_empty()) {
+        return false;
+    }
+    let mut frame_seen = false;
+    for (index, record) in records.iter().enumerate() {
+        match record.scope {
+            Stream if !frame_seen => {}
+            Frame(0) => frame_seen = true,
+            _ => return false,
+        }
+        if records[..index]
+            .iter()
+            .any(|prior| (prior.scope, prior.kind) == (record.scope, record.kind))
+            || !native_hdr_fields(record)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// A malformed source claim remains evidence. The helper can only emit native
+// integers, and the two mastering presence flags each govern a whole group.
+fn native_hdr_fields(record: &kinewright_core::HdrMetadataRecord) -> bool {
+    use kinewright_core::HdrMetadataKind::{ContentLight, MasteringDisplay};
+
+    const DISPLAY: [&str; 10] = [
+        "red_x",
+        "red_y",
+        "green_x",
+        "green_y",
+        "blue_x",
+        "blue_y",
+        "white_point_x",
+        "white_point_y",
+        "min_luminance",
+        "max_luminance",
+    ];
+    let keys: &[&str] = match (record.kind, record.fields.len()) {
+        (_, 0) => return true,
+        (ContentLight, 1) => &["max_content"],
+        (ContentLight, 2) => &["max_content", "max_average"],
+        (MasteringDisplay, 2) => &DISPLAY[8..],
+        (MasteringDisplay, 8) => &DISPLAY[..8],
+        (MasteringDisplay, 10) => &DISPLAY,
+        _ => return false,
+    };
+    keys.iter().all(|&key| {
+        record.fields.get(key).is_some_and(|raw| match record.kind {
+            ContentLight => decimal::<u32>(raw),
+            MasteringDisplay => raw
+                .split_once('/')
+                .is_some_and(|(n, d)| decimal::<i32>(n) && decimal::<i32>(d)),
+        })
+    })
+}
+
+fn decimal<T: std::str::FromStr + std::fmt::Display>(raw: &str) -> bool {
+    raw.len() <= 11 && raw.parse::<T>().is_ok_and(|value| value.to_string() == raw)
+}
+
 fn valid_fps(n: u32, d: u32) -> bool {
     n > 0 && d > 0 && u64::from(n) <= u64::from(d) * 4096 && gcd(n, d) == 1
 }

@@ -20,11 +20,11 @@ use wgpu::util::DeviceExt as _;
 use super::{
     Below, CompositorInput, CompositorLayer, Effect, FrameResources, LayerBindings, LayerMode,
     LayerParams, LayerRole, LutLibrary, MediaError, OUTPUT_FORMAT, PREMULTIPLIED_INPUT, Staging,
-    Step, TRACK_MATTE_INVERT, TexturePoolKey, draw_step, draw_word, params_for,
+    Step, TRACK_MATTE_INVERT, TexturePoolKey, draw_word, params_for,
     picture_place::{Canvas, ratio, single},
     pixel_coverage_edge,
 };
-use crate::color_pipeline::decode_bt709;
+use crate::color_pipeline::{GradeDomain, decode_bt709, decode_srgb};
 
 const SHADER_SOURCE: &str = include_str!("picture_passes.wgsl");
 
@@ -227,8 +227,12 @@ impl Pass {
 }
 
 /// A display-coded colour in linear light.
-fn linear(color: [f64; 3]) -> [f32; 3] {
-    single(color).map(decode_bt709)
+fn linear(color: [f64; 3], domain: GradeDomain) -> Result<[f32; 3], MediaError> {
+    if domain.is_hdr() {
+        domain.insert_graphic(single(color).map(decode_srgb))
+    } else {
+        Ok(single(color).map(decode_bt709))
+    }
 }
 
 /// Whether a track matte's word asks for what lies outside it.
@@ -419,7 +423,7 @@ enum PicturePass {
     /// Draw `FrameResources::layers[index]` alone into a clear raster.
     Layer {
         index: usize,
-        lit: bool,
+        replace: bool,
         target: wgpu::TextureView,
     },
     Filter {
@@ -504,10 +508,9 @@ impl super::Compositor {
         self.bind_last(layer.mode, raster, bindings, staging, last, lit)?;
         staging.pictures.push(job);
         let index = staging.layers.len() - 1;
-        let reads = layer.mode.is_special() || lit;
         Ok(Some(Staged {
             job: Step::Picture(staging.pictures.len() - 1),
-            draw: draw_step(index, reads, bindings.below != Below::Opaque),
+            draw: bindings.step(index),
             lit,
         }))
     }
@@ -604,9 +607,9 @@ impl super::Compositor {
                 multiview_mask: None,
             });
             match pass {
-                PicturePass::Layer { index, lit, .. } => {
-                    // Light is multiplied in by the shader and stored as it is.
-                    drawing.set_pipeline(if *lit {
+                PicturePass::Layer { index, replace, .. } => {
+                    // HDR and lit layers already multiplied in their coverage.
+                    drawing.set_pipeline(if *replace {
                         &self.replace_pipeline
                     } else {
                         &self.pipeline
@@ -661,7 +664,7 @@ impl Stages<'_, '_, '_> {
             let whole = canvas.part([0.0; 4]);
             self.blur(&canvas, blur, ratio(self.raster), whole);
         }
-        let canvas = self.halos(&canvas, effects);
+        let canvas = self.halos(&canvas, effects)?;
         Ok((canvas, whole.placed(false), true))
     }
 
@@ -707,7 +710,7 @@ impl Stages<'_, '_, '_> {
             self.draw_source(layer, &canvas, &shape(bare), true)?;
         }
         let silhouette = canvas;
-        let mut canvas = self.halos(&silhouette, effects);
+        let mut canvas = self.halos(&silhouette, effects)?;
         let screen_key = whole.key_method > 0.5 && whole.key_threshold >= 0.0;
         if dips && screen_key {
             // The subject itself sets the coverage of a keyed dip. Its colour
@@ -948,7 +951,12 @@ impl Stages<'_, '_, '_> {
 
     fn stage_word(&self, matte: Option<&(wgpu::TextureView, f32)>) -> f32 {
         let lit = if self.lit { LIT_INPUT } else { 0.0 };
-        lit + matte.map_or(0.0, |(_, word)| *word)
+        let clear = if self.bindings.domain.is_hdr() {
+            super::TRANSPARENT_BELOW
+        } else {
+            0.0
+        };
+        clear + lit + matte.map_or(0.0, |(_, word)| *word)
     }
 
     /// Draw a canvas into another one, shaped by the track matte.
@@ -991,7 +999,7 @@ impl Stages<'_, '_, '_> {
         params.blend_mode = self.stage_word(matte.as_ref());
         let bindings = LayerBindings {
             matte: matte.as_ref().map(|(view, word)| (view, *word)),
-            accumulator: &self.compositor.dummy_accumulator.0,
+            accumulator: None,
             below: Below::Opaque,
             part: Some(Part {
                 params,
@@ -1034,14 +1042,14 @@ impl Stages<'_, '_, '_> {
 
     /// Add the glows and lay the shadows under. Each is made from the canvas as
     /// it came, so none of them sees another.
-    fn halos(&mut self, canvas: &Canvas, effects: &PictureEffects) -> Canvas {
+    fn halos(&mut self, canvas: &Canvas, effects: &PictureEffects) -> Result<Canvas, MediaError> {
         let height = f64::from(self.raster.1);
         let [low, high] = canvas.all();
         let whole = Plane::of(canvas, &canvas.view, [low, high], true);
         let mut result = canvas.clone();
         for glow in &effects.glows {
             let light = self.texture(Place::Light, canvas.size);
-            let [red, green, blue] = linear(glow.tint);
+            let [red, green, blue] = linear(glow.tint, self.bindings.domain)?;
             let mut pass = Pass::reading(&whole, [0.0; 2], [1.0; 2]);
             pass.threshold = decode_bt709(single([glow.threshold])[0]);
             pass.lit = self.bindings.lit;
@@ -1076,12 +1084,12 @@ impl Stages<'_, '_, '_> {
             let blurred = self.blurred(&source, softness);
             let mut pass = blurred.onto_canvas(low);
             pass.shift = single(shift);
-            let [red, green, blue] = linear(shadow.color);
+            let [red, green, blue] = linear(shadow.color, self.bindings.domain)?;
             pass.color = [red, green, blue, single([shadow.opacity])[0]];
             result = self.onto(result, Filter::Shadow, &blurred.view, canvas, &pass);
         }
         self.lit |= !effects.glows.is_empty();
-        result
+        Ok(result)
     }
 
     /// Put one more thing on the finished part of a layer, which goes from one
@@ -1191,7 +1199,7 @@ impl Stages<'_, '_, '_> {
     fn push_layer(&mut self, canvas: &Canvas) {
         self.passes.push(PicturePass::Layer {
             index: self.staging.layers.len() - 1,
-            lit: self.lit,
+            replace: self.lit || self.bindings.domain.is_hdr(),
             target: canvas.view.clone(),
         });
     }

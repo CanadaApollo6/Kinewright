@@ -13,6 +13,7 @@
     reason = "synthetic test signals of a few seconds; a look is a set of switches"
 )]
 mod sample_audio;
+mod sample_speech;
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -2562,5 +2563,214 @@ fn ja1_s5a_fix2_pan_law_and_enable_curves_are_modelled() {
             row.row,
             row.findings
         );
+    }
+}
+
+#[test]
+fn hdr_picture_review_excludes_only_translucent_frames_over_a_backdrop() {
+    use kinewright_core::{
+        ColorContext, ColorMatrix, ColorPrimaries, ColorRange, ColorTransfer, SolidColor,
+    };
+    use picture::FrameState;
+
+    crate::initialize_ffmpeg().unwrap();
+    let directory = TempDirectory::new("cc8-review-backdrop");
+    let raw = directory.path("alpha.bgra");
+    // NUT preserves the 30 Hz time base. Matroska's millisecond tick
+    // delays frame 5 (167 ms) past its sampling instant (166 2/3 ms).
+    let path = directory.path("white.nut");
+    let pixels = [0_u8, 0, 128, 0, 255, 128].map(|a| [255, 255, 255, a].repeat(WIDTH * HEIGHT));
+    std::fs::write(&raw, pixels.concat()).unwrap();
+    run_ffmpeg(
+        &[
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "bgra",
+            "-s",
+            "128x72",
+            "-r",
+            "30",
+            "-i",
+            raw.to_str().unwrap(),
+            "-c:v",
+            "ffv1",
+            "-pix_fmt",
+            "bgra",
+        ],
+        &path,
+    );
+    let pinned = certify(&path);
+    let mut white = asset(&path, SPEECH, &pinned);
+    white.color_description.primaries = ColorPrimaries::Bt709;
+    white.color_description.transfer = ColorTransfer::Srgb;
+    white.color_description.matrix = ColorMatrix::Rgb;
+    white.color_description.range = ColorRange::Full;
+    let sources = Sources {
+        music: MediaAsset {
+            id: MUSIC,
+            ..white.clone()
+        },
+        speech: white,
+        pinned: Pinned(BTreeMap::from([(SPEECH, pinned)])),
+        directory,
+        look: Look::default(),
+        heads: Vec::new(),
+    };
+    let cut = Cut {
+        frames: 6,
+        parts: vec![Part {
+            source: 0..6,
+            at: 0,
+        }],
+        solid: Some(1..5),
+        ..standard_cut()
+    };
+    let (mut document, expectations) = frozen(&sources, &cut);
+    document.color_context = ColorContext::hdr_rec2020();
+    document.tracks.swap(0, 1);
+    document.tracks[0].clips[0].content = ClipContent::Solid(SolidColor {
+        r: 255,
+        g: 255,
+        b: 255,
+    });
+    // CC8 §6, 203 nits at white. Half coverage renders at
+    // 203 * (128/255)^1.2 nits, then maps to 65.61 nits for SDR.
+    let movie = encode(
+        &sources.directory,
+        "review",
+        &raw_frames(
+            [16, 224, 224, 224, 224, 200]
+                .into_iter()
+                .map(|code| vec![code; WIDTH * HEIGHT]),
+            false,
+        ),
+        &vec![0.0; sample_of_frame(6) * 2],
+        PLAIN,
+    );
+    let timing =
+        crate::inspect_review_output(File::open(&movie).unwrap(), &ExportCancellation::default())
+            .unwrap();
+    let settings = settings(&document, false);
+    let review = |doc: &Document| {
+        let inputs = ReviewScanInputs {
+            timing: &timing,
+            expectations: &expectations,
+            document: doc,
+            settings: &settings,
+            sources: &sources.pinned,
+        };
+        picture::scan(
+            &File::open(&movie).unwrap(),
+            &inputs,
+            &plan::Plan::new(&inputs),
+            &TechnicalScanConfig::default(),
+            &ExportCancellation::default(),
+        )
+        .unwrap()
+    };
+    let scan = review(&document);
+    let compared = FrameState::Compared;
+    let composite = FrameState::Excluded(ExclusionReason::Composited);
+    assert_eq!(
+        scan.frames.iter().map(|f| f.state).collect::<Vec<_>>(),
+        [
+            compared, composite, composite, composite, compared, compared
+        ],
+        "{:?}",
+        scan.reasons
+    );
+    assert!(scan.frames[0].mad < 0.01);
+    assert!(scan.frames[4].mad < 0.03);
+    let partial = &scan.frames[5];
+    assert!(
+        (partial.src.mean - 0.83895).abs() < 0.003,
+        "half coverage gave {}",
+        partial.src.mean
+    );
+    assert!(partial.mad < 0.01, "half coverage error {}", partial.mad);
+
+    // The same white plate is no backdrop when an empty track cuts it out.
+    // The file deliberately still contains the plate. Frame 2 is now a
+    // measurable mismatch. Inverting the matte brings the plate back.
+    let matte = TrackId(81);
+    document.tracks.insert(
+        0,
+        Track {
+            id: matte,
+            kind: TrackKind::Video,
+            name: None,
+            sync_lock: true,
+            clips: Vec::new(),
+        },
+    );
+    for invert in [false, true] {
+        document.tracks[1].clips[0].track_matte = Some(kinewright_core::TrackMatte {
+            track: matte,
+            channel: kinewright_core::MatteChannel::Alpha,
+            invert,
+        });
+        let scanned = review(&document);
+        let expected = if invert { composite } else { compared };
+        assert_eq!(
+            scanned.frames[2].state, expected,
+            "empty matte, invert={invert}"
+        );
+        if !invert {
+            // The synthetic file still contains the white plate at code 224.
+            // Without that plate, expect half white at 200 and black at 16.
+            for (frame, expected_code) in [(2, 200.), (1, 16.)] {
+                let expected = (224. - expected_code) / 219.;
+                let mad = scanned.frames[frame].mad;
+                assert!(
+                    (mad - expected).abs() < 0.01,
+                    "frame {frame} MAD {mad}, expected {expected}"
+                );
+            }
+        }
+        assert_eq!(scanned.frames[4].state, compared);
+        assert_eq!(scanned.frames[5].state, compared);
+    }
+
+    let underlay = &mut document.tracks[1].clips[0];
+    underlay.track_matte = None;
+    underlay.content = ClipContent::Adjustment;
+    let mut lift = effect(81, "color_wheels", true);
+    lift.parameters.insert(
+        "lift_master_basis_points".into(),
+        kinewright_core::ParamValue::Integer(1500),
+    );
+    underlay.effects.push(lift);
+    assert_eq!(
+        review(&document).frames[2].state,
+        composite,
+        "adjusted backdrop"
+    );
+    let mut adjustment = document.tracks[1].clips[0].effects[0].clone();
+    for (label, enabled, bypass, lift) in [
+        ("disabled", false, 0, 1500),
+        ("bypassed", true, 1, 1500),
+        ("neutral", true, 0, 0),
+    ] {
+        adjustment.enabled = enabled;
+        for (parameter, value) in [("bypass", bypass), ("lift_master_basis_points", lift)] {
+            adjustment.parameters.insert(
+                parameter.into(),
+                kinewright_core::ParamValue::Integer(value),
+            );
+        }
+        document.tracks[1].clips[0].effects[0] = adjustment.clone();
+        let scanned = review(&document);
+        for (frame, code) in [(1, 16.), (2, 200.)] {
+            let result = &scanned.frames[frame];
+            assert_eq!(
+                result.state, compared,
+                "{label} adjustment on frame {frame}"
+            );
+            assert!(
+                (result.mad - (224. - code) / 219.).abs() < 0.01,
+                "{label} adjustment on frame {frame}"
+            );
+        }
     }
 }

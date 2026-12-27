@@ -19,11 +19,12 @@ fn drawn(
             DecodeStrategy::Seek,
         )
         .unwrap();
+    let target = FrameTarget::sdr(document, at, raster);
     let with = renderer
-        .render_staged_delivery(document, at, raster, &staged, None)
+        .render_staged_delivery(target, &staged, None)
         .unwrap();
     let without = renderer
-        .render_without_shot_layer((document, at, raster), &mut staged, path)
+        .render_without_shot_layer(target, &mut staged, path)
         .unwrap();
     changed(&with, &without, raster)
 }
@@ -394,8 +395,9 @@ fn a_graphic_put_back_beside_its_time_brings_no_fade_colour() {
                 DecodeStrategy::Seek,
             )
             .unwrap();
+        let target = FrameTarget::sdr(&document, at, raster);
         let without = renderer
-            .render_staged_delivery(&document, at, raster, &staged, None)
+            .render_staged_delivery(target, &staged, None)
             .unwrap();
         let injected = renderer
             .stage_shot_layer_for_boundary(
@@ -407,7 +409,7 @@ fn a_graphic_put_back_beside_its_time_brings_no_fade_colour() {
             .unwrap()
             .unwrap();
         let with = renderer
-            .render_with_shot_layer_injected((&document, at, raster), &staged, &injected)
+            .render_with_shot_layer_injected(target, &staged, &injected)
             .unwrap();
         assert_eq!(changed(&with, &without, raster), Some(words), "{from}");
     }

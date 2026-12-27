@@ -196,7 +196,7 @@ fn bright(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         }
     }
     let tinted = mix(light, job.color.rgb * peak, job.color.a);
-    return rounded(vec4<f32>(tinted * glows, 0.0));
+    return stored(vec4<f32>(tinted * glows, 0.0));
 }
 
 // Added to the picture, which covers no more for it.

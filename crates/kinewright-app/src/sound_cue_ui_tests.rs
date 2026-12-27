@@ -23,6 +23,7 @@ fn asset(id: AssetId, kind: MediaKind, frames: i64) -> MediaAsset {
         resolution: (kind == MediaKind::Video).then_some((1_920, 1_080)),
         source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
         color_description: kinewright_core::ColorDescription::default(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     }
 }

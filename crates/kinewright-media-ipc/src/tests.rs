@@ -150,6 +150,7 @@ fn probe() -> ProbeResult {
         fps: [30, 1],
         kind: Kind::Video,
         resolution: Some([1920, 1080]),
+        hdr_source_metadata: Vec::new(),
         color: Color {
             primaries: kinewright_core::ColorPrimaries::Unknown,
             transfer: kinewright_core::ColorTransfer::Unknown,
@@ -201,6 +202,147 @@ fn metadata_bounds_and_actual_domain_consumer() {
     let mut jpeg = probe();
     jpeg.color.matrix = kinewright_core::ColorMatrix::Bt470Bg;
     assert!(ValidatedProbe::new(jpeg).is_ok());
+}
+
+#[test]
+fn hdr_reply_omits_absent_records_and_retains_native_claims() {
+    use kinewright_core::{
+        HdrMetadataKind::{ContentLight, MasteringDisplay},
+        HdrMetadataRecord,
+        HdrMetadataScope::{Frame, Stream},
+        HdrMetadataStatus::{Malformed, Partial},
+    };
+
+    let mut result = probe();
+    let sdr = serde_json::to_value(&result).unwrap();
+    assert!(sdr.get("hdr_source_metadata").is_none());
+    assert!(
+        serde_json::from_value::<ProbeResult>(sdr)
+            .unwrap()
+            .hdr_source_metadata
+            .is_empty()
+    );
+
+    result.hdr_source_metadata = vec![
+        HdrMetadataRecord {
+            scope: Stream,
+            kind: MasteringDisplay,
+            fields: [
+                ("min_luminance".into(), "50/10000".into()),
+                ("max_luminance".into(), "10000000/10000".into()),
+            ]
+            .into(),
+        },
+        HdrMetadataRecord {
+            scope: Frame(0),
+            kind: ContentLight,
+            fields: [
+                ("max_content".into(), "1000".into()),
+                ("max_average".into(), "4294967295".into()),
+            ]
+            .into(),
+        },
+    ];
+    let mut bytes = encoded(Message::Ready {});
+    bytes.extend(encoded(Message::ProbeResult {
+        result: Box::new(result.clone()),
+    }));
+    let mut reader = bytes.as_slice();
+    let mut session = ProbeSession::new(1, 2, [Some(0), None]);
+    session.accept(read_frame(&mut reader).unwrap()).unwrap();
+    let reply = session
+        .accept(read_frame(&mut reader).unwrap())
+        .unwrap()
+        .unwrap();
+    let records = &reply.metadata().hdr_source_metadata;
+    assert_eq!(*records, result.hdr_source_metadata);
+    assert_eq!(records[0].status(), Partial);
+    assert_eq!(records[1].status(), Malformed);
+}
+
+#[test]
+fn hdr_reply_rejects_records_the_selected_video_probe_cannot_emit() {
+    use kinewright_core::{
+        HdrMetadataKind::{ContentLight, MasteringDisplay},
+        HdrMetadataRecord,
+        HdrMetadataScope::{Frame, Stream},
+    };
+    let light = HdrMetadataRecord {
+        scope: Stream,
+        kind: ContentLight,
+        fields: [
+            ("max_content".into(), "1000".into()),
+            ("max_average".into(), "400".into()),
+        ]
+        .into(),
+    };
+    let frame = HdrMetadataRecord {
+        scope: Frame(0),
+        ..light.clone()
+    };
+    let reject = |records| {
+        let mut result = probe();
+        result.hdr_source_metadata = records;
+        assert_eq!(
+            ValidatedProbe::new(result).unwrap_err(),
+            MediaSandboxError::ProtocolViolation
+        );
+    };
+    reject(vec![light.clone(); 5]);
+    reject(vec![frame.clone(), frame.clone()]);
+    reject(vec![frame, light.clone()]);
+    reject(vec![HdrMetadataRecord {
+        scope: Frame(1),
+        ..light.clone()
+    }]);
+    for raw in ["4294967296", "-1", "+1", "01", "2/3", "NaN", "1\n", ""] {
+        let mut bad = light.clone();
+        bad.fields.insert("max_content".into(), raw.into());
+        reject(vec![bad]);
+    }
+    let mut extra = light.clone();
+    extra.fields.insert("other".into(), "1".into());
+    reject(vec![extra]);
+    for raw in [
+        "1",
+        "2147483648/1",
+        "-2147483649/1",
+        "1/2147483648",
+        "0/1/2",
+        "1e3/1",
+    ] {
+        reject(vec![HdrMetadataRecord {
+            scope: Stream,
+            kind: MasteringDisplay,
+            fields: [
+                ("min_luminance".into(), "0/1".into()),
+                ("max_luminance".into(), raw.into()),
+            ]
+            .into(),
+        }]);
+    }
+    reject(vec![HdrMetadataRecord {
+        scope: Stream,
+        kind: MasteringDisplay,
+        fields: [
+            ("red_x".into(), "1/2".into()),
+            ("blue_x".into(), "1/2".into()),
+        ]
+        .into(),
+    }]);
+
+    let mut audio = probe();
+    audio.kind = Kind::Audio;
+    audio.streams[0].kind = StreamKind::Audio;
+    audio.streams[0].average_frame_rate = [0, 1];
+    audio.audio_stream = audio.video_stream.take();
+    audio.resolution = None;
+    assert!(ValidatedProbe::new(audio.clone()).is_ok());
+    audio.hdr_source_metadata.push(light);
+    assert_eq!(
+        ValidatedProbe::new(audio).unwrap_err(),
+        MediaSandboxError::ProtocolViolation
+    );
 }
 
 #[test]

@@ -41,6 +41,7 @@ fn project() -> Document {
             resolution: Some(WIDE),
             source_fingerprint: MediaSourceFingerprint::unknown(),
             color_description: ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         }],
         fps: Rational::new(30, 1).unwrap(),

@@ -14,12 +14,13 @@ use std::{
 
 use eframe::egui;
 use kinewright_core::{
-    Analysis, AssetId, ClipContent, ClipId, ColorStage, Command, CompositeId, Document, EffectId,
-    IncidentCode, IncidentEvidence, IncidentObservation, IncidentSubject, LabelIncident, LutAsset,
-    LutAssetId, MediaAsset, MediaAvailabilityKind, MediaAvailabilityStatus, MediaCacheClearResult,
-    MediaCacheFamily, MediaCacheFamilyStatus, MediaError, MediaKind, MediaSourceFingerprint,
-    Operation, RejectionIncident, RelinkCandidate, ThreePointMode, TimeCode, TimelineRevision,
-    TrackId,
+    Analysis, AssetId, ClipContent, ClipId, ColorStage, Command, CompositeId, Document, Effect,
+    EffectId, IncidentCode, IncidentEvidence, IncidentObservation, IncidentSubject, Keyframe,
+    LUT_ASSET_ID_PARAMETER, LabelIncident, LutAsset, LutAssetId, LutNodeParams, MediaAsset,
+    MediaAvailabilityKind, MediaAvailabilityStatus, MediaCacheClearResult, MediaCacheFamily,
+    MediaCacheFamilyStatus, MediaError, MediaKind, MediaSourceFingerprint, Operation,
+    RejectionIncident, RelinkCandidate, ThreePointMode, TimeCode, TimelineRevision, TrackId,
+    WorkingSpace,
 };
 use kinewright_media::{LutAssetImport, LutStore};
 
@@ -29,6 +30,9 @@ use crate::{
     project::session_index_by_id,
     theme::{self, color, space, type_size},
 };
+
+mod lut_choice;
+pub(crate) use lut_choice::{LutImportChoice, lut_space_buttons};
 
 #[derive(Debug)]
 pub(crate) struct RelinkProbeResponse {
@@ -1814,23 +1818,20 @@ impl KinewrightApp {
     }
 }
 
-/// One finished `.cube` import, delivered from the worker thread.
+type LutImportResult = Result<(LutAssetImport, WorkingSpace), (PathBuf, MediaError)>;
+
+/// One file or a group of dropped cubes, in the order the user chose them.
 ///
 /// Parsing, hashing, and the store write are the same worker-thread shape M41
 /// established for the relink probe: a 65³ `.cube` is about 7.5 MB of text and
 /// hashing it on the UI thread would stutter (CC4 §13).
 #[derive(Debug)]
 pub(crate) struct LutImportResponse {
-    pub(crate) session_id: u64,
-    pub(crate) path: PathBuf,
-    /// What the caller wanted the imported bytes for, carried through the
-    /// worker so a conversion cannot be mistaken for a plain import.
-    pub(crate) intent: LutImportIntent,
-    /// The store the worker actually wrote into, captured when the import
-    /// started. A Save As that completes mid-import moves the session's root,
-    /// so the handler has to compare and re-place the bytes (CC4 §2.2).
-    pub(crate) store: LutStore,
-    pub(crate) result: Result<LutAssetImport, MediaError>,
+    context: LutEditContext,
+    intent: LutImportIntent,
+    /// Save As may have moved the project since the worker wrote these bytes.
+    store: LutStore,
+    results: Vec<LutImportResult>,
 }
 
 /// One finished `Locate file…` restore, delivered from the worker thread.
@@ -1845,6 +1846,141 @@ pub(crate) struct LutRestoreResponse {
     pub(crate) result: Result<PathBuf, MediaError>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LutEditContext {
+    session_id: u64,
+    timeline: CompositeId,
+    revision: TimelineRevision,
+    selection: crate::selection::Selection,
+    view: Arc<Document>,
+}
+
+impl LutEditContext {
+    fn space(&self) -> WorkingSpace {
+        self.view.color_context.management.working_reference.space
+    }
+
+    fn target(&self, id: ClipId) -> Option<(TrackId, &kinewright_core::Clip)> {
+        self.view.tracks.iter().find_map(|track| {
+            let clip = track.clips.iter().find(|clip| clip.id == id)?;
+            Some((track.id, clip))
+        })
+    }
+
+    fn accepts_import(&self, current: &Self, intent: &LutImportIntent) -> bool {
+        if self.session_id != current.session_id
+            || self.timeline != current.timeline
+            || self.selection != current.selection
+            || self.view.color_context.management.working_reference
+                != current.view.color_context.management.working_reference
+        {
+            return false;
+        }
+        if self.revision == current.revision {
+            return true;
+        }
+
+        // Sibling drops can publish media and place clips while the chooser is
+        // open. Only a fresh insertion can be replanned on the newer document.
+        let LutImportIntent::Apply { clip, .. } = intent else {
+            return false;
+        };
+        let Some(id) = clip else {
+            return true;
+        };
+        let Some((track, original)) = self.target(*id) else {
+            return false;
+        };
+        let asset = original.asset;
+        current.target(*id) == Some((track, original))
+            && self.view.fps == current.view.fps
+            && self.view.resolution == current.view.resolution
+            && self.view.asset(asset) == current.view.asset(asset)
+            && self.view.color_context.management.sources.get(&asset)
+                == current.view.color_context.management.sources.get(&asset)
+    }
+}
+
+impl KinewrightApp {
+    pub(crate) fn lut_edit_context(&self) -> LutEditContext {
+        let session = self.focused();
+        LutEditContext {
+            session_id: session.id,
+            timeline: session.open_timeline(),
+            revision: session.revision,
+            selection: session.selection(),
+            view: Arc::clone(session.view()),
+        }
+    }
+}
+
+/// A static binding or the Hold key that supplies the displayed look.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LutReplacement {
+    clip: ClipId,
+    effect: EffectId,
+    at: Option<TimeCode>,
+    pub(crate) asset: LutAssetId,
+    key: Option<Keyframe>,
+}
+
+impl LutReplacement {
+    pub(crate) fn base(clip: ClipId, effect: &Effect) -> Self {
+        Self {
+            clip,
+            effect: effect.id,
+            at: None,
+            asset: LutNodeParams::from_effect(effect).lut_asset_id,
+            key: None,
+        }
+    }
+
+    fn matches(self, effect: &Effect) -> bool {
+        let binding = match self.at {
+            Some(at) => Self::sample(self.clip, effect, at),
+            None => Self::base(self.clip, effect),
+        };
+        self == binding
+    }
+
+    pub(crate) fn sample(clip: ClipId, effect: &Effect, at: TimeCode) -> Self {
+        // Hold curves extend the first key backwards and the last key forwards.
+        let key = effect
+            .keyframes
+            .get(LUT_ASSET_ID_PARAMETER)
+            .and_then(|curve| {
+                let right = curve.keyframes.partition_point(|key| key.at <= at);
+                curve.keyframes.get(right.saturating_sub(1)).copied()
+            });
+        let asset = key.map_or_else(
+            || LutNodeParams::from_effect(effect).lut_asset_id,
+            |key| LutAssetId(u64::try_from(key.value).unwrap_or_default()),
+        );
+        Self {
+            clip,
+            effect: effect.id,
+            at: Some(at),
+            asset,
+            key,
+        }
+    }
+
+    pub(crate) fn operation(self, id: LutAssetId) -> Operation {
+        match self.key {
+            Some(key) => Operation::UpsertEffectKeyframe {
+                clip: self.clip,
+                effect: self.effect,
+                name: LUT_ASSET_ID_PARAMETER.into(),
+                key: Keyframe {
+                    value: crate::inspector_ui::lut_asset_parameter_value(id),
+                    ..key
+                },
+            },
+            None => crate::inspector_ui::lut_asset_param_operation(self.clip, self.effect, id),
+        }
+    }
+}
+
 /// Why an import was started, which decides the batch its success submits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LutImportIntent {
@@ -1855,17 +1991,31 @@ pub(crate) enum LutImportIntent {
         stage: ColorStage,
     },
     /// Retarget one existing LUT node onto the imported asset (`Replace…`).
-    Retarget { clip: ClipId, effect: EffectId },
+    Retarget {
+        target: LutReplacement,
+        expected: TimelineRevision,
+    },
     /// Import the external `.cube` a legacy `cube_lut` names, then convert
     /// that node in the same undoable batch (CC4 §9).
     ConvertLegacy { clip: ClipId, effect: EffectId },
 }
 
 impl LutImportIntent {
+    pub(crate) fn command(&self, operations: Vec<Operation>) -> Command {
+        match self {
+            Self::Retarget { expected, .. } => Command::DoBatchIfRevision {
+                expected: *expected,
+                operations,
+            },
+            _ => Command::DoBatch(operations),
+        }
+    }
+
     const fn clip(&self) -> Option<ClipId> {
         match self {
             Self::Apply { clip, .. } => *clip,
-            Self::Retarget { clip, .. } | Self::ConvertLegacy { clip, .. } => Some(*clip),
+            Self::Retarget { target, .. } => Some(target.clip),
+            Self::ConvertLegacy { clip, .. } => Some(*clip),
         }
     }
 }
@@ -1898,12 +2048,19 @@ pub(crate) const PROJECT_NOT_SAVED_MESSAGE: &str = "project_not_saved: save the 
 pub(crate) fn lut_import_operations(
     document: &Document,
     import: LutAssetImport,
+    authored_space: WorkingSpace,
     intent: &LutImportIntent,
 ) -> Result<LutImportBatch, String> {
     let id = document
         .next_lut_asset_id()
         .map_err(|error| error.to_string())?;
-    let asset = import.into_lut_asset(id);
+    let mut asset = import.into_lut_asset(id);
+    asset.authored_space = authored_space;
+    if let LutImportIntent::Retarget { target, .. } = intent
+        && let Some(previous) = document.lut_asset(target.asset)
+    {
+        asset.authored_space = previous.authored_space;
+    }
     let mut batch = LutImportBatch {
         operations: vec![Operation::AddLutAsset {
             asset: asset.clone(),
@@ -1924,16 +2081,23 @@ pub(crate) fn lut_import_operations(
                 )),
             None => batch.target_lost = Some(format!("clip {clip} no longer exists")),
         },
-        LutImportIntent::Retarget { clip, effect } => {
-            if lut_node_exists(document, *clip, *effect) {
-                batch
-                    .operations
-                    .push(crate::inspector_ui::lut_asset_param_operation(
-                        *clip, *effect, id,
+        LutImportIntent::Retarget { target, .. } => {
+            let node = document
+                .clip(target.clip)
+                .and_then(|clip| clip.effects.iter().find(|node| node.id == target.effect));
+            match node {
+                Some(node)
+                    if kinewright_core::is_lut_color_node(&node.name) && target.matches(node) =>
+                {
+                    batch.operations.push(target.operation(id));
+                }
+                Some(_) => return Err("The look changed. Choose Replace again.".into()),
+                None => {
+                    batch.target_lost = Some(format!(
+                        "effect {} on clip {} no longer exists",
+                        target.effect, target.clip
                     ));
-            } else {
-                batch.target_lost =
-                    Some(format!("effect {effect} on clip {clip} no longer exists"));
+                }
             }
         }
         LutImportIntent::ConvertLegacy { clip, effect } => {
@@ -1959,6 +2123,27 @@ pub(crate) fn lut_import_operations(
         }
     }
     Ok(batch)
+}
+
+fn plan_lut_imports(
+    mut document: Arc<Document>,
+    imports: Vec<(LutAssetImport, WorkingSpace)>,
+    intent: &LutImportIntent,
+) -> Result<Vec<LutImportBatch>, String> {
+    let mut batches = Vec::with_capacity(imports.len());
+    let mut imports = imports.into_iter();
+    while let Some((import, space)) = imports.next() {
+        let batch = lut_import_operations(&document, import, space, intent)?;
+        // The next file must see the asset and effect IDs allocated by this one.
+        if !imports.as_slice().is_empty() {
+            for op in &batch.operations {
+                op.apply_to_unpublished(Arc::make_mut(&mut document))
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        batches.push(batch);
+    }
+    Ok(batches)
 }
 
 /// What one successful import submits, and whether the node it was meant for
@@ -2071,13 +2256,6 @@ pub(crate) fn import_realignment_failure(
         })
 }
 
-/// Whether one effect is still on one clip.
-fn lut_node_exists(document: &Document, clip: ClipId, effect: EffectId) -> bool {
-    document
-        .clip(clip)
-        .is_some_and(|clip| clip.effects.iter().any(|node| node.id == effect))
-}
-
 /// The typed human message for one import or restore failure (CC4 §2.5, §7).
 ///
 /// The store and parser errors already carry `code`, the offending 1-based
@@ -2090,11 +2268,12 @@ pub(crate) fn lut_failure_message(path: &Path, error: &MediaError) -> String {
 impl KinewrightApp {
     /// `Replace…` on a missing or changed asset: import a different LUT and
     /// retarget the node that referenced the old one (CC4 §2.3).
-    pub(crate) fn choose_lut_replacement(&mut self, clip: ClipId, effect: EffectId) {
+    pub(crate) fn choose_lut_replacement(&mut self, target: LutReplacement) {
+        let expected = self.focused().revision;
         let Some(path) = choose_lut_file() else {
             return;
         };
-        self.start_lut_import(path, LutImportIntent::Retarget { clip, effect });
+        self.start_lut_import(path, LutImportIntent::Retarget { target, expected });
     }
 
     /// Import the external `.cube` a legacy `cube_lut` names so the conversion
@@ -2137,34 +2316,65 @@ impl KinewrightApp {
         }
     }
 
-    /// Parse, hash, and store one `.cube` on a named worker thread (CC4 §7).
-    pub(crate) fn start_lut_import(&mut self, path: PathBuf, intent: LutImportIntent) {
+    fn lut_import_store(&mut self) -> Option<LutStore> {
         if self.focused().studio_host_managed() {
             self.status =
                 "Importing a look is unavailable in Studio until its bytes can be admitted.".into();
-            return;
+            return None;
+        }
+        if self.refuse_ja1_manual_edit() {
+            return None;
         }
         let Some(store) = self.focused().lut_store.clone() else {
-            // Appendix B row 94: the store root is the project's.
             let reason = self
                 .focused()
                 .lut_store_unavailable_reason()
                 .unwrap_or_else(|| PROJECT_NOT_SAVED_MESSAGE.to_owned());
             self.note_label(LabelIncident::Look, IncidentSubject::Project, reason);
+            return None;
+        };
+        Some(store)
+    }
+
+    pub(crate) fn start_lut_import_as(
+        &mut self,
+        path: PathBuf,
+        authored_space: WorkingSpace,
+        intent: LutImportIntent,
+    ) {
+        self.start_lut_import_batch(vec![(path, authored_space)], intent);
+    }
+
+    fn start_lut_import_batch(
+        &mut self,
+        files: Vec<(PathBuf, WorkingSpace)>,
+        intent: LutImportIntent,
+    ) {
+        let Some(store) = self.lut_import_store() else {
             return;
         };
-        let session_id = self.focused().id;
+        let Some((path, _)) = files.first() else {
+            return;
+        };
+        let context = self.lut_edit_context();
         let result_tx = self.lut_import_tx.clone();
         self.lut_worker_pending = self.lut_worker_pending.saturating_add(1);
         self.status = format!("Importing look {}…", path.display());
         let spawn = self.spawn_media_worker("kinewright-lut-import", move || {
-            let result = store.import_lut_asset(&path);
+            let results = files
+                .into_iter()
+                .map(|(path, space)| {
+                    store
+                        .import_lut_asset(&path)
+                        .map(|import| (import, space))
+                        .map_err(|error| (path, error))
+                })
+                .collect();
             let _ = result_tx.send(LutImportResponse {
-                session_id,
-                path,
+                context,
                 intent,
                 store,
-                result,
+                results,
             });
         });
         if let Err(error) = spawn {
@@ -2240,38 +2450,74 @@ impl KinewrightApp {
         }
     }
 
+    fn lut_import_project(&mut self, response: &LutImportResponse) -> Option<usize> {
+        let project_index = session_index_by_id(response.context.session_id, &self.projects)?;
+        let project = &self.projects[project_index];
+        if project.studio_host_managed() {
+            self.status = "Importing a look is unavailable in Studio until its bytes can be admitted. Your current looks are unchanged.".into();
+            return None;
+        }
+        if project.ja1_read_only() {
+            self.status = "Look import is paused while the save or recovery is resolved.".into();
+            return None;
+        }
+        let reference = project.document.color_context.management.working_reference;
+        if matches!(response.intent, LutImportIntent::Apply { .. })
+            && (reference.space != response.context.space()
+                || (reference.space == WorkingSpace::Hdr2020
+                    && !response
+                        .context
+                        .accepts_import(&self.lut_edit_context(), &response.intent)))
+        {
+            self.status = "Look import cancelled. The project or selection changed.".into();
+            return None;
+        }
+        if let LutImportIntent::Retarget { target, expected } = response.intent
+            && project.revision != expected
+        {
+            self.note_observation(IncidentObservation::revision_conflict(
+                IncidentSubject::LutAsset(target.asset),
+                expected,
+                project.revision,
+            ));
+            return None;
+        }
+        Some(project_index)
+    }
+
+    fn successful_lut_imports(
+        &mut self,
+        results: Vec<LutImportResult>,
+    ) -> Vec<(LutAssetImport, WorkingSpace)> {
+        let mut imports = Vec::with_capacity(results.len());
+        for result in results {
+            match result {
+                Ok(import) => imports.push(import),
+                Err((path, error)) => {
+                    let observation = self.lut_media_observation(
+                        IncidentSubject::Project,
+                        lut_failure_message(&path, &error),
+                        &error,
+                    );
+                    self.note_observation(observation);
+                }
+            }
+        }
+        imports
+    }
+
     fn handle_lut_import_response(&mut self, response: LutImportResponse) {
         self.lut_worker_pending = self.lut_worker_pending.saturating_sub(1);
-        let Some(project_index) = session_index_by_id(response.session_id, &self.projects) else {
+        let Some(project_index) = self.lut_import_project(&response) else {
             return;
         };
-        if self.projects[project_index].studio_host_managed() {
-            self.status = "Importing a look is unavailable in Studio until its bytes can be admitted. Your current looks are unchanged.".into();
+        let total = response.results.len();
+        let imports = self.successful_lut_imports(response.results);
+        let imported = imports.len();
+        if imported == 0 {
+            self.status = "Look import failed.".into();
             return;
         }
-        if self.projects[project_index].ja1_read_only() {
-            self.status = "Look import is paused while the save or recovery is resolved.".into();
-            return;
-        }
-        let import = match response.result {
-            Ok(import) => import,
-            // Appendix B row 99, amended by erratum `IN1b`-C-R52: the import
-            // that would have minted a `LutAssetId` is the thing that failed,
-            // so there is no look to state this against and the store root is
-            // the project's. `MediaError` evidence, and `look_unclassified`
-            // until cut item 2 lands the per-variant `LutStoreErrorCode` codes
-            // (`IN1b` §12).
-            Err(error) => {
-                let observation = self.lut_media_observation(
-                    IncidentSubject::Project,
-                    lut_failure_message(&response.path, &error),
-                    &error,
-                );
-                self.note_observation(observation);
-                return;
-            }
-        };
-        let title = import.title.clone();
         // The clip's own timeline: the person may have stepped out of it.
         let project = &self.projects[project_index];
         let timeline = response
@@ -2282,40 +2528,54 @@ impl KinewrightApp {
         let document = project
             .timeline_view(timeline)
             .unwrap_or_else(|| Arc::clone(&project.document));
-        let batch = match lut_import_operations(&document, import, &response.intent) {
-            Ok(batch) => batch,
-            // Appendix B row 100, amended by erratum `IN1b`-C-R52: the plan
-            // that mints the id is the thing that was refused.
+        let batches = match plan_lut_imports(document, imports, &response.intent) {
+            Ok(batches) => batches,
             Err(error) => {
                 self.note_label(LabelIncident::Look, IncidentSubject::Project, error);
                 return;
             }
         };
-        let store_unavailable = self.projects[project_index].lut_store_unavailable_reason();
-        let realignment = import_realignment_failure(
-            &title,
-            &response.store,
-            self.projects[project_index].lut_store.as_ref(),
-            store_unavailable.as_deref(),
-            &batch.asset,
-        );
-        // From here the batch names the look it registers, so every refusal
-        // below is that look's (Appendix B rows 101-103).
-        let lut_asset = batch.asset.id;
-        if let Some(message) = realignment {
-            // Appendix B row 101.
-            self.note_label(
-                LabelIncident::Look,
-                IncidentSubject::LutAsset(lut_asset),
-                message,
-            );
-            return;
+        let store_unavailable = project.lut_store_unavailable_reason();
+        for batch in &batches {
+            if let Some(message) = import_realignment_failure(
+                &batch.asset.title,
+                &response.store,
+                project.lut_store.as_ref(),
+                store_unavailable.as_deref(),
+                &batch.asset,
+            ) {
+                self.note_label(
+                    LabelIncident::Look,
+                    IncidentSubject::LutAsset(batch.asset.id),
+                    message,
+                );
+                return;
+            }
         }
-        if let Err(error) = self.projects[project_index].send_manual_to(
-            timeline,
-            Command::DoBatch(batch.operations),
-            None,
-        ) {
+        let Some(last) = batches.last() else {
+            return;
+        };
+        let lut_asset = last.asset.id;
+        let title = last.asset.title.clone();
+        let target_lost = last.target_lost.clone();
+        let operations = batches
+            .into_iter()
+            .flat_map(|batch| batch.operations)
+            .collect();
+        // An explicitly declared, unbound LUT can register alongside media
+        // edits. A clip target or implicit SDR default needs the revision checked.
+        let command = match &response.intent {
+            LutImportIntent::Apply { clip, .. }
+                if clip.is_some() || response.context.space() == WorkingSpace::Sdr709 =>
+            {
+                Command::DoBatchIfRevision {
+                    expected: project.revision,
+                    operations,
+                }
+            }
+            intent => intent.command(operations),
+        };
+        if let Err(error) = self.projects[project_index].send_manual_to(timeline, command, None) {
             // Appendix B row 102.
             self.note_manual_send_error(
                 error,
@@ -2325,10 +2585,10 @@ impl KinewrightApp {
             return;
         }
         self.lut_import_reservation = Some(LutImportReservation {
-            session_id: response.session_id,
-            asset: batch.asset.id,
+            session_id: response.context.session_id,
+            asset: lut_asset,
         });
-        if let Some(lost) = batch.target_lost {
+        if let Some(lost) = target_lost {
             // Appendix B row 103: `look_incomplete`, because the look **was**
             // registered and only its application is missing — a degraded
             // result, not a blocked one.
@@ -2341,7 +2601,13 @@ impl KinewrightApp {
                 ),
             );
         }
-        self.status = format!("Imported look {title}");
+        self.status = if imported < total {
+            format!("{imported} imported · {} failed", total - imported)
+        } else if imported > 1 {
+            format!("Imported {imported} looks")
+        } else {
+            format!("Imported look {title}")
+        };
     }
 
     fn handle_lut_restore_response(&mut self, response: LutRestoreResponse) {
@@ -2390,7 +2656,12 @@ impl KinewrightApp {
         });
         if lut_import_is_ready(self.lut_import_reservation, reserved_document.as_deref()) {
             self.lut_import_reservation = None;
-            if let Ok(response) = self.lut_import_rx.try_recv() {
+            if !self
+                .projects
+                .iter()
+                .any(crate::project::ProjectSession::media_placement_pending)
+                && let Ok(response) = self.lut_import_rx.try_recv()
+            {
                 changed = true;
                 self.handle_lut_import_response(response);
             }
@@ -2435,6 +2706,7 @@ mod tests {
             resolution: Some((1_920, 1_080)),
             source_fingerprint: fingerprint,
             color_description: ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         }
     }
@@ -3265,14 +3537,13 @@ mod tests {
         let imported = store.import_lut_asset(&cube).unwrap();
         app.projects[0].lut_store = Some(store.clone());
         app.handle_lut_import_response(LutImportResponse {
-            session_id: app.projects[0].id,
-            path: temp.path("look.cube"),
+            context: app.lut_edit_context(),
             intent: LutImportIntent::Apply {
                 clip: None,
                 stage: ColorStage::Look,
             },
             store,
-            result: Ok(imported),
+            results: vec![Ok((imported, WorkingSpace::Sdr709))],
         });
         assert!(app.status.contains("Importing a look is unavailable"));
         assert!(app.lut_import_reservation.is_none());
@@ -3349,6 +3620,8 @@ mod tests {
         drop(app);
         drop(engine);
     }
+    mod lut_routes;
+
     fn sample_import() -> LutAssetImport {
         LutAssetImport {
             sha256: "a".repeat(64),
@@ -3404,6 +3677,7 @@ mod tests {
                 resolution: Some((1920, 1080)),
                 source_fingerprint: MediaSourceFingerprint::unknown(),
                 color_description: ColorDescription::default(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             }],
             fps,
@@ -3439,6 +3713,7 @@ mod tests {
         let batch = lut_import_operations(
             &document,
             sample_import(),
+            WorkingSpace::Sdr709,
             &LutImportIntent::Apply {
                 clip: Some(ClipId(10)),
                 stage: ColorStage::Look,
@@ -3469,6 +3744,7 @@ mod tests {
         let batch = lut_import_operations(
             &document,
             sample_import(),
+            WorkingSpace::Sdr709,
             &LutImportIntent::Apply {
                 clip: None,
                 stage: ColorStage::Look,
@@ -3482,13 +3758,26 @@ mod tests {
 
     #[test]
     fn a_replace_registers_the_new_asset_and_retargets_the_node() {
-        let document = import_document(vec![effect(4, "creative_look")]);
+        let mut node = effect(4, "creative_look");
+        node.parameters.insert(
+            LUT_ASSET_ID_PARAMETER.into(),
+            kinewright_core::ParamValue::Integer(1),
+        );
+        let mut document = import_document(vec![node]);
+        document
+            .lut_assets
+            .push(sample_import().into_lut_asset(LutAssetId(1)));
         let batch = lut_import_operations(
             &document,
             sample_import(),
+            WorkingSpace::Sdr709,
             &LutImportIntent::Retarget {
-                clip: ClipId(10),
-                effect: EffectId(4),
+                target: LutReplacement::sample(
+                    ClipId(10),
+                    &document.tracks[0].clips[0].effects[0],
+                    TimeCode::ZERO,
+                ),
+                expected: TimelineRevision(0),
             },
         )
         .expect("the batch builds");
@@ -3500,7 +3789,7 @@ mod tests {
                 clip: ClipId(10),
                 effect: EffectId(4),
                 name: kinewright_core::LUT_ASSET_ID_PARAMETER.to_owned(),
-                value: kinewright_core::ParamValue::Integer(1),
+                value: kinewright_core::ParamValue::Integer(2),
             }
         );
     }
@@ -3552,6 +3841,7 @@ mod tests {
         let batch = lut_import_operations(
             &document,
             sample_import(),
+            WorkingSpace::Sdr709,
             &LutImportIntent::ConvertLegacy {
                 clip: ClipId(10),
                 effect: EffectId(4),
@@ -3581,6 +3871,7 @@ mod tests {
         let batch = lut_import_operations(
             &document,
             sample_import(),
+            WorkingSpace::Sdr709,
             &LutImportIntent::ConvertLegacy {
                 clip: ClipId(10),
                 effect: EffectId(4),
@@ -3610,16 +3901,21 @@ mod tests {
                 stage: ColorStage::Look,
             },
             LutImportIntent::Retarget {
-                clip: ClipId(10),
-                effect: EffectId(99),
+                target: LutReplacement::sample(
+                    ClipId(10),
+                    &effect(99, "creative_look"),
+                    TimeCode::ZERO,
+                ),
+                expected: TimelineRevision(0),
             },
             LutImportIntent::ConvertLegacy {
                 clip: ClipId(10),
                 effect: EffectId(99),
             },
         ] {
-            let batch = lut_import_operations(&document, sample_import(), &intent)
-                .unwrap_or_else(|error| panic!("{intent:?} did not build: {error}"));
+            let batch =
+                lut_import_operations(&document, sample_import(), WorkingSpace::Sdr709, &intent)
+                    .unwrap_or_else(|error| panic!("{intent:?} did not build: {error}"));
             assert_eq!(batch.operations.len(), 1, "{intent:?}");
             assert!(matches!(batch.operations[0], Operation::AddLutAsset { .. }));
             assert!(batch.target_lost.is_some(), "{intent:?}");
@@ -3640,7 +3936,9 @@ mod tests {
         };
 
         // Frame 1: the first response is taken and submitted.
-        let first = lut_import_operations(&document, sample_import(), &intent).expect("builds");
+        let first =
+            lut_import_operations(&document, sample_import(), WorkingSpace::Sdr709, &intent)
+                .expect("builds");
         let reservation = Some(LutImportReservation {
             session_id: 1,
             asset: first.asset.id,
@@ -3648,14 +3946,18 @@ mod tests {
 
         assert!(!lut_import_is_ready(reservation, Some(&document)));
         // Building it anyway is exactly the bug: a duplicate id.
-        let collided = lut_import_operations(&document, sample_import(), &intent).expect("builds");
+        let collided =
+            lut_import_operations(&document, sample_import(), WorkingSpace::Sdr709, &intent)
+                .expect("builds");
         assert_eq!(collided.asset.id, first.asset.id);
 
         // Frame 2: the first batch has landed.
         kinewright_core::apply_batch(&mut document, &first.operations).expect("first accepted");
         assert!(lut_import_is_ready(reservation, Some(&document)));
 
-        let second = lut_import_operations(&document, sample_import(), &intent).expect("builds");
+        let second =
+            lut_import_operations(&document, sample_import(), WorkingSpace::Sdr709, &intent)
+                .expect("builds");
         assert_ne!(second.asset.id, first.asset.id);
         kinewright_core::apply_batch(&mut document, &second.operations).expect("second accepted");
 

@@ -1780,8 +1780,11 @@ impl Preview {
             return Err(Halt::Held { agent: false });
         }
         let mut display = self.display.take().filter(|pool| !pool.terminal());
-        let sdr = document.color_context.monitoring
-            == kinewright_core::ColorContext::sdr_rec709().monitoring;
+        // The direct display shader encodes a linear Rec.709 surface.
+        let sdr = document.color_context.management.working_reference.space
+            == kinewright_core::WorkingSpace::Sdr709
+            && document.color_context.monitoring
+                == kinewright_core::ColorContext::sdr_rec709().monitoring;
         let id = if let Some(pool) = display.as_mut().filter(|_| sdr) {
             let timeout = Duration::from_secs_f64(2.0 * frame_ms(document.fps) / 1000.0);
             let cancelled = || {

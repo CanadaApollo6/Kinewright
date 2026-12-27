@@ -417,7 +417,8 @@ pub(crate) struct KinewrightApp {
     /// the document records it so a second import finishing in the same frame
     /// cannot be built against the same pre-import document (CC4 §7).
     pub(crate) lut_import_reservation: Option<crate::media_workflow::LutImportReservation>,
-    pub(crate) look_browser: crate::look_browser_ui::LookBrowserState,
+    pub(crate) lut_import_choice: Option<crate::media_workflow::LutImportChoice>,
+    pub(crate) look_browser: Option<crate::look_browser_ui::LookBrowserState>,
     pub(crate) media_status_tx: mpsc::Sender<crate::media_workflow::MediaStatusResponse>,
     pub(crate) media_status_rx: mpsc::Receiver<crate::media_workflow::MediaStatusResponse>,
     pub(crate) cache_clear_tx: mpsc::Sender<crate::media_workflow::CacheClearResponse>,
@@ -548,9 +549,9 @@ pub(crate) struct KinewrightApp {
     /// Review A F4: a scrub released while playing resumes from `.1` once
     /// the release target is bound under a stamp no older than `.0`.
     pub(crate) pending_resume: Option<(kinewright_core::FrameStamp, TimeCode)>,
-    /// The Program viewer's reserved STALE caption slot for this pass, set
+    /// The viewer's reserved preview status slot for this pass, set
     /// by `finalize_preview` from the finalized binding.
-    pub(crate) stale_caption: Option<(egui::Painter, egui::layers::ShapeIdx, egui::Rect)>,
+    pub(crate) stale_caption: Option<crate::preview_ui::hdr::Caption>,
     pub(crate) transcript_scope: TranscriptScope,
     pub(crate) material_tab: MaterialTab,
     pub(crate) show_material_strip: bool,
@@ -755,7 +756,8 @@ impl KinewrightApp {
             lut_restore_rx,
             lut_worker_pending: 0,
             lut_import_reservation: None,
-            look_browser: crate::look_browser_ui::LookBrowserState::default(),
+            lut_import_choice: None,
+            look_browser: None,
             media_status_tx,
             media_status_rx,
             cache_clear_tx,
@@ -3888,9 +3890,6 @@ impl KinewrightApp {
         self.poll_speech_model(ctx);
         self.recover_stranded_ab_hold(ctx);
         self.release_hidden_monitor_gain();
-        if self.poll_lut_workers() {
-            ctx.request_repaint();
-        }
         // Appendix B row 20, the third aggregate: **one incident per asset**,
         // because a per-asset failure is per-asset by construction and the
         // dedup key collapses the repeats correctly (`IN1b` §5.1 rule 14).
@@ -4092,6 +4091,14 @@ impl KinewrightApp {
                         live_audio_change(journal_command.as_ref(), &previous_view, &view)
                     };
                     if previous_document.lut_assets != doc.lut_assets {
+                        // Undo can remove a just-imported look later in this
+                        // same event drain. Observe the committed id now.
+                        if self.lut_import_reservation.is_some_and(|reservation| {
+                            reservation.session_id == session_id
+                                && doc.lut_asset(reservation.asset).is_some()
+                        }) {
+                            self.lut_import_reservation = None;
+                        }
                         let library = self.projects[project_index].rebuild_lut_library();
                         self.lut_publisher.set_lut_library(&library);
                     }
@@ -4214,7 +4221,7 @@ impl KinewrightApp {
                 // Both router decisions this event carries are made in
                 // `note_core_event_for_router` (review-final B1); only the
                 // LUT reservation is this arm's.
-                Event::OpRejected { .. } => {
+                Event::OpRejected { .. } | Event::RevisionConflict { token: None, .. } => {
                     self.release_lut_import_reservation(project_index);
                 }
                 // Appendix B row 25: the same for a plan, over the batch's
@@ -4248,8 +4255,13 @@ impl KinewrightApp {
                             |attachment| attachment.manual_refusal_reason().into(),
                         );
                 }
-                Event::RevisionConflict { .. } | Event::QueryResult(_) => {}
+                Event::RevisionConflict { token: Some(_), .. } | Event::QueryResult(_) => {}
             }
+        }
+        // A sibling picture can advance the revision twice, once on arrival
+        // and once for placement. Plan the look on the published document.
+        if self.poll_lut_workers() {
+            ctx.request_repaint();
         }
         self.forget_dropped_pastes();
 
@@ -4496,10 +4508,8 @@ impl KinewrightApp {
                 self.set_program_position(at);
             }
         }
-        if let Some((painter, slot, image_rect)) = self.stale_caption.take()
-            && self.presenter.stale()
-        {
-            painter.set(slot, crate::preview_ui::stale_caption(&painter, image_rect));
+        if let Some(caption) = self.stale_caption.take() {
+            caption.finish(self);
         }
         if self.pending_resume.is_some() {
             ctx.request_repaint();
@@ -4598,14 +4608,18 @@ impl KinewrightApp {
         });
     }
 
+    pub(crate) fn handle_look_drop_input(&mut self, ctx: &egui::Context) {
+        if self.lut_import_choice.is_none() {
+            self.keyboard_shortcuts(ctx);
+        }
+        self.import_dropped_files(ctx);
+    }
+
     /// The CC4 §7 `Look` menu: import a `.cube` and browse the catalogue.
     ///
-    /// Both entries need a saved project, because an imported look is bytes
-    /// the project owns and an unsaved project has nowhere to own them
-    /// (CC4 §2.2). A look applies to a clip, so both entries also need a
-    /// selected media clip; without one, `Import LUT…` still registers the
-    /// asset so the operator can bind it afterwards.
-    fn look_menu(&mut self, ui: &mut egui::Ui) {
+    /// Import needs a saved project for the LUT store. Without a selected
+    /// media clip it registers the asset alone. Browse needs a media clip.
+    pub(crate) fn look_menu(&mut self, ui: &mut egui::Ui, pick: impl FnOnce() -> Option<PathBuf>) {
         ui.menu_button("Look", |ui| {
             let unavailable = self.focused().lut_store_unavailable_reason();
             let selected_clip = self.selected_media_clip();
@@ -4617,15 +4631,7 @@ impl KinewrightApp {
                 }));
             if import.clicked() {
                 ui.close();
-                if let Some(path) = crate::media_workflow::choose_lut_file() {
-                    self.start_lut_import(
-                        path,
-                        crate::media_workflow::LutImportIntent::Apply {
-                            clip: selected_clip,
-                            stage: kinewright_core::ColorStage::Look,
-                        },
-                    );
-                }
+                self.import_picked_look(pick(), selected_clip);
                 return;
             }
             let browse = ui
@@ -4634,7 +4640,7 @@ impl KinewrightApp {
             if browse.clicked() {
                 ui.close();
                 if let Some(clip) = selected_clip {
-                    self.look_browser.open_for(clip, None);
+                    self.open_look_browser(clip, None);
                 }
             }
         });
@@ -4747,8 +4753,7 @@ impl eframe::App for KinewrightApp {
             && !self.import_report_open
             && self.project_settings.is_none()
         {
-            self.keyboard_shortcuts(ui.ctx());
-            self.import_dropped_files(ui.ctx());
+            self.handle_look_drop_input(ui.ctx());
         }
         self.show_recovery_dialogs(ui.ctx());
 
@@ -4775,7 +4780,8 @@ impl eframe::App for KinewrightApp {
         self.show_settings_dialog(ui.ctx());
         self.show_media_cache_dialog(ui.ctx());
         self.show_color_qc_window(ui.ctx());
-        self.look_browser(ui.ctx());
+        self.look_browser(ui.ctx(), crate::media_workflow::choose_lut_file);
+        self.show_lut_import_choice(ui.ctx());
         self.show_legacy_relink_confirmation(ui.ctx());
         self.show_interchange(ui.ctx());
         self.show_help(ui.ctx());
@@ -4841,7 +4847,7 @@ impl KinewrightApp {
                     ui.menu_button("Edit", |ui| self.clipboard_menu(ui));
                     ui.menu_button("Project", |ui| self.project_menu(ui));
                     self.view_menu(ui);
-                    self.look_menu(ui);
+                    self.look_menu(ui, crate::media_workflow::choose_lut_file);
                     if ui
                         .add_enabled(
                             self.export_job.is_none(),
@@ -6959,6 +6965,7 @@ mod tests {
                 resolution: Some((1920, 1080)),
                 source_fingerprint: MediaSourceFingerprint::default(),
                 color_description: kinewright_core::ColorDescription::default(),
+                hdr_source_metadata: Vec::new(),
                 assumed_from: None,
             }],
             tracks: vec![super::Track {
@@ -7632,7 +7639,8 @@ pub(crate) mod in1_tests {
             lut_restore_rx,
             lut_worker_pending: 0,
             lut_import_reservation: None,
-            look_browser: crate::look_browser_ui::LookBrowserState::default(),
+            lut_import_choice: None,
+            look_browser: None,
             media_status_tx,
             media_status_rx,
             cache_clear_tx,
@@ -13038,7 +13046,8 @@ mod in2b_tests {
             lut_restore_rx,
             lut_worker_pending: 0,
             lut_import_reservation: None,
-            look_browser: crate::look_browser_ui::LookBrowserState::default(),
+            lut_import_choice: None,
+            look_browser: None,
             media_status_tx,
             media_status_rx,
             cache_clear_tx,
@@ -15247,6 +15256,7 @@ mod in2b_tests {
             resolution: Some((1_920, 1_080)),
             source_fingerprint: MediaSourceFingerprint::unknown(),
             color_description: ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: Some(ColorDescription::default()),
         });
         let doc_empty = Document::default();
@@ -15393,6 +15403,7 @@ mod in2b_tests {
             resolution: Some((1_920, 1_080)),
             source_fingerprint: MediaSourceFingerprint::unknown(),
             color_description: ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         });
         // No harness yet: half 1 is route mechanics, and without a harness
@@ -16323,6 +16334,7 @@ mod in2b_tests {
             resolution: Some((1_920, 1_080)),
             source_fingerprint: MediaSourceFingerprint::unknown(),
             color_description: ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         });
         fs::write(
@@ -17382,6 +17394,7 @@ mod in2b_tests {
             size: 33,
             byte_len: 1_000,
             domain_min_millionths: [0, 0, 0],
+            authored_space: kinewright_core::WorkingSpace::Sdr709,
             domain_max_millionths: [1_000_000, 1_000_000, 1_000_000],
             source: LutAssetSource::Imported {
                 source_path: temp.path("unreadable.cube").to_string_lossy().into_owned(),
@@ -17399,6 +17412,7 @@ mod in2b_tests {
             resolution: Some((1_920, 1_080)),
             source_fingerprint: MediaSourceFingerprint::unknown(),
             color_description: ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         });
         fs::write(
@@ -19024,6 +19038,7 @@ pub(crate) fn ja_c9_manual_producer_gate_witness() {
         resolution: None,
         source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
         color_description: kinewright_core::ColorDescription::default(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     };
     app.projects[0]
@@ -19079,6 +19094,7 @@ pub(crate) fn ja_s2h_legacy_activation_witness() {
         resolution: Some((1920, 1080)),
         source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
         color_description: kinewright_core::ColorDescription::default(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     };
     let document = Document {

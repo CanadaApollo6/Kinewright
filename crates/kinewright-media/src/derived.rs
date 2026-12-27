@@ -1268,6 +1268,40 @@ fn validated_range(
     Ok(requested)
 }
 
+// Keep valid v2 clock objects readable. Only an explicit unavailable result
+// can stand in for a clock, so old nulls and damaged records get one new pass.
+#[derive(Serialize, Deserialize)]
+enum StoredRecording {
+    Unavailable,
+    #[serde(untagged)]
+    Measured(RecordingClock),
+}
+
+impl StoredRecording {
+    fn new(clock: Option<&RecordingClock>, hash: &str) -> Self {
+        match clock {
+            Some(clock) => Self::Measured(clock.clone().bound(hash)),
+            None => Self::Unavailable,
+        }
+    }
+
+    fn restore<T>(
+        self,
+        analysis: T,
+        hash: &str,
+        fps: Rational,
+        frames: TimeCode,
+    ) -> Option<(T, Option<RecordingClock>)> {
+        match self {
+            Self::Unavailable => Some((analysis, None)),
+            Self::Measured(clock) => {
+                let end = crate::clock::frame_to_samples(frames, ANALYSIS_SAMPLE_RATE, fps);
+                clock.valid(hash, end).then_some((analysis, Some(clock)))
+            }
+        }
+    }
+}
+
 struct SilenceStore {
     cache: JsonCache,
     config: SilenceDetectionConfig,
@@ -1310,15 +1344,8 @@ impl SilenceStore {
                             || span.source_end <= span.source_start
                             || span.source_end > frames
                     }))
-                .then_some((
-                    silences,
-                    stored.recording.filter(|clock| {
-                        clock.valid(
-                            hash,
-                            crate::clock::frame_to_samples(frames, ANALYSIS_SAMPLE_RATE, fps),
-                        )
-                    }),
-                ))
+                .then_some(())?;
+                stored.recording.restore(silences, hash, fps, frames)
             })
     }
 
@@ -1331,9 +1358,7 @@ impl SilenceStore {
             &self.path_for(&silences.content_sha256),
             &StoredSilences {
                 silences: silences.clone(),
-                recording: clock
-                    .cloned()
-                    .map(|clock| clock.bound(&silences.content_sha256)),
+                recording: StoredRecording::new(clock, &silences.content_sha256),
             },
         )
     }
@@ -1342,8 +1367,7 @@ impl SilenceStore {
 #[derive(Serialize, Deserialize)]
 struct StoredSilences {
     silences: AssetSilences,
-    #[serde(default, deserialize_with = "RecordingClock::cached")]
-    recording: Option<RecordingClock>,
+    recording: StoredRecording,
 }
 
 struct SceneStore {
@@ -1439,15 +1463,8 @@ impl BeatStore {
                             || beat.source_frame >= frames
                             || beat.strength_basis_points > 10_000
                     }))
-                .then_some((
-                    beats,
-                    stored.recording.filter(|clock| {
-                        clock.valid(
-                            hash,
-                            crate::clock::frame_to_samples(frames, ANALYSIS_SAMPLE_RATE, fps),
-                        )
-                    }),
-                ))
+                .then_some(())?;
+                stored.recording.restore(beats, hash, fps, frames)
             })
     }
 
@@ -1456,9 +1473,7 @@ impl BeatStore {
             &self.path_for(&beats.content_sha256),
             &StoredBeats {
                 beats: beats.clone(),
-                recording: clock
-                    .cloned()
-                    .map(|clock| clock.bound(&beats.content_sha256)),
+                recording: StoredRecording::new(clock, &beats.content_sha256),
             },
         )
     }
@@ -1467,8 +1482,7 @@ impl BeatStore {
 #[derive(Serialize, Deserialize)]
 struct StoredBeats {
     beats: AssetBeats,
-    #[serde(default, deserialize_with = "RecordingClock::cached")]
-    recording: Option<RecordingClock>,
+    recording: StoredRecording,
 }
 
 #[cfg(test)]
@@ -2080,6 +2094,7 @@ mod tests {
             resolution: Some((160, 90)),
             source_fingerprint: kinewright_core::MediaSourceFingerprint::unknown(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let duration = kinewright_core::map_source_range_to_project(

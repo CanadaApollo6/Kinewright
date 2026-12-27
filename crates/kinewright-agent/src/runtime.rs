@@ -459,14 +459,34 @@ fn out_of_step(before: &Document, after: &Document) -> Option<Value> {
     })
 }
 
+pub(crate) fn decode_edit(value: Value) -> serde_json::Result<Operation> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    enum ColorEdit {
+        SetColorContext {
+            #[serde(deserialize_with = "kinewright_core::ColorContext::deserialize_for_edit")]
+            color_context: kinewright_core::ColorContext,
+        },
+    }
+    if value.get("SetColorContext").is_none() {
+        return serde_json::from_value(value);
+    }
+    let ColorEdit::SetColorContext { color_context } = serde_json::from_value(value)?;
+    Ok(Operation::SetColorContext { color_context })
+}
+
 pub(crate) fn decode_plan_operation_value(value: Value) -> Result<Operation, String> {
-    let value = normalize_shot_edit(value)?;
     if let Value::String(serialized) = &value {
         let parsed = serde_json::from_str::<Value>(serialized)
             .map_err(|error| format!("stringified operation is not valid JSON: {error}"))?;
         return decode_plan_operation_value(parsed);
     }
-    if let Ok(operation) = serde_json::from_value::<Operation>(value.clone()) {
+    decode_plan_operation_object(value)
+}
+
+pub(crate) fn decode_plan_operation_object(value: Value) -> Result<Operation, String> {
+    let value = normalize_shot_edit(value)?;
+    if let Ok(operation) = decode_edit(value.clone()) {
         return Ok(operation);
     }
     let Value::Object(mut object) = value else {
@@ -481,13 +501,13 @@ pub(crate) fn decode_plan_operation_value(value: Value) -> Result<Operation, Str
             variant,
             Value::Object(object),
         )]));
-        return serde_json::from_value(tagged).map_err(|error| error.to_string());
+        return decode_edit(tagged).map_err(|error| error.to_string());
     }
     if object.len() == 1 {
         let (name, payload) = object.into_iter().next().expect("length checked");
         let variant = snake_to_pascal(&name);
         let tagged = Value::Object(serde_json::Map::from_iter([(variant, payload)]));
-        return serde_json::from_value(tagged).map_err(|error| error.to_string());
+        return decode_edit(tagged).map_err(|error| error.to_string());
     }
     Err("operation must use the generated enum envelope or include an op field".to_owned())
 }
@@ -663,6 +683,8 @@ fn snake_to_pascal(value: &str) -> String {
 
 #[derive(Debug, Error)]
 pub(crate) enum PreparePlanError {
+    #[error("{0}")]
+    Refused(String),
     #[error("timeline revision conflict: expected {expected}, actual {actual}")]
     RevisionConflict {
         expected: TimelineRevision,
@@ -676,6 +698,12 @@ pub(crate) enum PreparePlanError {
     InvalidPlan(BatchError),
     #[error("edit plan is invalid: {error}. {hint}")]
     MisplacedEdit { error: BatchError, hint: String },
+}
+
+impl From<String> for PreparePlanError {
+    fn from(message: String) -> Self {
+        Self::Refused(message)
+    }
 }
 
 /// Full serialized tool-result sizes. Provider request identities remain unobserved.

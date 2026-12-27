@@ -83,9 +83,9 @@ impl RecordingClock {
 
     // A suffix of a valid map can look exactly like a late first run. Check
     // all coordinates and both origins before using holes as silence evidence.
-    fn checksum(&self, content: &str) -> [u8; 32] {
+    fn checksum(&self, version: &str, content: &str) -> [u8; 32] {
         let mut hash = kinewright_hash::Sha256::new();
-        let header = serde_json::to_vec(&("recording-v1", content, self.audio, self.video))
+        let header = serde_json::to_vec(&(version, content, self.audio, self.video))
             .expect("recording clock header");
         hash.update(&header);
         for run in &self.runs {
@@ -97,16 +97,22 @@ impl RecordingClock {
     }
 
     pub fn bound(mut self, content: &str) -> Self {
-        self.checksum = self.checksum(content);
+        self.checksum = self.checksum("recording-v2", content);
         self
     }
 
     pub fn valid(&self, content: &str, limit: u64) -> bool {
-        self.well_formed(limit) && self.checksum == self.checksum(content)
+        // Earlier video maps can have the estimated Matroska origin even
+        // when the first picture was later. Rebuild those from the source.
+        self.well_formed(limit)
+            && (self.checksum == self.checksum("recording-v2", content)
+                || (self.video.is_none()
+                    && self.checksum == self.checksum("recording-v1", content)))
     }
 
     fn well_formed(&self, limit: u64) -> bool {
-        !self.runs.is_empty()
+        (self.video.is_some() || !self.runs.is_empty())
+            && limit > 0
             && self.runs.len() <= MAX_RUNS
             && self.runs.iter().all(|run| {
                 !run.stream.is_empty()
@@ -188,8 +194,13 @@ impl AnalysisClock {
         let end = fed.checked_mul(u64::from(AUDIO_EDIT_RATE / builder.output_rate))?;
         let clock = &mut builder.clock;
         clock.runs.retain(|run| run.stream.start < end);
-        let last = clock.runs.last_mut()?;
-        last.stream.end = last.stream.end.min(end);
+        if let Some(last) = clock.runs.last_mut() {
+            last.stream.end = last.stream.end.min(end);
+        } else if builder.native == 0 || builder.offset >= 0 {
+            return None;
+        }
+        // A real decoded prefix can lie entirely before picture. Retain its
+        // empty run list so it cannot be confused with a failed read.
         clock.well_formed(end).then_some(builder.clock)
     }
 }
@@ -272,5 +283,37 @@ impl Builder {
             }
         }
         Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_sound_recordings_without_video_keep_their_first_version_map() {
+        for video in [None, Some((0, (1, 1000), 0))] {
+            let mut clock = RecordingClock {
+                audio: (1, (1, 48_000), 0),
+                video,
+                runs: vec![Run {
+                    stream: 0..480,
+                    start: 0,
+                }],
+                checksum: [0; 32],
+            };
+            let mut old = kinewright_hash::Sha256::new();
+            let header =
+                serde_json::to_vec(&("recording-v1", "recording", clock.audio, video)).unwrap();
+            old.update(&header);
+            for n in [0_u64, 480, 0] {
+                old.update(&n.to_le_bytes());
+            }
+            clock.checksum = old.finalize();
+            assert_eq!(clock.valid("recording", 480), video.is_none());
+            assert!(!clock.valid("another recording", 480));
+            clock.runs[0].start = 1;
+            assert!(!clock.valid("recording", 480));
+        }
     }
 }

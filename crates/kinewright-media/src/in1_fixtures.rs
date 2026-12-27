@@ -406,6 +406,21 @@ fn in1_the_typed_refusals_have_one_construction_site_each() {
         if name.ends_with("_fixtures.rs") {
             continue;
         }
+        if matches!(
+            name.as_str(),
+            "decode/input_tests.rs" | "export/managed_tests.rs"
+        ) {
+            let (parent, child) = name.split_once('/').unwrap();
+            let module = child.trim_end_matches(".rs");
+            assert!(
+                sources.iter().any(|(file, parent_source)| {
+                    file == &format!("{parent}.rs")
+                        && parent_source.contains(&format!("#[cfg(test)]\nmod {module};"))
+                }),
+                "{name} must belong to a test-only module"
+            );
+            continue;
+        }
         for line in in1_production_lines(source) {
             let line = in1_after_pattern(name, line.trim());
             if line.contains("MediaError::SourceColorForAsset") {
@@ -426,8 +441,8 @@ fn in1_the_typed_refusals_have_one_construction_site_each() {
 
     assert_eq!(
         source_color,
-        [("decode.rs", ".map_err(MediaError::SourceColor)?;")],
-        "MediaError::SourceColor is constructed only by `open_scaled_managed`"
+        [("decode.rs", "MediaError::SourceColor(error)")],
+        "MediaError::SourceColor is constructed only by the decoder’s source_color helper"
     );
     assert_eq!(
         for_asset,
@@ -444,7 +459,7 @@ fn in1_the_typed_refusals_have_one_construction_site_each() {
             "render.rs",
             "contextual_managed_decode_error(asset, path, description, assumption, error)",
         )],
-        "`Renderer::decode_video_frame` is the one production caller of the wrap"
+        "source resolution and decoder open share the managed result wrapper"
     );
     println!(
         "IN1 §4.2 rule 11: {} crate source files walked",

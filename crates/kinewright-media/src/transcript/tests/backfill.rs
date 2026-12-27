@@ -17,7 +17,7 @@ fn gap(file: &GeneratedMedia) -> GeneratedMedia {
 }
 
 struct Hit {
-    _data: TempDirectory,
+    data: TempDirectory,
     job: TranscriptJob,
     input: Input,
     worker: TranscriptWorker,
@@ -51,9 +51,9 @@ impl Hit {
         );
         worker.store.save(&entry, &job.cancellation).unwrap();
         Self {
-            _data: data,
-            input,
+            data,
             job,
+            input,
             worker,
             path,
         }
@@ -181,7 +181,8 @@ fn pre_picture_only_recognition_does_not_hide_other_placements() {
     hit.worker
         .restore(&hit.job, &hit.input, hit.load(), None)
         .unwrap();
-    assert!(hit.load().recording_v1.is_none());
+    let clock = hit.load().recording_v1.expect("the prefix was measured");
+    assert!(clock.runs.is_empty());
     let words = map_timeline_words(&doc, None, |_| {
         hit.worker.requests.timeline_words(&hit.job.asset.path)
     })
@@ -243,5 +244,142 @@ fn cancellation_and_revoked_authority_block_backfill_publication() {
             .requests
             .timeline_words(&hit.job.asset.path)
             .is_none()
+    );
+}
+
+#[test]
+fn an_unavailable_recording_clock_cannot_authorize_partial_captions() {
+    let file = recording::movie(false);
+    let hit = Hit::new(&file);
+    let doc = recording::mixed(&file, 9_600..17_280);
+    let mut cached = hit.load();
+    cached.audio_stream += 1;
+    hit.worker
+        .restore(&hit.job, &hit.input, cached, None)
+        .unwrap();
+    let query = |range| {
+        map_timeline_words(&doc, range, |_| {
+            hit.worker.requests.timeline_words(&hit.job.asset.path)
+        })
+    };
+    let frames = query(Some(TimeCode(25)..TimeCode(50))).unwrap();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].clip, ClipId(10));
+    assert!(matches!(query(None), Err(MediaError::Backend(_))));
+
+    let mut service = TranscriptService::new(hit.data.root().into()).unwrap();
+    service.requests = hit.worker.requests.clone();
+    let mut placements = doc;
+    placements.media_pool[0]
+        .path
+        .clone_from(&hit.job.asset.path);
+    let TranscriptStatus::Ready(words) = service.status(&hit.job.asset.path) else {
+        panic!("frame transcript must remain available");
+    };
+    for selected in [Some(ClipId(10)), None] {
+        assert_eq!(
+            service
+                .selected_word(&placements, &words, 0, selected)
+                .unwrap(),
+            Some(TimeCode(25))
+        );
+    }
+    placements.tracks[0].clips.pop();
+    assert_eq!(
+        service.selected_word(&placements, &words, 0, None).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn changed_wav_cannot_publish_a_profile_under_the_original_digest() {
+    use crate::sound_profile::{ProfileIdentity, SoundMeasurement, SoundProfileCache};
+    use crate::test_support::wav_f32;
+    crate::initialize_ffmpeg().unwrap();
+    let data = TempDirectory::new("changed-wav");
+    let path = data.path("source.wav");
+    let original = wav_f32(&[0.125; 3_200], 16_000, 1);
+    let changed = wav_f32(&[0.5; 3_200], 16_000, 1);
+    fs::write(&path, &original).unwrap();
+    fs::File::open(&path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    let requests = Requests::new();
+    let mut job = worker_job(&requests, &path, 1);
+    job.asset.source_fingerprint = crate::source_fingerprint(&path).unwrap();
+    let key = ProfileIdentity::new(&job.asset.source_fingerprint, 0).unwrap();
+    let cache = SoundProfileCache::new(data.root()).unwrap();
+    let worker = TranscriptWorker::new(
+        data.root().into(),
+        cache_root(data.root(), "transcripts", CACHE_VERSION).unwrap(),
+        requests,
+    );
+    let input = Input::open(&job).unwrap();
+    let target = || {
+        worker
+            .profile_target(&job.asset, &input.content, &input.path, None)
+            .unwrap()
+            .unwrap()
+    };
+    let fresh_target = target();
+    let replay_target = target();
+    let recognized = recognizer::queue::measurement_tests::recognize_fixture(
+        &input.path,
+        &job.cancellation,
+        &job.recipe.identity,
+        || fs::write(&path, &changed).unwrap(),
+    )
+    .unwrap();
+    assert!(recognized.recording.is_some());
+    assert!(recognized.profile.is_some());
+    assert!(
+        worker
+            .finish_recognition(&job, &input, 0, Some(fresh_target), Ok(recognized))
+            .is_err()
+    );
+    assert!(
+        cache.load(&key).unwrap().is_none(),
+        "published before verifying the decoded WAV"
+    );
+    assert!(timing::replay(&job, &input, Some(replay_target)).is_err());
+    fs::write(&path, &original).unwrap();
+    assert!(cache.load(&key).unwrap().is_none());
+
+    let input = Input::open(&job).unwrap();
+    let recognize = || {
+        let target = worker
+            .profile_target(&job.asset, &input.content, &input.path, None)
+            .unwrap();
+        let recognized = recognizer::queue::measurement_tests::recognize_fixture(
+            &input.path,
+            &job.cancellation,
+            &job.recipe.identity,
+            || {},
+        )
+        .unwrap();
+        (target, recognized)
+    };
+    let (pending, recognized) = recognize();
+    let cancelled = worker_job(&Requests::new(), &path, 2);
+    cancelled.cancellation.cancel();
+    assert_eq!(
+        worker.finish_recognition(&cancelled, &input, 0, pending, Ok(recognized)),
+        Err(MediaError::Cancelled)
+    );
+    assert!(cache.load(&key).unwrap().is_none());
+    let (pending, recognized) = recognize();
+    worker
+        .finish_recognition(&job, &input, 0, pending, Ok(recognized))
+        .unwrap();
+    let Some(SoundMeasurement::Measured { profile }) = cache.load(&key).unwrap() else {
+        panic!("verified recognition must publish the profile")
+    };
+    assert_eq!(profile.duration_micros(), 200_000);
+    assert_eq!(profile.len(), 20);
+    assert!(
+        profile
+            .hops()
+            .all(|hop| (hop.rms_dbfs_hundredths + 1806).abs() <= 1)
     );
 }

@@ -24,6 +24,7 @@ mod locator;
 mod loudness;
 mod lut;
 mod lut_store;
+mod managed_output;
 pub mod nemo;
 pub mod owned_io;
 pub mod recognizer;
@@ -287,7 +288,7 @@ pub use engine::{
 pub use export::{
     NORMALIZATION_MAXIMUM_GAIN_HUNDREDTHS, NORMALIZATION_MINIMUM_GAIN_HUNDREDTHS, OwnedExport,
     OwnedExportCleanup, OwnedExportCommitGate, OwnedExportError, OwnedExportReceipt,
-    OwnedExportTarget, check_transparent_export_folder,
+    OwnedExportTarget, check_transparent_export_folder, legacy_programme_light_matches,
 };
 pub use kinewright_core::{
     LutAvailabilityKind, LutAvailabilityStatus, MediaAvailabilityKind, MediaAvailabilityStatus,
@@ -303,7 +304,7 @@ pub use lut_store::{
     LUT_MAX_FILE_BYTES, LUT_STORE_LUTS_DIRECTORY, LUT_STORE_SUFFIX, LutAssetImport, LutLibrary,
     LutStore, LutStoreError, LutStoreErrorCode, metadata_mismatch,
 };
-pub use render::thumbnail_resolution;
+pub use render::{thumbnail_resolution, validate_managed_context};
 pub use review_geometry::{
     OverlayGeometry, layer_coordinates_at, project_text_box, review_layer_can_disturb_below,
     review_layer_can_reshape_below, review_layer_disturbs_below_at, review_layer_reshapes_below_at,

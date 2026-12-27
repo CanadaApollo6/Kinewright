@@ -114,6 +114,7 @@ fn asset(id: AssetId, kind: MediaKind, rate: u32, frames: i64) -> MediaAsset {
         },
         source_fingerprint: MediaSourceFingerprint::default(),
         color_description: ColorDescription::default(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     }
 }

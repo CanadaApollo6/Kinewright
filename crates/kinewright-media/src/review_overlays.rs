@@ -15,8 +15,8 @@ use std::{
 
 use ffmpeg_next as ffmpeg;
 use kinewright_core::{
-    Clip, ClipContent, ClipId, ColorMatrix, ColorRange, Document, ExactMicros, ExportCancellation,
-    FrameRounding, MediaError, Rational, TimeCode, TitlePixelBounds, TrackKind,
+    Clip, ClipContent, ClipId, ColorMatrix, ColorRange, DeliveryLane, Document, ExactMicros,
+    ExportCancellation, FrameRounding, MediaError, Rational, TimeCode, TitlePixelBounds, TrackKind,
     map_frames_with_rounding,
     output_review::{
         OverlayKind, OverlayPixels, OverlayText, OverlayUnknown, ReviewExpectations, ReviewOverlay,
@@ -31,7 +31,7 @@ use crate::{
     decode::{backend, color_description_from_decoder, managed_filter_graph},
     locator::DenyLocatorOpens,
     owned_io::PlaybackInputs,
-    render::{DecodeStrategy, FrameRenderer, RenderScale},
+    render::{DecodeStrategy, FrameRenderer, FrameTarget, RenderScale},
     review_output::ReviewOutputTiming,
     review_stills::{TRACK_MATTE_REASON, clips_with_mattes},
     timeline::{title_alpha, transition_render_params},
@@ -41,6 +41,7 @@ mod moves;
 mod probe_frames;
 mod ranges;
 mod shots;
+mod signal;
 
 use moves::Shown;
 use probe_frames::most_visible;
@@ -65,8 +66,8 @@ const MAX_ADAPTIVE_TILE_NOISE_P99: f32 = 30.0;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OverlayVerificationConfig {
-    /// Minimum BT.709 YCbCr distance (0..=255 scale) between with-overlay and without-overlay
-    /// compositor references for a pixel to join the overlay's active support set.
+    /// Minimum YCbCr distance (0..=255 scale) between compositor references for a pixel
+    /// to join active support. HLG uses BT.2020 NCL and SDR uses BT.709.
     pub min_pixel_signal: f32,
     /// Minimum number of active support pixels on a frame for that frame to be measurable.
     pub min_support_pixels: usize,
@@ -625,13 +626,17 @@ fn compare_overlays(
     }
 
     let _no_locators = DenyLocatorOpens::enter();
-    let mut decoder = match ReviewArtifactVideoDecoder::open(
+    let (mut decoder, signal) = match ReviewArtifactVideoDecoder::open(
         artifact_file,
         artifact_timing,
         expectations.raster,
         cancellation,
-    ) {
-        Ok(decoder) => decoder,
+    )
+    .and_then(|decoder| {
+        let signal = signal::Signal::read(frozen_document, &decoder.decoder)?;
+        Ok((decoder, signal))
+    }) {
+        Ok(pair) => pair,
         Err(MediaError::Cancelled) => return Err(MediaError::Cancelled),
         Err(error) => {
             report.push_finding(
@@ -717,7 +722,7 @@ fn compare_overlays(
         let next_idx = decoder.next_frame_index();
         let needs_pixels =
             active_by_frame.contains_key(&next_idx) || boundary_by_frame.contains_key(&next_idx);
-        let frame_out = match decoder.next_frame_rgba64(needs_pixels, cancellation) {
+        let frame_out = match decoder.next_frame_rgba64(needs_pixels, &signal, cancellation) {
             Ok(Some(frame)) => frame,
             Ok(None) => break,
             Err(MediaError::Cancelled) => return Err(MediaError::Cancelled),
@@ -854,13 +859,13 @@ fn compare_overlays(
         };
 
         // Render the exact with-all-layers delivery frame ONCE per checked frame.
-        let base_delivery = match renderer.render_staged_delivery(
-            frozen_document,
-            project_at,
-            expectations.raster,
-            &staged,
-            None,
-        ) {
+        let target = FrameTarget {
+            document: frozen_document,
+            at: project_at,
+            resolution: expectations.raster,
+            lane: signal.lane,
+        };
+        let base_delivery = match renderer.render_staged_delivery(target, &staged, None) {
             Ok(frame) => frame,
             Err(MediaError::Cancelled) => return Err(MediaError::Cancelled),
             Err(error) => {
@@ -885,6 +890,7 @@ fn compare_overlays(
         let decoded_slice = DecodedRgba64 {
             bytes: frame_out.rgba64le,
             full_u16_range: frame_out.full_u16_range,
+            lane: signal.lane,
         };
 
         // Measure this frame's compression noise floor outside every active-overlay and
@@ -922,19 +928,9 @@ fn compare_overlays(
                 }
                 let schedule = &schedules[sched_idx];
                 let without = if schedule.through.is_empty() {
-                    renderer.render_staged_delivery(
-                        frozen_document,
-                        project_at,
-                        expectations.raster,
-                        &staged,
-                        Some(schedule.element),
-                    )
+                    renderer.render_staged_delivery(target, &staged, Some(schedule.element))
                 } else {
-                    renderer.render_without_shot_layer(
-                        (frozen_document, project_at, expectations.raster),
-                        &mut staged,
-                        &schedule.path(),
-                    )
+                    renderer.render_without_shot_layer(target, &mut staged, &schedule.path())
                 };
                 let without_delivery = match without {
                     Ok(frame) => frame,
@@ -977,7 +973,7 @@ fn compare_overlays(
                         if !schedule.through.is_empty() {
                             let looked = state.cover.look(
                                 &mut renderer,
-                                (frozen_document, project_at, expectations.raster),
+                                target,
                                 &mut staged,
                                 &schedule.path(),
                                 cancellation,
@@ -1193,19 +1189,9 @@ fn compare_overlays(
                     }
                 };
                 let probe_render = if schedule.through.is_empty() {
-                    renderer.render_staged_delivery_with_injected(
-                        frozen_document,
-                        project_at,
-                        expectations.raster,
-                        &staged,
-                        &injected,
-                    )
+                    renderer.render_staged_delivery_with_injected(target, &staged, &injected)
                 } else {
-                    renderer.render_with_shot_layer_injected(
-                        (frozen_document, project_at, expectations.raster),
-                        &staged,
-                        &injected,
-                    )
+                    renderer.render_with_shot_layer_injected(target, &staged, &injected)
                 };
                 let with_injected = match probe_render {
                     Ok(frame) => frame,
@@ -2050,6 +2036,17 @@ fn compute_boundary_probes(
 struct DecodedRgba64<'a> {
     bytes: &'a [u8],
     full_u16_range: bool,
+    lane: Option<DeliveryLane>,
+}
+
+impl DecodedRgba64<'_> {
+    fn pixel(self, index: usize) -> [f32; 3] {
+        rgba64_pixel_to_ycbcr(self.bytes, index, self.full_u16_range, self.lane)
+    }
+
+    fn reference(self, bytes: &[u8], index: usize) -> [f32; 3] {
+        rgba64_pixel_to_ycbcr(bytes, index, false, self.lane)
+    }
 }
 
 /// Measured compression noise floor of one decoded frame relative to its with-overlay compositor
@@ -2095,7 +2092,12 @@ enum OutsideCueOutcome {
 }
 
 #[inline]
-fn rgba64_pixel_to_ycbcr(bytes: &[u8], pixel_index: usize, full_u16_range: bool) -> [f32; 3] {
+fn rgba64_pixel_to_ycbcr(
+    bytes: &[u8],
+    pixel_index: usize,
+    full_u16_range: bool,
+    lane: Option<DeliveryLane>,
+) -> [f32; 3] {
     let off = pixel_index * 8;
     let scale = if full_u16_range {
         255.0 / 65_535.0
@@ -2105,6 +2107,14 @@ fn rgba64_pixel_to_ycbcr(bytes: &[u8], pixel_index: usize, full_u16_range: bool)
     let r = f32::from(u16::from_le_bytes([bytes[off], bytes[off + 1]])) * scale;
     let g = f32::from(u16::from_le_bytes([bytes[off + 2], bytes[off + 3]])) * scale;
     let b = f32::from(u16::from_le_bytes([bytes[off + 4], bytes[off + 5]])) * scale;
+    if lane == Some(DeliveryLane::YoutubeHlg) {
+        let y = 0.2627 * r + 0.6780 * g + 0.0593 * b;
+        return [
+            y,
+            (b - y) / (2.0 * (1.0 - 0.0593)),
+            (r - y) / (2.0 * (1.0 - 0.2627)),
+        ];
+    }
     let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
     let cb = -0.114_572 * r - 0.385_428 * g + 0.5 * b;
     let cr = 0.5 * r - 0.454_153 * g - 0.045_847 * b;
@@ -2141,7 +2151,7 @@ const fn rect_intersects(a: (usize, usize, usize, usize), b: (usize, usize, usiz
 /// Region: every `8x8` tile on the grid `step = tile_stride * 8` (where `tile_stride =
 /// ((tiles_x * tiles_y) / 2048).isqrt().max(1)`, so 100% of tiles at <=640x360 and ~3,600 evenly
 /// spaced tiles at 1080p) disjoint from every active-overlay and boundary-probe padded box.
-/// Statistics: overall BT.709 YCbCr RMS (`global_noise_rms`) and 99th-percentile per-`8x8`-tile
+/// Statistics: overall delivery YCbCr RMS (`global_noise_rms`) and 99th-percentile per-`8x8`-tile
 /// RMS (`tile_noise_p99`).
 #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 fn measure_frame_noise_floor(
@@ -2180,8 +2190,8 @@ fn measure_frame_noise_floor(
                     let row_base = y * width;
                     for x in tx..(tx + TILE_SIZE) {
                         let px = row_base + x;
-                        let d = rgba64_pixel_to_ycbcr(decoded.bytes, px, decoded.full_u16_range);
-                        let w = rgba64_pixel_to_ycbcr(base_delivery, px, false);
+                        let d = decoded.pixel(px);
+                        let w = decoded.reference(base_delivery, px);
                         tile_sq += f64::from(ycbcr_dist_sq(d, w));
                     }
                 }
@@ -2283,9 +2293,9 @@ fn compare_in_range_frame(
         let row_base = y * width;
         for x in x0..x1 {
             let px = row_base + x;
-            let d = rgba64_pixel_to_ycbcr(decoded.bytes, px, decoded.full_u16_range);
-            let w = rgba64_pixel_to_ycbcr(with_ref, px, false);
-            let b = rgba64_pixel_to_ycbcr(without_ref, px, false);
+            let d = decoded.pixel(px);
+            let w = decoded.reference(with_ref, px);
+            let b = decoded.reference(without_ref, px);
 
             let r2 = ycbcr_dist_sq(w, b);
             let w2 = ycbcr_dist_sq(d, w);
@@ -2412,9 +2422,9 @@ fn compare_outside_cue_frame(
         let row_base = y * width;
         for x in x0..x1 {
             let px = row_base + x;
-            let d = rgba64_pixel_to_ycbcr(decoded.bytes, px, decoded.full_u16_range);
-            let b = rgba64_pixel_to_ycbcr(without_ref, px, false);
-            let w = rgba64_pixel_to_ycbcr(with_injected_ref, px, false);
+            let d = decoded.pixel(px);
+            let b = decoded.reference(without_ref, px);
+            let w = decoded.reference(with_injected_ref, px);
 
             let r2 = ycbcr_dist_sq(w, b);
             if r2 < min_sig_sq {
@@ -2942,14 +2952,16 @@ impl ReviewArtifactVideoDecoder {
         Ok(())
     }
 
-    pub(crate) fn next_frame_rgba64(
+    fn next_frame_rgba64(
         &mut self,
         convert_rgba64: bool,
+        signal: &signal::Signal,
         cancellation: &ExportCancellation,
     ) -> Result<Option<DecodedReviewVideoFrame64<'_>>, MediaError> {
         let Some((pts, dimensions, decoded)) = self.receive_next_raw(cancellation)? else {
             return Ok(None);
         };
+        signal.check(&self.decoder, decoded.format())?;
         let frame_index = self.next_index;
         self.next_index = self.next_index.saturating_add(1);
         let mut full_u16_range = false;

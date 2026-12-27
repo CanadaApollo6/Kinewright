@@ -658,6 +658,7 @@ fn a_place_where_media_belongs_is_never_taken() {
         resolution: None,
         source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
         color_description: kinewright_core::ColorDescription::default(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     };
     let mut clip = plain();
@@ -1244,6 +1245,41 @@ fn a_frozen_clip_exports_with_a_reversing_blended_luma_matte() {
         if index == 1 {
             // At equal alpha the frozen picture still reads as frame 1.
             assert!(bars[0][0] > 63_000 && bars[1][0] < 2_000, "{bars:?}");
+        }
+    }
+}
+
+#[test]
+fn cc8_transparent_white_is_mapped_before_coverage_and_ignores_preview_peak() {
+    if fixture_gpu_or_skip().is_none() {
+        return;
+    }
+    let mut project = document(vec![solid(
+        1,
+        [255; 3],
+        BlendMode::Normal,
+        vec![opacity(1, 50)],
+    )]);
+    project.color_context = kinewright_core::ColorContext::hdr_rec2020();
+    let expected = kinewright_core::reference::eetf_to_target(203., 1000., 100.)
+        .unwrap()
+        .value
+        / 100.;
+    let directory = TempDirectory::new("transparent-hdr-white");
+    for (name, peak) in [("reference", 100), ("bright", 500)] {
+        project.color_context.management.preview.target_peak_nits = Some(peak);
+        project.validate().unwrap();
+        let folder = directory.path(name);
+        export(&project, 1, &folder, LutLibrary::default()).unwrap();
+        let file = read(&folder.join(format!("{name}_00001.png")));
+        let pixel = file.get_pixel(0, 0).0;
+        assert_eq!(pixel[3], 32768);
+        for code in &pixel[..3] {
+            let straight = decode_srgb(f32::from(*code) / 65535.);
+            assert!(
+                (f64::from(straight) - expected).abs() < 0.0001,
+                "{pixel:?} vs {expected}"
+            );
         }
     }
 }

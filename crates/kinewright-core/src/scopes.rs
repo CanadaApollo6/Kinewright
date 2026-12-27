@@ -1,19 +1,23 @@
 //! Deterministic CC2 colour-scope and shot-matching evidence.
 //!
-//! This module deliberately measures an already rendered [`RgbaImage`].  It
+//! CC2 measures an already rendered [`RgbaImage`].  It
 //! does not know how to render a project, apply a grade, or choose a preferred
 //! look.  The one supported stage is [`ScopeStage::MonitoringPostComposite`],
 //! which is the post-compositor monitoring image described by the CC2
 //! contract.  Keeping that boundary explicit prevents a scope result from
 //! being mistaken for source, pre-composite, or delivery data.
 //!
-//! All calculations use integer arithmetic.  Input channels are RGBA8; RGB
+//! CC2 calculations use integer arithmetic.  Input channels are RGBA8; RGB
 //! channels and Rec.709 luma are represented as 16-bit full-scale codes
 //! (`0..=65_535`) in summary statistics.  Alpha-zero pixels are excluded from
 //! every scope and statistic, while any non-zero alpha is included without
 //! alpha weighting.  Temporal aggregation concatenates samples in ascending
 //! project-frame order, so the result is independent of the caller's frame
 //! ordering.
+//!
+//! [`hdr_scopes`] measures full-resolution float working proofs separately.
+
+pub mod hdr_scopes;
 
 use std::fmt;
 

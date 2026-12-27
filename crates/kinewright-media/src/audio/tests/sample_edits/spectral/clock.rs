@@ -1045,3 +1045,280 @@ fn stalled_picture_and_video_tails_bound_the_cold_read() {
         assert_eq!(first, Err(positioned::uncertain()));
     }
 }
+
+fn numbered_movie() -> GeneratedMedia {
+    crate::initialize_ffmpeg().unwrap();
+    GeneratedMedia::ffmpeg(
+        "selected-picture",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=32x32:r=30:d=32",
+            "-itsoffset",
+            "0.2",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:s=32x32:r=30:d=32",
+            "-f",
+            "lavfi",
+            "-i",
+            r"aevalsrc=(mod(n\,239)+1)/512|-(mod(n\,241)+1)/512:s=48000:n=960:d=32",
+            "-map",
+            "0:v",
+            "-map",
+            "1:v",
+            "-map",
+            "2:a",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "30",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        "mkv",
+    )
+}
+
+#[test]
+fn certified_matroska_positions_pairs_on_the_selected_picture_even_after_a_seek() {
+    let file = numbered_movie();
+    let path = file.path();
+    let source = interruption_tests::Lease::default().source(path);
+    let _deny = crate::locator::DenyLocatorOpens::enter();
+    let cancel = ExportCancellation::default();
+    let pairs = |start| {
+        (start..start + 1024)
+            .flat_map(|n: u64| {
+                let level = |period: u64| f32::from(u8::try_from(n % period + 1).unwrap()) / 512.;
+                [level(239), -level(241)]
+            })
+            .collect::<Vec<_>>()
+    };
+    for (video, skip) in [(Some(1), 9_600), (Some(0), 0), (None, 0)] {
+        let selected = source
+            .clone()
+            .with_selected_streams(video, Some(2))
+            .unwrap();
+        let bound = Some(&selected);
+        let frame_clip =
+            decode_audio_samples_with_source(path, 0..1024, true, 48_000, 2, &cancel, bound)
+                .unwrap();
+        check_pcm(&frame_clip, &pairs(0));
+        for start in [0, 31 * 48_000 + 17] {
+            let read = read_positioned_stereo(path, bound, start..start + 1024, &cancel).unwrap();
+            check_pcm(&read.samples, &pairs(start + skip));
+        }
+    }
+}
+
+#[test]
+fn certified_matroska_keeps_admission_stamps_and_places_analysis_on_picture() {
+    let file = numbered_movie();
+    let source = interruption_tests::Lease::default()
+        .source(file.path())
+        .with_selected_streams(Some(1), Some(2))
+        .unwrap();
+    let _deny = crate::locator::DenyLocatorOpens::enter();
+    let cancel = ExportCancellation::default();
+    let probe = source.probe(cancel.shared_signal()).unwrap();
+    let mut decoder =
+        AudioDecoder::open_cancellable(file.path(), 16_000, 1, 0..16_000, Some(&source), &cancel)
+            .unwrap();
+    let mut clock = analysis_clock::AnalysisClock::new(&decoder, Some(&source));
+    let mut fed = 0;
+    while let Some(chunk) = clock.next_chunk(&mut decoder, None).unwrap() {
+        fed += chunk.len() as u64;
+    }
+    let timing = clock.finish(fed).unwrap();
+    assert_eq!(
+        timing.video,
+        Some((1, (1, 1000), probe.streams[1].timestamp_origin))
+    );
+    assert_eq!(
+        timing.audio,
+        (2, (1, 1000), probe.streams[2].timestamp_origin)
+    );
+    assert_eq!(timing.project(0..9_600, 0..48_000), None);
+    assert_eq!(timing.project(9_600..9_601, 0..48_000), Some(0..1));
+}
+
+fn picture_preroll(size: &str, seconds: u32, rate: u32, samples: u32) -> GeneratedMedia {
+    crate::initialize_ffmpeg().unwrap();
+    GeneratedMedia::ffmpeg(
+        "picture-preroll",
+        &[
+            "-itsoffset",
+            &seconds.to_string(),
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=black:s={size}:r=30:d=0.5"),
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("aevalsrc=0.25|-0.25:s={rate}:n={samples}:d={seconds}.5"),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-bf",
+            "2",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        "mkv",
+    )
+}
+
+#[test]
+fn certified_matroska_refuses_to_guess_when_the_picture_is_out_of_reach() {
+    // One second of audio fits as 50 packets, but not as 1,000. A long
+    // lead in large packets reaches the byte limit first.
+    for (seconds, samples, limit) in [
+        (1, 960, None),
+        (1, 48, Some("packet")),
+        (46, 9_600, Some("read")),
+    ] {
+        let file = picture_preroll("32x32", seconds, 48_000, samples);
+        let path = file.path();
+        let pinned = interruption_tests::Lease::default()
+            .source(path)
+            .with_selected_streams(Some(0), Some(1))
+            .unwrap();
+        let _deny = crate::locator::DenyLocatorOpens::enter();
+        let cancel = ExportCancellation::default();
+        let count = count_audio_frames(path, Some(&pinned), &cancel);
+        if let Some(limit) = limit {
+            assert_eq!(
+                count,
+                Err(MediaError::Backend(format!(
+                    "certified decoder: first picture exceeds {limit} limit"
+                )))
+            );
+        } else {
+            assert_eq!(count.unwrap(), 24_000);
+        }
+        let clip =
+            decode_audio_samples_with_source(path, 0..1, true, 48_000, 2, &cancel, Some(&pinned))
+                .unwrap();
+        check_pcm(&clip, &[0.25, -0.25]);
+    }
+}
+
+fn check_hd_preroll(audio_first: bool) {
+    use crate::decode::VideoDecoder;
+    use std::sync::atomic::AtomicU64;
+
+    struct Charge(Arc<AtomicU64>, u64);
+    impl Drop for Charge {
+        fn drop(&mut self) {
+            self.0.fetch_sub(self.1, Ordering::AcqRel);
+        }
+    }
+
+    // The probe sees enough of the first H.264 packet to identify its
+    // pixel format, but too few packets to place it on the timeline.
+    let file = picture_preroll("1920x1080", 1, 8000, 160);
+    let path = file.path();
+    let live = Arc::new(AtomicU64::new(0));
+    let used = live.clone();
+    let source = packet_index::tests::certify(
+        path,
+        Arc::new(move |bytes| {
+            let charge = Charge(used.clone(), bytes);
+            let total = used.fetch_add(bytes, Ordering::AcqRel) + bytes;
+            if total > 4 << 30 {
+                return Err(format!("{total} bytes exceed 4 GiB"));
+            }
+            Ok(Arc::new(charge))
+        }),
+    )
+    .with_selected_streams(Some(0), Some(1))
+    .unwrap();
+    let _deny = crate::locator::DenyLocatorOpens::enter();
+    let cancel = ExportCancellation::default();
+    let probe = source.probe(cancel.shared_signal()).unwrap();
+    let Operation::SetAssetColorDescription {
+        color_description, ..
+    } = kinewright_core::assume_rec709_operation(AssetId(1), &probe.color_description)
+    else {
+        unreachable!()
+    };
+    let mut audio = positioned::Stream::default();
+    let options = ReadOptions {
+        source: Some(&source),
+        ..ReadOptions::default()
+    };
+    let mut read_pair = |start| {
+        let mut pair = [0.; 2];
+        audio
+            .read(path, &options, start..start + 1, 24_000, &mut pair)
+            .unwrap();
+        assert!(pair[0] > 0.24 && pair[1] < -0.24, "{pair:?}");
+    };
+    if audio_first {
+        read_pair(0);
+    }
+    let video = VideoDecoder::open_certified(
+        path,
+        probe.fps,
+        None,
+        &color_description,
+        None,
+        &source,
+        None,
+    )
+    .unwrap();
+    if audio_first {
+        read_pair(1);
+    } else {
+        assert_eq!(
+            count_audio_frames(path, Some(&source), &cancel).unwrap(),
+            24_000
+        );
+    }
+    drop((video, audio));
+    assert_eq!(live.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn certified_matroska_counts_early_audio_with_hd_picture_open() {
+    check_hd_preroll(false);
+}
+
+#[test]
+fn certified_matroska_opens_hd_picture_with_early_audio_playing() {
+    check_hd_preroll(true);
+}
+
+#[test]
+fn certified_matroska_rechecks_permission_and_cancellation_for_a_known_picture() {
+    let file = picture_preroll("32x32", 1, 48_000, 960);
+    let lease = interruption_tests::Lease::default();
+    let source = lease
+        .source(file.path())
+        .with_selected_streams(Some(0), Some(1))
+        .unwrap();
+    let cancel = ExportCancellation::default();
+    let input = crate::owned_io::DecodeInput::open(&source, cancel.shared_signal()).unwrap();
+    let video = input.stream(0).unwrap();
+    let start = || input.picture_start(&video, Some(&source));
+    for _ in 0..2 {
+        lease.go_away(0, 1);
+        assert_eq!(start(), Err(MediaError::MediaReadTemporarilyUnavailable));
+        assert!(lease.was_missed());
+        assert_eq!(start(), Ok(1000));
+    }
+    let audio_only = source.only_audio(1).unwrap();
+    assert!(input.picture_start(&video, Some(&audio_only)).is_err());
+    let agent = kinewright_core::AgentCancel::default();
+    agent.cancel();
+    assert_eq!(agent.scope(start), Err(MediaError::Cancelled));
+    cancel.cancel();
+    assert_eq!(start(), Err(MediaError::Cancelled));
+}

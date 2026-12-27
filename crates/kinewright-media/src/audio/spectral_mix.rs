@@ -9,7 +9,7 @@ use crate::{
     spectral::{SpectralRepair, StereoExcerpt},
 };
 use ffmpeg_next as ffmpeg;
-use kinewright_core::{AUDIO_EDIT_RATE, AudioSampleSpan, Clip, MediaError};
+use kinewright_core::{AUDIO_EDIT_RATE, AudioSampleSpan, Clip, MediaError, SpectralCorrection};
 use std::{ops::Range, path::Path};
 
 const CHUNK: u64 = 2048;
@@ -60,6 +60,29 @@ impl Selection {
                 .clamp(samples.project_start, samples.project_end)
         };
         let project = edge(repair.frames.start)..edge(repair.frames.end);
+        Self::in_window(repair, project)
+    }
+
+    // Review visits source samples directly. Clip the active interval to the
+    // requested segment, but synthesize with the original repair boundaries.
+    pub(super) fn for_review(
+        repair: Option<&SpectralCorrection>,
+        range: &Range<u64>,
+        rate: u32,
+    ) -> Result<Option<Self>, MediaError> {
+        let Some(repair) = repair.filter(|r| r.enabled && r.attenuation_tenth_db != 0) else {
+            return Ok(None);
+        };
+        if rate != AUDIO_EDIT_RATE {
+            return Err(MediaError::Backend(
+                "spectral comparison requires 48 kHz audio".into(),
+            ));
+        }
+        let active = repair.frames.start.max(range.start)..repair.frames.end.min(range.end);
+        Ok(Self::in_window(repair, active))
+    }
+
+    fn in_window(repair: &SpectralCorrection, project: Range<u64>) -> Option<Self> {
         (!project.is_empty()).then(|| Self {
             edit: SpectralRepair {
                 frames: repair.frames.clone(),
@@ -436,4 +459,23 @@ fn sixteen_channel_projection_fits_the_repair_reservation() {
             );
         }
     }
+}
+
+#[test]
+fn review_at_another_rate_requires_an_inactive_repair() {
+    let mut repair = SpectralCorrection {
+        frames: 48_000..96_000,
+        band_hz: 2900..3100,
+        attenuation_tenth_db: 120,
+        enabled: true,
+    };
+    for wet in [0..44_101, 88_199..132_300] {
+        assert!(Selection::for_review(Some(&repair), &wet, 44_100).is_err());
+    }
+    repair.enabled = false;
+    assert!(
+        Selection::for_review(Some(&repair), &(0..132_300), 44_100)
+            .unwrap()
+            .is_none()
+    );
 }

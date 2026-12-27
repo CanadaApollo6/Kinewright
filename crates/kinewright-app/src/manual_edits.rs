@@ -39,8 +39,27 @@ impl From<kinewright_project::operation_actor::Error> for ManualSendError {
 /// earlier shortcut, whether the edits succeeded or were refused.
 #[derive(Default)]
 pub(crate) struct LocalHistory {
+    // The latest insertion follows every earlier import on this actor.
+    media: Option<crossbeam_channel::Receiver<Notification>>,
     receipt: Option<crossbeam_channel::Receiver<Notification>>,
     gesture: Option<String>,
+}
+
+fn adds_media(command: &Command) -> bool {
+    use kinewright_core::Operation;
+    let inserts = |op: &Operation| {
+        matches!(
+            op.edit(),
+            Operation::AddAsset { .. }
+                | Operation::AddClip { .. }
+                | Operation::AddFreezeFrame { .. }
+        )
+    };
+    match command {
+        Command::Do(operation) => inserts(operation),
+        Command::DoBatch(operations) => operations.iter().any(inserts),
+        _ => false,
+    }
 }
 
 impl LocalHistory {
@@ -53,6 +72,8 @@ impl LocalHistory {
         if matches!(command, Command::Undo | Command::Redo) {
             self.receipt = Some(core.send_with_reply(command)?);
             self.gesture = None;
+        } else if adds_media(&command) {
+            self.media = Some(core.send_with_reply(command)?);
         } else if self.pending()
             && let Command::DoBatchCoalesced { coalesce_key, .. } = &command
         {
@@ -74,16 +95,25 @@ impl LocalHistory {
         self.receipt.is_some()
     }
 
-    /// Check before draining the viewer's events. The actor broadcasts the
-    /// result before the receipt, so that drain will include the replacement.
+    pub(crate) const fn media_pending(&self) -> bool {
+        self.media.is_some()
+    }
+
+    /// The actor broadcasts before replying. Check receipts first so that
+    /// draining viewer events will include all the confirmed changes.
     pub(crate) fn poll(&mut self) {
-        if let Some(reply) = &self.receipt
-            && !matches!(
+        let settled = |reply: &crossbeam_channel::Receiver<Notification>| {
+            !matches!(
                 reply.try_recv(),
                 Err(crossbeam_channel::TryRecvError::Empty)
             )
-        {
-            *self = Self::default();
+        };
+        if self.receipt.as_ref().is_some_and(settled) {
+            self.receipt = None;
+            self.gesture = None;
+        }
+        if self.media.as_ref().is_some_and(settled) {
+            self.media = None;
         }
     }
 }

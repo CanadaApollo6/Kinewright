@@ -1,25 +1,23 @@
-//! CC6 §7: `get_color_qc`, the agent's read-only working-stage QC surface.
+//! Read-only frame QC for SDR (CC6 §7) and HDR (CC8 §9).
 //!
-//! This is the only agent tool that measures
-//! [`kinewright_core::ScopeStage::WorkingLinearPostComposite`]. Everything it
-//! publishes is evidence: it constructs no [`kinewright_core::Operation`],
-//! commits nothing, gates no export, and leaves the timeline revision exactly
-//! where it found it.
-//!
+//! A single snapshot supplies the composited working proof and optional matte.
+//! HDR delivery estimates describe the selected pixels in that frame.
 //! **There is no `resolution` argument.** `working_proof_for_document` binds
 //! full resolution and takes no scale, so a proxy working proof cannot be
 //! produced at all; a proof whose `full_resolution` is `false` is refused with
 //! `color_qc_proxy_proof_refused` rather than measured. No CC6 surface carries
 //! `proxy_sampling`.
 
+mod hdr;
+
 use std::sync::Arc;
 
 use kinewright_core::{
     Analysis, ClipId, ColorQcCheck, ColorQcError, ColorQcReport, ColorQcRequest,
-    DeliveryEncodeDepth, Document, EffectId, MAX_QC_NODE_CONTRIBUTIONS, MatteRegionDescription,
-    MatteRegionScope, MediaError, NormalizedRoi, TimeCode, TimelineRevision, WORKING_PROOF_STAGE,
-    delivery_color_for_depth, matte_coverage_statistics, measure_color_qc, nodes,
-    validate_node_budget,
+    DeliveryEncodeDepth, DeliveryLane, Document, EffectId, MAX_QC_NODE_CONTRIBUTIONS, MatteProof,
+    MatteRegionDescription, MatteRegionScope, MediaError, NormalizedRoi, TimeCode,
+    TimelineRevision, WORKING_PROOF_STAGE, WorkingSpace, delivery_color_for_depth,
+    matte_coverage_statistics, measure_color_qc, nodes, validate_node_budget,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -28,15 +26,12 @@ use serde_json::{Value, json};
 use crate::color_scopes::{MATTE_REGION_UNAVAILABLE, ScopeError, clip_midpoint, visual_clip};
 
 /// The `get_color_qc` tool description, kept under M36's 1 KB budget.
-pub(crate) const COLOR_QC_DESCRIPTION: &str = "Measure colour QC evidence on the composited scene-linear working surface at one exact project frame: \
-per-channel over/under-range counts and basis points against the delivery encode, out-of-gamut pixels, optional \
-skin-band circular statistics, optional pre-export delivery-tag conformance, and optional per-node clipping \
-attribution by node removal. This is the only stage where a legal-range or gamut excursion is observable at all; \
-the RGBA8 monitor proof get_video_scopes_v2 measures is already display-clamped. Always full resolution: there is \
-no proxy working proof and no resolution argument. Select the frame with timecode, frame, or clip_id (mutually \
-exclusive; default the clip midpoint, else frame 0), scope with roi and/or matte_region, and pick checks from \
-range, gamut, skin, tags, per_node. skin requires a region; per_node costs up to 17 renders and is never a \
-default. Read-only: it mutates nothing and gates no export.";
+pub(crate) const COLOR_QC_DESCRIPTION: &str = "Measure colour QC on one full-resolution, post-grade scene-linear frame. \
+Select timecode, frame, or clip_id (clip midpoint). Default frame 0. Intersect roi and matte_region if supplied. \
+Checks default to range, gamut, tags. Tags describe pre-export settings. Skin requires a region. \
+On SDR timelines omit delivery_lane. SDR reports channel excursions, gamut and optional skin or per_node clipping attribution by removal (up to 17 renders). \
+On HDR timelines choose sdr_from_hdr (default) or youtube_hlg (10-bit). HDR reports both gamuts, predicted codes, transform counts, node input ranges and frame light estimates in nits. Skin and per_node clipping are unavailable. \
+Programme peaks require a matching source-master export. Read-only. No decoded file checks.";
 
 /// The default `checks` set: the two measurements the report is *for*, plus the
 /// pre-export tag check, which costs no extra pixel work.
@@ -120,8 +115,10 @@ pub(crate) struct ColorQcArgs {
     /// not this call would have spent it.
     #[serde(default)]
     pub max_nodes: Option<u8>,
-    /// `eight` (default) or `ten`. Selects the delivery code scale and the
-    /// pre-export expected tag set.
+    /// HDR timelines only. Defaults to `sdr_from_hdr`. Preview is invalid.
+    #[serde(default)]
+    pub delivery_lane: Option<DeliveryLane>,
+    /// `eight` (default) or `ten`. HLG always uses `ten`.
     #[serde(default)]
     pub delivery_bit_depth: Option<DeliveryEncodeDepth>,
 }
@@ -158,12 +155,24 @@ pub(crate) fn get_color_qc(
         .max_nodes
         .unwrap_or_else(|| u8::try_from(MAX_QC_NODE_CONTRIBUTIONS).unwrap_or(u8::MAX));
     validate_node_budget(max_nodes).map_err(|error| qc_refusal(&error))?;
+    if document.color_context.management.working_reference.space == WorkingSpace::Hdr2020 {
+        return hdr::inspect(document, revision, analysis, args, at, &checks);
+    }
+    if let Some(lane) = args.delivery_lane {
+        return Err(hdr::invalid_lane(
+            lane,
+            "omit delivery_lane on SDR timelines",
+        ));
+    }
     let depth = args.delivery_bit_depth.unwrap_or_default();
     let per_node = checks.contains(&ColorQcCheck::PerNode);
 
     let matte_region = match args.matte_region {
         None => None,
-        Some(region) => Some(matte_region_scope(document, analysis, at, region)?),
+        Some(region) => {
+            let proof = matte_proof(document, analysis, at, region)?;
+            Some(matte_region_scope(region, proof)?)
+        }
     };
     let request = ColorQcRequest {
         roi: args.roi,
@@ -180,10 +189,13 @@ pub(crate) fn get_color_qc(
         nodes::measure_color_qc_with_nodes(analysis, document, at, &request)
             .map_err(|error| media_refusal(&error, "per_node"))?
     } else {
-        let proof = analysis
-            .working_proof_for_document(Arc::clone(document), at)
+        let (proof, inputs) = analysis
+            .working_proof_with_inputs_for_document(Arc::clone(document), at)
             .map_err(|error| media_refusal(&error, "working_proof"))?;
-        measure_color_qc(&proof, &request).map_err(|error| qc_refusal(&error))?
+        let mut report = measure_color_qc(&proof, &request).map_err(|error| qc_refusal(&error))?;
+        (report.input_transforms, report.input_transforms_truncated) =
+            inputs.unwrap_or_default().into_parts();
+        report
     };
     Ok(response(revision, &report, &checks, depth, per_node))
 }
@@ -197,6 +209,15 @@ fn response(
     depth: DeliveryEncodeDepth,
     per_node: bool,
 ) -> Value {
+    let mut assumptions = assumptions(checks, depth, per_node);
+    if !report.input_transforms.is_empty() {
+        if report.input_transforms_truncated {
+            assumptions.push(
+                "Additional HDR source frames were omitted from input_transforms.".to_owned(),
+            );
+        }
+        assumptions.push("HDR input counts cover each decoded source frame before scaling, compositing or ROI selection. Channel counts use three channels per decoded pixel.".to_owned());
+    }
     json!({
         "timeline_revision": revision.0,
         "evidence_only": true,
@@ -204,7 +225,7 @@ fn response(
         "stage": WORKING_PROOF_STAGE,
         "full_resolution": report.full_resolution,
         "report": report,
-        "assumptions": assumptions(checks, depth, per_node),
+        "assumptions": assumptions,
         "exceptions": report.exceptions,
     })
 }
@@ -322,13 +343,13 @@ fn frame_in_project(
 /// `Analysis::matte_proof_for_document`, exactly as the CC5 matte-scoped scope
 /// path obtains it, and the pinned `MATTE_SCOPE_THRESHOLD` selects the pixels
 /// the correction touched at all.
-fn matte_region_scope(
+fn matte_proof(
     document: &Arc<Document>,
     analysis: &dyn Analysis,
     at: TimeCode,
     region: ColorQcMatteRegionArgs,
-) -> Result<MatteRegionScope, ScopeError> {
-    let proof = analysis
+) -> Result<MatteProof, ScopeError> {
+    analysis
         .matte_proof_for_document(Arc::clone(document), at, region.clip_id, region.effect_id)
         .map_err(|error| {
             ScopeError::new(
@@ -349,7 +370,13 @@ fn matte_region_scope(
                 "allowed": "an active matte-carrying colour node this build's renderer can proof",
                 "recovery_action": "Call inspect_grade_matte for the node's coverage, or drop matte_region; no population is invented here.",
             }))
-        })?;
+        })
+}
+
+fn matte_region_scope(
+    region: ColorQcMatteRegionArgs,
+    proof: MatteProof,
+) -> Result<MatteRegionScope, ScopeError> {
     let covered_pixel_count = matte_coverage_statistics(&proof.coverage)
         .map(|statistics| statistics.covered_pixel_count)
         .map_err(|error| {
@@ -429,6 +456,9 @@ fn media_refusal(error: &MediaError, field: &str) -> ScopeError {
 }
 
 #[cfg(test)]
+mod hdr_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -464,6 +494,7 @@ mod tests {
             "checks",
             "max_nodes",
             "delivery_bit_depth",
+            "delivery_lane",
         ] {
             assert!(properties.contains_key(present), "missing {present}");
         }
@@ -644,7 +675,7 @@ mod tests {
     }
 
     /// Two visible pixels of mid-grey, measurable without a renderer.
-    fn measurable_proof() -> kinewright_core::WorkingProof {
+    pub(super) fn measurable_proof() -> kinewright_core::WorkingProof {
         kinewright_core::WorkingProof {
             image: kinewright_core::LinearRgbaImage {
                 width: 2,

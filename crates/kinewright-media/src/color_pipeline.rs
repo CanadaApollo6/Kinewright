@@ -1,4 +1,4 @@
-//! Deterministic colour math for the CC1 managed SDR path.
+//! Deterministic colour math for managed source, grade and output stages.
 //!
 //! This module deliberately has no `FFmpeg` or GPU dependencies.  It is the
 //! reference implementation for the source-code-value boundary, the linear
@@ -13,10 +13,14 @@ use std::sync::Arc;
 use kinewright_core::{
     COLOR_CURVE_MIN_POINTS, COLOR_NODE_LIMIT_PER_LAYER, ColorBitDepth, ColorCurveChannel,
     ColorDescription, ColorMatrix, ColorNodeKind, ColorPrimaries, ColorRange, ColorTransfer,
-    ColorWheelsParams, ColorWhitePoint, CurvePoints, Effect, LutAssetId, LutNodeParams,
-    MatteParams, MatteQualifierParams, MatteWindowParams, ParamValue, ResolvedCurves,
-    active_color_nodes, effect_descriptor, is_matte_parameter, managed_color_node_count,
+    ColorWheelsParams, ColorWhitePoint, CurvePoints, Effect, LUT_NODE_LIMIT_PER_LAYER, LutAssetId,
+    LutNodeParams, MatteParams, MatteQualifierParams, MatteWindowParams, MediaError, ParamValue,
+    ResolvedCurves, WorkingReference, WorkingSpace, active_color_nodes, effect_descriptor,
+    is_matte_parameter, managed_color_node_count,
 };
+
+mod domain;
+pub(crate) use domain::{GradeDomain, validate_hdr_effects};
 
 use crate::lut::CubeLut;
 use crate::lut_store::LutLibrary;
@@ -123,6 +127,13 @@ pub enum ColorPipelineError {
         /// The inclusive per-layer limit.
         limit: usize,
     },
+    /// More active LUTs than a layer can bind.
+    TooManyLutNodes {
+        /// The number of LUTs that would execute.
+        count: usize,
+        /// The inclusive per-layer limit.
+        limit: usize,
+    },
     /// An active LUT node references an asset the verified library does not
     /// hold: `missing`, `changed`, `unreadable`, or unbound (CC4 §2.3, §4.4).
     /// The reference never silently renders a look-free frame.
@@ -207,6 +218,10 @@ impl fmt::Display for ColorPipelineError {
             Self::TooManyColorNodes { count, limit } => write!(
                 formatter,
                 "too_many_color_nodes: {count} managed colour nodes exceed the per-layer limit of {limit}"
+            ),
+            Self::TooManyLutNodes { count, limit } => write!(
+                formatter,
+                "too_many_lut_nodes: {count} active LUT nodes exceed the per-layer limit of {limit}"
             ),
             Self::MissingLutAsset(id) => write!(
                 formatter,
@@ -813,8 +828,12 @@ impl PrimaryCorrection {
     /// Apply the canonical white-balance, exposure, tonal-balance,
     /// contrast/pivot, and saturation sequence without an RGB clamp.
     #[must_use]
-    #[allow(clippy::cast_precision_loss)]
     pub fn apply(&self, linear_rgb: [f32; 3]) -> [f32; 3] {
+        self.apply_in(linear_rgb, GradeDomain::Sdr709)
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn apply_in(&self, linear_rgb: [f32; 3], domain: GradeDomain) -> [f32; 3] {
         let temperature = self.temperature_percent as f32 / 100.0;
         let tint = self.tint_percent as f32 / 100.0;
         let red_gain = 1.0 + 0.1 * temperature;
@@ -847,9 +866,7 @@ impl PrimaryCorrection {
             *value = pivot + (*value - pivot) * contrast_scale;
         }
 
-        let luma = BT709_LUMA_RED * corrected[0]
-            + BT709_LUMA_GREEN * corrected[1]
-            + BT709_LUMA_BLUE * corrected[2];
+        let luma = domain.luma(corrected);
         let saturation_scale = 1.0 + self.saturation_percent as f32 / 100.0;
         corrected.map(|value| luma + (value - luma) * saturation_scale)
     }
@@ -886,7 +903,7 @@ pub fn apply_primary_corrections(
 ) -> Result<[f32; 3], ColorPipelineError> {
     for correction in corrections {
         correction.validate()?;
-        linear_rgb = apply_color_node(&ColorNode::Primary(*correction, None), linear_rgb);
+        linear_rgb = correction.apply(linear_rgb);
     }
     Ok(linear_rgb)
 }
@@ -1480,6 +1497,7 @@ fn tetra(
 /// role, mix bounds, and UI placement, so one type serves both.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LutNode {
+    authored_space: WorkingSpace,
     lut: Arc<Lut3d>,
     encoding: LutInputEncoding,
     mix: f32,
@@ -1508,10 +1526,11 @@ impl LutNode {
         let encoding = LutInputEncoding::from_token(params.input_encoding_token).ok_or(
             ColorPipelineError::UnsupportedInputEncoding(params.input_encoding_token),
         )?;
-        let samples = library
-            .get(params.lut_asset_id)
+        let (samples, authored_space) = library
+            .get_with_space(params.lut_asset_id)
             .ok_or(ColorPipelineError::MissingLutAsset(params.lut_asset_id))?;
         Ok(Self {
+            authored_space,
             lut: Arc::new(Lut3d::from_shared(Arc::clone(samples))),
             encoding,
             mix: params.mix(),
@@ -1521,7 +1540,12 @@ impl LutNode {
     /// Build a node directly from a lattice, for the reference and fixtures.
     #[must_use]
     pub fn new(lut: Arc<Lut3d>, encoding: LutInputEncoding, mix: f32) -> Self {
-        Self { lut, encoding, mix }
+        Self {
+            authored_space: WorkingSpace::Sdr709,
+            lut,
+            encoding,
+            mix,
+        }
     }
 
     /// The lattice this node evaluates.
@@ -1550,6 +1574,14 @@ impl LutNode {
     /// when the encoding is `linear`.
     #[must_use]
     pub fn apply(&self, x: [f32; 3]) -> [f32; 3] {
+        self.apply_in(x, WorkingSpace::Sdr709)
+    }
+
+    fn apply_in(&self, x: [f32; 3], working: WorkingSpace) -> [f32; 3] {
+        if self.mix == 0.0 {
+            return x;
+        }
+        let x = domain::convert(x, working, self.authored_space);
         let e = [
             self.encoding.encode(x[0]),
             self.encoding.encode(x[1]),
@@ -1561,11 +1593,12 @@ impl LutNode {
             self.encoding.decode(z[1]),
             self.encoding.decode(z[2]),
         ];
-        [
+        let mixed = [
             x[0] + (looked[0] - x[0]) * self.mix,
             x[1] + (looked[1] - x[1]) * self.mix,
             x[2] + (looked[2] - x[2]) * self.mix,
-        ]
+        ];
+        domain::convert(mixed, self.authored_space, working)
     }
 }
 
@@ -1857,8 +1890,8 @@ impl MatteQualifier {
     /// and the written branch order is what resolves a tie.  A tolerance here
     /// would let the reference and the shader disagree at the sector seams.
     #[allow(clippy::float_cmp)]
-    fn selectors(linear_rgb_in: [f32; 3]) -> MatteSelectors {
-        let clamped = linear_rgb_in.map(|value| grade709_encode(value).clamp(0.0, 1.0));
+    fn selectors(linear_rgb_in: [f32; 3], domain: GradeDomain) -> MatteSelectors {
+        let clamped = domain.selectors(linear_rgb_in);
         let [red, green, blue] = clamped;
         let maximum = red.max(green).max(blue);
         let minimum = red.min(green).min(blue);
@@ -1868,7 +1901,7 @@ impl MatteQualifier {
         } else {
             chroma / maximum
         };
-        let luma = BT709_LUMA_RED * red + BT709_LUMA_GREEN * green + BT709_LUMA_BLUE * blue;
+        let luma = domain.luma(clamped);
         let hue = if chroma == 0.0 {
             None
         } else if maximum == red {
@@ -1933,7 +1966,11 @@ impl MatteQualifier {
     /// The qualifier weight of the value entering the node (CC5 §2.4).
     #[must_use]
     pub fn weight(&self, linear_rgb_in: [f32; 3]) -> f32 {
-        let selectors = Self::selectors(linear_rgb_in);
+        self.weight_in(linear_rgb_in, GradeDomain::Sdr709)
+    }
+
+    fn weight_in(&self, linear_rgb_in: [f32; 3], domain: GradeDomain) -> f32 {
+        let selectors = Self::selectors(linear_rgb_in, domain);
         self.hue_weight(selectors.hue)
             * Self::band(
                 selectors.saturation,
@@ -1959,6 +1996,7 @@ impl MatteQualifier {
 /// bit-identically" provable rather than approximate (CC5 §2.5, rule 4).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Matte {
+    sdr_qualifier: bool,
     windows: Vec<MatteWindow>,
     combine_union: bool,
     qualifier: Option<MatteQualifier>,
@@ -1978,6 +2016,7 @@ impl Matte {
             return None;
         }
         Some(Self {
+            sdr_qualifier: domain::sdr_qualifier(params),
             windows: params
                 .active_windows()
                 .map(MatteWindow::from_params)
@@ -2044,10 +2083,14 @@ impl Matte {
     /// each managed node stays a pure function of its own input.
     #[must_use]
     pub fn coverage(&self, uv: [f32; 2], aspect: f32, rgb_in: [f32; 3]) -> f32 {
+        self.coverage_in(uv, aspect, rgb_in, GradeDomain::Sdr709)
+    }
+
+    fn coverage_in(&self, uv: [f32; 2], aspect: f32, rgb_in: [f32; 3], domain: GradeDomain) -> f32 {
         let raw = self.window_weight(uv, aspect)
             * self
                 .qualifier
-                .map_or(1.0, |qualifier| qualifier.weight(rgb_in));
+                .map_or(1.0, |qualifier| qualifier.weight_in(rgb_in, domain));
         let inverted = if self.invert { 1.0 - raw } else { raw };
         inverted * self.mix
     }
@@ -2131,10 +2174,12 @@ impl ColorNode {
     }
 }
 
-fn apply_color_node(node: &ColorNode, linear_rgb: [f32; 3]) -> [f32; 3] {
+fn apply_color_node(node: &ColorNode, linear_rgb: [f32; 3], domain: GradeDomain) -> [f32; 3] {
     match node {
-        ColorNode::TechnicalLut(lut) | ColorNode::CreativeLook(lut, _) => lut.apply(linear_rgb),
-        ColorNode::Primary(correction, _) => correction.apply(linear_rgb),
+        ColorNode::TechnicalLut(lut) | ColorNode::CreativeLook(lut, _) => {
+            lut.apply_in(linear_rgb, domain.space())
+        }
+        ColorNode::Primary(correction, _) => correction.apply_in(linear_rgb, domain),
         ColorNode::Wheels(wheels, _) => wheels.apply(linear_rgb),
         ColorNode::Curves(curves, _) => curves.apply(linear_rgb),
     }
@@ -2154,7 +2199,8 @@ fn apply_color_node(node: &ColorNode, linear_rgb: [f32; 3]) -> [f32; 3] {
 /// more than [`COLOR_NODE_LIMIT_PER_LAYER`] managed nodes — CC3 §3.1 requires a
 /// typed error, never a silent truncation — any
 /// [`PrimaryCorrection::from_effect`] error for a malformed primary node, and
-/// [`ColorPipelineError::MissingLutAsset`] for **every** active LUT node,
+/// [`ColorPipelineError::TooManyLutNodes`] for too many active LUTs, or
+/// [`ColorPipelineError::MissingLutAsset`] for any other active LUT node
 /// because this wrapper resolves against an empty library.
 pub fn resolve_color_nodes(effects: &[Effect]) -> Result<Vec<ColorNode>, ColorPipelineError> {
     resolve_color_nodes_with(effects, &LutLibrary::default())
@@ -2180,7 +2226,8 @@ pub fn resolve_color_nodes(effects: &[Effect]) -> Result<Vec<ColorNode>, ColorPi
 /// # Errors
 ///
 /// Returns [`ColorPipelineError::TooManyColorNodes`] when the layer carries
-/// more than [`COLOR_NODE_LIMIT_PER_LAYER`] managed nodes, any
+/// more than [`COLOR_NODE_LIMIT_PER_LAYER`] managed nodes,
+/// [`ColorPipelineError::TooManyLutNodes`] above [`LUT_NODE_LIMIT_PER_LAYER`], any
 /// [`PrimaryCorrection::from_effect`] error for a malformed primary node,
 /// [`ColorPipelineError::MissingLutAsset`] when an active LUT node references
 /// an asset the library did not verify, and
@@ -2197,8 +2244,17 @@ pub fn resolve_color_nodes_with(
             limit: COLOR_NODE_LIMIT_PER_LAYER,
         });
     }
-    let mut nodes = Vec::with_capacity(count);
-    for (index, kind) in active_color_nodes(effects) {
+    let mut active = active_color_nodes(effects);
+    active.retain(|(index, _)| effects[*index].enabled);
+    let luts = active.iter().filter(|(_, kind)| kind.is_lut()).count();
+    if luts > LUT_NODE_LIMIT_PER_LAYER {
+        return Err(ColorPipelineError::TooManyLutNodes {
+            count: luts,
+            limit: LUT_NODE_LIMIT_PER_LAYER,
+        });
+    }
+    let mut nodes = Vec::with_capacity(active.len());
+    for (index, kind) in active {
         let effect = &effects[index];
         let matte = Matte::from_params(&MatteParams::from_effect(effect));
         nodes.push(match kind {
@@ -2255,17 +2311,62 @@ pub fn apply_color_nodes_at(
     uv: [f32; 2],
     aspect: f32,
 ) -> [f32; 3] {
+    apply_stack_in(nodes, rgb, uv, aspect, GradeDomain::Sdr709)
+}
+
+/// Evaluate a managed stack with the timeline's luminance and selector range.
+///
+/// # Errors
+/// Refuses invalid references, active SDR-only qualifiers in HDR, or nonfinite pixels.
+pub fn apply_color_nodes_at_reference(
+    nodes: &[ColorNode],
+    rgb: [f32; 3],
+    uv: [f32; 2],
+    aspect: f32,
+    reference: WorkingReference,
+) -> Result<[f32; 3], MediaError> {
+    let domain = GradeDomain::new(reference)?;
+    if domain.is_hdr()
+        && nodes
+            .iter()
+            .any(|node| node.matte().is_some_and(|m| m.sdr_qualifier))
+    {
+        return Err(domain::qualifier_error());
+    }
+    let result = apply_stack_in(nodes, rgb, uv, aspect, domain);
+    if !rgb.into_iter().chain(result).all(f32::is_finite) {
+        return Err(MediaError::ColorContextInvalid {
+            field: "grade_sample",
+            observed: format!("{rgb:?} -> {result:?}"),
+            allowed: "finite working samples",
+            reason: kinewright_core::ColorFailureKind::NonFiniteSample,
+            location: None,
+        });
+    }
+    Ok(result)
+}
+
+fn apply_stack_in(
+    nodes: &[ColorNode],
+    rgb: [f32; 3],
+    uv: [f32; 2],
+    aspect: f32,
+    domain: GradeDomain,
+) -> [f32; 3] {
     let mut linear_rgb = rgb;
     for node in nodes {
+        if domain.is_hdr() && !linear_rgb.into_iter().all(f32::is_finite) {
+            break;
+        }
         let Some(matte) = node.matte() else {
-            linear_rgb = apply_color_node(node, linear_rgb);
+            linear_rgb = apply_color_node(node, linear_rgb, domain);
             continue;
         };
-        let coverage = matte.coverage(uv, aspect, linear_rgb);
+        let coverage = matte.coverage_in(uv, aspect, linear_rgb, domain);
         if coverage == 0.0 {
             continue;
         }
-        let corrected = apply_color_node(node, linear_rgb);
+        let corrected = apply_color_node(node, linear_rgb, domain);
         linear_rgb = std::array::from_fn(|channel| {
             linear_rgb[channel] + (corrected[channel] - linear_rgb[channel]) * coverage
         });
@@ -4058,6 +4159,146 @@ mod tests {
     }
 
     #[test]
+    fn cc8_cpu_uses_the_entering_pixel_and_reference() {
+        let reference = WorkingReference {
+            space: WorkingSpace::Hdr2020,
+            ..Default::default()
+        };
+        let grade = |nodes: &[ColorNode], sample, reference| {
+            apply_color_nodes_at_reference(nodes, sample, [0.5; 2], 1.0, reference)
+        };
+        let primary = |stops, matte| {
+            ColorNode::Primary(
+                PrimaryCorrection {
+                    exposure_milli_stops: stops,
+                    ..Default::default()
+                },
+                matte,
+            )
+        };
+        let selected = matte(&[
+            ("matte_qualifier_enabled", 1),
+            ("matte_luma_low_basis_points", 5263),
+            ("matte_luma_high_basis_points", 5265),
+        ]);
+        let stack = [primary(-2000, None), primary(1000, Some(selected))];
+        for (peak, expected) in [(1000, 2.0), (4000, 1.0)] {
+            let actual = grade(
+                &stack,
+                [4.0; 3],
+                WorkingReference {
+                    peak_nits: peak,
+                    ..reference
+                },
+            )
+            .unwrap();
+            assert!(
+                actual
+                    .into_iter()
+                    .all(|value| (value - expected).abs() < 1e-6)
+            );
+        }
+        let mono = [ColorNode::Primary(
+            PrimaryCorrection {
+                saturation_percent: -100,
+                ..Default::default()
+            },
+            None,
+        )];
+        for (space, expected) in [
+            (WorkingSpace::Hdr2020, 0.6780),
+            (WorkingSpace::Sdr709, 0.7152),
+        ] {
+            let actual = grade(
+                &mono,
+                [0.0, 1.0, 0.0],
+                WorkingReference { space, ..reference },
+            )
+            .unwrap();
+            assert!(
+                actual
+                    .into_iter()
+                    .all(|value| (value - expected).abs() < 1e-6)
+            );
+        }
+        let skin = matte(&[("matte_qualifier_enabled", 1), ("matte_domain_token", 1)]);
+        assert!(matches!(
+            grade(&[primary(1000, Some(skin))], [0.5; 3], reference),
+            Err(MediaError::ColorContextInvalid {
+                reason: kinewright_core::ColorFailureKind::Qualifier,
+                ..
+            })
+        ));
+        for bad in [f32::INFINITY, f32::NAN] {
+            assert!(matches!(
+                grade(&[], [bad; 3], reference),
+                Err(MediaError::ColorContextInvalid {
+                    reason: kinewright_core::ColorFailureKind::NonFiniteSample,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn cc8_zero_mix_skips_even_the_signed_zero_round_trip() {
+        let sample = [-0.0, -0.25, 4.0];
+        for encoding in LutInputEncoding::ALL {
+            let node = lut_node(lut_b(), encoding, 0.0);
+            assert_eq!(bits(node.apply(sample)), bits(sample));
+        }
+    }
+
+    #[test]
+    fn cc8_cpu_enforces_the_same_four_active_lut_limit_as_the_compositor() {
+        let library = builtin_library();
+        let mut effects: Vec<_> = (1..=5)
+            .map(|id| lut_effect(id, "creative_look", 1, &[]))
+            .collect();
+        assert_eq!(
+            resolve_color_nodes_with(&effects, &library),
+            Err(ColorPipelineError::TooManyLutNodes { count: 5, limit: 4 })
+        );
+        effects[4].enabled = false;
+        assert_eq!(
+            resolve_color_nodes_with(&effects, &library).unwrap().len(),
+            4
+        );
+        effects[4] = lut_effect(5, "creative_look", 99, &[("mix_basis_points", 0)]);
+        assert_eq!(
+            resolve_color_nodes_with(&effects, &library).unwrap().len(),
+            4
+        );
+    }
+
+    #[test]
+    fn cc8_asset_space_survives_rebinding_by_hash() {
+        let mut asset = crate::builtin_looks::BuiltinLook::Warm.to_lut_asset(LutAssetId(1));
+        let sample = [0.75, 0.125, -0.25];
+        let look = lut_effect(1, "creative_look", 1, &[("input_encoding_token", 1)]);
+        let apply = |library: &LutLibrary, rgb| {
+            let stack = resolve_color_nodes_with(std::slice::from_ref(&look), library).unwrap();
+            apply_stack(&stack, rgb)
+        };
+        let (native, _) = LutLibrary::build(std::slice::from_ref(&asset), None);
+        let in_2020 =
+            kinewright_core::apply_matrix(kinewright_core::BT709_TO_BT2020, sample).unwrap();
+        let expected = kinewright_core::apply_matrix(
+            kinewright_core::BT2020_TO_BT709,
+            apply(&native, in_2020),
+        )
+        .unwrap();
+        assert_ne!(bits(expected), bits(apply(&native, sample)));
+        asset.authored_space = kinewright_core::WorkingSpace::Hdr2020;
+        let (admitted, _) = LutLibrary::build(std::slice::from_ref(&asset), None);
+        let (rebound, _) =
+            LutLibrary::from_document_assets(&[asset], &std::collections::HashMap::new());
+        for library in [admitted, rebound] {
+            assert_eq!(bits(apply(&library, sample)), bits(expected));
+        }
+    }
+
+    #[test]
     fn inactive_lut_nodes_are_skipped_bit_identically() {
         let library = builtin_library();
         let sample = [0.18_f32, -0.05, 2.5];
@@ -4523,7 +4764,7 @@ mod tests {
     fn matte_qualifier_matches_the_hand_derived_anchors() {
         let encoded = |e: [f32; 3]| e.map(grade709_decode);
 
-        let warm = MatteQualifier::selectors(encoded([0.8, 0.2, 0.2]));
+        let warm = MatteQualifier::selectors(encoded([0.8, 0.2, 0.2]), GradeDomain::Sdr709);
         assert_close(warm.chroma, 0.6, 2e-6);
         assert_close(warm.saturation, 0.75, 2e-6);
         assert_close(warm.luma, 0.327_56, 2e-6);
@@ -4532,11 +4773,11 @@ mod tests {
             0.0_f32.to_bits()
         );
 
-        let wrapped = MatteQualifier::selectors(encoded([0.8, 0.2, 0.35]));
+        let wrapped = MatteQualifier::selectors(encoded([0.8, 0.2, 0.35]), GradeDomain::Sdr709);
         assert_close(wrapped.hue.expect("a chromatic pixel"), 345.0, 1e-3);
 
         // Achromatic: e = (0.5, 0.5, 0.5) has C = 0, so the hue is undefined.
-        let grey = MatteQualifier::selectors(encoded([0.5, 0.5, 0.5]));
+        let grey = MatteQualifier::selectors(encoded([0.5, 0.5, 0.5]), GradeDomain::Sdr709);
         assert_eq!(grey.chroma.to_bits(), 0.0_f32.to_bits());
         assert_eq!(grey.saturation.to_bits(), 0.0_f32.to_bits());
         assert_close(grey.luma, 0.5, 2e-6);
@@ -4782,7 +5023,7 @@ mod tests {
         );
 
         // Slope 16 and power 16 on linear 4.0 overflows f32 to +inf in red.
-        let overflowed = apply_color_node(&nodes[0], [4.0; 3]);
+        let overflowed = apply_color_node(&nodes[0], [4.0; 3], GradeDomain::Sdr709);
         assert_eq!(overflowed[0], f32::INFINITY);
         let held = apply_color_nodes_at(&nodes, [4.0; 3], outside, MATTE_RASTER_ASPECT);
         assert_eq!(
@@ -4830,7 +5071,7 @@ mod tests {
         ] {
             let mut expected = sample;
             for node in &nodes {
-                expected = apply_color_node(node, expected);
+                expected = apply_color_node(node, expected, GradeDomain::Sdr709);
             }
             assert_eq!(
                 bits(apply_color_nodes_at(

@@ -1,6 +1,8 @@
 //! Budgeted, typed evaluation support for installed editing-agent harnesses.
 
+pub mod hdr;
 mod sentence_pauses;
+pub use hdr::{HdrAssertion, HdrEvalEvidence, HdrEvalRequest};
 use sentence_pauses::sentence_pauses;
 
 use std::{
@@ -192,6 +194,7 @@ pub struct SourceRangeExclusion {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvalAssertion {
+    Hdr(HdrAssertion),
     TimelineNonEmpty,
     ClipCount {
         minimum: usize,
@@ -582,6 +585,7 @@ const MATTE_ENABLED_PARAMETER: &str = "matte_enabled";
 /// scenario never pays for a proof render it does not read.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColorEvalRequest {
+    pub hdr: Option<HdrEvalRequest>,
     /// The project frame every proof render is taken at.
     pub project_frame: i64,
     /// Achromatic patch rectangles for `neutral_spread_max_code`.
@@ -623,6 +627,7 @@ pub struct ColorEvalRequest {
 impl Default for ColorEvalRequest {
     fn default() -> Self {
         Self {
+            hdr: None,
             project_frame: 0,
             neutral_patch_rois: Vec::new(),
             chart_luma_roi: None,
@@ -655,6 +660,10 @@ impl ColorEvalRequest {
         let mut colored = false;
         for assertion in assertions {
             match assertion {
+                EvalAssertion::Hdr(_) => {
+                    colored = true;
+                    request.hdr = Some(HdrEvalRequest::two_frame_chart());
+                }
                 EvalAssertion::ColorQcTechnicalPass { frame, checks, .. } => {
                     colored = true;
                     request.project_frame = *frame;
@@ -727,6 +736,7 @@ pub struct EffectSummary {
 /// the exporter were still alive.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ColorEvalEvidence {
+    pub hdr: Option<HdrEvalEvidence>,
     /// Worst `max(|R−G|, |G−B|)` over the requested achromatic patches.
     pub neutral_spread_max_code: Option<i64>,
     /// `mean(luma at candidate frame) − mean(luma at reference frame)` over
@@ -759,6 +769,7 @@ pub struct ColorEvalEvidence {
 /// other eleven patches measured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ColorEvidenceQuantity {
+    Hdr(HdrAssertion),
     NeutralSpread,
     ChartLuma,
     Qc,
@@ -1792,6 +1803,7 @@ pub fn run_eval_with_artifacts(
         fixture.analysis.as_ref(),
         &final_document,
         definition.deliverable.zip(deliverable.as_ref()),
+        Some(fixture.exporter.as_ref()),
     );
     let audio = measure_audio_block(
         definition,
@@ -1847,24 +1859,19 @@ fn apply_fixture_project_path(server: &McpServer, fixture: &PreparedFixture) {
     }
 }
 
-/// The colour block, built exactly where `run_eval_with_artifacts` builds it.
-///
-/// The plumbing **is** the design (R-B1): a definition that carries a colour
-/// request measures one, and a definition that does not leaves
-/// `EvalOutcome::color` at `None`, which is what keeps v1-v5 untouched. It is
-/// a named function so a test can exercise the same expression the runner
-/// runs rather than a copy of it.
+/// Measure a task while the fixture still owns the exporter and its source grant.
+/// An analysis-only caller cannot attest to an HDR delivery.
 #[must_use]
-fn measure_color_block(
+pub fn measure_color_block(
     definition: &EvalDefinition,
     analysis: &dyn Analysis,
     final_document: &Arc<Document>,
     deliverable: Option<(EvalDeliverableSpec, &EvalDeliverableResult)>,
+    exporter: Option<&dyn Export>,
 ) -> Option<ColorEvalEvidence> {
-    definition
-        .color
-        .as_ref()
-        .map(|request| measure_color_evidence(request, analysis, final_document, deliverable))
+    definition.color.as_ref().map(|request| {
+        measure_color_evidence_inner(request, analysis, final_document, deliverable, exporter)
+    })
 }
 
 /// The audio block, built exactly where `run_eval_with_artifacts` builds it.
@@ -2156,16 +2163,25 @@ pub fn render_saved_deliverable(
 /// unmeasured claim reads as "not measured" rather than as "passed", and the
 /// run still produces a scored, reviewable result.
 ///
-/// The exporter is deliberately **not** a parameter: by the time this runs
-/// the deliverable step has already written the encode through it, and
-/// `Analysis::verify_delivery_output` reads that written file.
+/// For HDR programme light and decoded lane tags, use [`measure_color_block`]
+/// with the fixture exporter. Without it those quantities fail independently.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn measure_color_evidence(
     request: &ColorEvalRequest,
     analysis: &dyn Analysis,
     final_document: &Arc<Document>,
     deliverable: Option<(EvalDeliverableSpec, &EvalDeliverableResult)>,
+) -> ColorEvalEvidence {
+    measure_color_evidence_inner(request, analysis, final_document, deliverable, None)
+}
+
+#[allow(clippy::too_many_lines)]
+fn measure_color_evidence_inner(
+    request: &ColorEvalRequest,
+    analysis: &dyn Analysis,
+    final_document: &Arc<Document>,
+    deliverable: Option<(EvalDeliverableSpec, &EvalDeliverableResult)>,
+    exporter: Option<&dyn Export>,
 ) -> ColorEvalEvidence {
     let mut evidence = ColorEvalEvidence {
         final_effects: summarize_effects(final_document, &request.keyframe_parameters),
@@ -2386,6 +2402,16 @@ pub fn measure_color_evidence(
         }
     }
 
+    if let Some(hdr) = &request.hdr {
+        evidence.hdr = Some(hdr::measure(
+            hdr,
+            analysis,
+            final_document,
+            exporter,
+            &std::env::temp_dir(),
+            &mut evidence,
+        ));
+    }
     evidence
 }
 
@@ -4793,7 +4819,8 @@ fn evaluate_assertion(
                 |steps| format!("original restored after {steps} undos"),
             ),
         ),
-        EvalAssertion::ColorQcTechnicalPass { .. }
+        EvalAssertion::Hdr(_)
+        | EvalAssertion::ColorQcTechnicalPass { .. }
         | EvalAssertion::DeliveryVerificationWithinBudgets { .. }
         | EvalAssertion::NeutralPatchSpreadAtMost { .. }
         | EvalAssertion::ReferenceClipUntouched { .. }
@@ -4821,15 +4848,16 @@ struct ColorAssertionOutcome {
     measurement: EvalMeasurement,
 }
 
-/// The eight colour variants, written as an **exhaustive** match rather than
+/// The colour variants, written as an **exhaustive** match rather than
 /// a `matches!`.
 ///
-/// A ninth colour variant added later must be classified here or the build
+/// A new colour variant added later must be classified here or the build
 /// fails; under a `matches!` it would compile, emit no `EvalMeasurement`, and
 /// fall through `color_assertion_outcome`'s generic arm at run time.
 const fn is_color_assertion(assertion: &EvalAssertion) -> bool {
     match assertion {
-        EvalAssertion::ColorQcTechnicalPass { .. }
+        EvalAssertion::Hdr(_)
+        | EvalAssertion::ColorQcTechnicalPass { .. }
         | EvalAssertion::DeliveryVerificationWithinBudgets { .. }
         | EvalAssertion::NeutralPatchSpreadAtMost { .. }
         | EvalAssertion::ReferenceClipUntouched { .. }
@@ -4954,6 +4982,7 @@ const fn is_audio_assertion(assertion: &EvalAssertion) -> bool {
         | EvalAssertion::ReframeStability { .. }
         | EvalAssertion::QaExportReady
         | EvalAssertion::UndoIntegrity
+        | EvalAssertion::Hdr(_)
         | EvalAssertion::ColorQcTechnicalPass { .. }
         | EvalAssertion::DeliveryVerificationWithinBudgets { .. }
         | EvalAssertion::NeutralPatchSpreadAtMost { .. }
@@ -5494,6 +5523,7 @@ fn color_assertion_outcome(
 ) -> ColorAssertionOutcome {
     let evidence = outcome.color.as_ref();
     match assertion {
+        EvalAssertion::Hdr(quantity) => quantity.score(evidence),
         EvalAssertion::ColorQcTechnicalPass {
             clip_id,
             frame,
@@ -9631,6 +9661,7 @@ mod tests {
             resolution: Some((320, 180)),
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         Document {
@@ -9765,6 +9796,7 @@ mod tests {
             resolution: None,
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         final_document.media_pool.push(audio_asset);
@@ -10260,6 +10292,7 @@ mod tests {
             resolution: None,
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         exact_document.media_pool.push(audio_asset);
@@ -10374,6 +10407,7 @@ mod tests {
             resolution: Some((320, 180)),
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         let closing_asset = MediaAsset {
@@ -10387,6 +10421,7 @@ mod tests {
             resolution: Some((320, 180)),
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         final_document
@@ -11598,6 +11633,7 @@ mod tests {
             resolution: Some((320, 180)),
             source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
             color_description: kinewright_core::ColorDescription::default(),
+            hdr_source_metadata: Vec::new(),
             assumed_from: None,
         };
         final_document.media_pool.push(second_asset);
@@ -13782,9 +13818,10 @@ mod tests {
             color: Some(request.clone()),
             audio: None,
         };
-        let evidence = measure_color_block(&colored, &analysis, &document, None)
+        let evidence = measure_color_block(&colored, &analysis, &document, None, None)
             .expect("a definition carrying a colour request measures one");
         assert!(evidence.errors.is_empty(), "{:?}", evidence.errors);
+        assert_eq!(evidence.hdr, None);
         assert_eq!(evidence.neutral_spread_max_code, Some(6));
         let delta = evidence
             .chart_luma_mean_delta_millionths
@@ -13850,7 +13887,7 @@ mod tests {
             audio: None,
         };
         assert_eq!(
-            measure_color_block(&uncolored, &analysis, &document, None),
+            measure_color_block(&uncolored, &analysis, &document, None, None),
             None
         );
         let plain = outcome_for((*document).clone(), FixtureContext::default());
@@ -14299,6 +14336,7 @@ mod tests {
             },
             EvalAssertion::QaExportReady,
             EvalAssertion::UndoIntegrity,
+            EvalAssertion::Hdr(HdrAssertion::HdrImport),
             EvalAssertion::ColorQcTechnicalPass {
                 clip_id: 1,
                 frame: 0,
@@ -14537,7 +14575,7 @@ mod tests {
     #[test]
     fn au6_only_audio_assertions_emit_audio_measurements() {
         let samples = sample_eval_assertions();
-        assert_eq!(samples.len(), 63);
+        assert_eq!(samples.len(), 64);
         let outcome = outcome_for(document(), FixtureContext::default());
         let mut audio = 0;
         let mut color = 0;
@@ -14554,7 +14592,7 @@ mod tests {
             color += usize::from(is_color);
         }
         assert_eq!(audio, 6);
-        assert_eq!(color, 8);
+        assert_eq!(color, 9);
     }
 
     #[test]

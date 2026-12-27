@@ -743,12 +743,12 @@ const _: () = assert!(MATTE_WINDOW_LIMIT == 4 && MATTE_WINDOW_LIMIT_I64 == 4);
 
 /// Matte controls that belong to the node rather than to one window
 /// (CC5 §2.2, first table).
-pub const MATTE_CONTROL_PARAMETER_COUNT: usize = 15;
+pub const MATTE_CONTROL_PARAMETER_COUNT: usize = 16;
 
 /// Controls one geometric window owns (CC5 §2.2, second table).
 pub const MATTE_WINDOW_PARAMETER_COUNT: usize = 8;
 
-/// Every parameter a matte-carrying node gains: 15 node controls plus
+/// Every parameter a matte-carrying node gains: 16 node controls plus
 /// `4 × 8` window controls (CC5 §2.2).
 pub const MATTE_PARAMETER_COUNT: usize =
     MATTE_CONTROL_PARAMETER_COUNT + MATTE_WINDOW_LIMIT * MATTE_WINDOW_PARAMETER_COUNT;
@@ -802,7 +802,7 @@ const fn matte_control(
 
 /// Expand the CC5 §2.2 parameter patterns.
 ///
-/// `@controls` emits the fifteen node-owned controls in table order;
+/// `@controls` emits the sixteen node-owned controls in table order;
 /// `@window {j}` emits window `j`'s eight controls with their names built by
 /// `concat!`, so the 32 window parameters are generated rather than
 /// transcribed while every entry stays a plain `&'static str` in a `const`
@@ -836,6 +836,7 @@ macro_rules! matte_parameter_table {
             matte_control("matte_luma_low_basis_points", 0, 10_000, 0),
             matte_control("matte_luma_high_basis_points", 0, 10_000, 10_000),
             matte_control("matte_luma_softness_basis_points", 0, 10_000, 0),
+            matte_control("matte_domain_token", 0, 1, 0),
         ]
     };
     (@window $index:literal) => {
@@ -893,7 +894,7 @@ const MATTE_WINDOW_PARAMETERS: [[EffectParameterDescriptor; MATTE_WINDOW_PARAMET
     matte_parameter_table!(@window 3),
 ];
 
-/// The 47 matte descriptors: the fifteen node controls, then window `0..=3`.
+/// The 48 matte descriptors: the sixteen node controls, then window `0..=3`.
 const MATTE_PARAMETERS: [EffectParameterDescriptor; MATTE_PARAMETER_COUNT] = {
     let mut parameters = [MATTE_CONTROL_PARAMETERS[0]; MATTE_PARAMETER_COUNT];
     let mut index = 0;
@@ -954,6 +955,7 @@ const MATTE_SATURATION_SOFTNESS_INDEX: usize = 11;
 const MATTE_LUMA_LOW_INDEX: usize = 12;
 const MATTE_LUMA_HIGH_INDEX: usize = 13;
 const MATTE_LUMA_SOFTNESS_INDEX: usize = 14;
+const MATTE_DOMAIN_TOKEN_INDEX: usize = 15;
 
 const MATTE_WINDOW_SHAPE_INDEX: usize = 0;
 const MATTE_WINDOW_CENTER_X_INDEX: usize = 1;
@@ -964,7 +966,7 @@ const MATTE_WINDOW_ROTATION_INDEX: usize = 5;
 const MATTE_WINDOW_FEATHER_INDEX: usize = 6;
 const MATTE_WINDOW_INVERT_INDEX: usize = 7;
 
-/// The 47 matte descriptors every matte-capable kind carries (CC5 §2.2).
+/// The 48 matte descriptors every matte-capable kind carries (CC5 §2.2).
 ///
 /// Appended verbatim to each of the four matte-capable descriptors, so the
 /// bounds and neutrals cannot drift between kinds.
@@ -973,7 +975,7 @@ pub const fn matte_parameters() -> &'static [EffectParameterDescriptor; MATTE_PA
     &MATTE_PARAMETERS
 }
 
-/// The 47 matte parameter names, node controls first, then window `0..=3`.
+/// The 48 matte parameter names, node controls first, then window `0..=3`.
 ///
 /// A matte reset writes exactly these names to their neutrals.
 #[must_use]
@@ -1009,7 +1011,7 @@ pub const fn matte_window_parameters(
     Some(&MATTE_WINDOW_PARAMETERS[window])
 }
 
-/// Whether `name` is one of the 47 CC5 matte parameters.
+/// Whether `name` is one of the 48 matte parameters.
 ///
 /// Name-based rather than kind-based: `technical_lut` carries none of them, so
 /// naming one there is the ordinary [`crate::OpError::UnknownEffectParam`]
@@ -1046,6 +1048,7 @@ pub fn is_hold_only_matte_parameter(name: &str) -> bool {
             | "matte_combine_token"
             | "matte_invert"
             | "matte_qualifier_enabled"
+            | "matte_domain_token"
     ) {
         return true;
     }
@@ -1054,7 +1057,7 @@ pub fn is_hold_only_matte_parameter(name: &str) -> bool {
     })
 }
 
-/// Append the 47 matte parameters to one kind's own control table (CC5 §2.2).
+/// Append the 48 matte parameters to one kind's own control table (CC5 §2.2).
 ///
 /// `N` is checked against the base table's length at compile time, so a kind
 /// whose control table grows cannot silently drop a matte parameter.
@@ -1063,7 +1066,7 @@ const fn with_matte_parameters<const N: usize>(
 ) -> [EffectParameterDescriptor; N] {
     assert!(
         N == base.len() + MATTE_PARAMETER_COUNT,
-        "a matte-capable descriptor is its own controls plus the 47 matte parameters"
+        "a matte-capable descriptor is its own controls plus the 48 matte parameters"
     );
     let mut parameters = [COLOR_NODE_BYPASS_DESCRIPTOR; N];
     let mut index = 0;
@@ -1246,6 +1249,8 @@ pub struct MatteParams {
     pub invert: i64,
     /// `matte_mix_basis_points`, `0..=10000`: scales the final coverage.
     pub mix_bp: i64,
+    /// Qualifier identity, 0 for a generic range or 1 for the SDR skin preset.
+    pub domain_token: i64,
     /// The HSL qualifier leg.
     pub qualifier: MatteQualifierParams,
     /// All four windows, resolved whether or not they are active.
@@ -1262,6 +1267,7 @@ impl MatteParams {
         combine_token: 0,
         invert: 0,
         mix_bp: MATTE_MIX_BASIS_POINTS_MAX,
+        domain_token: 0,
         qualifier: MatteQualifierParams::NEUTRAL,
         windows: [MatteWindowParams::NEUTRAL; MATTE_WINDOW_LIMIT],
     };
@@ -1288,6 +1294,7 @@ impl MatteParams {
             combine_token: stored(MATTE_COMBINE_TOKEN_INDEX),
             invert: stored(MATTE_INVERT_INDEX),
             mix_bp: stored(MATTE_MIX_INDEX),
+            domain_token: stored(MATTE_DOMAIN_TOKEN_INDEX),
             qualifier: MatteQualifierParams {
                 enabled: stored(MATTE_QUALIFIER_ENABLED_INDEX),
                 hue_center_cd: stored(MATTE_HUE_CENTER_INDEX),
@@ -1409,16 +1416,16 @@ impl MatteParams {
 }
 
 /// Parameters in the `primary_correction` descriptor: ten CC1 controls plus
-/// the 47 CC5 matte parameters (CC5 §2.2).
+/// the 48 matte parameters (CC5 §2.2).
 pub const PRIMARY_CORRECTION_DESCRIPTOR_PARAMETER_COUNT: usize = 10 + MATTE_PARAMETER_COUNT;
 /// Parameters in the `color_wheels` descriptor: twelve CC3 controls, `bypass`,
-/// and the 47 CC5 matte parameters (CC5 §2.2).
+/// and the 48 matte parameters (CC5 §2.2).
 pub const COLOR_WHEELS_DESCRIPTOR_PARAMETER_COUNT: usize = 13 + MATTE_PARAMETER_COUNT;
 /// Parameters in the `color_curves` descriptor: the 133 CC3 curve parameters
-/// plus the 47 CC5 matte parameters (CC5 §2.2).
+/// plus the 48 matte parameters (CC5 §2.2).
 pub const COLOR_CURVES_DESCRIPTOR_PARAMETER_COUNT: usize =
     COLOR_CURVES_PARAMETER_COUNT + MATTE_PARAMETER_COUNT;
-/// Parameters in the `creative_look` descriptor: four CC4 controls plus the 47
+/// Parameters in the `creative_look` descriptor: four CC4 controls plus the 48
 /// CC5 matte parameters (CC5 §2.2). `technical_lut` keeps its four: a
 /// partially applied source normalization is not a meaningful state.
 pub const CREATIVE_LOOK_DESCRIPTOR_PARAMETER_COUNT: usize = 4 + MATTE_PARAMETER_COUNT;

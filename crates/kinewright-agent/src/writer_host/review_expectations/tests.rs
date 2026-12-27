@@ -36,6 +36,7 @@ fn asset(id: u8, kind: MediaKind) -> MediaAsset {
             byte_len: Some(100),
         },
         color_description: kinewright_core::ColorDescription::default(),
+        hdr_source_metadata: Vec::new(),
         assumed_from: None,
     }
 }

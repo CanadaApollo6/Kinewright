@@ -271,6 +271,7 @@ impl BuiltinLook {
             byte_len: self.byte_len(),
             domain_min_millionths,
             domain_max_millionths,
+            authored_space: kinewright_core::WorkingSpace::Sdr709,
             source: LutAssetSource::Builtin {
                 name: self.name().to_owned(),
             },
