@@ -23,7 +23,15 @@ use crate::{
 
 mod screen;
 
-pub(super) fn part_name(part: &str) -> &str {
+pub(super) fn missing_part(error: &kinewright_core::OpError) -> Option<String> {
+    let kinewright_core::OpError::ModelPartMissing { clip, part } = error else {
+        return None;
+    };
+    let name = part_name(part);
+    Some(format!("Missing model part “{name}” on clip {clip}."))
+}
+
+fn part_name(part: &str) -> &str {
     part.split_once(['#', '@']).map_or(part, |(name, _)| name)
 }
 

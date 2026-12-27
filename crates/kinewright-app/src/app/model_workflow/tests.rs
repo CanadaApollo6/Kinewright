@@ -568,7 +568,7 @@ fn a_model_drop_rechecks_the_card_after_a_refresh() {
 }
 
 #[test]
-fn model_screen_update_names_the_missing_part_and_keeps_the_previous_version() {
+fn model_screen_update_names_a_missing_part_and_preserves_a_compatible_screen() {
     let dir = TempDirectory::new("model-update-screen");
     let mut doc = project();
     let shot = CompositeId(1);
@@ -610,6 +610,24 @@ fn model_screen_update_names_the_missing_part_and_keeps_the_previous_version() {
                 incident.observed == format!("Missing model part “Display” on clip {clip}.")
             })
     });
+    assert_eq!(bench.document(), shown);
+
+    // Change one V coordinate without renaming the display or its material.
+    let mut replacement = kinewright_media::model_screen_fixture();
+    let last = replacement.len() - 4;
+    replacement[last..].copy_from_slice(&0.25_f32.to_le_bytes());
+    std::fs::write(&path, replacement).unwrap();
+    bench.app.focused_mut().models.refresh();
+    until(&mut bench, |b| b.shows("Newer file found"));
+    bench.press("Update", KinewrightApp::media_bin);
+    until(&mut bench, |b| {
+        b.document().model_assets[0].sha256 != shown.model_assets[0].sha256
+    });
+    let updated = bench.document();
+    assert_eq!(updated.clip(clip), shown.clip(clip));
+    assert_eq!(updated.model_assets[0].parts, shown.model_assets[0].parts);
+    bench.app.undo();
+    bench.settle();
     assert_eq!(bench.document(), shown);
     bench.app.undo();
     bench.settle();

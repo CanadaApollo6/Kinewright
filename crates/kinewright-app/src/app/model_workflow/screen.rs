@@ -79,6 +79,15 @@ impl Pick {
 }
 
 impl KinewrightApp {
+    fn current_model_picture(&self) -> bool {
+        self.presenter.bound().is_some_and(|cell| {
+            !cell.stale
+                && cell.context.is_none()
+                && cell.at == self.focused().position
+                && cell.stamp.epoch == self.playback.stamp().epoch
+        })
+    }
+
     pub(crate) fn model_part_gesture(
         &mut self,
         ui: &egui::Ui,
@@ -92,22 +101,21 @@ impl KinewrightApp {
             self.focused_mut().models.cancel_pick();
             return;
         }
-        if self
-            .focused()
-            .models
-            .pick
-            .as_ref()
-            .is_some_and(|pick| pick.image != image)
+        // Only a press still needs the widget rectangle. Once released, the
+        // request belongs to a pixel in the document, even after scrolling.
+        if let Some(Pick {
+            state: State::Pressed,
+            image: pressed,
+            ..
+        }) = &self.focused().models.pick
+            && (*pressed != image || !self.current_model_picture())
         {
             self.focused_mut().models.cancel_pick();
         }
         if let Some(origin) = pressed_at(ui, response) {
             self.focused_mut().models.pick = if image.contains(origin)
                 && ui.input(|i| i.modifiers.is_none())
-                && self
-                    .presenter
-                    .bound()
-                    .is_none_or(|cell| !cell.stale && cell.at == self.focused().position)
+                && self.current_model_picture()
             {
                 Pick::press(self.focused(), image)
             } else {

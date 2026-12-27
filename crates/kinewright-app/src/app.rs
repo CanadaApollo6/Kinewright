@@ -3541,9 +3541,8 @@ impl KinewrightApp {
                 };
                 let revision = self.projects[project_index].revision;
                 let mut observation = IncidentObservation::from_op_error(error, subject, revision);
-                if let kinewright_core::OpError::ModelPartMissing { clip, part } = error {
-                    let name = model_workflow::part_name(part);
-                    observation.observed = format!("Missing model part “{name}” on clip {clip}.");
+                if let Some(message) = model_workflow::missing_part(error) {
+                    observation.observed = message;
                 }
                 // The investigator replays the refused operation into its
                 // opening message; the incident id does not exist until the
@@ -4272,8 +4271,14 @@ impl KinewrightApp {
                 Event::BatchRejected { operations, error } => {
                     let revision = self.projects[project_index].revision;
                     let subject = batch_incident_subject(&operations);
-                    let observation =
+                    let mut observation =
                         IncidentObservation::from_batch_error(&error, subject, revision);
+                    if let kinewright_core::BatchError::OperationFailed { op_number, error } =
+                        &error
+                        && let Some(message) = model_workflow::missing_part(error)
+                    {
+                        observation.observed = format!("Edit {op_number} failed. {message}");
+                    }
                     // The investigator needs the refused plan in its opening
                     // message just as it needs a refused single operation.
                     // Keep the first operation beside the observation before
