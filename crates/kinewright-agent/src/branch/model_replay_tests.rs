@@ -585,6 +585,12 @@ fn overwriting_footage_checks_only_model_children_moved_to_another_fragment() {
                     source: TimeCode(0)..TimeCode(30),
                 },
                 Operation::AddTrack { track: track(3) },
+            ],
+        );
+        let early = TimelineBranch::fork("Before the overlay", &live, false).unwrap();
+        commit(
+            &live,
+            vec![
                 import("a"),
                 Operation::AddModelClip {
                     track: TrackId(3),
@@ -611,7 +617,8 @@ fn overwriting_footage_checks_only_model_children_moved_to_another_fragment() {
             timeline_out: Some(TimeCode(10)),
             mode: ThreePointMode::Overwrite,
         };
-        commit(&branch.core(), vec![cut]);
+        commit(&early.core(), vec![cut.clone()]);
+        commit(&branch.core(), vec![cut.clone()]);
         let doc = branch.compare().unwrap().document;
         let parent = doc.clip(ClipId(2)).unwrap().parent_clip().unwrap();
         assert_eq!(
@@ -630,6 +637,14 @@ fn overwriting_footage_checks_only_model_children_moved_to_another_fragment() {
             ));
         } else {
             refuse_after_change(&live, &branch);
+            let before = live_snapshot(&live);
+            assert_eq!(
+                early
+                    .proposal_origin()
+                    .rebase(&live, before.0, early.base_revision(), vec![cut]),
+                Err(BranchError::ModelDependencyChanged)
+            );
+            assert_eq!(live_snapshot(&live), before);
         }
     }
 }

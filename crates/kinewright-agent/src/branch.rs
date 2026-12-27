@@ -506,7 +506,14 @@ fn replay(
             return Err(BranchError::ModelDependencyChanged);
         }
         if let Some(next) = candidate.as_mut() {
-            if operation.apply_to_unpublished(next).is_err() {
+            if proposal.is_some() {
+                let Some(relinked) = model_replay::advance(next, operation) else {
+                    return apply_to_live(live, expected, operations);
+                };
+                if !relinked.is_empty() {
+                    return Err(BranchError::ModelDependencyChanged);
+                }
+            } else if operation.apply_to_unpublished(next).is_err() {
                 return apply_to_live(live, expected, operations);
             }
             if next.motion_tracks != document.motion_tracks {

@@ -50,12 +50,17 @@ impl BranchComparison {
                 }
                 // An invalid selection cannot commit. Leave the precise batch
                 // rejection (including its operation number) to the actor.
-                if index + 1 == last || op.apply_to_unpublished(&mut target).is_err() {
+                let Some(relinked) = advance(&mut target, op) else {
                     break;
+                };
+                let original = advance(&mut source, op).ok_or(BranchError::UnexpectedResponse)?;
+                if relinked != original {
+                    return Err(BranchError::ModelDependencyChanged);
                 }
+            } else {
+                op.apply_to_unpublished(&mut source)
+                    .map_err(|_| BranchError::UnexpectedResponse)?;
             }
-            op.apply_to_unpublished(&mut source)
-                .map_err(|_| BranchError::UnexpectedResponse)?;
         }
         Ok(())
     }
@@ -89,7 +94,7 @@ pub(super) fn unverified(
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct ModelInput<'a> {
+pub(super) struct ModelInput<'a> {
     clip: Option<ClipId>,
     model: ModelAssetId,
     // The same identity as the model store and history grant. Paths and
@@ -97,16 +102,53 @@ struct ModelInput<'a> {
     bytes: Option<(&'a str, u64)>,
 }
 
+fn binding(document: &Document, clip: Option<ClipId>, model: ModelAssetId) -> ModelInput<'_> {
+    ModelInput {
+        clip,
+        model,
+        bytes: document
+            .model_asset(model)
+            .map(|asset| (asset.sha256.as_str(), asset.byte_len)),
+    }
+}
+
+/// A split or removal can send a child to another fragment, even on a
+/// different track. Compare the links Core actually rewrote. A child still
+/// following its original parent is independent of the cut.
+pub(super) fn advance<'a>(
+    document: &'a mut Document,
+    operation: &Operation,
+) -> Option<BTreeSet<ModelInput<'a>>> {
+    let mut previous = std::collections::BTreeMap::new();
+    if !document.model_assets.is_empty() {
+        previous.extend(
+            document
+                .every_clip()
+                .filter_map(|clip| Some((clip.id, clip.parent_clip()?))),
+        );
+    }
+    operation.apply_to_unpublished(document).ok()?;
+    let mut moved = BTreeSet::new();
+    if !previous.is_empty() {
+        let children = document
+            .every_clip()
+            .filter(|clip| {
+                previous
+                    .get(&clip.id)
+                    .is_some_and(|id| Some(*id) != clip.parent_clip())
+            })
+            .collect();
+        visit_sources(document, children, vec![], vec![], |clip, model| {
+            moved.insert(binding(document, clip, model));
+        });
+    }
+    Some(moved)
+}
+
 fn inputs<'a>(document: &'a Document, operation: &'a Operation) -> BTreeSet<ModelInput<'a>> {
     let mut result = BTreeSet::new();
     let mut bind = |clip, model| {
-        result.insert(ModelInput {
-            clip,
-            model,
-            bytes: document
-                .model_asset(model)
-                .map(|asset| (asset.sha256.as_str(), asset.byte_len)),
-        });
+        result.insert(binding(document, clip, model));
     };
 
     // Core names the primary clip of each clip operation. Include secondary
