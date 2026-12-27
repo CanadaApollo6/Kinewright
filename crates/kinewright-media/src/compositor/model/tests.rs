@@ -46,6 +46,7 @@ impl Input {
             .map(|primitive| Draw {
                 primitive,
                 transform: Mat4::IDENTITY,
+                mirrored: false,
             })
             .collect();
         Self {
@@ -193,7 +194,9 @@ fn reflected_nodes_preserve_winding_and_only_double_sided_backs_show() {
             (Mat4::from_scale(Vec3::new(-0.6, 0.9, 1.0)), true),
             (Mat4::from_rotation_y(std::f32::consts::PI), double_sided),
         ] {
-            Arc::make_mut(&mut input.frame.draws)[0].transform = matrix;
+            let draw = &mut Arc::make_mut(&mut input.frame.draws)[0];
+            draw.transform = matrix;
+            draw.mirrored = matrix.determinant() < 0.0;
             let actual = input.render(&compositor, WorkingReference::default());
             assert_eq!(
                 input.pixel(&actual, 50, 40).map(f32::to_bits),
@@ -453,6 +456,7 @@ fn layers_share_uploads_and_clear_depth_before_compositing() {
     front.frame.draws = Arc::from([Draw {
         primitive: 0,
         transform: Mat4::from_translation(Vec3::Z),
+        mirrored: false,
     }]);
     let mut back = Input {
         size: front.size,
@@ -461,6 +465,7 @@ fn layers_share_uploads_and_clear_depth_before_compositing() {
     back.frame.draws = Arc::from([Draw {
         primitive: 1,
         transform: Mat4::IDENTITY,
+        mirrored: false,
     }]);
     let opacity = [crate::mo2_fixtures::opacity(1, 50)];
     let mut top = back.layer();

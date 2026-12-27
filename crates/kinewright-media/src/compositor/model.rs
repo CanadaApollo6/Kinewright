@@ -139,7 +139,7 @@ impl Compositor {
             .filter_map(|draw| {
                 let material = &model.scene.primitives[draw.primitive].material;
                 camera
-                    .uniform(draw.transform, material)
+                    .uniform(draw.transform, draw.mirrored, material)
                     .map(|u| (draw.primitive, u))
             })
             .unzip();

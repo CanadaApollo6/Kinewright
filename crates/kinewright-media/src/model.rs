@@ -77,6 +77,7 @@ pub(crate) struct Scene {
 pub(crate) struct Draw {
     pub primitive: usize,
     pub transform: Mat4,
+    pub mirrored: bool,
 }
 
 #[derive(Debug, Clone)]

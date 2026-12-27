@@ -146,22 +146,33 @@ impl Rig {
         })
     }
 
-    fn transforms(&self, time: Option<f64>) -> Result<Vec<DMat4>, MediaError> {
+    fn transforms(&self, time: Option<f64>) -> Result<Vec<(DMat4, f64)>, MediaError> {
         let mut world = Vec::with_capacity(self.nodes.len());
         for node in &self.nodes {
-            let parent = node.parent.map_or(DMat4::IDENTITY, |index| world[index]);
-            let matrix = parent * node.local.matrix(time)?;
+            let (parent, winding) = node
+                .parent
+                .map_or((DMat4::IDENTITY, 1.0), |index| world[index]);
+            let local = node.local.matrix(time)?;
+            let matrix = parent * local;
             if !matrix.is_finite() {
                 return Err(invalid("GLB node transform exceeds the supported range."));
             }
-            world.push(matrix);
+            // A zero scale flattens the entire subtree. Determinants of the
+            // rounded world or camera matrices can give a plane either sign.
+            let determinant = local.determinant();
+            let sign = if determinant == 0.0 {
+                0.0
+            } else {
+                determinant.signum()
+            };
+            world.push((matrix, winding * sign));
         }
         Ok(world)
     }
 
     fn draws(&self, seconds: f64) -> Result<Vec<Draw>, MediaError> {
         let mut draws = Vec::new();
-        for (node, world) in self.nodes.iter().zip(self.transforms(Some(seconds))?) {
+        for (node, (world, winding)) in self.nodes.iter().zip(self.transforms(Some(seconds))?) {
             let transform = (self.normalize * world).as_mat4();
             if !transform.is_finite() {
                 return Err(invalid("GLB node transform exceeds the supported range."));
@@ -169,6 +180,7 @@ impl Rig {
             draws.extend(node.parts.clone().map(|primitive| Draw {
                 primitive,
                 transform,
+                mirrored: winding < 0.0,
             }));
         }
         Ok(draws)
@@ -183,7 +195,7 @@ impl Rig {
     ) -> Result<DMat4, MediaError> {
         let transforms = self.transforms(None)?;
         let visit = |point: &mut dyn FnMut(DVec3)| -> Result<(), MediaError> {
-            for (node, transform) in self.nodes.iter().zip(&transforms) {
+            for (node, (transform, _)) in self.nodes.iter().zip(&transforms) {
                 for part in &primitives[node.parts.clone()] {
                     for (i, face) in part.indices.as_chunks::<3>().0.iter().enumerate() {
                         if i.is_multiple_of(4096) {

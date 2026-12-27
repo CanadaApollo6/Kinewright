@@ -78,7 +78,12 @@ impl Camera {
         }
     }
 
-    pub(super) fn uniform(&self, transform: Mat4, material: &Material) -> Option<Uniform> {
+    pub(super) fn uniform(
+        &self,
+        transform: Mat4,
+        mirrored: bool,
+        material: &Material,
+    ) -> Option<Uniform> {
         let world = self.placement * transform;
         // Cofactors transform face areas even when a zero scale leaves just a plane.
         // Work in f64 to cover extreme source units, then remove the common scale.
@@ -92,11 +97,7 @@ impl Camera {
         if !world.is_finite() || scale == 0.0 {
             return None;
         }
-        let orientation = if basis.x_axis.dot(cofactors.x_axis) < 0.0 {
-            -1.0
-        } else {
-            1.0
-        };
+        let orientation = if mirrored { -1.0 } else { 1.0 };
         let normal = (cofactors * (f64::from(orientation) / scale)).as_mat3();
         let uv = |map: Option<Texture>| map.map_or(0, |map| map.uv + 1);
         let [r, g, b] = material.emissive;

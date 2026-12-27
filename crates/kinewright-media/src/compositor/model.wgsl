@@ -39,6 +39,7 @@ struct Surface {
     @location(2) tangent: vec4f,
     @location(3) @interpolate(perspective, centroid) uv: vec4f,
     @location(4) @interpolate(perspective, centroid) color: vec4f,
+    @location(5) center_uv: vec4f,
 }
 
 @vertex
@@ -51,7 +52,7 @@ fn vertex_main(v: Vertex) -> Surface {
     let normal = (draw.normal * vec4f(v.normal, 0.0)).xyz;
     let tangent = (draw.world * vec4f(v.tangent.xyz, 0.0)).xyz;
     return Surface(clip, point, normal, vec4f(tangent, v.tangent.w * draw.camera.w),
-                   vec4f(v.uv0, v.uv1), v.color);
+                   vec4f(v.uv0, v.uv1), v.color, vec4f(v.uv0, v.uv1));
 }
 
 fn uv(coords: vec4f, channel: u32) -> vec2f {
@@ -70,8 +71,10 @@ fn mapped_normal(v: Surface) -> vec3f {
     let st = uv(v.uv, draw.maps.z);
     let dx = dpdx(v.position);
     let dy = dpdy(v.position);
-    let du = dpdx(st);
-    let dv = dpdy(st);
+    // Differentiate both fields at pixel centers. Use the covered UV for sampling.
+    let center = uv(v.center_uv, draw.maps.z);
+    let du = dpdx(center);
+    let dv = dpdy(center);
     var tangent = v.tangent.xyz;
     var handed = v.tangent.w;
     if handed == 0.0 {
