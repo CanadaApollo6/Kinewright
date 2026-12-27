@@ -43,7 +43,7 @@ pub(super) struct Scope {
     child: Child,
     unit: String,
     group: Option<PathBuf>,
-    stopped: bool,
+    drained: Option<bool>,
     released: bool,
 }
 
@@ -53,7 +53,7 @@ impl Scope {
             child,
             unit,
             group: None,
-            stopped: false,
+            drained: None,
             released: false,
         }
     }
@@ -111,7 +111,8 @@ impl Scope {
         let _ = self.child.kill();
     }
 
-    fn finish(&mut self) -> Result<(), String> {
+    fn finish(&mut self, peak: &mut u64, oom: &mut bool) -> Result<(), String> {
+        self.drained = Some(false);
         let group = self
             .group
             .as_ref()
@@ -119,6 +120,7 @@ impl Scope {
         let begin = Instant::now();
         let mut sent_stop = false;
         while !empty(group) {
+            self.sample(peak, oom);
             if begin.elapsed() > Duration::from_secs(5) {
                 return Err("Blender is still running. No files were imported.".into());
             }
@@ -128,21 +130,22 @@ impl Scope {
             }
             sleep(Duration::from_millis(10));
         }
-        self.stopped = true;
+        self.drained = Some(true);
         Ok(())
     }
 
     pub(super) fn shutdown(&mut self) -> bool {
-        if !self.stopped {
+        if self.drained.is_none() {
             self.stop();
             let _ = self.child.wait();
             if self.group.is_some() {
-                let _ = self.finish();
+                let _ = self.finish(&mut 0, &mut false);
             } else {
-                self.stopped = true;
+                self.drained = Some(true);
             }
+            self.collect_result(None);
         }
-        !self.released || self.stopped
+        !self.released || self.drained == Some(true)
     }
 
     fn sample(&self, peak: &mut u64, oom: &mut bool) {
@@ -156,22 +159,39 @@ impl Scope {
         }
     }
 
-    fn failed_unit(&self) -> String {
-        let output = user_tool("/usr/bin/systemctl")
-            .args([
-                "--user",
-                "--no-ask-password",
-                "show",
-                "--property=Result,MemoryPeak",
-                &self.unit,
-            ])
-            .stdout(std::process::Stdio::piped())
-            .output()
-            .ok();
+    // An empty cgroup can precede systemd recording the failure.
+    fn collect_result(&self, mut report: Option<&mut Report>) {
+        let started = Instant::now();
+        loop {
+            let Ok(output) = user_tool("/usr/bin/systemctl")
+                .args([
+                    "--user",
+                    "--no-ask-password",
+                    "show",
+                    "--property=ActiveState,Result,MemoryPeak",
+                    &self.unit,
+                ])
+                .stdout(std::process::Stdio::piped())
+                .output()
+            else {
+                break;
+            };
+            let properties = String::from_utf8_lossy(&output.stdout);
+            if let Some(info) = report.as_mut() {
+                info.include_unit(&properties);
+            }
+            if !properties.lines().any(|line| {
+                matches!(
+                    line,
+                    "ActiveState=active" | "ActiveState=activating" | "ActiveState=deactivating"
+                )
+            }) || started.elapsed() >= Duration::from_secs(1)
+            {
+                break;
+            }
+            sleep(POLL);
+        }
         self.reset_failure();
-        output
-            .map(|result| String::from_utf8_lossy(&result.stdout).into_owned())
-            .unwrap_or_default()
     }
 
     fn reset_failure(&self) {
@@ -185,8 +205,8 @@ impl Scope {
         cancelled: &dyn Fn() -> bool,
         progress: &mut dyn FnMut(u32),
     ) -> Result<Report, String> {
-        let mut stdout = Pipe::new(self.child.stdout.take())?;
-        let mut stderr = Pipe::new(self.child.stderr.take())?;
+        let mut stdout = Pipe::new(self.child.stdout.take(), true)?;
+        let mut stderr = Pipe::new(self.child.stderr.take(), false)?;
         self.attach(cancelled)?;
         let mut peak = 0;
         let mut oom = false;
@@ -207,20 +227,20 @@ impl Scope {
             sleep(POLL);
         };
         self.sample(&mut peak, &mut oom);
-        self.finish()?;
-        while stdout.drain(|bytes| parser.feed(bytes, progress))? {}
-        while stderr.drain(|_| {})? {}
+        self.finish(&mut peak, &mut oom)?;
+
         let mut report = Report {
             status,
             peak,
             oom,
             interrupted,
-            output: String::from_utf8_lossy(&stdout.prefix).into_owned(),
+            output: String::new(),
             timed_out: false,
         };
-        if !status.success() {
-            report.include_unit(&self.failed_unit());
-        }
+        self.collect_result(Some(&mut report));
+        while stdout.drain(|bytes| parser.feed(bytes, progress))? {}
+        while stderr.drain(|_| {})? {}
+        report.output = String::from_utf8_lossy(&stdout.prefix).into_owned();
         Ok(report)
     }
 }
@@ -261,29 +281,33 @@ impl Report {
 }
 
 struct Pipe<R> {
-    pipe: R,
+    source: R,
     prefix: Vec<u8>,
+    capture: bool,
 }
 
 impl<R: Read + AsFd> Pipe<R> {
-    fn new(pipe: Option<R>) -> Result<Self, String> {
+    fn new(pipe: Option<R>, capture: bool) -> Result<Self, String> {
         let pipe = pipe.ok_or("Missing Blender output pipe.")?;
         fcntl_setfl(&pipe, OFlags::NONBLOCK).map_err(|err| err.to_string())?;
         Ok(Self {
-            pipe,
+            source: pipe,
             prefix: Vec::new(),
+            capture,
         })
     }
 
     fn drain(&mut self, mut visit: impl FnMut(&[u8])) -> Result<bool, String> {
         let mut buf = [0; 8192];
         for _ in 0..32 {
-            match self.pipe.read(&mut buf) {
+            match self.source.read(&mut buf) {
                 Ok(0) => return Ok(false),
                 Ok(n) => {
                     visit(&buf[..n]);
-                    let keep = n.min(65536 - self.prefix.len());
-                    self.prefix.extend_from_slice(&buf[..keep]);
+                    if self.capture {
+                        let keep = n.min(65536 - self.prefix.len());
+                        self.prefix.extend_from_slice(&buf[..keep]);
+                    }
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(false),
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {}

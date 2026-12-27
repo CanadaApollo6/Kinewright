@@ -173,3 +173,29 @@ fn startup_needs_explicit_confirmation_even_on_end_of_file() {
         .is_err()
     );
 }
+
+#[test]
+fn stage_removes_nested_private_directories_without_following_links() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    let stage = Stage::at(&std::env::temp_dir()).unwrap();
+    let root = stage.dir.clone();
+    let other = Stage::at(&std::env::temp_dir()).unwrap();
+    let nested = root.join("out/a/b");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("file"), "frame").unwrap();
+    symlink(other.dir.join("out"), nested.join("link")).unwrap();
+    let permission = || fs::metadata(other.dir.join("out")).unwrap().permissions();
+    let before = permission();
+    for dir in [nested.as_path(), nested.parent().unwrap()] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0)).unwrap();
+    }
+    drop(stage);
+    assert_eq!(permission(), before);
+    if root.exists() {
+        for dir in [nested.parent().unwrap(), nested.as_path()] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::remove_dir_all(&root).unwrap();
+        panic!("incomplete job cleanup");
+    }
+}

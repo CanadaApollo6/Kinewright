@@ -93,12 +93,34 @@ impl Stage {
         })
     }
 }
+// Most jobs leave only regular files. A script can also leave private
+// directories. After the job stops, restore access to those directories
+// only, never to a symlink target, and retry the normal tree removal.
+fn restore_directories(out: PathBuf) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut pending = vec![out];
+    while let Some(dir) = pending.pop() {
+        if !dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+            continue;
+        }
+        if fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).is_err() {
+            continue;
+        }
+        if let Ok(entries) = fs::read_dir(&dir) {
+            pending.extend(
+                entries
+                    .flatten()
+                    .filter(|e| e.file_type().is_ok_and(|kind| kind.is_dir()))
+                    .map(|e| e.path()),
+            );
+        }
+    }
+}
+
 impl Drop for Stage {
     fn drop(&mut self) {
-        if self.remove {
-            use std::os::unix::fs::PermissionsExt as _;
-            // Only this root is mounted writable. It cannot be replaced from inside.
-            let _ = fs::set_permissions(self.dir.join("out"), fs::Permissions::from_mode(0o700));
+        if self.remove && fs::remove_dir_all(&self.dir).is_err() {
+            restore_directories(self.dir.join("out"));
             let _ = fs::remove_dir_all(&self.dir);
         }
     }
