@@ -235,3 +235,35 @@ fn document_save_as_requires_correct_bytes_without_opening_the_original() {
     assert!(write_project_bytes(&json, &Document::default(), &target, Some(&old)).is_err());
     assert_eq!(fs::read(target).unwrap(), original);
 }
+
+#[test]
+fn save_in_place_with_missing_model_directory_preserves_the_edits() {
+    let dir = TempDirectory::new("bl1-missing-folder");
+    let project = dir.path("edit.kinewright");
+    write_project_document(&Document::default(), &project, None).unwrap();
+    let old = LutStore::for_project(&project).unwrap();
+    let store = ModelStore::from_lut_store(&old);
+    let asset = import(&store, &dir.path("source.glb"), 0.);
+    let core = Core::for_test(Document {
+        model_assets: vec![asset],
+        ..Document::default()
+    })
+    .unwrap();
+    save(&core, &project, &old).unwrap();
+    fs::rename(old.root(), dir.path("offline")).unwrap();
+    core.request(Command::Do(Operation::AddTrack {
+        track: Track {
+            id: TrackId(1),
+            name: None,
+            kind: TrackKind::Video,
+            sync_lock: true,
+            clips: vec![],
+        },
+    }))
+    .unwrap();
+    save(&core, &project, &old).unwrap();
+    assert_eq!(load_document(&project).unwrap().0, *live(&core));
+    let target = dir.path("elsewhere.kinewright");
+    assert!(save(&core, &target, &old).is_err());
+    assert!(!target.exists());
+}

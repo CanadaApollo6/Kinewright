@@ -802,3 +802,48 @@ fn shot_edits_keep_project_references_and_follow_the_retimed_shot_clock() {
     apply_batch(&mut doc, &plan.operations).unwrap();
     assert_eq!(doc.model_asset_references(MODEL), [plan.clips[0], CLIP]);
 }
+
+#[test]
+fn rolling_a_split_preserves_the_model_pose_on_both_sides() {
+    let mut cut = project();
+    apply_batch(
+        &mut cut,
+        &[
+            place(10, vec![]),
+            animate("rotation_y_tenths", line(40, 0, 400)),
+            Operation::SplitClip {
+                clip: CLIP,
+                at: TimeCode(30),
+            },
+        ],
+    )
+    .unwrap();
+    for at in [25, 35] {
+        let mut doc = cut.clone();
+        Operation::RollEdit {
+            left_clip: CLIP,
+            right_clip: ClipId(2),
+            to: TimeCode(at),
+        }
+        .apply(&mut doc)
+        .unwrap();
+        doc.validate().unwrap();
+        let left = doc.clip(CLIP).unwrap();
+        let right = doc.clip(ClipId(2)).unwrap();
+        assert_eq!(left.source_range, TimeCode(0)..TimeCode(at - 10));
+        assert_eq!(right.source_range, TimeCode(at - 10)..TimeCode(40));
+        assert_eq!(right.timeline_start, TimeCode(at));
+        for frame in 10..50 {
+            let clip = if frame < at { left } else { right };
+            let local = TimeCode(frame - clip.timeline_start.frames());
+            assert_eq!(
+                clip.source_range.start.frames() + local.frames(),
+                frame - 10
+            );
+        }
+        assert_eq!(
+            ModelLook::at(right, TimeCode(39 - (at - 10))).rotation_y_tenths,
+            390
+        );
+    }
+}
