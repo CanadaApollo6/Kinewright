@@ -28,6 +28,7 @@ pub(crate) fn model_project() -> Document {
                 byte_len: 128,
                 triangles: 1,
                 parts: None,
+                cameras: None,
                 animation: None,
                 ignored_extensions: Vec::new(),
             },
@@ -70,7 +71,7 @@ pub(crate) fn key(bench: &mut Bench, name: &str) {
     bench.settle();
 }
 
-fn enter(bench: &mut Bench, name: &str, text: &str) {
+pub(crate) fn enter(bench: &mut Bench, name: &str, text: &str) {
     bench.write_in(name, text, KinewrightApp::inspector);
     bench.frame(
         vec![egui::Event::Key {
@@ -271,4 +272,40 @@ fn model_floor_keys_and_removal_leave_model_and_opacity_controls_untouched() {
     bench.app.undo();
     bench.settle();
     assert_eq!(bench.document(), keyed);
+}
+
+#[test]
+fn model_shutter_keys_in_degrees_and_disables_without_losing_motion() {
+    use kinewright_core::MODEL_SHUTTER_EFFECT;
+    let mut bench = bench();
+    bench.screen.y = 2200.;
+    let before = bench.document();
+    bench.press("model_shutter", KinewrightApp::inspector);
+    bench.settle();
+    assert!(!super::is_effect_insertable(MODEL_SHUTTER_EFFECT));
+    enter(&mut bench, "shutter_degrees", "180");
+    key(&mut bench, "shutter_degrees");
+    bench.app.focused_mut().position = TimeCode(40);
+    enter(&mut bench, "shutter_degrees", "270");
+    let shutter = |bench: &Bench| {
+        model(bench)
+            .effects
+            .iter()
+            .find(|effect| effect.name == MODEL_SHUTTER_EFFECT)
+            .unwrap()
+            .clone()
+    };
+    let keys = shutter(&bench).keyframes["shutter_degrees"]
+        .keyframes
+        .clone();
+    assert_eq!(keys.len(), 2);
+    assert_eq!((keys[0].at, keys[0].value), (TimeCode(10), 180));
+    assert_eq!((keys[1].at, keys[1].value), (TimeCode(20), 270));
+    bench.press("model_shutter", KinewrightApp::inspector);
+    bench.settle();
+    assert!(!shutter(&bench).enabled);
+    assert_eq!(shutter(&bench).keyframes["shutter_degrees"].keyframes, keys);
+    bench.press("motion_remove", KinewrightApp::inspector);
+    bench.settle();
+    assert_eq!(bench.document(), before);
 }

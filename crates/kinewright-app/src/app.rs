@@ -272,7 +272,7 @@ pub(crate) fn batch_observation(
 ) -> IncidentObservation {
     let mut observation = IncidentObservation::from_batch_error(error, subject, revision);
     if let kinewright_core::BatchError::OperationFailed { op_number, error } = error
-        && let Some(message) = model_workflow::missing_part(error)
+        && let Some(message) = model_workflow::missing_assignment(error)
     {
         observation.observed = format!("Edit {op_number} failed. {message}");
     }
@@ -3555,7 +3555,7 @@ impl KinewrightApp {
                 };
                 let revision = self.projects[project_index].revision;
                 let mut observation = IncidentObservation::from_op_error(error, subject, revision);
-                if let Some(message) = model_workflow::missing_part(error) {
+                if let Some(message) = model_workflow::missing_assignment(error) {
                     observation.observed = message;
                 }
                 // The investigator replays the refused operation into its
@@ -4320,6 +4320,7 @@ impl KinewrightApp {
         }
         self.poll_model_imports(ctx);
         self.poll_model_pick(ctx);
+        self.poll_model_cameras(ctx);
         self.forget_dropped_pastes();
 
         if self.projects.iter().any(|project| {
@@ -4469,7 +4470,7 @@ impl KinewrightApp {
     }
     /// The preview texture is gone: nothing describes or marks it (R-2).
     pub(crate) fn clear_preview(&mut self) {
-        self.focused_mut().models.cancel_pick();
+        self.focused_mut().models.clear_view();
         self.texture = None;
         if let Some(display) = &mut self.native_display {
             display.clear();
@@ -5515,6 +5516,7 @@ pub(crate) fn operation_status(operation: &Operation) -> String {
         } => {
             format!("Added model {model_asset} to track {track}")
         }
+        Operation::SetModelCamera { clip, .. } => format!("Changed camera on model clip {clip}"),
         Operation::SetModelScreen { clip, screen } => match screen {
             Some(screen) => format!("Showing shot {} on model clip {clip}", screen.shot),
             None => format!("Cleared screen on model clip {clip}"),

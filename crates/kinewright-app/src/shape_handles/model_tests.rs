@@ -391,3 +391,33 @@ fn a_model_drag_against_the_vertical_limit_only_changes_the_horizontal_position(
     bench.settle();
     assert_eq!(bench.document(), before);
 }
+
+#[test]
+fn model_light_drag_keys_both_angles_in_one_undo() {
+    let mut bench = bench();
+    bench.screen.y = 2200.;
+    key(&mut bench, "light_azimuth_tenths");
+    key(&mut bench, "light_elevation_tenths");
+    bench.app.focused_mut().position = TimeCode(40);
+    let before = bench.document();
+    picture(&mut bench);
+    let light = bench.rect("model_light").unwrap().center();
+    bench.drag(light, light + egui::vec2(24., -12.), viewer);
+    bench.settle();
+    let effect = model_effect(model(&bench)).unwrap();
+    for name in ["light_azimuth_tenths", "light_elevation_tenths"] {
+        let keys = &effect.keyframes[name].keyframes;
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[1].at, TimeCode(20));
+        assert!(keys[1].value > keys[0].value);
+    }
+    assert_eq!(
+        effect.parameters,
+        model_effect(before.clip(MODEL).unwrap())
+            .unwrap()
+            .parameters
+    );
+    bench.app.undo();
+    bench.settle();
+    assert_eq!(bench.document(), before);
+}

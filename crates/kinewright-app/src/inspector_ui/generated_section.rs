@@ -2,10 +2,10 @@
 
 use eframe::egui::{self, emath::Numeric};
 use kinewright_core::{
-    Clip, Effect, LineEnd, MODEL_EFFECT, MODEL_FLOOR_EFFECT, Operation, POLYGON_SIDES,
-    ParticleLook, SHAPE_CORNER_RADIUS, SHAPE_DRAWN, SHAPE_FILL, SHAPE_FILL_OPACITY, SHAPE_HEIGHT,
-    SHAPE_OUTLINE, SHAPE_OUTLINE_WIDTH, SHAPE_WIDTH, ShapeKind, ShapeLook, SolidColor, TimeCode,
-    effect_descriptor, particle_effect, shape_effect,
+    Clip, Effect, LineEnd, MODEL_EFFECT, MODEL_FLOOR_EFFECT, MODEL_SHUTTER_EFFECT, ModelCamera,
+    Operation, POLYGON_SIDES, ParticleLook, SHAPE_CORNER_RADIUS, SHAPE_DRAWN, SHAPE_FILL,
+    SHAPE_FILL_OPACITY, SHAPE_HEIGHT, SHAPE_OUTLINE, SHAPE_OUTLINE_WIDTH, SHAPE_WIDTH, ShapeKind,
+    ShapeLook, SolidColor, TimeCode, effect_descriptor, particle_effect, shape_effect,
 };
 
 use super::{
@@ -25,6 +25,7 @@ pub(super) fn owns(name: &str) -> bool {
             | kinewright_core::PARTICLE_EFFECT
             | MODEL_EFFECT
             | MODEL_FLOOR_EFFECT
+            | MODEL_SHUTTER_EFFECT
     )
 }
 
@@ -73,40 +74,52 @@ pub(super) fn model_section(
         ui.add_space(space::TWO);
         ui.label(theme::caps_label(heading, color::TEXT_MUTED));
         for &(label, name) in controls {
+            if name == "lens_mm" && clip.content.model_camera().is_some() {
+                continue;
+            }
             ui.push_id((clip.id, effect.id, name), |ui| {
                 row.value(ui, label, name, pending);
             });
         }
     }
-    ui.add_space(space::TWO);
-    let floor = clip
-        .effects
-        .iter()
-        .find(|effect| effect.name == MODEL_FLOOR_EFFECT);
-    let Some(floor) = floor else {
-        let mut enabled = false;
-        let toggle = ui.checkbox(&mut enabled, "Floor");
-        record_strip_rect("model_floor", toggle.rect);
-        if toggle.changed() {
-            pending.push(super::add_effect_operation(
-                clip,
-                &effect_descriptor(MODEL_FLOOR_EFFECT).unwrap(),
-            ));
-        }
-        return;
-    };
-    let row = Row::new(clip, floor, playhead_local, duration);
-    ui.push_id((clip.id, floor.id), |ui| {
-        super::motion_enabled_row(ui, clip.id, floor, row.at, duration, pending);
-        for (label, name) in [
-            ("Height", "height_basis_points"),
-            ("Tilt", "tilt_tenths"),
-            ("Opacity", "opacity_basis_points"),
-            ("Softness", "softness_basis_points"),
-        ] {
-            ui.push_id(name, |ui| row.value(ui, label, name, pending));
-        }
-    });
+    for (kind, controls) in [
+        (
+            MODEL_FLOOR_EFFECT,
+            &[
+                ("Height", "height_basis_points"),
+                ("Tilt", "tilt_tenths"),
+                ("Opacity", "opacity_basis_points"),
+                ("Softness", "softness_basis_points"),
+            ][..],
+        ),
+        (MODEL_SHUTTER_EFFECT, &[("Angle", "shutter_degrees")][..]),
+    ] {
+        ui.add_space(space::TWO);
+        let Some(effect) = clip.effects.iter().find(|effect| effect.name == kind) else {
+            let mut enabled = false;
+            let toggle = ui.checkbox(&mut enabled, super::effect_display_name(kind));
+            record_strip_rect(kind, toggle.rect);
+            if toggle.changed() {
+                pending.push(super::add_effect_operation(
+                    clip,
+                    &effect_descriptor(kind).unwrap(),
+                ));
+            }
+            continue;
+        };
+        let row = Row::new(clip, effect, playhead_local, duration);
+        ui.push_id((clip.id, effect.id), |ui| {
+            super::motion_enabled_row(ui, clip.id, effect, row.at, duration, pending);
+            for &(label, name) in controls {
+                if name == "tilt_tenths"
+                    && matches!(clip.content.model_camera(), Some(ModelCamera::Matched(_)))
+                {
+                    continue;
+                }
+                ui.push_id(name, |ui| row.value(ui, label, name, pending));
+            }
+        });
+    }
 }
 
 pub(super) fn particle_section(
@@ -351,7 +364,10 @@ impl<'a> Row<'a> {
             .integer_parameter_at(name, self.at)
             .unwrap_or(parameter.neutral);
         let field = ui.horizontal(|ui| {
-            let model = matches!(self.effect.name.as_str(), MODEL_EFFECT | MODEL_FLOOR_EFFECT);
+            let model = matches!(
+                self.effect.name.as_str(),
+                MODEL_EFFECT | MODEL_FLOOR_EFFECT | MODEL_SHUTTER_EFFECT
+            );
             if model {
                 ui.allocate_ui_with_layout(
                     egui::vec2(78.0, 0.0),
@@ -484,7 +500,7 @@ fn badge(ui: &mut egui::Ui, keyed: bool) {
 pub(super) fn uses_display_units(effect: &str) -> bool {
     matches!(
         effect,
-        kinewright_core::PARTICLE_EFFECT | MODEL_EFFECT | MODEL_FLOOR_EFFECT
+        kinewright_core::PARTICLE_EFFECT | MODEL_EFFECT | MODEL_FLOOR_EFFECT | MODEL_SHUTTER_EFFECT
     )
 }
 

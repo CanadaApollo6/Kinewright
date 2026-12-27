@@ -248,6 +248,9 @@ enum Handle {
         grip: Grip,
     },
     Ring(model::Ring),
+    Light {
+        tenths_per_point: f32,
+    },
     Position {
         placement: Placement,
         carrying: Carrying,
@@ -259,6 +262,7 @@ impl Handle {
         match self {
             Self::Shape { layout, .. } => layout.carrying.own(pointer),
             Self::Position { carrying, .. } => carrying.own(pointer),
+            Self::Light { .. } => Some(pointer),
             Self::Ring(ring) => {
                 ring.turn(pointer);
                 Some(pointer)
@@ -302,7 +306,11 @@ impl HandleDrag {
 
     fn moved(&self, place: &Effect, by: egui::Vec2, image: egui::Rect) -> [Write; 2] {
         let delta = by / image.size().max(egui::Vec2::splat(1.0)) * WHOLE;
-        [(X, delta.x), (Y, delta.y)].map(|(name, change)| {
+        self.offsets(place, [(X, delta.x), (Y, delta.y)])
+    }
+
+    fn offsets(&self, place: &Effect, axes: [(&'static str, f32); 2]) -> [Write; 2] {
+        axes.map(|(name, change)| {
             let from = place
                 .integer_parameter_at(name, self.at)
                 .unwrap_or_else(|| {
@@ -315,6 +323,28 @@ impl HandleDrag {
         })
     }
 
+    fn drag_axes(&mut self, axes: [(&'static str, f32); 2]) -> Vec<Write> {
+        let Some(effect) =
+            particle_effect(&self.clip).or_else(|| kinewright_core::model_effect(&self.clip))
+        else {
+            return Vec::new();
+        };
+        let Some(descriptor) = kinewright_core::effect_descriptor(&effect.name) else {
+            return Vec::new();
+        };
+        // Continue sending an axis that moved back to its start. A held axis keeps its keys.
+        self.offsets(effect, axes)
+            .into_iter()
+            .zip(&mut self.moved_axes)
+            .filter_map(|((id, name, target), moved)| {
+                let limits = descriptor.parameter(name)?;
+                let value = target.clamp(limits.min, limits.max);
+                *moved |= effect.integer_parameter_at(name, self.at) != Some(value);
+                (*moved).then_some((id, name, value))
+            })
+            .collect()
+    }
+
     /// What the clip stores with the pointer here. `even` keeps the shape's
     /// proportions, or a line on an eighth of a circle.
     fn writes(&mut self, pointer: egui::Pos2, even: bool) -> Vec<Write> {
@@ -322,27 +352,16 @@ impl HandleDrag {
         let (layout, grip) = match &self.handle {
             Handle::Ring(ring) => return vec![ring.write()],
             Handle::Position { placement, .. } => {
-                let Some(effect) = particle_effect(&self.clip)
-                    .or_else(|| kinewright_core::model_effect(&self.clip))
-                else {
-                    return Vec::new();
-                };
-                let Some(descriptor) = kinewright_core::effect_descriptor(&effect.name) else {
-                    return Vec::new();
-                };
-                let writes = self.moved(effect, placement.undone(step), placement.image);
-                // Keep sending a changed axis if the pointer returns to its start.
-                // An untouched axis must not acquire a new key in a held segment.
-                return writes
-                    .into_iter()
-                    .zip(&mut self.moved_axes)
-                    .filter_map(|((id, name, target), moved)| {
-                        let limits = descriptor.parameter(name)?;
-                        let value = target.clamp(limits.min, limits.max);
-                        *moved |= effect.integer_parameter_at(name, self.at) != Some(value);
-                        (*moved).then_some((id, name, value))
-                    })
-                    .collect();
+                let delta = placement.undone(step)
+                    / placement.image.size().max(egui::Vec2::splat(1.0))
+                    * WHOLE;
+                return self.drag_axes([(X, delta.x), (Y, delta.y)]);
+            }
+            Handle::Light { tenths_per_point } => {
+                return self.drag_axes([
+                    ("light_azimuth_tenths", step.x * tenths_per_point),
+                    ("light_elevation_tenths", -step.y * tenths_per_point),
+                ]);
             }
             Handle::Shape { layout, grip } => (layout, *grip),
         };
