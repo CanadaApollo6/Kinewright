@@ -211,6 +211,8 @@ mod mo3_sound_fixtures;
 mod mo4_fixtures;
 #[cfg(test)]
 mod mo5_fixtures;
+#[cfg(test)]
+mod mo9_fixtures;
 /// Generated cameras at one event, and cutting between them from sync to
 /// rendered picture.
 #[cfg(test)]
