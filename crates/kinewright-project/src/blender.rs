@@ -14,8 +14,8 @@ mod scenes;
 
 pub use jobs::{Job, Progress, active_job, cancel_job};
 pub use preferences::{Installation, script_decision, scripts_allowed, set_scripts_allowed};
-pub(crate) use scenes::copy_scene;
 pub use scenes::Inspected;
+pub(crate) use scenes::copy_scene;
 mod sources;
 pub use sources::{SourceChecks, source_changed};
 mod render;
