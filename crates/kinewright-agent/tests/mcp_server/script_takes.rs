@@ -2,7 +2,7 @@
 //! The words are synthetic and the voice is a tone.
 
 use super::{
-    Analysis, Arc, AssetId, Core, Document, Duration, FfmpegMediaEngine, GeneratedMedia,
+    Analysis, Arc, AssetId, Command, Core, Document, Duration, FfmpegMediaEngine, GeneratedMedia,
     MANAGED_BT709_ENCODE_ARGUMENTS, McpServer, MediaAsset, StreamableHttpClientTransport, TimeCode,
     au5_commit_prepared, invoke_capability, json, query_document, single_clip_document,
 };
@@ -220,7 +220,7 @@ async fn assemble_take(
     document.tracks[0].clips.clear();
     document.duration = TimeCode::ZERO;
     args["target_track_id"] = json!(document.tracks[0].id);
-    let core = Core::for_test(document).unwrap();
+    let core = Core::for_test(document.clone()).unwrap();
     let server = McpServer::start(core.clone(), media.clone(), media).unwrap();
     let client =
         ().serve(StreamableHttpClientTransport::from_uri(server.endpoint()))
@@ -251,6 +251,8 @@ async fn assemble_take(
         .iter()
         .map(|clip| clip.source_range.start.0..clip.source_range.end.0)
         .collect();
+    core.request(Command::Undo).unwrap();
+    assert_eq!(query_document(&core), document);
     client.cancel().await.unwrap();
     server.shutdown();
 
@@ -286,4 +288,44 @@ async fn dialogue_cleanup_ignores_filler_bridges_after_the_selected_take() {
     assert_eq!(placed.len(), 1, "{placed:?}");
     assert_eq!(placed[0], 7..71, "bridges {bridges}");
     assert_eq!(bridges, json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dialogue_cleanup_stops_filler_padding_at_speech() {
+    let (placed, _) = assemble_take(
+        "He um waits uh then makes the pass.",
+        json!({"filler_padding_source_frames": 3}),
+    )
+    .await;
+    assert_eq!(placed, [7..18, 30..38, 50..91]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dialogue_cleanup_reports_no_bridges_when_keeping_fillers() {
+    let (placed, bridges) = assemble_take(
+        "He um waits uh then makes the pass.",
+        json!({"remove_fillers": false, "maximum_filler_bridge_pause_source_frames": 0}),
+    )
+    .await;
+    assert_eq!(placed.len(), 1);
+    assert_eq!(placed[0], 7..91);
+    assert_eq!(bridges, json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dialogue_cleanup_reports_only_the_bridge_inside_the_take() {
+    let (placed, bridges) = assemble_take(
+        "Ahead uh. <40> He um waits then makes the pass.",
+        json!({"maximum_filler_bridge_pause_source_frames": 2}),
+    )
+    .await;
+    assert_eq!(placed, [67..79, 89..141], "{bridges}");
+    assert_eq!(bridges.as_array().unwrap().len(), 1);
+    let bridge = &bridges[0];
+    assert_eq!(bridge["measurement"], "acoustic_silence");
+    assert_eq!(bridge["source_start"], 78);
+    assert_eq!(bridge["source_end"], 90);
+    assert_eq!(bridge["cut_start"], placed[0].end);
+    assert_eq!(bridge["cut_end"], placed[1].start);
+    assert_eq!(bridge["retained_pause_source_frames"], 2);
 }

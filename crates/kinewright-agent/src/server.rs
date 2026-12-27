@@ -20005,8 +20005,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn dialogue_filler_bridge_caps_long_pauses_and_preserves_shorter_ones() {
+    fn dialogue_with_fillers() -> (MediaAsset, AssetTranscript, AssetSilences) {
         let fps = Rational::new(30, 1).unwrap();
         let asset = MediaAsset {
             remote_locator: None,
@@ -20072,6 +20071,62 @@ mod tests {
             ],
         };
 
+        (asset, transcript, silences)
+    }
+
+    #[test]
+    fn dialogue_cleanup_protects_overlapping_speech_even_when_words_arrive_out_of_order() {
+        let (asset, mut transcript, silences) = dialogue_with_fillers();
+        transcript.words.push(TranscriptWord {
+            text: "so".to_owned(),
+            source_start: TimeCode(23),
+            source_end: TimeCode(27),
+            speaker: None,
+        });
+        let kept = dialogue_keep_ranges(
+            &asset,
+            &transcript,
+            &silences,
+            TimeCode(1),
+            true,
+            DialoguePacingSettings {
+                retained_pause: TimeCode(i64::MAX),
+                filler_padding: TimeCode(i64::MAX),
+                maximum_filler_bridge_pause: Some(TimeCode::ZERO),
+            },
+            TimeCode(9)..TimeCode(55),
+        );
+        assert_eq!(
+            kept,
+            [TimeCode(9)..TimeCode(27), TimeCode(50)..TimeCode(55)]
+        );
+    }
+
+    #[test]
+    fn dialogue_cleanup_requires_both_neighbours_in_the_take_for_a_bridge() {
+        let (asset, transcript, silences) = dialogue_with_fillers();
+        let kept = dialogue_keep_ranges(
+            &asset,
+            &transcript,
+            &silences,
+            TimeCode(20),
+            true,
+            DialoguePacingSettings {
+                retained_pause: TimeCode::ZERO,
+                filler_padding: TimeCode::ZERO,
+                maximum_filler_bridge_pause: Some(TimeCode::ZERO),
+            },
+            TimeCode(15)..TimeCode(60),
+        );
+        assert_eq!(
+            kept,
+            [TimeCode(15)..TimeCode(25), TimeCode(35)..TimeCode(60)]
+        );
+    }
+
+    #[test]
+    fn dialogue_filler_bridge_caps_long_pauses_and_preserves_shorter_ones() {
+        let (asset, transcript, silences) = dialogue_with_fillers();
         let bridges =
             dialogue_filler_bridges(&transcript, &silences, Some(TimeCode(12)), TimeCode(20));
         assert_eq!(bridges.len(), 1);
