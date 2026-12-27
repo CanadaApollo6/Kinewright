@@ -1,0 +1,461 @@
+"""Tests for Kinewright's Blender scene driver.
+
+Request checks run anywhere. The rest needs KINEWRIGHT_BLENDER_JAIL, a launcher that takes
+$script, $request and $scene, and prints "output <folder>" first. Logs and frames stay in
+KINEWRIGHT_BLENDER_WORK when it is set. Inside Blender this file writes the scenes it tests.
+"""
+import json
+import math
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+import zlib
+
+try:
+    import bpy
+except ImportError:
+    bpy = None
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+DRIVER = ROOT / 'crates/kinewright-project/src/blender/driver.py'
+JAIL = os.environ.get('KINEWRIGHT_BLENDER_JAIL')
+RENDER = {'action': 'render', 'scripts': False, 'camera': 'Wide', 'start': -1, 'end': 1,
+          'width': 64, 'height': 36, 'engine': 'cycles_cpu', 'samples': 2}
+
+
+def build_scenes():
+    import wave
+
+    data = bpy.data
+
+    def new(name):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        scene = bpy.context.scene
+        scene.name = name
+        scene.render.engine = 'CYCLES'
+        scene.cycles.samples = 7
+        scene.cycles.use_denoising = False
+        scene.render.resolution_x, scene.render.resolution_y = 129, 73
+        scene.render.resolution_percentage = 50
+        scene.render.fps, scene.render.fps_base = 24, 1.001
+        scene.render.film_transparent = True
+        scene.frame_start, scene.frame_end = -2, 3
+        return scene
+
+    def add(scene, name, value, location=(0, 0, 0)):
+        thing = data.objects.new(name, value)
+        thing.location = location
+        scene.collection.objects.link(thing)
+        return thing
+
+    def cube(scene, location=(0, 0, 0)):
+        bpy.ops.mesh.primitive_cube_add(size=1, location=location)
+        thing = bpy.context.object
+        material = data.materials.new('Paint')
+        thing.data.materials.append(material)
+        nodes = material.node_tree.nodes
+        nodes.clear()
+        glow, out = nodes.new('ShaderNodeEmission'), nodes.new('ShaderNodeOutputMaterial')
+        material.node_tree.links.new(glow.outputs[0], out.inputs[0])
+        return thing, material, glow
+
+    def image(material, glow):
+        picture = data.images.new('Wood', 4, 4)
+        picture.pixels = [0.1, 0.6, 0.2, 1] * 16
+        picture.filepath_raw, picture.file_format = '/out/secret dir/wood.png', 'PNG'
+        picture.save()
+        picture.source = 'FILE'
+        node = material.node_tree.nodes.new('ShaderNodeTexImage')
+        node.image = picture
+        material.node_tree.links.new(node.outputs[0], glow.inputs[0])
+
+    def shot():
+        scene = new('Shot')
+        thing, material, glow = cube(scene)
+        for frame in (-2, 3):
+            thing.location.x = frame * 0.3
+            thing.keyframe_insert('location', index=0, frame=frame)
+        for name, height in (('Wide', 6), ('Close', 3), ('close', 9)):
+            add(scene, name, data.cameras.new(name), (0, 0, height))
+        scene.camera = data.objects['Wide']
+        return scene, thing, material, glow
+
+    def save(name):
+        bpy.ops.wm.save_as_mainfile(filepath=f'/out/{name}.blend')
+
+    os.makedirs('/out/secret dir', exist_ok=True)
+
+    scene, thing, material, glow = shot()
+    image(material, glow)
+    data.images['Wood'].pack()
+    data.scenes.new('Other')
+    save('basic')
+
+    # The same picture, with every setting that could change the files or the framing.
+    scene.timeline_markers.new('Cut', frame=0).camera = data.objects['Close']
+    render = scene.render
+    render.use_border = render.use_crop_to_border = render.use_multiview = render.use_stamp = True
+    render.border_max_x = render.border_max_y = 0.5
+    render.pixel_aspect_x = 2
+    render.filepath = '/out/scene-####'
+    render.image_settings.media_type = 'VIDEO'
+    scene.cycles.time_limit = 0.001
+    scene.cycles.use_layer_samples = 'USE'
+    scene.view_layers[0].samples = 1
+    scene.cycles.samples = 1
+    scene.cycles.keyframe_insert('samples', frame=0)
+    curve = render.driver_add('use_stamp')
+    curve.driver.expression = '1'
+    strips = scene.sequence_editor_create().strips
+    strips.new_effect(name='Red', type='COLOR', channel=1, frame_start=-5, length=20).color = (1, 0, 0)
+    tree = scene.compositing_node_group = data.node_groups.new('Comp', 'CompositorNodeTree')
+    tree.interface.new_socket('Image', in_out='OUTPUT', socket_type='NodeSocketColor')
+    source, end = tree.nodes.new('CompositorNodeRLayers'), tree.nodes.new('NodeGroupOutput')
+    tree.links.new(source.outputs['Image'], end.inputs[0])
+    files = tree.nodes.new('CompositorNodeOutputFile')
+    files.directory, files.file_name = '/out/', 'extra'
+    files.file_output_items.new('RGBA', 'extra')
+    tree.links.new(source.outputs['Image'], files.inputs[0])
+    save('hostile')
+
+    scene, thing, material, glow = shot()
+    scene.render.film_transparent = False
+    world = scene.world = data.worlds.new('Sky')
+    world.color = (0.2, 0.2, 0.2)
+    save('opaque')
+
+    new('Library')
+    data.objects.new('Prop', data.meshes.new('Prop')).use_fake_user = True
+    save('prop-library')
+
+    scene, thing, material, glow = shot()
+    image(material, glow)
+    with wave.open('/out/secret dir/beep.wav', 'wb') as sound:
+        sound.setparams((1, 2, 8000, 0, 'NONE', ''))
+        sound.writeframes(b'\0\0' * 800)
+    add(scene, 'Speaker', data.speakers.new('Speaker')).data.sound = data.sounds.load(
+        '/out/secret dir/beep.wav')
+    font = next(Path(bpy.utils.system_resource('DATAFILES'), 'fonts').glob('Inter*'))
+    text = add(scene, 'Title', data.curves.new('Title', 'FONT'))
+    text.data.font = data.fonts.load(str(font))
+    with data.libraries.load('/out/prop-library.blend', link=True) as (_, wanted):
+        wanted.objects = ['Prop']
+    scene.collection.objects.link(wanted.objects[0])
+    # None of these read a file, although Blender lists a path for the first two.
+    thing.modifiers.new('Sea', 'OCEAN')
+    add(scene, 'Hair', data.meshes.new('Hair')).modifiers.new('Hair', 'PARTICLE_SYSTEM')
+    data.texts.new('notes.txt').filepath = '//notes.txt'
+    save('unpacked')
+    bpy.ops.file.pack_all()
+    bpy.ops.file.pack_libraries()
+    save('packed')
+
+    # File users that cannot be packed, one of which Blender does not list.
+    scene, thing, material, glow = shot()
+    group = thing.modifiers.new('Nodes', 'NODES').node_group = data.node_groups.new(
+        'Import', 'GeometryNodeTree')
+    group.nodes.new('GeometryNodeImportOBJ').inputs[0].default_value = '/home/person/mesh\n.obj'
+    cloth = thing.modifiers.new('Cloth', 'CLOTH').point_cache
+    cloth.use_external = True
+    save('caches')
+    for index in range(40):
+        picture = data.images.new(f'{index}', 4, 4)
+        picture.source, picture.filepath, picture.use_fake_user = 'FILE', f'//{index}.png', True
+    save('crowded')
+
+    scene, thing, material, glow = shot()
+    curve = thing.driver_add('location', 1)
+    curve.driver.expression = 'bpy.context.scene.frame_current * 0.1'
+    save('driver')
+    curve.driver.expression = 'frame * 0.1'
+    save('simple')
+    thing.driver_remove('location', 1)
+    curve = glow.inputs[1].driver_add('default_value')
+    curve.driver.expression = 'bpy.context.scene.frame_current'
+    save('nested')
+    glow.inputs[1].driver_remove('default_value')
+    text = data.texts.new('canary.py')
+    text.write("print('CANARY')\n")
+    save('text')
+    text.use_module = True
+    save('module')
+    text.use_module = False
+    scene.render.use_freestyle = True
+    style = scene.view_layers[0].freestyle_settings
+    style.mode = 'SCRIPT'
+    style.modules.new().script = text
+    save('freestyle')
+    scene.render.use_freestyle = False
+    material.node_tree.nodes.new('ShaderNodeScript').script = text
+    save('osl')
+
+    scene = new('Fall')
+    bpy.ops.rigidbody.world_add()
+    thing, material, glow = cube(scene)
+    bpy.ops.rigidbody.object_add()
+    add(scene, 'Wide', data.cameras.new('Wide'), (0, 0, 6)).rotation_euler.x = 0.2
+    scene.rigidbody_world.point_cache.frame_start = -2
+    save('physics')
+
+    scene = new('Bare')
+    scene.render.engine = 'BLENDER_WORKBENCH'
+    scene.render.fps, scene.render.fps_base = 300, 1
+    scene.camera = add(scene, 'Lamp', data.lights.new('Lamp', 'POINT'))
+    save('bare')
+    for index in range(256):
+        add(scene, f'C{index}', data.cameras.new('C'))
+    save('cameras-256')
+    add(scene, 'Last', data.cameras.new('C'))
+    save('cameras-257')
+
+    scene, *_ = shot()
+    scene.display_settings.display_device = 'Display P3'
+    save('display')
+    print('SCENES READY')
+
+
+def read_png(path):
+    """Width, height, depth, colour type, chunk names and rows of RGBA pixels."""
+    raw = path.read_bytes()
+    assert raw[:8] == b'\x89PNG\r\n\x1a\n'
+    at, chunks, packed = 8, [], b''
+    while at < len(raw):
+        size, kind = struct.unpack('>I4s', raw[at:at + 8])
+        body = raw[at + 8:at + 8 + size]
+        chunks.append(kind.decode())
+        if kind == b'IHDR':
+            width, height, depth, colour = struct.unpack('>IIBB', body[:10])
+        packed += body if kind == b'IDAT' else b''
+        at += size + 12
+    data, stride, above, rows = zlib.decompress(packed), width * 8, bytes(width * 8), []
+    for y in range(height):
+        mode, line = data[y * (stride + 1)], bytearray(data[y * (stride + 1) + 1:][:stride])
+        for x in range(stride):
+            a, b = line[x - 8] if x > 7 else 0, above[x]
+            c = above[x - 8] if x > 7 else 0
+            guess = a + b - c
+            paeth = min((a, b, c), key=lambda value: abs(guess - value))
+            line[x] = line[x] + (0, a, b, (a + b) // 2, paeth)[mode] & 255
+        above = bytes(line)
+        rows.append(list(struct.iter_unpack('>4H', above)))
+    return width, height, depth, colour, chunks, rows
+
+
+def centre(path):
+    """Mean column of the opaque pixels."""
+    columns = [x for row in read_png(path)[5] for x, pixel in enumerate(row) if pixel[3] > 32767]
+    return sum(columns) / len(columns)
+
+
+class RequestTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.driver = types.ModuleType('driver')
+        previous = sys.modules.get('bpy')
+        sys.modules['bpy'] = types.ModuleType('bpy')
+        try:
+            exec(compile(DRIVER.read_text(), DRIVER, 'exec'), cls.driver.__dict__)
+        finally:
+            del sys.modules['bpy']
+            if previous:
+                sys.modules['bpy'] = previous
+
+    def test_frame_rates_recover_the_exact_ratio(self):
+        def stored(value):
+            return struct.unpack('f', struct.pack('f', value))[0]
+
+        for fps, base, expected in (
+                (24, 1.001, (24000, 1001)), (30, 1.001, (30000, 1001)), (60, 1.001, (60000, 1001)),
+                (24, 1, (24, 1)), (25, 1, (25, 1)), (50, 2, (25, 1)), (25, 2, (25, 2)),
+                (24, 24 / 23.976, (2997, 125)), (30, 30 / 29.97, (2997, 100))):
+            with self.subTest(fps=fps, base=base):
+                self.assertEqual(self.driver.frame_rate(fps, stored(base)), expected)
+        for base in (1e-5, 0.333, math.pi, 1e6):
+            num, den = self.driver.frame_rate(24, stored(base))
+            self.assertAlmostEqual(num / den * stored(base) / 24, 1, places=5)
+            self.assertEqual(math.gcd(num, den), 1)
+
+    def test_names_never_carry_a_host_path_or_controls(self):
+        for raw, expected in (('/home/person/wood.png', 'wood.png'), ('//cache/', 'cache'),
+                              ('C:\\Users\\person\\a.png', 'a.png'), ('a\n\x1b[31m\u202eb', 'a[31mb'),
+                              ('//', 'unnamed'), ('x' * 500, 'x' * 80)):
+            self.assertEqual(self.driver.file_name(raw), expected)
+
+    def test_requests_are_exact_and_bounded(self):
+        check = self.driver.check_request
+        check({'action': 'inspect', 'scripts': False})
+        for change in ({}, {'scripts': True}, {'width': 8192, 'height': 4096}, {'samples': 4096},
+                       {'start': 1, 'end': 100000}, {'engine': 'eevee'}, {'engine': 'cycles_gpu'}):
+            check(RENDER | change)
+        for bad in ({'action': 'inspect'}, {'action': 'inspect', 'scripts': True}, [], None,
+                    {'action': 'inspect', 'scripts': False, 'path': '/out/x'},
+                    {'action': 'save', 'scripts': False}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                check(bad)
+        for change in ({'extra': 1}, {'scripts': 0}, {'camera': 1}, {'camera': ''}, {'width': 0},
+                       {'width': 8193}, {'width': 8192, 'height': 4097}, {'width': True},
+                       {'width': 64.0}, {'samples': 0}, {'samples': 4097}, {'start': 2},
+                       {'start': 1, 'end': 100001}, {'end': 1048575}, {'start': -1048575},
+                       {'engine': 'BLENDER_WORKBENCH'}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check(RENDER | change)
+
+
+@unittest.skipUnless(JAIL, 'KINEWRIGHT_BLENDER_JAIL is not set')
+class SceneTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        work = os.environ.get('KINEWRIGHT_BLENDER_WORK')
+        if work is None:
+            folder = tempfile.TemporaryDirectory()
+            cls.addClassCleanup(folder.cleanup)
+            work = folder.name
+        cls.work = Path(work).resolve()
+        cls.work.mkdir(parents=True, exist_ok=True)
+        cls.rendered = {}
+        code, cls.scenes, log = cls.launch('scenes', __file__)
+        assert code == 0 and 'SCENES READY' in log, log
+
+    @classmethod
+    def launch(cls, name, script, scene=None, request=None, device='cpu'):
+        env = {key: value for key, value in os.environ.items()
+               if key not in ('script', 'scene', 'request')} | {'script': str(script)}
+        if request is not None:
+            path = cls.work / f'{name}.json'
+            path.write_text(json.dumps(request))
+            env |= {'request': str(path), 'scene': str(cls.scenes / f'{scene}.blend')}
+        run = subprocess.run(
+            [JAIL, device, '--python-exit-code', '4', '--python', '/run/driver.py'], cwd=cls.work,
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
+        (cls.work / f'{name}.log').write_text(run.stdout)
+        out = next(line for line in run.stdout.splitlines() if line.startswith('output '))
+        return run.returncode, Path(out[7:]), run.stdout
+
+    def succeed(self, scene, request, device='cpu'):
+        code, out, log = self.launch(self.id().split('.')[-1] + '-' + scene, DRIVER, scene, request, device)
+        self.assertEqual(code, 0, log)
+        self.assertNotIn('CANARY', log)
+        return json.loads((out / 'result.json').read_text()), out, log
+
+    def refuse(self, scene, request, reason, device='cpu'):
+        code, out, log = self.launch(self.id().split('.')[-1] + '-' + scene, DRIVER, scene, request, device)
+        self.assertEqual(code, 4, log)
+        self.assertRegex(log, f'(?m)^kinewright: .*{reason}')
+        self.assertEqual(list(out.iterdir()), [])
+
+    def inspect(self, scene):
+        return self.succeed(scene, {'action': 'inspect', 'scripts': False})[0]
+
+    def basic(self):
+        if 'basic' not in self.rendered:
+            self.rendered['basic'] = self.succeed('basic', RENDER)
+        return self.rendered['basic']
+
+    def test_inspect_reports_the_default_scene(self):
+        self.assertEqual(self.inspect('basic'), {
+            'scene': 'Shot', 'cameras': ['Close', 'Wide', 'close'], 'camera': 'Wide',
+            'start': -2, 'end': 3, 'fps_num': 24000, 'fps_den': 1001, 'width': 64, 'height': 36,
+            'view': 'AgX', 'engine': 'cycles', 'samples': 7, 'scripts': False, 'blocked': False,
+            'unpacked': []})
+
+    def test_inspect_reports_what_the_host_must_refuse(self):
+        found = self.inspect('bare')
+        self.assertEqual((found['cameras'], found['camera'], found['engine'], found['fps_num']),
+                         ([], None, 'unsupported', 300))
+        self.assertEqual(len(self.inspect('cameras-256')['cameras']), 256)
+        self.refuse('cameras-257', {'action': 'inspect', 'scripts': False}, 'too many cameras')
+        self.refuse('display', {'action': 'inspect', 'scripts': False}, 'display')
+
+    def test_unpacked_files_are_named_and_refused(self):
+        names = self.inspect('unpacked')['unpacked']
+        self.assertEqual([name for name in names if not name.startswith('Inter')],
+                         ['beep.wav', 'prop-library.blend', 'wood.png'])
+        self.assertEqual(len(names), 4)
+        self.assertEqual(self.inspect('packed')['unpacked'], [])
+        self.assertEqual(self.inspect('caches')['unpacked'], ['Cube', 'mesh.obj'])
+        self.assertEqual(len(self.inspect('crowded')['unpacked']), 32)
+        self.refuse('unpacked', RENDER, 'wood.png')
+        self.succeed('packed', RENDER | {'end': -1})
+
+    def test_scripts_are_reported_and_never_run(self):
+        for scene, scripts, blocked in (('driver', True, True), ('simple', False, False),
+                                        ('nested', True, True), ('text', False, False),
+                                        ('module', True, True), ('freestyle', True, False),
+                                        ('osl', True, False)):
+            with self.subTest(scene=scene):
+                found = self.inspect(scene)
+                self.assertEqual((found['scripts'], found['blocked']), (scripts, blocked))
+
+    def test_a_render_without_scripts_says_what_it_blocked(self):
+        still = RENDER | {'end': -1}
+        for scene, blocked in (('driver', True), ('simple', False), ('freestyle', True)):
+            with self.subTest(scene=scene):
+                self.assertEqual(self.succeed(scene, still)[0], {'frames': 1, 'blocked': blocked})
+        self.refuse('osl', still, 'Open Shading Language')
+
+    def test_render_writes_moving_16_bit_rgba_frames(self):
+        result, out, log = self.basic()
+        self.assertEqual(result, {'frames': 3, 'blocked': False})
+        self.assertEqual(sorted(path.name for path in out.iterdir()),
+                         ['frame-000000.png', 'frame-000001.png', 'frame-000002.png', 'result.json'])
+        self.assertEqual([line for line in log.splitlines() if line.startswith('frame ')],
+                         ['frame 1/3', 'frame 2/3', 'frame 3/3'])
+        centres = []
+        for index in range(3):
+            path = out / f'frame-{index:06}.png'
+            self.assertEqual(read_png(path)[:4], (64, 36, 16, 6))
+            centres.append(centre(path))
+        # The cube starts at -0.6 and moves 0.3 a frame; the camera sees 4.32 units across 64 pixels.
+        self.assertLess(centres[0], centres[1])
+        self.assertLess(centres[1], centres[2])
+        self.assertAlmostEqual(centres[1], 31.5, delta=1)
+
+    def test_alpha_follows_the_scene(self):
+        rows = read_png(self.basic()[1] / 'frame-000001.png')[5]
+        self.assertEqual((rows[0][0][3], rows[18][32][3]), (0, 65535))
+        out = self.succeed('opaque', RENDER | {'end': -1})[1]
+        self.assertEqual({pixel[3] for row in read_png(out / 'frame-000000.png')[5] for pixel in row},
+                         {65535})
+
+    def test_scene_settings_cannot_change_the_output(self):
+        result, out, _ = self.succeed('hostile', RENDER)
+        self.assertEqual(result, {'frames': 3, 'blocked': False})
+        _, plain, _ = self.basic()
+        self.assertEqual(sorted(p.name for p in out.iterdir()), sorted(p.name for p in plain.iterdir()))
+        for index in range(3):
+            name = f'frame-{index:06}.png'
+            self.assertEqual(read_png(out / name)[5], read_png(plain / name)[5], name)
+
+    def test_the_requested_camera_is_used(self):
+        def area(path):
+            return sum(pixel[3] > 32767 for row in read_png(path)[5] for pixel in row)
+
+        still = {'start': 0, 'end': 0}
+        sizes = [area(self.succeed('hostile', RENDER | still | {'camera': name})[1] / 'frame-000000.png')
+                 for name in ('close', 'Wide', 'Close')]
+        self.assertEqual(sizes, sorted(set(sizes)))
+        self.refuse('basic', RENDER | {'camera': 'CLOSE'}, 'camera')
+
+    def test_a_resumed_render_matches_the_whole_one(self):
+        for scene in ('basic', 'physics'):
+            with self.subTest(scene=scene):
+                whole = self.succeed(scene, RENDER | {'end': 6})[1]
+                part = self.succeed(scene, RENDER | {'start': 6, 'end': 6})[1]
+                self.assertEqual(read_png(part / 'frame-000000.png')[5],
+                                 read_png(whole / 'frame-000007.png')[5])
+                self.assertNotEqual(read_png(whole / 'frame-000000.png')[5],
+                                    read_png(whole / 'frame-000007.png')[5])
+
+    def test_unsupported_renders_are_refused(self):
+        self.refuse('basic', RENDER | {'engine': 'cycles_gpu'}, 'GPU')
+        self.refuse('bare', RENDER, 'engine')
+        self.refuse('display', RENDER, 'display')
+
+
+if __name__ == '__main__':
+    build_scenes() if bpy else unittest.main()
