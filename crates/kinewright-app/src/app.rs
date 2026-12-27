@@ -47,6 +47,7 @@ use crate::{
     transcript_ui::TranscriptScope,
 };
 
+pub(crate) mod model_workflow;
 mod motion_dialog;
 mod motion_library;
 mod studio_copy;
@@ -1013,6 +1014,10 @@ impl KinewrightApp {
                 "Wait for the export to finish, or cancel it, before turning on Studio".into();
             return;
         }
+        if !self.focused().document.model_assets.is_empty() {
+            self.status = "Studio does not support 3D models.".into();
+            return;
+        }
         let was_legacy = !self.focused().source_admission.is_studio();
         if was_legacy && self.focused().project_path.is_some() {
             self.begin_studio_copy();
@@ -1484,6 +1489,7 @@ impl KinewrightApp {
     /// bytes — the one the compositor renders goes through here, so there is
     /// one publication rule rather than one per call site.
     pub(crate) fn publish_focused_lut_library(&self) {
+        self.publish_models(self.focused_project);
         self.lut_publisher
             .set_lut_library(&self.focused().lut_library);
     }
@@ -1820,11 +1826,12 @@ impl KinewrightApp {
             }
             Ok(_) => {}
         }
-        let mut report = match kinewright_project::project::write_project_bytes_owned(
+        let mut report = match kinewright_project::project::write_project_bytes_with_history(
             &json,
             to_write,
             &writer,
             previous_store.as_ref(),
+            &self.focused().core,
         ) {
             Ok(report) => report,
             Err(error) => {
@@ -2030,6 +2037,7 @@ impl KinewrightApp {
             session.sidecar.authority.clone(),
         );
         self.lut_publisher.set_lut_library(&library);
+        self.rebind_saved_models();
     }
 
     fn choose_project(&mut self, ctx: &egui::Context) {
@@ -3274,6 +3282,9 @@ impl KinewrightApp {
                     }
                     ClipContent::Shape(shape) => Some(shape.label().to_owned()),
                     ClipContent::Particles(preset) => Some(preset.label().to_owned()),
+                    ClipContent::Model(id) => {
+                        document.model_asset(*id).map(|asset| asset.title.clone())
+                    }
                     ClipContent::Adjustment | ClipContent::Solid(_) => None,
                 }
             }
@@ -4091,6 +4102,10 @@ impl KinewrightApp {
                     } else {
                         live_audio_change(journal_command.as_ref(), &previous_view, &view)
                     };
+                    if previous_document.model_assets != doc.model_assets {
+                        self.projects[project_index].models.refresh();
+                        self.publish_models(project_index);
+                    }
                     if previous_document.lut_assets != doc.lut_assets {
                         // Undo can remove a just-imported look later in this
                         // same event drain. Observe the committed id now.
@@ -4264,6 +4279,7 @@ impl KinewrightApp {
         if self.poll_lut_workers() {
             ctx.request_repaint();
         }
+        self.poll_model_imports(ctx);
         self.forget_dropped_pastes();
 
         if self.projects.iter().any(|project| {
@@ -4810,6 +4826,9 @@ impl eframe::App for KinewrightApp {
             std::process::exit(code);
         }
         self.finish_manual_frame(ui.ctx());
+        if self.projects.iter().any(|p| p.models.is_importing()) {
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        }
         if self.step_wanted() {
             ui.ctx().request_repaint();
         }
@@ -5446,6 +5465,14 @@ pub(crate) fn operation_status(operation: &Operation) -> String {
         ),
         Operation::AddLutAsset { asset } => {
             format!("Registered LUT asset {} ({})", asset.id, asset.title)
+        }
+        Operation::AddModelAsset { asset } => format!("Imported model {}", asset.title),
+        Operation::UpdateModelAsset { asset } => format!("Updated model {}", asset.title),
+        Operation::RemoveModelAsset { model_asset } => format!("Removed model {model_asset}"),
+        Operation::AddModelClip {
+            model_asset, track, ..
+        } => {
+            format!("Added model {model_asset} to track {track}")
         }
         Operation::RemoveLutAsset { lut_asset } => {
             format!("Removed LUT asset {lut_asset}")

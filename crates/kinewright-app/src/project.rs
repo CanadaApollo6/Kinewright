@@ -147,6 +147,7 @@ pub(crate) struct ProjectSession {
     /// and never serialized (CC4 §2.2). `None` for a project that has never
     /// been saved.
     pub(crate) lut_store: Option<LutStore>,
+    pub(crate) models: crate::app::model_workflow::ModelWorkflow,
     /// The typed `lut_store_root_invalid` reason when this project has a path
     /// but its derived store root is unusable (CC4 §2.2). `None` covers both
     /// "never saved" and "the root is fine"; the disabled look controls tell
@@ -497,6 +498,7 @@ impl ProjectSession {
             studio_copy_of: None,
             retired_agent_threads: BTreeSet::new(),
             lut_store,
+            models: crate::app::model_workflow::ModelWorkflow::default(),
             lut_store_error,
             agent_project_path: std::sync::Arc::clone(&agent_project_path),
             sidecar: {
@@ -732,6 +734,23 @@ impl ProjectSession {
         self.lut_store.is_some()
     }
 
+    /// Use the writer's admitted identity even if a displayed alias has moved.
+    pub(crate) fn project_io_path(&self) -> Option<PathBuf> {
+        self.project_path.as_ref().map(|display| {
+            self.ja1
+                .as_ref()
+                .and_then(crate::ja1_attachment::Ja1Attachment::named_io_root)
+                .or_else(|| {
+                    self.sidecar
+                        .authority
+                        .as_ref()
+                        .map(|writer| writer.resolved_identity().to_path_buf())
+                })
+                .or_else(|| self.source_admission.source().map(Path::to_path_buf))
+                .unwrap_or_else(|| display.clone())
+        })
+    }
+
     /// Publish the saved project path to every agent server in this session.
     ///
     /// The servers derive their own store root from the path, so this handle
@@ -744,20 +763,7 @@ impl ProjectSession {
     /// for the branch servers a later thread creates from the same handle.
     pub(crate) fn publish_project_path_to_agents(&self) {
         if let Ok(mut slot) = self.agent_project_path.write() {
-            // Agent asset IO uses the admitted namespace, independently of the UI spelling.
-            *slot = self.project_path.as_ref().map(|display| {
-                self.ja1
-                    .as_ref()
-                    .and_then(crate::ja1_attachment::Ja1Attachment::named_io_root)
-                    .or_else(|| {
-                        self.sidecar
-                            .authority
-                            .as_ref()
-                            .map(|writer| writer.resolved_identity().to_path_buf())
-                    })
-                    .or_else(|| self.source_admission.source().map(Path::to_path_buf))
-                    .unwrap_or_else(|| display.clone())
-            });
+            *slot = self.project_io_path();
         }
     }
 

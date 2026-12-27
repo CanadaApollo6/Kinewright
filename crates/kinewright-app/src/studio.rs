@@ -2480,6 +2480,9 @@ pub(crate) fn clip_label(document: &Document, clip: &kinewright_core::Clip) -> S
             .to_owned(),
         kinewright_core::ClipContent::Shape(shape) => shape.label().to_owned(),
         kinewright_core::ClipContent::Particles(preset) => preset.label().to_owned(),
+        kinewright_core::ClipContent::Model(id) => document
+            .model_asset(*id)
+            .map_or_else(|| "Model".to_owned(), |asset| asset.title.clone()),
         #[allow(unreachable_patterns, reason = "future clip kinds read as plain clips")]
         _ => "Clip".to_owned(),
     }

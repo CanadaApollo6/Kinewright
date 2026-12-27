@@ -144,6 +144,7 @@ fn linked_fixture_like(clip: Clip) -> kinewright_core::Document {
         duration: TimeCode(30),
         color_context: kinewright_core::ColorContext::default(),
         lut_assets: Vec::new(),
+        model_assets: Vec::new(),
     };
     apply_batch(&mut document, &[]).ok();
     document
