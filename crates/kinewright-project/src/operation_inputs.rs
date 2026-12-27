@@ -234,7 +234,16 @@ impl ManualInputs {
                 Operation::AddModelAsset { .. }
                 | Operation::UpdateModelAsset { .. }
                 | Operation::RemoveModelAsset { .. }
-                | Operation::AddModelClip { .. } => return Err(Error::StudioModelsUnsupported),
+                | Operation::AddModelClip { .. }
+                | Operation::SetModelScreen { .. } => return Err(Error::StudioModelsUnsupported),
+                Operation::AddEffect { effect, .. }
+                    if matches!(
+                        effect.name.as_str(),
+                        kinewright_core::MODEL_EFFECT | kinewright_core::MODEL_FLOOR_EFFECT
+                    ) =>
+                {
+                    return Err(Error::StudioModelsUnsupported);
+                }
                 Operation::AddLutAsset { asset } => self
                     .entries(RecordKind::OwnedLut, &asset.sha256, asset.byte_len)
                     .iter()
@@ -242,6 +251,14 @@ impl ManualInputs {
                         crate::bundle_commit::lut_entry_id_matches(&entry.entry_id, asset)
                     }),
                 Operation::AddTitle { .. } => self.font(),
+                Operation::AddTrack { track }
+                    if track
+                        .clips
+                        .iter()
+                        .any(|clip| clip.content.model_asset().is_some()) =>
+                {
+                    return Err(Error::StudioModelsUnsupported);
+                }
                 Operation::AddTrack { track }
                     if track.clips.iter().any(|clip| {
                         crate::operation_history::Resources::clip_content(&clip.content).is_some()

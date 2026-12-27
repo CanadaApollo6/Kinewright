@@ -397,6 +397,7 @@ fn model_hashes_follow_the_baseline_and_reachable_undo_and_redo() {
         triangles: 1,
         animation: None,
         ignored_extensions: vec![],
+        parts: None,
     };
     let mut owner = make(
         document(),
@@ -451,4 +452,186 @@ fn model_hashes_follow_the_baseline_and_reachable_undo_and_redo() {
                 .collect::<Vec<_>>()
         );
     }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn screen_registration_splits_and_large_part_catalog_fold_cleanly() {
+    use kinewright_core::{CompositeId, ModelAsset, ModelAssetId, ModelScreen};
+
+    let parts: Vec<String> = (0..2048).map(|i| format!("{i:031}#{i:032x}")).collect();
+    assert_eq!(serde_json::to_vec(&parts).unwrap().len(), 137_217);
+    let pick = ModelScreen {
+        part: parts[2047].clone(),
+        shot: CompositeId(1),
+    };
+    let legacy = ModelAsset {
+        id: ModelAssetId(1),
+        sha256: format!("{:064x}", 1_u64),
+        title: "Display".into(),
+        byte_len: 120,
+        source_path: "display.glb".into(),
+        triangles: 2,
+        animation: None,
+        ignored_extensions: vec![],
+        parts: None,
+    };
+    let registered = ModelAsset {
+        parts: Some(parts),
+        ..legacy.clone()
+    };
+    let updated = ModelAsset {
+        sha256: format!("{:064x}", 2_u64),
+        ..registered.clone()
+    };
+
+    let mut base = document();
+    let track = base.tracks[0].id;
+    kinewright_core::apply_batch(
+        &mut base,
+        &[
+            Operation::AddModelAsset {
+                asset: legacy.clone(),
+            },
+            Operation::AddComposite {
+                composite: CompositeId(1),
+                name: "Feed".into(),
+            },
+            Operation::AddModelClip {
+                model_asset: legacy.id,
+                track,
+                timeline_start: TimeCode(0),
+                duration: TimeCode(40),
+                effects: vec![],
+            },
+        ],
+    )
+    .unwrap();
+    let clip = base.tracks[0].clips[0].id;
+
+    let mut owner = make(
+        base,
+        RoleBounds {
+            step_cap: 1,
+            ..Role::Ordinary.bounds()
+        },
+    );
+    let hashes = |owner: &OwnerHistory| -> Vec<String> {
+        owner
+            .resources()
+            .values()
+            .map(|resource| match resource {
+                Resource::Model {
+                    sha256,
+                    byte_len: 120,
+                } => sha256.clone(),
+                other => panic!("unexpected resource {other:?}"),
+            })
+            .collect()
+    };
+
+    // 1. Same-byte registration of a 2048-part catalog + SetModelScreen in one batch.
+    owner
+        .execute(
+            Command::DoBatch(vec![
+                Operation::UpdateModelAsset {
+                    asset: registered.clone(),
+                },
+                Operation::SetModelScreen {
+                    clip,
+                    screen: Some(pick.clone()),
+                },
+            ]),
+            origin(2),
+            vec![],
+            None,
+        )
+        .unwrap();
+    check(&owner);
+    assert_eq!(hashes(&owner), vec![legacy.sha256.clone()]);
+
+    // Portable transport round-trip with the full 2048-part catalog in history.
+    let transport = owner.capture().unwrap().into_transport().unwrap();
+    let wire = serde_json::to_vec(&transport).unwrap();
+    let received: SnapshotTransport = serde_json::from_slice(&wire).unwrap();
+    let reopened = received
+        .validate(&super::tests::story_pool(), Role::Ordinary)
+        .unwrap()
+        .open()
+        .unwrap();
+    assert_eq!(reopened.identity().unwrap(), owner.identity().unwrap());
+    drop(reopened);
+
+    // 2. Splitting the screened model folds the registration step and records split ancestry.
+    owner
+        .execute(
+            Command::Do(Operation::SplitClip {
+                clip,
+                at: TimeCode(20),
+            }),
+            origin(3),
+            vec![],
+            None,
+        )
+        .unwrap();
+    check(&owner);
+    assert_eq!(hashes(&owner), vec![legacy.sha256.clone()]);
+    assert_eq!(
+        owner.history().baseline().model_assets[0]
+            .parts
+            .as_ref()
+            .map(Vec::len),
+        Some(2048)
+    );
+
+    // 3. Updating to a new hash folds the split into baseline seeds and retains both hashes.
+    owner
+        .execute(
+            Command::Do(Operation::UpdateModelAsset {
+                asset: updated.clone(),
+            }),
+            origin(4),
+            vec![],
+            None,
+        )
+        .unwrap();
+    check(&owner);
+    assert_eq!(owner.seeds.split_ancestry.len(), 2);
+    assert!(
+        owner
+            .seeds
+            .split_ancestry
+            .iter()
+            .all(|(_, _, half)| half.content.model_screen() == Some(&pick))
+    );
+    assert_eq!(hashes(&owner), vec![legacy.sha256, updated.sha256.clone()]);
+
+    // 4. Clearing screens, deleting halves and removing the asset releases the model on fold.
+    let halves: Vec<_> = owner.history().document().tracks[0]
+        .clips
+        .iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(halves.len(), 2);
+    let mut teardown = Vec::new();
+    for half in &halves {
+        teardown.push(Operation::SetModelScreen {
+            clip: *half,
+            screen: None,
+        });
+        teardown.push(Operation::DeleteClip { clip: *half });
+    }
+    teardown.push(Operation::RemoveModelAsset {
+        model_asset: ModelAssetId(1),
+    });
+    owner
+        .execute(Command::DoBatch(teardown), origin(5), vec![], None)
+        .unwrap();
+    check(&owner);
+    assert_eq!(hashes(&owner), vec![updated.sha256]);
+
+    owner.execute(marker(1), origin(6), vec![], None).unwrap();
+    check(&owner);
+    assert!(hashes(&owner).is_empty());
+    assert!(owner.seeds.split_ancestry.is_empty());
 }

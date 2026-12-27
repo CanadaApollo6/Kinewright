@@ -6,7 +6,11 @@ pub(crate) const STUDIO_MODELS_UNSUPPORTED: &str =
     "Studio does not support 3D models. Keep this project local.";
 
 pub(crate) fn require_studio_document(document: &Document) -> Result<(), BundleError> {
-    if !document.model_assets.is_empty() {
+    if !document.model_assets.is_empty()
+        || document
+            .every_clip()
+            .any(|clip| clip.content.model_asset().is_some())
+    {
         return Err(BundleError::Unsupported(STUDIO_MODELS_UNSUPPORTED.into()));
     }
     Ok(())
@@ -475,9 +479,12 @@ impl BundleWriteAdmission {
         }
         let document: Option<Document> = serde_json::from_value(raw).ok();
         if studio_key
-            && document
-                .as_ref()
-                .is_some_and(|doc| !doc.model_assets.is_empty())
+            && document.as_ref().is_some_and(|doc| {
+                !doc.model_assets.is_empty()
+                    || doc
+                        .every_clip()
+                        .any(|clip| clip.content.model_asset().is_some())
+            })
         {
             refusal.get_or_insert(STUDIO_MODELS_UNSUPPORTED.into());
         }

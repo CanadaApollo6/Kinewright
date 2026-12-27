@@ -6742,4 +6742,319 @@ fn effect_alias_is_an_unknown_effect_and_does_not_edit_the_document() {
     assert_eq!(document, original);
 }
 
+#[test]
+#[allow(clippy::too_many_lines)]
+fn model_screen_and_floor_contracts_match_schema_descriptors_and_actor() {
+    use kinewright_core::{
+        CompositeId, IncidentFamily, IncidentSubject, MODEL_FLOOR_EFFECT, ModelAsset, ModelAssetId,
+        ModelClip, ModelFloorLook, ModelScreen, SolidColor, TimelineRevision, is_audio_effect,
+    };
+
+    let schema = serde_json::to_value(schema_for!(Operation)).unwrap();
+    let variants = schema["oneOf"].as_array().expect("a oneOf of variants");
+    assert_eq!(variants.len(), 95, "Operation schema publishes 95 variants");
+    let set_screen = variants
+        .iter()
+        .find(|variant| variant["properties"].get("SetModelScreen").is_some())
+        .expect("SetModelScreen is a variant")["properties"]["SetModelScreen"]
+        .clone();
+    let required = set_screen["required"]
+        .as_array()
+        .expect("SetModelScreen publishes required fields");
+    assert!(required.iter().any(|field| field == "clip"));
+    assert!(required.iter().any(|field| field == "screen"));
+    assert!(
+        set_screen["properties"]["screen"]
+            .to_string()
+            .contains("null"),
+        "SetModelScreen.screen keeps its explicit null branch"
+    );
+
+    assert_eq!(EFFECT_DESCRIPTORS.len(), 34);
+    assert!(!is_audio_effect(MODEL_FLOOR_EFFECT));
+    let floor_descriptor =
+        effect_descriptor(MODEL_FLOOR_EFFECT).expect("model_floor must be registered");
+    let expected_rows = [
+        ("height_basis_points", -30_000, 30_000, 0),
+        ("tilt_tenths", -800, 800, 0),
+        ("opacity_basis_points", 0, 10_000, 4_500),
+        ("softness_basis_points", 0, 5_000, 600),
+    ];
+    assert_eq!(floor_descriptor.parameters.len(), expected_rows.len());
+    for (row, (name, min, max, neutral)) in floor_descriptor.parameters.iter().zip(expected_rows) {
+        assert_eq!(row.name, name);
+        assert_eq!(row.min, min);
+        assert_eq!(row.max, max);
+        assert_eq!(row.neutral, neutral);
+        assert_eq!(row.uniform, EffectUniform::Model);
+    }
+    let defaults = ModelFloorLook::default().parameters();
+    assert_eq!(defaults.len(), expected_rows.len());
+    for (name, _, _, neutral) in expected_rows {
+        assert_eq!(defaults.get(name), Some(&ParamValue::Integer(neutral)));
+    }
+
+    let part = "Display#abcdabcdabcdabcdabcdabcdabcdabcd";
+    let screen = ModelScreen {
+        part: part.to_owned(),
+        shot: CompositeId(1),
+    };
+    assert_eq!(
+        OpError::ModelPartMissing {
+            clip: ClipId(1),
+            part: part.to_owned(),
+        }
+        .incident_family(),
+        IncidentFamily::Missing
+    );
+    for candidate in [Some(screen.clone()), None] {
+        assert_eq!(
+            Operation::SetModelScreen {
+                clip: ClipId(1),
+                screen: candidate,
+            }
+            .incident_subject(),
+            IncidentSubject::Clip(ClipId(1))
+        );
+    }
+
+    let asset = ModelAsset {
+        id: ModelAssetId(1),
+        sha256: "a".repeat(64),
+        title: "Phone".to_owned(),
+        byte_len: 144,
+        source_path: "phone.glb".to_owned(),
+        triangles: 2,
+        animation: None,
+        ignored_extensions: Vec::new(),
+        parts: Some(vec![part.to_owned()]),
+    };
+    let core = super::spawn_actor(empty_timeline(Rational::new(30, 1).unwrap())).unwrap();
+    let Event::DocumentChanged { doc, revision, .. } = core
+        .request(Command::DoBatch(vec![
+            Operation::AddModelAsset { asset },
+            Operation::AddComposite {
+                composite: CompositeId(1),
+                name: "Screen".to_owned(),
+            },
+            Operation::AddComposite {
+                composite: CompositeId(2),
+                name: "Outer".to_owned(),
+            },
+            Operation::AddTrack {
+                track: Track {
+                    id: TrackId(2),
+                    kind: TrackKind::Video,
+                    name: None,
+                    sync_lock: true,
+                    clips: Vec::new(),
+                },
+            }
+            .inside(CompositeId(2)),
+            Operation::AddModelClip {
+                model_asset: ModelAssetId(1),
+                track: TrackId(1),
+                timeline_start: TimeCode(0),
+                duration: TimeCode(40),
+                effects: Vec::new(),
+            },
+            Operation::AddModelClip {
+                model_asset: ModelAssetId(1),
+                track: TrackId(2),
+                timeline_start: TimeCode(0),
+                duration: TimeCode(40),
+                effects: Vec::new(),
+            }
+            .inside(CompositeId(2)),
+            Operation::AddSolidClip {
+                track: TrackId(1),
+                timeline_start: TimeCode(50),
+                duration: TimeCode(20),
+                color: SolidColor { r: 8, g: 16, b: 24 },
+            },
+        ]))
+        .unwrap()
+    else {
+        panic!("setup batch must succeed");
+    };
+    let main_model = doc.tracks[0].clips[0].id;
+    let solid_clip = doc.tracks[0].clips[1].id;
+    let nested_model = doc.composite(CompositeId(2)).unwrap().tracks[0].clips[0].id;
+
+    let set_main = Operation::SetModelScreen {
+        clip: main_model,
+        screen: Some(screen.clone()),
+    };
+    assert!(matches!(
+        core.request(Command::DoIfRevision {
+            expected: TimelineRevision(revision.0 + 1),
+            operation: set_main.clone(),
+            token: None,
+        })
+        .unwrap(),
+        Event::RevisionConflict { .. }
+    ));
+    let Event::DocumentChanged { doc, revision, .. } = core
+        .request(Command::DoIfRevision {
+            expected: revision,
+            operation: set_main.clone(),
+            token: None,
+        })
+        .unwrap()
+    else {
+        panic!("current revision SetModelScreen must succeed");
+    };
+    assert_eq!(
+        doc.clip(main_model).unwrap().content,
+        ClipContent::Model(ModelClip::Screen {
+            asset: ModelAssetId(1),
+            screen: Box::new(screen.clone()),
+        })
+    );
+
+    let scoped_set = Operation::SetModelScreen {
+        clip: nested_model,
+        screen: Some(screen.clone()),
+    }
+    .inside(CompositeId(2));
+    let Event::DocumentChanged { doc, revision, .. } = core
+        .request(Command::DoIfRevision {
+            expected: revision,
+            operation: scoped_set.clone(),
+            token: None,
+        })
+        .unwrap()
+    else {
+        panic!("scoped SetModelScreen inside composite must succeed");
+    };
+    assert_eq!(
+        doc.composite(CompositeId(2)).unwrap().tracks[0].clips[0]
+            .content
+            .model_screen(),
+        Some(&screen)
+    );
+
+    // Self-cycle and wrong part both refuse without changing revision or document.
+    let before = doc;
+    let cycle = Operation::SetModelScreen {
+        clip: nested_model,
+        screen: Some(ModelScreen {
+            part: part.to_owned(),
+            shot: CompositeId(2),
+        }),
+    }
+    .inside(CompositeId(2));
+    assert!(matches!(
+        core.request(Command::Do(cycle)).unwrap(),
+        Event::OpRejected {
+            error: OpError::CompositeContainsItself(CompositeId(2)),
+            ..
+        }
+    ));
+    let missing = Operation::SetModelScreen {
+        clip: main_model,
+        screen: Some(ModelScreen {
+            part: "Other#abcdabcdabcdabcdabcdabcdabcdabcd".to_owned(),
+            shot: CompositeId(1),
+        }),
+    };
+    assert!(matches!(
+        core.request(Command::Do(missing)).unwrap(),
+        Event::OpRejected {
+            error: OpError::ModelPartMissing { clip, .. },
+            ..
+        } if clip == main_model
+    ));
+    let Event::QueryResult(QueryResult::Snapshot {
+        revision: unchanged_rev,
+        document: unchanged_doc,
+    }) = core.request(Command::Query(Query::Snapshot)).unwrap()
+    else {
+        panic!("snapshot query");
+    };
+    assert_eq!(unchanged_rev, revision);
+    assert_eq!(unchanged_doc, before);
+
+    // Floor effect: add, animate, inspect, refuse copy to non-model clip.
+    let floor_batch = vec![
+        Operation::AddEffect {
+            clip: main_model,
+            effect: Effect {
+                id: EffectId(2),
+                name: MODEL_FLOOR_EFFECT.to_owned(),
+                parameters: ModelFloorLook {
+                    height_basis_points: -250,
+                    tilt_tenths: 120,
+                    opacity_basis_points: 6_000,
+                    softness_basis_points: 900,
+                }
+                .parameters(),
+                keyframes: BTreeMap::new(),
+                enabled: true,
+                enabled_curve: None,
+            },
+        },
+        Operation::UpsertEffectKeyframe {
+            clip: main_model,
+            effect: EffectId(2),
+            name: "opacity_basis_points".to_owned(),
+            key: Keyframe {
+                at: TimeCode(15),
+                value: 2_500,
+                interpolation: KeyframeInterpolation::Linear,
+                tangent_in: 0,
+                tangent_out: 0,
+            },
+        },
+    ];
+    let Event::DocumentChanged { doc, .. } =
+        core.request(Command::DoBatch(floor_batch.clone())).unwrap()
+    else {
+        panic!("floor effect batch must succeed");
+    };
+    assert_eq!(
+        ModelFloorLook::of(&doc.clip(main_model).unwrap().effects),
+        Some(ModelFloorLook {
+            height_basis_points: -250,
+            tilt_tenths: 120,
+            opacity_basis_points: 6_000,
+            softness_basis_points: 900,
+        })
+    );
+    assert!(matches!(
+        core.request(Command::Do(Operation::CopyClipAttributes {
+            from_clip: main_model,
+            to_clip: solid_clip,
+            names: Some(vec![MODEL_FLOOR_EFFECT.to_owned()]),
+            include_keyframes: true,
+        }))
+        .unwrap(),
+        Event::OpRejected {
+            error: OpError::InvalidModel { .. },
+            ..
+        }
+    ));
+
+    let Event::DocumentChanged { replayed, .. } = core.request(Command::Undo).unwrap() else {
+        panic!("undo floor batch");
+    };
+    assert_eq!(replayed.as_deref(), Some(floor_batch.as_slice()));
+    let Event::DocumentChanged { replayed, .. } = core.request(Command::Undo).unwrap() else {
+        panic!("undo scoped screen");
+    };
+    assert_eq!(replayed.as_deref(), Some(std::slice::from_ref(&scoped_set)));
+    let Event::DocumentChanged { replayed, .. } = core.request(Command::Redo).unwrap() else {
+        panic!("redo scoped screen");
+    };
+    assert_eq!(replayed.as_deref(), Some(std::slice::from_ref(&scoped_set)));
+    let Event::DocumentChanged { replayed, .. } = core.request(Command::Redo).unwrap() else {
+        panic!("redo floor batch");
+    };
+    assert_eq!(replayed.as_deref(), Some(floor_batch.as_slice()));
+    assert_eq!(
+        set_main.incident_subject(),
+        IncidentSubject::Clip(main_model)
+    );
+}
+
 use kinewright_project::operation_actor::Core;
