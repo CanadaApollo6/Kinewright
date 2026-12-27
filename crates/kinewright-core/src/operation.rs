@@ -5394,7 +5394,7 @@ fn copy_clip_attributes(
         None => match effect_name {
             crate::SHAPE_EFFECT => matches!(destination, ClipContent::Shape(_)),
             crate::PARTICLE_EFFECT => matches!(destination, ClipContent::Particles(_)),
-            crate::MODEL_EFFECT | crate::MODEL_FLOOR_EFFECT => {
+            crate::MODEL_EFFECT | crate::MODEL_FLOOR_EFFECT | crate::MODEL_SHUTTER_EFFECT => {
                 matches!(destination, ClipContent::Model(_))
             }
             _ => true,
