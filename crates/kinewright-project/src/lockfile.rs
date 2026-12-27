@@ -328,10 +328,15 @@ impl LockfileHandle {
 
     /// Retire this writer after a failed save or a completed handoff.
     /// A caller or journal that still holds the writer keeps its discovery.
-    pub fn release_if_last(self) {
-        if Arc::strong_count(&self.file) == 1
-            && let Err(error) = self.release()
-        {
+    /// Consume the reference atomically so two retiring owners cannot both defer cleanup.
+    pub fn release_if_last(mut self) {
+        let Some(file) = Arc::into_inner(self.file) else {
+            #[cfg(test)]
+            crate::test_hook("retire_shared_claim");
+            return;
+        };
+        self.file = Arc::new(file);
+        if let Err(error) = self.release() {
             eprintln!("Could not release the project claim. {error}");
         }
     }
@@ -1104,6 +1109,30 @@ mod tests {
         let recovery = dir.path("recovery");
         fs::create_dir(&recovery).expect("the recovery dir creates");
         recovery
+    }
+
+    #[test]
+    fn overlapping_retirements_cannot_both_leave_cleanup_to_the_other_owner() {
+        let dir = TempDirectory::new("overlapping-retirements");
+        let project = dir.path("edit.kinewright");
+        let owner = acquire_project_lock(&project, LockMode::Headless, "", &recovery_dir(&dir))
+            .unwrap()
+            .handle;
+        let discovery = owner.discovery.clone();
+        owner.clone().release_if_last();
+        assert!(discovery.is_file());
+        let mut worker = Some(owner.clone());
+        crate::io_observer::at_barrier(
+            "retire_shared_claim",
+            move || {
+                let other = worker.take().unwrap();
+                std::thread::spawn(move || other.release_if_last())
+                    .join()
+                    .unwrap();
+            },
+            || owner.release_if_last(),
+        );
+        assert!(!discovery.exists(), "both owners left the discovery behind");
     }
 
     /// R40: the lock carries pid + hostname and no secret — the file holds
