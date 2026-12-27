@@ -326,37 +326,46 @@ fn resample(sources: &Sources, encoded: &Encoded) -> Encoded {
 #[test]
 fn resampled_review_uses_the_exact_trim_to_decide_if_a_repair_is_audible() {
     let sources = recording("0");
-    let (base, mut expected) = sample_cut(&sources, &standard_cut(), &[ClipId(1)]);
+    let (base, expected) = sample_cut(&sources, &standard_cut(), &[ClipId(1), ClipId(2)]);
     let instant = |frame: u64| {
         kinewright_core::ExactMicros::new(u128::from(frame) * 1_000_000, 48_000).unwrap()
     };
-    let at = instant(48_001);
-    let segment = &mut expected.segments[0];
-    segment.source.start = at;
-    segment.output.start = at;
-    segment.project.start = TimeCode(30);
-    for (stop, overlap) in [(48_001, false), (48_002, true)] {
+    // At 44.1 kHz, the start and end each share a rounded position
+    // with a distinct 48 kHz sample. Only the overlapping part needs DSP.
+    for (stop, start, overlapping) in [(48_001, 192_012, 1), (48_002, 192_013, 0)] {
         let mut doc = base.clone();
-        for edit in [
-            AudioEdit::SpectralRepair {
-                repair: Some(kinewright_core::SpectralCorrection {
-                    frames: 0..stop,
-                    band_hz: 0..24_000,
-                    attenuation_tenth_db: 300,
-                    enabled: true,
-                }),
-            },
-            AudioEdit::Trim {
-                source: 48_001..96_000,
-            },
+        let mut expected = expected.clone();
+        let first = &mut expected.segments[0];
+        first.source.start = instant(48_001);
+        first.output.start = instant(48_001);
+        first.project.start = TimeCode(30);
+        let second = &mut expected.segments[1];
+        second.source.end = instant(192_013);
+        second.output.end = instant(144_013);
+        second.project.end = TimeCode(91);
+        for (clip, frames, source) in [
+            (ClipId(1), 0..stop, 48_001..96_000),
+            (ClipId(2), start..240_000, 144_000..192_013),
         ] {
-            Operation::EditSampleAudio {
-                clip: ClipId(1),
-                edit,
+            let repair = kinewright_core::SpectralCorrection {
+                frames,
+                band_hz: 0..24_000,
+                attenuation_tenth_db: 300,
+                enabled: true,
+            };
+            for edit in [
+                AudioEdit::SpectralRepair {
+                    repair: Some(repair),
+                },
+                AudioEdit::Trim { source },
+            ] {
+                Operation::EditSampleAudio { clip, edit }
+                    .apply(&mut doc)
+                    .unwrap();
             }
-            .apply(&mut doc)
-            .unwrap();
         }
+        into_shot(&mut doc, &mut expected, |_| {});
+        expected.output_frames = doc.duration;
         let encoded = encode_mix(&sources, &doc, &mix_cut(&sources, &doc));
         let file = resample(&sources, &encoded);
         let inputs = ReviewScanInputs {
@@ -377,19 +386,12 @@ fn resampled_review_uses_the_exact_trim_to_decide_if_a_repair_is_audible() {
         .unwrap();
         assert_eq!(scan.output.unwrap().rate, 44_100);
         let measured = &scan.sources;
-        assert_eq!(
-            measured.failed.len(),
-            usize::from(overlap),
-            "{:?}",
-            measured.failed
-        );
-        assert_eq!(measured.hops.iter().any(|hop| hop.part == 0), !overlap);
-        if overlap {
-            assert!(
-                measured.failed[0].1.contains("spectral comparison"),
-                "{:?}",
-                measured.failed
-            );
-        }
+        assert_eq!(measured.failed.len(), 1, "{:?}", measured.failed);
+        let (part, reason) = &measured.failed[0];
+        assert_eq!(*part, overlapping, "{:?}", measured.failed);
+        assert!(reason.contains("spectral comparison"), "{reason}");
+        let overlapping = u32::try_from(overlapping).unwrap();
+        assert!(measured.hops.iter().any(|hop| hop.part == 1 - overlapping));
+        assert!(!measured.hops.iter().any(|hop| hop.part == overlapping));
     }
 }
