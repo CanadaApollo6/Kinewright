@@ -7373,6 +7373,7 @@ mod tests {
             color_context: kinewright_core::ColorContext::default(),
             lut_assets: Vec::new(),
             model_assets: Vec::new(),
+            blender_scenes: Vec::new(),
             tracks: vec![Track {
                 id: TrackId(1),
                 kind: TrackKind::Video,
@@ -8081,6 +8082,7 @@ mod tests {
             color_context: kinewright_core::ColorContext::default(),
             lut_assets: Vec::new(),
             model_assets: Vec::new(),
+            blender_scenes: Vec::new(),
             tracks: vec![track(1), track(2)],
             media_pool: vec![asset(1), asset(2)],
             markers: Vec::new(),
@@ -8138,6 +8140,7 @@ mod tests {
             color_context: kinewright_core::ColorContext::default(),
             lut_assets: Vec::new(),
             model_assets: Vec::new(),
+            blender_scenes: Vec::new(),
             tracks: vec![
                 Track {
                     id: TrackId(1),
@@ -8318,6 +8321,7 @@ mod tests {
             color_context: kinewright_core::ColorContext::default(),
             lut_assets: Vec::new(),
             model_assets: Vec::new(),
+            blender_scenes: Vec::new(),
             tracks: vec![
                 Track {
                     id: TrackId(1),
@@ -9845,6 +9849,7 @@ mod tests {
             color_context: kinewright_core::ColorContext::default(),
             lut_assets: Vec::new(),
             model_assets: Vec::new(),
+            blender_scenes: Vec::new(),
             tracks: vec![Track {
                 id: TrackId(1),
                 kind: TrackKind::Audio,
@@ -11104,6 +11109,7 @@ mod tests {
             color_context: kinewright_core::ColorContext::default(),
             lut_assets: Vec::new(),
             model_assets: Vec::new(),
+            blender_scenes: Vec::new(),
             tracks: vec![Track {
                 id: TrackId(1),
                 kind: TrackKind::Audio,

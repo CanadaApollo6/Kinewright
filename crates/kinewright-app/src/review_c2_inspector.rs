@@ -95,6 +95,7 @@ fn document(clips: Vec<Clip>) -> Document {
         color_context: kinewright_core::ColorContext::default(),
         lut_assets: Vec::new(),
         model_assets: Vec::new(),
+        blender_scenes: Vec::new(),
     };
     // Settle any derived fields through one no-op batch.
     apply_batch(&mut document, &[]).ok();

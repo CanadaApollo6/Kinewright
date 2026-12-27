@@ -1120,7 +1120,7 @@ impl KinewrightApp {
         let project_path = Arc::clone(&self.projects[project_index].agent_project_path);
         let incidents = Arc::clone(&self.projects[project_index].incidents);
         let local_execution = !self.projects[project_index].studio_host_managed();
-        let ports = self.projects[project_index].media();
+        let ports = self.projects[project_index].branch_media();
         let exports = self.projects[project_index].exports.clone();
         let live = self.projects[project_index].core.clone();
         let result = self.projects[project_index].threads[thread_index].replace_branch(
@@ -1733,7 +1733,7 @@ impl KinewrightApp {
         let project_path = Arc::clone(&self.projects[project_index].agent_project_path);
         let incidents = Arc::clone(&self.projects[project_index].incidents);
         let local_execution = !self.projects[project_index].studio_host_managed();
-        let ports = self.projects[project_index].media();
+        let ports = self.projects[project_index].branch_media();
         let thread = AgentThread::new_with_execution(
             &self.projects[project_index].core,
             format!("Thread {next_number}"),

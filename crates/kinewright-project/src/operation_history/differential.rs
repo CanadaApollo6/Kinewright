@@ -1011,6 +1011,15 @@ fn reached(
                 "ALL_REPLAYED_MODEL_HASHES_RETAINED"
             );
         }
+        for scene in &document.blender_scenes {
+            assert!(
+                history.resources().contains(&Resource::BlenderScene {
+                    sha256: scene.sha256.clone(),
+                    byte_len: scene.byte_len,
+                }),
+                "ALL_REPLAYED_BLENDER_SCENE_HASHES_RETAINED"
+            );
+        }
         for asset in &document.lut_assets {
             assert!(
                 history.resources().contains(&Resource::Lut {

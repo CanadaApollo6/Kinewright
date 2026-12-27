@@ -456,6 +456,88 @@ fn model_hashes_follow_the_baseline_and_reachable_undo_and_redo() {
 }
 
 #[test]
+fn blender_scene_hashes_follow_baseline_shared_ids_undo_redo_and_fold() {
+    use kinewright_core::{BlenderScene, BlenderSceneId};
+
+    let scene = |id: u64, version: u64| BlenderScene {
+        id: BlenderSceneId(id),
+        sha256: format!("{version:064x}"),
+        byte_len: 128,
+        title: format!("Scene {id}"),
+        source_path: format!("/offline/scene-{id}.blend"),
+    };
+    let mut owner = make(
+        document(),
+        RoleBounds {
+            step_cap: 1,
+            ..Role::Ordinary.bounds()
+        },
+    );
+    let commands = [
+        (
+            Command::Do(Operation::SetBlenderScene {
+                scene: scene(1, 1),
+                previous_sha256: None,
+            }),
+            vec![1],
+        ),
+        // Second id shares hash 1 with id 1; step 1 folds into baseline.
+        (
+            Command::Do(Operation::SetBlenderScene {
+                scene: scene(2, 1),
+                previous_sha256: None,
+            }),
+            vec![1],
+        ),
+        // Update id 1 to hash 2; hash 1 stays needed by baseline and id 2.
+        (
+            Command::Do(Operation::SetBlenderScene {
+                scene: scene(1, 2),
+                previous_sha256: Some(scene(1, 1).sha256),
+            }),
+            vec![1, 2],
+        ),
+        // Fold id 1 -> hash 2 into baseline; id 2 still retains hash 1.
+        (marker(1), vec![1, 2]),
+        // Update id 2 from hash 1 to hash 3, then Undo (Redo retains hash 3).
+        (
+            Command::Do(Operation::SetBlenderScene {
+                scene: scene(2, 3),
+                previous_sha256: Some(scene(2, 1).sha256),
+            }),
+            vec![1, 2, 3],
+        ),
+        (Command::Undo, vec![1, 2, 3]),
+        (Command::Redo, vec![1, 2, 3]),
+        // Folding id 2 -> hash 3 drops hash 1 once neither id nor Undo/Redo uses it.
+        (marker(2), vec![2, 3]),
+    ];
+    for (i, (command, versions)) in commands.into_iter().enumerate() {
+        owner
+            .execute(command, origin(i as u64 + 2), vec![], None)
+            .unwrap();
+        check(&owner);
+        let actual: Vec<_> = owner
+            .resources()
+            .values()
+            .map(|resource| match resource {
+                Resource::BlenderScene {
+                    sha256,
+                    byte_len: 128,
+                } => sha256.clone(),
+                other => panic!("unexpected resource {other:?}"),
+            })
+            .collect();
+        let expected: Vec<_> = versions.into_iter().map(|v| scene(1, v).sha256).collect();
+        assert_eq!(actual, expected);
+        assert_eq!(
+            owner.resources().blender_scene_files(),
+            expected.into_iter().map(|sha| (sha, 128)).collect()
+        );
+    }
+}
+
+#[test]
 #[allow(clippy::too_many_lines)]
 fn screen_registration_splits_and_large_part_catalog_fold_cleanly() {
     use kinewright_core::{CompositeId, ModelAsset, ModelAssetId, ModelScreen};

@@ -75,7 +75,8 @@ enum Source<'a> {
 }
 
 impl KinewrightMcp {
-    fn model_authority(&self) -> Option<LegacyMediaIdentity> {
+    /// Local sessions only, chat branches included.
+    pub(super) fn model_authority(&self) -> Option<LegacyMediaIdentity> {
         if self.host_scoped || self.task_endpoint.is_some() || self.investigator.is_some() {
             return None;
         }

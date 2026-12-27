@@ -47,6 +47,7 @@ use crate::{
     transcript_ui::TranscriptScope,
 };
 
+pub(crate) mod blender;
 pub(crate) mod model_workflow;
 mod motion_dialog;
 mod motion_library;
@@ -1028,6 +1029,14 @@ impl KinewrightApp {
                 "Wait for the export to finish, or cancel it, before turning on Studio".into();
             return;
         }
+        if self.focused().blender_busy() {
+            self.status = "Finish or cancel the Blender job before turning on Studio.".into();
+            return;
+        }
+        if !self.focused().document.blender_scenes.is_empty() {
+            self.status = "Studio does not support Blender scenes.".into();
+            return;
+        }
         if !self.focused().document.model_assets.is_empty() {
             self.status = "Studio does not support 3D models.".into();
             return;
@@ -1888,6 +1897,9 @@ impl KinewrightApp {
         );
         if !save_as && let Some(previous) = previous_grant {
             self.focused_mut().renew_model_imports(&previous);
+            self.focused_mut().renew_blender(&previous);
+        } else {
+            self.focused_mut().blender.leave_project();
         }
         report.path = path.to_path_buf();
         self.adopt_saved_path(path, &new_digest, document);
@@ -4053,6 +4065,9 @@ impl KinewrightApp {
                     continue;
                 }
             };
+            if self.projects[project_index].blender.retry_conflict(&event) {
+                continue;
+            }
             // Review-final B1: every router decision this event carries is
             // made in exactly one place, which both this drain and the test
             // mirror call. The arms below do the rest.
@@ -4319,6 +4334,7 @@ impl KinewrightApp {
             ctx.request_repaint();
         }
         self.poll_model_imports(ctx);
+        self.poll_blender(ctx);
         self.poll_model_pick(ctx);
         self.poll_model_cameras(ctx);
         self.forget_dropped_pastes();
@@ -4803,6 +4819,7 @@ impl eframe::App for KinewrightApp {
         }
         self.poll_background(ui.ctx());
         if self.show_comparison(ui) {
+            self.show_blender(ui.ctx());
             return;
         }
         self.take_timeline_step(ui.ctx());
@@ -4838,6 +4855,7 @@ impl eframe::App for KinewrightApp {
         self.show_record_dialog(ui.ctx());
         self.show_settings_dialog(ui.ctx());
         self.show_media_cache_dialog(ui.ctx());
+        self.show_blender(ui.ctx());
         self.show_color_qc_window(ui.ctx());
         self.look_browser(ui.ctx(), crate::media_workflow::choose_lut_file);
         self.show_lut_import_choice(ui.ctx());
@@ -5507,6 +5525,17 @@ pub(crate) fn operation_status(operation: &Operation) -> String {
         ),
         Operation::AddLutAsset { asset } => {
             format!("Registered LUT asset {} ({})", asset.id, asset.title)
+        }
+        Operation::SetBlenderScene {
+            scene,
+            previous_sha256,
+        } => {
+            let action = if previous_sha256.is_some() {
+                "Updated"
+            } else {
+                "Imported"
+            };
+            format!("{action} Blender scene {}", scene.title)
         }
         Operation::AddModelAsset { asset } => format!("Imported model {}", asset.title),
         Operation::UpdateModelAsset { asset } => format!("Updated model {}", asset.title),

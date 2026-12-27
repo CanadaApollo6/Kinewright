@@ -13,8 +13,8 @@ use crate::{
     TimeRemapFractions, Title, Track, TrackId, TrackKind, TrackMix, Transition,
 };
 use crate::{
-    AudioEdit, ModelCamera, ModelClip, ModelScreen, MotionTiming, SampleAudio, SampleEnvelope,
-    SourceAudioSettings,
+    AudioEdit, BlenderScene, ModelCamera, ModelClip, ModelScreen, MotionTiming, SampleAudio,
+    SampleEnvelope, SourceAudioSettings,
 };
 use std::{collections::BTreeMap, mem::size_of, path::PathBuf};
 /// Source capacity and canonical wire replay capacity are both admitted.
@@ -92,6 +92,7 @@ inline!(
     AudioBusId,
     LutAssetId,
     ModelAssetId,
+    crate::BlenderSceneId,
     crate::MatchedCamera,
     LinkId,
     CompositeId,
@@ -456,6 +457,13 @@ fields!(LutAsset {
     authored_space,
     source
 });
+fields!(BlenderScene {
+    id,
+    sha256,
+    byte_len,
+    title,
+    source_path
+});
 fields!(ModelAsset {
     id,
     sha256,
@@ -535,6 +543,7 @@ fields!(Document {
     color_context,
     lut_assets,
     model_assets,
+    blender_scenes,
     investigator,
     imported_from,
     composites,
@@ -1232,6 +1241,10 @@ impl Heap for Operation {
                 shape.measured(layout),
                 effects.measured(layout),
             ]),
+            Self::SetBlenderScene {
+                scene,
+                previous_sha256,
+            } => sum([scene.measured(layout), previous_sha256.measured(layout)]),
             Self::AddModelAsset { asset } | Self::UpdateModelAsset { asset } => {
                 asset.measured(layout)
             }

@@ -252,6 +252,10 @@ pub(super) fn reservation(
     let copied_encoded = copied_encoded.saturating_add(fan_encoded);
     let growth = match operation {
         O::SetMotionTrack { .. }
+        | O::SetBlenderScene {
+            previous_sha256: Some(_),
+            ..
+        }
         | O::UpdateModelAsset { .. }
         | O::SetModelScreen { .. }
         | O::SetModelCamera { .. }
@@ -274,6 +278,10 @@ pub(super) fn reservation(
             live: payload.saturating_mul(4).saturating_add(4096),
         },
         O::AddAsset { .. }
+        | O::SetBlenderScene {
+            previous_sha256: None,
+            ..
+        }
         | O::AddModelAsset { .. }
         | O::AddLutAsset { .. }
         | O::AddMarker { .. }
@@ -286,6 +294,7 @@ pub(super) fn reservation(
         | O::SetTrackAutomation { .. } => {
             let arrays = match operation {
                 O::AddAsset { .. } => array_growth(&document.media_pool),
+                O::SetBlenderScene { .. } => array_growth(&document.blender_scenes),
                 O::AddModelAsset { .. } => array_growth(&document.model_assets),
                 O::AddLutAsset { .. } => array_growth(&document.lut_assets),
                 O::AddMarker { .. } => array_growth(markers),

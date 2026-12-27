@@ -102,7 +102,8 @@ fn history_bytes_unusable(error: &crate::operation_history::Error) -> bool {
         | H::NoTargetStep
         | H::StaleTransition
         | H::InputRequired
-        | H::StudioModelsUnsupported => false,
+        | H::StudioModelsUnsupported
+        | H::StudioBlenderScenesUnsupported => false,
     }
 }
 

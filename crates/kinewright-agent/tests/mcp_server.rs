@@ -2562,6 +2562,7 @@ fn edit_plan_document() -> Document {
         color_context: kinewright_core::ColorContext::default(),
         lut_assets: Vec::new(),
         model_assets: Vec::new(),
+        blender_scenes: Vec::new(),
     }
 }
 
@@ -3100,7 +3101,7 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
     let operations = kinewright_agent::operation_tools().unwrap();
     assert_eq!(
         registry.len(),
-        194,
+        197,
         "AU1 adds set_track_mix and get_audio_levels; AU2 Part A adds no tool; \
          AU2 Part B adds set_audio_master, set_pan_law and get_audio_spectrum; \
          AU3 Part A adds get_audio_qc; AU3 Part B adds none; \
@@ -3119,7 +3120,7 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
          MO3 generates seven composite shot operations and adds get_composite_shot, followed by get_review_range, track_graphic and motion_track; \
          MO6 adds set_title_reveal_curve, set_title_animation, plan_graphic_copy, set_template_fields, list_graphics and plan_graphic; \
          angle switching adds plan_angle_cuts; \
-         MO5 adds set_clip_track_matte; pasting adds plan_paste_clips; the project format adds set_project_format; JA-4 adds get_script_takes; layer parenting adds set_clip_parent; exporting with transparency adds queue_transparent_export; shapes add add_shape_clip and set_shape_kind; MO4 adds set_clip_time_remap, trim_remapped_clip and plan_speed_ramp; MO9 adds add_particle_clip. BL1 adds import_model, get_model_parts, get_model_cameras, plan_camera_match, add_model_clip, set_model_screen and set_model_camera"
+         MO5 adds set_clip_track_matte; pasting adds plan_paste_clips; the project format adds set_project_format; JA-4 adds get_script_takes; layer parenting adds set_clip_parent; exporting with transparency adds queue_transparent_export; shapes add add_shape_clip and set_shape_kind; MO4 adds set_clip_time_remap, trim_remapped_clip and plan_speed_ramp; MO9 adds add_particle_clip. BL1 adds import_model, get_model_parts, get_model_cameras, plan_camera_match, add_model_clip, set_model_screen, set_model_camera, inspect_blender_scene, render_blender_still and render_blender_clip"
     );
     assert_eq!(
         operations.len(),
@@ -3157,7 +3158,7 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
     }
     assert_eq!(
         registry.len() - operations.len(),
-        109,
+        112,
         "AU1 adds get_audio_levels; AU2 Part B adds get_audio_spectrum; \
          AU3 Part A adds get_audio_qc; AU3 Part B adds no inspector; \
          AU4 Part A adds no inspector; AU4 Part B adds the two planners; \
@@ -3166,7 +3167,7 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
          IN1 Part A adds get_incidents and resolve_incident; \
          IN2 Part A adds propose_fix; \
          MO1 Part C adds plan_motion; MO2 Part B adds preview_solo; IX1 adds two inspectors; \
-         MO3 adds get_composite_shot; angle switching adds plan_angle_cuts. BL1 adds import_model, get_model_parts, get_model_cameras and plan_camera_match"
+         MO3 adds get_composite_shot; angle switching adds plan_angle_cuts. BL1 adds import_model, get_model_parts, get_model_cameras, plan_camera_match, inspect_blender_scene, render_blender_still and render_blender_clip"
     );
     let spectrum = registry
         .iter()
@@ -3251,7 +3252,7 @@ async fn cc7_the_agent_surface_is_unchanged_by_this_slice() {
             registry_metrics.input_schema_bytes,
             registry_metrics.description_bytes
         ),
-        (194, 621_354, 429_887, 159_506),
+        (197, 626_489, 433_508, 160_516),
         "registry={registry_metrics:?}"
     );
 
@@ -11189,18 +11190,18 @@ async fn mo2_the_served_quad_does_not_move_for_the_twenty_third_measurement() {
     let operations = kinewright_agent::operation_tools().unwrap();
     assert_eq!(
         registry.len(),
-        194,
+        197,
         "IN1 adds two capabilities, IN2 Part A adds propose_fix, MO1 A4a/b/c add six mutators, MO1 Part C adds plan_motion, MO2 Part A adds four mutators, MO2 Part B adds preview_solo; IX1 adds two inspectors; \
          MO3 generates seven composite shot operations and adds get_composite_shot, followed by get_review_range, track_graphic and motion_track; \
          MO6 adds set_title_reveal_curve, set_title_animation, plan_graphic_copy, set_template_fields, list_graphics and plan_graphic; \
-         angle switching adds plan_angle_cuts; MO5 adds set_clip_track_matte; pasting adds plan_paste_clips; the project format adds set_project_format; JA-4 adds get_script_takes; layer parenting adds set_clip_parent; exporting with transparency adds queue_transparent_export; shapes add add_shape_clip and set_shape_kind; MO4 adds set_clip_time_remap, trim_remapped_clip and plan_speed_ramp; MO9 adds add_particle_clip. BL1 adds import_model, get_model_parts, get_model_cameras, plan_camera_match, add_model_clip, set_model_screen and set_model_camera"
+         angle switching adds plan_angle_cuts; MO5 adds set_clip_track_matte; pasting adds plan_paste_clips; the project format adds set_project_format; JA-4 adds get_script_takes; layer parenting adds set_clip_parent; exporting with transparency adds queue_transparent_export; shapes add add_shape_clip and set_shape_kind; MO4 adds set_clip_time_remap, trim_remapped_clip and plan_speed_ramp; MO9 adds add_particle_clip. BL1 adds import_model, get_model_parts, get_model_cameras, plan_camera_match, add_model_clip, set_model_screen, set_model_camera, inspect_blender_scene, render_blender_still and render_blender_clip"
     );
     assert_eq!(
         operations.len(),
         85,
         "MO2 Part A adds four Operation variants, MO3 seven, MO6 three, MO5 one, the project format one, layer parenting one, shapes two, MO4 two, MO9 one and BL1 three"
     );
-    assert_eq!(registry.len() - operations.len(), 109);
+    assert_eq!(registry.len() - operations.len(), 112);
     // MO2 R25/R30 (review 1 S1): the registry byte trio beside the counts.
     let registry_metrics = kinewright_agent::capability_tool_metrics().unwrap();
     assert_eq!(
@@ -11210,7 +11211,7 @@ async fn mo2_the_served_quad_does_not_move_for_the_twenty_third_measurement() {
             registry_metrics.input_schema_bytes,
             registry_metrics.description_bytes
         ),
-        (194, 621_354, 429_887, 159_506),
+        (197, 626_489, 433_508, 160_516),
         "registry={registry_metrics:?}"
     );
     let state = registry

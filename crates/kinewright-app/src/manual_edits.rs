@@ -57,6 +57,10 @@ fn adds_media(command: &Command) -> bool {
         )
     };
     match command {
+        Command::DoIfRevision { operation, .. } => matches!(
+            operation.edit(),
+            Operation::SetBlenderScene { .. } | Operation::AddAsset { .. }
+        ),
         Command::Do(operation) => inserts(operation),
         Command::DoBatch(operations) => operations.iter().any(inserts),
         _ => false,

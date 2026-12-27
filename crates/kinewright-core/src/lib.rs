@@ -20,6 +20,7 @@ pub mod au6_scenarios;
 mod audio_qc;
 mod audio_repair;
 mod automation;
+mod blender_scenes;
 mod built_in_graphics;
 mod captions;
 /// CC7 §2's scenario authority. Gated exactly as [`au6_scenarios`] is and for
@@ -284,6 +285,7 @@ pub use media_access::{LegacyMediaGrant, LegacyMediaIdentity, LegacyMediaWork, M
 mod refused_media;
 pub use refused_media::RefusedMedia;
 
+pub use blender_scenes::BlenderScene;
 pub use composite::{
     COMPOSITE_CLIPS_MAX, COMPOSITE_DEPTH_MAX, COMPOSITE_LAYERS_MAX, COMPOSITE_NAME_MAX_BYTES,
     ClipSource, CompositeShot, MAIN_TIMELINE, OpenComposite, TEMPLATE_FIELD_NAME_MAX_BYTES,
@@ -314,16 +316,16 @@ pub use media::{
 };
 pub use model::{
     AUDIO_BUS_GAIN_MAX, AUDIO_BUS_GAIN_MIN, AUDIO_MASTER_GAIN_MAX, AUDIO_MASTER_GAIN_MIN, AssetId,
-    AudioBus, AudioBusId, AudioMaster, AudioMix, BinId, BlendMode, CHAIN_LOOKAHEAD_MILLISECONDS,
-    CLIP_GAIN_MAX, CLIP_GAIN_MIN, ChainLookahead, Clip, ClipContent, ClipId, CompositeId, Document,
-    ENVELOPE_DISPLAY_MIN_TENTH_DB, Effect, EffectId, FreezeFrame, InvestigatorPreferences,
-    LUT_ASSET_ID_MAX, LUT_SIZE_MAX, LUT_SIZE_MIN, LinkId, LutAsset, LutAssetId, LutAssetKind,
-    LutAssetSource, MARKER_COLOR_TOKEN_COUNT, Marker, MarkerId, MediaAsset, MediaBin, MediaCatalog,
-    MediaKind, MediaSourceFingerprint, ModelAssetId, PROJECT_FORMAT_MISMATCH,
-    PROJECT_FORMAT_VERSION, PanLaw, ParamValue, RelinkCandidate, RemoteLocator, SolidColor,
-    SourceSelect, StringOut, StringOutId, SyncGroup, SyncGroupId, SyncGroupMember,
-    TRACK_AUTOMATION_PARAMETERS, TRACK_MIX_GAIN_MAX, TRACK_MIX_GAIN_MIN, TRACK_MIX_PAN_MAX,
-    TRACK_MIX_PAN_MIN, Track, TrackId, TrackKind, TrackMix, Transition,
+    AudioBus, AudioBusId, AudioMaster, AudioMix, BinId, BlendMode, BlenderSceneId,
+    CHAIN_LOOKAHEAD_MILLISECONDS, CLIP_GAIN_MAX, CLIP_GAIN_MIN, ChainLookahead, Clip, ClipContent,
+    ClipId, CompositeId, Document, ENVELOPE_DISPLAY_MIN_TENTH_DB, Effect, EffectId, FreezeFrame,
+    InvestigatorPreferences, LUT_ASSET_ID_MAX, LUT_SIZE_MAX, LUT_SIZE_MIN, LinkId, LutAsset,
+    LutAssetId, LutAssetKind, LutAssetSource, MARKER_COLOR_TOKEN_COUNT, Marker, MarkerId,
+    MediaAsset, MediaBin, MediaCatalog, MediaKind, MediaSourceFingerprint, ModelAssetId,
+    PROJECT_FORMAT_MISMATCH, PROJECT_FORMAT_VERSION, PanLaw, ParamValue, RelinkCandidate,
+    RemoteLocator, SolidColor, SourceSelect, StringOut, StringOutId, SyncGroup, SyncGroupId,
+    SyncGroupMember, TRACK_AUTOMATION_PARAMETERS, TRACK_MIX_GAIN_MAX, TRACK_MIX_GAIN_MIN,
+    TRACK_MIX_PAN_MAX, TRACK_MIX_PAN_MIN, Track, TrackId, TrackKind, TrackMix, Transition,
     chain_lookahead_milliseconds, deserialize_format_version, envelope_coalesce_key,
     project_format_version, sync_offset_limit, track_automation_coalesce_key, validate_lut_asset,
 };

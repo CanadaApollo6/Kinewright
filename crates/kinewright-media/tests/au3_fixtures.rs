@@ -194,6 +194,7 @@ fn single_clip_document(asset: MediaAsset) -> Document {
         color_context: ColorContext::sdr_rec709(),
         lut_assets: Vec::new(),
         model_assets: Vec::new(),
+        blender_scenes: Vec::new(),
         tracks: vec![Track {
             id: TrackId(1),
             kind: TrackKind::Video,

@@ -29,6 +29,7 @@ kinewright-core = { path = "../kinewright-core" }
 kinewright-hash = { path = "../kinewright-hash" }
 kinewright-interchange = { path = "../kinewright-interchange" }
 kinewright-media = { path = "../kinewright-media" }
+png = "=0.18.1"
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 

@@ -1,5 +1,6 @@
 mod angle_cuts;
 mod audio_planning;
+mod blender;
 mod built_in_graphics;
 mod camera_match;
 mod color_looks;
@@ -303,6 +304,9 @@ const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// | --- | --- | :-: |
 /// | `clear_media_cache` | deletes the shared media cache | **yes** |
 /// | `import_model` | copies GLB bytes under the project directory | **yes** (also brokered) |
+/// | `inspect_blender_scene` | runs Blender and copies a scene under the project directory | **yes** (also brokered) |
+/// | `render_blender_still` | runs Blender and stores the frame under the project directory | **yes** |
+/// | `render_blender_clip` | runs Blender and stores a movie under the project directory | **yes** |
 /// | `import_lut_asset` | copies bytes under the project directory | **yes** (also brokered) |
 /// | `convert_legacy_look` | copies bytes under the project directory | **yes** (also brokered) |
 /// | `capture_room_tone` | writes 48 kHz samples under the project directory | **yes** (also brokered) |
@@ -316,7 +320,7 @@ const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// | `render_color_proof`, `get_frame_at`, `get_video_scopes*`, `track_*` and about a dozen `get_*` readers | decode work, shared-cache writes, CPU, and the same opportunistic analysis requests | **no** — deliberately allowed, bounded by the session's wall-time budget |
 /// | `apply_edit_plan` and the four generated destructive operation tools | — | **no entry needed**: `is_invocable_capability` already refuses all five |
 ///
-/// Three of the eleven, `cancel_export`, `cancel_analysis` and
+/// Three of the fourteen, `cancel_export`, `cancel_analysis` and
 /// `request_analysis`, are the ones a shorter list misses: they are
 /// registry capabilities, they pass `is_invocable_capability`, they are not
 /// `Operation`s so the proposal's destructive check never sees them, they are
@@ -346,9 +350,12 @@ const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// `in2_the_denylist_refuses_each_capability_through_invoke_capability`, so
 /// a capability added to the inventory and forgotten in the list below fails
 /// that test rather than passing silently.
-pub const INVESTIGATOR_CAPABILITY_DENYLIST: [&str; 11] = [
+pub const INVESTIGATOR_CAPABILITY_DENYLIST: [&str; 14] = [
     "clear_media_cache",        // destructiveHint, not a carrier
     "import_model",             // writes the local model store
+    "inspect_blender_scene",    // runs Blender, writes the local scene store
+    "render_blender_still",     // runs Blender
+    "render_blender_clip",      // runs Blender, writes the local render store
     "import_lut_asset",         // destructiveHint, not a carrier
     "convert_legacy_look",      // destructiveHint, not a carrier
     "capture_room_tone",        // destructiveHint, not a carrier
@@ -410,15 +417,37 @@ pub(crate) enum ConfirmationDecision {
 type TaskConfirmationHook = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
 #[cfg(test)]
 type TaskBindingHook = Arc<Mutex<Option<Arc<dyn Fn(&mut serde_json::Value) + Send + Sync>>>>;
+
+/// Setup choices a local chat asks the editor to offer. These grant no permission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlenderSetup {
+    Installation,
+    Scripts,
+    Both,
+}
+
+impl BlenderSetup {
+    /// Preserve independent requests that arrive before the editor can show them.
+    #[must_use]
+    pub fn combine(self, other: Self) -> Self {
+        if self == other { self } else { Self::Both }
+    }
+}
+
+struct ConfirmationInbox {
+    requests: crossbeam_channel::Receiver<ConfirmationRequest>,
+    blender_setup: Mutex<Option<(PathBuf, BlenderSetup)>>,
+}
+
 #[derive(Clone)]
 pub struct ConfirmationBroker {
+    inbox: Arc<ConfirmationInbox>,
     task_pending: Arc<Mutex<HashMap<u64, String>>>,
     #[cfg(test)]
     pub(crate) task_hook: TaskConfirmationHook,
     #[cfg(test)]
     pub(crate) task_binding_hook: TaskBindingHook,
     requests_tx: crossbeam_channel::Sender<ConfirmationRequest>,
-    requests_rx: crossbeam_channel::Receiver<ConfirmationRequest>,
     pending: Arc<Mutex<HashMap<u64, crossbeam_channel::Sender<ConfirmationDecision>>>>,
     next_id: Arc<AtomicU64>,
     timeout: Duration,
@@ -438,6 +467,20 @@ impl Default for ConfirmationBroker {
 }
 
 impl ConfirmationBroker {
+    /// Take a local setup request for the editor. The path identifies the project.
+    #[must_use]
+    pub fn take_blender_setup(&self) -> Option<(PathBuf, BlenderSetup)> {
+        self.inbox.blender_setup.lock().ok()?.take()
+    }
+
+    fn request_blender_setup(&self, project: &Path, need: BlenderSetup) {
+        if let Ok(mut request) = self.inbox.blender_setup.lock() {
+            let prior = request.as_ref().filter(|(path, _)| path == project);
+            let combined = prior.map_or(need, |(_, pending)| need.combine(*pending));
+            *request = Some((project.to_owned(), combined));
+        }
+    }
+
     #[must_use]
     pub fn with_timeout(timeout: Duration) -> Self {
         Self::build(timeout, None)
@@ -460,13 +503,16 @@ impl ConfirmationBroker {
     fn build(timeout: Duration, incident: Option<IncidentId>) -> Self {
         let (requests_tx, requests_rx) = crossbeam_channel::unbounded();
         Self {
+            inbox: Arc::new(ConfirmationInbox {
+                requests: requests_rx,
+                blender_setup: Mutex::default(),
+            }),
             task_pending: Arc::default(),
             #[cfg(test)]
             task_hook: Arc::default(),
             #[cfg(test)]
             task_binding_hook: Arc::default(),
             requests_tx,
-            requests_rx,
             pending: Arc::new(Mutex::new(HashMap::new())),
             next_id: Arc::new(AtomicU64::new(1)),
             timeout,
@@ -495,7 +541,8 @@ impl ConfirmationBroker {
 
     #[must_use]
     pub fn pending_requests(&self) -> Vec<ConfirmationRequest> {
-        self.requests_rx
+        self.inbox
+            .requests
             .try_iter()
             .filter(|request| self.is_pending(request.id))
             .collect()
@@ -518,6 +565,7 @@ impl ConfirmationBroker {
     }
 
     pub fn reject_all(&self, reason: impl Into<String>) {
+        let _ = self.take_blender_setup();
         let mut bound = self
             .task_pending
             .lock()
@@ -1581,6 +1629,8 @@ struct KinewrightMcp {
     task_control: Option<crate::writer_host::task_mcp::TaskMcp>,
     #[cfg(test)]
     task_admission_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// The installed Blender, which no test may start.
+    blender: Arc<dyn blender::Service>,
 }
 
 impl KinewrightMcp {
@@ -1649,6 +1699,7 @@ impl KinewrightMcp {
             task_control: None,
             #[cfg(test)]
             task_admission_hook: None,
+            blender: Arc::new(blender::Local),
         }
     }
 
@@ -2556,6 +2607,9 @@ impl KinewrightMcp {
                 models::Catalog::Cameras,
                 &decode_args("get_model_cameras", arguments)?,
             ),
+            blender::INSPECT => self.inspect_blender_scene(&decode_args(name, arguments)?),
+            blender::STILL => self.render_blender_still(decode_args(name, arguments)?),
+            blender::CLIP => self.render_blender_clip(decode_args(name, arguments)?),
             "import_media" => {
                 let args: ImportMediaArgs = decode_args("import_media", arguments)?;
                 Ok(self.import_media(args.expected_revision, &args.path))
@@ -3315,10 +3369,7 @@ impl KinewrightMcp {
                 "RelinkAsset cannot be submitted through apply_edit_plan; use relink_media so the replacement is probed and hashed first",
             ));
         }
-        if let Some(refusal) = operations
-            .iter()
-            .find_map(crate::runtime::model_catalog_refusal)
-        {
+        if let Some(refusal) = operations.iter().find_map(crate::runtime::catalog_refusal) {
             return Ok(error_text(refusal));
         }
         if operations
@@ -6626,6 +6677,7 @@ mod tests {
     include!("server/paste_clips_tests.rs");
     include!("server/speed_ramps_tests.rs");
     include!("server/camera_match_tests.rs");
+    include!("server/blender_tests.rs");
     include!("server/tests/hdr_queue_tests.rs");
     include!("server/tests/hdr_lut_tests.rs");
     use super::*;
@@ -7326,6 +7378,7 @@ mod tests {
             color_context: kinewright_core::ColorContext::default(),
             lut_assets: Vec::new(),
             model_assets: Vec::new(),
+            blender_scenes: Vec::new(),
         };
         let media = Arc::new(NoopMedia::default());
         (Core::for_test(document).unwrap(), media.clone(), media)
@@ -12416,6 +12469,7 @@ mod tests {
             color_context: kinewright_core::ColorContext::default(),
             lut_assets: Vec::new(),
             model_assets: Vec::new(),
+            blender_scenes: Vec::new(),
         };
         let media = Arc::new(NoopMedia {
             thumbnail_frames: (0..TRACKED_SHOT_FRAMES)
@@ -13117,7 +13171,7 @@ mod tests {
         }
         // IN1 §6.6: get_incidents and resolve_incident join the registry;
         // IN2 §4.1 rule 2 adds propose_fix beside them.
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 107);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 110);
 
         for name in [
             "plan_primary_correction",
@@ -17152,6 +17206,7 @@ mod tests {
             "AddModelAsset",
             "UpdateModelAsset",
             "RemoveModelAsset",
+            "SetBlenderScene",
             "RelinkAsset",
             "SetMotionTrack",
             "PasteClips",
@@ -17319,7 +17374,7 @@ mod tests {
             }
         }
 
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 107);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 110);
         // IN1 §6.1 rule 3: nothing the dispatcher accepted before is now
         // refused, and no generated operation tool became invocable.
         let stranded = crate::schema::INSPECTOR_TOOL_NAMES
@@ -18519,6 +18574,11 @@ mod tests {
     ///   unchanged.
     /// - `plan_camera_match` moves the registry from 618,666 to 621,354 bytes
     ///   (+1,783 schema, +741 descriptions). The served tools stay unchanged.
+    /// - Core's note that a shot cannot hold `SetBlenderScene` adds 2 schema
+    ///   bytes to `in_composite`.
+    /// - `inspect_blender_scene`, `render_blender_still` and
+    ///   `render_blender_clip` move the registry from 621,356 to 626,489 bytes
+    ///   (+3,619 schema, +1,010 descriptions). The served tools stay unchanged.
     #[test]
     fn served_surface_is_small_and_keeps_the_internal_registry_discoverable() {
         let registry = KinewrightMcp::capability_tools().unwrap();
@@ -18546,15 +18606,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (621_354, 5_660),
+            (626_489, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 429_887,
+            registry_metrics.input_schema_bytes, 433_508,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 159_506,
+            registry_metrics.description_bytes, 160_516,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
@@ -22255,6 +22315,7 @@ mod tests {
             color_context: kinewright_core::ColorContext::default(),
             lut_assets: Vec::new(),
             model_assets: Vec::new(),
+            blender_scenes: Vec::new(),
             tracks: vec![
                 Track {
                     id: TrackId(1),
@@ -23614,6 +23675,7 @@ mod tests {
             color_context: kinewright_core::ColorContext::default(),
             lut_assets: Vec::new(),
             model_assets: Vec::new(),
+            blender_scenes: Vec::new(),
         }
     }
 
@@ -24157,7 +24219,7 @@ mod tests {
     }
 
     /// IN2 §9.1 item 27, §6 rule 2 and §9 clause 10: the denylist refuses
-    /// **eleven** capabilities through `invoke_capability`, and the same eleven
+    /// **fourteen** capabilities through `invoke_capability`, and the same fourteen
     /// succeed on a server with an empty denylist.
     ///
     /// The test runs in both directions: every denied name exists in
@@ -24165,8 +24227,8 @@ mod tests {
     /// every capability the §6 rule 2 inventory marks **yes** is on the list,
     /// so a capability added to the inventory cannot be forgotten.
     #[test]
-    // Eleven capabilities x two servers x two directions, plus the
-    // source read of the inventory: splitting it would put the eleven
+    // Fourteen capabilities x two servers x two directions, plus the
+    // source read of the inventory: splitting it would put the fourteen
     // refusals and the list they are taken from in different functions,
     // which is the drift this test exists to catch.
     #[allow(clippy::too_many_lines)]
@@ -24182,6 +24244,9 @@ mod tests {
         let arguments = |name: &str| match name {
             "clear_media_cache" => json!({"family": "preview_memory"}),
             "import_model" => json!({"expected_revision": 0, "path": "/nonexistent/triangle.glb"}),
+            "inspect_blender_scene" | "render_blender_still" | "render_blender_clip" => {
+                json!({"scene": 1})
+            }
             "import_lut_asset" => {
                 json!({"expected_revision": 0, "path": "/nonexistent/look.cube"})
             }
@@ -24258,8 +24323,8 @@ mod tests {
             );
         }
         assert_eq!(
-            refused, 11,
-            "IN2 §6 rule 2 plus transparent export and model import"
+            refused, 14,
+            "IN2 §6 rule 2 plus transparent export, model import and Blender"
         );
 
         // **Erratum D-R65**: the denylist is checked at the chokepoint, before
@@ -24340,7 +24405,7 @@ mod tests {
         inventory.sort();
         assert_eq!(
             inventory.len(),
-            11,
+            14,
             "the inventory's **yes** rows, parsed from the doc comment: {inventory:?}"
         );
         let mut declared = INVESTIGATOR_CAPABILITY_DENYLIST
@@ -24794,9 +24859,9 @@ mod tests {
                     .as_ref()
                     .is_some_and(|annotations| annotations.destructive_hint == Some(true)))
                 .count(),
-            20,
+            21,
             "M5 cut_dialogue added one destructiveHint to the 15 before it, MO3 two, and \
-             the project format and model import one each"
+             the project format, model import and Blender scene one each"
         );
     }
 
@@ -24872,12 +24937,13 @@ mod tests {
     /// `queue_transparent_export` adds one more.
     /// BL1 generates `add_model_clip`, `set_model_screen` and
     /// `set_model_camera`, and adds `import_model`, `get_model_parts`,
-    /// `get_model_cameras` and `plan_camera_match`.
+    /// `get_model_cameras`, `plan_camera_match`, `inspect_blender_scene`,
+    /// `render_blender_still` and `render_blender_clip`.
     #[test]
     fn in2_the_registry_grows_by_one_capability() {
         let registry = KinewrightMcp::capability_tools().unwrap();
-        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 194);
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 107);
+        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 197);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 110);
         assert_eq!(operation_tools().unwrap().len(), 85);
         let generated = operation_tools().unwrap();
         for name in [

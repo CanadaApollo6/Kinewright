@@ -148,6 +148,7 @@ pub(crate) struct ProjectSession {
     /// been saved.
     pub(crate) lut_store: Option<LutStore>,
     pub(crate) models: crate::app::model_workflow::ModelWorkflow,
+    pub(crate) blender: crate::app::blender::Workflow,
     /// The typed `lut_store_root_invalid` reason when this project has a path
     /// but its derived store root is unusable (CC4 §2.2). `None` covers both
     /// "never saved" and "the root is fine"; the disabled look controls tell
@@ -499,6 +500,7 @@ impl ProjectSession {
             retired_agent_threads: BTreeSet::new(),
             lut_store,
             models: crate::app::model_workflow::ModelWorkflow::default(),
+            blender: crate::app::blender::Workflow::default(),
             lut_store_error,
             agent_project_path: std::sync::Arc::clone(&agent_project_path),
             sidecar: {
@@ -557,7 +559,7 @@ impl ProjectSession {
             viewer_tool: None,
             transparent_export: None,
         };
-        let ports = session.media();
+        let ports = session.branch_media();
         session.threads.push(AgentThread::new(
             &session.core,
             "Thread 1",
@@ -1039,6 +1041,7 @@ impl ProjectSession {
             return ClosePreparation::WaitingForContinuation;
         }
         self.studio.feedback.cancel_recovery_retry();
+        self.stop_blender();
         if let Some(queue) = &self.exports {
             queue.suspend_for_close();
         }

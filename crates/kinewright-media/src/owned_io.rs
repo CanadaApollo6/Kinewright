@@ -163,6 +163,15 @@ impl DecodeInput {
             None => Ok(()),
         }
     }
+    pub(crate) fn still_orientation(
+        &self,
+        path: &std::path::Path,
+    ) -> Option<crate::still_orientation::StillOrientation> {
+        match self {
+            Self::Legacy(_) => crate::still_orientation::still_file_orientation(path),
+            Self::Certified(input) => input.still_orientation,
+        }
+    }
     pub(crate) fn picture_start(
         &self,
         video: &ffmpeg::Stream<'_>,
@@ -399,17 +408,6 @@ impl CertifiedSource {
             .map_or(Ok(()), ReadAuthority::check)
     }
 
-    pub(crate) fn still_orientation(
-        &self,
-        stop: Option<&Arc<AtomicBool>>,
-    ) -> Result<Option<crate::still_orientation::StillOrientation>, OwnedIoError> {
-        let mut cursor = self.cursor_with_cancellation(stop.cloned())?;
-        let mut header = vec![0_u8; AVIO_BUFFER_BYTES];
-        let count = cursor.read(&mut header)?;
-        Ok(crate::still_orientation::still_bytes_orientation(
-            &header[..count],
-        ))
-    }
     /// Admit a descriptor by checking its complete fingerprint and every chunk.
     /// Project admission additionally binds these identities to its manifest.
     /// No public unchecked constructor can manufacture a certified source.
@@ -753,7 +751,7 @@ impl CertifiedSource {
             let charge = (self.0.reserve)(bound.bytes).map_err(OwnedIoError::Capacity)?;
             let context = bridge::decoder_context(parameters, bound)?;
             let decoder = context.decoder().video().map_err(decoder_error)?;
-            let still = audio_index.is_none() && crate::decode::is_still_image_codec(decoder.id());
+            let frame_count = stream.frames();
             let mut video = CertifiedVideoDecoder {
                 decoder,
                 input,
@@ -767,20 +765,21 @@ impl CertifiedSource {
                 .next_frame()?
                 .ok_or_else(|| decoder_error("video has no decoded frame"))?;
             hdr_metadata::append_first_frame(&mut result.hdr_source_metadata, &frame);
+            let still = audio_index.is_none()
+                && crate::decode::is_still_image_codec(video.decoder.id())
+                && match frame_count {
+                    1 => true,
+                    // PNG and MJPEG decode the first packet without delay. Some
+                    // containers omit the count, so look for a second packet.
+                    0 => {
+                        let next = video.input.packet(index)?;
+                        video.input.check_uninterrupted()?;
+                        next.is_none()
+                    }
+                    _ => false,
+                };
             if still {
-                let mut cursor =
-                    self.cursor_with_cancellation(video.input.avio.cursor().cancel.clone())?;
-                let _header_charge =
-                    (self.0.reserve)(AVIO_BUFFER_BYTES as u64).map_err(OwnedIoError::Capacity)?;
-                let mut header = Vec::new();
-                header
-                    .try_reserve_exact(AVIO_BUFFER_BYTES)
-                    .map_err(|error| OwnedIoError::Capacity(error.to_string()))?;
-                header.resize(AVIO_BUFFER_BYTES, 0);
-                let count = cursor.read(&mut header)?;
-                if let Some(orientation) =
-                    crate::still_orientation::still_bytes_orientation(&header[..count])
-                {
+                if let Some(orientation) = video.input.still_orientation {
                     rotation = orientation.rotation;
                 }
                 result.kind = MediaKind::Image;
@@ -1295,6 +1294,7 @@ pub(crate) struct CertifiedInput {
     avio: bridge::Avio,
     probe_charges: Vec<LifetimeGuard>,
     decoder_bound: Option<DecoderBound>,
+    still_orientation: Option<crate::still_orientation::StillOrientation>,
 }
 impl CertifiedInput {
     fn from_parts(format: ffmpeg::format::context::Input, avio: bridge::Avio) -> Self {
@@ -1303,6 +1303,7 @@ impl CertifiedInput {
             avio,
             probe_charges: Vec::new(),
             decoder_bound: None,
+            still_orientation: None,
         }
     }
     fn open(
@@ -1319,7 +1320,9 @@ impl CertifiedInput {
         // A stream nothing will decode gets none of them, and its decoder stays shut.
         let prepared = bridge::prepare_stream_table(&mut input.format);
         input.check_uninterrupted()?;
-        prepared?;
+        input.still_orientation = prepared?
+            .as_deref()
+            .and_then(crate::still_orientation::still_bytes_orientation);
         let mut bounds = Vec::new();
         let mut stream_kinds = Vec::new();
         for stream in input.format.streams() {
@@ -1886,7 +1889,7 @@ pub(crate) mod bridge {
     /// Image pipes are the sole exception, after the same bounded header check on every path.
     pub(super) fn prepare_stream_table(
         input: &mut ffmpeg::format::context::Input,
-    ) -> Result<(), OwnedIoError> {
+    ) -> Result<Option<Vec<u8>>, OwnedIoError> {
         let expected = match input.format().name() {
             "png_pipe" => Some(ffmpeg::codec::Id::PNG),
             "jpeg_pipe" => Some(ffmpeg::codec::Id::MJPEG),
@@ -1925,7 +1928,7 @@ pub(crate) mod bridge {
                 usize::try_from(count)
                     .map_err(|_| decoder_error("incomplete still-image header"))?
             };
-            let header = &header[..count];
+            header.truncate(count);
             let signature_matches = match codec {
                 ffmpeg::codec::Id::PNG => header.starts_with(b"\x89PNG\r\n\x1a\n"),
                 ffmpeg::codec::Id::MJPEG => header.starts_with(&[0xff, 0xd8]),
@@ -1934,15 +1937,17 @@ pub(crate) mod bridge {
             if !signature_matches {
                 return Err(decoder_error("still-image demuxer/header mismatch"));
             }
-            let dimensions = super::still_dimensions(header)
+            let dimensions = super::still_dimensions(&header)
                 .ok_or_else(|| decoder_error("unsupported or incomplete still header"))?;
             set_still_dimensions(input, dimensions)?;
-        } else if input.nb_streams() == 0 || dynamic_stream_table(input) {
+            return Ok(Some(header));
+        }
+        if input.nb_streams() == 0 || dynamic_stream_table(input) {
             return Err(decoder_error(
                 "incomplete or dynamic stream table unsupported",
             ));
         }
-        Ok(())
+        Ok(None)
     }
 
     #[cfg(test)]
@@ -3025,6 +3030,59 @@ mod tests {
                 );
                 assert_eq!(calls, 1);
             }
+        }
+    }
+
+    fn check_picture_packets(codec: &str, extension: &str, count: i64) {
+        let directory = TempDirectory::new("picture-packets");
+        let path = directory.path(&format!("frames.{extension}"));
+        run_ffmpeg(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=32x24:r=5",
+                "-frames:v",
+                &count.to_string(),
+                "-c:v",
+                codec,
+                "-threads",
+                "1",
+            ],
+            &path,
+        );
+        let local = crate::decode::probe_path(&path, kinewright_core::AssetId(1)).unwrap();
+        let input = crate::decode::media_input(&path).unwrap();
+        let reported = input.stream(0).unwrap().frames();
+        assert_eq!(reported, if extension == "mkv" { 0 } else { count });
+        let probe = source(&path).probe(running()).unwrap();
+        let kind = if count == 1 {
+            MediaKind::Image
+        } else {
+            MediaKind::Video
+        };
+        assert_eq!(local.kind, kind);
+        assert_eq!(local.duration, TimeCode(count));
+        assert_eq!(
+            probe.kind, local.kind,
+            "{codec} {extension} {count} packets"
+        );
+        assert_eq!(probe.fps, local.fps);
+        assert_eq!(probe.duration, local.duration);
+    }
+
+    #[test]
+    fn certified_png_with_unknown_frame_count_matches_local_probe() {
+        for count in [1, 3] {
+            check_picture_packets("png", "mkv", count);
+        }
+    }
+
+    #[test]
+    fn certified_mjpeg_movie_matches_local_probe() {
+        for count in [1, 3] {
+            check_picture_packets("mjpeg", "mov", count);
+            check_picture_packets("mjpeg", "mkv", count);
         }
     }
 

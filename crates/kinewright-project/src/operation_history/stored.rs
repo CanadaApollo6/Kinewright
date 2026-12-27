@@ -96,10 +96,14 @@ fn store_error(error: BundleError) -> Error {
     }
 }
 fn require_studio_resources<'a>(
-    mut resources: impl Iterator<Item = &'a Resource>,
+    resources: impl Iterator<Item = &'a Resource>,
 ) -> Result<(), Error> {
-    if resources.any(|r| matches!(r, Resource::Model { .. })) {
-        return Err(Error::StudioModelsUnsupported);
+    for resource in resources {
+        match resource {
+            Resource::Model { .. } => return Err(Error::StudioModelsUnsupported),
+            Resource::BlenderScene { .. } => return Err(Error::StudioBlenderScenesUnsupported),
+            _ => {}
+        }
     }
     Ok(())
 }
@@ -446,7 +450,7 @@ fn blob_matches(resource: &Resource, reference: &ObjectRef) -> bool {
                     == kinewright_media::sha256_bytes(kinewright_core::title_font_bytes())
                 && reference.byte_length == kinewright_core::title_font_bytes().len() as u64
         }
-        Resource::Media { .. } | Resource::Model { .. } => false,
+        Resource::Media { .. } | Resource::Model { .. } | Resource::BlenderScene { .. } => false,
     }
 }
 // The native store and the portable session model share this codec and the

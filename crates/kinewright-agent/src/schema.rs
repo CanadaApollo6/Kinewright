@@ -14,7 +14,7 @@ use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
-pub const INSPECTOR_TOOL_NAMES: [&str; 107] = [
+pub const INSPECTOR_TOOL_NAMES: [&str; 110] = [
     "get_timeline_state",
     // IN1 §6.1 rule 1: two internal capabilities, reached only through
     // `invoke_capability` and never added to `COMPACT_TOOL_NAMES`.
@@ -131,6 +131,9 @@ pub const INSPECTOR_TOOL_NAMES: [&str; 107] = [
     "import_model",
     "get_model_parts",
     "get_model_cameras",
+    "inspect_blender_scene",
+    "render_blender_still",
+    "render_blender_clip",
     "plan_angle_cuts",
     "queue_transparent_export",
 ];
@@ -152,11 +155,12 @@ pub const INSPECTOR_TOOL_NAMES: [&str; 107] = [
 ///   `ConvertLegacyLook` operation stays legal in `prepare_edit_plan` for a
 ///   node whose asset is already registered; nothing new is blocked.
 /// - `import_model` owns GLB registration. Catalog updates and removal stay local.
+/// - `inspect_blender_scene` owns Blender scene registration.
 /// - `OverwriteMove` is the timeline drag gesture. Agents use explicit edits.
 /// - `SetMotionTrack` records samples and link ownership through `motion_track`.
 /// - `PasteClips` carries whole clips, which `plan_paste_clips` copies exactly.
 /// - Sample edits require a measured recording length.
-pub const UNGENERATED_OPERATION_VARIANTS: [&str; 11] = [
+pub const UNGENERATED_OPERATION_VARIANTS: [&str; 12] = [
     "AddSampleAudio",
     "EditSampleAudio",
     "RelinkAsset",
@@ -164,6 +168,7 @@ pub const UNGENERATED_OPERATION_VARIANTS: [&str; 11] = [
     "AddModelAsset",
     "UpdateModelAsset",
     "RemoveModelAsset",
+    "SetBlenderScene",
     "ConvertLegacyLook",
     "OverwriteMove",
     "SetMotionTrack",
@@ -397,6 +402,7 @@ pub fn operation_tool_name(operation: &Operation) -> &'static str {
         Operation::AddModelAsset { .. } => "add_model_asset",
         Operation::UpdateModelAsset { .. } => "update_model_asset",
         Operation::RemoveModelAsset { .. } => "remove_model_asset",
+        Operation::SetBlenderScene { .. } => "set_blender_scene",
         Operation::AddModelClip { .. } => "add_model_clip",
         Operation::SetModelScreen { .. } => "set_model_screen",
         Operation::SetModelCamera { .. } => "set_model_camera",
@@ -444,6 +450,7 @@ pub(crate) fn allowed_in_plan(name: &str) -> bool {
             | "AddModelAsset"
             | "UpdateModelAsset"
             | "RemoveModelAsset"
+            | "SetBlenderScene"
             | "OverwriteMove"
             | "SetMotionTrack"
             | "PasteClips"
@@ -1580,6 +1587,7 @@ mod tests {
         assert!(schema.contains("TrimClip") && schema.contains("AddCompositeClip"));
         assert!(schema.contains("AddParticleClip"));
         assert!(schema.contains("AddModelClip") && !schema.contains("AddModelAsset"));
+        assert!(!schema.contains("\"SetBlenderScene\""));
         assert!(
             !schema.contains("\"InComposite\"") && !schema.contains("RelinkAsset"),
             "what the operation refuses is not offered"

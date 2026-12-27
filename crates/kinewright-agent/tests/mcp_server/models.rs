@@ -9,6 +9,8 @@ use kinewright_core::{MODEL_EFFECT, MediaSourceOrigin, ModelAsset, ModelLook};
 use rmcp::ServiceExt as _;
 use serde_json::Value;
 
+#[path = "models/blender.rs"]
+mod blender;
 #[path = "models/camera_match.rs"]
 mod camera_match;
 #[path = "models/cameras.rs"]

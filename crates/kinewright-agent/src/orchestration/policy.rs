@@ -50,6 +50,7 @@ macro_rules! operation_names {
                 Operation::AddModelAsset { .. } => "add_model_asset",
                 Operation::UpdateModelAsset { .. } => "update_model_asset",
                 Operation::RemoveModelAsset { .. } => "remove_model_asset",
+                Operation::SetBlenderScene { .. } => "set_blender_scene",
                 Operation::AddSampleAudio { .. } => "add_sample_audio",
                 Operation::EditSampleAudio { .. } => "edit_sample_audio",
                 $(Operation::$variant { .. } => $name),+
@@ -434,6 +435,7 @@ impl TaskPolicy {
             | Operation::AddModelAsset { .. }
             | Operation::UpdateModelAsset { .. }
             | Operation::RemoveModelAsset { .. }
+            | Operation::SetBlenderScene { .. }
             | Operation::AddLutAsset { .. } => {
                 return Err("import/relink requires host input authority".into());
             }
@@ -1911,7 +1913,7 @@ fn put(objects: &mut Objects, key: String, value: Map<String, Value>) -> Result<
             (kind, field.as_str()),
             (
                 "document",
-                "imported_from" | "motion_tracks" | "model_assets"
+                "imported_from" | "motion_tracks" | "model_assets" | "blender_scenes"
             ) | ("asset", "remote_locator")
         );
         if !read_only && !known_field(&format!("{kind}.{field}")) {
@@ -2281,6 +2283,16 @@ mod tests {
         }
     }
 
+    fn blender_scene() -> kinewright_core::BlenderScene {
+        kinewright_core::BlenderScene {
+            id: kinewright_core::BlenderSceneId(1),
+            sha256: "e".repeat(64),
+            byte_len: 9,
+            title: "phone".into(),
+            source_path: "/private/phone.blend".into(),
+        }
+    }
+
     fn policy(document: &Document, role: Role) -> TaskPolicy {
         let mut fields: BTreeSet<String> = FIELDS
             .iter()
@@ -2558,9 +2570,21 @@ mod tests {
                 model_asset: asset.id,
             },
             Operation::UpdateModelAsset { asset },
+            Operation::SetBlenderScene {
+                scene: blender_scene(),
+                previous_sha256: None,
+            },
         ] {
             assert!(director.validate_batch(&document, &[edit]).is_err());
         }
+        let mut scened = document.clone();
+        scened.blender_scenes.push(blender_scene());
+        assert!(
+            director
+                .validate_history_change(&document, &scened)
+                .is_err()
+        );
+        director.validate_batch(&scened, &edits).unwrap();
         let mut changed = document.clone();
         changed.model_assets[0].sha256 = "b".repeat(64);
         assert!(

@@ -87,6 +87,19 @@ FFMPEG_PROBE_ADVICE = re.compile(
 )
 # The HLS demuxer's format policy also writes this exact unprefixed advisory.
 FFMPEG_HLS_ADVICE = "Not detecting m3u8/hls with non standard extension and non standard mime type"
+# The MOV muxer prints two unprefixed lines and, for long movies, a second
+# diagnostic without a prefix (CI run 52132801688).
+FFMPEG_MOV_WARNING = re.compile(
+    r"\[mov @ (?:0x)?[0-9a-fA-F]+\] WARNING codec timebase is very high\. If duration is too long,$"
+)
+FFMPEG_MOV_ADVICE = [
+    "file may not be playable by quicktime. Specify a shorter timebase",
+    "or choose different container.",
+]
+FFMPEG_MOV_DURATION = [
+    "FATAL error, file duration too long for timebase, this file will not be",
+    "playable with QuickTime. Choose a different timebase with -video_track_timescale or a different container format",
+]
 OUTCOME = re.compile(r"^(?:ok|FAILED|ignored)")
 # FFmpeg's lowercase "deprecated pixel format used" warning can also glue on (Windows run 39003986680),
 # as can h264's lowercase "mmco: unref short failure" (Linux run 40486022371).
@@ -163,7 +176,9 @@ def result_lines(log: str):
     pending = None  # (number, "test name ... ") awaiting its outcome
     probe_advice_pending = False
     captured = False
-    for number, raw in enumerate(log.splitlines(), 1):
+    lines = log.splitlines()
+    mov_advice_end = 0
+    for number, raw in enumerate(lines, 1):
         if re.fullmatch(r"---- .+ (?:stdout|stderr) ----", raw):
             captured = True
         if captured:
@@ -183,6 +198,12 @@ def result_lines(log: str):
                 continue
         probe_advice = probe_advice_pending and FFMPEG_PROBE_ADVICE.fullmatch(raw)
         probe_advice_pending = bool(FFMPEG_PROBE_MESSAGE.search(raw))
+        if pending is not None and number <= mov_advice_end:
+            continue
+        if FFMPEG_MOV_WARNING.search(raw) and lines[number:number + 2] == FFMPEG_MOV_ADVICE:
+            mov_advice_end = number + 2
+            if lines[mov_advice_end:mov_advice_end + 2] == FFMPEG_MOV_DURATION:
+                mov_advice_end += 2
         line = strip_alsa_log(strip_ffmpeg_log(raw))
         if pending is not None:
             line = strip_alsa_log("test pending ... " + line).partition(" ... ")[2]

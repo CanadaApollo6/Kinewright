@@ -5,6 +5,9 @@ use std::{fmt, io};
 pub(crate) const STUDIO_MODELS_UNSUPPORTED: &str =
     "Studio does not support 3D models. Keep this project local.";
 
+pub(crate) const STUDIO_BLENDER_SCENES_UNSUPPORTED: &str =
+    "Studio does not support Blender scenes. Keep this project local.";
+
 fn audio_mix_uses_model_effect(mix: &kinewright_core::AudioMix) -> bool {
     mix.buses.iter().any(|bus| {
         bus.effects
@@ -30,12 +33,26 @@ pub(crate) fn require_studio_document(document: &Document) -> Result<(), BundleE
     {
         return Err(BundleError::Unsupported(STUDIO_MODELS_UNSUPPORTED.into()));
     }
+    if !document.blender_scenes.is_empty() {
+        return Err(BundleError::Unsupported(
+            STUDIO_BLENDER_SCENES_UNSUPPORTED.into(),
+        ));
+    }
     Ok(())
 }
 
 pub(crate) fn require_studio_history(core: &Core) -> Result<(), BundleError> {
     if !core.model_files().map_err(operation_error)?.is_empty() {
         return Err(BundleError::Unsupported(STUDIO_MODELS_UNSUPPORTED.into()));
+    }
+    if !core
+        .blender_scene_files()
+        .map_err(operation_error)?
+        .is_empty()
+    {
+        return Err(BundleError::Unsupported(
+            STUDIO_BLENDER_SCENES_UNSUPPORTED.into(),
+        ));
     }
     Ok(())
 }
@@ -496,11 +513,10 @@ impl BundleWriteAdmission {
         }
         let document: Option<Document> = serde_json::from_value(raw).ok();
         if studio_key
-            && document
-                .as_ref()
-                .is_some_and(|doc| require_studio_document(doc).is_err())
+            && let Some(Err(BundleError::Unsupported(reason))) =
+                document.as_ref().map(require_studio_document)
         {
-            refusal.get_or_insert(STUDIO_MODELS_UNSUPPORTED.into());
+            refusal.get_or_insert(reason);
         }
         let studio = match studio_raw {
             None | Some(serde_json::Value::Null) => None,
@@ -1871,6 +1887,9 @@ impl From<crate::operation_history::Error> for BundleError {
         use crate::operation_history::Error;
         match error {
             Error::StudioModelsUnsupported => Self::Unsupported(STUDIO_MODELS_UNSUPPORTED.into()),
+            Error::StudioBlenderScenesUnsupported => {
+                Self::Unsupported(STUDIO_BLENDER_SCENES_UNSUPPORTED.into())
+            }
             Error::StoreCapacity(reason) => Self::Capacity(reason),
             Error::StoreCorrupt(reason) => Self::Corrupt(reason),
             Error::StoreUnsettled => Self::Unsettled,

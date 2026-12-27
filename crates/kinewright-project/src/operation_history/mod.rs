@@ -31,7 +31,7 @@ pub use lineage::{CreationOrigin, Lineage};
 pub use owner::{OwnerBoundary, OwnerCounters, OwnerHistory, OwnerOperations};
 pub(crate) use reservation::LeaseHold;
 pub use reservation::{Envelope, HistoryPool, HistoryReservation, PoolLimits, Role, Workspace};
-pub(crate) use resources::ModelFiles;
+pub(crate) use resources::{BlenderSceneFiles, ModelFiles};
 pub use resources::{Resource, Resources};
 pub use snapshot::{OwnerSnapshot, ValidatedOwnerSnapshot};
 pub use stored::{SealedOwner, StoredOwnerRecord};
@@ -54,6 +54,7 @@ pub enum Error {
     MissingResource,
     InputRequired,
     StudioModelsUnsupported,
+    StudioBlenderScenesUnsupported,
     InvalidResource,
     InvalidRecord,
     IdentityMismatch,
@@ -71,6 +72,9 @@ impl std::fmt::Display for Error {
             Self::History(kinewright_core::undo::Error::HistoryFull) => f.write_str("This task or candidate has reached its history limit. Finish it and continue in a new task or run."),
             Self::History(error) => error.fmt(f),
             Self::StudioModelsUnsupported => f.write_str(crate::bundle::STUDIO_MODELS_UNSUPPORTED),
+            Self::StudioBlenderScenesUnsupported => {
+                f.write_str(crate::bundle::STUDIO_BLENDER_SCENES_UNSUPPORTED)
+            }
             Self::PoolFull(Role::Ordinary) => f.write_str("History memory is in use. Finish saving or close a project, then retry."),
             Self::PoolFull(Role::Task) => f.write_str("History memory is in use. Finish a task so it can be checkpointed and released, then retry."),
             Self::PoolFull(Role::Candidate) => f.write_str("History memory is in use. Finish and checkpoint a run so its candidate can be released, then retry."),

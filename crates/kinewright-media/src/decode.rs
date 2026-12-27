@@ -2838,14 +2838,6 @@ impl VideoDecoder {
         if let Some(source) = &managed_source {
             validate_managed_decoder_depth(path, &decoder, source)?;
         }
-        // MO1 R7/G4: EXIF orientation overrides the (absent, for stills)
-        // container rotation, and only for still-shaped inputs — a still
-        // codec with no audio stream, mirroring the probe's kind gate as
-        // closely as the open path can (it never counts packets). Whatever
-        // reaches `still_file_orientation` costs at most the 8-byte
-        // signature when the container is not a still at all.
-        let no_audio =
-            crate::codec_policy::best_stream(&input, ffmpeg::media::Type::Audio).is_none();
         // PF1 S2c S-2 rules 1 and 4, fixed by the file.
         let s2 = Continuation {
             pair: input.format().name().split(',').any(|name| name == "mov")
@@ -2855,19 +2847,12 @@ impl VideoDecoder {
             stream: selects_stream(&input, stream_index),
             ..Continuation::default()
         };
-        let flip_horizontal = if is_still_image_codec(decoder.id()) && no_audio {
-            if let Some(orientation) = if let Some(source) = certified {
-                source
-                    .still_orientation(stop)
-                    .map_err(|error| MediaError::Backend(error.to_string()))?
-            } else {
-                crate::still_orientation::still_file_orientation(path)
-            } {
-                rotation = orientation.rotation;
-                orientation.flip_horizontal
-            } else {
-                false
-            }
+        let flip_horizontal = if is_still_image_codec(decoder.id())
+            && crate::codec_policy::best_stream(&input, ffmpeg::media::Type::Audio).is_none()
+            && let Some(orientation) = input.still_orientation(path)
+        {
+            rotation = orientation.rotation;
+            orientation.flip_horizontal
         } else {
             false
         };
@@ -5160,6 +5145,41 @@ mod tests {
             Some((36, 64)),
             "a 90° orientation swaps the probed dimensions"
         );
+    }
+
+    #[test]
+    fn certified_still_orientation_survives_probe_and_decode() {
+        use crate::audio::packet_index::tests::certify;
+
+        let directory = crate::test_support::TempDirectory::new("certified-oriented-still");
+        for (name, codec) in [("rotated.png", "png"), ("rotated.jpg", "mjpeg")] {
+            let path = still_fixture(&directory, name, "color=s=64x36:r=1:d=1", codec);
+            if codec == "png" {
+                insert_png_chunk_after_ihdr(&path, &png_chunk(*b"eXIf", &tiff_orientation(6)));
+            } else {
+                inject_jpeg_orientation(&path, 6);
+            }
+            let source = certify(&path, Arc::new(|_| Ok(Arc::new(()))));
+            let probe = source.probe_with_cancellation(None).unwrap();
+            assert_eq!(probe.kind, MediaKind::Image);
+            assert_eq!(probe.resolution, Some((36, 64)));
+            let mut decoder = VideoDecoder::open_scaled_internal(
+                &directory.path("missing"),
+                probe.fps,
+                None,
+                None,
+                1,
+                None,
+                Some(&source),
+            )
+            .unwrap();
+            let mut frames = FrameCache::<FrameTexture>::new(1);
+            decoder
+                .decode_window(TimeCode::ZERO, TimeCode::ZERO, &mut frames)
+                .unwrap();
+            let frame = frames.frame_at_or_before(TimeCode::ZERO).unwrap();
+            assert_eq!((frame.width, frame.height), (36, 64));
+        }
     }
 
     /// Amendment R43 (RS-1): a reader's decoder carries its interrupt into

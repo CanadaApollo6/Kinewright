@@ -257,6 +257,7 @@ fn only_the_picture(project: Document) -> Document {
         color_context: project.color_context,
         lut_assets: project.lut_assets,
         model_assets: project.model_assets,
+        blender_scenes: Vec::new(),
         composites,
         fps: project.fps,
         resolution: project.resolution,

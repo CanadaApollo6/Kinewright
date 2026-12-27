@@ -66,6 +66,7 @@ fn doc(duration: i64, effects: Vec<Effect>) -> Document {
         color_context: ColorContext::default(),
         lut_assets: Vec::new(),
         model_assets: Vec::new(),
+        blender_scenes: Vec::new(),
     }
 }
 

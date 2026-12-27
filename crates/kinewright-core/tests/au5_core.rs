@@ -148,6 +148,7 @@ fn document_with_one_clip() -> Document {
         color_context: ColorContext::default(),
         lut_assets: Vec::new(),
         model_assets: Vec::new(),
+        blender_scenes: Vec::new(),
         tracks: vec![Track {
             id: TrackId(1),
             kind: TrackKind::Audio,
@@ -1271,6 +1272,7 @@ fn gap_corpus() -> Document {
         color_context: ColorContext::default(),
         lut_assets: Vec::new(),
         model_assets: Vec::new(),
+        blender_scenes: Vec::new(),
         tracks: gap_corpus_tracks(),
         media_pool: gap_corpus_assets(),
         markers: Vec::new(),
@@ -1743,6 +1745,7 @@ fn au5_a_fill_built_from_the_inverse_has_the_gaps_exact_duration() {
         color_context: ColorContext::default(),
         lut_assets: Vec::new(),
         model_assets: Vec::new(),
+        blender_scenes: Vec::new(),
         tracks: vec![Track {
             id: TrackId(1),
             kind: TrackKind::Audio,

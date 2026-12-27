@@ -68,6 +68,16 @@ pub fn requires_model_store(operation: &Operation) -> bool {
     }
 }
 
+/// Whether this edit introduces or updates a local Blender scene.
+#[must_use]
+pub fn requires_blender_scene_store(operation: &Operation) -> bool {
+    match operation {
+        Operation::InComposite { operation, .. } => requires_blender_scene_store(operation),
+        Operation::SetBlenderScene { .. } => true,
+        _ => false,
+    }
+}
+
 pub struct ManualInputs {
     reference: ObjectRef,
     manifest: StorageReservation<OwnedInputManifest>,
@@ -243,6 +253,7 @@ impl ManualInputs {
             Operation::RelinkAsset { candidate, .. } => owned(&candidate.fingerprint),
             Operation::AddModelAsset { .. }
             | Operation::UpdateModelAsset { .. }
+            | Operation::SetBlenderScene { .. }
             | Operation::AddLutAsset { .. }
             | Operation::AddTitle { .. } => true,
             Operation::AddTrack { track } => track.clips.iter().any(|clip| {
@@ -255,6 +266,9 @@ impl ManualInputs {
         for operation in operations {
             if requires_model_store(operation) {
                 return Err(Error::StudioModelsUnsupported);
+            }
+            if requires_blender_scene_store(operation) {
+                return Err(Error::StudioBlenderScenesUnsupported);
             }
             let admitted = match operation.edit() {
                 Operation::AddAsset { asset } => match (

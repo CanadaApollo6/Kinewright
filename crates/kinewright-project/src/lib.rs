@@ -6,6 +6,7 @@
 #[cfg(all(feature = "g20-comment-delay", not(debug_assertions)))]
 compile_error!("g20-comment-delay is a measurement mutation; build it with debug assertions");
 
+pub mod blender;
 pub mod bundle;
 mod bundle_branch;
 pub mod bundle_commit;
