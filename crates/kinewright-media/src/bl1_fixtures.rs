@@ -403,3 +403,5 @@ fn legacy_model_parts_come_from_the_saved_copy_under_the_live_grant() {
     origin.revoke_legacy_media();
     assert!(session.model_parts(&path, &asset).is_err());
 }
+
+mod screens;
