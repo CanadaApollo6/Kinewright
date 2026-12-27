@@ -29,10 +29,15 @@ between clean dialogue, the planner:
    retained pause, acoustic source range, and measurement mode.
 
 Each selection reports only the bridges it uses. Both neighbouring words
-must reach into the selection and the bridge must fit inside it. If the
-central cut would remove part of a word the editor wants to keep, the
-planner falls back to ordinary cleanup. Overlapping word times can leave
-some filler audio or extra silence. Review the cut before committing it.
+must reach into the selection and the bridge must fit inside it. Adjacent
+fillers can share a frame when their timestamps round to source frames.
+The planner removes them together.
+
+A neighbouring word can have its entire timestamp inside detected silence.
+In that case the planner can cut through the timestamp. If the word extends
+outside that silence and the cut would clip it, or another word falls anywhere
+inside the bridge, the planner falls back to ordinary cleanup. This can leave
+extra silence or filler audio. Review the cut before committing it.
 With filler removal off, the bridge list is empty.
 
 The deterministic dialogue and caption-correction planners now validate their

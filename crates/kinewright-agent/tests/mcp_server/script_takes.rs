@@ -246,11 +246,17 @@ async fn assemble_take(
     assert_eq!(plan.is_error, Some(false), "{plan:?}");
     let body = plan.structured_content.unwrap();
     au5_commit_prepared(&client, &body).await;
-    let placed: Vec<_> = query_document(&core).tracks[0]
-        .clips
-        .iter()
-        .map(|clip| clip.source_range.start.0..clip.source_range.end.0)
-        .collect();
+    let committed = query_document(&core);
+    let mut placed = Vec::new();
+    let mut at = 0;
+    for clip in &committed.tracks[0].clips {
+        assert_eq!(clip.asset, AssetId(1));
+        assert_eq!(clip.timeline_start, TimeCode(at));
+        let source = clip.source_range.start.0..clip.source_range.end.0;
+        at += source.end - source.start;
+        placed.push(source);
+    }
+    assert_eq!(body["resulting_range"], json!({"start": 0, "end": at}));
     core.request(Command::Undo).unwrap();
     assert_eq!(query_document(&core), document);
     client.cancel().await.unwrap();
@@ -264,7 +270,9 @@ async fn assemble_take(
 #[tokio::test(flavor = "multi_thread")]
 async fn dialogue_cleanup_keeps_the_word_between_two_fillers() {
     let spoken = "He um waits uh then makes the pass.";
-    let (placed, _) = assemble_take(spoken, json!({"retained_pause_source_frames": 32})).await;
+    let (placed, bridges) =
+        assemble_take(spoken, json!({"retained_pause_source_frames": 32})).await;
+    assert_eq!(bridges, json!([]));
     for word in words(spoken) {
         let keep = !matches!(word.text.as_str(), "um" | "uh");
         for frame in word.source_start.0..word.source_end.0 {
@@ -304,7 +312,11 @@ async fn dialogue_cleanup_stops_filler_padding_at_speech() {
 async fn dialogue_cleanup_reports_no_bridges_when_keeping_fillers() {
     let (placed, bridges) = assemble_take(
         "He um waits uh then makes the pass.",
-        json!({"remove_fillers": false, "maximum_filler_bridge_pause_source_frames": 0}),
+        json!({
+            "remove_fillers": false,
+            "maximum_filler_bridge_pause_source_frames": 0,
+            "retained_pause_source_frames": 32
+        }),
     )
     .await;
     assert_eq!(placed.len(), 1);

@@ -1886,6 +1886,15 @@ pub(super) fn dialogue_filler_bridges(
     let Some(maximum_pause) = maximum_pause else {
         return Vec::new();
     };
+    let (mut starts, mut ends): (Vec<_>, Vec<_>) = transcript
+        .words
+        .iter()
+        .filter(|word| word.source_start < word.source_end)
+        .map(|word| (word.source_start, word.source_end))
+        .unzip();
+    starts.sort_unstable();
+    ends.sort_unstable();
+
     let mut bridges = Vec::new();
     let mut index = 0;
     while index < transcript.words.len() {
@@ -1905,49 +1914,29 @@ pub(super) fn dialogue_filler_bridges(
             continue;
         };
         let previous = &transcript.words[previous_non_filler];
-        let first = &transcript.words[first_filler];
-        let last = &transcript.words[next_non_filler - 1];
-        if previous.source_end <= source_range.start
-            || next.source_start >= source_range.end
-            || !ordered_bridge(&transcript.words[previous_non_filler..=next_non_filler])
-        {
+        if previous.source_end <= source_range.start || next.source_start >= source_range.end {
             continue;
         }
-        let left_silence = silences
-            .spans
-            .iter()
-            .filter(|span| {
-                span.source_start < first.source_start && span.source_end >= first.source_start
-            })
-            .min_by_key(|span| span.source_start);
-        let right_silence = silences
-            .spans
-            .iter()
-            .filter(|span| {
-                span.source_start <= last.source_end && span.source_end > last.source_end
-            })
-            .max_by_key(|span| span.source_end);
-        let (bridge_start, bridge_end, left_available, right_available, measurement) =
-            if let (Some(left_silence), Some(right_silence)) = (left_silence, right_silence) {
-                (
-                    left_silence.source_start,
-                    right_silence.source_end,
-                    first
-                        .source_start
-                        .0
-                        .saturating_sub(left_silence.source_start.0),
-                    right_silence.source_end.0.saturating_sub(last.source_end.0),
-                    "acoustic_silence",
-                )
-            } else {
-                (
-                    previous.source_end,
-                    next.source_start,
-                    first.source_start.0.saturating_sub(previous.source_end.0),
-                    next.source_start.0.saturating_sub(last.source_end.0),
-                    "transcript_bounds",
-                )
-            };
+        let Some(run) = filler_run(&transcript.words[previous_non_filler..=next_non_filler]) else {
+            continue;
+        };
+        let (bridge_start, bridge_end, measurement) =
+            bridge_edges(silences, &run, previous.source_end..next.source_start);
+        if bridge_start < source_range.start || bridge_end > source_range.end {
+            continue;
+        }
+        // Count intersecting words even when timings arrive out of order. Only
+        // the fillers and their two immediate neighbours may touch the bridge.
+        let inside = starts.partition_point(|&start| start < bridge_end)
+            - ends.partition_point(|&end| end <= bridge_start);
+        let expected = next_non_filler - first_filler
+            + usize::from(previous.source_end > bridge_start)
+            + usize::from(next.source_start < bridge_end);
+        if inside != expected {
+            continue;
+        }
+        let left_available = run.start.0.saturating_sub(bridge_start.0);
+        let right_available = bridge_end.0.saturating_sub(run.end.0);
         let available = left_available.saturating_add(right_available);
         let maximum_contiguous = minimum_silence_source_frames.0.saturating_sub(1);
         let left_capacity = left_available.min(maximum_contiguous);
@@ -1963,7 +1952,12 @@ pub(super) fn dialogue_filler_bridges(
         right = right.saturating_add(right_extra);
         let cut_start = TimeCode(bridge_start.0.saturating_add(left));
         let cut_end = TimeCode(bridge_end.0.saturating_sub(right));
-        if cut_end <= cut_start {
+        // A late or early neighbour can lie wholly in measured silence.
+        // Keep the whole word if even part of it is outside that silence.
+        if cut_end <= cut_start
+            || (cut_start < previous.source_end && previous.source_start < bridge_start)
+            || (cut_end > next.source_start && next.source_end > bridge_end)
+        {
             continue;
         }
         bridges.push(DialogueFillerBridge {
@@ -1983,13 +1977,42 @@ pub(super) fn dialogue_filler_bridges(
     bridges
 }
 
-fn ordered_bridge(words: &[kinewright_core::TranscriptWord]) -> bool {
-    words
+fn filler_run(words: &[kinewright_core::TranscriptWord]) -> Option<Range<TimeCode>> {
+    let (previous, rest) = words.split_first()?;
+    let (next, fillers) = rest.split_last()?;
+    if words
         .iter()
-        .all(|word| word.source_start >= TimeCode::ZERO && word.source_start < word.source_end)
-        && words
-            .windows(2)
-            .all(|pair| pair[0].source_end <= pair[1].source_start)
+        .any(|word| word.source_start < TimeCode::ZERO || word.source_end <= word.source_start)
+    {
+        return None;
+    }
+    // Adjacent fillers can share a frame after rounding.
+    let start = fillers.iter().map(|word| word.source_start).min()?;
+    let end = fillers.iter().map(|word| word.source_end).max()?;
+    (previous.source_end <= start && end <= next.source_start).then_some(start..end)
+}
+
+fn bridge_edges(
+    silences: &AssetSilences,
+    run: &Range<TimeCode>,
+    gap: Range<TimeCode>,
+) -> (TimeCode, TimeCode, &'static str) {
+    let left = silences
+        .spans
+        .iter()
+        .filter(|span| span.source_start < run.start && span.source_end >= run.start)
+        .map(|span| span.source_start)
+        .min();
+    let right = silences
+        .spans
+        .iter()
+        .filter(|span| span.source_start <= run.end && span.source_end > run.end)
+        .map(|span| span.source_end)
+        .max();
+    match (left, right) {
+        (Some(start), Some(end)) => (start, end, "acoustic_silence"),
+        _ => (gap.start, gap.end, "transcript_bounds"),
+    }
 }
 
 pub(super) fn dialogue_selection(
@@ -2029,12 +2052,7 @@ pub(super) fn dialogue_selection(
     filler_bridges.sort_by_key(|bridge| bridge.source_start);
     let mut previous_end = source_range.start;
     filler_bridges.retain(|bridge| {
-        if bridge.source_start < previous_end
-            || bridge.source_end > source_range.end
-            || !overlapping(&protected, &(bridge.cut_start..bridge.cut_end)).is_empty()
-            || !overlapping(&fillers, &(bridge.source_start..bridge.cut_start)).is_empty()
-            || !overlapping(&fillers, &(bridge.cut_end..bridge.source_end)).is_empty()
-        {
+        if bridge.source_start < previous_end {
             return false;
         }
         previous_end = bridge.source_end;

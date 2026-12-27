@@ -58,7 +58,7 @@ It never mutates the timeline by itself.
   filler so the audible onset or tail is not stranded.
 
 The plan reports both settings and the source ranges it keeps for each
-selection. Filler padding stops at the next word the editor wants to keep.
+selection. Filler padding stops at any word the editor wants to keep.
 The planner joins nearby cuts across an unspoken gap up to the requested
 retained pause. For example, in "he um waits uh then", the two cuts must
 leave "waits" intact even if that word takes fewer frames than the pause

@@ -20198,6 +20198,21 @@ mod tests {
     }
 
     #[test]
+    fn dialogue_cleanup_keeps_neighbours_that_only_partly_overlap_detected_silence() {
+        let (_, transcript, mut silences) = dialogue_with_fillers();
+        for (start, end) in [(10, 50), (15, 53)] {
+            silences.spans[0].source_start = TimeCode(start);
+            silences.spans[1].source_end = TimeCode(end);
+            let selection = paced_selection(&transcript, &silences, 0);
+            assert!(selection.filler_bridges.is_empty());
+            assert_eq!(
+                selection.kept_source_ranges,
+                [TimeCode(0)..TimeCode(22), TimeCode(38)..TimeCode(120)]
+            );
+        }
+    }
+
+    #[test]
     fn dialogue_filler_bridge_caps_long_pauses_and_preserves_shorter_ones() {
         let (asset, transcript, silences) = dialogue_with_fillers();
         let bridges = dialogue_filler_bridges(
