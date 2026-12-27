@@ -751,10 +751,7 @@ impl CertifiedSource {
             let charge = (self.0.reserve)(bound.bytes).map_err(OwnedIoError::Capacity)?;
             let context = bridge::decoder_context(parameters, bound)?;
             let decoder = context.decoder().video().map_err(decoder_error)?;
-            let png_sequence = decoder.id() == ffmpeg::codec::Id::PNG && stream.frames() > 1;
-            let still = audio_index.is_none()
-                && crate::decode::is_still_image_codec(decoder.id())
-                && !png_sequence;
+            let frame_count = stream.frames();
             let mut video = CertifiedVideoDecoder {
                 decoder,
                 input,
@@ -768,6 +765,19 @@ impl CertifiedSource {
                 .next_frame()?
                 .ok_or_else(|| decoder_error("video has no decoded frame"))?;
             hdr_metadata::append_first_frame(&mut result.hdr_source_metadata, &frame);
+            let still = audio_index.is_none()
+                && crate::decode::is_still_image_codec(video.decoder.id())
+                && match frame_count {
+                    1 => true,
+                    // PNG and MJPEG decode the first packet without delay. Some
+                    // containers omit the count, so look for a second packet.
+                    0 => {
+                        let next = video.input.packet(index)?;
+                        video.input.check_uninterrupted()?;
+                        next.is_none()
+                    }
+                    _ => false,
+                };
             if still {
                 if let Some(orientation) = video.input.still_orientation {
                     rotation = orientation.rotation;
