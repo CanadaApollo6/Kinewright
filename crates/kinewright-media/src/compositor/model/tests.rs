@@ -881,3 +881,59 @@ fn surround_for_half_metal_interpolates_full_material_responses() {
         std::array::from_fn(|i| f64::from(metal[i]).midpoint(f64::from(dielectric[i]))),
     );
 }
+
+#[test]
+fn rotating_a_flat_parent_keeps_the_front_face_of_its_child() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let compositor = Compositor::new(gpu);
+    let mut input = Input::new(vec![triangle([1.0; 3])], vec![]);
+    for angle in [300, -300, 150, -450] {
+        input.frame.look.rotation_y_tenths = angle;
+        Arc::make_mut(&mut input.frame.draws)[0].transform = Mat4::IDENTITY;
+        let expected = input.render(&compositor, WorkingReference::default());
+        check(input.pixel(&expected, 50, 40), [1.0; 4]);
+        // With all vertices on the XY plane the third basis vector is unused.
+        let mut flat = Mat4::IDENTITY;
+        flat.z_axis = glam::Vec4::X * 0.75;
+        Arc::make_mut(&mut input.frame.draws)[0].transform = flat;
+        let actual = input.render(&compositor, WorkingReference::default());
+        check(input.pixel(&actual, 50, 40), [1.0; 4]);
+        assert!(actual == expected, "orientation changed at {angle}");
+    }
+}
+
+#[test]
+fn derived_and_supplied_tangents_light_the_same_partial_samples() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let compositor = Compositor::new(gpu);
+    let [supplied, derived] = [true, false].map(|explicit| {
+        let mut input = edge_input(false);
+        let scene = Arc::get_mut(&mut input.frame.scene).unwrap();
+        let face = &mut scene.primitives[0];
+        face.material.metallic = 0.0;
+        face.material.emissive = [0.0; 3];
+        face.material.emissive_map = None;
+        face.material.normal_map = Some(texture(0, 0));
+        scene.images[0] = RgbaImage::from_pixel(1, 1, Rgba([255, 128, 183, 255]));
+        for vertex in &mut face.vertices {
+            vertex.uv0[1] = 0.5 + vertex.position[1];
+            if explicit {
+                vertex.tangent = [1.0, 0.0, 0.0, 1.0];
+            }
+        }
+        input.frame.look.light_azimuth_tenths = 0;
+        input.frame.look.light_elevation_tenths = 600;
+        input.frame.look.light_basis_points = 30_000;
+        input.render(&compositor, WorkingReference::default())
+    });
+    let input = edge_input(false);
+    for x in [11, 10] {
+        let expected = input.pixel(&supplied, x, 40);
+        assert!(expected[0] > 0.03);
+        check(input.pixel(&derived, x, 40), expected.map(f64::from));
+    }
+}
