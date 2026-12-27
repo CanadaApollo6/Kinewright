@@ -24,7 +24,7 @@ pub(crate) struct Endpoint {
 impl Shutter {
     pub(crate) fn at(clip: &Clip, at: TimeCode, effects: &[Effect]) -> Option<Self> {
         let angle = i16::try_from(ModelShutterLook::of(effects)?.shutter_degrees).ok()?;
-        if angle == 0 {
+        if angle == 0 || clip.source_range.end.0 - clip.source_range.start.0 == 1 {
             return None;
         }
         let center = at.0 - clip.source_range.start.0;
@@ -79,31 +79,46 @@ impl Exposure {
         &'a self,
         model: &'a ModelFrame,
     ) -> impl Iterator<Item = Result<(ModelFrame, Option<(Endpoint, f32)>), MediaError>> + 'a {
-        [-7_i16, -5, -3, -1, 1, 3, 5, 7].into_iter().map(|step| {
-            let endpoint = if step < 0 {
-                self.shutter.before
-            } else {
-                self.shutter.after
-            };
-            let Some(endpoint) = endpoint else {
-                return Ok((model.clone(), None));
-            };
-            let ticks = step * self.shutter.angle;
-            let seconds = self.seconds + self.frame_duration * (f64::from(ticks) / 5760.);
-            let draws = model.scene.exposure_pose(seconds, self.seconds)?.into();
-            let camera = match &self.camera {
-                Some(ModelCamera::File { key }) => Some(super::View::File(
-                    model.scene.camera_pose(key, seconds, self.seconds)?,
-                )),
-                _ => model.camera,
-            };
-            let pose = ModelFrame {
-                draws,
-                camera,
-                exposure: None,
-                ..model.clone()
-            };
-            Ok((pose, Some((endpoint, f32::from(ticks.abs()) / 5760.))))
-        })
+        [-7_i16, -5, -3, -1, 1, 3, 5, 7]
+            .into_iter()
+            // The four samples on the closed side of a cut have the same
+            // centre pose. Draw it once and count its four contributions.
+            .filter(|&step| match step {
+                -7 | 1 => true,
+                n if n < 0 => self.shutter.before.is_some(),
+                _ => self.shutter.after.is_some(),
+            })
+            .map(|step| {
+                let endpoint = if step < 0 {
+                    self.shutter.before
+                } else {
+                    self.shutter.after
+                };
+                let Some(endpoint) = endpoint else {
+                    return Ok((
+                        ModelFrame {
+                            exposure: None,
+                            ..model.clone()
+                        },
+                        None,
+                    ));
+                };
+                let ticks = step * self.shutter.angle;
+                let seconds = self.seconds + self.frame_duration * (f64::from(ticks) / 5760.);
+                let draws = model.scene.exposure_pose(seconds, self.seconds)?.into();
+                let camera = match &self.camera {
+                    Some(ModelCamera::File { key }) => Some(super::View::File(
+                        model.scene.camera_pose(key, seconds, self.seconds)?,
+                    )),
+                    _ => model.camera,
+                };
+                let pose = ModelFrame {
+                    draws,
+                    camera,
+                    exposure: None,
+                    ..model.clone()
+                };
+                Ok((pose, Some((endpoint, f32::from(ticks.abs()) / 5760.))))
+            })
     }
 }

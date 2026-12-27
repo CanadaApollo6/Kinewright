@@ -75,6 +75,18 @@ pub(crate) fn camera_panel(inverse_motion: bool, near: f32, far: f32) -> Vec<u8>
     glb(json, points)
 }
 
+#[cfg(test)]
+pub(crate) fn camera_aspect(aspect: Option<f64>) -> Vec<u8> {
+    let (mut json, points) = camera_data(false, 1., 8.);
+    let lens = &mut json["cameras"][0]["perspective"];
+    if let Some(aspect) = aspect {
+        lens["aspectRatio"] = aspect.into();
+    } else {
+        lens.as_object_mut().unwrap().remove("aspectRatio");
+    }
+    glb(json, points)
+}
+
 fn camera_data(inverse_motion: bool, near: f32, far: f32) -> (serde_json::Value, Vec<f32>) {
     use serde_json::json;
     let (mut json, mut points) = display();
@@ -135,6 +147,27 @@ pub(crate) fn camera_cutout() -> Vec<u8> {
 /// shrinks to zero and stays there. Both use the same static bind bounds.
 #[cfg(test)]
 pub(crate) fn shutter_edge(collapse: bool) -> Vec<u8> {
+    let (json, points) = shutter_data(collapse);
+    glb(json, points)
+}
+
+/// The first draw shrinks away halfway through an exposure. The second is
+/// a fixed display in front of it and must keep its screen in all samples.
+#[cfg(test)]
+pub(crate) fn shutter_stand() -> Vec<u8> {
+    use serde_json::json;
+    let (mut json, points) = shutter_data(true);
+    json["nodes"][0] = json!({"name":"Stand","mesh":0,"translation":[0,0,-1]});
+    json["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"Display","mesh":0}));
+    json["scenes"][0]["nodes"] = json!([0, 1, 2]);
+    glb(json, points)
+}
+
+#[cfg(test)]
+fn shutter_data(collapse: bool) -> (serde_json::Value, Vec<f32>) {
     use serde_json::json;
     let (mut json, mut points) = camera_data(false, 1., 8.);
     points[31] = 0.5;
@@ -147,7 +180,7 @@ pub(crate) fn shutter_edge(collapse: bool) -> Vec<u8> {
         points[35] = 0.;
         json["animations"][0]["samplers"][0]["interpolation"] = json!("STEP");
     }
-    glb(json, points)
+    (json, points)
 }
 
 /// Two instances of one panel. Its left quarter is cut out and its UV1

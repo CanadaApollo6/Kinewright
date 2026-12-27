@@ -148,9 +148,12 @@ fn the_shutter_averages_linear_light_and_coverage_without_looking_across_a_cut()
                 );
             }
         }
-        check_pick(&mut renderer, &doc, 15, (74, 72), false);
-        check_pick(&mut renderer, &doc, 15, (75, 72), true);
     }
+    check_pick(&mut renderer, &scene, 15, (74, 72), false);
+    check_pick(&mut renderer, &scene, 15, (75, 72), true);
+    scene.tracks[1].clips[0].effects.push(pick_mask());
+    check_pick(&mut renderer, &scene, 15, (120, 72), true);
+    check_pick(&mut renderer, &scene, 15, (147, 72), false);
 }
 
 // The convex polygons below come from projecting the four corners of
@@ -290,6 +293,38 @@ fn shutter_holds_the_camera_step_and_can_show_a_surface_collapsed_at_center() {
 }
 
 #[test]
+fn the_screen_survives_compaction_before_the_hdr_layer_is_faded() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let temp = TempDirectory::new("camera-stand");
+    let mut renderer = FrameRenderer::legacy_fixture(gpu);
+    let bytes = crate::model::fixture::shutter_stand();
+    let scene = crate::model::decode(&bytes, &|| false).unwrap();
+    let mut doc = file_camera(&temp, &mut renderer, bytes);
+    let part = &doc.model_assets[0].parts.as_ref().unwrap()[0];
+    assert_eq!(scene.screen_draw(part), Some(1));
+    doc.color_context = ColorContext::hdr_rec2020();
+    let sharp = center(&isolated(&mut renderer, &doc, 15));
+    assert!(sharp[0] > 0.4 && sharp[1] < 0.3 && sharp[3] > 0.99);
+    doc.tracks[1].clips[0].effects.extend([
+        effect(45, "model_shutter", &[("shutter_degrees", 360)]),
+        opacity(46, 50),
+    ]);
+    doc.validate().unwrap();
+    // The stand survives before frame 12. Its zero scale afterwards moves
+    // the display from packed record 1 to record 0. Its colour stays put.
+    let blurred = center(&isolated(&mut renderer, &doc, 15));
+    for (actual, reference) in blurred.into_iter().zip(sharp) {
+        assert!(
+            (actual - reference * 0.5).abs() < 0.002,
+            "{blurred:?} vs {sharp:?}"
+        );
+    }
+    check_pick(&mut renderer, &doc, 15, (120, 72), true);
+}
+
+#[test]
 fn shutter_keeps_a_held_anchor_but_blurs_the_continuous_half_of_a_move() {
     use KeyframeInterpolation::{Hold, Linear};
     let Some(gpu) = fixture_gpu_or_skip() else {
@@ -348,6 +383,34 @@ fn shutter_keeps_a_held_anchor_but_blurs_the_continuous_half_of_a_move() {
             "{x}: {alpha} vs {expected}"
         );
     }
+    // The right half can hold independently. A split immediately after
+    // the centre must give the same result, even with the ramp restored.
+    let x = "x_basis_points";
+    let clip = &mut doc.tracks[1].clips[0];
+    let id = clip.id;
+    clip.effects[0].keyframes.get_mut(x).unwrap().keyframes[1].interpolation = Hold;
+    let still = isolated(&mut renderer, &doc, 15);
+    for (x, expected) in [(74, 0.), (75, 1.), (164, 1.), (165, 0.)] {
+        let alpha = still.as_chunks::<4>().0[72 * 240 + x][3];
+        assert!(
+            (alpha - expected).abs() < 0.002,
+            "{x}: {alpha} vs {expected}"
+        );
+    }
+    doc.tracks[1].clips[0].effects[0]
+        .keyframes
+        .get_mut(x)
+        .unwrap()
+        .keyframes[1]
+        .interpolation = Linear;
+    Operation::SplitClip {
+        clip: id,
+        at: TimeCode(16),
+    }
+    .apply(&mut doc)
+    .unwrap();
+    doc.validate().unwrap();
+    assert_eq!(isolated(&mut renderer, &doc, 15), still);
 }
 
 #[test]
@@ -447,5 +510,147 @@ fn a_reversed_dolly_keeps_the_cutout_and_uses_the_shots_exposure_clock() {
             );
             assert!((pixel[0] - weight * sample(right - 50)[0]).abs() < 0.003);
         }
+    }
+}
+
+#[test]
+fn file_camera_exposes_the_moving_shadow_only_above_the_tilted_plane() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let temp = TempDirectory::new("camera-floor");
+    let mut renderer = FrameRenderer::legacy_fixture(gpu);
+    let mut doc = file_camera(
+        &temp,
+        &mut renderer,
+        crate::model::fixture::shutter_edge(false),
+    );
+    let panel = isolated(&mut renderer, &doc, 15);
+    let floor = |tilt, alpha| {
+        effect(
+            45,
+            "model_floor",
+            &[
+                ("opacity_basis_points", alpha),
+                ("softness_basis_points", 0),
+                ("tilt_tenths", tilt),
+            ],
+        )
+    };
+    // Relative to the bottom of the panel the eye is one unit up and
+    // four forward. At +20 degrees it is under the tilted receiver.
+    doc.tracks[1].clips[0].effects.push(floor(200, 6000));
+    assert_eq!(isolated(&mut renderer, &doc, 15), panel);
+    // Use eight sharp reference pictures. The light travels 64 degrees
+    // per frame and the shadow darkens from 28% at frame 11 to 92% at 13.
+    let mut reference = vec![0_f32; panel.len()];
+    for step in [-7, -5, -3, -1, 1, 3, 5, 7] {
+        let effects = &mut doc.tracks[1].clips[0].effects;
+        effects[0].parameters = ModelLook {
+            light_azimuth_tenths: -650 + step * 40,
+            ..ModelLook::default()
+        }
+        .parameters();
+        effects[1] = floor(-100, 6000 + step * 200);
+        for (sum, value) in reference.iter_mut().zip(isolated(&mut renderer, &doc, 15)) {
+            *sum += value / 8.;
+        }
+    }
+    let ramp = |lo, hi| AutomationCurve {
+        keyframes: [(11, lo), (13, hi)]
+            .map(|(at, value)| Keyframe {
+                at: TimeCode(at),
+                value,
+                interpolation: KeyframeInterpolation::Linear,
+                tangent_in: 0,
+                tangent_out: 0,
+            })
+            .to_vec(),
+        motion: None,
+    };
+    let effects = &mut doc.tracks[1].clips[0].effects;
+    effects[0]
+        .keyframes
+        .insert("light_azimuth_tenths".into(), ramp(-1290, -10));
+    effects[1]
+        .keyframes
+        .insert("opacity_basis_points".into(), ramp(2800, 9200));
+    effects.push(effect(46, "model_shutter", &[("shutter_degrees", 360)]));
+    doc.validate().unwrap();
+    let exposed = isolated(&mut renderer, &doc, 15);
+    let mut dark = 0;
+    for (i, (&actual, &expected)) in exposed.iter().zip(&reference).enumerate() {
+        assert!(
+            (actual - expected).abs() < 0.003,
+            "index {i}: {actual} vs {expected}"
+        );
+        if i % 4 == 3 && expected - panel[i] > 0.01 {
+            dark += 1;
+        }
+    }
+    assert!(dark > 100, "shadow only covers {dark} pixels");
+}
+
+#[test]
+fn wider_and_automatic_file_aspects_both_preserve_the_vertical_angle() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let temp = TempDirectory::new("camera-aspect");
+    let mut renderer = FrameRenderer::legacy_fixture(gpu);
+    // The 2x2 display fills half the vertical field. For 2:1 coverage
+    // trims the sides. For an omitted aspect the frame sets the width.
+    for aspect in [Some(2.), None] {
+        let doc = file_camera(
+            &temp,
+            &mut renderer,
+            crate::model::fixture::camera_aspect(aspect),
+        );
+        let sharp = isolated(&mut renderer, &doc, 15);
+        let pixels = sharp.as_chunks::<4>().0;
+        for (i, p) in pixels.iter().enumerate() {
+            let hit = (84..156).contains(&(i % 240)) && (36..108).contains(&(i / 240));
+            assert_eq!(p[3] > 0.5, hit, "pixel {i} for {aspect:?}");
+        }
+        check_pick(&mut renderer, &doc, 15, (83, 72), false);
+        check_pick(&mut renderer, &doc, 15, (84, 72), true);
+    }
+}
+
+#[test]
+fn no_contact_above_the_horizon_hides_both_the_product_and_shadow() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let temp = TempDirectory::new("camera-horizon");
+    let mut renderer = FrameRenderer::legacy_fixture(gpu);
+    let mut doc = display(&temp, &mut renderer, crate::model_screen_fixture());
+    set_camera(
+        &mut doc,
+        ModelCamera::Matched(MatchedCamera {
+            lens_um: 36_000,
+            tilt_mdeg: 0,
+            yaw_mdeg: 0,
+            roll_mdeg: 0,
+            center_x_ppm: 500_000,
+            center_y_ppm: 500_000,
+        }),
+    );
+    doc.tracks[1].clips[0].effects.push(effect(
+        45,
+        "model_floor",
+        &[("opacity_basis_points", 7500)],
+    ));
+    for y_basis_points in [7500, 2500, 5000] {
+        doc.tracks[1].clips[0].effects[0].parameters = ModelLook {
+            scale_basis_points: 4500,
+            y_basis_points,
+            ..ModelLook::default()
+        }
+        .parameters();
+        let image = isolated(&mut renderer, &doc, 3);
+        let visible = y_basis_points == 7500;
+        assert_eq!(image.as_chunks::<4>().0.iter().any(|p| p[3] > 0.), visible);
+        check_pick(&mut renderer, &doc, 3, (120, 104), visible);
     }
 }

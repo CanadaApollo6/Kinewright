@@ -3,9 +3,10 @@
 use super::{Compositor, OUTPUT_FORMAT};
 
 pub(super) struct Accumulation {
-    first: bool,
-    target: wgpu::TextureView,
-    source: wgpu::BindGroup,
+    pub(super) first: bool,
+    pub(super) samples: u32,
+    pub(super) target: wgpu::TextureView,
+    pub(super) source: wgpu::BindGroup,
 }
 
 impl Compositor {
@@ -49,15 +50,9 @@ impl Compositor {
         })
     }
 
-    pub(super) fn accumulate_pose(
-        &self,
-        source: &wgpu::TextureView,
-        target: &wgpu::TextureView,
-        first: bool,
-    ) -> Accumulation {
+    pub(super) fn shutter_source(&self, source: &wgpu::TextureView) -> wgpu::BindGroup {
         let pipeline = self.shutter_pipeline();
-        let source = self
-            .gpu
+        self.gpu
             .device
             .create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Model exposure sample"),
@@ -66,12 +61,7 @@ impl Compositor {
                     binding: 0,
                     resource: wgpu::BindingResource::TextureView(source),
                 }],
-            });
-        Accumulation {
-            first,
-            target: target.clone(),
-            source,
-        }
+            })
     }
 
     pub(super) fn integrate_pose(&self, encoder: &mut wgpu::CommandEncoder, step: &Accumulation) {
@@ -95,6 +85,8 @@ impl Compositor {
         });
         pass.set_pipeline(self.shutter_pipeline());
         pass.set_bind_group(0, &step.source, &[]);
-        pass.draw(0..3, 0..1);
+        // Repeated centre samples at a cut share the resolved image. Keep
+        // the same order and half-float additions as eight separate passes.
+        pass.draw(0..3, 0..step.samples);
     }
 }
