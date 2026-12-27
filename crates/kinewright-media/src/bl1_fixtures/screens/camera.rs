@@ -500,7 +500,9 @@ fn a_reversed_dolly_keeps_the_cutout_and_uses_the_shots_exposure_clock() {
             (right - 80, 0.),
             (right - 68, 0.5),
             (right - 50, 1.),
+            (right - 4, 0.75),
             (right, 0.5),
+            (right + 4, 0.25),
             (right + 8, 0.),
         ] {
             let pixel = sample(x);
@@ -520,12 +522,9 @@ fn file_camera_exposes_the_moving_shadow_only_above_the_tilted_plane() {
     };
     let temp = TempDirectory::new("camera-floor");
     let mut renderer = FrameRenderer::legacy_fixture(gpu);
-    let mut doc = file_camera(
-        &temp,
-        &mut renderer,
-        crate::model::fixture::shutter_edge(false),
-    );
-    let panel = isolated(&mut renderer, &doc, 15);
+    let mut doc = file_camera(&temp, &mut renderer, crate::model_camera_fixture());
+    doc.fps = Rational::new(12, 1).unwrap();
+    let panel = isolated(&mut renderer, &doc, 9);
     let floor = |tilt, alpha| {
         effect(
             45,
@@ -540,24 +539,34 @@ fn file_camera_exposes_the_moving_shadow_only_above_the_tilted_plane() {
     // Relative to the bottom of the panel the eye is one unit up and
     // four forward. At +20 degrees it is under the tilted receiver.
     doc.tracks[1].clips[0].effects.push(floor(200, 6000));
-    assert_eq!(isolated(&mut renderer, &doc, 15), panel);
-    // Use eight sharp reference pictures. The light travels 64 degrees
-    // per frame and the shadow darkens from 28% at frame 11 to 92% at 13.
+    assert_eq!(isolated(&mut renderer, &doc, 9), panel);
+    doc.tracks[1].clips[0].effects[1] = floor(-100, 6000);
+    // At 12 fps the dolly moves 32 px per frame across the panel.
+    // Each shutter midpoint is a whole frame on a 192 fps reference
+    // timeline. The light turns 64 degrees per frame at 12 fps.
+    let mut sharp = doc.clone();
+    sharp.fps = Rational::new(192, 1).unwrap();
+    sharp.duration = TimeCode(110);
+    sharp.tracks[1].clips[0].source_range.end = TimeCode(107);
+    sharp.validate().unwrap();
     let mut reference = vec![0_f32; panel.len()];
     for step in [-7, -5, -3, -1, 1, 3, 5, 7] {
-        let effects = &mut doc.tracks[1].clips[0].effects;
+        let effects = &mut sharp.tracks[1].clips[0].effects;
         effects[0].parameters = ModelLook {
             light_azimuth_tenths: -650 + step * 40,
             ..ModelLook::default()
         }
         .parameters();
         effects[1] = floor(-100, 6000 + step * 200);
-        for (sum, value) in reference.iter_mut().zip(isolated(&mut renderer, &doc, 15)) {
+        for (sum, value) in reference
+            .iter_mut()
+            .zip(isolated(&mut renderer, &sharp, 99 + step))
+        {
             *sum += value / 8.;
         }
     }
     let ramp = |lo, hi| AutomationCurve {
-        keyframes: [(11, lo), (13, hi)]
+        keyframes: [(5, lo), (7, hi)]
             .map(|(at, value)| Keyframe {
                 at: TimeCode(at),
                 value,
@@ -577,14 +586,14 @@ fn file_camera_exposes_the_moving_shadow_only_above_the_tilted_plane() {
         .insert("opacity_basis_points".into(), ramp(2800, 9200));
     effects.push(effect(46, "model_shutter", &[("shutter_degrees", 360)]));
     doc.validate().unwrap();
-    let exposed = isolated(&mut renderer, &doc, 15);
+    let exposed = isolated(&mut renderer, &doc, 9);
     let mut dark = 0;
     for (i, (&actual, &expected)) in exposed.iter().zip(&reference).enumerate() {
         assert!(
             (actual - expected).abs() < 0.003,
             "index {i}: {actual} vs {expected}"
         );
-        if i % 4 == 3 && expected - panel[i] > 0.01 {
+        if i % 4 == 3 && i / (240 * 4) >= 117 && expected > 0.01 {
             dark += 1;
         }
     }

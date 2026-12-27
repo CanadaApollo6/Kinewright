@@ -277,6 +277,17 @@ impl Compositor {
         if poses.is_empty() {
             return Ok(self.dummy_accumulator.0.clone());
         }
+        // Finish device checks before queuing any draw parameter writes.
+        if poses.iter().any(|p| p.receiver.is_some()) {
+            floor::check_size(self)?;
+        }
+        if std::mem::size_of_val(records.as_slice()) as u64
+            > self.gpu.device.limits().max_buffer_size
+        {
+            return Err(MediaError::Backend(
+                "Model uniforms exceed device limits".into(),
+            ));
+        }
         let binding = if let Some((_, render)) = picture
             && poses.iter().any(|p| p.screen_index.is_some())
         {
@@ -328,8 +339,7 @@ impl Compositor {
             let floor = pose
                 .receiver
                 .as_ref()
-                .map(|receiver| floor::stage(self, receiver, staging.models))
-                .transpose()?;
+                .map(|receiver| floor::stage(self, receiver, staging.models));
             staging
                 .sources
                 .push(SourcePass::Model(staging.models.len()));

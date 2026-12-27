@@ -190,6 +190,11 @@ impl Camera {
             DVec4::new(sx * w, sy * h, tx * w + w - 2.0 * px, ty * h - h + 2.0 * py)
                 .as_vec4()
                 .to_array();
+        if !camera.projection.into_iter().all(f32::is_finite) {
+            return Err(MediaError::Backend(
+                "The model camera is outside the projection range.".into(),
+            ));
+        }
         Ok(camera)
     }
 

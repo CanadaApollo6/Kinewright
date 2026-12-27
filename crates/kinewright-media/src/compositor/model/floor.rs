@@ -112,21 +112,21 @@ pub(super) fn receiver(
     })
 }
 
-pub(super) fn stage(
-    compositor: &Compositor,
-    receiver: &Receiver,
-    earlier: &[super::Pass],
-) -> Result<Pass, MediaError> {
+pub(super) fn check_size(compositor: &Compositor) -> Result<(), MediaError> {
+    if u32::from(SIDE) > compositor.gpu.device.limits().max_texture_dimension_2d {
+        return Err(MediaError::Backend(
+            "Model floor exceeds device limits".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn stage(compositor: &Compositor, receiver: &Receiver, earlier: &[super::Pass]) -> Pass {
     let cache = compositor
         .model_pipelines
         .floor
         .get_or_init(Pipelines::default);
     let gpu = &compositor.gpu;
-    if u32::from(SIDE) > gpu.device.limits().max_texture_dimension_2d {
-        return Err(MediaError::Backend(
-            "Model floor exceeds device limits".into(),
-        ));
-    }
     let graphics = cache
         .graphics
         .get_or_init(|| Arc::new(Graphics::new(compositor)));
@@ -158,14 +158,14 @@ pub(super) fn stage(
             resource: buffer.as_entire_binding(),
         }],
     });
-    Ok(Pass {
+    Pass {
         graphics: Arc::clone(graphics),
         mask,
         scratch,
         _staging: gpu.ledger.charge((), buffer.size()),
         _parameters: buffer,
         uniforms,
-    })
+    }
 }
 
 impl Pass {
