@@ -3031,6 +3031,56 @@ mod tests {
         }
     }
 
+    fn check_picture_packets(codec: &str, extension: &str, count: i64) {
+        let directory = TempDirectory::new("picture-packets");
+        let path = directory.path(&format!("frames.{extension}"));
+        run_ffmpeg(
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=32x24:r=5",
+                "-frames:v",
+                &count.to_string(),
+                "-c:v",
+                codec,
+                "-threads",
+                "1",
+            ],
+            &path,
+        );
+        let local = crate::decode::probe_path(&path, kinewright_core::AssetId(1)).unwrap();
+        let input = crate::decode::media_input(&path).unwrap();
+        let reported = input.stream(0).unwrap().frames();
+        assert_eq!(reported, if extension == "mkv" { 0 } else { count });
+        let probe = source(&path).probe(running()).unwrap();
+        let kind = if count == 1 {
+            MediaKind::Image
+        } else {
+            MediaKind::Video
+        };
+        assert_eq!(local.kind, kind);
+        assert_eq!(local.duration, TimeCode(count));
+        assert_eq!(probe.kind, local.kind, "{codec} {extension} {count} packets");
+        assert_eq!(probe.fps, local.fps);
+        assert_eq!(probe.duration, local.duration);
+    }
+
+    #[test]
+    fn certified_png_with_unknown_frame_count_matches_local_probe() {
+        for count in [1, 3] {
+            check_picture_packets("png", "mkv", count);
+        }
+    }
+
+    #[test]
+    fn certified_mjpeg_movie_matches_local_probe() {
+        for count in [1, 3] {
+            check_picture_packets("mjpeg", "mov", count);
+            check_picture_packets("mjpeg", "mkv", count);
+        }
+    }
+
     #[test]
     fn ms1_png_pipe_rejects_second_or_different_stream_before_parser_entry() {
         let directory = TempDirectory::new("ms1-still-header");
