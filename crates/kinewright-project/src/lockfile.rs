@@ -900,6 +900,22 @@ enum ClaimFor<'a> {
     Decisions(&'a Path),
 }
 
+fn another_decision_project(parent: &Path, identity: &Path) -> io::Result<bool> {
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.file_name() != identity.file_name()
+            && path.file_stem() == identity.file_stem()
+            && entry.file_type()?.is_file()
+            && crate::decisions::read_candidate(&path, &identity.with_file_name(entry.file_name()))
+                .is_ok()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[allow(clippy::too_many_lines)]
 fn acquire_with_recovery_policy(
     project_path: &Path,
@@ -922,9 +938,16 @@ fn acquire_with_recovery_policy(
             .ok_or_else(|| LockfileError::Identity("missing project parent".into()))?,
     )
     .map_err(|e| LockfileError::Io(e.to_string()))?;
-    if decisions {
-        // Validate before creating the permanent lock or reclaiming an unreadable
-        // notice. The terminal reads the project again under the acquired claim.
+    let lock_io = parent
+        .io_path()
+        .join(lock_path.file_name().expect("lock filename"));
+    // A live writer may be halfway through an in-place save. Check an existing
+    // lock first, but never create a permanent lock for an invalid project.
+    let validate_under_lock = decisions
+        && lock_io
+            .try_exists()
+            .map_err(|e| LockfileError::Io(e.to_string()))?;
+    let validate_project = || {
         let filename = identity
             .file_name()
             .ok_or_else(|| LockfileError::Identity("missing project filename".into()))?;
@@ -935,10 +958,11 @@ fn acquire_with_recovery_policy(
             ));
         }
         crate::decisions::read_candidate(&path, &identity).map_err(LockfileError::Identity)?;
+        Ok(())
+    };
+    if decisions && !validate_under_lock {
+        validate_project()?;
     }
-    let lock_io = parent
-        .io_path()
-        .join(lock_path.file_name().expect("lock filename"));
     let discovery_io = parent
         .io_path()
         .join(discovery_path.file_name().expect("discovery filename"));
@@ -959,7 +983,11 @@ fn acquire_with_recovery_policy(
         #[cfg(any(test, feature = "test-util"))]
         crate::test_hook("before_lock_open");
         let mut options = File::options();
-        options.read(true).write(true).create(true).truncate(false);
+        options
+            .read(true)
+            .write(true)
+            .create(!validate_under_lock)
+            .truncate(false);
         // N-b (Unix): a link planted after the check above is never
         // followed — the open fails instead of creating the link's target.
         #[cfg(unix)]
@@ -1022,6 +1050,9 @@ fn acquire_with_recovery_policy(
         }
         // Holding the flock: every exit below goes through the guard.
         let guard = FlockGuard::held(file);
+        if validate_under_lock {
+            validate_project()?;
+        }
         // Holding the flock: sweep our own stale publish temps first.
         sweep_discovery_temps(&discovery_io);
         #[cfg(any(test, feature = "test-util"))]
@@ -1053,6 +1084,15 @@ fn acquire_with_recovery_policy(
             },
             other => other,
         })?;
+        if decisions
+            && unreadable
+            && another_decision_project(&parent.io_path(), &identity)
+                .map_err(|e| LockfileError::Io(e.to_string()))?
+        {
+            return Err(LockfileError::Identity(
+                "Two projects with the same name share an unreadable recovery notice. Open the intended project in the editor.".into(),
+            ));
+        }
         claim.reclaimed_from.clone_from(&previous);
         #[cfg(any(test, feature = "test-util"))]
         crate::test_hook("after_flock_before_publish");

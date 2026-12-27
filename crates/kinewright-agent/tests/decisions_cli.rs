@@ -389,3 +389,56 @@ fn opening_incidents_as_decisions_preserves_an_unreadable_discovery() {
     assert_eq!(fs::read(&discovery).unwrap(), b"interrupted claim");
     assert!(!fixture.log.exists());
 }
+
+#[test]
+fn a_live_editor_takes_precedence_over_a_partly_written_project() {
+    let fixture = Fixture::new();
+    let owner = acquire_gui_project_lock(&fixture.project).unwrap().handle;
+    let claim = fs::read(&owner.discovery).unwrap();
+    fs::write(&fixture.project, b"{").unwrap();
+    let result = fixture.run(&[]);
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("/decisions"),
+        "{result:?}"
+    );
+    assert_eq!(fs::read(&owner.discovery).unwrap(), claim);
+    assert!(!fixture.log.exists());
+    owner.release().unwrap();
+    let invalid = fixture.run(&[]);
+    assert!(!invalid.status.success());
+    fixture.released();
+    assert!(!fixture.log.exists());
+}
+
+#[test]
+fn an_ambiguous_unreadable_claim_is_left_for_the_editor() {
+    let fixture = Fixture::new();
+    let discovery = discovery_path_for_project(Some(&fixture.project)).unwrap();
+    fs::write(&discovery, b"partial notice").unwrap();
+    let other = fixture.project.with_extension("json");
+    fs::write(&other, PROJECT).unwrap();
+    for path in [&other, &fixture.project] {
+        let result = fixture
+            .command(BIN)
+            .arg("decisions")
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("same name"),
+            "{result:?}"
+        );
+        assert_eq!(fs::read(&discovery).unwrap(), b"partial notice");
+        assert!(!fixture.log.exists());
+    }
+    fs::write(&other, b"unrelated text").unwrap();
+    let result = fixture.run(&[]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&result.stderr).unwrap()["previous_unreadable"],
+        true
+    );
+    fixture.released();
+}
