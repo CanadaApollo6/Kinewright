@@ -21,9 +21,6 @@ mod worker;
 use ui::{Panel, Scripts};
 use worker::{Access, Action, Output, Render, Request, STALE, Setup, Start, Worker};
 
-#[cfg(test)]
-mod tests;
-
 #[derive(Default)]
 pub(crate) struct Workflow {
     pending: Option<Pending>,
@@ -551,3 +548,6 @@ impl KinewrightApp {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

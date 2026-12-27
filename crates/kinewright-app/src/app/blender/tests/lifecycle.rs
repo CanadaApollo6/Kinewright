@@ -1,5 +1,6 @@
 use super::super::{Progress, STALE};
 use super::*;
+use tests::wait_for_signal;
 
 #[test]
 fn tab_switch_keeps_setup_in_the_owning_project() {
@@ -63,7 +64,7 @@ fn render_keeps_running_in_another_tab_and_publishes_only_on_return() {
             Action::Import(..) => Ok(Output::Scene(scene(), info(), None)),
             Action::Render(..) => {
                 started.send(()).unwrap();
-                waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+                wait_for_signal(&waiting);
                 assert!(!cancelled());
                 Ok(Output::Asset(asset(&take), false, false))
             }
@@ -71,7 +72,7 @@ fn render_keeps_running_in_another_tab_and_publishes_only_on_return() {
         }),
     );
     bench.press("Render", dialog);
-    ready.recv_timeout(Duration::from_secs(10)).unwrap();
+    wait_for_signal(&ready);
     bench.app.new_project();
     finish.send(()).unwrap();
     drop(std::mem::take(&mut bench.app.media_workers));
@@ -249,16 +250,16 @@ fn closing_an_unfocused_project_stops_its_worker() {
     let (stopped, result) = crossbeam_channel::bounded(1);
     bench.app.focused_mut().blender.responder = Some(Arc::new(move |_, _, cancelled| {
         started.send(()).unwrap();
-        wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        wait_for_signal(&wait);
         stopped.send(cancelled()).unwrap();
         Ok(Output::Scene(scene(), info(), None))
     }));
     bench.app.import_media_path(scene().source_path.into());
-    ready.recv_timeout(Duration::from_secs(10)).unwrap();
+    wait_for_signal(&ready);
     bench.app.new_project();
     bench.app.close_project(owner);
     finish.send(()).unwrap();
-    assert!(result.recv_timeout(Duration::from_secs(10)).unwrap());
+    assert!(wait_for_signal(&result));
     bench.settle();
     assert_eq!(bench.app.projects.len(), 1);
     assert!(bench.document().blender_scenes.is_empty());
@@ -296,12 +297,12 @@ fn save_as_keeps_a_cancelling_ui_job_visible_until_the_worker_exits() {
     let (finish, wait) = crossbeam_channel::bounded(1);
     bench.app.focused_mut().blender.responder = Some(Arc::new(move |_, _, cancelled| {
         started.send(()).unwrap();
-        wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        wait_for_signal(&wait);
         assert!(cancelled());
         Err("Blender cancelled.".into())
     }));
     bench.app.import_media_path(scene().source_path.into());
-    ready.recv_timeout(Duration::from_secs(10)).unwrap();
+    wait_for_signal(&ready);
     bench.app.focused_mut().blender.active_job = Some((
         owner,
         Progress {
@@ -489,4 +490,14 @@ fn repeated_conflicts_stop_publishing_without_changing_the_timeline() {
         bench.document().tracks[0].clips[0].timeline_start,
         TimeCode(3)
     );
+}
+
+#[cfg(test)]
+mod tests {
+    #[track_caller]
+    pub(super) fn wait_for_signal<T>(receiver: &crossbeam_channel::Receiver<T>) -> T {
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("Blender test worker signal within 10 seconds")
+    }
 }
