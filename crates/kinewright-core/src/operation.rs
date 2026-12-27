@@ -24,8 +24,8 @@ use crate::{
     ColorContext, ColorDescription, ColorProvenance, CompositeId, Document, Effect, EffectId,
     FrameRounding, FreezeFrame, IncidentCode, IncidentSubject, Keyframe, KeyframeInterpolation,
     LinkId, LutAsset, LutAssetId, MARKER_COLOR_TOKEN_COUNT, Marker, MarkerId, MediaAsset, MediaBin,
-    MediaSourceFingerprint, ModelAsset, ModelAssetId, ModelClip, ModelScreen, PanLaw, ParamValue,
-    RelinkCandidate, SolidColor, StringOut, StringOutId, SyncGroup, SyncGroupId,
+    MediaSourceFingerprint, ModelAsset, ModelAssetId, ModelCamera, ModelClip, ModelScreen, PanLaw,
+    ParamValue, RelinkCandidate, SolidColor, StringOut, StringOutId, SyncGroup, SyncGroupId,
     TRACK_AUTOMATION_PARAMETERS, TRACK_MIX_GAIN_MAX, TRACK_MIX_GAIN_MIN, TRACK_MIX_PAN_MAX,
     TRACK_MIX_PAN_MIN, ThreePointMode, TimeCode, TimeMappingError, Title, TitleAlignment,
     TitleAnimation, TitleParameterKind, TitlePosition, Track, TrackId, TrackKind, TrackMix,
@@ -687,6 +687,13 @@ pub enum Operation {
         #[serde(deserialize_with = "deserialize_required")]
         #[schemars(required, with = "RequiredNullable<ModelScreen>")]
         screen: Option<ModelScreen>,
+    },
+    /// Select a matched or file camera, or restore the fitted view with `null`.
+    SetModelCamera {
+        clip: ClipId,
+        #[serde(deserialize_with = "deserialize_required")]
+        #[schemars(required, with = "RequiredNullable<ModelCamera>")]
+        camera: Option<ModelCamera>,
     },
     /// Place particles on a video track. The preset supplies missing
     /// controls of the `particles` effect. Change and key them there.
@@ -1804,6 +1811,8 @@ pub enum OpError {
     },
     #[error("clip {clip} needs model part {part:?}")]
     ModelPartMissing { clip: ClipId, part: String },
+    #[error("clip {clip} needs model camera {key:?}")]
+    ModelCameraMissing { clip: ClipId, key: String },
     #[error("clip {clip} still uses model {model_asset}")]
     ModelAssetInUse {
         model_asset: ModelAssetId,
@@ -2278,19 +2287,13 @@ pub(crate) fn apply_edit(operation: &Operation, doc: &mut Document) -> Result<()
             crate::model_look::starting_effects(effects.clone())?,
         ),
         Operation::SetModelScreen { clip, screen } => {
-            let (track, index) = find_clip(doc, *clip)?;
-            let content = &mut doc.tracks[track].clips[index].content;
-            let asset = content.model_asset().ok_or(OpError::InvalidModel {
-                clip: *clip,
-                reason: "only a model clip can show a shot on a surface",
-            })?;
-            *content = ClipContent::Model(match screen {
-                Some(screen) => ModelClip::Screen {
-                    asset,
-                    screen: Box::new(screen.clone()),
-                },
-                None => ModelClip::Plain(asset),
-            });
+            let model = model_clip_mut(doc, *clip)?;
+            *model = ModelClip::assigned(model.asset(), model.camera(), screen.as_ref());
+            Ok(())
+        }
+        Operation::SetModelCamera { clip, camera } => {
+            let model = model_clip_mut(doc, *clip)?;
+            *model = ModelClip::assigned(model.asset(), camera.as_ref(), model.screen());
             Ok(())
         }
         Operation::AddParticleClip {
@@ -5692,6 +5695,17 @@ fn set_clip_audio(
     Ok(())
 }
 
+fn model_clip_mut(doc: &mut Document, clip: ClipId) -> Result<&mut ModelClip, OpError> {
+    let (track, index) = find_clip(doc, clip)?;
+    match &mut doc.tracks[track].clips[index].content {
+        ClipContent::Model(model) => Ok(model),
+        _ => Err(OpError::InvalidModel {
+            clip,
+            reason: "only a model clip can have a screen or camera",
+        }),
+    }
+}
+
 pub(crate) fn find_clip(doc: &Document, id: ClipId) -> Result<(usize, usize), OpError> {
     doc.tracks
         .iter()
@@ -7439,6 +7453,7 @@ impl OpError {
             | Self::UnknownModelAsset { .. }
             | Self::ModelAnimationMissing { .. }
             | Self::ModelPartMissing { .. }
+            | Self::ModelCameraMissing { .. }
             | Self::UnknownLutAsset { .. }
             | Self::MissingTransition { .. }
             | Self::MissingComposite { .. } => IncidentFamily::Missing,
@@ -7606,6 +7621,7 @@ impl Operation {
             | Self::TrimRemappedClip { clip, .. }
             | Self::SetShapeKind { clip, .. }
             | Self::SetModelScreen { clip, .. }
+            | Self::SetModelCamera { clip, .. }
             | Self::SetClipParent { clip, .. } => IncidentSubject::Clip(*clip),
             // A roll edit addresses two adjacent clips; the left one is the
             // edit's own anchor and is the subject both sides dedup on.
@@ -7801,7 +7817,7 @@ mod tests {
     /// another fails here instead of cancelling out against another move
     /// (review-2 S4, review-1 N2). It is transcribed from
     /// `docs/IN1B-ERROR-MIGRATION.md`'s Appendix A, not from the accessor.
-    const APPENDIX_A: [(&str, &str); 217] = [
+    const APPENDIX_A: [(&str, &str); 218] = [
         ("InvalidMotionTrack", "Malformed"),
         ("MissingMotionTrack", "Missing"),
         ("MotionTrackInUse", "Structure"),
@@ -8015,6 +8031,7 @@ mod tests {
         ("InvalidModelAsset", "Malformed"),
         ("ModelAnimationMissing", "Missing"),
         ("ModelPartMissing", "Missing"),
+        ("ModelCameraMissing", "Missing"),
         ("ModelAssetInUse", "Structure"),
         ("ModelAssetIdExhausted", "Internal"),
         ("ModelOnAudioTrack", "Placement"),
@@ -8028,7 +8045,7 @@ mod tests {
     /// Read off `Operation`'s own declaration — which id fields the variant
     /// carries — rather than off the accessor, so a variant that answers with
     /// the wrong kind fails here (review-2 S4).
-    const OPERATION_SUBJECTS: [(&str, &str); 95] = [
+    const OPERATION_SUBJECTS: [(&str, &str); 96] = [
         ("SetMotionTrack", "Project"),
         ("AddAsset", "Asset"),
         ("RelinkAsset", "Asset"),
@@ -8124,6 +8141,7 @@ mod tests {
         ("RemoveModelAsset", "Project"),
         ("AddModelClip", "Track"),
         ("SetModelScreen", "Clip"),
+        ("SetModelCamera", "Clip"),
     ];
 
     /// `IN1b` §9 clause 1: the match is exhaustive over all `OpError`
@@ -8152,10 +8170,10 @@ mod tests {
             .collect();
         assert_eq!(
             declared.len(),
-            217,
-            "Appendix A names 217 distinct variants"
+            218,
+            "Appendix A names 218 distinct variants"
         );
-        assert_eq!(implemented.len(), 217, "the accessor names 217 variants");
+        assert_eq!(implemented.len(), 218, "the accessor names 218 variants");
         for (variant, family) in &declared {
             assert_eq!(
                 implemented.get(variant),
@@ -8382,8 +8400,8 @@ mod tests {
             .iter()
             .map(|(variant, kind)| ((*variant).to_owned(), (*kind).to_owned()))
             .collect();
-        assert_eq!(declared.len(), 95, "`Operation` has 95 distinct variants");
-        assert_eq!(implemented.len(), 95, "the accessor covers every variant");
+        assert_eq!(declared.len(), 96, "`Operation` has 96 distinct variants");
+        assert_eq!(implemented.len(), 96, "the accessor covers every variant");
         for (variant, kind) in &declared {
             assert_eq!(
                 implemented.get(variant),

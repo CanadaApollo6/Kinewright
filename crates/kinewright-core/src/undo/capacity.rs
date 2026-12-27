@@ -13,7 +13,7 @@ use crate::{
     TimeRemapFractions, Title, Track, TrackId, TrackKind, TrackMix, Transition,
 };
 use crate::{
-    AudioEdit, ModelClip, ModelScreen, MotionTiming, SampleAudio, SampleEnvelope,
+    AudioEdit, ModelCamera, ModelClip, ModelScreen, MotionTiming, SampleAudio, SampleEnvelope,
     SourceAudioSettings,
 };
 use std::{collections::BTreeMap, mem::size_of, path::PathBuf};
@@ -92,6 +92,7 @@ inline!(
     AudioBusId,
     LutAssetId,
     ModelAssetId,
+    crate::MatchedCamera,
     LinkId,
     CompositeId,
     TimeCode,
@@ -464,9 +465,28 @@ fields!(ModelAsset {
     triangles,
     animation,
     ignored_extensions,
-    parts
+    parts,
+    cameras
 });
 fields!(ModelScreen { part, shot });
+impl Heap for ModelCamera {
+    fn measured(&self, layout: Allocation) -> Result<u64, Error> {
+        match self {
+            Self::Matched(camera) => camera.measured(layout),
+            Self::File { key } => key.measured(layout),
+        }
+    }
+}
+impl Preserve for ModelCamera {
+    fn copied(&self, layout: Allocation) -> Self {
+        match self {
+            Self::Matched(camera) => Self::Matched(*camera),
+            Self::File { key } => Self::File {
+                key: key.copied(layout),
+            },
+        }
+    }
+}
 impl Heap for ModelClip {
     fn measured(&self, layout: Allocation) -> Result<u64, Error> {
         match self {
@@ -474,6 +494,15 @@ impl Heap for ModelClip {
             Self::Screen { asset, screen } => {
                 sum([asset.measured(layout), screen.measured(layout)])
             }
+            Self::Camera {
+                asset,
+                camera,
+                screen,
+            } => sum([
+                asset.measured(layout),
+                camera.measured(layout),
+                screen.measured(layout),
+            ]),
         }
     }
 }
@@ -483,6 +512,15 @@ impl Preserve for ModelClip {
             Self::Plain(asset) => Self::Plain(*asset),
             Self::Screen { asset, screen } => Self::Screen {
                 asset: *asset,
+                screen: screen.copied(layout),
+            },
+            Self::Camera {
+                asset,
+                camera,
+                screen,
+            } => Self::Camera {
+                asset: *asset,
+                camera: camera.copied(layout),
                 screen: screen.copied(layout),
             },
         }
@@ -1126,6 +1164,9 @@ impl Heap for Operation {
             }
             Self::SetModelScreen { clip, screen } => {
                 sum([clip.measured(layout), screen.measured(layout)])
+            }
+            Self::SetModelCamera { clip, camera } => {
+                sum([clip.measured(layout), camera.measured(layout)])
             }
             Self::SetClipParent {
                 clip,

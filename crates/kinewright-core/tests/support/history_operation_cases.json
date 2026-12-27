@@ -10061,6 +10061,143 @@
       }
     }
   },
+  "SetModelCamera": {
+    "document": {
+      "color_context": {
+        "delivery": {
+          "bit_depth": 8,
+          "confidence_basis_points": 10000,
+          "matrix": "bt709",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "limited",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "monitoring": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "pipeline_state": "managed_sdr_v1",
+        "working": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "linear",
+          "white_point": "d65"
+        }
+      },
+      "composites": [
+        {
+          "duration": 0,
+          "fps": {
+            "denominator": 1,
+            "numerator": 30
+          },
+          "id": 3,
+          "name": "Display",
+          "resolution": [
+            1920,
+            1080
+          ],
+          "tracks": []
+        }
+      ],
+      "duration": 40,
+      "fps": {
+        "denominator": 1,
+        "numerator": 30
+      },
+      "media_pool": [],
+      "model_assets": [
+        {
+          "animation": "Spin",
+          "byte_len": 144,
+          "cameras": [
+            "Wide#123456789abcdef0123456789abcdef0"
+          ],
+          "id": 1,
+          "ignored_extensions": [],
+          "parts": [
+            "Display#abcdabcdabcdabcdabcdabcdabcdabcd"
+          ],
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "source_path": "/original/phone.glb",
+          "title": "Phone",
+          "triangles": 4
+        }
+      ],
+      "resolution": [
+        1920,
+        1080
+      ],
+      "tracks": [
+        {
+          "clips": [
+            {
+              "asset": 0,
+              "content": {
+                "model": {
+                  "asset": 1,
+                  "screen": {
+                    "part": "Display#abcdabcdabcdabcdabcdabcdabcdabcd",
+                    "shot": 3
+                  }
+                }
+              },
+              "effects": [
+                {
+                  "id": 1,
+                  "name": "model",
+                  "parameters": {
+                    "lens_mm": 50,
+                    "light_azimuth_tenths": -350,
+                    "light_basis_points": 10000,
+                    "light_elevation_tenths": 450,
+                    "rotation_x_tenths": 0,
+                    "rotation_y_tenths": 0,
+                    "rotation_z_tenths": 0,
+                    "scale_basis_points": 10000,
+                    "surround_basis_points": 10000,
+                    "x_basis_points": 5000,
+                    "y_basis_points": 5000
+                  }
+                }
+              ],
+              "id": 1,
+              "source_range": {
+                "end": 40,
+                "start": 0
+              },
+              "timeline_start": 0,
+              "transition_in": null
+            }
+          ],
+          "id": 1,
+          "kind": "Video"
+        }
+      ]
+    },
+    "operation": {
+      "SetModelCamera": {
+        "camera": {
+          "file": {
+            "key": "Wide#123456789abcdef0123456789abcdef0"
+          }
+        },
+        "clip": 1
+      }
+    }
+  },
   "SetModelScreen": {
     "document": {
       "color_context": {

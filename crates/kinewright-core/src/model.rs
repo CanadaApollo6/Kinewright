@@ -491,6 +491,14 @@ impl ClipContent {
     }
 
     #[must_use]
+    pub fn model_camera(&self) -> Option<&crate::ModelCamera> {
+        match self {
+            Self::Model(model) => model.camera(),
+            _ => None,
+        }
+    }
+
+    #[must_use]
     pub fn model_screen(&self) -> Option<&crate::ModelScreen> {
         match self {
             Self::Model(model) => model.screen(),

@@ -51,6 +51,7 @@ fn asset(digest: &str) -> ModelAsset {
         animation: Some("Spin".into()),
         ignored_extensions: vec!["EXAMPLE_material".into()],
         parts: None,
+        cameras: None,
     }
 }
 
