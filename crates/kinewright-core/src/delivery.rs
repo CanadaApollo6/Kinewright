@@ -989,9 +989,7 @@ pub fn document_for_delivery_variant(
     };
     let mut output = document.clone();
     output.resolution = resolution;
-    for clip in output.tracks.iter_mut().flat_map(|track| &mut track.clips) {
-        reframes.apply(clip)?;
-    }
+    reframes.apply_to_video(&mut output.tracks)?;
     for shot in &mut output.composites {
         if !reframes.laid_out.contains(&shot.id) {
             continue;
@@ -1005,9 +1003,7 @@ pub fn document_for_delivery_variant(
             scaled(width, shot.resolution.0, document.resolution.0),
             scaled(height, shot.resolution.1, document.resolution.1),
         );
-        for clip in shot.tracks.iter_mut().flat_map(|track| &mut track.clips) {
-            reframes.apply(clip)?;
-        }
+        reframes.apply_to_video(&mut shot.tracks)?;
     }
     output.validate()?;
     Ok(output)
@@ -1036,7 +1032,7 @@ fn shots_laid_out_again(document: &Document, aspect_basis_points: i64) -> BTreeS
     let mut pictures = BTreeSet::new();
     let mut waiting = vec![document.timeline()];
     while let Some(timeline) = waiting.pop() {
-        for clip in timeline.tracks.iter().flat_map(|track| &track.clips) {
+        for clip in timeline.video_clips() {
             let Some(id) = clip.content.pictured_shot() else {
                 continue;
             };
@@ -1090,6 +1086,14 @@ struct DeliveryReframes {
 }
 
 impl DeliveryReframes {
+    fn apply_to_video(&mut self, tracks: &mut [crate::Track]) -> Result<(), DeliveryVariantError> {
+        tracks
+            .iter_mut()
+            .filter(|track| track.kind == crate::TrackKind::Video)
+            .flat_map(|track| &mut track.clips)
+            .try_for_each(|clip| self.apply(clip))
+    }
+
     fn apply(&mut self, clip: &mut Clip) -> Result<(), DeliveryVariantError> {
         let laid_out = match clip.content {
             ClipContent::Composite(shot) => self.laid_out.contains(&shot),
