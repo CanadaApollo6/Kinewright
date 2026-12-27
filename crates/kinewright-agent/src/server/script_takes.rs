@@ -23,10 +23,11 @@ use super::{
     revision_conflict_text, success_structured, transcript_snapshot,
 };
 
-pub(super) const GUIDE: &str = "Compare two distinct clean takes of the same line. Read every page at one revision. Flag missing recordings and checks. A near miss or uncertain take cannot prove an alternative.
+pub(super) const GUIDE: &str = "Compare two distinct clean takes of the same line. Read every page at one revision. Count the same range on a duplicate recording (same_recording_as) once. Flag missing recordings and checks. A near miss or uncertain take cannot prove an alternative.
 Name both recordings and source ranges. Compare wording, extra fillers and timing against the editor's goal. Distinguish a recorded reason (get_project_decisions when available) from your recommendation. Offer to keep, restore or switch without making an edit.
-duration_ms spans the words. gap marks the first longest positive transcript gap [start,end) in source frames. left_index counts from zero in the recording. For clipped labels or another beat, read get_transcripts over word_range. Word times alone cannot establish silence, delivery or what happens on screen.
-Check get_timeline_state for the exact clip, track, position and mute state. Use get_review_range with frames_and_audio (up to 6 seconds and 360 frames), with plan_id for a proposal and without it for the current cut. Match audio.inputs and cached_words to that occurrence, in order. Check source_word_frames and partial words. Use routed source intervals to find what remains of the gap, and project_samples at 48000 Hz for elapsed time. Flag interruptions or incomplete evidence.
+duration_ms spans the words. gap marks the first longest positive transcript gap [start,end) in source frames. left_index counts from zero in the recording. For clipped labels or another beat, pass word_range as source_range to get_transcripts. Word times alone cannot establish silence, delivery or what happens on screen.
+Check get_timeline_state for the exact clip, track, position and mute state. Use get_review_range with frames_and_audio (up to 6 seconds and 360 frames), with plan_id for a proposal and without it for the current cut. Match audio.inputs and cached_words to that occurrence, in order. Check source_word_frames, partial words and cached_words.truncated.
+audio.inputs shows routing before gain, fades and effects. It omits disabled, picture-only and retimed clips. Intersect source_samples with the gap, converting each boundary with floor(frame × 48000 / recording fps). Use project_samples at 48000 Hz for elapsed time. Flag interruptions or incomplete evidence.
 Recheck search and review before committing and after edits or Undo. A transcript can change independently of timeline revision.";
 
 const PAGE_LINES: usize = 16;
@@ -112,9 +113,9 @@ struct Source<'a> {
 impl<'a> Source<'a> {
     fn new(asset: &'a MediaAsset, status: TranscriptStatus) -> Self {
         let transcript = match &status {
+            // The path cache retains the ID of the first import.
             TranscriptStatus::Ready(transcript)
-                if transcript.asset == asset.id
-                    && transcript.source_fps == asset.fps
+                if transcript.source_fps == asset.fps
                     && asset
                         .source_fingerprint
                         .content_sha256
@@ -138,7 +139,7 @@ impl<'a> Source<'a> {
         }
     }
 
-    fn report(&self) -> Value {
+    fn report(&self, earlier: &[Self]) -> Value {
         let mut report = json!({
             "asset_id": self.asset.id,
             "searched": self.transcript.is_some(),
@@ -147,6 +148,17 @@ impl<'a> Source<'a> {
         });
         if let Some(transcript) = &self.transcript {
             report["words"] = json!(transcript.words.len());
+            let hash = &transcript.content_sha256;
+            if !hash.is_empty()
+                && let Some(first) = earlier.iter().find(|source| {
+                    source
+                        .transcript
+                        .as_ref()
+                        .is_some_and(|t| t.content_sha256 == *hash)
+                })
+            {
+                report["same_recording_as"] = json!(first.asset.id);
+            }
         } else {
             let detail = match &self.status {
                 TranscriptStatus::Ready(_) => {
@@ -217,7 +229,7 @@ fn reply(
         "searched_lines": {"first": wanted.start + 1, "last": wanted.end},
         "comparisons": report.search.comparisons(),
         "limits": {"comparisons": limits.comparisons, "takes": limits.takes},
-        "recordings": sources.iter().map(Source::report).collect::<Vec<_>>(),
+        "recordings": sources.iter().enumerate().map(|(i, source)| source.report(&sources[..i])).collect::<Vec<_>>(),
         "summary": summary,
         "lines": [],
         "next_cursor": null,
