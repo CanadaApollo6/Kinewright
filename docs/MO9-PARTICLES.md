@@ -30,6 +30,11 @@ can also change the pattern abruptly, especially late in a long clip.
 frame. Sparks start at 180 degrees, or half a frame. Use zero for no streak. **Colour**
 tints the preset, so white keeps the different colours of the confetti.
 
+To move the field with a subject, select the particle clip and open **Plan move…**
+in the Inspector. Under **Track** choose **Saved tracks**, pick a path that overlaps
+the clip and attach **Transform · Position X / Y**. The track moves the entire
+layer. The emitter keeps its own position keys.
+
 ## Edit with the agent
 
 Use `add_particle_clip` in the operations list of `prepare_edit_plan`. For example,

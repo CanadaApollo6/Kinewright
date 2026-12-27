@@ -956,7 +956,9 @@ mod tracked_graphic {
     #[test]
     fn a_saved_track_moves_the_particle_field_without_rekeying_the_emitter() {
         use crate::tracked_graphics::shared::{self, Target};
-        use kinewright_core::{Operation, ParticlePreset, particle_effect};
+        use kinewright_core::{
+            Keyframe, KeyframeInterpolation, Operation, ParticlePreset, particle_effect,
+        };
         let (doc, media, args) = scene();
         let mut doc = saved(doc, &media, &args);
         let mut layer = doc.tracks[1].clone();
@@ -973,7 +975,28 @@ mod tracked_graphic {
         .apply(&mut doc)
         .unwrap();
         let clip = doc.tracks[2].clips[0].id;
+        let effect = particle_effect(doc.clip(clip).unwrap()).unwrap().id;
+        for (at, value) in [(0, 2_000), (8, 6_000)] {
+            Operation::UpsertEffectKeyframe {
+                clip,
+                effect,
+                name: "x_basis_points".into(),
+                key: Keyframe {
+                    at: TimeCode(at),
+                    value,
+                    interpolation: KeyframeInterpolation::Linear,
+                    tangent_in: 0,
+                    tangent_out: 0,
+                },
+            }
+            .apply(&mut doc)
+            .unwrap();
+        }
         let emitter = particle_effect(doc.clip(clip).unwrap()).unwrap().clone();
+        assert_eq!(
+            emitter.keyframes["x_basis_points"].value_at(TimeCode(4)),
+            Some(4_000)
+        );
         let target = Target::Graphic {
             motion: TrackMotion::Position,
         };
