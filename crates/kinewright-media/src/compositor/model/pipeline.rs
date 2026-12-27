@@ -181,7 +181,7 @@ impl Camera {
             return None;
         }
         let orientation = if mirrored { -1.0 } else { 1.0 };
-        let normal = (cofactors * (f64::from(orientation) / scale)).as_mat3();
+        let normal = (cofactors * (orientation / scale)).as_mat3();
         let uv = |map: Option<Texture>| map.map_or(0, |map| map.uv + 1);
         let [r, g, b] = material.emissive;
         Some(Uniform {

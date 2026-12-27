@@ -110,7 +110,7 @@ struct DecodedLayer {
 
 enum Drawing {
     Model {
-        frame: crate::ModelFrame,
+        frame: Box<crate::ModelFrame>,
         screen: Option<Box<(String, DecodedShot)>>,
         resolution: (u32, u32),
     },
@@ -2267,7 +2267,7 @@ impl FrameRenderer {
                     shot: None,
                     matte: None,
                     drawing: Some(Drawing::Model {
-                        frame,
+                        frame: Box::new(frame),
                         resolution,
                         screen,
                     }),

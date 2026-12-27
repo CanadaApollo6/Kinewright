@@ -162,9 +162,11 @@ fn inside(quad: [[f64; 2]; 4], x: u32, y: u32) -> Option<bool> {
     let y = f64::from(y) + 0.5;
     let mut distance = f64::INFINITY;
     for i in 0..4 {
-        let [u, v] = quad[i];
-        let [a, b] = quad[(i + 1) % 4];
-        distance = distance.min(((b - v) * (x - u) - (a - u) * (y - v)) / (a - u).hypot(b - v));
+        let [left, top] = quad[i];
+        let [right, bottom] = quad[(i + 1) % 4];
+        let dx = right - left;
+        let dy = bottom - top;
+        distance = distance.min((dy * (x - left) - dx * (y - top)) / dx.hypot(dy));
     }
     (distance.abs() > 1.).then_some(distance > 0.)
 }
