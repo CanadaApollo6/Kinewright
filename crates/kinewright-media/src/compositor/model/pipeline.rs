@@ -28,6 +28,14 @@ pub(super) struct Uniform {
     flags: [u32; 4],
 }
 
+impl Uniform {
+    /// Screen pixels are unlit, so this draw can reuse the four shading parameters.
+    pub(super) fn show_screen(&mut self, uv: u32, bounds: [f32; 4]) {
+        self.surface = bounds;
+        self.flags[3] = uv + 1;
+    }
+}
+
 pub(super) const STRIDE: u64 = size_of::<Uniform>() as u64;
 const _: () = assert!(STRIDE == 256);
 
@@ -170,6 +178,7 @@ pub(in crate::compositor) struct Pipelines {
     parts: OnceLock<PipelineParts>,
     render: OnceLock<wgpu::RenderPipeline>,
     pick: OnceLock<wgpu::RenderPipeline>,
+    screen: OnceLock<wgpu::RenderPipeline>,
 }
 
 struct PipelineParts {
@@ -240,6 +249,7 @@ impl Pipelines {
             create_pipeline(
                 device,
                 parts,
+                &parts.layout,
                 "Kinewright model layer",
                 "fragment_main",
                 OUTPUT_FORMAT,
@@ -251,6 +261,47 @@ impl Pipelines {
 
     pub(super) fn render_ready(&self) -> &wgpu::RenderPipeline {
         self.render.get().expect("staged model")
+    }
+
+    pub(super) fn screen(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        let parts = self.parts(device);
+        self.screen.get_or_init(|| {
+            let picture = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Model screen shot"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Model screen pipeline"),
+                bind_group_layouts: &[Some(&parts.uniforms), Some(&parts.maps), Some(&picture)],
+                immediate_size: 0,
+            });
+            create_pipeline(
+                device,
+                parts,
+                &layout,
+                "Kinewright model screen",
+                "screen_main",
+                OUTPUT_FORMAT,
+                SAMPLES,
+            )
+        })
     }
 
     pub(super) fn pick(
@@ -266,6 +317,7 @@ impl Pipelines {
             create_pipeline(
                 device,
                 parts,
+                &parts.layout,
                 "Kinewright model picker",
                 "pick_fragment_main",
                 PICK_FORMAT,
@@ -284,6 +336,7 @@ impl Pipelines {
 fn create_pipeline(
     device: &wgpu::Device,
     parts: &PipelineParts,
+    layout: &wgpu::PipelineLayout,
     label: &str,
     fragment_entry: &str,
     format: wgpu::TextureFormat,
@@ -291,7 +344,7 @@ fn create_pipeline(
 ) -> wgpu::RenderPipeline {
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
-        layout: Some(&parts.layout),
+        layout: Some(layout),
         vertex: wgpu::VertexState {
             module: &parts.shader,
             entry_point: Some("vertex_main"),

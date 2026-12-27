@@ -759,6 +759,13 @@ pub trait CompositorInput {
     fn particles(&self) -> Option<(ParticlePreset, TimeCode, Rational)> {
         None
     }
+    /// A shot drawn on one surface of this model, separate from a flat shot layer.
+    fn model_screen(&self) -> Option<(&str, CompositeSource<'_, Self>)>
+    where
+        Self: Sized,
+    {
+        None
+    }
     fn model(&self) -> Option<&crate::model::ModelFrame> {
         None
     }
@@ -1360,11 +1367,11 @@ enum Step {
     Picture(usize),
 }
 
-/// MO3: one composite shot's picture, drawn before the layers that show it.
-struct ShotPass {
-    /// Its raster, in `FrameResources::snapshots`.
-    raster: usize,
-    steps: Vec<Step>,
+/// A shot can contain a model and a model can show a shot. Stage both
+/// after their inputs so every texture is finished before its first use.
+enum SourcePass {
+    Shot { raster: usize, steps: Vec<Step> },
+    Model(usize),
 }
 
 /// Where one raster's layers are staged. A shot's layers stage into the same
@@ -1375,8 +1382,7 @@ struct Staging<'f> {
     upload_batch: &'f mut Option<upload_ring::UploadLease>,
     flags: &'f wgpu::Buffer,
     domains: Option<&'f mut domains::Measurements>,
-    /// Every shot drawn for this frame, each after the shots it shows.
-    shots: Vec<ShotPass>,
+    sources: Vec<SourcePass>,
     pictures: &'f mut Vec<picture_passes::PictureJob>,
     particles: &'f mut Vec<particles::Draw>,
     models: &'f mut Vec<model::Pass>,
@@ -2311,7 +2317,7 @@ impl Compositor {
             ..Raster::frame(width, height)
         };
         let staged = self.stage_frame(raster, layers, library, matte_debug, &mut frame);
-        let (steps, shots) = match staged {
+        let (steps, sources) = match staged {
             Ok(staged) => staged,
             Err(error) => {
                 self.retire_failed(frame, frame_poll);
@@ -2329,18 +2335,18 @@ impl Compositor {
         }
         copy_uploads(&mut encoder, &frame);
         self.encode_particles(&mut encoder, &frame);
-        self.encode_models(&mut encoder, &frame);
-        // MO3: every shot's picture is finished before a layer samples it.
-        for shot in shots {
-            let raster = &frame.snapshots[shot.raster].1;
-            self.encode_raster(
-                &mut encoder,
-                &frame,
-                raster,
-                wgpu::Color::TRANSPARENT,
-                shot.steps,
-                false,
-            );
+        for source in sources {
+            match source {
+                SourcePass::Shot { raster, steps } => self.encode_raster(
+                    &mut encoder,
+                    &frame,
+                    &frame.snapshots[raster].1,
+                    wgpu::Color::TRANSPARENT,
+                    steps,
+                    false,
+                ),
+                SourcePass::Model(index) => self.encode_model(&mut encoder, &frame.models[index]),
+            }
         }
         // MO2 R12: no schedule is an all-Normal frame, drawn in order.
         let steps = if steps.is_empty() {
@@ -2454,7 +2460,7 @@ impl Compositor {
         library: Option<&LutLibrary>,
         matte_debug: Option<MatteDebugSelection>,
         frame: &mut FrameResources,
-    ) -> Result<(Vec<Step>, Vec<ShotPass>), MediaError> {
+    ) -> Result<(Vec<Step>, Vec<SourcePass>), MediaError> {
         self.maintain();
         // MO2 R10 (ME11): one sticky flag slot per layer, every layer. An
         // all-`Normal` frame recycles its slots instead of allocating them.
@@ -2482,7 +2488,7 @@ impl Compositor {
                 .as_ref()
                 .or(frame.pooled_flags.as_ref())
                 .unwrap_or(&self.dummy_validity),
-            shots: Vec::new(),
+            sources: Vec::new(),
             pictures: &mut frame.pictures,
             particles: &mut frame.particles,
             models: &mut frame.models,
@@ -2492,9 +2498,9 @@ impl Compositor {
         let (steps, has_glow) =
             self.stage_layers(raster, layers, library, matte_debug, &mut staging)?;
         frame.has_glow = has_glow;
-        let shots = staging.shots;
+        let sources = staging.sources;
         frame.validity = validity;
-        Ok((steps, shots))
+        Ok((steps, sources))
     }
 
     /// Stage one raster's layers, returning its draw/snapshot schedule and
@@ -2551,8 +2557,11 @@ impl Compositor {
         }
         let scheduled = snapshots > 0
             || inside_shot
-            || (layers.iter())
-                .any(|layer| shot_of(layer).is_some() || layer.frame.matte().is_some())
+            || (layers.iter()).any(|layer| {
+                shot_of(layer).is_some()
+                    || layer.frame.matte().is_some()
+                    || layer.frame.model_screen().is_some()
+            })
             || (layers.iter()).any(|layer| picture_passes::has_picture_effects(layer.effects));
         let mut mattes = BTreeMap::new();
         let mut steps = Vec::new();
@@ -2572,9 +2581,18 @@ impl Compositor {
                 && let Some(model) = layer.frame.model()
             {
                 let size = (layer.frame.width(), layer.frame.height());
+                let mut lit = false;
+                let screen = if let Some((key, shot)) = layer.frame.model_screen() {
+                    let (view, glows) =
+                        self.stage_shot(&shot, library, validity, raster.domain, staging)?;
+                    lit = glows;
+                    Some((key, view))
+                } else {
+                    None
+                };
                 Some((
-                    self.stage_model(model, size, raster.domain, staging)?,
-                    false,
+                    self.stage_model(model, size, raster.domain, screen, staging)?,
+                    lit,
                 ))
             } else if !adjustment(layer)
                 && let Some(field) = layer.frame.particles()
@@ -2747,7 +2765,7 @@ impl Compositor {
             None,
             staging,
         )?;
-        staging.shots.push(ShotPass { raster, steps });
+        staging.sources.push(SourcePass::Shot { raster, steps });
         Ok((view, lit))
     }
 
