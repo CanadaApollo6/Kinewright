@@ -724,7 +724,7 @@ mod tests {
         }
     }
 
-    fn live_snapshot(core: &Core) -> (TimelineRevision, Arc<Document>) {
+    pub(super) fn live_snapshot(core: &Core) -> (TimelineRevision, Arc<Document>) {
         let Event::QueryResult(QueryResult::Snapshot { revision, document }) =
             core.request(Command::Query(Query::Snapshot)).unwrap()
         else {
@@ -921,3 +921,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod model_replay_tests;
