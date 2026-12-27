@@ -217,7 +217,11 @@ pub(super) trait Service: Send + Sync {
 }
 
 pub(super) trait Worker {
-    fn import(&self, path: &Path, id: BlenderSceneId) -> Result<Inspected, String>;
+    fn import(
+        &self,
+        path: &Path,
+        choose: &dyn Fn(&str) -> Option<BlenderSceneId>,
+    ) -> Result<Option<Inspected>, String>;
     fn create(&self, script: &str, id: BlenderSceneId) -> Result<Inspected, String>;
     fn inspect(&self, scene: &BlenderScene) -> Result<SceneInfo, String>;
     fn render(
@@ -229,8 +233,12 @@ pub(super) trait Worker {
 }
 
 impl Worker for Job<'_> {
-    fn import(&self, path: &Path, id: BlenderSceneId) -> Result<Inspected, String> {
-        Job::import(self, path, id)
+    fn import(
+        &self,
+        path: &Path,
+        choose: &dyn Fn(&str) -> Option<BlenderSceneId>,
+    ) -> Result<Option<Inspected>, String> {
+        Job::import_if(self, path, choose)
     }
     fn create(&self, script: &str, id: BlenderSceneId) -> Result<Inspected, String> {
         Job::create(self, script, id)
@@ -505,15 +513,23 @@ impl KinewrightMcp {
         if revision != expected {
             return Ok(Err(lut_revision_conflict(INSPECT, expected, revision)));
         }
-        let read = held.run(|worker| {
-            // A full catalog can still reuse an existing file by digest. Its
-            // provisional ID is never registered unless there was a free slot.
-            let id = id.unwrap_or(BlenderSceneId(1));
-            match source {
-                Source::File(path) => worker.import(path, id),
-                Source::Script(script) => worker.create(script, id),
+        let read = held.run(|worker| match source {
+            Source::File(path) => {
+                let choose = |digest: &str| {
+                    id.or_else(|| {
+                        document
+                            .blender_scenes
+                            .iter()
+                            .find(|s| s.sha256 == digest)
+                            .map(|s| s.id)
+                    })
+                };
+                Ok(worker.import(path, &choose)?.ok_or_else(full))
             }
-            .map(Ok)
+            Source::Script(script) => match id {
+                Some(id) => worker.create(script, id).map(Ok),
+                None => Ok(Err(full())),
+            },
         });
         let Inspected { scene, info } = match read {
             Ok(read) => read,
@@ -740,7 +756,7 @@ impl KinewrightMcp {
             json!({
                 "timeline_revision":revision, "applied":added,
                 "asset":{
-                    "id":asset.id, "name":asset.name, "duration":asset.duration,
+                    "id":asset.id, "name":asset.name, "kind":asset.kind, "duration":asset.duration,
                     "fps":asset.fps, "resolution":asset.resolution,
                 },
                 "scene":scene.id, "settings":settings, "render":rendered.key,

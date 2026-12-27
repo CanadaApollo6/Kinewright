@@ -90,9 +90,26 @@ mod blender_tools {
     }
 
     impl Worker for Fake {
-        fn import(&self, path: &Path, id: BlenderSceneId) -> Result<Inspected, String> {
+        fn import(
+            &self,
+            path: &Path,
+            choose: &dyn Fn(&str) -> Option<BlenderSceneId>,
+        ) -> Result<Option<Inspected>, String> {
+            let digit = if path.ends_with("other.blend") {
+                "c"
+            } else {
+                "a"
+            };
+            let Some(id) = choose(&digit.repeat(64)) else {
+                return Ok(None);
+            };
             self.said("import");
-            Ok(self.read(id, "a", "phone", &path.display().to_string()))
+            Ok(Some(self.read(
+                id,
+                digit,
+                "phone",
+                &path.display().to_string(),
+            )))
         }
         fn create(&self, script: &str, id: BlenderSceneId) -> Result<Inspected, String> {
             self.said(format!("create {script}"));
@@ -553,6 +570,14 @@ mod blender_tools {
         let (reply, _) = bench.answering(true, || (), || bench.body(TOOLS[0], &import(limit)));
         assert_eq!(reply["reused_existing_scene"], true, "{reply}");
         assert_eq!(reply["applied"], false);
+        assert_eq!(bench.calls(), ["import"]);
+        let other = json!({"path": "/home/someone/other.blend", "expected_revision": limit});
+        let (reply, _) = bench.answering(true, || (), || bench.body(TOOLS[0], &other));
+        assert_eq!(reply["code"], "too_many_blender_scenes", "{reply}");
+        assert!(
+            bench.calls().is_empty(),
+            "no new scene may be copied or trusted"
+        );
         bench.fake.scripts.store(true, Ordering::SeqCst);
         let full = bench.body(
             TOOLS[0],
@@ -627,6 +652,7 @@ mod blender_tools {
         assert!(before.media_pool.is_empty());
         let result = bench.body(TOOLS[2], &json!({"scene": 1, "start": 5, "end": 5}));
         assert_eq!(result["applied"], true, "{result}");
+        assert_eq!(result["asset"]["kind"], json!(MediaKind::Image));
         let after = bench.document();
         assert_eq!(after.media_pool.len(), 1);
         assert_eq!(after.media_pool[0].kind, MediaKind::Image);

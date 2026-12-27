@@ -127,14 +127,14 @@ impl Job<'_> {
 
     fn save(
         &self,
-        input: File,
+        staged: (Stage, String),
         length: u64,
         id: BlenderSceneId,
         title: String,
         source_path: String,
         previous: Option<&str>,
     ) -> Result<Inspected, String> {
-        let (stage, sha256) = self.stage_source(input, length)?;
+        let (stage, sha256) = staged;
         if previous == Some(&sha256) {
             return Err("The Blender scene has not changed.".into());
         }
@@ -162,6 +162,20 @@ impl Job<'_> {
     /// # Errors
     /// Refuses oversized, malformed or unreadable files and interrupted imports.
     pub fn import(&self, path: &Path, id: BlenderSceneId) -> Result<Inspected, String> {
+        self.import_if(path, |_| Some(id))?
+            .ok_or_else(|| "Choose a Blender scene to import.".into())
+    }
+
+    /// Choose an ID after hashing the staged bytes. Returning `None` skips
+    /// inspection, installation and source tracking.
+    ///
+    /// # Errors
+    /// Refuses oversized, malformed or unreadable files and interrupted imports.
+    pub fn import_if(
+        &self,
+        path: &Path,
+        choose: impl FnOnce(&str) -> Option<BlenderSceneId>,
+    ) -> Result<Option<Inspected>, String> {
         self.check()?;
         let path = path.canonicalize().map_err(err)?;
         if !path
@@ -175,8 +189,12 @@ impl Job<'_> {
             .file_stem()
             .and_then(|name| name.to_str())
             .ok_or("Invalid scene name.")?;
+        let staged = self.stage_source(file, length)?;
+        let Some(id) = choose(&staged.1) else {
+            return Ok(None);
+        };
         let inspected = self.save(
-            file,
+            staged,
             length,
             id,
             title.into(),
@@ -184,7 +202,7 @@ impl Job<'_> {
             None,
         )?;
         remember(&self.project, &path, &inspected.scene.sha256)?;
-        Ok(inspected)
+        Ok(Some(inspected))
     }
 
     /// Read an updated source from the path originally approved for this project.
@@ -195,7 +213,7 @@ impl Job<'_> {
         self.check()?;
         let (file, length) = super::sources::original(&self.project, scene)?;
         let inspected = self.save(
-            file,
+            self.stage_source(file, length)?,
             length,
             scene.id,
             scene.title.clone(),
@@ -234,7 +252,7 @@ impl Job<'_> {
         stopped.report.check("create this scene")?;
         let (file, length) = stopped.open("created.blend", MAX_SCENE)?;
         self.save(
-            file,
+            self.stage_source(file, length)?,
             length,
             id,
             "Generated scene".into(),

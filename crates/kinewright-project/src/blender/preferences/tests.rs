@@ -130,6 +130,19 @@ fn check_update(project: &Path, installation: &Installation, temp: &TempDirector
         sha256: sha256_bytes(b"same"),
         byte_len: 4,
     };
+    let skipped = job
+        .import_if(&path, |digest| {
+            assert_eq!(digest, scene.sha256);
+            None
+        })
+        .unwrap();
+    assert!(skipped.is_none());
+    assert!(
+        !job.root
+            .join("scenes")
+            .join(format!("{}.blend", scene.sha256))
+            .exists()
+    );
     assert!(
         job.update(&scene)
             .unwrap_err()
