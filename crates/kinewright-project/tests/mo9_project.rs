@@ -77,7 +77,16 @@ fn particle_projects_keep_keys_and_reject_damaged_emitters_on_load() {
         "snow"
     );
     good["tracks"][0]["clips"][0]["effects"][0]["enabled"] = true.into();
+    let mut missing_position = good["tracks"][0]["clips"][0]["effects"][0]["parameters"].clone();
+    assert!(
+        missing_position
+            .as_object_mut()
+            .unwrap()
+            .remove("y_basis_points")
+            .is_some()
+    );
     for (field, value) in [
+        ("/effects/0/parameters", missing_position),
         ("/effects/0/parameters/size_basis_points", 0.into()),
         (
             "/effects/0/keyframes/amount/keyframes/0/value",
