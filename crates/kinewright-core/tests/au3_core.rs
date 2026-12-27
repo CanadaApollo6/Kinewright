@@ -76,6 +76,7 @@ fn empty_timeline(fps: Rational) -> Document {
         audio_mix: AudioMix::default(),
         color_context: ColorContext::default(),
         lut_assets: Vec::new(),
+        model_assets: Vec::new(),
         tracks: vec![Track {
             id: TrackId(1),
             kind: TrackKind::Video,

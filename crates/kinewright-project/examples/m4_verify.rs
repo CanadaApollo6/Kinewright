@@ -59,6 +59,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         audio_mix: kinewright_core::AudioMix::default(),
         color_context: kinewright_core::ColorContext::default(),
         lut_assets: Vec::new(),
+        model_assets: Vec::new(),
         tracks: vec![
             Track {
                 id: TrackId(1),

@@ -382,6 +382,9 @@ impl PreparedPlanStore {
                 "AddLutAsset is only available through import_lut_asset, which parses, hashes, and stores the .cube bytes before registering the record".to_owned(),
             ));
         }
+        if let Some(refusal) = operations.iter().find_map(model_catalog_refusal) {
+            return Err(PreparePlanError::UnsupportedOperation(refusal.to_owned()));
+        }
         let mut candidate = document.clone();
         apply_batch(&mut candidate, &operations).map_err(|error| {
             match misplaced_edit_hint(document, &operations, &error) {
@@ -565,6 +568,19 @@ pub(crate) fn shot_edit_operation(value: Value) -> Result<Value, String> {
     serde_json::to_value(operation).map_err(|error| error.to_string())
 }
 
+pub(crate) const MODEL_CATALOG_REFUSAL: &str =
+    "Model catalog edits are unavailable. Use import_model to register a verified GLB.";
+
+pub(crate) fn model_catalog_refusal(operation: &Operation) -> Option<&'static str> {
+    matches!(
+        operation.edit(),
+        Operation::AddModelAsset { .. }
+            | Operation::UpdateModelAsset { .. }
+            | Operation::RemoveModelAsset { .. }
+    )
+    .then_some(MODEL_CATALOG_REFUSAL)
+}
+
 /// The capability that writes `operation`, when a hand-written one is refused.
 /// Planners hand their operations straight to `prepare_operations`, which does
 /// not ask.
@@ -575,7 +591,7 @@ pub(crate) fn written_by_a_planner(operation: &Operation) -> Option<&'static str
             Some("Sample edits require a measured recording.")
         }
         Operation::PasteClips { .. } => Some("Paste clips through plan_paste_clips."),
-        _ => None,
+        _ => model_catalog_refusal(operation),
     }
 }
 

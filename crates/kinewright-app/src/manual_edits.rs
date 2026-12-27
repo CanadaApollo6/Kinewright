@@ -51,6 +51,7 @@ fn adds_media(command: &Command) -> bool {
         matches!(
             op.edit(),
             Operation::AddAsset { .. }
+                | Operation::AddModelAsset { .. }
                 | Operation::AddClip { .. }
                 | Operation::AddFreezeFrame { .. }
         )

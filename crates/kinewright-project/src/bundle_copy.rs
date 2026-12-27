@@ -1214,6 +1214,7 @@ impl SessionStore {
         inputs: &ObjectRef,
         limits: StorageLimits,
     ) -> Result<BundleCopy, BundleError> {
+        crate::bundle::require_studio_history(core)?;
         crate::history_save::bind(core).map_err(crate::bundle::operation_error)?;
         if core
             .attachment_state()

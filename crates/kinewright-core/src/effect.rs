@@ -175,6 +175,7 @@ pub enum EffectUniform {
     Shape,
     /// Read by the particle emitter before layer compositing.
     Particles,
+    Model,
 }
 
 /// The accepted integer domain and neutral value for one effect parameter.
@@ -2389,6 +2390,10 @@ pub const EFFECT_DESCRIPTORS: &[EffectDescriptor] = &[
     EffectDescriptor {
         name: crate::PARTICLE_EFFECT,
         parameters: crate::particles::PARTICLE_PARAMETERS,
+    },
+    EffectDescriptor {
+        name: crate::MODEL_EFFECT,
+        parameters: crate::model_look::MODEL_PARAMETERS,
     },
 ];
 

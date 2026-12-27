@@ -557,6 +557,7 @@ mod tests {
             fps,
             resolution: (1_920, 1_080),
             lut_assets: Vec::new(),
+            model_assets: Vec::new(),
             duration: TimeCode(120),
         }
     }

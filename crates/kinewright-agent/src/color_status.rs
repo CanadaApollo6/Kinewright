@@ -1185,10 +1185,14 @@ pub(crate) fn color_context_value_with_options(
                                 ClipContent::Title(_)
                                     | ClipContent::Solid(_)
                                     | ClipContent::Shape(_)
+                                    | ClipContent::Model(_)
                                     | ClipContent::Particles(_)
                             )
                         {
                             status["authored_signal"] = json!("sdr709");
+                        }
+                        if let ClipContent::Model(id) = clip.content {
+                            status["model_asset_id"] = json!(id.0);
                         }
                         if timeline.id != MAIN_TIMELINE {
                             status["inside_composite"] = json!(timeline.id.0);
@@ -1522,6 +1526,7 @@ fn clip_content_name(content: &ClipContent) -> &'static str {
         ClipContent::Solid(_) => "solid",
         ClipContent::Composite(_) => "composite",
         ClipContent::Shape(_) => "shape",
+        ClipContent::Model(_) => "model",
         ClipContent::Particles(_) => "particles",
     }
 }
@@ -5588,6 +5593,7 @@ mod tests {
             audio_mix: AudioMix::default(),
             color_context: ColorContext::default(),
             lut_assets: Vec::new(),
+            model_assets: Vec::new(),
             fps: Rational::new(30, 1).expect("valid fps"),
             resolution: (1920, 1080),
             duration: kinewright_core::TimeCode(100),

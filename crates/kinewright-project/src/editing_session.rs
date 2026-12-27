@@ -1077,6 +1077,7 @@ impl Ja1EditingSession {
     }
 
     pub fn new(parent: &Path, core: &Core, limits: StorageLimits) -> Result<Self, BundleError> {
+        crate::bundle::require_studio_history(core)?;
         let mut source = SessionStore::create(parent, limits)?;
         let inputs = source
             .admit_inputs(&OwnedInputManifest {
@@ -1137,6 +1138,7 @@ impl Ja1EditingSession {
         core: &Core,
         inputs: Option<&ObjectRef>,
     ) -> Result<Self, BundleError> {
+        crate::bundle::require_studio_history(core)?;
         let mut bundle = ProjectBundle::activate(path, admission, core.history_pool())?;
         let inputs = if let Some(inputs) = inputs {
             inputs.clone()

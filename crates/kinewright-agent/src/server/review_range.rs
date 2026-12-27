@@ -391,6 +391,11 @@ fn layer_map(layers: &[TimelineVisualLayer], remaining: &mut usize) -> Result<Ve
                     "asset_id": video.source.asset,
                     "source_frame": video.source.source_at,
                 }),
+                TimelineVisualLayer::Model(model) => json!({
+                    "clip_id": model.clip,
+                    "model_asset_id": model.model_asset,
+                    "model_frame": model.at,
+                }),
                 TimelineVisualLayer::Composite(shot) => json!({
                     "clip_id": shot.clip,
                     "shot_id": shot.composite,

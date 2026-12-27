@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{AutomationCurve, Keyframe, TimeCode};
 
-pub const MOTION_EFFECT_NAMES: [&str; 9] = [
+pub const MOTION_EFFECT_NAMES: [&str; 10] = [
     "transform",
     "opacity",
     "crop",
@@ -13,6 +13,7 @@ pub const MOTION_EFFECT_NAMES: [&str; 9] = [
     "gaussian_blur",
     "glow",
     "drop_shadow",
+    crate::MODEL_EFFECT,
 ];
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]

@@ -134,6 +134,7 @@ fn content_payload(content: &ClipContent) -> Result<u64, BudgetError> {
         | ClipContent::Solid(_)
         | ClipContent::Composite(_)
         | ClipContent::Shape(_)
+        | ClipContent::Model(_)
         | ClipContent::Particles(_) => 0,
     })
 }
@@ -503,6 +504,10 @@ pub(crate) fn operation_workspace_bytes(
         | Operation::AddCompositeClip { .. }
         | Operation::SetClipTrackMatte { .. }
         | Operation::AddShapeClip { .. }
+        | Operation::AddModelAsset { .. }
+        | Operation::UpdateModelAsset { .. }
+        | Operation::RemoveModelAsset { .. }
+        | Operation::AddModelClip { .. }
         | Operation::AddParticleClip { .. }
         | Operation::SetShapeKind { .. }
         | Operation::SetClipParent { .. } => Ok(0),

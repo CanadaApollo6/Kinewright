@@ -1,7 +1,7 @@
 //! Clips held outside any timeline, and where a paste puts them.
 //!
 //! A copy is taken by value, so cutting or editing the originals later does
-//! not change what is pasted. It refers to media, looks and composite shots by
+//! not change what is pasted. It refers to media, models, looks and shots by
 //! id, so it only means something in the project it came from, unless
 //! [`CopiedClips::stands_alone`].
 
@@ -209,12 +209,13 @@ impl CopiedClips {
         self.duration
     }
 
-    /// Whether the clips use no media, look, composite shot, matte or parent that
+    /// Whether the clips use no media, model, look, shot, matte or parent that
     /// was left behind, and so mean the same thing in any project.
     #[must_use]
     pub fn stands_alone(&self) -> bool {
         self.clips().all(|clip| {
             !clip.content.references_asset()
+                && !matches!(clip.content, ClipContent::Model(_))
                 && clip.content.composite().is_none()
                 && looks(clip).next().is_none()
                 && self.matte_left_behind(clip).is_none()
@@ -246,6 +247,11 @@ impl CopiedClips {
         for clip in self.clips() {
             if clip.content.references_asset() && !assets.contains(&clip.asset) {
                 return Err(PasteError::MissingMedia);
+            }
+            if let ClipContent::Model(id) = clip.content
+                && document.model_asset(id).is_none()
+            {
+                return Err(OpError::UnknownModelAsset(id).into());
             }
             if let ClipContent::Composite(shot) = clip.content
                 && !document.has_composite(shot)
@@ -361,6 +367,9 @@ impl CopiedClips {
         };
         match operation.edit() {
             Operation::RemoveTrack { track } => left_behind(Some(*track)),
+            Operation::RemoveModelAsset { model_asset } => self
+                .clips()
+                .any(|clip| clip.content == ClipContent::Model(*model_asset)),
             Operation::RemoveLutAsset { lut_asset } => {
                 self.clips().flat_map(looks).any(|look| look == *lut_asset)
             }
@@ -373,7 +382,7 @@ impl CopiedClips {
         }
     }
 
-    /// Whether the media, looks, shots, parents and left-behind matte tracks the clips
+    /// Whether the media, models, looks, shots, parents and matte tracks the clips
     /// use, and everything those use in turn, are the same in two projects.
     fn uses_the_same(&self, before: &Document, after: &Document) -> bool {
         if !self.carried_alike(before, after) {
@@ -404,6 +413,14 @@ impl CopiedClips {
         while let Some(clip) = clips.pop() {
             if (clip.content.references_asset() && !same_file(before, after, clip.asset))
                 || looks(clip).any(|look| !same_look(before, after, look))
+            {
+                return false;
+            }
+            if let ClipContent::Model(id) = clip.content
+                && before
+                    .model_asset(id)
+                    .zip(after.model_asset(id))
+                    .is_none_or(|(old, new)| old.sha256 != new.sha256)
             {
                 return false;
             }

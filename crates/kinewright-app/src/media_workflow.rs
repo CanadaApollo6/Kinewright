@@ -1122,6 +1122,7 @@ impl KinewrightApp {
     }
 
     pub(crate) fn refresh_media_statuses_for_focused_project(&mut self) {
+        self.focused_mut().models.refresh();
         let session_id = self.focused().id;
         // Appendix B row 80: the cancelled edit's own asset, read before the
         // cancel takes it.

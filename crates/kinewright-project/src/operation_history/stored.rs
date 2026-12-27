@@ -95,6 +95,14 @@ fn store_error(error: BundleError) -> Error {
         other => Error::Store(other.to_string()),
     }
 }
+fn require_studio_resources<'a>(
+    mut resources: impl Iterator<Item = &'a Resource>,
+) -> Result<(), Error> {
+    if resources.any(|r| matches!(r, Resource::Model { .. })) {
+        return Err(Error::StudioModelsUnsupported);
+    }
+    Ok(())
+}
 fn require_baseline_resources(
     document: &kinewright_core::Document,
     contains: impl Fn(&Resource) -> bool,
@@ -145,6 +153,7 @@ impl OwnerSnapshot {
     ) -> Result<SealedOwner, Error> {
         let _window = self.reservation.workspace()?;
         let data = &self.data;
+        require_studio_resources(data.resources.iter())?;
         require_baseline_resources(&data.history.baseline, |resource| {
             data.resources.contains(resource)
         })?;
@@ -295,6 +304,7 @@ impl super::OwnerHistory {
         mut resolve_resource: impl FnMut(&Resource) -> Result<Option<ObjectRef>, Error>,
     ) -> Result<SealedOwner, Error> {
         let _window = self.reservation.workspace()?;
+        require_studio_resources(self.resources.retained())?;
         require_baseline_resources(self.core.baseline(), |resource| {
             self.resources.contains(resource)
         })?;
@@ -436,7 +446,7 @@ fn blob_matches(resource: &Resource, reference: &ObjectRef) -> bool {
                     == kinewright_media::sha256_bytes(kinewright_core::title_font_bytes())
                 && reference.byte_length == kinewright_core::title_font_bytes().len() as u64
         }
-        Resource::Media { .. } => false,
+        Resource::Media { .. } | Resource::Model { .. } => false,
     }
 }
 // The native store and the portable session model share this codec and the
@@ -708,6 +718,7 @@ impl StoredOwnerRecord {
         #[cfg(any(test, feature = "test-util"))]
         crate::io_observer::note_history_decode();
         let body = self.decode_body()?;
+        require_studio_resources(body.resources.iter())?;
         let baseline = store.document(&self.baseline)?;
         if kinewright_core::undo::document_capacity_bytes(&baseline)? > bounds.document_live_bytes {
             return Err(Error::History(

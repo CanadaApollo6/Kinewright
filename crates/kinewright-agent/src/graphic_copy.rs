@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use kinewright_core::{
     COMPOSITE_NAME_MAX_BYTES, Clip, ClipContent, ClipId, CompositeId, CompositeShot, Document,
-    Effect, MAIN_TIMELINE, OpError, Operation, ParamValue, ParticlePreset, SolidColor,
-    TemplateField, TemplateFields, TimeCode, TitleParameterKind, Track, TrackId, TrackKind,
+    Effect, MAIN_TIMELINE, OpError, Operation, ParamValue, SolidColor, TemplateField,
+    TemplateFields, TimeCode, TitleParameterKind, Track, TrackId, TrackKind,
     drop_unused_mask_windows, title_parameter_descriptor,
 };
 
@@ -430,17 +430,18 @@ fn check_layer(clip: &Clip) -> Result<(), String> {
         ClipContent::Title(_)
         | ClipContent::Solid(_)
         | ClipContent::Shape(_)
+        | ClipContent::Model(_)
         | ClipContent::Particles(_)
         | ClipContent::Adjustment => {}
         ClipContent::Media | ClipContent::SampleAudio(_) | ClipContent::Freeze(_) => {
             return Err(format!(
-                "Layer {} shows a media file. Only titles, solids, shapes, particles and adjustment layers can be copied.",
+                "Layer {} shows a media file. Only titles, solids, shapes, models, particles and adjustment layers can be copied.",
                 clip.id
             ));
         }
         ClipContent::Composite(_) => {
             return Err(format!(
-                "Layer {} shows another shot. Only titles, solids, shapes, particles and adjustment layers can be copied.",
+                "Layer {} shows another shot. Only titles, solids, shapes, models, particles and adjustment layers can be copied.",
                 clip.id
             ));
         }
@@ -479,8 +480,6 @@ fn check_layer(clip: &Clip) -> Result<(), String> {
 }
 
 /// Recreate one layer as clip `id` on `track`, inside the new shot.
-///
-/// Only particles use the start of a generated layer's range to draw a frame.
 fn copy_layer(
     clip: &Clip,
     id: ClipId,
@@ -538,11 +537,10 @@ fn copy_layer(
             shape: *shape,
             effects: std::mem::take(&mut effects),
         }),
-        ClipContent::Particles(preset) => copy_particles(
+        ClipContent::Model(_) | ClipContent::Particles(_) => copy_animated_layer(
             clip,
             id,
             track,
-            *preset,
             duration,
             std::mem::take(&mut effects),
             operations,
@@ -583,13 +581,12 @@ fn copy_layer(
     Ok(())
 }
 
-/// Reproduce the emitter's age with a trim, then return it to its place.
+/// Preserve elapsed source time with a trim, then move the layer back.
 /// The trim subtracts the source offset from ordinary keys, so add it first.
-fn copy_particles(
+fn copy_animated_layer(
     clip: &Clip,
     id: ClipId,
     track: TrackId,
-    preset: ParticlePreset,
     duration: TimeCode,
     mut effects: Vec<Effect>,
     operations: &mut Vec<Operation>,
@@ -606,17 +603,27 @@ fn copy_particles(
                     key.at = key
                         .at
                         .checked_add(start)
-                        .ok_or("Particle keys exceed the timeline.")?;
+                        .ok_or("Layer keys exceed the timeline.")?;
                 }
             }
         }
     }
-    operations.push(Operation::AddParticleClip {
-        track,
-        timeline_start: clip.timeline_start,
-        duration,
-        preset,
-        effects,
+    operations.push(match clip.content {
+        ClipContent::Model(model_asset) => Operation::AddModelClip {
+            track,
+            timeline_start: clip.timeline_start,
+            duration,
+            model_asset,
+            effects,
+        },
+        ClipContent::Particles(preset) => Operation::AddParticleClip {
+            track,
+            timeline_start: clip.timeline_start,
+            duration,
+            preset,
+            effects,
+        },
+        _ => unreachable!("only models and particles have an animation clock"),
     });
     if start != TimeCode::ZERO {
         operations.push(Operation::TrimClip {

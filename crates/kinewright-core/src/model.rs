@@ -50,6 +50,7 @@ id_type!(StringOutId);
 id_type!(SyncGroupId);
 id_type!(AudioBusId);
 id_type!(LutAssetId);
+id_type!(ModelAssetId);
 id_type!(CompositeId);
 
 /// Number of presentation-token choices available to project markers.
@@ -376,6 +377,7 @@ pub enum ClipContent {
     Shape(crate::ShapeKind),
     /// A generated particle layer with a keyed `particles` effect.
     Particles(crate::ParticlePreset),
+    Model(ModelAssetId),
 }
 
 /// MO2 R3: a solid clip's display-coded sRGB colour.
@@ -456,7 +458,8 @@ impl ClipContent {
             | Self::Solid(_)
             | Self::Composite(_)
             | Self::Shape(_)
-            | Self::Particles(_) => None,
+            | Self::Particles(_)
+            | Self::Model(_) => None,
             Self::Title(title) => Some(title),
         }
     }
@@ -1313,7 +1316,7 @@ const LUT_DOMAIN_FIELDS: [&str; 3] = [
 /// Whether a string is exactly 64 lowercase hexadecimal characters.
 ///
 /// The same spelling M41 requires of [`MediaSourceFingerprint::content_sha256`].
-fn is_canonical_sha256(hash: &str) -> bool {
+pub(crate) fn is_canonical_sha256(hash: &str) -> bool {
     hash.len() == 64
         && hash
             .bytes()
@@ -1635,6 +1638,9 @@ pub struct Document {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(default)]
     pub lut_assets: Vec<LutAsset>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(default)]
+    pub model_assets: Vec<crate::ModelAsset>,
     /// Per-project investigator preferences, omitted until a preference is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(default)]
@@ -1669,6 +1675,7 @@ impl Default for Document {
             audio_mix: AudioMix::default(),
             color_context: ColorContext::default(),
             lut_assets: Vec::new(),
+            model_assets: Vec::new(),
             investigator: None,
             imported_from: Vec::new(),
             composites: Vec::new(),

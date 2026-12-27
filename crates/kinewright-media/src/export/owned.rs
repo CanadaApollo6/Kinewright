@@ -312,6 +312,11 @@ fn peak_generated_layers(
                         peak
                     }
                 }
+                ClipContent::Model(_) => {
+                    return Err(MediaError::Backend(
+                        "3D models require a local project with its model files.".into(),
+                    ));
+                }
                 ClipContent::Shape(_)
                 | ClipContent::Particles(_)
                 | ClipContent::Adjustment

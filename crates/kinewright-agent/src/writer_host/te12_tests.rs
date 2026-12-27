@@ -708,15 +708,23 @@ fn te12_hidden_operation_is_refused_before_planning() {
     let r = c5_fix10_run();
     let revision = grant_test_revision(&r.core);
     let before = r.core.export_history().unwrap();
-    let reply = r.editor.wire("prepare_edit_plan",serde_json::json!({"expected_revision":revision,
-        "operations":[{"op":"convert_legacy_look","clip":0,"effect":0,"lut_asset":0,"mix_basis_points":10000}]}));
-    assert_eq!(reply.is_error, Some(true), "TE12_OPERATION_HIDDEN");
-    assert!(
-        serde_json::to_string(&reply.content)
-            .unwrap()
-            .contains("root_refused"),
-        "TE12_OPERATION_BEFORE_PLANNING {reply:?}"
-    );
+    for operation in [
+        serde_json::json!({"op":"convert_legacy_look","clip":0,"effect":0,"lut_asset":0,"mix_basis_points":10000}),
+        serde_json::json!({"op":"add_model_clip","model_asset":1,"duration":30,"timeline_start":0,"track":1}),
+        serde_json::json!({"op":"add_model_asset","asset":{"source_path":"triangle.glb"}}),
+    ] {
+        let reply = r.editor.wire(
+            "prepare_edit_plan",
+            serde_json::json!({"expected_revision":revision,"operations":[operation]}),
+        );
+        assert_eq!(reply.is_error, Some(true), "TE12_OPERATION_HIDDEN");
+        assert!(
+            serde_json::to_string(&reply.content)
+                .unwrap()
+                .contains("root_refused"),
+            "TE12_OPERATION_BEFORE_PLANNING {reply:?}"
+        );
+    }
     assert_eq!(
         r.core.export_history().unwrap(),
         before,

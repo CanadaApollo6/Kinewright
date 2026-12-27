@@ -447,6 +447,9 @@ pub fn validate_local_control_operations(
             kinewright_core::Operation::AddAsset { .. }
                 | kinewright_core::Operation::RelinkAsset { .. }
                 | kinewright_core::Operation::AddLutAsset { .. }
+                | kinewright_core::Operation::AddModelAsset { .. }
+                | kinewright_core::Operation::UpdateModelAsset { .. }
+                | kinewright_core::Operation::RemoveModelAsset { .. }
         )
     }) {
         return Err("external media/LUT fixture adapter pending; NOT RUN".into());

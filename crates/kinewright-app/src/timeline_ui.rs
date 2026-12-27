@@ -1607,6 +1607,7 @@ impl KinewrightApp {
         let mut selected_asset = self.focused().selected_asset;
         let mut title_text_focus = self.focused().title_text_focus;
         if document.tracks.is_empty() {
+            self.model_drop(ui, ui.available_rect_before_wrap(), pixels_per_frame);
             if self.focused().open_timeline() == kinewright_core::MAIN_TIMELINE {
                 ui.colored_label(color::TEXT_MUTED, "No tracks in this project");
                 return;
@@ -2402,11 +2403,13 @@ impl KinewrightApp {
                                     ClipContent::Adjustment
                                     | ClipContent::Solid(_)
                                     | ClipContent::Shape(_)
-                                    | ClipContent::Particles(_),
+                                    | ClipContent::Particles(_)
+                                    | ClipContent::Model(_),
                                     _,
                                 ) => {
                                     paint_generated_clip(
                                         &painter,
+                                        &document,
                                         clip,
                                         draw_rect,
                                         body.hovered() || left.hovered() || right.hovered(),
@@ -2764,6 +2767,7 @@ impl KinewrightApp {
                             readout,
                         );
                     }
+                    self.model_drop(ui, rect, pixels_per_frame);
                 });
             if (output.state.offset.x - animated_scroll).abs() > 0.5 {
                 scroll_target = output.state.offset.x;
@@ -3720,6 +3724,7 @@ fn paint_title_clip(
 /// MO2 R26: an adjustment or a shape (labelled wash) or a solid (its own colour).
 fn paint_generated_clip(
     painter: &egui::Painter,
+    document: &Document,
     clip: &Clip,
     rect: egui::Rect,
     hovered: bool,
@@ -3734,6 +3739,12 @@ fn paint_generated_clip(
         ClipContent::Solid(color) => (egui::Color32::from_rgb(color.r, color.g, color.b), "Solid"),
         ClipContent::Shape(kind) => (raised, kind.label()),
         ClipContent::Particles(preset) => (raised, preset.label()),
+        ClipContent::Model(id) => (
+            raised,
+            document
+                .model_asset(*id)
+                .map_or("Model", |asset| asset.title.as_str()),
+        ),
         _ => (raised, "Adjustment"),
     };
     painter.rect_filled(rect, radius::SM, fill);
@@ -5570,6 +5581,7 @@ mod tests {
             fps,
             resolution: (1_920, 1_080),
             lut_assets: Vec::new(),
+            model_assets: Vec::new(),
             duration: TimeCode(30),
         }
     }
@@ -7772,6 +7784,7 @@ mod tests {
             fps: project_fps,
             resolution: (1_920, 1_080),
             lut_assets: Vec::new(),
+            model_assets: Vec::new(),
             duration: TimeCode(400),
         }
     }
@@ -8076,6 +8089,7 @@ mod tests {
             fps: project_fps,
             resolution: (1_920, 1_080),
             lut_assets: Vec::new(),
+            model_assets: Vec::new(),
             duration: TimeCode(17),
         }
     }

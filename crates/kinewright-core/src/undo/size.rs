@@ -206,6 +206,13 @@ pub(super) fn reservation(
     let (fan_live, fan_encoded) = match operation {
         // Creation fills the whole parameter map even when the operation
         // carries no effects. Reserve the same defaults replay will add.
+        O::AddModelClip { .. } => {
+            let controls = vec![crate::model_look::default_effect(crate::EffectId(1))];
+            (
+                controls.measured(capacity::Allocation::ReplaySafe)?,
+                encoded_bytes(&controls)?,
+            )
+        }
         O::AddParticleClip { preset, .. } => {
             let emitter = vec![preset.emitter(crate::EffectId(1))];
             (
@@ -244,6 +251,7 @@ pub(super) fn reservation(
     let copied_encoded = copied_encoded.saturating_add(fan_encoded);
     let growth = match operation {
         O::SetMotionTrack { .. }
+        | O::UpdateModelAsset { .. }
         | O::SetColorContext { .. }
         | O::SetEffectParam { .. }
         | O::SetEffectKeyframes { .. }
@@ -263,6 +271,7 @@ pub(super) fn reservation(
             live: payload.saturating_mul(4).saturating_add(4096),
         },
         O::AddAsset { .. }
+        | O::AddModelAsset { .. }
         | O::AddLutAsset { .. }
         | O::AddMarker { .. }
         | O::AddTrack { .. }
@@ -274,6 +283,7 @@ pub(super) fn reservation(
         | O::SetTrackAutomation { .. } => {
             let arrays = match operation {
                 O::AddAsset { .. } => array_growth(&document.media_pool),
+                O::AddModelAsset { .. } => array_growth(&document.model_assets),
                 O::AddLutAsset { .. } => array_growth(&document.lut_assets),
                 O::AddMarker { .. } => array_growth(markers),
                 O::AddTrack { .. } => array_growth(tracks),
@@ -306,6 +316,7 @@ pub(super) fn reservation(
         | O::RemoveStringOut { .. }
         | O::RemoveSyncGroup { .. }
         | O::RemoveAudioBus { .. }
+        | O::RemoveModelAsset { .. }
         | O::RemoveLutAsset { .. }
         | O::RemoveComposite { .. }
         | O::ClearEffectKeyframes { .. }
@@ -366,6 +377,7 @@ pub(super) fn reservation(
         | O::AddAdjustmentClip { .. }
         | O::AddSolidClip { .. }
         | O::AddShapeClip { .. }
+        | O::AddModelClip { .. }
         | O::AddParticleClip { .. }
         | O::AddComposite { .. }
         | O::RenameComposite { .. }
@@ -441,6 +453,45 @@ mod tests {
     }
 
     use crate::{Clip, ClipContent, ClipId, Command, Effect, EffectId, ParamValue, TimeCode};
+
+    #[test]
+    fn model_reservation_covers_generated_controls_inside_a_shot() {
+        let cases: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/support/history_operation_cases.json"
+        ))
+        .unwrap();
+        let mut doc: Document =
+            serde_json::from_value(cases["AddModelClip"]["document"].clone()).unwrap();
+        let shot = crate::CompositeId(1);
+        O::AddComposite {
+            composite: shot,
+            name: "Phone".into(),
+        }
+        .apply(&mut doc)
+        .unwrap();
+        let track = doc.tracks.remove(0);
+        O::AddTrack { track }.inside(shot).apply(&mut doc).unwrap();
+        let mut partial = crate::model_look::default_effect(EffectId(42));
+        partial.parameters.retain(|name, _| name == "lens_mm");
+        for effects in [Vec::new(), vec![partial]] {
+            let add = O::AddModelClip {
+                model_asset: crate::ModelAssetId(1),
+                track: crate::TrackId(1),
+                timeline_start: TimeCode::ZERO,
+                duration: TimeCode(1),
+                effects,
+            }
+            .inside(shot);
+            let size = DocumentBound::charge(&doc).unwrap();
+            let mut budget = ReplayBudget::workspace(u64::MAX).unwrap();
+            let reserved = reservation(&doc, &add, size, &mut budget).unwrap();
+            let mut after = doc.clone();
+            add.apply(&mut after).unwrap();
+            let grown = DocumentBound::charge(&after).unwrap();
+            assert!(size.live + reserved.live >= grown.live);
+            assert!(size.encoded + reserved.encoded >= grown.encoded);
+        }
+    }
 
     #[test]
     fn particle_reservation_covers_implicit_and_partial_emitters() {

@@ -185,7 +185,10 @@ impl ManualInputs {
         operations.iter().any(|operation| match operation.edit() {
             Operation::AddAsset { asset } => owned(&asset.source_fingerprint),
             Operation::RelinkAsset { candidate, .. } => owned(&candidate.fingerprint),
-            Operation::AddLutAsset { .. } | Operation::AddTitle { .. } => true,
+            Operation::AddModelAsset { .. }
+            | Operation::UpdateModelAsset { .. }
+            | Operation::AddLutAsset { .. }
+            | Operation::AddTitle { .. } => true,
             Operation::AddTrack { track } => track.clips.iter().any(|clip| {
                 crate::operation_history::Resources::clip_content(&clip.content).is_some()
             }),
@@ -228,6 +231,10 @@ impl ManualInputs {
                         }),
                     _ => true,
                 },
+                Operation::AddModelAsset { .. }
+                | Operation::UpdateModelAsset { .. }
+                | Operation::RemoveModelAsset { .. }
+                | Operation::AddModelClip { .. } => return Err(Error::StudioModelsUnsupported),
                 Operation::AddLutAsset { asset } => self
                     .entries(RecordKind::OwnedLut, &asset.sha256, asset.byte_len)
                     .iter()

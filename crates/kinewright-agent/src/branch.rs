@@ -8,6 +8,8 @@ use kinewright_core::{
 use kinewright_project::operation_actor::Core;
 use thiserror::Error;
 
+mod model_replay;
+
 /// An isolated edit lineage owned by one agent thread.
 #[derive(Clone)]
 pub struct TimelineBranch {
@@ -28,6 +30,26 @@ pub struct BranchComparison {
 }
 
 impl BranchComparison {
+    fn selected_indices(
+        &self,
+        one_based_indices: &[usize],
+    ) -> Result<BTreeSet<usize>, BranchError> {
+        let available = &self.operations;
+        let mut unique = BTreeSet::new();
+        for &index in one_based_indices {
+            if index == 0 || index > available.len() {
+                return Err(BranchError::InvalidOperationIndex {
+                    index,
+                    maximum: available.len(),
+                });
+            }
+            if !unique.insert(index) {
+                return Err(BranchError::DuplicateOperationIndex(index));
+            }
+        }
+        Ok(unique)
+    }
+
     #[must_use]
     pub fn requires_full_merge(&self) -> bool {
         self.base_document.motion_tracks != self.document.motion_tracks
@@ -76,6 +98,8 @@ pub enum BranchError {
         "Saved motion tracks and their keys must stay together. Merge all on the original revision or redo the edits on the latest project."
     )]
     MotionTrackRequiresMerge,
+    #[error("Cannot verify the model for this edit. Recreate it on the latest project.")]
+    ModelDependencyChanged,
     #[error(
         "This edit exceeds the project's history capacity. Try a smaller edit or start a new project."
     )]
@@ -104,6 +128,7 @@ impl BranchError {
             | Self::InvalidOperationIndex { .. }
             | Self::HistoryCapacity
             | Self::MotionTrackRequiresMerge
+            | Self::ModelDependencyChanged
             | Self::DuplicateOperationIndex(_) => {
                 IncidentCode::Rejection(RejectionIncident::AgentBranch)
             }
@@ -139,6 +164,7 @@ impl BranchError {
             | Self::InvalidOperationIndex { .. }
             | Self::HistoryCapacity
             | Self::MotionTrackRequiresMerge
+            | Self::ModelDependencyChanged
             | Self::DuplicateOperationIndex(_) => IncidentEvidence::Branch {
                 reason: self.to_string(),
             },
@@ -339,7 +365,7 @@ impl TimelineBranch {
     ///
     /// # Errors
     ///
-    /// Rejects invalid indices and branches that must merge saved paths and keys together.
+    /// Rejects invalid indices, mismatched model dependencies and partial saved track edits.
     pub fn cherry_pick_into(
         &self,
         live: &Core,
@@ -350,39 +376,95 @@ impl TimelineBranch {
         if !one_based_indices.is_empty() && comparison.requires_full_merge() {
             return Err(BranchError::MotionTrackRequiresMerge);
         }
-        let available = comparison.operations;
-        let mut unique = BTreeSet::new();
-        for &index in one_based_indices {
-            if index == 0 || index > available.len() {
-                return Err(BranchError::InvalidOperationIndex {
-                    index,
-                    maximum: available.len(),
-                });
-            }
-            if !unique.insert(index) {
-                return Err(BranchError::DuplicateOperationIndex(index));
-            }
-        }
+        let unique = comparison.selected_indices(one_based_indices)?;
         if unique.is_empty() {
             return Ok(BranchApplyOutcome::NoChanges);
         }
         let operations = unique
-            .into_iter()
-            .map(|index| available[index - 1].clone())
+            .iter()
+            .map(|index| comparison.operations[index - 1].clone())
             .collect();
-        apply_rebased_to_live(live, expected_live_revision, operations)
+        replay(
+            live,
+            expected_live_revision,
+            operations,
+            Replay::Selection(&comparison, &unique),
+        )
     }
 }
 
-/// Replay a selection or a stale proposal without changing live motion tracks or linked keys.
+/// The model catalog state at the fork, retained without keeping the document alive.
+#[derive(Clone, Copy, Debug)]
+pub struct ProposalOrigin {
+    revision: TimelineRevision,
+    model_free: bool,
+}
+
+impl TimelineBranch {
+    #[must_use]
+    pub fn proposal_origin(&self) -> ProposalOrigin {
+        ProposalOrigin {
+            revision: self.base_revision,
+            model_free: self.base_document.model_assets.is_empty(),
+        }
+    }
+}
+
+impl ProposalOrigin {
+    /// Replay an investigator proposal on a later revision.
+    ///
+    /// # Errors
+    /// Refuses unverifiable references and changes to saved tracks.
+    pub fn rebase(
+        self,
+        live: &Core,
+        expected: TimelineRevision,
+        base: TimelineRevision,
+        operations: Vec<Operation>,
+    ) -> Result<BranchApplyOutcome, BranchError> {
+        replay(
+            live,
+            expected,
+            operations,
+            Replay::Proposal {
+                model_free_base: self.model_free && self.revision == base,
+            },
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Replay<'a> {
+    Selection(&'a BranchComparison, &'a BTreeSet<usize>),
+    Proposal { model_free_base: bool },
+}
+
+/// Replay a stale proposal without an original branch snapshot.
+/// Use [`ProposalOrigin::rebase`] when the branch origin is available.
 ///
 /// # Errors
 ///
-/// Refuses saved track changes and propagates live actor errors.
+/// Refuses unprovable model bindings or saved track changes and propagates live actor errors.
 pub fn apply_rebased_to_live(
     live: &Core,
     expected: TimelineRevision,
     operations: Vec<Operation>,
+) -> Result<BranchApplyOutcome, BranchError> {
+    replay(
+        live,
+        expected,
+        operations,
+        Replay::Proposal {
+            model_free_base: false,
+        },
+    )
+}
+
+fn replay(
+    live: &Core,
+    expected: TimelineRevision,
+    operations: Vec<Operation>,
+    selection: Replay<'_>,
 ) -> Result<BranchApplyOutcome, BranchError> {
     if operations
         .iter()
@@ -401,19 +483,49 @@ pub fn apply_rebased_to_live(
             actual: revision,
         });
     }
-    if !document.motion_tracks.is_empty() {
-        let mut candidate = (*document).clone();
-        for operation in &operations {
-            if operation.apply_to_unpublished(&mut candidate).is_err() {
+    let proposal = match selection {
+        Replay::Selection(branch, indices) => {
+            branch.check_models(&document, indices)?;
+            None
+        }
+        Replay::Proposal { model_free_base } => Some(model_free_base),
+    };
+    let tracks = !document.motion_tracks.is_empty();
+    let mut candidate = (tracks || (proposal.is_some() && !document.model_assets.is_empty()))
+        .then(|| (*document).clone());
+    for operation in &operations {
+        // A later edit can use a clip created by an earlier one. Inspect the
+        // same intermediate timeline Core will see at that step.
+        if let Some(model_free) = proposal
+            && model_replay::unverified(
+                candidate.as_ref().unwrap_or(&document),
+                operation,
+                model_free,
+            )
+        {
+            return Err(BranchError::ModelDependencyChanged);
+        }
+        if let Some(next) = candidate.as_mut() {
+            if proposal.is_some() {
+                let Some(relinked) = model_replay::advance(next, operation) else {
+                    return apply_to_live(live, expected, operations);
+                };
+                if !relinked.is_empty() {
+                    return Err(BranchError::ModelDependencyChanged);
+                }
+            } else if operation.apply_to_unpublished(next).is_err() {
                 return apply_to_live(live, expected, operations);
             }
-            if candidate.motion_tracks != document.motion_tracks {
+            if next.motion_tracks != document.motion_tracks {
                 return Err(BranchError::MotionTrackRequiresMerge);
             }
         }
-        if crate::tracked_graphics::shared::linked_keys_changed(&document, &candidate) {
-            return Err(BranchError::MotionTrackRequiresMerge);
-        }
+    }
+    if tracks
+        && let Some(next) = &candidate
+        && crate::tracked_graphics::shared::linked_keys_changed(&document, next)
+    {
+        return Err(BranchError::MotionTrackRequiresMerge);
     }
     apply_to_live(live, expected, operations)
 }
@@ -541,6 +653,7 @@ mod tests {
                 maximum: 2,
             },
             BranchError::DuplicateOperationIndex(2),
+            BranchError::ModelDependencyChanged,
         ] {
             assert_eq!(error.incident_code(), agent_branch, "{error}");
             assert_eq!(error.incident_code().code(), "agent_branch_rejected");
@@ -707,7 +820,7 @@ mod tests {
         assert_eq!(recovered.branch_revision, TimelineRevision(1));
     }
 
-    fn asset(id: u64) -> MediaAsset {
+    pub(super) fn asset(id: u64) -> MediaAsset {
         MediaAsset {
             remote_locator: None,
             id: AssetId(id),
@@ -724,7 +837,7 @@ mod tests {
         }
     }
 
-    fn live_snapshot(core: &Core) -> (TimelineRevision, Arc<Document>) {
+    pub(super) fn live_snapshot(core: &Core) -> (TimelineRevision, Arc<Document>) {
         let Event::QueryResult(QueryResult::Snapshot { revision, document }) =
             core.request(Command::Query(Query::Snapshot)).unwrap()
         else {
@@ -921,3 +1034,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod model_replay_tests;

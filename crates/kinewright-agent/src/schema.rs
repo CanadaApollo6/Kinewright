@@ -14,7 +14,7 @@ use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use serde_json::{Map, Value};
 use thiserror::Error;
 
-pub const INSPECTOR_TOOL_NAMES: [&str; 103] = [
+pub const INSPECTOR_TOOL_NAMES: [&str; 104] = [
     "get_timeline_state",
     // IN1 §6.1 rule 1: two internal capabilities, reached only through
     // `invoke_capability` and never added to `COMPACT_TOOL_NAMES`.
@@ -127,6 +127,7 @@ pub const INSPECTOR_TOOL_NAMES: [&str; 103] = [
     "cancel_analysis",
     "apply_edit_plan",
     "import_media",
+    "import_model",
     "plan_angle_cuts",
     "queue_transparent_export",
 ];
@@ -147,15 +148,19 @@ pub const INSPECTOR_TOOL_NAMES: [&str; 103] = [
 ///   the conversion that happens to already be submittable. The raw
 ///   `ConvertLegacyLook` operation stays legal in `prepare_edit_plan` for a
 ///   node whose asset is already registered; nothing new is blocked.
+/// - `import_model` owns GLB registration. Catalog updates and removal stay local.
 /// - `OverwriteMove` is the timeline drag gesture. Agents use explicit edits.
 /// - `SetMotionTrack` records samples and link ownership through `motion_track`.
 /// - `PasteClips` carries whole clips, which `plan_paste_clips` copies exactly.
 /// - Sample edits require a measured recording length.
-pub const UNGENERATED_OPERATION_VARIANTS: [&str; 8] = [
+pub const UNGENERATED_OPERATION_VARIANTS: [&str; 11] = [
     "AddSampleAudio",
     "EditSampleAudio",
     "RelinkAsset",
     "AddLutAsset",
+    "AddModelAsset",
+    "UpdateModelAsset",
+    "RemoveModelAsset",
     "ConvertLegacyLook",
     "OverwriteMove",
     "SetMotionTrack",
@@ -386,6 +391,10 @@ pub fn operation_tool_name(operation: &Operation) -> &'static str {
         Operation::SetClipParent { .. } => "set_clip_parent",
         Operation::AddShapeClip { .. } => "add_shape_clip",
         Operation::SetShapeKind { .. } => "set_shape_kind",
+        Operation::AddModelAsset { .. } => "add_model_asset",
+        Operation::UpdateModelAsset { .. } => "update_model_asset",
+        Operation::RemoveModelAsset { .. } => "remove_model_asset",
+        Operation::AddModelClip { .. } => "add_model_clip",
         Operation::AddParticleClip { .. } => "add_particle_clip",
     }
 }
@@ -418,7 +427,7 @@ fn describe_shot_edit(input: &mut Value) {
     });
 }
 
-/// Raw plans cannot establish media or LUT provenance, or trigger an
+/// Raw plans cannot establish media, model or LUT provenance, or trigger an
 /// interactive timeline drop. The checked import tools handle provenance.
 /// Whole clips are long to write out and easy to get wrong, so a paste is
 /// planned with `plan_paste_clips`.
@@ -427,6 +436,9 @@ pub(crate) fn allowed_in_plan(name: &str) -> bool {
         name,
         "RelinkAsset"
             | "AddLutAsset"
+            | "AddModelAsset"
+            | "UpdateModelAsset"
+            | "RemoveModelAsset"
             | "OverwriteMove"
             | "SetMotionTrack"
             | "PasteClips"
@@ -565,6 +577,8 @@ fn operation_tool(
     let mut operation_schema = Value::Object(input);
     if variant == "InComposite" {
         describe_shot_edit(&mut operation_schema);
+    } else if variant == "AddModelClip" {
+        operation_schema["properties"]["effects"]["description"] = model_documentation().into();
     } else if variant == "AddParticleClip" {
         operation_schema["properties"]["effects"]["description"] = particle_documentation().into();
     }
@@ -656,6 +670,7 @@ fn operation_tool(
         "SetClipParent" => ", making a clip follow another one, so that it moves, turns and scales with it: layer parenting. A null parent is the only clear".to_owned(),
         "AddShapeClip" => ", drawing a rectangle, rounded rectangle, ellipse, line, arrow or polygon on a video track".to_owned(),
         "SetShapeKind" => ", changing what a shape clip draws while its size and look stay".to_owned(),
+        "AddModelClip" => ", placing an imported GLB 3D model on a video track".to_owned(),
         "AddParticleClip" => ", adding particles (dust, sparks, snow, confetti or embers) from a point or line emitter on a video track".to_owned(),
         _ => String::new(),
     };
@@ -893,7 +908,10 @@ fn effect_documentation() -> String {
         }
         write!(documentation, "{}(", effect.name)
             .expect("writing effect documentation to a String cannot fail");
-        if effect.name == kinewright_core::PARTICLE_EFFECT {
+        if effect.name == kinewright_core::MODEL_EFFECT {
+            documentation
+                .push_str("only on model clips, see add_model_clip for controls and ranges");
+        } else if effect.name == kinewright_core::PARTICLE_EFFECT {
             documentation
                 .push_str("only on particle clips, see add_particle_clip for controls and ranges");
         } else if effect.name == COLOR_CURVES_EFFECT_NAME {
@@ -964,15 +982,31 @@ fn effect_documentation() -> String {
 
 // Both get_capability and Studio expose the field schema. Search only publishes
 // the first sentence of the tool description.
-fn particle_documentation() -> String {
-    let parameters = kinewright_core::effect_descriptor(kinewright_core::PARTICLE_EFFECT)
-        .expect("the particles effect is registered")
-        .parameters;
-    let ranges = parameters
+fn control_ranges(effect: &str) -> String {
+    kinewright_core::effect_descriptor(effect)
+        .expect("the effect is registered")
+        .parameters
         .iter()
         .map(|p| format!("{} {} to {}", p.name, p.min, p.max))
         .collect::<Vec<_>>()
-        .join(", ");
+        .join(", ")
+}
+
+fn model_documentation() -> String {
+    let ranges = control_ranges(kinewright_core::MODEL_EFFECT);
+    format!(
+        "Use the id from import_model as model_asset. Omit effects for defaults or supply one enabled model effect. \
+         Read its id with get_timeline_state. Use set_effect_param or set_effect_keyframes at clip-local frames. \
+         Integer ranges are {ranges}. Position starts at top left, 10000 spans the width or height. \
+         Scale 10000 is the initial fit. Lens uses millimetres. Rotation and light angles use tenths of a degree. \
+         XYZ rotation is right-handed with the camera at +Z. Positive Z turns counterclockwise. \
+         Light at zero faces the model, positive azimuth moves right, positive elevation moves up. \
+         Light and surround at 10000 give full brightness."
+    )
+}
+
+fn particle_documentation() -> String {
+    let ranges = control_ranges(kinewright_core::PARTICLE_EFFECT);
     format!(
         "Omit effects for preset defaults or supply one particles effect, e.g. [{{\"id\":1,\"name\":\"particles\",\"parameters\":{{\"amount\":500}}}}]. \
          The preset fills missing parameters. Sparks and embers start with Add blend. \
@@ -1442,6 +1476,7 @@ mod tests {
                 // Shapes.
                 "add_shape_clip",
                 "set_shape_kind",
+                "add_model_clip",
                 "add_particle_clip",
             ]
         );
@@ -1515,6 +1550,7 @@ mod tests {
             .to_string();
         assert!(schema.contains("TrimClip") && schema.contains("AddCompositeClip"));
         assert!(schema.contains("AddParticleClip"));
+        assert!(schema.contains("AddModelClip") && !schema.contains("AddModelAsset"));
         assert!(
             !schema.contains("\"InComposite\"") && !schema.contains("RelinkAsset"),
             "what the operation refuses is not offered"

@@ -108,8 +108,11 @@ struct DecodedLayer {
     drawing: Option<Drawing>,
 }
 
-#[derive(Clone, Copy)]
 enum Drawing {
+    Model {
+        frame: crate::ModelFrame,
+        resolution: (u32, u32),
+    },
     Shape(ShapeKind),
     Particles {
         preset: ParticlePreset,
@@ -133,7 +136,9 @@ struct DecodedShot {
 
 impl DecodedLayer {
     fn raster(&self) -> (u32, u32) {
-        if let Some(Drawing::Particles { resolution, .. }) = self.drawing {
+        if let Some(Drawing::Particles { resolution, .. } | Drawing::Model { resolution, .. }) =
+            self.drawing
+        {
             resolution
         } else if let Some(shot) = &self.shot {
             shot.resolution
@@ -181,6 +186,12 @@ impl CompositorInput for DecodedLayer {
     fn shape(&self) -> Option<ShapeKind> {
         match self.drawing {
             Some(Drawing::Shape(kind)) => Some(kind),
+            _ => None,
+        }
+    }
+    fn model(&self) -> Option<&crate::ModelFrame> {
+        match &self.drawing {
+            Some(Drawing::Model { frame, .. }) => Some(frame),
             _ => None,
         }
     }
@@ -1025,6 +1036,7 @@ pub(crate) struct FrameRenderer {
     /// a document with an active LUT node then fails the render with
     /// `missing_lut_asset` instead of quietly dropping the look.
     lut_library: Arc<LutLibrary>,
+    models: crate::model::ModelCache,
     inputs: Option<Arc<crate::owned_io::PlaybackInputs>>,
     export_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
     legacy_media: Option<kinewright_core::LegacyMediaGrant>,
@@ -1106,6 +1118,7 @@ impl FrameRenderer {
             frame_count: 0,
             apart: false,
             lut_library: Arc::new(LutLibrary::default()),
+            models: crate::model::ModelCache::default(),
             inputs: None,
             export_stop: None,
             legacy_media: None,
@@ -1183,6 +1196,7 @@ impl FrameRenderer {
     pub(crate) fn clear(&mut self) -> CacheStats {
         let stats = self.cache_stats();
         self.compositor.clear_residency();
+        self.models = crate::model::ModelCache::default();
         self.video_sources.clear();
         self.source_order.clear();
         self.single_slot_sources.clear();
@@ -2206,6 +2220,21 @@ impl FrameRenderer {
                 matte: None,
                 drawing: Some(Drawing::Shape(layer.kind)),
             }),
+            TimelineVisualLayer::Model(layer) => {
+                let frame = self.model_frame(document, &layer)?;
+                Ok(DecodedLayer {
+                    identity: None,
+                    clip: layer.clip,
+                    frame: PLACEHOLDER_FRAME.clone(),
+                    effects: layer.effects,
+                    transition: layer.transition,
+                    mode: pixels(layer.blend_mode),
+                    recycle_on_drop: false,
+                    shot: None,
+                    matte: None,
+                    drawing: Some(Drawing::Model { frame, resolution }),
+                })
+            }
             TimelineVisualLayer::Particles(layer) => Ok(DecodedLayer {
                 identity: None,
                 clip: layer.clip,
@@ -2227,6 +2256,27 @@ impl FrameRenderer {
                 unreachable!("staged above")
             }
         }
+    }
+
+    fn model_frame(
+        &mut self,
+        document: &Document,
+        layer: &crate::TimelineModelLayer,
+    ) -> Result<crate::ModelFrame, MediaError> {
+        let grant = self
+            .legacy_media
+            .as_ref()
+            .ok_or(MediaError::MediaAdmissionRequired)?;
+        let asset = document.model_asset(layer.model_asset).ok_or_else(|| {
+            MediaError::Backend(format!("Unknown 3D model {}.", layer.model_asset))
+        })?;
+        self.models.frame(
+            &self.lut_library.models,
+            grant,
+            asset,
+            layer,
+            self.export_stop.as_deref(),
+        )
     }
 
     /// A title raster or (MO2 R3) an opaque solid fill, converted to working
@@ -2318,7 +2368,7 @@ impl FrameRenderer {
         };
         // Delivery walks the timeline once. Bound its decoded-frame residency
         // while keeping a short forward window for the shared sequential decoder.
-        let capacity = if self.export_stop.is_some() {
+        let capacity = if self.inputs.is_some() && self.export_stop.is_some() {
             OWNED_EXPORT_CACHE_FRAMES
         } else {
             FRAME_CACHE_CAPACITY
@@ -2529,6 +2579,7 @@ impl FrameRenderer {
                     | TimelineVisualLayer::Composite(_)
                     | TimelineVisualLayer::Matted(_)
                     | TimelineVisualLayer::Shape(_)
+                    | TimelineVisualLayer::Model(_)
                     | TimelineVisualLayer::Particles(_) => {}
                 }
             }
@@ -2887,6 +2938,7 @@ fn layer_effects_and_transition_mut(
         TimelineVisualLayer::Composite(c) => (&mut c.effects, &mut c.transition),
         TimelineVisualLayer::Matted(m) => layer_effects_and_transition_mut(&mut m.layer),
         TimelineVisualLayer::Shape(s) => (&mut s.effects, &mut s.transition),
+        TimelineVisualLayer::Model(m) => (&mut m.effects, &mut m.transition),
         TimelineVisualLayer::Particles(p) => (&mut p.effects, &mut p.transition),
     }
 }
@@ -2902,6 +2954,7 @@ fn layer_effects_and_transition(
         TimelineVisualLayer::Composite(c) => (&c.effects, &c.transition),
         TimelineVisualLayer::Matted(m) => layer_effects_and_transition(&m.layer),
         TimelineVisualLayer::Shape(s) => (&s.effects, &s.transition),
+        TimelineVisualLayer::Model(m) => (&m.effects, &m.transition),
         TimelineVisualLayer::Particles(p) => (&p.effects, &p.transition),
     }
 }

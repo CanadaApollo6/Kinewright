@@ -221,10 +221,16 @@ impl Seeds {
         )
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CatalogId {
+    Lut(kinewright_core::LutAssetId),
+    Model(kinewright_core::ModelAssetId),
+}
+
 #[derive(Debug, Default)]
 struct ResourceIndex {
     media: BTreeMap<u64, Resource>,
-    luts: BTreeMap<u64, Resource>,
+    catalog: BTreeMap<CatalogId, Resource>,
     titles: BTreeSet<ClipId>,
     counts: BTreeMap<Resource, u64>,
     bytes: u64,
@@ -234,12 +240,17 @@ fn resource_heap(r: &Resource) -> u64 {
         Resource::Media {
             sha256: Some(s), ..
         }
-        | Resource::Lut { sha256: s, .. } => s.capacity() as u64,
+        | Resource::Lut { sha256: s, .. }
+        | Resource::Model { sha256: s, .. } => s.capacity() as u64,
         _ => 0,
     }
 }
 fn resource_slot(r: &Resource) -> u64 {
-    node::<u64, Resource>() + resource_heap(r)
+    let slot = match r {
+        Resource::Model { .. } | Resource::Lut { .. } => node::<CatalogId, Resource>(),
+        _ => node::<u64, Resource>(),
+    };
+    slot + resource_heap(r)
 }
 fn resource_count(r: &Resource) -> u64 {
     node::<Resource, u64>() + resource_heap(r)
@@ -271,7 +282,13 @@ impl ResourceIndex {
                 byte_len: asset.byte_len,
             };
             out.bytes = add(out.bytes, resource_slot(&r))?;
-            out.luts.insert(asset.id.0, r.clone());
+            out.catalog.insert(CatalogId::Lut(asset.id), r.clone());
+            out.contribute(r);
+        }
+        for asset in &doc.model_assets {
+            let r = Resource::model(asset);
+            out.bytes = add(out.bytes, resource_slot(&r))?;
+            out.catalog.insert(CatalogId::Model(asset.id), r.clone());
             out.contribute(r);
         }
         for clip in doc.every_clip() {
@@ -791,7 +808,7 @@ fn reverse_cost(
 #[derive(Debug, Default)]
 struct ResourcePatch {
     media: BTreeMap<u64, Resource>,
-    luts: BTreeMap<u64, Option<Resource>>,
+    catalog: BTreeMap<CatalogId, Option<Resource>>,
     titles: BTreeMap<ClipId, bool>,
     deltas: BTreeMap<Resource, isize>,
     bytes: u64,
@@ -847,9 +864,9 @@ impl ResourcePatch {
                     self.asset(state, asset.0, media(asset.0, &candidate.fingerprint));
                 }
                 Operation::AddLutAsset { asset } => {
-                    self.lut(
+                    self.catalog(
                         state,
-                        asset.id.0,
+                        CatalogId::Lut(asset.id),
                         Some(Resource::Lut {
                             sha256: asset.sha256.clone(),
                             byte_len: asset.byte_len,
@@ -857,7 +874,17 @@ impl ResourcePatch {
                     );
                 }
                 Operation::RemoveLutAsset { lut_asset } => {
-                    self.lut(state, lut_asset.0, None);
+                    self.catalog(state, CatalogId::Lut(*lut_asset), None);
+                }
+                Operation::AddModelAsset { asset } | Operation::UpdateModelAsset { asset } => {
+                    self.catalog(
+                        state,
+                        CatalogId::Model(asset.id),
+                        Some(Resource::model(asset)),
+                    );
+                }
+                Operation::RemoveModelAsset { model_asset } => {
+                    self.catalog(state, CatalogId::Model(*model_asset), None);
                 }
                 _ => {}
             }
@@ -880,20 +907,20 @@ impl ResourcePatch {
         self.delta(new.clone(), 1);
         self.media.insert(id, new);
     }
-    fn lut(&mut self, state: &ResourceIndex, id: u64, new: Option<Resource>) {
+    fn catalog(&mut self, state: &ResourceIndex, id: CatalogId, new: Option<Resource>) {
         super::owner::folded_resource_ids(1);
         let old = self
-            .luts
+            .catalog
             .get(&id)
             .cloned()
-            .unwrap_or_else(|| state.luts.get(&id).cloned());
+            .unwrap_or_else(|| state.catalog.get(&id).cloned());
         if let Some(old) = old {
             self.delta(old, -1);
         }
         if let Some(value) = &new {
             self.delta(value.clone(), 1);
         }
-        self.luts.insert(id, new);
+        self.catalog.insert(id, new);
     }
     fn finish(&mut self, state: &ResourceIndex) -> Result<(), Error> {
         for (id, new) in &self.media {
@@ -902,8 +929,8 @@ impl ResourcePatch {
             }
             self.bytes = add(self.bytes, resource_slot(new))?;
         }
-        for (id, new) in &self.luts {
-            if let Some(old) = state.luts.get(id) {
+        for (id, new) in &self.catalog {
+            if let Some(old) = state.catalog.get(id) {
                 self.bytes = sub(self.bytes, resource_slot(old))?;
             }
             if let Some(new) = new {
@@ -937,11 +964,11 @@ impl ResourcePatch {
     }
     fn commit(self, state: &mut ResourceIndex, resources: &mut Resources) {
         state.media.extend(self.media);
-        for (id, new) in self.luts {
+        for (id, new) in self.catalog {
             if let Some(value) = new {
-                state.luts.insert(id, value);
+                state.catalog.insert(id, value);
             } else {
-                state.luts.remove(&id);
+                state.catalog.remove(&id);
             }
         }
         for (id, new) in self.titles {
@@ -1002,6 +1029,9 @@ impl FoldPatch {
                     | Operation::RelinkAsset { .. }
                     | Operation::AddLutAsset { .. }
                     | Operation::RemoveLutAsset { .. }
+                    | Operation::AddModelAsset { .. }
+                    | Operation::UpdateModelAsset { .. }
+                    | Operation::RemoveModelAsset { .. }
             ) {
                 self.seeds.charge(8192)?;
             }

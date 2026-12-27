@@ -185,6 +185,7 @@ impl EditLoop {
                 Arc::clone(&self.document),
                 self.grant.clone(),
                 self.inputs.clone(),
+                &app.focused().agent_project_path,
             )
             .session
             .ok_or("No preview renderer is available.")?;

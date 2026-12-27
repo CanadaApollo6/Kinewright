@@ -72,7 +72,7 @@ should be able to pick up any proposed edit, inspect it, change it and undo it.
 | 5 | Editorial depth | Cut between synced cameras, ramp speed, refine source selections and trims, and sustain playback through long sequences. |
 | 6 | Colour finishing | Match shots, track local corrections and preserve colour through managed SDR and HDR delivery. Check the rendered shots together. |
 | 7 | Audio post | Isolate dialogue, repair spectral defects, edit at sample precision and automate the mix. Listen for damaged consonants and changes in room tone. |
-| 8 | 3D and visual effects | Place models and particles beside footage. Match the camera, depth, light and motion blur. Kinewright [draws models itself](BL1-3D-LAYERS.md) first, after particles. Blender comes later. |
+| 8 | 3D and visual effects | Place models and particles beside footage. Match the camera, depth, light and motion blur. Kinewright [draws GLB models](BL1-3D-LAYERS.md#slice-1-a-model-on-footage). Blender comes later. |
 | 9 | Agent intelligence | Carry story intent and project style across a long edit. Explain take choices, check continuity and apply creative notes selectively. Exercise these skills throughout the preceding work. |
 
 ### Where each area stands
@@ -88,7 +88,7 @@ As of 2026-12-26, in the same order. Each row still needs a real edit by Riel.
 | Editorial depth | [Synced cameras](AGENT-EDITING-REVIEW.md#cut-between-synced-cameras), [copy and paste](M13-EDITING-ERGONOMICS.md#copy-cut-paste-and-duplicate), [picture size and frame rate](M13-EDITING-ERGONOMICS.md#picture-size-and-frame-rate), [the same sound from any start point](AGENT-EDITING-REVIEW.md#hear-the-same-samples-from-any-start-point) and [speed ramps, freezes and reverse playback](MO4-SPEED-RAMPS.md) | Long-sequence playback |
 | Colour finishing | Compare and match SDR shots, track colour windows, [grade HDR and export HLG or SDR](HDR-EDITING.md) | Verify YouTube HDR recognition and finish the precision and hardware checks |
 | Audio post | Mixing, loudness, [sample editing](AU7-SAMPLE-EDITING.md), [spectral repair](AU8-SPECTRAL-REPAIR.md) and [offline voice isolation](AU9-VOICE-ISOLATION.md) | Compare dialogue on a wider range of location recordings |
-| 3D and visual effects | [Particle clips](MO9-PARTICLES.md) | [Models drawn by Kinewright](BL1-3D-LAYERS.md) |
+| 3D and visual effects | [Particle clips](MO9-PARTICLES.md) and [GLB models](BL1-3D-LAYERS.md#slice-1-a-model-on-footage) | [Playing screens and floor shadows](BL1-3D-LAYERS.md#slice-2-a-phone-with-a-playing-screen) |
 | Agent intelligence | Agents find [every complete take of every script line](JA4-TAKE-CHOICE.md#what-is-built) in transcribed recordings | Story intent, project style and continuity |
 
 ### Motion graphics checkpoint
@@ -280,7 +280,7 @@ This table says what exists and what each track could do next. The
 | Track | Working today | Next, when it is needed |
 | --- | --- | --- |
 | Editorial and long-form | Three-point edits, slip/roll/slide, replace, fit-to-fill, bins, string-outs, sync groups, transcript editing, independent Source and Program viewers with track patching, selecting several clips at once, copy and paste, project size and frame-rate settings, speed ramps | Long-sequence playback |
-| Motion, compositing, and retiming | GPU compositor, keyframe editing, full transform, blend modes, adjustment and solid clips, composite shots, stills, transitions, masks with up to four windows, screen keying, tracked graphics, shared motion tracks, speed controls, reusable title shots, ready-made graphics, track mattes, shape layers, parenting, blur, glow, drop shadow, [particle clips](MO9-PARTICLES.md) | 3D models |
+| Motion, compositing, and retiming | GPU compositor, keyframe editing, full transform, blend modes, adjustment and solid clips, composite shots, stills, transitions, masks with up to four windows, screen keying, tracked graphics, shared motion tracks, speed controls, reusable title shots, ready-made graphics, track mattes, shape layers, parenting, blur, glow, drop shadow, [particle clips](MO9-PARTICLES.md), [GLB models](BL1-3D-LAYERS.md#slice-1-a-model-on-footage) | Playing screens and floor shadows |
 | Colour | Managed Rec.709 and [HDR Rec.2020](HDR-EDITING.md), source overrides, wheels, curves, LUTs, tracked windows, qualifiers, SDR shot matching, scopes, QC and H.264 delivery | [Open CC8 checks](CC8-FLEXIBLE-COLOUR-AND-YOUTUBE-HDR.md#16-exit-gates) and PQ/HDR10 output (CC9) |
 | Audio | Track, bus and master mixing, parametric EQ, dynamics, loudness metering and delivery, clip envelopes and automation, noise, hum and click repair, room tone | Riel's listening sessions, outdoor audio repair for job A |
 | Media and interchange | Verified source identity, relink, scoped cache clearing, hostile-media policy, sandboxed decoding, OTIO and FCPXML import | Proxies and hardware decoding. More formats are parked |

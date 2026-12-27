@@ -302,6 +302,7 @@ impl KinewrightApp {
                             Arc::clone(&doc.0),
                             grant.clone(),
                             manual.as_ref().map(|inputs| Arc::clone(&inputs.0)),
+                            &self.focused().agent_project_path,
                         )
                         .session
                 };

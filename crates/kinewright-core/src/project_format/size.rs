@@ -468,6 +468,7 @@ impl Layer<'_> {
                 self.clip.content,
                 ClipContent::Title(_)
                     | ClipContent::Shape(_)
+                    | ClipContent::Model(_)
                     | ClipContent::Particles(_)
                     | ClipContent::Composite(_)
             )

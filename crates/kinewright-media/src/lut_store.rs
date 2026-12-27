@@ -1145,6 +1145,7 @@ struct LibraryEntry {
 /// boundary safe — publish by content hash, rebind by content hash.
 #[derive(Debug, Clone, Default)]
 pub struct LutLibrary {
+    pub(crate) models: crate::model::ModelBindings,
     entries: BTreeMap<LutAssetId, LibraryEntry>,
 }
 
@@ -1176,7 +1177,13 @@ impl LutLibrary {
             }
             statuses.push((asset.id, status));
         }
-        (Self { entries }, statuses)
+        (
+            Self {
+                entries,
+                ..Self::default()
+            },
+            statuses,
+        )
     }
 
     /// Rebind one document's assets to already-published lattices (CC4 §2.4).
@@ -1229,7 +1236,13 @@ impl LutLibrary {
                 None => missing.push(asset.id),
             }
         }
-        (Self { entries }, missing)
+        (
+            Self {
+                entries,
+                ..Self::default()
+            },
+            missing,
+        )
     }
 
     /// The verified lattice for one asset id, when it was admitted.

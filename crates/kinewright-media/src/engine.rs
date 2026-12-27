@@ -177,6 +177,7 @@ const PUBLISHED_LATTICE_LIMIT: usize = 512;
 /// document-local library from its own `Document.lut_assets`.
 #[derive(Debug, Default)]
 struct PublishedLattices {
+    models: crate::model::PublishedModels,
     by_sha256: HashMap<String, Arc<CubeLut>>,
     /// Publication order, most recent first. This is what bounds `by_sha256`,
     /// and it is publication recency rather than lookup recency: the focused
@@ -343,7 +344,11 @@ struct Issued {
 }
 
 enum ThumbnailScene {
-    Legacy(Arc<Document>, kinewright_core::LegacyMediaGrant),
+    Legacy(
+        Arc<Document>,
+        kinewright_core::LegacyMediaGrant,
+        Option<crate::model::ModelBindings>,
+    ),
     Certified(Arc<crate::owned_io::PlaybackInputs>),
 }
 
@@ -351,12 +356,12 @@ impl ThumbnailScene {
     fn bind(
         document: Arc<Document>,
         inputs: Option<Arc<crate::owned_io::PlaybackInputs>>,
-        legacy: Option<kinewright_core::LegacyMediaGrant>,
+        session: &SessionMedia,
     ) -> Result<Self, MediaError> {
         let Some(inputs) = inputs else {
-            let grant = legacy.ok_or(MediaError::MediaAdmissionRequired)?;
-            grant.check()?;
-            return Ok(Self::Legacy(document, grant));
+            let grant = session.legacy_grant()?;
+            let models = session.snapshot_models(&document, &grant)?;
+            return Ok(Self::Legacy(document, grant, models));
         };
         if inputs.document == document {
             return Ok(Self::Certified(inputs));
@@ -460,6 +465,7 @@ pub struct SessionMedia {
     engine: Arc<FfmpegMediaEngine>,
     document: RwLock<Arc<Document>>,
     authority: MediaAuthority,
+    model_project: Option<Arc<RwLock<Option<PathBuf>>>>,
 }
 
 enum MediaAuthority {
@@ -804,6 +810,60 @@ impl SessionMedia {
         Ok((proof, rows))
     }
 
+    fn snapshot_models(
+        &self,
+        document: &Document,
+        grant: &kinewright_core::LegacyMediaGrant,
+    ) -> Result<Option<crate::model::ModelBindings>, MediaError> {
+        let Some(project) = self
+            .model_project
+            .as_ref()
+            .filter(|_| !document.model_assets.is_empty())
+        else {
+            return Ok(None);
+        };
+        let path = project
+            .read()
+            .map_err(|_| MediaError::MediaAdmissionRequired)?
+            .clone()
+            .ok_or(MediaError::MediaAdmissionRequired)?;
+        let _access = crate::locator::LocatorAccess::enter(grant)?;
+        let store = crate::ModelStore::for_project(&path)?;
+        Ok(Some(crate::model::ModelBindings::for_snapshot(
+            grant,
+            &document.model_assets,
+            store,
+        )))
+    }
+
+    /// Bind one document's LUT assets to the published table, for a
+    /// caller-thread renderer.
+    ///
+    /// # Errors
+    ///
+    /// Returns `missing_lut_asset:` when a node that could evaluate references
+    /// an asset no project has published, and a backend error when the table
+    /// lock is poisoned.
+    fn document_lut_library(&self, document: &Document) -> Result<Arc<LutLibrary>, MediaError> {
+        let published = self.lut_lattices.read().map_err(|_| {
+            MediaError::Backend("the published LUT lattice table lock was poisoned".to_owned())
+        })?;
+        let mut library = bind_document_luts(document, &published.by_sha256)?;
+        if !document.model_assets.is_empty() {
+            let grant = self.legacy_grant()?;
+            if self.model_project.is_some() {
+                drop(published);
+                if let Some(models) = self.snapshot_models(document, &grant)? {
+                    Arc::make_mut(&mut library).models = models;
+                }
+            } else {
+                Arc::make_mut(&mut library).models =
+                    published.models.bind(Some(&grant), &document.model_assets);
+            }
+        }
+        Ok(library)
+    }
+
     fn renderer_for(&self, document: &Arc<Document>) -> Result<FrameRenderer, MediaError> {
         self.proof_renderer(document, None)
     }
@@ -949,6 +1009,7 @@ impl FfmpegMediaEngine {
             engine: Arc::clone(self),
             document: RwLock::new(Arc::new(Document::default())),
             authority: MediaAuthority::Controls,
+            model_project: None,
         })
     }
     /// Retire cached analysis and visual delivery for an inactive project.
@@ -966,10 +1027,23 @@ impl FfmpegMediaEngine {
         grant: kinewright_core::LegacyMediaGrant,
         document: Arc<Document>,
     ) -> Arc<SessionMedia> {
+        self.legacy_project_media(grant, document, None)
+    }
+
+    /// Branches and the shared export queue keep their original media grant.
+    /// The editor supplies the current approved project path across Save As.
+    #[must_use]
+    pub fn legacy_project_media(
+        self: &Arc<Self>,
+        grant: kinewright_core::LegacyMediaGrant,
+        document: Arc<Document>,
+        model_project: Option<Arc<RwLock<Option<PathBuf>>>>,
+    ) -> Arc<SessionMedia> {
         Arc::new(SessionMedia {
             engine: Arc::clone(self),
             document: RwLock::new(document),
             authority: MediaAuthority::Legacy(grant),
+            model_project,
         })
     }
     #[must_use]
@@ -990,6 +1064,7 @@ impl FfmpegMediaEngine {
             engine: Arc::clone(self),
             document: RwLock::new(document),
             authority: MediaAuthority::Certified(inputs),
+            model_project: None,
         })
     }
     #[must_use]
@@ -998,6 +1073,7 @@ impl FfmpegMediaEngine {
             engine: Arc::clone(self),
             document: RwLock::new(document),
             authority: MediaAuthority::Unavailable,
+            model_project: None,
         })
     }
     /// A standalone legacy fixture; production callers obtain grants from retained source admission.
@@ -1017,6 +1093,7 @@ impl FfmpegMediaEngine {
         SessionMedia {
             engine: Arc::new(self),
             document: RwLock::new(Arc::new(Document::default())),
+            model_project: None,
             authority: MediaAuthority::Legacy(
                 kinewright_core::MediaSourceOrigin::new_project()
                     .legacy_media()
@@ -1502,19 +1579,21 @@ impl FfmpegMediaEngine {
         let _ = self.control_tx.send(Control::LutLatticesPublished);
     }
 
-    /// Bind one document's LUT assets to the published table, for a
-    /// caller-thread renderer.
-    ///
-    /// # Errors
-    ///
-    /// Returns `missing_lut_asset:` when a node that could evaluate references
-    /// an asset no project has published, and a backend error when the table
-    /// lock is poisoned.
-    fn document_lut_library(&self, document: &Document) -> Result<Arc<LutLibrary>, MediaError> {
-        let published = self.lut_lattices.read().map_err(|_| {
-            MediaError::Backend("the published LUT lattice table lock was poisoned".to_owned())
-        })?;
-        bind_document_luts(document, &published.by_sha256)
+    /// Publish the saved project location without opening any model file.
+    /// The same notification rebinds both kinds of project sidecar.
+    pub fn set_model_store(
+        &self,
+        grant: &kinewright_core::LegacyMediaGrant,
+        assets: &[kinewright_core::ModelAsset],
+        store: &crate::ModelStore,
+    ) {
+        if grant.check().is_err() {
+            return;
+        }
+        if let Ok(mut published) = self.lut_lattices.write() {
+            published.models.publish(grant, assets, store);
+        }
+        let _ = self.control_tx.send(Control::LutLatticesPublished);
     }
 
     fn preview_cache_command(&self, clear: bool) -> Result<CacheStats, MediaError> {
@@ -2111,6 +2190,29 @@ impl Playback for SessionMedia {
 }
 
 impl Analysis for SessionMedia {
+    fn import_model(
+        &self,
+        project_path: &std::path::Path,
+        source: &std::path::Path,
+        id: kinewright_core::ModelAssetId,
+    ) -> Result<kinewright_core::ModelAsset, MediaError> {
+        let _access = self.locator_access()?;
+        crate::ModelStore::for_project(project_path)?.import(source, id)
+    }
+
+    fn publish_model_store(&self, document: &Document, project_path: &std::path::Path) {
+        if self.model_project.is_none()
+            && let Ok(grant) = self.legacy_grant()
+            && let Ok(_access) = self.locator_access()
+            && let Ok(store) = crate::ModelStore::for_project(project_path)
+            && let Ok(mut published) = self.engine.lut_lattices.write()
+        {
+            published
+                .models
+                .publish_preview(&grant, &document.model_assets, &store);
+        }
+    }
+
     fn measure_recording(
         &self,
         asset: &MediaAsset,
@@ -2489,7 +2591,7 @@ impl Analysis for SessionMedia {
         } else {
             self.inputs_for(Arc::clone(&document))?
         };
-        let scene = ThumbnailScene::bind(document, inputs, self.legacy_grant().ok())?;
+        let scene = ThumbnailScene::bind(document, inputs, self)?;
         self.agent_request(|reply, cancel| Control::Thumbnail {
             scene: Some(scene),
             at,
@@ -3555,20 +3657,23 @@ impl Worker {
                 reply,
                 cancel,
             } => {
-                let (document, inputs, legacy_media) = match scene {
+                let (document, inputs, legacy_media, lut) = match scene {
                     Some(ThumbnailScene::Certified(inputs)) => {
-                        (Arc::clone(&inputs.document), Some(inputs), None)
+                        let lut = Arc::clone(&inputs.lut);
+                        (Arc::clone(&inputs.document), Some(inputs), None, lut)
                     }
-                    Some(ThumbnailScene::Legacy(document, grant)) => (document, None, Some(grant)),
+                    Some(ThumbnailScene::Legacy(document, grant, models)) => {
+                        let mut lut = self.bound_lut_library(&document, Some(&grant));
+                        if let Some(models) = models {
+                            Arc::make_mut(&mut lut).models = models;
+                        }
+                        (document, None, Some(grant), lut)
+                    }
                     None => {
                         let _ = reply.send(Err(MediaError::MediaAdmissionRequired));
                         return;
                     }
                 };
-                let lut = inputs.as_ref().map_or_else(
-                    || self.bound_lut_library(&document),
-                    |inputs| Arc::clone(&inputs.lut),
-                );
                 let work = AgentWork::Thumbnail {
                     inputs,
                     legacy_media,
@@ -3746,12 +3851,17 @@ impl Worker {
     /// the compositor fails with `missing_lut_asset` naming the node - so an
     /// unbound asset is simply absent here rather than an error the worker has
     /// nowhere to send.
-    fn bound_lut_library(&self, document: &Document) -> Arc<LutLibrary> {
+    fn bound_lut_library(
+        &self,
+        document: &Document,
+        grant: Option<&kinewright_core::LegacyMediaGrant>,
+    ) -> Arc<LutLibrary> {
         let Ok(published) = self.lut_lattices.read() else {
             return Arc::new(LutLibrary::default());
         };
-        let (library, _unbound) =
+        let (mut library, _unbound) =
             LutLibrary::from_document_assets(&document.lut_assets, &published.by_sha256);
+        library.models = published.models.bind(grant, &document.model_assets);
         Arc::new(library)
     }
 
@@ -3767,7 +3877,7 @@ impl Worker {
             return;
         }
         let document = Arc::clone(&self.document);
-        self.lut_library = self.bound_lut_library(&document);
+        self.lut_library = self.bound_lut_library(&document, self.legacy_media.as_ref());
         self.lane.rebind(self.generation, &self.lut_library);
     }
 

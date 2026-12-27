@@ -51,6 +51,7 @@ impl KinewrightApp {
             .add_filter("Video", &["mp4", "mov", "mkv", "webm", "avi"])
             .add_filter("Audio", AUDIO_EXTENSIONS)
             .add_filter("Stills", &["png", "jpg", "jpeg", "webp", "bmp", "tiff"])
+            .add_filter("3D models", &["glb", "GLB"])
             .pick_file()
         else {
             return;
@@ -58,10 +59,15 @@ impl KinewrightApp {
         self.import_media_path(path);
     }
 
-    /// Probe a file into the focused project; on success it flows down the
-    /// one-gesture import pipeline (asset, timeline, monitor cue). Shared by
-    /// the file dialog, drag-and-drop, and /import.
+    /// File dialog, drop and /import all leave model placement to a card drag.
     pub(crate) fn import_media_path(&mut self, path: std::path::PathBuf) {
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("glb"))
+        {
+            self.import_model(path);
+            return;
+        }
         if self.focused().ja1_job.is_some() {
             self.status = format!(
                 "A Studio operation is in progress. Import {} again when it finishes.",
@@ -316,7 +322,9 @@ impl KinewrightApp {
         self.color_settings(ui, None);
         self.source_monitor_controls(ui);
         self.shot_list(ui);
-        if self.focused().document.media_pool.is_empty() {
+        if self.focused().document.media_pool.is_empty()
+            && self.focused().document.model_assets.is_empty()
+        {
             ui.vertical_centered(|ui| {
                 ui.add_space(space::EIGHT);
                 ui.add(Icon::Filmstrip.image(32.0).tint(color::TEXT_MUTED));
@@ -339,6 +347,7 @@ impl KinewrightApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 self.synced_cameras_list(ui);
+                self.model_cards(ui);
                 for (asset, status) in assets {
                     let source_state = source_display_state(status.as_ref());
                     let selected = self.focused_mut().selected_asset == Some(asset.id)
@@ -936,6 +945,7 @@ mod tests {
             fps,
             resolution: (1_920, 1_080),
             lut_assets: Vec::new(),
+            model_assets: Vec::new(),
             duration: TimeCode::ZERO,
         };
         assert_eq!(
@@ -991,6 +1001,7 @@ mod tests {
             fps,
             resolution: frame,
             lut_assets: Vec::new(),
+            model_assets: Vec::new(),
             duration: TimeCode::ZERO,
         }
     }

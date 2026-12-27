@@ -595,6 +595,11 @@ capabilities occupy 596,684 B, including 412,949 B of input schemas and
 152,923 B of descriptions. The seven served tools still occupy 5,660 B,
 including 3,510 B of input schemas and 998 B of descriptions.
 
+BL1 adds `import_model` and `add_model_clip`. The 189 internal capabilities
+occupy 605,465 B, including 420,617 B of input schemas and 153,715 B of
+descriptions. The seven served tools still occupy 5,660 B, including
+3,510 B of input schemas and 998 B of descriptions.
+
 ## Token telemetry
 
 `AgentEvent::Cost`, the chat UI, JSONL eval records, suite totals, and the

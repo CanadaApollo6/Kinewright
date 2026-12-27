@@ -3,7 +3,7 @@
 //!
 //! Scope strings are exact, with no wildcards. Objects use `track:1`, `clip:2`,
 //! `effect:2:3` (clip then effect), `asset:4`, `bus:5`, `mix:1`, `marker:6`,
-//! `bin:7`, `string_out:8`, `sync_group:9`, `lut:10`, `composite:11`, or
+//! `bin:7`, `string_out:8`, `sync_group:9`, `lut:10`, `composite:11`, `model:12`, or
 //! `document`. An edit inside a composite shot needs that shot's
 //! `composite:11` and everything the same edit needs outside one. An edit that
 //! moves a clip needs every layer that follows it. Tracks use
@@ -47,6 +47,9 @@ macro_rules! operation_names {
                 Operation::OverwriteMove { .. } => "overwrite_move",
                 Operation::SetMotionTrack { .. } => "set_motion_track",
                 Operation::PasteClips { .. } => "paste_clips",
+                Operation::AddModelAsset { .. } => "add_model_asset",
+                Operation::UpdateModelAsset { .. } => "update_model_asset",
+                Operation::RemoveModelAsset { .. } => "remove_model_asset",
                 Operation::AddSampleAudio { .. } => "add_sample_audio",
                 Operation::EditSampleAudio { .. } => "edit_sample_audio",
                 $(Operation::$variant { .. } => $name),+
@@ -99,6 +102,7 @@ operation_names! {
     SetClipTimeRemap => "set_clip_time_remap", TrimRemappedClip => "trim_remapped_clip",
     SetClipParent => "set_clip_parent",
     AddShapeClip => "add_shape_clip", SetShapeKind => "set_shape_kind",
+    AddModelClip => "add_model_clip",
     AddParticleClip => "add_particle_clip",
 }
 
@@ -320,21 +324,26 @@ impl TaskPolicy {
         tracks: &mut BTreeSet<TrackId>,
     ) -> Result<&'a Clip, String> {
         self.object(&format!("clip:{id}"))?;
-        let track = document
+        let (track, clip) = document
             .tracks
             .iter()
-            .find(|track| track.clips.iter().any(|clip| clip.id == id))
+            .find_map(|track| {
+                track
+                    .clips
+                    .iter()
+                    .find(|clip| clip.id == id)
+                    .map(|clip| (track, clip))
+            })
             .ok_or_else(|| format!("missing clip: {id}"))?;
         self.track_value(track, tracks)?;
-        if document
-            .clip(id)
-            .is_some_and(|clip| matches!(clip.content, kinewright_core::ClipContent::Adjustment))
-        {
-            self.adjustment_targets(document, track.id, tracks)?;
+        match clip.content {
+            kinewright_core::ClipContent::Adjustment => {
+                self.adjustment_targets(document, track.id, tracks)?;
+            }
+            kinewright_core::ClipContent::Model(id) => self.object(&format!("model:{id}"))?,
+            _ => {}
         }
-        document
-            .clip(id)
-            .ok_or_else(|| format!("missing clip: {id}"))
+        Ok(clip)
     }
 
     fn adjustment_targets(
@@ -419,6 +428,9 @@ impl TaskPolicy {
         match operation {
             Operation::AddAsset { .. }
             | Operation::RelinkAsset { .. }
+            | Operation::AddModelAsset { .. }
+            | Operation::UpdateModelAsset { .. }
+            | Operation::RemoveModelAsset { .. }
             | Operation::AddLutAsset { .. } => {
                 return Err("import/relink requires host input authority".into());
             }
@@ -644,6 +656,7 @@ impl TaskPolicy {
                 self.fields(&["track.clips"])?;
             }
             Operation::AddShapeClip { track, effects, .. }
+            | Operation::AddModelClip { track, effects, .. }
             | Operation::AddParticleClip { track, effects, .. } => {
                 self.allow(Domain::Motion)?;
                 self.track(document, *track, tracks)?;
@@ -851,6 +864,9 @@ impl TaskPolicy {
                         None => match effect.name.as_str() {
                             kinewright_core::SHAPE_EFFECT => {
                                 matches!(target.content, kinewright_core::ClipContent::Shape(_))
+                            }
+                            kinewright_core::MODEL_EFFECT => {
+                                matches!(target.content, kinewright_core::ClipContent::Model(_))
                             }
                             kinewright_core::PARTICLE_EFFECT => {
                                 matches!(target.content, kinewright_core::ClipContent::Particles(_))
@@ -1609,6 +1625,7 @@ fn effect_domain(name: &str) -> Result<Domain, String> {
         | "glow"
         | "drop_shadow"
         | kinewright_core::SHAPE_EFFECT
+        | kinewright_core::MODEL_EFFECT
         | kinewright_core::PARTICLE_EFFECT => Ok(Domain::Motion),
         _ => Err(format!("unclassified effect: {name}")),
     }
@@ -1637,6 +1654,7 @@ fn known_object(key: &str) -> bool {
             "string_out",
             "sync_group",
             "lut",
+            "model",
             "composite",
         ]
         .iter()
@@ -1812,7 +1830,10 @@ fn put(objects: &mut Objects, key: String, value: Map<String, Value>) -> Result<
         // Compare import provenance, but never offer it as a writable field.
         let read_only = matches!(
             (kind, field.as_str()),
-            ("document", "imported_from" | "motion_tracks") | ("asset", "remote_locator")
+            (
+                "document",
+                "imported_from" | "motion_tracks" | "model_assets"
+            ) | ("asset", "remote_locator")
         );
         if !read_only && !known_field(&format!("{kind}.{field}")) {
             return Err(format!("unclassified model field: {kind}.{field}"));
@@ -2025,7 +2046,11 @@ pub fn director_scope(document: &Document, base: BranchBinding) -> Result<TaskSc
         .flat_map(|(kind, fields)| fields.iter().map(move |field| format!("{kind}.{field}")))
         .filter(|field| known_field(field))
         .collect();
-    let mut objects = BTreeSet::new();
+    let mut objects: BTreeSet<_> = document
+        .model_assets
+        .iter()
+        .map(|asset| format!("model:{}", asset.id))
+        .collect();
     for id in timeline_ids(document) {
         objects.extend(timeline_objects(opened(document, id)?.as_ref())?.into_keys());
         if objects.len() > limit {
@@ -2404,6 +2429,72 @@ mod tests {
         assert!(wrapper_only.validate_batch(&document, &edit).is_err());
         // The clip is not on the main timeline, so the bare edit names nothing.
         assert!(allowed.validate_batch(&document, &[audio(2, -40)]).is_err());
+    }
+
+    #[test]
+    fn model_placement_needs_the_model_and_motion_grants_even_in_a_shot() {
+        let (mut document, mut motion) = shot_fixture(Role::Motion);
+        let asset = kinewright_core::ModelAsset {
+            id: kinewright_core::ModelAssetId(1),
+            title: "Triangle".into(),
+            sha256: "a".repeat(64),
+            source_path: "Triangle.glb".into(),
+            byte_len: 24,
+            triangles: 1,
+            animation: None,
+            ignored_extensions: vec![],
+        };
+        let add = Operation::AddModelClip {
+            model_asset: asset.id,
+            track: shot_track(&document, TrackKind::Video),
+            timeline_start: TimeCode(1_000),
+            duration: TimeCode(30),
+            effects: vec![],
+        };
+        document.model_assets.push(asset.clone());
+        motion.scope.objects.insert("model:1".into());
+        let tune = Operation::SetEffectParam {
+            clip: document.next_clip_id().unwrap(),
+            effect: EffectId(1),
+            name: "lens_mm".into(),
+            value: ParamValue::Integer(80),
+        };
+        let edits = [add.inside(SHOT), tune.inside(SHOT)];
+        motion.validate_batch(&document, &edits).unwrap();
+        for role in [Role::Audio, Role::Colour, Role::Editor, Role::Reviewer] {
+            let mut other = motion.clone();
+            other.role = role;
+            assert!(other.validate_batch(&document, &edits).is_err());
+        }
+        let mut director = motion.clone();
+        director.role = Role::Director;
+        director.validate_batch(&document, &edits).unwrap();
+        for edit in [
+            Operation::AddModelAsset {
+                asset: asset.clone(),
+            },
+            Operation::RemoveModelAsset {
+                model_asset: asset.id,
+            },
+            Operation::UpdateModelAsset { asset },
+        ] {
+            assert!(director.validate_batch(&document, &[edit]).is_err());
+        }
+        let mut changed = document.clone();
+        changed.model_assets[0].sha256 = "b".repeat(64);
+        assert!(
+            director
+                .validate_history_change(&document, &changed)
+                .is_err()
+        );
+        let mut placed = document.clone();
+        kinewright_core::apply_batch(&mut placed, &edits).unwrap();
+        director.validate_batch(&placed, &edits[1..]).unwrap();
+        director.scope.objects.remove("model:1");
+        assert!(director.validate_batch(&document, &edits).is_err());
+        assert!(director.validate_batch(&placed, &edits[1..]).is_err());
+        motion.scope.operations.remove("add_model_clip");
+        assert!(motion.validate_batch(&document, &edits).is_err());
     }
 
     #[test]

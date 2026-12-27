@@ -242,6 +242,7 @@ mod tests {
             audio_mix: crate::AudioMix::default(),
             color_context: crate::ColorContext::default(),
             lut_assets: Vec::new(),
+            model_assets: Vec::new(),
             tracks: vec![Track {
                 id: TrackId(1),
                 kind: TrackKind::Audio,

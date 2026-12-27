@@ -384,3 +384,71 @@ fn an_empty_fold_releases_the_origin_array_without_copying() {
     );
     check(&owner);
 }
+
+#[test]
+fn model_hashes_follow_the_baseline_and_reachable_undo_and_redo() {
+    use kinewright_core::{ModelAsset, ModelAssetId};
+    let asset = |version: u64| ModelAsset {
+        id: ModelAssetId(1),
+        sha256: format!("{version:064x}"),
+        title: "Triangle".into(),
+        byte_len: 40,
+        source_path: String::new(),
+        triangles: 1,
+        animation: None,
+        ignored_extensions: vec![],
+    };
+    let mut owner = make(
+        document(),
+        RoleBounds {
+            step_cap: 1,
+            ..Role::Ordinary.bounds()
+        },
+    );
+    let commands = [
+        (
+            Command::Do(Operation::AddModelAsset { asset: asset(1) }),
+            vec![1],
+        ),
+        (
+            Command::Do(Operation::UpdateModelAsset { asset: asset(2) }),
+            vec![1, 2],
+        ),
+        (Command::Undo, vec![1, 2]),
+        (
+            Command::Do(Operation::UpdateModelAsset { asset: asset(3) }),
+            vec![1, 3],
+        ),
+        (
+            Command::Do(Operation::RemoveModelAsset {
+                model_asset: ModelAssetId(1),
+            }),
+            vec![3],
+        ),
+        (marker(1), vec![]),
+    ];
+    for (i, (command, versions)) in commands.into_iter().enumerate() {
+        owner
+            .execute(command, origin(i as u64 + 2), vec![], None)
+            .unwrap();
+        check(&owner);
+        let actual: Vec<_> = owner
+            .resources()
+            .values()
+            .map(|resource| match resource {
+                Resource::Model {
+                    sha256,
+                    byte_len: 40,
+                } => sha256.clone(),
+                other => panic!("unexpected resource {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            actual,
+            versions
+                .into_iter()
+                .map(|v| asset(v).sha256)
+                .collect::<Vec<_>>()
+        );
+    }
+}

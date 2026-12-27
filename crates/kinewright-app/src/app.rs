@@ -47,6 +47,7 @@ use crate::{
     transcript_ui::TranscriptScope,
 };
 
+pub(crate) mod model_workflow;
 mod motion_dialog;
 mod motion_library;
 mod studio_copy;
@@ -1013,6 +1014,10 @@ impl KinewrightApp {
                 "Wait for the export to finish, or cancel it, before turning on Studio".into();
             return;
         }
+        if !self.focused().document.model_assets.is_empty() {
+            self.status = "Studio does not support 3D models.".into();
+            return;
+        }
         let was_legacy = !self.focused().source_admission.is_studio();
         if was_legacy && self.focused().project_path.is_some() {
             self.begin_studio_copy();
@@ -1484,6 +1489,7 @@ impl KinewrightApp {
     /// bytes — the one the compositor renders goes through here, so there is
     /// one publication rule rather than one per call site.
     pub(crate) fn publish_focused_lut_library(&self) {
+        self.publish_models(self.focused_project);
         self.lut_publisher
             .set_lut_library(&self.focused().lut_library);
     }
@@ -1820,12 +1826,31 @@ impl KinewrightApp {
             }
             Ok(_) => {}
         }
-        let mut report = match kinewright_project::project::write_project_bytes_owned(
-            &json,
-            to_write,
-            &writer,
-            previous_store.as_ref(),
-        ) {
+        let write = || {
+            let session = self.focused();
+            let path_update = save_as
+                .then(|| {
+                    session.agent_project_path.try_write().map_err(|_| {
+                        ProjectSaveError::Write("The project is busy. Try Save As again.".into())
+                    })
+                })
+                .transpose()?;
+            let histories: Vec<_> = std::iter::once(session.core.clone())
+                .chain(session.threads.iter().map(|thread| thread.branch.core()))
+                .collect();
+            let report = kinewright_project::project::write_project_bytes_with_history(
+                &json,
+                to_write,
+                &writer,
+                previous_store.as_ref(),
+                &histories,
+            )?;
+            if let Some(mut slot) = path_update {
+                *slot = Some(writer.resolved_identity().to_path_buf());
+            }
+            Ok(report)
+        };
+        let mut report = match write() {
             Ok(report) => report,
             Err(error) => {
                 rollback_sidecar_write(rollback_snapshot, self.focused_mut());
@@ -1840,12 +1865,16 @@ impl KinewrightApp {
             report.digest, new_digest,
             "one serialisation serves both files"
         );
+        let previous_grant = self.focused().legacy_media();
         self.focused_mut().set_source_admission(
             kinewright_project::bundle::BundleWriteAdmission::from_written_legacy(
                 writer.resolved_identity(),
                 json.as_bytes(),
             )?,
         );
+        if !save_as && let Some(previous) = previous_grant {
+            self.focused_mut().renew_model_imports(&previous);
+        }
         report.path = path.to_path_buf();
         self.adopt_saved_path(path, &new_digest, document);
         if let Some(reason) = &report.lut_store_error {
@@ -2022,7 +2051,6 @@ impl KinewrightApp {
             investigator.note_mutes_saved();
         }
         let library = session.rebuild_lut_library();
-        session.publish_project_path_to_agents();
         let core = session.core.clone();
         session.recovery.checkpoint_owned(
             &core,
@@ -2030,6 +2058,7 @@ impl KinewrightApp {
             session.sidecar.authority.clone(),
         );
         self.lut_publisher.set_lut_library(&library);
+        self.rebind_saved_models();
     }
 
     fn choose_project(&mut self, ctx: &egui::Context) {
@@ -3274,6 +3303,9 @@ impl KinewrightApp {
                     }
                     ClipContent::Shape(shape) => Some(shape.label().to_owned()),
                     ClipContent::Particles(preset) => Some(preset.label().to_owned()),
+                    ClipContent::Model(id) => {
+                        document.model_asset(*id).map(|asset| asset.title.clone())
+                    }
                     ClipContent::Adjustment | ClipContent::Solid(_) => None,
                 }
             }
@@ -4091,6 +4123,12 @@ impl KinewrightApp {
                     } else {
                         live_audio_change(journal_command.as_ref(), &previous_view, &view)
                     };
+                    if previous_document.model_assets != doc.model_assets {
+                        self.projects[project_index]
+                            .models
+                            .catalog_changed(&doc.model_assets);
+                        self.publish_models(project_index);
+                    }
                     if previous_document.lut_assets != doc.lut_assets {
                         // Undo can remove a just-imported look later in this
                         // same event drain. Observe the committed id now.
@@ -4264,6 +4302,7 @@ impl KinewrightApp {
         if self.poll_lut_workers() {
             ctx.request_repaint();
         }
+        self.poll_model_imports(ctx);
         self.forget_dropped_pastes();
 
         if self.projects.iter().any(|project| {
@@ -4810,6 +4849,9 @@ impl eframe::App for KinewrightApp {
             std::process::exit(code);
         }
         self.finish_manual_frame(ui.ctx());
+        if self.projects.iter().any(|p| p.models.is_importing()) {
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        }
         if self.step_wanted() {
             ui.ctx().request_repaint();
         }
@@ -5446,6 +5488,14 @@ pub(crate) fn operation_status(operation: &Operation) -> String {
         ),
         Operation::AddLutAsset { asset } => {
             format!("Registered LUT asset {} ({})", asset.id, asset.title)
+        }
+        Operation::AddModelAsset { asset } => format!("Imported model {}", asset.title),
+        Operation::UpdateModelAsset { asset } => format!("Updated model {}", asset.title),
+        Operation::RemoveModelAsset { model_asset } => format!("Removed model {model_asset}"),
+        Operation::AddModelClip {
+            model_asset, track, ..
+        } => {
+            format!("Added model {model_asset} to track {track}")
         }
         Operation::RemoveLutAsset { lut_asset } => {
             format!("Removed LUT asset {lut_asset}")
@@ -6225,7 +6275,17 @@ fn write_noise_profile(
 }
 
 #[cfg(test)]
+mod bl1_save_tests;
+
+#[cfg(test)]
 mod tests {
+    #[track_caller]
+    pub(super) fn wait_for_worker<T>(receiver: &std::sync::mpsc::Receiver<T>) -> T {
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("worker reply within 20 seconds")
+    }
+
     #[test]
     fn native_renderer_excludes_the_unsupported_gl_backend() {
         let configuration = super::native_wgpu_configuration();

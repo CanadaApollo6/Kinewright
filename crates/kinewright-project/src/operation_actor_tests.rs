@@ -902,6 +902,20 @@ fn manual_warm_edit_and_full_outbox_keep_the_actor_atomic() {
     );
 }
 
+fn model_import() -> Command {
+    let asset = kinewright_core::ModelAsset {
+        id: kinewright_core::ModelAssetId(1),
+        title: "Triangle".into(),
+        source_path: String::new(),
+        sha256: "b".repeat(64),
+        byte_len: 100,
+        triangles: 1,
+        animation: None,
+        ignored_extensions: Vec::new(),
+    };
+    Command::Do(Operation::AddModelAsset { asset })
+}
+
 #[test]
 fn manual_input_admission_is_atomic_after_kernel_validation_and_keeps_external_locators() {
     use kinewright_core::{
@@ -939,6 +953,10 @@ fn manual_input_admission_is_atomic_after_kernel_validation_and_keeps_external_l
     };
     let before = core.change_id().unwrap();
     let before_identity = core.export_history().unwrap().identity().unwrap();
+    assert_eq!(
+        permit.request(model_import()).unwrap_err().error,
+        Error::History(HistoryError::StudioModelsUnsupported)
+    );
     assert_eq!(
         permit
             .request(Command::Do(Operation::AddAsset { asset: owned() }))

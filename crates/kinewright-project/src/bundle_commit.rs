@@ -1778,6 +1778,7 @@ pub(crate) fn validate_document_inputs(
     document: &kinewright_core::Document,
     manifest: &OwnedInputManifest,
 ) -> Result<(), BundleError> {
+    crate::bundle::require_studio_document(document)?;
     for asset in &document.media_pool {
         if asset.source_fingerprint.content_sha256.is_none()
             && asset.source_fingerprint.byte_len.is_none()

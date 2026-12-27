@@ -112,8 +112,8 @@ pub use acp_drivers::{
     devin_models, kimi_models, kiro_models, opencode_models, qwen_models,
 };
 pub use branch::{
-    BranchApplyOutcome, BranchComparison, BranchError, TimelineBranch, apply_rebased_to_live,
-    apply_to_live,
+    BranchApplyOutcome, BranchComparison, BranchError, ProposalOrigin, TimelineBranch,
+    apply_rebased_to_live, apply_to_live,
 };
 pub use color_scopes::plan_measured_shot_match;
 pub use copilot::{COPILOT_SANDBOX_NOTICE, CopilotDriver, copilot_models};

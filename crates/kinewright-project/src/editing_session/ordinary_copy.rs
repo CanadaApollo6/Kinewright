@@ -92,6 +92,7 @@ impl OrdinaryCopy {
         limits: StorageLimits,
     ) -> Result<Self, OrdinaryCopyError> {
         // Refuse what cannot succeed before copying any bytes.
+        crate::bundle::require_studio_document(&document)?;
         check_media(&document, &limits)?;
         let mut source = SessionStore::create(parent, limits)?;
         let store = source.store_mut();

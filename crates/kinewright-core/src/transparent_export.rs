@@ -256,6 +256,7 @@ fn only_the_picture(project: Document) -> Document {
         imported_from: project.imported_from,
         color_context: project.color_context,
         lut_assets: project.lut_assets,
+        model_assets: project.model_assets,
         composites,
         fps: project.fps,
         resolution: project.resolution,

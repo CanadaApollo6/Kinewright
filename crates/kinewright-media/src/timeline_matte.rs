@@ -45,6 +45,7 @@ impl TimelineVisualLayer {
             Self::Matted(matted) => matted.layer.transition(),
             Self::Shape(layer) => layer.transition,
             Self::Particles(layer) => layer.transition,
+            Self::Model(layer) => layer.transition,
         }
     }
 

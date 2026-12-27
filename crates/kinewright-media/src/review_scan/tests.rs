@@ -695,6 +695,7 @@ fn frozen(sources: &Sources, cut: &Cut) -> (Document, ReviewExpectations) {
         },
         color_context: kinewright_core::ColorContext::default(),
         lut_assets: Vec::new(),
+        model_assets: Vec::new(),
         tracks,
         media_pool: vec![sources.speech.clone(), sources.music.clone()],
         markers: Vec::new(),

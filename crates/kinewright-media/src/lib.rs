@@ -24,6 +24,10 @@ mod locator;
 mod loudness;
 mod lut;
 mod lut_store;
+pub(crate) mod model;
+#[cfg(any(test, feature = "test-util"))]
+pub use model::fixture::model_fixture;
+pub use model::{ModelFrame, ModelStore};
 mod managed_output;
 pub mod nemo;
 pub mod owned_io;
@@ -181,6 +185,8 @@ mod gpu_test_support;
 #[cfg(test)]
 mod mo1_fixtures;
 
+#[cfg(test)]
+mod bl1_fixtures;
 /// MO6: the built-in graphics in each frame shape.
 #[cfg(test)]
 mod built_in_graphics_fixtures;
@@ -322,10 +328,10 @@ pub use room_tone_store::{
 pub use sha256::{sha256_bytes, sha256_file, sha256_reader, source_fingerprint};
 pub use timeline::{
     TimelineAdjustmentLayer, TimelineAudioSegment, TimelineMatte, TimelineMattedLayer,
-    TimelineParticleLayer, TimelineShapeLayer, TimelineSolidLayer, TimelineSource,
-    TimelineTitleLayer, TimelineVideoLayer, TimelineVisualLayer, TransitionCoverage,
-    TransitionRenderParams, enabled_clip_runs, timeline_audio_segments, timeline_source_at,
-    video_layers_at, visual_layers_at,
+    TimelineModelLayer, TimelineParticleLayer, TimelineShapeLayer, TimelineSolidLayer,
+    TimelineSource, TimelineTitleLayer, TimelineVideoLayer, TimelineVisualLayer,
+    TransitionCoverage, TransitionRenderParams, enabled_clip_runs, timeline_audio_segments,
+    timeline_source_at, video_layers_at, visual_layers_at,
 };
 mod carrier;
 pub use carrier::Carrier;

@@ -65,6 +65,7 @@ fn doc(duration: i64, effects: Vec<Effect>) -> Document {
         duration: TimeCode(duration),
         color_context: ColorContext::default(),
         lut_assets: Vec::new(),
+        model_assets: Vec::new(),
     }
 }
 

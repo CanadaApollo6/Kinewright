@@ -147,6 +147,7 @@ fn document_with_one_clip() -> Document {
         audio_mix: AudioMix::default(),
         color_context: ColorContext::default(),
         lut_assets: Vec::new(),
+        model_assets: Vec::new(),
         tracks: vec![Track {
             id: TrackId(1),
             kind: TrackKind::Audio,
@@ -265,16 +266,17 @@ fn au5_descriptor_tables_match_the_contract_exactly() {
     assert!(!is_audio_effect("audio_hum"));
     assert!(!is_audio_effect("audio_click"));
 
-    assert_eq!(EFFECT_DESCRIPTORS.len(), 32);
+    assert_eq!(EFFECT_DESCRIPTORS.len(), 33);
     let tail: Vec<&str> = EFFECT_DESCRIPTORS
         .iter()
         .rev()
-        .take(6)
+        .take(7)
         .map(|descriptor| descriptor.name)
         .collect();
     assert_eq!(
         tail,
         [
+            "model",
             "particles",
             "shape",
             "audio_declick",
@@ -1266,6 +1268,7 @@ fn gap_corpus() -> Document {
         audio_mix: AudioMix::default(),
         color_context: ColorContext::default(),
         lut_assets: Vec::new(),
+        model_assets: Vec::new(),
         tracks: gap_corpus_tracks(),
         media_pool: gap_corpus_assets(),
         markers: Vec::new(),
@@ -1737,6 +1740,7 @@ fn au5_a_fill_built_from_the_inverse_has_the_gaps_exact_duration() {
         audio_mix: AudioMix::default(),
         color_context: ColorContext::default(),
         lut_assets: Vec::new(),
+        model_assets: Vec::new(),
         tracks: vec![Track {
             id: TrackId(1),
             kind: TrackKind::Audio,

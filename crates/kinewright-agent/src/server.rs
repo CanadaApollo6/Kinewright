@@ -8,6 +8,7 @@ mod graphic_copies;
 #[path = "interchange.rs"]
 mod interchange;
 mod media_analysis;
+mod models;
 mod paste_clips;
 mod review_range;
 mod schemas;
@@ -300,6 +301,7 @@ const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// | capability | effect outside the branch document | denied? |
 /// | --- | --- | :-: |
 /// | `clear_media_cache` | deletes the shared media cache | **yes** |
+/// | `import_model` | copies GLB bytes under the project directory | **yes** (also brokered) |
 /// | `import_lut_asset` | copies bytes under the project directory | **yes** (also brokered) |
 /// | `convert_legacy_look` | copies bytes under the project directory | **yes** (also brokered) |
 /// | `capture_room_tone` | writes 48 kHz samples under the project directory | **yes** (also brokered) |
@@ -313,7 +315,7 @@ const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// | `render_color_proof`, `get_frame_at`, `get_video_scopes*`, `track_*` and about a dozen `get_*` readers | decode work, shared-cache writes, CPU, and the same opportunistic analysis requests | **no** — deliberately allowed, bounded by the session's wall-time budget |
 /// | `apply_edit_plan` and the four generated destructive operation tools | — | **no entry needed**: `is_invocable_capability` already refuses all five |
 ///
-/// Three of the ten, `cancel_export`, `cancel_analysis` and
+/// Three of the eleven, `cancel_export`, `cancel_analysis` and
 /// `request_analysis`, are the ones a shorter list misses: they are
 /// registry capabilities, they pass `is_invocable_capability`, they are not
 /// `Operation`s so the proposal's destructive check never sees them, they are
@@ -340,11 +342,12 @@ const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// happens rather than claiming a purity the code does not have.
 ///
 /// The rows marked **yes** are parsed straight out of this comment by
-/// `in2_the_denylist_refuses_ten_capabilities_through_invoke_capability`, so
+/// `in2_the_denylist_refuses_each_capability_through_invoke_capability`, so
 /// a capability added to the inventory and forgotten in the list below fails
 /// that test rather than passing silently.
-pub const INVESTIGATOR_CAPABILITY_DENYLIST: [&str; 10] = [
+pub const INVESTIGATOR_CAPABILITY_DENYLIST: [&str; 11] = [
     "clear_media_cache",        // destructiveHint, not a carrier
+    "import_model",             // writes the local model store
     "import_lut_asset",         // destructiveHint, not a carrier
     "convert_legacy_look",      // destructiveHint, not a carrier
     "capture_room_tone",        // destructiveHint, not a carrier
@@ -2446,7 +2449,7 @@ impl KinewrightMcp {
                         let data = serde_json::json!({"code": "solo_invalid_arguments"});
                         McpError::invalid_params("preview_solo: invalid arguments", Some(data))
                     })?;
-                let (revision, document) = self.snapshot()?;
+                let (revision, document) = self.preview_snapshot()?;
                 if args.expected_revision != revision {
                     return Ok(revision_conflict_text(args.expected_revision, revision));
                 }
@@ -2540,6 +2543,7 @@ impl KinewrightMcp {
                 }
                 self.apply_edit_plan(args.expected_revision, &operations)
             }
+            "import_model" => self.import_model(&decode_args("import_model", arguments)?),
             "import_media" => {
                 let args: ImportMediaArgs = decode_args("import_media", arguments)?;
                 Ok(self.import_media(args.expected_revision, &args.path))
@@ -2551,6 +2555,9 @@ impl KinewrightMcp {
             "relink_asset" => Ok(error_text(
                 "relink_asset is not exposed as a generated operation; use relink_media so the replacement is probed and hashed first",
             )),
+            "add_model_asset" | "update_model_asset" | "remove_model_asset" => {
+                Ok(error_text(crate::runtime::MODEL_CATALOG_REFUSAL))
+            }
             "add_lut_asset" => Ok(error_text(
                 "add_lut_asset is not exposed as a generated operation; use import_lut_asset so the .cube bytes are parsed, hashed, and stored first",
             )),
@@ -3296,6 +3303,12 @@ impl KinewrightMcp {
                 "RelinkAsset cannot be submitted through apply_edit_plan; use relink_media so the replacement is probed and hashed first",
             ));
         }
+        if let Some(refusal) = operations
+            .iter()
+            .find_map(crate::runtime::model_catalog_refusal)
+        {
+            return Ok(error_text(refusal));
+        }
         if operations
             .iter()
             .any(|operation| matches!(operation.edit(), Operation::AddLutAsset { .. }))
@@ -3929,7 +3942,7 @@ impl KinewrightMcp {
                 "agent exports are unavailable because this MCP server has no export backend",
             ));
         };
-        let (actual_revision, document) = self.snapshot()?;
+        let (actual_revision, document) = self.preview_snapshot()?;
         if args.expected_revision != actual_revision {
             return Ok(revision_conflict_text(
                 args.expected_revision,
@@ -4234,6 +4247,7 @@ impl KinewrightMcp {
         document: &Document,
         consumer: &str,
     ) -> Option<CallToolResult> {
+        self.publish_models(document);
         let mut inspected = BTreeSet::new();
         // Footage inside a shot is needed only where the shot is shown.
         document.reachable_tracks().into_iter().find_map(|track| {
@@ -6666,7 +6680,7 @@ mod tests {
             .apply_edit_plan(revision, std::slice::from_ref(&operation))
             .unwrap();
         let lut = service
-            .apply_lut_batch("history_capacity", revision, &[operation])
+            .apply_asset_batch("history_capacity", revision, &[operation])
             .unwrap()
             .unwrap_err();
         for reply in [single, plan, lut] {
@@ -7287,6 +7301,7 @@ mod tests {
             duration: TimeCode(60),
             color_context: kinewright_core::ColorContext::default(),
             lut_assets: Vec::new(),
+            model_assets: Vec::new(),
         };
         let media = Arc::new(NoopMedia::default());
         (Core::for_test(document).unwrap(), media.clone(), media)
@@ -12376,6 +12391,7 @@ mod tests {
             duration: TimeCode(TRACKED_SHOT_FRAMES),
             color_context: kinewright_core::ColorContext::default(),
             lut_assets: Vec::new(),
+            model_assets: Vec::new(),
         };
         let media = Arc::new(NoopMedia {
             thumbnail_frames: (0..TRACKED_SHOT_FRAMES)
@@ -13077,7 +13093,7 @@ mod tests {
         }
         // IN1 §6.6: get_incidents and resolve_incident join the registry;
         // IN2 §4.1 rule 2 adds propose_fix beside them.
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 103);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 104);
 
         for name in [
             "plan_primary_correction",
@@ -17097,12 +17113,20 @@ mod tests {
                 .iter()
                 .any(|variant| variant["properties"].get(name).is_some())
         };
-        for allowed in ["AddTrack", "DeleteClip", "ConvertLegacyLook"] {
+        for allowed in [
+            "AddTrack",
+            "DeleteClip",
+            "ConvertLegacyLook",
+            "AddModelClip",
+        ] {
             assert!(offers(allowed), "{allowed} must be available");
         }
         for blocked in [
             "OverwriteMove",
             "AddLutAsset",
+            "AddModelAsset",
+            "UpdateModelAsset",
+            "RemoveModelAsset",
             "RelinkAsset",
             "SetMotionTrack",
             "PasteClips",
@@ -17270,7 +17294,7 @@ mod tests {
             }
         }
 
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 103);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 104);
         // IN1 §6.1 rule 3: nothing the dispatcher accepted before is now
         // refused, and no generated operation tool became invocable.
         let stranded = crate::schema::INSPECTOR_TOOL_NAMES
@@ -18487,15 +18511,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (596_684, 5_660),
+            (605_465, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 412_949,
+            registry_metrics.input_schema_bytes, 420_617,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 152_923,
+            registry_metrics.description_bytes, 153_715,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
@@ -22195,6 +22219,7 @@ mod tests {
             audio_mix: kinewright_core::AudioMix::default(),
             color_context: kinewright_core::ColorContext::default(),
             lut_assets: Vec::new(),
+            model_assets: Vec::new(),
             tracks: vec![
                 Track {
                     id: TrackId(1),
@@ -23553,6 +23578,7 @@ mod tests {
             duration: TimeCode(duration),
             color_context: kinewright_core::ColorContext::default(),
             lut_assets: Vec::new(),
+            model_assets: Vec::new(),
         }
     }
 
@@ -24096,7 +24122,7 @@ mod tests {
     }
 
     /// IN2 §9.1 item 27, §6 rule 2 and §9 clause 10: the denylist refuses
-    /// **ten** capabilities through `invoke_capability`, and the same ten
+    /// **eleven** capabilities through `invoke_capability`, and the same eleven
     /// succeed on a server with an empty denylist.
     ///
     /// The test runs in both directions: every denied name exists in
@@ -24104,12 +24130,12 @@ mod tests {
     /// every capability the §6 rule 2 inventory marks **yes** is on the list,
     /// so a capability added to the inventory cannot be forgotten.
     #[test]
-    // Ten capabilities x two servers x two directions, plus the
-    // source read of the inventory: splitting it would put the ten
+    // Eleven capabilities x two servers x two directions, plus the
+    // source read of the inventory: splitting it would put the eleven
     // refusals and the list they are taken from in different functions,
     // which is the drift this test exists to catch.
     #[allow(clippy::too_many_lines)]
-    fn in2_the_denylist_refuses_ten_capabilities_through_invoke_capability() {
+    fn in2_the_denylist_refuses_each_capability_through_invoke_capability() {
         let (denied_service, _incidents, _id) = in2_investigator_service();
         let (core, playback, analysis) = fixture();
         let open_service =
@@ -24120,6 +24146,7 @@ mod tests {
         // reach the capability rather than stopping at its schema.
         let arguments = |name: &str| match name {
             "clear_media_cache" => json!({"family": "preview_memory"}),
+            "import_model" => json!({"expected_revision": 0, "path": "/nonexistent/triangle.glb"}),
             "import_lut_asset" => {
                 json!({"expected_revision": 0, "path": "/nonexistent/look.cube"})
             }
@@ -24195,7 +24222,10 @@ mod tests {
                 "{name} must not be denied on an ordinary server: {open_text}"
             );
         }
-        assert_eq!(refused, 10, "IN2 §6 rule 2's nine and one more");
+        assert_eq!(
+            refused, 11,
+            "IN2 §6 rule 2 plus transparent export and model import"
+        );
 
         // **Erratum D-R65**: the denylist is checked at the chokepoint, before
         // the capability's own `decode_args`. A denied name called with
@@ -24275,7 +24305,7 @@ mod tests {
         inventory.sort();
         assert_eq!(
             inventory.len(),
-            10,
+            11,
             "the inventory's **yes** rows, parsed from the doc comment: {inventory:?}"
         );
         let mut declared = INVESTIGATOR_CAPABILITY_DENYLIST
@@ -24729,9 +24759,9 @@ mod tests {
                     .as_ref()
                     .is_some_and(|annotations| annotations.destructive_hint == Some(true)))
                 .count(),
-            19,
+            20,
             "M5 cut_dialogue added one destructiveHint to the 15 before it, MO3 two, and \
-             the project format one"
+             the project format and model import one each"
         );
     }
 
@@ -24808,9 +24838,9 @@ mod tests {
     #[test]
     fn in2_the_registry_grows_by_one_capability() {
         let registry = KinewrightMcp::capability_tools().unwrap();
-        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 187);
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 103);
-        assert_eq!(operation_tools().unwrap().len(), 82);
+        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 189);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 104);
+        assert_eq!(operation_tools().unwrap().len(), 83);
         let generated = operation_tools().unwrap();
         for name in [
             "upsert_effect_keyframe",

@@ -58,6 +58,13 @@ pub fn render_timeline_state(document: &Document) -> String {
         document.catalog.sync_groups.len(),
     );
 
+    for model in &document.model_assets {
+        let _ = writeln!(
+            output,
+            "model {} {:?} triangles={} animation={:?} ignored_extensions={:?}",
+            model.id, model.title, model.triangles, model.animation, model.ignored_extensions
+        );
+    }
     for track in &document.tracks {
         let kind = track_kind_name(track.kind);
         let _ = writeln!(
@@ -836,6 +843,7 @@ fn render_generated_kind(content: &ClipContent) -> Option<String> {
             color.r, color.g, color.b
         )),
         ClipContent::Shape(shape) => Some(render_shape(*shape)),
+        ClipContent::Model(id) => Some(format!("model={id}")),
         ClipContent::Particles(preset) => {
             Some(format!("particles={}", preset.label().to_ascii_lowercase()))
         }
@@ -1817,6 +1825,7 @@ pub(crate) mod tests {
             catalog: kinewright_core::MediaCatalog::default(),
             audio_mix: kinewright_core::AudioMix::default(),
             lut_assets: Vec::new(),
+            model_assets: Vec::new(),
             tracks: vec![Track {
                 id: TrackId(7),
                 kind: TrackKind::Video,

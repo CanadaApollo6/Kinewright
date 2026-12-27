@@ -14,7 +14,7 @@ use kinewright_core::{
     IncidentSubject, LutAssetId, MAIN_TIMELINE, PROJECT_FORMAT_VERSION, RejectionIncident,
     TimelineRevision,
 };
-use kinewright_media::LutStore;
+use kinewright_media::{LutStore, ModelStore};
 
 use crate::sidecar::{RefuseRename, digest_bytes};
 
@@ -339,6 +339,7 @@ pub fn required_format_version(
         return 3;
     }
     let uses_v2 = !document.composites.is_empty()
+        || !document.model_assets.is_empty()
         || document.every_clip().any(|clip| {
             matches!(
                 clip.content,
@@ -346,6 +347,7 @@ pub fn required_format_version(
                     | ClipContent::Solid(_)
                     | ClipContent::Shape(_)
                     | ClipContent::Particles(_)
+                    | ClipContent::Model(_)
                     | ClipContent::SampleAudio(_)
             ) || (clip.content.title()).is_some_and(|title| title.lettering.is_some())
                 || clip.blend_mode != BlendMode::Normal
@@ -544,7 +546,7 @@ pub fn write_project_bytes(
     path: &Path,
     previous_store: Option<&LutStore>,
 ) -> Result<ProjectSaveReport, ProjectSaveError> {
-    write_project_bytes_at(json, document, path, previous_store, None)
+    write_project_bytes_at(json, document, path, previous_store, None, &[])
 }
 
 /// Write through the real lock's pinned parent, including sidecar/asset siblings.
@@ -555,6 +557,30 @@ pub fn write_project_bytes_owned(
     document: &Document,
     writer: &crate::LockfileHandle,
     previous_store: Option<&LutStore>,
+) -> Result<ProjectSaveReport, ProjectSaveError> {
+    write_pinned(json, document, writer, previous_store, &[])
+}
+
+/// Save a local session, including models retained by Undo, Redo and open agent branches.
+///
+/// # Errors
+/// Refuses a lost writer or any failed model transfer before publishing the document.
+pub fn write_project_bytes_with_history(
+    json: &str,
+    document: &Document,
+    writer: &crate::LockfileHandle,
+    previous_store: Option<&LutStore>,
+    cores: &[crate::operation_actor::Core],
+) -> Result<ProjectSaveReport, ProjectSaveError> {
+    write_pinned(json, document, writer, previous_store, cores)
+}
+
+fn write_pinned(
+    json: &str,
+    document: &Document,
+    writer: &crate::LockfileHandle,
+    previous_store: Option<&LutStore>,
+    cores: &[crate::operation_actor::Core],
 ) -> Result<ProjectSaveReport, ProjectSaveError> {
     writer.verify().map_err(|_| ProjectSaveError::LockLost {
         path: writer.project_path().to_path_buf(),
@@ -567,6 +593,7 @@ pub fn write_project_bytes_owned(
         &writer.io_path(),
         previous_store,
         Some(writer.resolved_identity()),
+        cores,
     )?;
     report.path = writer.project_path().to_path_buf();
     report.lut_store_root = report.lut_store_root.map(|_| {
@@ -577,12 +604,49 @@ pub fn write_project_bytes_owned(
     Ok(report)
 }
 
+fn transfer_models(
+    document: &Document,
+    cores: &[crate::operation_actor::Core],
+    previous: Option<&LutStore>,
+    next: Option<&LutStore>,
+) -> Result<(), ProjectSaveError> {
+    let mut files = crate::operation_history::ModelFiles::new();
+    for core in cores {
+        files.extend(
+            core.model_files()
+                .map_err(|error| ProjectSaveError::Write(error.to_string()))?,
+        );
+    }
+    files.extend(
+        document
+            .model_assets
+            .iter()
+            .map(|asset| (asset.sha256.clone(), asset.byte_len)),
+    );
+    if files.is_empty() {
+        return Ok(());
+    }
+    let next = next.map(ModelStore::from_lut_store).ok_or_else(|| {
+        ProjectSaveError::Write("Cannot open the destination model folder".into())
+    })?;
+    // A first save may already have a verified copy at the destination.
+    let previous = previous.map(ModelStore::from_lut_store);
+    let previous = previous.as_ref().unwrap_or(&next);
+    for (hash, length) in files {
+        previous.copy_to(&next, &hash, length).map_err(|error| {
+            ProjectSaveError::Write(format!("Cannot copy model {hash} ({error})"))
+        })?;
+    }
+    Ok(())
+}
+
 fn write_project_bytes_at(
     json: &str,
     document: &Document,
     path: &Path,
     previous_store: Option<&LutStore>,
     pinned_identity: Option<&Path>,
+    cores: &[crate::operation_actor::Core],
 ) -> Result<ProjectSaveReport, ProjectSaveError> {
     let pinned = pinned_identity.is_some();
     let incoming = crate::bundle::BundleWriteAdmission::from_bytes(None, json.as_bytes().to_vec())
@@ -590,6 +654,30 @@ fn write_project_bytes_at(
             notice: error.to_string(),
         })?;
     incoming.authorize_legacy_write(path)?;
+    let (next_store, lut_store_error) = match derive_lut_store(Some(path)) {
+        Ok(store) => (store, None),
+        Err(reason) => (None, Some(reason)),
+    };
+    let store_root_changed = match (previous_store, next_store.as_ref()) {
+        (Some(previous), Some(next)) => {
+            let intended = pinned_identity.map_or_else(
+                || next.root().to_path_buf(),
+                |path| path.with_extension("kinewright-assets"),
+            );
+            previous.root() != intended
+                && !crate::namespace::paths_match(previous.root(), &intended).unwrap_or(false)
+        }
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    if store_root_changed || next_store.is_none() {
+        transfer_models(
+            incoming.inspection_document().unwrap_or(document),
+            cores,
+            previous_store,
+            next_store.as_ref(),
+        )?;
+    }
     (if pinned {
         write_file_at(path, path, json.as_bytes(), None)
     } else {
@@ -598,22 +686,6 @@ fn write_project_bytes_at(
     .map_err(|error| ProjectSaveError::Write(error.to_string()))?;
     #[cfg(any(test, feature = "test-util"))]
     crate::io_observer::note("project_published", path);
-    let (next_store, lut_store_error) = match derive_lut_store(Some(path)) {
-        Ok(store) => (store, None),
-        Err(reason) => (None, Some(reason)),
-    };
-    let store_root_changed = match (previous_store, next_store.as_ref()) {
-        (Some(previous), Some(next)) => !crate::namespace::paths_match(
-            previous.root(),
-            &pinned_identity.map_or_else(
-                || next.root().to_path_buf(),
-                |path| path.with_extension("kinewright-assets"),
-            ),
-        )
-        .unwrap_or(false),
-        (None, Some(_)) => true,
-        _ => false,
-    };
     let mut lut_store_copy_failed = Vec::new();
     if let (Some(previous), Some(next)) = (previous_store, next_store.as_ref())
         && store_root_changed
@@ -695,6 +767,9 @@ pub fn load_document(path: &Path) -> Result<(Document, u32, String), String> {
         digest_bytes(admission.raw_bytes()),
     ))
 }
+
+#[cfg(test)]
+mod model_tests;
 
 #[cfg(test)]
 mod tests {

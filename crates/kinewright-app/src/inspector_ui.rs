@@ -34,11 +34,13 @@ use crate::{
 
 mod color_keys;
 mod generated_section;
-use generated_section::{particle_section, shape_section};
+use generated_section::{model_section, particle_section, shape_section};
 mod hdr;
 pub(crate) use hdr::HdrLut;
 pub(crate) mod key_card;
 pub(crate) mod mask_card;
+#[cfg(test)]
+pub(crate) mod model_tests;
 mod motion_graph;
 mod sample_editor;
 #[cfg(test)]
@@ -1250,7 +1252,8 @@ impl KinewrightApp {
                 ClipContent::Adjustment
                 | ClipContent::Solid(_)
                 | ClipContent::Shape(_)
-                | ClipContent::Particles(_) => {
+                | ClipContent::Particles(_)
+                | ClipContent::Model(_) => {
                     self.generated_clip_inspector(ui, &clip);
                 }
                 ClipContent::Composite(shot) => self.shot_clip_inspector(ui, &clip, *shot),
@@ -1646,6 +1649,9 @@ impl KinewrightApp {
             ClipContent::Solid(_) => "Solid",
             ClipContent::Shape(shape) => shape.label(),
             ClipContent::Particles(preset) => preset.label(),
+            ClipContent::Model(id) => document
+                .model_asset(*id)
+                .map_or("Model", |asset| asset.title.as_str()),
             _ => "Adjustment",
         };
         ui.label(egui::RichText::new(kind).font(theme::semibold(type_size::BODY)));
@@ -1668,6 +1674,9 @@ impl KinewrightApp {
             }
             ClipContent::Particles(_) => {
                 particle_section(ui, clip, playhead_local, duration, &mut pending);
+            }
+            ClipContent::Model(_) => {
+                model_section(ui, clip, playhead_local, duration, &mut pending);
             }
             _ => {}
         }
@@ -4847,7 +4856,7 @@ fn parameter_keyframe_row(
                         .range(i64::from(i32::MIN)..=i64::from(i32::MAX))
                         .update_while_editing(false);
                     match parameter {
-                        Some((kinewright_core::PARTICLE_EFFECT, name)) => {
+                        Some((effect, name)) if generated_section::uses_display_units(effect) => {
                             generated_section::display_units(field, name)
                         }
                         _ => field,
@@ -5856,7 +5865,7 @@ fn motion_section(
     });
     let mut cards = 0usize;
     for effect in &clip.effects {
-        if !is_motion_effect(&effect.name) {
+        if !is_motion_effect(&effect.name) || generated_section::owns(&effect.name) {
             continue;
         }
         let Some(descriptor) = EFFECT_DESCRIPTORS
@@ -5878,12 +5887,13 @@ fn motion_section(
             pending,
         );
     }
-    if cards == 0 {
+    if cards == 0 && !matches!(clip.content, ClipContent::Model(_)) {
         ui.colored_label(color::TEXT_MUTED, MOTION_EMPTY_NOTE);
     }
     ui.horizontal_wrapped(|ui| {
         for name in MOTION_EFFECT_NAMES {
-            if clip.effects.iter().any(|effect| effect.name == name) {
+            if !is_effect_insertable(name) || clip.effects.iter().any(|effect| effect.name == name)
+            {
                 continue;
             }
             let Some(descriptor) = EFFECT_DESCRIPTORS
@@ -6226,6 +6236,7 @@ pub(crate) fn effect_display_name(name: &str) -> &str {
         "audio_declick" => "De-click",
         "mask" => "Mask",
         "chroma_key" => "Chroma key",
+        kinewright_core::MODEL_EFFECT => "Model",
         "gaussian_blur" => "Gaussian blur",
         "glow" => "Glow",
         "drop_shadow" => "Drop shadow",
@@ -12439,7 +12450,11 @@ mod tests {
     fn motion_effects_table_names_the_motion_cards() {
         for name in MOTION_EFFECT_NAMES {
             assert!(is_motion_effect(name), "{name}");
-            assert!(is_effect_insertable(name), "{name}");
+            assert_eq!(
+                is_effect_insertable(name),
+                name != kinewright_core::MODEL_EFFECT,
+                "{name}"
+            );
         }
         for (name, shown) in [
             ("gaussian_blur", "Gaussian blur"),

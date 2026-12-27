@@ -323,14 +323,9 @@ impl KinewrightMcp {
         ))
     }
 
-    /// Apply one batch under a revision gate, for the CC4 tools whose batch
-    /// contains an `AddLutAsset` the plan path refuses by design.
-    ///
-    /// This is `apply_edit_plan` without the `AddLutAsset` guard: the guard
-    /// exists because a *plan-supplied* record could name bytes that do not
-    /// exist, and the record here was built by the store from bytes it just
-    /// hashed, or from this binary's own bake.
-    pub(super) fn apply_lut_batch(
+    /// Commit a trusted import or conversion batch. Only store-verified
+    /// records can enter the catalog through this path.
+    pub(super) fn apply_asset_batch(
         &self,
         tool: &str,
         expected_revision: TimelineRevision,
@@ -367,7 +362,7 @@ impl KinewrightMcp {
                     "field": "operations",
                     "observed": error.to_string(),
                     "allowed": "a batch Core validates against the current document",
-                    "recovery_action": "Call get_color_context for the current node stack and asset table, then resend at the current timeline_revision.",
+                    "recovery_action": "Check the asset table and timeline revision before retrying.",
                 }),
             )),
             Event::RevisionConflict {
@@ -498,7 +493,7 @@ impl KinewrightMcp {
         };
         let applied_operations = serde_json::to_value(&operations)
             .map_err(|error| McpError::internal_error(error.to_string(), None))?;
-        let revision = match self.apply_lut_batch(
+        let revision = match self.apply_asset_batch(
             "convert_legacy_look",
             args.expected_revision,
             &operations,
@@ -737,7 +732,7 @@ impl KinewrightMcp {
         &self,
         args: &RenderColorProofArgs,
     ) -> Result<CallToolResult, McpError> {
-        let (actual_revision, document) = self.snapshot()?;
+        let (actual_revision, document) = self.preview_snapshot()?;
         let looks = self.look_context(&document);
         if let Some(effect) = args.effect_id
             && !args.parameters.is_empty()
@@ -928,6 +923,9 @@ impl KinewrightMcp {
                 kinewright_media::TimelineVisualLayer::Shape(layer) => {
                     (layer.track, layer.clip, None)
                 }
+                kinewright_media::TimelineVisualLayer::Model(layer) => {
+                    (layer.track, layer.clip, None)
+                }
                 kinewright_media::TimelineVisualLayer::Particles(layer) => {
                     (layer.track, layer.clip, None)
                 }
@@ -959,6 +957,7 @@ impl KinewrightMcp {
                         ClipContent::Solid(_) => "solid",
                         ClipContent::Composite(_) => "composite",
                         ClipContent::Shape(_) => "shape",
+                        ClipContent::Model(_) => "model",
                         ClipContent::Particles(_) => "particles",
                         _ => "adjustment",
                     };
@@ -1072,6 +1071,7 @@ impl KinewrightMcp {
                 | ClipContent::Adjustment
                 | ClipContent::Solid(_)
                 | ClipContent::Shape(_)
+                | ClipContent::Model(_)
                 | ClipContent::Particles(_)
                 | ClipContent::Composite(_) => {
                     return Ok(color_proof_error_result(ColorProofError::RenderFailed {
@@ -1480,6 +1480,7 @@ impl KinewrightMcp {
                         ClipContent::Solid(_) => "solid",
                         ClipContent::Composite(_) => "composite",
                         ClipContent::Shape(_) => "shape",
+                        ClipContent::Model(_) => "model",
                         ClipContent::Particles(_) => "particles",
                     },
                     "asset_id": active_asset.id.0,
@@ -1675,7 +1676,7 @@ impl KinewrightMcp {
         &self,
         args: &VideoScopesV2Args,
     ) -> Result<CallToolResult, McpError> {
-        let (revision, document) = self.snapshot()?;
+        let (revision, document) = self.preview_snapshot()?;
         let label = if args.stage == kinewright_core::hdr_scopes::STAGE {
             "HDR scopes in nits"
         } else {
@@ -1697,7 +1698,7 @@ impl KinewrightMcp {
         &self,
         args: &AnalyzeColorShotArgs,
     ) -> Result<CallToolResult, McpError> {
-        let (revision, document) = self.snapshot()?;
+        let (revision, document) = self.preview_snapshot()?;
         match analyze_color_shot(&document, revision, self.analysis.as_ref(), args) {
             Ok(value) => Ok(success_structured(
                 format!(
@@ -1715,7 +1716,7 @@ impl KinewrightMcp {
     /// The revision is read once and republished; nothing on this path can
     /// advance it, and the response says so at the top level.
     pub(super) fn color_qc(&self, args: &ColorQcArgs) -> Result<CallToolResult, McpError> {
-        let (revision, document) = self.snapshot()?;
+        let (revision, document) = self.preview_snapshot()?;
         match get_color_qc(&document, revision, self.analysis.as_ref(), args) {
             Ok(value) => Ok(success_structured(
                 format!(
@@ -1744,7 +1745,7 @@ impl KinewrightMcp {
         &self,
         args: &PlanShotMatchArgs,
     ) -> Result<CallToolResult, McpError> {
-        let (revision, document) = self.snapshot()?;
+        let (revision, document) = self.preview_snapshot()?;
         match plan_shot_match(&document, revision, self.analysis.as_ref(), args) {
             Ok(value) => Ok(success_structured(
                 format!(

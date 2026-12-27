@@ -6,11 +6,11 @@ use crate::{
     Effect, EffectId, Fidelity, FreezeFrame, ImportRecord, InterchangeFormat,
     InvestigatorPreferences, Keyframe, Lettering, LinkId, LossBound, LossCode, LossRow, LossSite,
     LutAsset, LutAssetId, LutAssetKind, LutAssetSource, Marker, MarkerId, MediaAsset, MediaBin,
-    MediaCatalog, MediaCounts, MediaKind, MediaSourceFingerprint, MotionFollower, MotionTrack,
-    OpenComposite, Operation, PanLaw, ParamValue, PastedClip, Rational, RelinkCandidate,
-    RemoteLocator, SolidColor, SourceSelect, StringOut, StringOutId, SyncGroup, SyncGroupId,
-    SyncGroupMember, TemplateField, TemplateFields, TimeCode, TimeRemap, TimeRemapFractions, Title,
-    Track, TrackId, TrackKind, TrackMix, Transition,
+    MediaCatalog, MediaCounts, MediaKind, MediaSourceFingerprint, ModelAsset, ModelAssetId,
+    MotionFollower, MotionTrack, OpenComposite, Operation, PanLaw, ParamValue, PastedClip,
+    Rational, RelinkCandidate, RemoteLocator, SolidColor, SourceSelect, StringOut, StringOutId,
+    SyncGroup, SyncGroupId, SyncGroupMember, TemplateField, TemplateFields, TimeCode, TimeRemap,
+    TimeRemapFractions, Title, Track, TrackId, TrackKind, TrackMix, Transition,
 };
 use crate::{AudioEdit, MotionTiming, SampleAudio, SampleEnvelope, SourceAudioSettings};
 use std::{collections::BTreeMap, mem::size_of, path::PathBuf};
@@ -88,6 +88,7 @@ inline!(
     SyncGroupId,
     AudioBusId,
     LutAssetId,
+    ModelAssetId,
     LinkId,
     CompositeId,
     TimeCode,
@@ -451,6 +452,16 @@ fields!(LutAsset {
     authored_space,
     source
 });
+fields!(ModelAsset {
+    id,
+    sha256,
+    title,
+    byte_len,
+    source_path,
+    triangles,
+    animation,
+    ignored_extensions
+});
 fields!(Document {
     tracks,
     media_pool,
@@ -459,6 +470,7 @@ fields!(Document {
     audio_mix,
     color_context,
     lut_assets,
+    model_assets,
     investigator,
     imported_from,
     composites,
@@ -650,6 +662,7 @@ impl Heap for ClipContent {
             | Self::Solid(_)
             | Self::Composite(_)
             | Self::Shape(_)
+            | Self::Model(_)
             | Self::Particles(_) => Ok(0),
         }
     }
@@ -682,6 +695,7 @@ impl Preserve for ClipContent {
             Self::Solid(v) => Self::Solid(v.copied(layout)),
             Self::Composite(v) => Self::Composite(v.copied(layout)),
             Self::Shape(v) => Self::Shape(v.copied(layout)),
+            Self::Model(v) => Self::Model(v.copied(layout)),
             Self::Particles(v) => Self::Particles(v.copied(layout)),
         }
     }
@@ -1146,6 +1160,23 @@ impl Heap for Operation {
                 timeline_start.measured(layout),
                 duration.measured(layout),
                 shape.measured(layout),
+                effects.measured(layout),
+            ]),
+            Self::AddModelAsset { asset } | Self::UpdateModelAsset { asset } => {
+                asset.measured(layout)
+            }
+            Self::RemoveModelAsset { model_asset } => model_asset.measured(layout),
+            Self::AddModelClip {
+                track,
+                timeline_start,
+                duration,
+                model_asset,
+                effects,
+            } => sum([
+                track.measured(layout),
+                timeline_start.measured(layout),
+                duration.measured(layout),
+                model_asset.measured(layout),
                 effects.measured(layout),
             ]),
             Self::AddParticleClip {

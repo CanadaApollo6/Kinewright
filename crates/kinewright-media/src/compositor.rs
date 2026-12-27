@@ -391,7 +391,10 @@ impl GpuContext {
     /// A texture charged at its bytes (uncompressed formats, one mip).
     pub(crate) fn charge_texture(&self, texture: wgpu::Texture) -> HeldTexture {
         let (size, texel) = (texture.size(), texture.format().block_copy_size(None));
-        let texels = u64::from(size.width * size.height * size.depth_or_array_layers);
+        let texels = u64::from(size.width)
+            * u64::from(size.height)
+            * u64::from(size.depth_or_array_layers)
+            * u64::from(texture.sample_count());
         self.ledger
             .charge(texture, texels * u64::from(texel.unwrap_or(16)))
     }
@@ -756,6 +759,9 @@ pub trait CompositorInput {
     fn particles(&self) -> Option<(ParticlePreset, TimeCode, Rational)> {
         None
     }
+    fn model(&self) -> Option<&crate::model::ModelFrame> {
+        None
+    }
 
     fn write_upload(
         &self,
@@ -927,6 +933,7 @@ pub struct Compositor {
     domain_frame: Option<i64>,
     replace_pipeline: wgpu::RenderPipeline,
     picture_pipelines: picture_passes::PicturePipelines,
+    model_pipeline: OnceLock<wgpu::RenderPipeline>,
     particle_pipeline: OnceLock<wgpu::RenderPipeline>,
     particle_tile_pipeline: OnceLock<wgpu::RenderPipeline>,
     lut_cache: Mutex<HashMap<PathBuf, CachedCubeLut>>,
@@ -965,6 +972,7 @@ pub struct Compositor {
 #[path = "clip_matte.rs"]
 mod clip_matte;
 mod domains;
+mod model;
 mod particles;
 #[path = "upload_ring.rs"]
 mod upload_ring;
@@ -1062,6 +1070,7 @@ struct TexturePool {
     residents: HashMap<ResidencyKey, Resident>,
     retiring: Vec<Resident>,
     resident_bytes: u64,
+    models: model::Cache,
 }
 
 impl TexturePool {
@@ -1182,6 +1191,7 @@ impl TexturePool {
     }
 
     fn publish(&mut self, frame: &FrameResources, done: &Arc<AtomicBool>) {
+        self.models.publish(&frame.models);
         for layer in &frame.layers {
             let (Some((key, pixels)), Some((shape, texture))) = (&layer.residency, &layer.source)
             else {
@@ -1244,6 +1254,7 @@ impl TexturePool {
     }
 
     fn maintain(&mut self, clear: bool) {
+        self.models.maintain(clear);
         let now = std::time::Instant::now();
         let expired: Vec<_> = self
             .residents
@@ -1323,6 +1334,7 @@ struct FrameResources {
     /// The stages of the layers with a blur, a glow or a shadow.
     pictures: Vec<picture_passes::PictureJob>,
     particles: Vec<particles::Draw>,
+    models: Vec<model::Pass>,
     /// MO2 R28 (ME16): set when the readback wait ended without completion
     /// (a poll error, device loss); true once the submission completes.
     pending: Option<Arc<AtomicBool>>,
@@ -1366,6 +1378,7 @@ struct Staging<'f> {
     shots: Vec<ShotPass>,
     pictures: &'f mut Vec<picture_passes::PictureJob>,
     particles: &'f mut Vec<particles::Draw>,
+    models: &'f mut Vec<model::Pass>,
     buffers: &'f mut Vec<Ledgered<wgpu::Buffer>>,
     scratch: picture_passes::Scratch,
 }
@@ -1417,7 +1430,7 @@ struct LayerBindings<'a> {
     domain: GradeDomain,
     /// Mask and original raster for the stage that places the layer.
     mask: Option<(&'a Effect, (u32, u32))>,
-    /// The snapshot below an adjustment, or a finished shot or particle layer.
+    /// The snapshot below an adjustment, or a finished shot, particle or model layer.
     source: Option<&'a wgpu::TextureView>,
     /// MO3: `source` carries transparency, multiplied into its colour.
     premultiplied: bool,
@@ -1877,6 +1890,7 @@ impl Compositor {
             pipeline,
             replace_pipeline,
             picture_pipelines: picture_passes::PicturePipelines::default(),
+            model_pipeline: OnceLock::new(),
             particle_pipeline: OnceLock::new(),
             particle_tile_pipeline: OnceLock::new(),
             lut_cache: Mutex::new(HashMap::new()),
@@ -2314,6 +2328,7 @@ impl Compositor {
         }
         copy_uploads(&mut encoder, &frame);
         self.encode_particles(&mut encoder, &frame);
+        self.encode_models(&mut encoder, &frame);
         // MO3: every shot's picture is finished before a layer samples it.
         for shot in shots {
             let raster = &frame.snapshots[shot.raster].1;
@@ -2469,6 +2484,7 @@ impl Compositor {
             shots: Vec::new(),
             pictures: &mut frame.pictures,
             particles: &mut frame.particles,
+            models: &mut frame.models,
             buffers: &mut frame.buffers,
             scratch: Vec::new(),
         };
@@ -2551,6 +2567,14 @@ impl Compositor {
                 .unwrap_or(self.validity_stride * index as u64);
             let source = if let Some(shot) = shot_of(layer) {
                 Some(self.stage_shot(&shot, library, validity, raster.domain, staging)?)
+            } else if !adjustment(layer)
+                && let Some(model) = layer.frame.model()
+            {
+                let size = (layer.frame.width(), layer.frame.height());
+                Some((
+                    self.stage_model(model, size, raster.domain, staging)?,
+                    false,
+                ))
             } else if !adjustment(layer)
                 && let Some(field) = layer.frame.particles()
             {
@@ -3151,6 +3175,7 @@ impl Compositor {
             .residents
             .values()
             .map(|e| e.used + RESIDENT_EXPIRY)
+            .chain(pool.models.expiry())
             .min();
         let pending = !pool.retiring.is_empty()
             || !self
@@ -5239,6 +5264,7 @@ pub(crate) fn params_for_at(
                 // `ShapeParams` carries a shape's look.
                 | EffectUniform::Shape
                 | EffectUniform::Particles
+                | EffectUniform::Model
                 | EffectUniform::MaskWindow
                 | EffectUniform::PictureEffect => {}
                 EffectUniform::LutPreset => params.lut_preset = value,
