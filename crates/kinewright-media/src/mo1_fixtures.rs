@@ -268,6 +268,7 @@ pub(crate) fn mo1_still_document(
         audio_mix: AudioMix::default(),
         color_context: ColorContext::default(),
         lut_assets: Vec::new(),
+        model_assets: Vec::new(),
         tracks: vec![Track {
             id: TrackId(1),
             kind: TrackKind::Video,
@@ -1956,6 +1957,7 @@ fn disabled_clip_is_silent_in_the_mix() {
         audio_mix: AudioMix::default(),
         color_context: ColorContext::default(),
         lut_assets: Vec::new(),
+        model_assets: Vec::new(),
         tracks: vec![Track {
             id: TrackId(1),
             kind: TrackKind::Video,
@@ -2091,6 +2093,7 @@ fn mo1_export_document(video: &GeneratedMedia, still: &GeneratedMedia) -> Docume
         audio_mix: AudioMix::default(),
         color_context: ColorContext::default(),
         lut_assets: Vec::new(),
+        model_assets: Vec::new(),
         tracks: vec![Track {
             id: TrackId(1),
             kind: TrackKind::Video,

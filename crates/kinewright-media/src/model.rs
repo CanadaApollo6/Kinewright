@@ -6,6 +6,8 @@ pub(crate) mod fixture;
 mod store;
 pub use store::ModelStore;
 
+mod bindings;
+pub(crate) use bindings::{ModelBindings, ModelCache, PublishedModels};
 mod load;
 pub(crate) use load::decode;
 

@@ -193,6 +193,7 @@ fn single_clip_document(asset: MediaAsset) -> Document {
         audio_mix: kinewright_core::AudioMix::default(),
         color_context: ColorContext::sdr_rec709(),
         lut_assets: Vec::new(),
+        model_assets: Vec::new(),
         tracks: vec![Track {
             id: TrackId(1),
             kind: TrackKind::Video,

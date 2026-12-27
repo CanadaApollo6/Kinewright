@@ -84,6 +84,19 @@ pub struct TimelineParticleLayer {
     pub blend_mode: BlendMode,
 }
 
+/// An imported model at an absolute frame in its animation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimelineModelLayer {
+    pub track: TrackId,
+    pub clip: ClipId,
+    pub model_asset: kinewright_core::ModelAssetId,
+    pub at: TimeCode,
+    pub fps: Rational,
+    pub effects: Vec<Effect>,
+    pub transition: TransitionRenderParams,
+    pub blend_mode: BlendMode,
+}
+
 /// MO2 R18: an adjustment instruction. It has no pixels of its own: the
 /// compositor grades the composite of the layers below it (R17).
 #[derive(Debug, Clone, PartialEq)]
@@ -166,6 +179,7 @@ pub enum TimelineVisualLayer {
     Matted(TimelineMattedLayer),
     Shape(TimelineShapeLayer),
     Particles(TimelineParticleLayer),
+    Model(TimelineModelLayer),
 }
 
 impl TimelineVisualLayer {
@@ -181,6 +195,7 @@ impl TimelineVisualLayer {
             Self::Matted(layer) => layer.layer.clip(),
             Self::Shape(layer) => layer.clip,
             Self::Particles(layer) => layer.clip,
+            Self::Model(layer) => layer.clip,
         }
     }
 
@@ -196,6 +211,7 @@ impl TimelineVisualLayer {
             Self::Matted(layer) => layer.layer.effects(),
             Self::Shape(layer) => &layer.effects,
             Self::Particles(layer) => &layer.effects,
+            Self::Model(layer) => &layer.effects,
         }
     }
 }
@@ -416,6 +432,22 @@ fn clip_layer(
             transition,
             blend_mode,
         }),
+        ClipContent::Model(model_asset) => {
+            let at = project_at
+                .checked_sub(clip.timeline_start)
+                .and_then(|local| clip.source_range.start.checked_add(local))
+                .ok_or_else(|| MediaError::Backend("model frame overflowed".into()))?;
+            TimelineVisualLayer::Model(TimelineModelLayer {
+                track,
+                clip: clip.id,
+                model_asset: *model_asset,
+                at,
+                fps: timeline.fps,
+                effects,
+                transition,
+                blend_mode,
+            })
+        }
         ClipContent::Particles(preset) => {
             let at = project_at
                 .checked_sub(clip.timeline_start)
@@ -897,6 +929,7 @@ mod tests {
             audio_mix: kinewright_core::AudioMix::default(),
             color_context: kinewright_core::ColorContext::default(),
             lut_assets: Vec::new(),
+            model_assets: Vec::new(),
             tracks: vec![Track {
                 id: TrackId(7),
                 kind: TrackKind::Video,

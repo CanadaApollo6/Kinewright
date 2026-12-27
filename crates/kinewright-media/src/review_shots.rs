@@ -29,6 +29,7 @@ pub enum ShotPicture {
     HiddenByMatte,
     Shape,
     Particles,
+    Model,
 }
 
 /// An unbroken stretch of project frames on which one clip inside a shot is
@@ -247,6 +248,7 @@ fn collect(
             TimelineVisualLayer::Title(title) => (title.clip, ShotPicture::Title),
             TimelineVisualLayer::Solid(solid) => (solid.clip, ShotPicture::Solid),
             TimelineVisualLayer::Shape(shape) => (shape.clip, ShotPicture::Shape),
+            TimelineVisualLayer::Model(model) => (model.clip, ShotPicture::Model),
             TimelineVisualLayer::Particles(field) => (field.clip, ShotPicture::Particles),
             TimelineVisualLayer::Adjustment(_) => continue,
             TimelineVisualLayer::Composite(shot) => {

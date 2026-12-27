@@ -177,6 +177,7 @@ const PUBLISHED_LATTICE_LIMIT: usize = 512;
 /// document-local library from its own `Document.lut_assets`.
 #[derive(Debug, Default)]
 struct PublishedLattices {
+    models: crate::model::PublishedModels,
     by_sha256: HashMap<String, Arc<CubeLut>>,
     /// Publication order, most recent first. This is what bounds `by_sha256`,
     /// and it is publication recency rather than lookup recency: the focused
@@ -802,6 +803,27 @@ impl SessionMedia {
             image,
         };
         Ok((proof, rows))
+    }
+
+    /// Bind one document's LUT assets to the published table, for a
+    /// caller-thread renderer.
+    ///
+    /// # Errors
+    ///
+    /// Returns `missing_lut_asset:` when a node that could evaluate references
+    /// an asset no project has published, and a backend error when the table
+    /// lock is poisoned.
+    fn document_lut_library(&self, document: &Document) -> Result<Arc<LutLibrary>, MediaError> {
+        let published = self.lut_lattices.read().map_err(|_| {
+            MediaError::Backend("the published LUT lattice table lock was poisoned".to_owned())
+        })?;
+        let mut library = bind_document_luts(document, &published.by_sha256)?;
+        if !document.model_assets.is_empty() {
+            Arc::make_mut(&mut library).models = published
+                .models
+                .bind(Some(&self.legacy_grant()?), &document.model_assets);
+        }
+        Ok(library)
     }
 
     fn renderer_for(&self, document: &Arc<Document>) -> Result<FrameRenderer, MediaError> {
@@ -1502,19 +1524,21 @@ impl FfmpegMediaEngine {
         let _ = self.control_tx.send(Control::LutLatticesPublished);
     }
 
-    /// Bind one document's LUT assets to the published table, for a
-    /// caller-thread renderer.
-    ///
-    /// # Errors
-    ///
-    /// Returns `missing_lut_asset:` when a node that could evaluate references
-    /// an asset no project has published, and a backend error when the table
-    /// lock is poisoned.
-    fn document_lut_library(&self, document: &Document) -> Result<Arc<LutLibrary>, MediaError> {
-        let published = self.lut_lattices.read().map_err(|_| {
-            MediaError::Backend("the published LUT lattice table lock was poisoned".to_owned())
-        })?;
-        bind_document_luts(document, &published.by_sha256)
+    /// Publish the saved project location without opening any model file.
+    /// The same notification rebinds both kinds of project sidecar.
+    pub fn set_model_store(
+        &self,
+        grant: &kinewright_core::LegacyMediaGrant,
+        assets: &[kinewright_core::ModelAsset],
+        store: &crate::ModelStore,
+    ) {
+        if grant.check().is_err() {
+            return;
+        }
+        if let Ok(mut published) = self.lut_lattices.write() {
+            published.models.publish(grant, assets, store);
+        }
+        let _ = self.control_tx.send(Control::LutLatticesPublished);
     }
 
     fn preview_cache_command(&self, clear: bool) -> Result<CacheStats, MediaError> {
@@ -2111,6 +2135,26 @@ impl Playback for SessionMedia {
 }
 
 impl Analysis for SessionMedia {
+    fn import_model(
+        &self,
+        project_path: &std::path::Path,
+        source: &std::path::Path,
+        id: kinewright_core::ModelAssetId,
+    ) -> Result<kinewright_core::ModelAsset, MediaError> {
+        let _access = self.locator_access()?;
+        crate::ModelStore::for_project(project_path)?.import(source, id)
+    }
+
+    fn publish_model_store(&self, document: &Document, project_path: &std::path::Path) {
+        if let Ok(grant) = self.legacy_grant()
+            && let Ok(_access) = self.locator_access()
+            && let Ok(store) = crate::ModelStore::for_project(project_path)
+        {
+            self.engine
+                .set_model_store(&grant, &document.model_assets, &store);
+        }
+    }
+
     fn measure_recording(
         &self,
         asset: &MediaAsset,
@@ -3566,7 +3610,7 @@ impl Worker {
                     }
                 };
                 let lut = inputs.as_ref().map_or_else(
-                    || self.bound_lut_library(&document),
+                    || self.bound_lut_library(&document, legacy_media.as_ref()),
                     |inputs| Arc::clone(&inputs.lut),
                 );
                 let work = AgentWork::Thumbnail {
@@ -3746,12 +3790,17 @@ impl Worker {
     /// the compositor fails with `missing_lut_asset` naming the node - so an
     /// unbound asset is simply absent here rather than an error the worker has
     /// nowhere to send.
-    fn bound_lut_library(&self, document: &Document) -> Arc<LutLibrary> {
+    fn bound_lut_library(
+        &self,
+        document: &Document,
+        grant: Option<&kinewright_core::LegacyMediaGrant>,
+    ) -> Arc<LutLibrary> {
         let Ok(published) = self.lut_lattices.read() else {
             return Arc::new(LutLibrary::default());
         };
-        let (library, _unbound) =
+        let (mut library, _unbound) =
             LutLibrary::from_document_assets(&document.lut_assets, &published.by_sha256);
+        library.models = published.models.bind(grant, &document.model_assets);
         Arc::new(library)
     }
 
@@ -3767,7 +3816,7 @@ impl Worker {
             return;
         }
         let document = Arc::clone(&self.document);
-        self.lut_library = self.bound_lut_library(&document);
+        self.lut_library = self.bound_lut_library(&document, self.legacy_media.as_ref());
         self.lane.rebind(self.generation, &self.lut_library);
     }
 

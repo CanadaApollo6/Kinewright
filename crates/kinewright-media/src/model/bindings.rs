@@ -1,0 +1,204 @@
+//! An open local project publishes the store beside its saved document.
+//! Neither a clip's numeric id nor a model's original locator selects a file.
+
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
+
+use kinewright_core::{LegacyMediaGrant, LegacyMediaIdentity, MediaError, ModelAsset, ModelLook};
+
+use super::{ModelFrame, ModelStore, Scene};
+use crate::{TimelineModelLayer, sha256::FileStamp};
+
+/// Publication happens at project changes. Keep a bounded set of the most
+/// recently used locations, even when the user cycles through many projects.
+#[derive(Debug, Default)]
+pub(crate) struct PublishedModels {
+    stores: VecDeque<PublishedStore>,
+}
+
+#[derive(Debug)]
+struct PublishedStore {
+    owner: LegacyMediaIdentity,
+    store: Arc<ModelStore>,
+    hashes: std::collections::HashSet<String>,
+}
+
+impl PublishedModels {
+    pub(crate) fn publish(
+        &mut self,
+        grant: &LegacyMediaGrant,
+        assets: &[ModelAsset],
+        store: &ModelStore,
+    ) {
+        let owner = grant.identity();
+        self.stores.retain(|entry| entry.owner != owner);
+        if !assets.is_empty() {
+            self.stores.push_front(PublishedStore {
+                owner,
+                store: Arc::new(store.clone()),
+                hashes: assets.iter().map(|a| a.sha256.clone()).collect(),
+            });
+            self.stores.truncate(64);
+        }
+    }
+
+    pub(crate) fn bind(
+        &self,
+        grant: Option<&LegacyMediaGrant>,
+        assets: &[ModelAsset],
+    ) -> ModelBindings {
+        let Some(entry) = grant.and_then(|grant| {
+            self.stores
+                .iter()
+                .find(|entry| entry.owner == grant.identity())
+        }) else {
+            return ModelBindings::default();
+        };
+        let locations = assets
+            .iter()
+            .filter(|a| entry.hashes.contains(&a.sha256))
+            .map(|a| (a.sha256.clone(), Arc::clone(&entry.store)))
+            .collect();
+        ModelBindings {
+            owner: Some(entry.owner),
+            locations,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ModelBindings {
+    owner: Option<LegacyMediaIdentity>,
+    locations: HashMap<String, Arc<ModelStore>>,
+}
+
+const MAX_DECODED_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_SCENES: usize = 64;
+
+struct Cached {
+    stamp: FileStamp,
+    hash: String,
+    scene: Arc<Scene>,
+}
+
+impl Cached {
+    fn matches(&self, asset: &ModelAsset, stamp: FileStamp) -> bool {
+        stamp.supports_digest_reuse()
+            && self.stamp == stamp
+            && asset.byte_len == stamp.length
+            && self.hash == asset.sha256
+            && self.scene.triangles == asset.triangles
+            && self.scene.animation == asset.animation
+            && self.scene.ignored_extensions == asset.ignored_extensions
+    }
+}
+
+/// One bounded cache per renderer. A frame can contain repeated instances
+/// across several nested shots. They share geometry and sample distinct poses.
+#[derive(Default)]
+pub(crate) struct ModelCache {
+    recent: VecDeque<Cached>,
+}
+
+impl ModelCache {
+    fn insert(&mut self, entry: Cached) -> Result<(), MediaError> {
+        let mut total = self.recent.iter().fold(entry.scene.byte_cost, |sum, e| {
+            sum.saturating_add(e.scene.byte_cost)
+        });
+        while total > MAX_DECODED_BYTES || self.recent.len() >= MAX_SCENES {
+            let Some(old) = self
+                .recent
+                .iter()
+                .rposition(|old| Arc::strong_count(&old.scene) == 1)
+                .and_then(|i| self.recent.remove(i))
+            else {
+                return Err(MediaError::Backend(
+                    "The visible 3D models exceed the scene cache limit.".into(),
+                ));
+            };
+            total -= old.scene.byte_cost;
+        }
+        self.recent.push_front(entry);
+        Ok(())
+    }
+
+    fn resolve(
+        &mut self,
+        store: &ModelStore,
+        asset: &ModelAsset,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Arc<Scene>, MediaError> {
+        let stamp = store.stamp(asset)?;
+        if let Some(hit) = self
+            .recent
+            .iter()
+            .position(|entry| entry.matches(asset, stamp))
+            .and_then(|i| self.recent.remove(i))
+        {
+            let scene = Arc::clone(&hit.scene);
+            self.recent.push_front(hit);
+            return Ok(scene);
+        }
+        let scene = Arc::new(store.load(asset, cancelled)?);
+        if stamp != store.stamp(asset)? {
+            return Err(MediaError::Backend(format!(
+                "Stored model changed while reading {}.",
+                asset.title
+            )));
+        }
+        self.insert(Cached {
+            stamp,
+            hash: asset.sha256.clone(),
+            scene: Arc::clone(&scene),
+        })?;
+        Ok(scene)
+    }
+
+    pub(crate) fn frame(
+        &mut self,
+        library: &ModelBindings,
+        grant: &LegacyMediaGrant,
+        asset: &ModelAsset,
+        layer: &TimelineModelLayer,
+        stop: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<ModelFrame, MediaError> {
+        let cancelled = || stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed));
+        check(grant, cancelled())?;
+        let store = library
+            .locations
+            .get(&asset.sha256)
+            .filter(|_| library.owner == Some(grant.identity()))
+            .ok_or_else(|| {
+                MediaError::Backend(format!(
+                    "No stored copy of 3D model {} is available.",
+                    asset.title
+                ))
+            })?;
+        crate::locator::before_file_open()?;
+        let scene = self.resolve(store, asset, &|| cancelled() || grant.check().is_err())?;
+        let fps = layer.fps;
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "The original integral frame is converted only for sampling glTF float timestamps."
+        )]
+        let seconds =
+            layer.at.frames() as f64 * f64::from(fps.denominator()) / f64::from(fps.numerator());
+        let draws = scene.pose(seconds)?.into();
+        check(grant, cancelled())?;
+        Ok(ModelFrame {
+            scene,
+            draws,
+            look: ModelLook::of(&layer.effects),
+        })
+    }
+}
+
+fn check(grant: &LegacyMediaGrant, cancelled: bool) -> Result<(), MediaError> {
+    if cancelled {
+        return Err(MediaError::Cancelled);
+    }
+    grant.check()?;
+    crate::locator::check()
+}

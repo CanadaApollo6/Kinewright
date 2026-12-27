@@ -137,8 +137,9 @@ fn stored_model_is_repeatable_through_cuts_and_refuses_a_changed_copy() {
     let mut renderer = FrameRenderer::legacy_fixture(gpu);
     let mut lib = LutLibrary::default();
     let mut published = crate::model::PublishedModels::default();
-    published.publish(&original.model_assets, &store);
-    lib.models = published.bind(&original.model_assets);
+    let grant = renderer.legacy_grant().unwrap();
+    published.publish(grant, &original.model_assets, &store);
+    lib.models = published.bind(Some(grant), &original.model_assets);
     renderer.set_lut_library(Arc::new(lib));
     let times = [10, 11, 16, 27, 28, 29, 36, 46];
     let frames = times.map(|at| working(&mut renderer, &original, at));
@@ -193,7 +194,19 @@ fn model_publication_reaches_preview_and_checked_export_with_local_authority_onl
     let asset = session
         .import_model(&project_path, &source, ModelAssetId(1))
         .unwrap();
-    let document = Arc::new(project(asset));
+    let mut document = project(asset);
+    document.tracks[0].clips[0] = solid(1, [0; 3], BlendMode::Normal, vec![]);
+    document.tracks[0].clips[0].source_range.end = TimeCode(12);
+    document.duration = TimeCode(12);
+    let id = document.tracks[1].clips[0].id;
+    Operation::TrimClip {
+        clip: id,
+        new_source: TimeCode::ZERO..TimeCode(8),
+    }
+    .apply(&mut document)
+    .unwrap();
+    document.validate().unwrap();
+    let document = Arc::new(document);
     let thumbnail = |at| session.thumbnail_for_document(Arc::clone(&document), TimeCode(at), 240);
     assert!(
         thumbnail(5).is_err(),
@@ -247,7 +260,7 @@ fn model_publication_reaches_preview_and_checked_export_with_local_authority_onl
             .export_document(Arc::clone(&document), &out, settings, tx)
             .is_err()
     );
-    assert_eq!(fs::read(&out).unwrap(), delivered);
+    assert!(fs::read(&out).unwrap() == delivered);
     origin.revoke_legacy_media();
     assert!(thumbnail(5).is_err());
     fs::write(&source, crate::model_fixture()).unwrap();
