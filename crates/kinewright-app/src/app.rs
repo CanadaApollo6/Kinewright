@@ -265,6 +265,20 @@ fn startup_project_observation(observed: String) -> IncidentObservation {
     )
 }
 
+pub(crate) fn batch_observation(
+    error: &kinewright_core::BatchError,
+    subject: IncidentSubject,
+    revision: TimelineRevision,
+) -> IncidentObservation {
+    let mut observation = IncidentObservation::from_batch_error(error, subject, revision);
+    if let kinewright_core::BatchError::OperationFailed { op_number, error } = error
+        && let Some(message) = model_workflow::missing_part(error)
+    {
+        observation.observed = format!("Edit {op_number} failed. {message}");
+    }
+    observation
+}
+
 /// The subject a refused **edit plan** is about (`IN1b` §3.3 rule 20).
 ///
 /// The common subject when every operation in the batch agrees, and `Project`
@@ -4271,14 +4285,7 @@ impl KinewrightApp {
                 Event::BatchRejected { operations, error } => {
                     let revision = self.projects[project_index].revision;
                     let subject = batch_incident_subject(&operations);
-                    let mut observation =
-                        IncidentObservation::from_batch_error(&error, subject, revision);
-                    if let kinewright_core::BatchError::OperationFailed { op_number, error } =
-                        &error
-                        && let Some(message) = model_workflow::missing_part(error)
-                    {
-                        observation.observed = format!("Edit {op_number} failed. {message}");
-                    }
+                    let observation = batch_observation(&error, subject, revision);
                     // The investigator needs the refused plan in its opening
                     // message just as it needs a refused single operation.
                     // Keep the first operation beside the observation before

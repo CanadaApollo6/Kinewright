@@ -101,14 +101,15 @@ impl KinewrightApp {
             self.focused_mut().models.cancel_pick();
             return;
         }
-        // Only a press still needs the widget rectangle. Once released, the
-        // request belongs to a pixel in the document, even after scrolling.
+        // Check the playback epoch on press. Grabbing the handle can pause
+        // and seek to this very frame before release, changing the epoch.
+        // The release still checks the pinned view, revision and playhead.
         if let Some(Pick {
             state: State::Pressed,
             image: pressed,
             ..
         }) = &self.focused().models.pick
-            && (*pressed != image || !self.current_model_picture())
+            && *pressed != image
         {
             self.focused_mut().models.cancel_pick();
         }

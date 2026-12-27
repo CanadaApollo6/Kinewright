@@ -1272,7 +1272,7 @@ impl KinewrightApp {
             Ok(BranchApplyOutcome::Rejected { operations, error }) => {
                 let revision = self.projects[project_index].revision;
                 let subject = crate::app::batch_incident_subject(&operations);
-                let observation = IncidentObservation::from_batch_error(&error, subject, revision);
+                let observation = crate::app::batch_observation(&error, subject, revision);
                 self.stash_batch_refused(project_index, &observation, &operations);
                 self.note_observation(observation);
             }
@@ -1379,7 +1379,7 @@ impl KinewrightApp {
             Ok(BranchApplyOutcome::Rejected { operations, error }) => {
                 let revision = self.projects[project_index].revision;
                 let subject = crate::app::batch_incident_subject(&operations);
-                let observation = IncidentObservation::from_batch_error(&error, subject, revision);
+                let observation = crate::app::batch_observation(&error, subject, revision);
                 self.stash_batch_refused(project_index, &observation, &operations);
                 self.note_observation(observation);
             }

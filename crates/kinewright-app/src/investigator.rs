@@ -2075,9 +2075,7 @@ impl KinewrightApp {
                     "the live timeline refused the proposal",
                 );
                 let revision = self.projects[project_index].revision;
-                self.note_observation(IncidentObservation::from_batch_error(
-                    &error, subject, revision,
-                ));
+                self.note_observation(crate::app::batch_observation(&error, subject, revision));
                 true
             }
             Ok(BranchApplyOutcome::NoChanges) => {
