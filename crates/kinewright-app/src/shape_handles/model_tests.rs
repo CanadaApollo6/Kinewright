@@ -309,12 +309,11 @@ fn undo_between_wheel_ticks_starts_from_the_restored_scale() {
     assert_eq!(bench.document(), once);
 }
 
-#[test]
-fn horizontal_model_drag_preserves_the_held_vertical_channel() {
+fn model_with_held_height(initial: i64) -> kinewright_core::Document {
     use kinewright_core::{Keyframe, KeyframeInterpolation};
     let mut doc = model_project();
     let effect = model_effect(doc.clip(MODEL).unwrap()).unwrap().id;
-    for (at, value) in [(0, 5000), (20, 7000)] {
+    for (at, value) in [(0, initial), (20, 7000)] {
         Operation::UpsertEffectKeyframe {
             clip: MODEL,
             effect,
@@ -330,7 +329,12 @@ fn horizontal_model_drag_preserves_the_held_vertical_channel() {
         .apply(&mut doc)
         .unwrap();
     }
-    let mut bench = Bench::on(doc);
+    doc
+}
+
+#[test]
+fn horizontal_model_drag_preserves_the_held_vertical_channel() {
+    let mut bench = Bench::on(model_with_held_height(5000));
     bench.app.focused_mut().selected_clip = Some(MODEL);
     bench.app.focused_mut().position = TimeCode(30);
     bench.screen.y = 1_600.;
@@ -345,6 +349,40 @@ fn horizontal_model_drag_preserves_the_held_vertical_channel() {
         moved.integer_parameter_at("y_basis_points", TimeCode(15)),
         Some(5000)
     );
+    assert_eq!(
+        moved.keyframes,
+        model_effect(before.clip(MODEL).unwrap()).unwrap().keyframes
+    );
+    bench.app.undo();
+    bench.settle();
+    assert_eq!(bench.document(), before);
+}
+
+#[test]
+fn a_model_drag_against_the_vertical_limit_only_changes_the_horizontal_position() {
+    let mut doc = model_with_held_height(30_000);
+    Operation::AddEffect {
+        clip: MODEL,
+        effect: effect(EffectId(2), "transform", &[("scale_y_percent", 10)]),
+    }
+    .apply(&mut doc)
+    .unwrap();
+    let mut bench = Bench::on(doc);
+    bench.app.focused_mut().selected_clip = Some(MODEL);
+    bench.app.focused_mut().position = TimeCode(30);
+    bench.screen.y = 1_600.;
+    let before = bench.document();
+    let image = picture(&mut bench);
+    let start = bench.rect("model_ring").unwrap().center();
+    assert!(image.contains(start));
+    bench.drag(
+        start,
+        start + egui::vec2(image.width() * 0.1, image.height() * 0.05),
+        viewer,
+    );
+    bench.settle();
+    let moved = model_effect(model(&bench)).unwrap();
+    assert_eq!(moved.static_integer_parameter("x_basis_points"), Some(6000));
     assert_eq!(
         moved.keyframes,
         model_effect(before.clip(MODEL).unwrap()).unwrap().keyframes
