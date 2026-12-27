@@ -96,6 +96,8 @@ fn sandbox(unit: &str, render: Option<(Device, bool)>) -> Command {
             "-p",
             "OOMPolicy=kill",
             "-p",
+            "TimeoutStopSec=2s",
+            "-p",
             timeout,
             "--",
             "/usr/bin/bwrap",
@@ -106,8 +108,6 @@ fn sandbox(unit: &str, render: Option<(Device, bool)>) -> Command {
             "--die-with-parent",
             "--cap-drop",
             "ALL",
-            "--block-fd",
-            "0",
             "--clearenv",
             "--ro-bind",
             "/usr",
@@ -115,8 +115,8 @@ fn sandbox(unit: &str, render: Option<(Device, bool)>) -> Command {
             "--symlink",
             "usr/lib",
             "/lib",
-            "--symlink",
-            "usr/lib",
+            "--ro-bind-try",
+            "/lib64",
             "/lib64",
             "--symlink",
             "usr/bin",
@@ -185,8 +185,14 @@ pub(super) fn command(
         }
         cmd.arg("--bind").arg(stage.join("out")).arg("/out");
     }
+    // EOF is not consent to start. Only fixed code is passed to the shell.
+    // Blender and all of its arguments remain positional parameters.
     cmd.args([
         "--",
+        "/usr/bin/sh",
+        "-c",
+        r#"IFS= read -r ready && [ "$ready" = 1 ] && exec "$@""#,
+        "blender-start",
         binary,
         "--background",
         "--factory-startup",

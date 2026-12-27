@@ -33,6 +33,8 @@ fn every_invocation_is_isolated_including_version() {
             "OOMPolicy=kill",
             "/usr/bin/bwrap",
             "--unshare-all",
+            "--disable-userns",
+            "--unshare-user",
             "--die-with-parent",
             "--new-session",
             "--clearenv",
@@ -41,7 +43,22 @@ fn every_invocation_is_isolated_including_version() {
         ] {
             assert!(args.iter().any(|v| v == needed), "{needed}");
         }
-        assert!(args.iter().any(|v| v.starts_with("RuntimeMaxSec=")));
+        assert!(args.windows(2).any(|a| a == ["--cap-drop", "ALL"]));
+        assert_eq!(
+            args.windows(2).any(|a| a == ["--gpu-backend", "vulkan"]),
+            device.is_some_and(|(d, _)| d == Device::Eevee)
+        );
+        assert_eq!(
+            args.windows(4)
+                .any(|a| a == ["--python-exit-code", "4", "--python", "/run/driver.py"]),
+            device.is_some()
+        );
+        let timeout = match device {
+            None => "30s",
+            Some((Device::Inspect, _)) => "300s",
+            Some(_) => "21600s",
+        };
+        assert!(args.contains(&format!("RuntimeMaxSec={timeout}")));
         assert!(args.iter().any(|v| v
             == if device.is_some_and(|(_, scripts)| scripts) {
                 "--enable-autoexec"
@@ -95,7 +112,7 @@ fn executable_selection_cannot_supply_a_command_or_directory() {
 #[test]
 fn only_regular_single_link_outputs_inside_the_limit_are_read() {
     use std::os::unix::process::ExitStatusExt as _;
-    let stage = Stage::new().unwrap();
+    let stage = Stage::at(&std::env::temp_dir()).unwrap();
     let out = stage.dir.join("out");
     fs::write(out.join("frame"), b"1234").unwrap();
     fs::write(out.join("empty"), b"").unwrap();
@@ -107,6 +124,7 @@ fn only_regular_single_link_outputs_inside_the_limit_are_read() {
             status: std::process::ExitStatus::from_raw(0),
             oom: false,
             interrupted: false,
+            timed_out: false,
             output: String::new(),
             peak: 0,
         },
@@ -118,4 +136,40 @@ fn only_regular_single_link_outputs_inside_the_limit_are_read() {
     assert!(done.read("frame", 3).is_err());
     fs::hard_link(out.join("frame"), out.join("alias")).unwrap();
     assert!(done.read("frame", 4).is_err());
+}
+
+#[test]
+fn startup_needs_explicit_confirmation_even_on_end_of_file() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+    let args = argv(None);
+    let gate = args
+        .windows(4)
+        .find(|args| args[0] == "/usr/bin/sh" && args[1] == "-c")
+        .expect("worker release gate");
+    for (input, accepted) in [("", false), ("no\n", false), ("1", false), ("1\n", true)] {
+        let mut child = Command::new(&gate[0])
+            .args(&gate[1..])
+            .arg("/usr/bin/true")
+            .env_clear()
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        assert_eq!(child.wait().unwrap().success(), accepted);
+    }
+    assert!(
+        command(
+            Path::new("/usr/bin/blender"),
+            Path::new("/tmp/test"),
+            Some((Device::Inspect, true)),
+            "test.scope"
+        )
+        .is_err()
+    );
 }

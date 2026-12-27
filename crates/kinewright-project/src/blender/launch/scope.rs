@@ -81,7 +81,7 @@ impl Scope {
                 }
                 if let Some(mut stdin) = self.child.stdin.take() {
                     stdin
-                        .write_all(b"1")
+                        .write_all(b"1\n")
                         .map_err(|_| "Blender isolation failed.")?;
                     self.released = true;
                     return Ok(());
@@ -93,16 +93,21 @@ impl Scope {
         Err("Cannot confirm the Blender scope.".into())
     }
 
-    fn stop(&mut self) {
+    fn kill_unit(&self) {
         let _ = user_tool("/usr/bin/systemctl")
             .args([
                 "--user",
                 "--no-ask-password",
-                "--no-block",
-                "stop",
+                "kill",
+                "--signal=SIGKILL",
+                "--kill-whom=all",
                 &self.unit,
             ])
             .status();
+    }
+
+    fn stop(&mut self) {
+        self.kill_unit();
         let _ = self.child.kill();
     }
 
@@ -118,15 +123,7 @@ impl Scope {
                 return Err("Blender is still running. No files were imported.".into());
             }
             if !sent_stop && begin.elapsed() > Duration::from_millis(100) {
-                let _ = user_tool("/usr/bin/systemctl")
-                    .args([
-                        "--user",
-                        "--no-ask-password",
-                        "--no-block",
-                        "stop",
-                        &self.unit,
-                    ])
-                    .status();
+                self.kill_unit();
                 sent_stop = true;
             }
             sleep(Duration::from_millis(10));
@@ -135,8 +132,52 @@ impl Scope {
         Ok(())
     }
 
-    pub(super) fn can_clean_up(&self) -> bool {
+    pub(super) fn shutdown(&mut self) -> bool {
+        if !self.stopped {
+            self.stop();
+            let _ = self.child.wait();
+            if self.group.is_some() {
+                let _ = self.finish();
+            } else {
+                self.stopped = true;
+            }
+        }
         !self.released || self.stopped
+    }
+
+    fn sample(&self, peak: &mut u64, oom: &mut bool) {
+        if let Some(group) = &self.group {
+            *peak = (*peak).max(number(group, "memory.peak").unwrap_or_default());
+            *oom |= fs::read_to_string(group.join("memory.events")).is_ok_and(|stats| {
+                stats
+                    .lines()
+                    .any(|line| line.starts_with("oom_kill ") && line != "oom_kill 0")
+            });
+        }
+    }
+
+    fn failed_unit(&self) -> String {
+        let output = user_tool("/usr/bin/systemctl")
+            .args([
+                "--user",
+                "--no-ask-password",
+                "show",
+                "--property=Result,MemoryPeak",
+                &self.unit,
+            ])
+            .stdout(std::process::Stdio::piped())
+            .output()
+            .ok();
+        self.reset_failure();
+        output
+            .map(|result| String::from_utf8_lossy(&result.stdout).into_owned())
+            .unwrap_or_default()
+    }
+
+    fn reset_failure(&self) {
+        let _ = user_tool("/usr/bin/systemctl")
+            .args(["--user", "--no-ask-password", "reset-failed", &self.unit])
+            .status();
     }
 
     pub(super) fn wait(
@@ -152,14 +193,7 @@ impl Scope {
         let mut interrupted = false;
         let mut parser = Lines::default();
         let status = loop {
-            if let Some(group) = &self.group {
-                peak = peak.max(number(group, "memory.peak").unwrap_or_default());
-                oom |= fs::read_to_string(group.join("memory.events")).is_ok_and(|stats| {
-                    stats
-                        .lines()
-                        .any(|line| line.starts_with("oom_kill ") && line != "oom_kill 0")
-                });
-            }
+            self.sample(&mut peak, &mut oom);
             stdout.drain(|bytes| parser.feed(bytes, progress))?;
             stderr.drain(|_| {})?;
             if let Some(status) = self.child.try_wait().map_err(|e| e.to_string())? {
@@ -172,25 +206,28 @@ impl Scope {
             }
             sleep(POLL);
         };
+        self.sample(&mut peak, &mut oom);
         self.finish()?;
-        stdout.drain(|bytes| parser.feed(bytes, progress))?;
-        stderr.drain(|_| {})?;
-        Ok(Report {
+        while stdout.drain(|bytes| parser.feed(bytes, progress))? {}
+        while stderr.drain(|_| {})? {}
+        let mut report = Report {
             status,
             peak,
             oom,
             interrupted,
             output: String::from_utf8_lossy(&stdout.prefix).into_owned(),
-        })
+            timed_out: false,
+        };
+        if !status.success() {
+            report.include_unit(&self.failed_unit());
+        }
+        Ok(report)
     }
 }
 
 impl Drop for Scope {
     fn drop(&mut self) {
-        if !self.stopped {
-            self.stop();
-            let _ = self.child.wait();
-        }
+        self.shutdown();
     }
 }
 
@@ -200,7 +237,27 @@ pub(in super::super) struct Report {
     pub peak: u64,
     pub oom: bool,
     pub interrupted: bool,
+    pub timed_out: bool,
     pub output: String,
+}
+
+impl Report {
+    fn include_unit(&mut self, properties: &str) {
+        for line in properties.lines() {
+            if line == "Result=oom-kill" {
+                self.oom = true;
+            }
+            if line == "Result=timeout" {
+                self.timed_out = true;
+            }
+            if let Some(value) = line.strip_prefix("MemoryPeak=")
+                && let Ok(peak) = value.parse::<u64>()
+                && peak != u64::MAX
+            {
+                self.peak = self.peak.max(peak);
+            }
+        }
+    }
 }
 
 struct Pipe<R> {
@@ -218,22 +275,22 @@ impl<R: Read + AsFd> Pipe<R> {
         })
     }
 
-    fn drain(&mut self, mut visit: impl FnMut(&[u8])) -> Result<(), String> {
+    fn drain(&mut self, mut visit: impl FnMut(&[u8])) -> Result<bool, String> {
         let mut buf = [0; 8192];
         for _ in 0..32 {
             match self.pipe.read(&mut buf) {
-                Ok(0) => break,
+                Ok(0) => return Ok(false),
                 Ok(n) => {
                     visit(&buf[..n]);
                     let keep = n.min(65536 - self.prefix.len());
                     self.prefix.extend_from_slice(&buf[..keep]);
                 }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(false),
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                 Err(err) => return Err(err.to_string()),
             }
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -266,7 +323,7 @@ mod tests {
 
     #[test]
     fn all_four_resource_controllers_are_required() {
-        let tmp = Stage::new().unwrap();
+        let tmp = Stage::at(&std::env::temp_dir()).unwrap();
         for (key, value) in [
             ("memory.max", "6442450944"),
             ("memory.swap.max", "0"),
@@ -293,7 +350,7 @@ mod tests {
 
     #[test]
     fn files_must_wait_for_an_empty_or_removed_scope() {
-        let tmp = Stage::new().unwrap();
+        let tmp = Stage::at(&std::env::temp_dir()).unwrap();
         assert!(!empty(&tmp.dir));
         let events = tmp.dir.join("cgroup.events");
         fs::write(&events, "populated 1\nfrozen 0\n").unwrap();
@@ -303,6 +360,26 @@ mod tests {
         let path = tmp.dir.clone();
         drop(tmp);
         assert!(empty(&path));
+    }
+
+    #[test]
+    fn final_unit_status_survives_a_missing_last_memory_sample() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let mut report = Report {
+            status: ExitStatus::from_raw(9),
+            peak: 103,
+            oom: false,
+            interrupted: false,
+            timed_out: false,
+            output: String::new(),
+        };
+        report.include_unit("MemoryPeak=1073741824\nResult=oom-kill\n");
+        assert!(report.oom && !report.timed_out);
+        assert_eq!(report.peak, 1 << 30);
+        report.oom = false;
+        report.include_unit("MemoryPeak=18446744073709551615\nResult=timeout\n");
+        assert!(report.timed_out && !report.oom);
+        assert_eq!(report.peak, 1 << 30);
     }
 
     #[test]

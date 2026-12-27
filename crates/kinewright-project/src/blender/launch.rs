@@ -36,10 +36,16 @@ pub(super) struct Stopped {
 
 impl Stage {
     pub(super) fn new() -> Result<Self, String> {
+        let root = kinewright_media::default_data_dir().map_err(|e| e.to_string())?;
+        let jobs = kinewright_media::data_subdirectory(&root, Path::new("blender-jobs"))
+            .map_err(|e| e.to_string())?;
+        Self::at(&jobs)
+    }
+    fn at(root: &Path) -> Result<Self, String> {
         let mut bytes = [0; 16];
         getrandom::fill(&mut bytes).map_err(|err| err.to_string())?;
         let id = format!("kinewright-blender-{:032x}", u128::from_le_bytes(bytes));
-        let dir = Path::new("/tmp").join(&id);
+        let dir = root.join(&id);
         fs::DirBuilder::new()
             .mode(0o700)
             .create(&dir)
@@ -79,7 +85,7 @@ impl Stage {
         self.remove = false;
         let mut scope = Scope::new(child, self.unit.clone());
         let report = scope.wait(cancelled, progress);
-        self.remove = scope.can_clean_up();
+        self.remove = scope.shutdown();
         let report = report?;
         Ok(Stopped {
             stage: self,
@@ -90,13 +96,16 @@ impl Stage {
 impl Drop for Stage {
     fn drop(&mut self) {
         if self.remove {
+            use std::os::unix::fs::PermissionsExt as _;
+            // Only this root is mounted writable. It cannot be replaced from inside.
+            let _ = fs::set_permissions(self.dir.join("out"), fs::Permissions::from_mode(0o700));
             let _ = fs::remove_dir_all(&self.dir);
         }
     }
 }
 
 impl Stopped {
-    pub(super) fn read(&self, name: &str, max: u64) -> Result<Vec<u8>, String> {
+    pub(super) fn open(&self, name: &str, max: u64) -> Result<(File, u64), String> {
         if name.is_empty() || name.starts_with('.') || name.contains('/') {
             return Err("Invalid Blender output name.".into());
         }
@@ -109,11 +118,16 @@ impl Stopped {
         if !meta.is_file() || meta.nlink() != 1 || !(1..=max).contains(&meta.len()) {
             return Err(format!("Invalid Blender output {name}."));
         }
-        let mut data = Vec::with_capacity(usize::try_from(meta.len()).map_err(|e| e.to_string())?);
-        file.take(meta.len())
+        Ok((file, meta.len()))
+    }
+
+    pub(super) fn read(&self, name: &str, max: u64) -> Result<Vec<u8>, String> {
+        let (file, length) = self.open(name, max)?;
+        let mut data = Vec::with_capacity(usize::try_from(length).map_err(|e| e.to_string())?);
+        file.take(length)
             .read_to_end(&mut data)
             .map_err(|e| e.to_string())?;
-        if data.len() as u64 != meta.len() {
+        if data.len() as u64 != length {
             return Err(format!("Incomplete Blender output {name}."));
         }
         Ok(data)
