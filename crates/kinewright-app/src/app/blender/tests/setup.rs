@@ -34,6 +34,14 @@ fn isolated_settings() -> bool {
 }
 
 fn refused_script(app: &KinewrightApp) {
+    refused_inspection(
+        app,
+        &serde_json::json!({"script": "pass", "expected_revision": 0}),
+        "scripts_not_allowed",
+    );
+}
+
+fn refused_inspection(app: &KinewrightApp, arguments: &serde_json::Value, code: &str) {
     let thread = &app.focused().threads[0];
     let endpoint = thread.mcp_server.as_ref().unwrap().endpoint().to_owned();
     tokio::runtime::Builder::new_current_thread()
@@ -47,7 +55,7 @@ fn refused_script(app: &KinewrightApp) {
                     CallToolRequestParams::new("invoke_capability").with_arguments(
                         serde_json::json!({
                             "name": "inspect_blender_scene",
-                            "arguments": {"script": "pass", "expected_revision": 0}
+                            "arguments": arguments
                         })
                         .as_object()
                         .unwrap()
@@ -58,7 +66,7 @@ fn refused_script(app: &KinewrightApp) {
                 .unwrap();
             assert_eq!(result.is_error, Some(true), "{result:?}");
             let body = result.structured_content.unwrap();
-            assert_eq!(body["code"], "scripts_not_allowed", "{body}");
+            assert_eq!(body["code"], code, "{body}");
             assert_eq!(body["applied"], false);
             client.cancel().await.unwrap();
         });
@@ -252,9 +260,11 @@ fn installation_alone_does_not_ask_for_scripts_and_a_stale_prompt_cannot_allow_t
     let dir = TempDirectory::new("blender-setup-install");
     let mut bench = saved(&dir);
     let selected = synthetic_installation(&mut bench, &dir);
-    bench
-        .app
-        .start_blender(Action::Setup(super::super::Setup::Installation));
+    refused_inspection(
+        &bench.app,
+        &serde_json::json!({"path": "/synthetic/first.blend", "expected_revision": 0}),
+        "blender_not_approved",
+    );
     pick_blender(&mut bench);
     bench.press("Use this Blender", dialog);
     finish_setup(&mut bench);
