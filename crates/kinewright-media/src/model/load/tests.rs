@@ -714,3 +714,63 @@ fn optional_texture_extension_uses_its_embedded_png_fallback() {
     file.root["textures"][0]["source"] = json!(0);
     file.refused("png");
 }
+
+#[test]
+fn rotated_edge_on_instance_does_not_shift_the_visible_mesh() {
+    let mut file = Fixture::triangle();
+    file.bytes = [0_f32, 0., 0., 1., 0.1, 0., 0., 1., 0.]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    file.root["accessors"][0]["min"] = json!([0, 0, 0]);
+    file.root["scenes"][0]["nodes"] = json!([0, 1]);
+    file.root["nodes"] = json!([
+        {"mesh":0},
+        {"mesh":0,"translation":[1000,0,0],"rotation":[0,0,3_f32.sqrt()/2.,0.5],"scale":[0,1,1]}
+    ]);
+    let scene = file.load().unwrap();
+    close(
+        scene.pose(0.).unwrap()[0]
+            .transform
+            .transform_point3(Vec3::ZERO),
+        Vec3::new(-1., -1., 0.).normalize(),
+    );
+}
+
+#[test]
+fn sub_key_motion_at_a_large_offset_is_continuous() {
+    for cubic in [false, true] {
+        let mut file = Fixture::triangle();
+        let x = 1_000_000_f32;
+        file.root["nodes"] = json!([{"mesh":0,"translation":[x,0,0],"scale":[0.01,0.01,0.01]}]);
+        let input = file.floats("SCALAR", &[0., 1.]);
+        file.root["accessors"][input]["min"] = json!([0]);
+        file.root["accessors"][input]["max"] = json!([1]);
+        let mut values = Vec::new();
+        for key in [x, x + 0.0625] {
+            if cubic {
+                values.extend([0.; 3]);
+            }
+            values.extend([key, 0., 0.]);
+            if cubic {
+                values.extend([0.; 3]);
+            }
+        }
+        let output = file.floats("VEC3", &values);
+        let interpolation = if cubic { "CUBICSPLINE" } else { "LINEAR" };
+        file.root["animations"] = json!([{
+            "channels":[{"target":{"node":0,"path":"translation"},"sampler":0}],
+            "samplers":[{"input":input,"output":output,"interpolation":interpolation}]
+        }]);
+        let scene = file.load().unwrap();
+        let at = |seconds| {
+            scene.pose(seconds).unwrap()[0]
+                .transform
+                .transform_point3(Vec3::ZERO)
+        };
+        let end = at(1.);
+        assert!(end.x > 4.);
+        close(at(0.5), end * 0.5);
+        close(at(0.25), end * if cubic { 0.15625 } else { 0.25 });
+    }
+}
