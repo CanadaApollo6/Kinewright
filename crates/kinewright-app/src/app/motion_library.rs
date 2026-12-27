@@ -6,8 +6,8 @@ use std::{
 };
 
 use kinewright_core::{
-    Clip, ClipId, Document, Effect, EffectId, MASK_WINDOW_COUNT_PARAMETER, Operation, TimeCode,
-    TrackKind, apply_batch, drop_unused_mask_windows,
+    Clip, ClipId, Document, Effect, EffectId, MASK_WINDOW_COUNT_PARAMETER, MODEL_EFFECT, Operation,
+    TimeCode, TrackKind, apply_batch, drop_unused_mask_windows,
 };
 use serde::{Deserialize, Serialize};
 
@@ -131,7 +131,12 @@ impl SavedMove {
                 if matches.next().is_some() {
                     return Err(format!("More than one {} effect on this clip.", saved.name));
                 }
-                if self.curves_only {
+                if !self.curves_only && saved.name == MODEL_EFFECT {
+                    if !replace {
+                        return Err("Choose Replace to overwrite the model controls.".into());
+                    }
+                    replace_model(clip_id, current, saved, &mut ops)?;
+                } else if self.curves_only {
                     if !current.enabled {
                         return Err(format!(
                             "Enable {} before applying animation.",
@@ -178,6 +183,9 @@ impl SavedMove {
                     });
                 }
             } else {
+                if saved.name == MODEL_EFFECT {
+                    return Err("Select a model clip for this preset.".into());
+                }
                 last_id = last_id.checked_add(1).ok_or("No effect IDs left.")?;
                 saved.id = EffectId(last_id);
                 drop_unused_mask_windows(&mut saved);
@@ -190,6 +198,48 @@ impl SavedMove {
         apply_batch(&mut doc.clone(), &ops).map_err(|e| e.to_string())?;
         Ok(ops)
     }
+}
+
+// Each operation must leave the model's intrinsic effect present and enabled.
+fn replace_model(
+    clip: ClipId,
+    current: &Effect,
+    saved: Effect,
+    ops: &mut Vec<Operation>,
+) -> Result<(), String> {
+    if !saved.enabled
+        || saved.enabled_curve.is_some()
+        || saved.parameters.keys().ne(current.parameters.keys())
+    {
+        return Err("The preset needs a complete set of model controls.".into());
+    }
+    let effect = current.id;
+    for (name, value) in saved.parameters {
+        ops.push(Operation::SetEffectParam {
+            clip,
+            effect,
+            name,
+            value,
+        });
+    }
+    for name in current.keyframes.keys() {
+        if !saved.keyframes.contains_key(name) {
+            ops.push(Operation::ClearEffectKeyframes {
+                clip,
+                effect,
+                name: name.clone(),
+            });
+        }
+    }
+    for (name, curve) in saved.keyframes {
+        ops.push(Operation::SetEffectKeyframes {
+            clip,
+            effect,
+            name,
+            curve,
+        });
+    }
+    Ok(())
 }
 
 fn folder(root: &Path) -> Result<PathBuf, String> {
@@ -349,6 +399,62 @@ mod tests {
         )
         .unwrap();
         doc
+    }
+
+    #[test]
+    fn saved_model_moves_fit_only_models_and_replace_in_place() {
+        use crate::inspector_ui::model_tests::{MODEL, model_project};
+        use kinewright_core::model_effect;
+
+        let mut doc = model_project();
+        let id = model_effect(doc.clip(MODEL).unwrap()).unwrap().id;
+        let curve = |name: &str| Operation::SetEffectKeyframes {
+            clip: MODEL,
+            effect: id,
+            name: name.into(),
+            curve: animated().keyframes.remove("x_basis_points").unwrap(),
+        };
+        apply_batch(
+            &mut doc,
+            &[
+                curve("rotation_z_tenths"),
+                Operation::SetEffectParam {
+                    clip: MODEL,
+                    effect: id,
+                    name: "lens_mm".into(),
+                    value: ParamValue::Integer(85),
+                },
+            ],
+        )
+        .unwrap();
+        for card in [None, Some(id)] {
+            let saved =
+                SavedMove::capture(doc.clip(MODEL).unwrap(), 60, card, Timing::default()).unwrap();
+            let mut target = model_project();
+            assert!(saved.plan(&target, ClipId(1), true).is_err());
+            curve("x_basis_points").apply(&mut target).unwrap();
+            if card.is_some() {
+                assert!(saved.plan(&target, MODEL, false).is_err());
+            }
+            let ops = saved.plan(&target, MODEL, card.is_some()).unwrap();
+            apply_batch(&mut target, &ops).unwrap();
+            let effect = model_effect(target.clip(MODEL).unwrap()).unwrap();
+            assert_eq!(effect.id, id);
+            assert_eq!(
+                effect.static_integer_parameter("lens_mm"),
+                Some(if card.is_some() { 85 } else { 50 })
+            );
+            assert_eq!(
+                effect.keyframes.contains_key("x_basis_points"),
+                card.is_none()
+            );
+            assert_eq!(
+                effect.integer_parameter_at("rotation_z_tenths", TimeCode(30)),
+                Some(500)
+            );
+            assert!(saved.plan(&target, MODEL, false).is_err());
+            assert!(saved.plan(&target, MODEL, true).is_ok());
+        }
     }
 
     #[test]
