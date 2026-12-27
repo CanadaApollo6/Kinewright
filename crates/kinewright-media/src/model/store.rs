@@ -98,6 +98,7 @@ impl ModelStore {
             title: title.to_owned(),
             byte_len: bytes.len() as u64,
             source_path: source_path.to_owned(),
+            parts: None,
             triangles: scene.triangles,
             animation: scene.animation,
             ignored_extensions: scene.ignored_extensions,

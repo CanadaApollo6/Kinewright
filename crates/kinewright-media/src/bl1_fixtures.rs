@@ -96,6 +96,7 @@ fn model_pose_and_keys_keep_the_original_clock_in_a_split_shot() {
         byte_len: 256,
         title: "Test".into(),
         source_path: "/example.glb".into(),
+        parts: None,
         triangles: 1,
         animation: Some("Roll".into()),
         ignored_extensions: vec![],
@@ -366,4 +367,39 @@ fn a_cold_model_receives_export_cancellation_after_context_binding() {
         ),
         Err(kinewright_core::MediaError::Cancelled)
     ));
+}
+
+#[test]
+fn legacy_model_parts_come_from_the_saved_copy_under_the_live_grant() {
+    use kinewright_core::{Analysis, MediaSourceOrigin};
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let temp = TempDirectory::new("bl1-legacy-parts");
+    let engine = Arc::new(
+        crate::FfmpegMediaEngine::new_with_paced_test_audio(gpu, temp.path("analysis")).unwrap(),
+    );
+    let origin = MediaSourceOrigin::new_project();
+    let session = engine.legacy_media(
+        origin.legacy_media().unwrap(),
+        Arc::new(Document::default()),
+    );
+    let path = temp.path("saved.kinewright");
+    let source = temp.path("display.glb");
+    fs::write(&source, crate::model_screen_fixture()).unwrap();
+    let mut asset = session
+        .import_model(&path, &source, ModelAssetId(1))
+        .unwrap();
+    asset.parts = None;
+    fs::write(&source, crate::model_fixture()).unwrap();
+    let parts = session.model_parts(&path, &asset).unwrap();
+    assert_eq!(parts.len(), 1);
+    assert!(parts[0].starts_with("Display#"));
+    assert!(
+        session
+            .model_parts(&temp.path("other.kinewright"), &asset)
+            .is_err()
+    );
+    origin.revoke_legacy_media();
+    assert!(session.model_parts(&path, &asset).is_err());
 }

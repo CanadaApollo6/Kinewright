@@ -34,6 +34,31 @@ fn triangle(moving: bool) -> Vec<u8> {
             "channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}]
         }]);
     }
+    glb(json, points)
+}
+
+/// A front-facing white display with UV0 running from top left to bottom right.
+#[must_use]
+pub fn model_screen_fixture() -> Vec<u8> {
+    let mut points = vec![
+        -1., -1., 0., 1., -1., 0., 1., 1., 0., -1., -1., 0., 1., 1., 0., -1., 1., 0.,
+    ];
+    points.extend_from_slice(&[0., 1., 1., 1., 1., 0., 0., 1., 1., 0., 0., 0.]);
+    let json = serde_json::json!({
+        "asset":{"version":"2.0"}, "scene":0, "scenes":[{"nodes":[0]}],
+        "nodes":[{"name":"Display","mesh":0}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1}}]}],
+        "buffers":[{"byteLength":120}],
+        "bufferViews":[{"buffer":0,"byteLength":72},{"buffer":0,"byteOffset":72,"byteLength":48}],
+        "accessors":[
+            {"bufferView":0,"componentType":5126,"count":6,"type":"VEC3","min":[-1,-1,0],"max":[1,1,0]},
+            {"bufferView":1,"componentType":5126,"count":6,"type":"VEC2"}
+        ]
+    });
+    glb(json, points)
+}
+
+fn glb(mut json: serde_json::Value, points: Vec<f32>) -> Vec<u8> {
     let size = u32::try_from(points.len() * 4).unwrap();
     json["buffers"][0]["byteLength"] = size.into();
     let mut json = json.to_string().into_bytes();

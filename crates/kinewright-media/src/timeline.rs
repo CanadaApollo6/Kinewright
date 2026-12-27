@@ -440,7 +440,7 @@ fn clip_layer(
             TimelineVisualLayer::Model(TimelineModelLayer {
                 track,
                 clip: clip.id,
-                model_asset: *model_asset,
+                model_asset: model_asset.asset(),
                 at,
                 fps: timeline.fps,
                 effects,
