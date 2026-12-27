@@ -326,3 +326,167 @@ fn save_as_keeps_a_cancelling_ui_job_visible_until_the_worker_exits() {
     assert!(!bench.app.focused().blender_busy());
     assert!(bench.document().blender_scenes.is_empty());
 }
+
+fn move_plate(to: i64) -> Operation {
+    Operation::MoveClip {
+        clip: crate::shapes_ui::tests::PLATE,
+        to_track: kinewright_core::TrackId(1),
+        to: TimeCode(to),
+    }
+}
+
+#[test]
+fn queued_edits_preserve_a_finished_import_and_render_as_one_undo_step_each() {
+    let dir = TempDirectory::new("blender-revision");
+    let mut bench = saved(&dir);
+    let take = dir.path("take.mov");
+    let path = take.clone();
+    let jobs = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&jobs);
+    bench.app.focused_mut().blender.responder =
+        Some(Arc::new(move |request, _, _| match request.action {
+            Action::Import(..) => {
+                seen.lock().unwrap().push("import");
+                Ok(Output::Scene(scene(), info(), None))
+            }
+            Action::Render(..) => {
+                seen.lock().unwrap().push("render");
+                Ok(Output::Asset(asset(&path), false, false))
+            }
+            _ => panic!("unexpected job"),
+        }));
+    bench.app.import_media_path(scene().source_path.into());
+    for to in [5, 10] {
+        if to == 10 {
+            bench.press("Render", dialog);
+        }
+        drop(std::mem::take(&mut bench.app.media_workers));
+        bench.app.send_operation(move_plate(to));
+        bench.app.poll_blender(&egui::Context::default());
+        bench.settle();
+        bench.settle();
+        assert_eq!(bench.app.focused().blender.error, None);
+        assert_eq!(
+            bench.document().tracks[0].clips[0].timeline_start,
+            TimeCode(to)
+        );
+        assert_eq!(bench.document().blender_scenes, [scene()]);
+    }
+    assert_eq!(bench.document().media_pool.len(), 1);
+    assert_eq!(bench.document().media_pool[0].path, take);
+    assert_eq!(*jobs.lock().unwrap(), ["import", "render"]);
+    bench.app.undo();
+    bench.settle();
+    assert!(bench.document().media_pool.is_empty());
+    assert_eq!(
+        bench.document().tracks[0].clips[0].timeline_start,
+        TimeCode(10)
+    );
+    bench.app.undo();
+    bench.settle();
+    assert_eq!(bench.document().blender_scenes, [scene()]);
+    bench.app.undo();
+    bench.settle();
+    assert!(bench.document().blender_scenes.is_empty());
+    assert_eq!(
+        bench.document().tracks[0].clips[0].timeline_start,
+        TimeCode(5)
+    );
+}
+
+#[test]
+fn a_completed_import_waits_for_the_queued_undo() {
+    let dir = TempDirectory::new("blender-history");
+    let mut bench = saved(&dir);
+    let before = bench.document();
+    bench.app.send_operation(move_plate(5));
+    bench.settle();
+    bench.app.focused_mut().blender.responder =
+        Some(Arc::new(|_, _, _| Ok(Output::Scene(scene(), info(), None))));
+    bench.app.import_media_path(scene().source_path.into());
+    drop(std::mem::take(&mut bench.app.media_workers));
+    bench.app.undo();
+    bench.app.poll_blender(&egui::Context::default());
+    assert!(!bench.app.focused().media_placement_pending());
+    bench.settle();
+    bench.settle();
+    assert_eq!(bench.document().blender_scenes, [scene()]);
+    bench.app.undo();
+    bench.settle();
+    assert_eq!(bench.document(), before);
+}
+
+#[test]
+fn a_conflicting_scene_edit_invalidates_the_finished_render_even_with_the_same_digest() {
+    let dir = TempDirectory::new("blender-conflict-scene");
+    let mut bench = saved(&dir);
+    let take = dir.path("take.mov");
+    import(
+        &mut bench,
+        Arc::new(move |request, _, _| match request.action {
+            Action::Import(..) => Ok(Output::Scene(scene(), info(), None)),
+            Action::Render(..) => Ok(Output::Asset(asset(&take), false, false)),
+            _ => panic!("unexpected job"),
+        }),
+    );
+    bench.press("Render", dialog);
+    drop(std::mem::take(&mut bench.app.media_workers));
+    let mut changed = scene();
+    changed.source_path = "/synthetic/Elsewhere.blend".into();
+    bench.app.send_operation(Operation::SetBlenderScene {
+        previous_sha256: Some(changed.sha256.clone()),
+        scene: changed.clone(),
+    });
+    bench.app.poll_blender(&egui::Context::default());
+    assert!(bench.app.focused().media_placement_pending());
+    bench.settle();
+    bench.settle();
+    assert_eq!(bench.document().blender_scenes, [changed]);
+    assert!(bench.document().media_pool.is_empty());
+    assert_eq!(bench.app.focused().blender.error.as_deref(), Some(STALE));
+}
+
+#[test]
+fn repeated_conflicts_stop_publishing_without_changing_the_timeline() {
+    let dir = TempDirectory::new("blender-conflict-limit");
+    let mut bench = saved(&dir);
+    bench.app.new_project();
+    bench.app.focus_project(0);
+    bench.app.focused_mut().blender.responder =
+        Some(Arc::new(|_, _, _| Ok(Output::Scene(scene(), info(), None))));
+    bench.app.import_media_path(scene().source_path.into());
+    drop(std::mem::take(&mut bench.app.media_workers));
+    for to in [1, 2, 3, 4] {
+        bench.app.send_operation(move_plate(to));
+        bench.app.poll_blender(&egui::Context::default());
+        assert!(bench.app.focused().media_placement_pending());
+        // Drain the conflict in the background. The next move will be queued
+        // before this project is polled for publication again.
+        bench
+            .app
+            .focused()
+            .core
+            .request(kinewright_core::Command::Query(
+                kinewright_core::Query::Document,
+            ))
+            .unwrap();
+        bench.app.focus_project(1);
+        bench.settle();
+        bench.app.focus_project(0);
+        assert_eq!(
+            bench.document().tracks[0].clips[0].timeline_start,
+            TimeCode(to)
+        );
+    }
+    bench.settle();
+    bench.settle();
+    assert!(bench.app.focused().blender.pending.is_none());
+    assert_eq!(bench.app.focused().blender.error.as_deref(), Some(STALE));
+    assert!(bench.document().blender_scenes.is_empty());
+    bench.app.undo();
+    bench.settle();
+    assert_eq!(
+        bench.document().tracks[0].clips[0].timeline_start,
+        TimeCode(3)
+    );
+}

@@ -4065,6 +4065,9 @@ impl KinewrightApp {
                     continue;
                 }
             };
+            if self.projects[project_index].blender.retry_conflict(&event) {
+                continue;
+            }
             // Review-final B1: every router decision this event carries is
             // made in exactly one place, which both this drain and the test
             // mirror call. The arms below do the rest.

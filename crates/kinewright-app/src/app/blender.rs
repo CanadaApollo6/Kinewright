@@ -7,8 +7,8 @@ use std::{
 
 use eframe::egui;
 use kinewright_core::{
-    Analysis, AssetId, BlenderScene, BlenderSceneId, Command, LegacyMediaIdentity, MAIN_TIMELINE,
-    Operation,
+    Analysis, AssetId, BlenderScene, BlenderSceneId, Command, CommandToken, Event,
+    LegacyMediaIdentity, MAIN_TIMELINE, MediaAsset, Operation, TimelineRevision,
 };
 use kinewright_project::blender::{self, Installation, Progress, RenderSettings};
 
@@ -48,7 +48,11 @@ enum Stage {
     Working(Worker<Result<Output, String>>),
     Setup(Result<Installation, String>),
     Scripts(Scripts),
-    Publishing(Publication),
+    Publishing {
+        result: Publication,
+        state: Submission,
+        attempts: u8,
+    },
 }
 
 impl Stage {
@@ -57,9 +61,24 @@ impl Stage {
     }
 }
 
+enum Submission {
+    Ready(TimelineRevision),
+    Sent(CommandToken),
+}
+
 enum Publication {
     Scene(Box<Panel>),
-    Asset(AssetId, PathBuf),
+    Asset(Box<MediaAsset>, bool),
+}
+
+impl Publication {
+    fn ready(self, revision: TimelineRevision) -> Stage {
+        Stage::Publishing {
+            result: self,
+            state: Submission::Ready(revision),
+            attempts: 0,
+        }
+    }
 }
 
 type SourceResult = (blender::SourceChecks, Vec<BlenderScene>);
@@ -81,6 +100,24 @@ impl Sources {
 }
 
 impl Workflow {
+    // Events drain even for background tabs. Save the actor's revision until
+    // the owning tab can recheck the request and submit the finished result.
+    pub(super) fn retry_conflict(&mut self, event: &Event) -> bool {
+        if let Event::RevisionConflict {
+            token: Some(token),
+            actual,
+            ..
+        } = event
+            && let Some(Stage::Publishing { state, .. }) =
+                self.pending.as_mut().map(|p| &mut p.stage)
+            && matches!(state, Submission::Sent(sent) if sent == token)
+        {
+            *state = Submission::Ready(*actual);
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn leave_project(&mut self) {
         if self.pending.take().is_some() {
             self.error = Some(STALE.into());
@@ -178,17 +215,52 @@ impl ProjectSession {
 
     fn publish_blender(
         &mut self,
-        operation: Operation,
-        publication: Publication,
-    ) -> Result<Stage, String> {
+        request: &Request,
+        result: &mut Publication,
+        token: CommandToken,
+    ) -> Result<bool, String> {
+        let operation = match result {
+            Publication::Scene(panel) => Operation::SetBlenderScene {
+                scene: panel.scene.clone(),
+                previous_sha256: request.action.scene().map(|old| old.sha256.clone()),
+            },
+            Publication::Asset(asset, cached) => {
+                if *cached
+                    && self
+                        .document
+                        .media_pool
+                        .iter()
+                        .any(|a| a.path == asset.path)
+                {
+                    return Ok(false);
+                }
+                if asset.id.0 == 0
+                    || self.document.asset(asset.id).is_some()
+                    || self.pending_timeline_adds.contains(&asset.id)
+                {
+                    let last = self
+                        .document
+                        .media_pool
+                        .iter()
+                        .map(|a| a.id.0)
+                        .chain(self.pending_timeline_adds.iter().map(|id| id.0))
+                        .max()
+                        .unwrap_or(0);
+                    asset.id = AssetId(last.checked_add(1).ok_or("No more media IDs available.")?);
+                }
+                Operation::AddAsset {
+                    asset: (**asset).clone(),
+                }
+            }
+        };
         let command = Command::DoIfRevision {
             expected: self.revision,
             operation,
-            token: None,
+            token: Some(token),
         };
         self.send_manual_to(MAIN_TIMELINE, command, None)
             .map_err(|e| e.to_string())?;
-        Ok(Stage::Publishing(publication))
+        Ok(true)
     }
 
     fn accept_blender(
@@ -217,17 +289,13 @@ impl ProjectSession {
                     None if info.scripts || info.blocked => Scripts::Ask,
                     _ => Scripts::Off,
                 };
-                let panel = Panel::new(scene.clone(), info, choice, scripts)?;
+                let panel = Panel::new(scene, info, choice, scripts)?;
                 if matches!(request.action, Action::Inspect(_)) {
                     self.blender.panel = Some(panel);
                 } else {
-                    let operation = Operation::SetBlenderScene {
-                        scene,
-                        previous_sha256: previous.map(|old| old.sha256.clone()),
-                    };
-                    return self
-                        .publish_blender(operation, Publication::Scene(Box::new(panel)))
-                        .map(Some);
+                    return Ok(Some(
+                        Publication::Scene(Box::new(panel)).ready(self.revision),
+                    ));
                 }
             }
             Output::Scripts(allow) => {
@@ -253,73 +321,55 @@ impl ProjectSession {
                     panel.blocked = blocked;
                 }
             }
-            Output::Asset(mut asset, cached, blocked) => {
+            Output::Asset(asset, cached, blocked) => {
                 if let Some(panel) = &mut self.blender.panel {
                     panel.blocked = blocked;
                     panel.cached = cached;
                 }
-                if cached
-                    && self
-                        .document
-                        .media_pool
-                        .iter()
-                        .any(|a| a.path == asset.path)
-                {
-                    return Ok(None);
-                }
-                if asset.id.0 == 0
-                    || self.document.asset(asset.id).is_some()
-                    || self.pending_timeline_adds.contains(&asset.id)
-                {
-                    let last = self
-                        .document
-                        .media_pool
-                        .iter()
-                        .map(|a| a.id.0)
-                        .chain(self.pending_timeline_adds.iter().map(|id| id.0))
-                        .max()
-                        .unwrap_or(0);
-                    asset.id = AssetId(last.checked_add(1).ok_or("No more media IDs available.")?);
-                }
-                let publication = Publication::Asset(asset.id, asset.path.clone());
-                return self
-                    .publish_blender(Operation::AddAsset { asset: *asset }, publication)
-                    .map(Some);
+                return Ok(Some(Publication::Asset(asset, cached).ready(self.revision)));
             }
         }
         Ok(None)
     }
+}
 
+impl KinewrightApp {
     fn poll_blender_work(&mut self, ctx: &egui::Context) -> Result<(), String> {
-        let Some(mut pending) = self.blender.pending.take() else {
-            return Ok(());
-        };
-        // A dropped video advances the revision twice, for the asset and its placement.
-        if self.media_placement_pending() {
-            self.blender.pending = Some(pending);
+        const MAX_ATTEMPTS: u8 = 4;
+        let session = self.focused_mut();
+        // Placement and history can each change the document before the next frame.
+        if session.media_placement_pending() || session.history_pending() {
             return Ok(());
         }
-        if let Stage::Publishing(publication) = pending.stage {
-            if !pending.request.access.current(self) {
+        let Some(mut pending) = session.blender.pending.take() else {
+            return Ok(());
+        };
+        if let Stage::Publishing {
+            result,
+            state: Submission::Sent(_),
+            ..
+        } = pending.stage
+        {
+            if !pending.request.access.current(session) {
                 return Err(STALE.into());
             }
-            match publication {
+            match result {
                 Publication::Scene(panel)
-                    if self.document.blender_scenes.contains(&panel.scene) =>
+                    if session.document.blender_scenes.contains(&panel.scene) =>
                 {
-                    self.blender.panel = Some(*panel);
-                    self.blender.sources = Sources::default();
+                    session.blender.panel = Some(*panel);
+                    session.blender.sources = Sources::default();
                 }
-                Publication::Asset(id, ref path)
-                    if self
+                Publication::Asset(asset, _)
+                    if session
                         .document
-                        .asset(id)
-                        .is_some_and(|asset| asset.path == *path) => {}
+                        .asset(asset.id)
+                        .is_some_and(|a| a.path == asset.path) => {}
                 _ => return Err(STALE.into()),
             }
             return Ok(());
         }
-        if !pending.request.current(self) {
+        if !pending.request.current(session) {
             return Err(STALE.into());
         }
         if let Stage::Working(worker) = &pending.stage {
@@ -329,19 +379,38 @@ impl ProjectSession {
                 _ if worker.cancelled() => return Err("Blender cancelled.".into()),
                 Err(TryRecvError::Disconnected) => return Err("Blender stopped.".into()),
                 Ok(result) => {
-                    let Some(next) = self.accept_blender(ctx, &pending.request, result?)? else {
+                    let Some(next) = session.accept_blender(ctx, &pending.request, result?)? else {
                         return Ok(());
                     };
                     pending.stage = next;
                 }
             }
         }
-        self.blender.pending = Some(pending);
+        if let Stage::Publishing {
+            result,
+            state,
+            attempts,
+        } = &mut pending.stage
+            && let Submission::Ready(revision) = state
+            && session.revision >= *revision
+        {
+            if *attempts >= MAX_ATTEMPTS {
+                return Err(STALE.into());
+            }
+            let token = self.next_command_token();
+            if !self
+                .focused_mut()
+                .publish_blender(&pending.request, result, token)?
+            {
+                return Ok(());
+            }
+            *attempts += 1;
+            *state = Submission::Sent(token);
+        }
+        self.focused_mut().blender.pending = Some(pending);
         Ok(())
     }
-}
 
-impl KinewrightApp {
     pub(crate) fn import_blender(&mut self, path: PathBuf) {
         let scenes = &self.focused().document.blender_scenes;
         let Some(id) = (1..=BlenderScene::ID_MAX)
@@ -410,9 +479,10 @@ impl KinewrightApp {
             session.blender.panel = None;
         }
         if session.blender.pending.is_some() {
-            if let Err(error) = session.poll_blender_work(ctx) {
-                session.blender.error = Some(error);
+            if let Err(error) = self.poll_blender_work(ctx) {
+                self.focused_mut().blender.error = Some(error);
             }
+            let session = self.focused();
             if !session
                 .blender
                 .pending
