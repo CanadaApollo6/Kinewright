@@ -4,12 +4,13 @@ use super::{
     cc7_approve_confirmations, invoke_capability, json, mo2_solo_png, mo3_commit, mo3_open_shot,
     prepare_plan, query_document,
 };
-use kinewright_core::{MODEL_EFFECT, ModelLook};
+use kinewright_core::{MODEL_EFFECT, MediaSourceOrigin, ModelLook};
 use rmcp::ServiceExt as _;
 use serde_json::Value;
 
 struct Project {
     root: PathBuf,
+    origin: MediaSourceOrigin,
     core: Core,
     server: McpServer,
     client: RunningService<RoleClient, ()>,
@@ -28,10 +29,15 @@ impl Project {
             ..Document::default()
         };
         let core = Core::for_test(document.clone()).unwrap();
-        let media = if restricted {
-            Arc::new(FfmpegMediaEngine::new().unwrap()).unadmitted_media(Arc::new(document))
+        let engine = Arc::new(FfmpegMediaEngine::new().unwrap());
+        let origin = if restricted {
+            MediaSourceOrigin::inspect(&json!({"studio":{}}))
         } else {
-            Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap())
+            MediaSourceOrigin::new_project()
+        };
+        let media = match origin.legacy_media() {
+            Some(grant) => engine.legacy_media(grant, Arc::new(document)),
+            None => engine.unadmitted_media(Arc::new(document)),
         };
         let server = McpServer::start(core.clone(), media.clone(), media).unwrap();
         let client =
@@ -40,6 +46,7 @@ impl Project {
                 .unwrap();
         Self {
             root,
+            origin,
             core,
             server,
             client,
@@ -246,6 +253,54 @@ async fn model_import_checks_revision_authority_and_approval_before_io() {
     project.finish().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn approval_cannot_follow_a_revision_change_or_revocation() {
+    let project = Project::start(false).await;
+    project.save();
+    std::fs::write(
+        project.root.join("Triangle.glb"),
+        kinewright_media::model_fixture(),
+    )
+    .unwrap();
+    let broker = project.server.confirmations();
+    for (revision, code) in [(0, "revision_conflict"), (1, "model_store_unavailable")] {
+        let approve = async {
+            loop {
+                if let Some(request) = broker.pending_requests().first() {
+                    if revision == 0 {
+                        project
+                            .core
+                            .request(Command::Do(kinewright_core::Operation::AddTrack {
+                                track: kinewright_core::Track {
+                                    id: kinewright_core::TrackId(1),
+                                    kind: kinewright_core::TrackKind::Video,
+                                    name: None,
+                                    sync_lock: true,
+                                    clips: vec![],
+                                },
+                            }))
+                            .unwrap();
+                    } else {
+                        project.origin.revoke_legacy_media();
+                    }
+                    assert!(broker.approve(request.id));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        };
+        let (reply, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(project.import(revision), approve)
+        })
+        .await
+        .unwrap();
+        assert_eq!(reply["code"], code, "{reply}");
+        assert!(!project.root.join("edit.kinewright-assets").exists());
+        assert!(query_document(&project.core).model_assets.is_empty());
+    }
+    project.finish().await;
+}
+
 async fn import_triangle(project: &Project) {
     project.save();
     let source = project.root.join("Triangle.glb");
@@ -257,11 +312,16 @@ async fn import_triangle(project: &Project) {
     assert_eq!(imported["timeline_revision"], 1);
     assert_eq!(imported["model_asset"]["id"], 1);
     assert_eq!(imported["model_asset"]["triangles"], 1);
+    assert!(imported["model_asset"].get("source_path").is_none());
     let repeated = project.import(1).await;
     assert_eq!(repeated["reused_existing_asset"], true);
     assert_eq!(repeated["applied"], false);
     assert_eq!(repeated["timeline_revision"], 1);
     assert_eq!(repeated["model_asset"], imported["model_asset"]);
+    assert_eq!(
+        approvals.approved.load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
     approvals.assert_approved_and_stop("import_model");
     std::fs::remove_file(source).unwrap();
     let assets = query_document(&project.core).model_assets;
@@ -342,6 +402,16 @@ async fn model_import_keys_saved_moves_and_undo_use_the_stored_triangle() {
     let image = mo2_solo_png(&preview);
     assert!(image.get_pixel(80, 45)[0] > 80);
     assert_eq!(image.get_pixel(0, 0)[0], 0);
+    let review = invoke_capability(
+        client,
+        "get_review_range",
+        json!({"expected_revision":3,"range":{"start":0,"end":3},"format":"frames_and_audio"}),
+    )
+    .await;
+    assert_eq!(review.is_error, Some(false), "{review:?}");
+    let layer = &review.structured_content.unwrap()["landmarks"][0]["layers"][0];
+    assert_eq!(layer["model_asset_id"], 1);
+    assert_eq!(layer["model_frame"], 0);
     for expected in [keyed, imported, original] {
         project.core.request(Command::Undo).unwrap();
         assert_eq!(query_document(&project.core), expected);

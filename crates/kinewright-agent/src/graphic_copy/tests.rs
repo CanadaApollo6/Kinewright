@@ -702,6 +702,48 @@ fn particles_keep_their_age_keys_and_blend_in_a_graphic_copy() {
 }
 
 #[test]
+fn a_trimmed_model_keeps_its_asset_animation_clock_and_lens_keys_in_a_copy() {
+    let mut document = project();
+    let clip = document.next_clip_id().unwrap();
+    let model_asset = kinewright_core::ModelAssetId(7);
+    document.model_assets.push(kinewright_core::ModelAsset {
+        id: model_asset,
+        title: "Triangle".into(),
+        sha256: "a".repeat(64),
+        byte_len: 24,
+        source_path: "Triangle.glb".into(),
+        triangles: 1,
+        animation: Some("Turn".into()),
+        ignored_extensions: vec![],
+    });
+    let inside = [
+        lane(6, TrackKind::Video, "Triangle"),
+        Operation::AddModelClip {
+            model_asset,
+            track: TrackId(6),
+            timeline_start: TimeCode::ZERO,
+            duration: TimeCode(70),
+            effects: vec![effect(7, "model", "lens_mm", &[(0, 50), (40, 80)])],
+        },
+        Operation::TrimClip {
+            clip,
+            new_source: TimeCode(10)..TimeCode(70),
+        },
+        Operation::MoveClip {
+            clip,
+            to_track: TrackId(6),
+            to: TimeCode::ZERO,
+        },
+    ];
+    apply_batch(&mut document, &inside.map(|op| op.inside(CARD))).unwrap();
+    assert!(hold(document.composite(CARD).unwrap()).is_err());
+    let plan = copy(&document, "Copy", &[]).unwrap();
+    let after = applied(&document, &plan);
+    assert_eq!(after.model_assets, document.model_assets);
+    assert_eq!(look(&after, plan.composite), look(&document, CARD));
+}
+
+#[test]
 fn silent_tracks_and_their_mix_do_not_stop_a_copy() {
     let mut document = project();
     document.composites[0].audio_mix = AudioMix {
