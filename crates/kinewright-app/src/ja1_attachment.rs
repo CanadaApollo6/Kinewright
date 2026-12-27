@@ -1956,7 +1956,8 @@ impl Ja1Attachment {
             }
             Action::Retry => {
                 let destination = self.owner.association().map(|a| a.path().to_path_buf());
-                let pending = self.owner.pending_agent_command();
+                let local_media = self.owner.pending_local_media_edit();
+                let pending_agent = !local_media && self.owner.pending_agent_command();
                 let reconciliation = if self.owner.has_prepared_selection() {
                     self.apply_inner(Action::OpenRecovery)?;
                     Ok(())
@@ -1967,7 +1968,18 @@ impl Ja1Attachment {
                 };
                 // A failed ordinary/first-save Retry must still reach the phase-aware probe.
                 self.offer = self.owner.probe_active()?;
-                if pending && !self.owner.has_unresolved_publication() {
+                if local_media
+                    && self.offer.is_none()
+                    && !self.owner.has_unresolved_publication()
+                    && self.owner.active_publication_state()? == PublicationState::Committed
+                    && !self.owner.dirty()?
+                    && let Some(path) = destination
+                {
+                    self.view = Some(PreparedView::prepare(self.owner.core())?);
+                    self.message = format!("Saved {}.", path.display());
+                    return Ok(());
+                }
+                if pending_agent && !self.owner.has_unresolved_publication() {
                     if self.owner.active_publication_state()? == PublicationState::Committed {
                         self.message.push_str(" A contains the agent command's effect as of its proven save; your current edits are unchanged. A later Save is a separate successor and will disclose that omission.");
                         if let Some(path) = destination {

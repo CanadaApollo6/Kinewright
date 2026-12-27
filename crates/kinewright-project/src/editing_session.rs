@@ -1368,6 +1368,10 @@ impl Ja1EditingSession {
             .collect()
     }
     #[must_use]
+    pub const fn pending_local_media_edit(&self) -> bool {
+        self.pending_media.is_some()
+    }
+    #[must_use]
     pub fn pending_agent_command(&self) -> bool {
         self.active_bundle()
             .is_ok_and(|bundle| bundle.pending_command.is_some())
