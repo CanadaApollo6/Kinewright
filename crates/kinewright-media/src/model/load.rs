@@ -195,9 +195,11 @@ impl Rig {
                         });
                         // Test transformed edges before a large world translation can
                         // perturb a collinear face. Allow for the two matrix products.
-                        let u = transform.transform_vector3(b - a);
-                        let v = transform.transform_vector3(c - a);
-                        if u.cross(v).length() <= 16. * f64::EPSILON * u.length() * v.length() {
+                        let edge_ab = transform.transform_vector3(b - a);
+                        let edge_ac = transform.transform_vector3(c - a);
+                        if edge_ab.cross(edge_ac).length()
+                            <= 16. * f64::EPSILON * edge_ab.length() * edge_ac.length()
+                        {
                             continue;
                         }
                         for vertex in [a, b, c] {
