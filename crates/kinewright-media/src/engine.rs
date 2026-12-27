@@ -344,7 +344,11 @@ struct Issued {
 }
 
 enum ThumbnailScene {
-    Legacy(Arc<Document>, kinewright_core::LegacyMediaGrant),
+    Legacy(
+        Arc<Document>,
+        kinewright_core::LegacyMediaGrant,
+        Option<crate::model::ModelBindings>,
+    ),
     Certified(Arc<crate::owned_io::PlaybackInputs>),
 }
 
@@ -352,12 +356,12 @@ impl ThumbnailScene {
     fn bind(
         document: Arc<Document>,
         inputs: Option<Arc<crate::owned_io::PlaybackInputs>>,
-        legacy: Option<kinewright_core::LegacyMediaGrant>,
+        session: &SessionMedia,
     ) -> Result<Self, MediaError> {
         let Some(inputs) = inputs else {
-            let grant = legacy.ok_or(MediaError::MediaAdmissionRequired)?;
-            grant.check()?;
-            return Ok(Self::Legacy(document, grant));
+            let grant = session.legacy_grant()?;
+            let models = session.snapshot_models(&document, &grant)?;
+            return Ok(Self::Legacy(document, grant, models));
         };
         if inputs.document == document {
             return Ok(Self::Certified(inputs));
@@ -806,6 +810,32 @@ impl SessionMedia {
         Ok((proof, rows))
     }
 
+    fn snapshot_models(
+        &self,
+        document: &Document,
+        grant: &kinewright_core::LegacyMediaGrant,
+    ) -> Result<Option<crate::model::ModelBindings>, MediaError> {
+        let Some(project) = self
+            .model_project
+            .as_ref()
+            .filter(|_| !document.model_assets.is_empty())
+        else {
+            return Ok(None);
+        };
+        let path = project
+            .read()
+            .map_err(|_| MediaError::MediaAdmissionRequired)?
+            .clone()
+            .ok_or(MediaError::MediaAdmissionRequired)?;
+        let _access = crate::locator::LocatorAccess::enter(grant)?;
+        let store = crate::ModelStore::for_project(&path)?;
+        Ok(Some(crate::model::ModelBindings::for_snapshot(
+            grant,
+            &document.model_assets,
+            store,
+        )))
+    }
+
     /// Bind one document's LUT assets to the published table, for a
     /// caller-thread renderer.
     ///
@@ -821,18 +851,15 @@ impl SessionMedia {
         let mut library = bind_document_luts(document, &published.by_sha256)?;
         if !document.model_assets.is_empty() {
             let grant = self.legacy_grant()?;
-            Arc::make_mut(&mut library).models = if let Some(project) = &self.model_project {
+            if self.model_project.is_some() {
                 drop(published);
-                let path = project
-                    .read()
-                    .map_err(|_| MediaError::MediaAdmissionRequired)?
-                    .clone()
-                    .ok_or(MediaError::MediaAdmissionRequired)?;
-                let store = crate::ModelStore::for_project(&path)?;
-                crate::model::ModelBindings::for_snapshot(&grant, &document.model_assets, store)
+                if let Some(models) = self.snapshot_models(document, &grant)? {
+                    Arc::make_mut(&mut library).models = models;
+                }
             } else {
-                published.models.bind(Some(&grant), &document.model_assets)
-            };
+                Arc::make_mut(&mut library).models =
+                    published.models.bind(Some(&grant), &document.model_assets);
+            }
         }
         Ok(library)
     }
@@ -2564,7 +2591,7 @@ impl Analysis for SessionMedia {
         } else {
             self.inputs_for(Arc::clone(&document))?
         };
-        let scene = ThumbnailScene::bind(document, inputs, self.legacy_grant().ok())?;
+        let scene = ThumbnailScene::bind(document, inputs, self)?;
         self.agent_request(|reply, cancel| Control::Thumbnail {
             scene: Some(scene),
             at,
@@ -3630,20 +3657,23 @@ impl Worker {
                 reply,
                 cancel,
             } => {
-                let (document, inputs, legacy_media) = match scene {
+                let (document, inputs, legacy_media, lut) = match scene {
                     Some(ThumbnailScene::Certified(inputs)) => {
-                        (Arc::clone(&inputs.document), Some(inputs), None)
+                        let lut = Arc::clone(&inputs.lut);
+                        (Arc::clone(&inputs.document), Some(inputs), None, lut)
                     }
-                    Some(ThumbnailScene::Legacy(document, grant)) => (document, None, Some(grant)),
+                    Some(ThumbnailScene::Legacy(document, grant, models)) => {
+                        let mut lut = self.bound_lut_library(&document, Some(&grant));
+                        if let Some(models) = models {
+                            Arc::make_mut(&mut lut).models = models;
+                        }
+                        (document, None, Some(grant), lut)
+                    }
                     None => {
                         let _ = reply.send(Err(MediaError::MediaAdmissionRequired));
                         return;
                     }
                 };
-                let lut = inputs.as_ref().map_or_else(
-                    || self.bound_lut_library(&document, legacy_media.as_ref()),
-                    |inputs| Arc::clone(&inputs.lut),
-                );
                 let work = AgentWork::Thumbnail {
                     inputs,
                     legacy_media,
