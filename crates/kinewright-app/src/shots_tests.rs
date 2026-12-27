@@ -875,3 +875,39 @@ fn another_timeline_is_never_taken_for_the_same_frame() {
     bench.open(shot);
     assert_ne!(bench.app.focused().screen_id(), main);
 }
+
+#[test]
+fn model_screen_counts_as_a_use_and_refreshes_the_containing_shot() {
+    use crate::inspector_ui::model_tests::{MODEL, model_project};
+    use kinewright_core::ModelScreen;
+    let mut doc = model_project();
+    let part = format!("Display#{}", "b".repeat(32));
+    doc.model_assets[0].parts = Some(vec![part.clone()]);
+    let display = CompositeId(1);
+    let phone = CompositeId(2);
+    for edit in [
+        Operation::AddComposite {
+            composite: display,
+            name: "Demo".into(),
+        },
+        Operation::SetModelScreen {
+            clip: MODEL,
+            screen: Some(ModelScreen {
+                part,
+                shot: display,
+            }),
+        },
+        Operation::MakeComposite {
+            composite: phone,
+            name: "Phone".into(),
+            clips: vec![MODEL],
+        },
+    ] {
+        edit.apply(&mut doc).unwrap();
+    }
+    assert_eq!(times_used(&doc, display), 1);
+    let mut drawn = BTreeMap::from([(phone, 1), (display, 1)]);
+    let initial = drawn_stamp(&doc, &drawn, phone);
+    drawn.insert(display, 2);
+    assert_ne!(drawn_stamp(&doc, &drawn, phone), initial);
+}

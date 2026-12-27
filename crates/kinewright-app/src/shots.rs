@@ -312,8 +312,9 @@ impl ProjectSession {
     /// Note which shots' pictures `next` may have changed.
     fn note_drawn_shots(&mut self, next: &Document) {
         let previous = Arc::clone(&self.document);
-        let media_changed =
-            previous.media_pool != next.media_pool || previous.lut_assets != next.lut_assets;
+        let media_changed = previous.media_pool != next.media_pool
+            || previous.lut_assets != next.lut_assets
+            || previous.model_assets != next.model_assets;
         for shot in &next.composites {
             if media_changed || previous.composite(shot.id) != Some(shot) {
                 *self.shots.drawn.entry(shot.id).or_default() += 1;
@@ -396,7 +397,7 @@ fn times_used(document: &Document, shot: CompositeId) -> usize {
                 .tracks
                 .iter()
                 .flat_map(|track| &track.clips)
-                .filter(|clip| clip.content.composite() == Some(shot))
+                .filter(|clip| clip.content.pictured_shot() == Some(shot))
                 .filter(|clip| {
                     clip.link
                         .is_none_or(|link| linked.insert((link, clip.timeline_start)))
@@ -1260,7 +1261,7 @@ fn drawn_stamp(document: &Document, drawn: &BTreeMap<CompositeId, u64>, shot: Co
                     .tracks
                     .iter()
                     .flat_map(|track| &track.clips)
-                    .filter_map(|clip| clip.content.composite()),
+                    .filter_map(|clip| clip.content.pictured_shot()),
             );
         }
     }
