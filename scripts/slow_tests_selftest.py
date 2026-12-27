@@ -137,6 +137,13 @@ def set_os(name_fragment: str, os_name: str):
 
 
 CC7_HARDWARE = "cc7_canonical_node_stack_matches_the_cpu_reference_on_hardware"
+MOV_WARNING = """[mov @ 0x7fcc04009400] WARNING codec timebase is very high. If duration is too long,
+file may not be playable by quicktime. Specify a shorter timebase
+or choose different container.
+"""
+MOV_DURATION = """FATAL error, file duration too long for timebase, this file will not be
+playable with QuickTime. Choose a different timebase with -video_track_timescale or a different container format
+"""
 R79_PROBE_LOG = """test decode::tests::still_probe_failure_rides_backend_unclassified ... [png @ 0x7f9d54000e80] Invalid PNG signature 0x6E6F742061207374.
 [image2 @ 0x7f9d5405ba80] Could not find codec parameters for stream 0 (Video: png, none): unspecified size
 Consider increasing the value for the 'analyzeduration' (0) and 'probesize' (5000000) options
@@ -301,6 +308,29 @@ class PartialParse(unittest.TestCase):
             lines[at: at + 1] = R79_PROBE_LOG.splitlines()
             code, out = check(st.verify_fast, "\n".join(lines) + "\n", "windows" if windows else "linux")
             self.assertEqual(code, 0, out)
+
+    def test_mov_timebase_warnings_keep_the_real_outcome(self):
+        rows = [("kinewright_media", "png_movie_tests::clock", "ok")]
+        for messages in (MOV_WARNING, MOV_WARNING * 3 + MOV_DURATION + "[source @ 0x1] filter context\n"):
+            with self.subTest(messages=messages):
+                log = build_log(rows).replace(" ... ok", " ... " + messages + "ok")
+                self.assertEqual(st.parse(log), rows)
+                for result in ("", "FAILED", "unrelated text\nok"):
+                    with self.assertRaises(st.UnparsableLog):
+                        st.parse(log.replace("\nok\n", f"\n{result}\n"))
+
+    def test_mov_advice_requires_the_exact_lines_in_order(self):
+        log = build_log([("kinewright_media", "png_movie_tests::clock", "ok")])
+        for messages in (
+            MOV_WARNING.replace("[mov @", "[png @"),
+            MOV_WARNING.replace("shorter", "longer"),
+            MOV_WARNING.replace("or choose", "unrelated text\nor choose"),
+            "[mov @ 0x1] other message\n" + MOV_DURATION,
+            MOV_WARNING + MOV_DURATION.replace("format", "format extra"),
+            MOV_WARNING + MOV_DURATION + MOV_DURATION,
+        ):
+            with self.subTest(messages=messages), self.assertRaises(st.UnparsableLog):
+                st.parse(log.replace(" ... ok", " ... " + messages + "ok"))
 
     def test_literal_hls_advice_keeps_the_real_outcome(self):
         advice = "Not detecting m3u8/hls with non standard extension and non standard mime type"
