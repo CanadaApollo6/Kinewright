@@ -240,3 +240,127 @@ fn showing_a_shot_checks_its_nested_models_even_when_the_clip_ids_match() {
     );
     assert_eq!(live_snapshot(&live), (revision, document));
 }
+
+fn solid(track: u64, at: i64) -> Operation {
+    Operation::AddSolidClip {
+        track: TrackId(track),
+        timeline_start: TimeCode(at),
+        duration: TimeCode(10),
+        color: kinewright_core::SolidColor {
+            r: 40,
+            g: 50,
+            b: 60,
+        },
+    }
+}
+
+#[test]
+fn a_paste_keeps_the_original_model_matte() {
+    let (live, _) = scene();
+    commit(
+        &live,
+        vec![
+            import("a"),
+            place(1),
+            Operation::AddTrack { track: track(3) },
+            solid(3, 10),
+            Operation::SetClipTrackMatte {
+                clip: ClipId(2),
+                matte: Some(kinewright_core::TrackMatte {
+                    track: TrackId(1),
+                    channel: kinewright_core::MatteChannel::Alpha,
+                    invert: false,
+                }),
+            },
+        ],
+    );
+    let branch = TimelineBranch::fork("Paste", &live, false).unwrap();
+    let mut clip = branch.base_document().clip(ClipId(2)).unwrap().clone();
+    clip.id = ClipId(3);
+    clip.timeline_start = TimeCode(0);
+    commit(
+        &branch.core(),
+        vec![Operation::PasteClips {
+            mode: ThreePointMode::Overwrite,
+            clips: vec![PastedClip {
+                track: TrackId(3),
+                clip,
+            }],
+            remove: vec![],
+        }],
+    );
+    assert!(
+        branch
+            .compare()
+            .unwrap()
+            .document
+            .clip(ClipId(3))
+            .unwrap()
+            .track_matte
+            .is_some()
+    );
+    refuse_after_change(&live, &branch);
+}
+
+fn refuse_after_change(live: &Core, branch: &TimelineBranch) {
+    let initial = live_snapshot(live);
+    branch
+        .compare()
+        .unwrap()
+        .check_model_replay(&initial.1, &[1])
+        .unwrap();
+    commit(
+        live,
+        vec![Operation::UpdateModelAsset { asset: asset("b") }],
+    );
+    let before = live_snapshot(live);
+    assert_eq!(
+        branch.cherry_pick_into(live, before.0, &[1]),
+        Err(BranchError::ModelDependencyChanged)
+    );
+    assert_eq!(live_snapshot(live), before);
+}
+
+#[test]
+fn a_slide_checks_the_model_it_resizes() {
+    let (live, _) = scene();
+    commit(
+        &live,
+        vec![import("a"), place(1), solid(1, 10), solid(1, 20)],
+    );
+    let branch = TimelineBranch::fork("Slide", &live, false).unwrap();
+    commit(
+        &branch.core(),
+        vec![Operation::SlideClip {
+            clip: ClipId(2),
+            to: TimeCode(11),
+        }],
+    );
+    refuse_after_change(&live, &branch);
+}
+
+#[test]
+fn a_stale_proposal_cannot_disable_a_solid_reusing_a_removed_model_clip_id() {
+    let (live, _) = scene();
+    commit(&live, vec![import("a"), place(1)]);
+    let clip = ClipId(1);
+    let operation = Operation::SetClipEnabled {
+        clip,
+        enabled: false,
+    };
+    commit(
+        &live,
+        vec![
+            Operation::DeleteClip { clip },
+            Operation::RemoveModelAsset { model_asset: MODEL },
+            solid(1, 0),
+        ],
+    );
+    let before = live_snapshot(&live);
+    assert!(matches!(
+        before.1.clip(clip).unwrap().content,
+        kinewright_core::ClipContent::Solid(_)
+    ));
+    assert!(apply_rebased_to_live(&live, before.0, vec![operation]).is_err());
+    assert_eq!(live_snapshot(&live), before);
+}
