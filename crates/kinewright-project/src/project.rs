@@ -983,8 +983,11 @@ mod tests {
                 "injected sharing violation",
             ))
         };
-        write_file_atomic_with_rename(&file, b"new", Some(&refused))
+        let alias = dir.path("alias.kinewright");
+        std::os::unix::fs::symlink(&file, &alias).unwrap();
+        write_file_atomic_with_rename(&alias, b"new", Some(&refused))
             .expect("the fallback lands the bytes");
+        assert!(alias.is_symlink());
         assert_eq!(
             fs::read(&file).expect("the file reads"),
             b"new",
