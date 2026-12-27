@@ -616,6 +616,31 @@ descriptions. `get_model_cameras` uses the same pages as `get_model_parts`. A mo
 most 64 cameras. `plan_camera_match` returns one PNG of at most 768 pixels on
 its longest side and holds no prepared plan.
 
+Blender adds `inspect_blender_scene`, `render_blender_still` and
+`render_blender_clip`. The 197 internal capabilities occupy 626,489 B, including
+433,508 B of input schemas and 160,516 B of descriptions. The seven served
+tools still occupy 5,660 B, including 3,510 B of input schemas and 998 B of
+descriptions.
+
+The three tools work in a saved local project, including on a chat branch.
+Studio, task and investigator sessions are refused before Blender starts. A
+person approves the installed Blender and allows scripts for a project. No
+argument names a program or changes either choice.
+
+- `inspect_blender_scene` reads a stored scene by ID, copies in a `.blend` after
+  confirmation, or builds a scene from a script where scripts are already
+  allowed. It registers a new scene in one edit at `expected_revision`.
+- `render_blender_still` returns one frame as a PNG of at most 512 pixels on its
+  longest side and changes nothing.
+- `render_blender_clip` adds the finished clip to the bin once and leaves the
+  timeline alone. Other edits can land during the render. The clip is not added
+  if the scene, saved project or media access changed. `fresh` renders a new
+  clip beside the first.
+
+Replies leave out the source and asset paths. A chat branch hands its scenes and
+clips to the project through Merge. An edit plan cannot contain
+`SetBlenderScene`.
+
 ## Token telemetry
 
 `AgentEvent::Cost`, the chat UI, JSONL eval records, suite totals, and the

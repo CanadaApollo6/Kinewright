@@ -1852,15 +1852,8 @@ pub(crate) mod tests {
     fn fixture() -> Document {
         Document {
             investigator: None,
-            imported_from: Vec::new(),
-            motion_tracks: std::collections::BTreeMap::new(),
-            composites: Vec::new(),
-            opened: None,
             catalog: kinewright_core::MediaCatalog::default(),
             audio_mix: kinewright_core::AudioMix::default(),
-            lut_assets: Vec::new(),
-            model_assets: Vec::new(),
-            blender_scenes: Vec::new(),
             tracks: vec![Track {
                 id: TrackId(7),
                 kind: TrackKind::Video,
@@ -1950,6 +1943,7 @@ pub(crate) mod tests {
             resolution: (1_920, 1_080),
             duration: TimeCode(180),
             color_context: kinewright_core::ColorContext::default(),
+            ..Document::default()
         }
     }
 

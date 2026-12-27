@@ -2262,6 +2262,30 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         )
         .with_annotations(read_only()),
         Tool::new(
+            super::blender::INSPECT,
+            "Read the cameras, frame range, size, frame rate and engine of a Blender scene. Send scene for one already in the project, path to copy a .blend file into a saved local project after confirmation, or script to build one in Blender's sandbox where a person has allowed scripts. A person has to approve Blender once in Kinewright. clip_defaults is what render_blender_clip uses when you send only scene, and problem says why the scene cannot render as it is. Files a scene needs must be packed inside it.",
+            schema_object::<super::blender::InspectArgs>(),
+        )
+        .with_annotations(
+            ToolAnnotations::new()
+                .read_only(false)
+                .destructive(true)
+                .idempotent(true)
+                .open_world(true),
+        ),
+        Tool::new(
+            super::blender::STILL,
+            "Render one frame of a Blender scene in the project and return it as an image. Use it to check the camera, light and engine before a clip. Nothing is added to the bin or the timeline.",
+            schema_object::<super::blender::StillArgs>(),
+        )
+        .with_annotations(rendering()),
+        Tool::new(
+            super::blender::CLIP,
+            "Render a frame range of a Blender scene in the project as one silent clip and add it to the bin. It is not placed: use the returned asset id in prepare_edit_plan. The same settings return the stored clip, unless fresh is true. A render can take many minutes. If it is stopped, the same call continues after the finished frames.",
+            schema_object::<super::blender::ClipArgs>(),
+        )
+        .with_annotations(rendering()),
+        Tool::new(
             "import_media",
             "Probe a media path, then add the resulting asset metadata through Operation::AddAsset when expected_revision still matches.",
             schema_object::<ImportMediaArgs>(),
@@ -2292,6 +2316,15 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
                 .open_world(true),
         ),
     ]
+}
+
+/// Blender runs and its frames are stored, but no earlier result is replaced.
+fn rendering() -> ToolAnnotations {
+    ToolAnnotations::new()
+        .read_only(false)
+        .destructive(false)
+        .idempotent(false)
+        .open_world(false)
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

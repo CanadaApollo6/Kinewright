@@ -1,5 +1,6 @@
 mod angle_cuts;
 mod audio_planning;
+mod blender;
 mod built_in_graphics;
 mod camera_match;
 mod color_looks;
@@ -303,6 +304,9 @@ const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// | --- | --- | :-: |
 /// | `clear_media_cache` | deletes the shared media cache | **yes** |
 /// | `import_model` | copies GLB bytes under the project directory | **yes** (also brokered) |
+/// | `inspect_blender_scene` | runs Blender and copies a scene under the project directory | **yes** (also brokered) |
+/// | `render_blender_still` | runs Blender and stores the frame under the project directory | **yes** |
+/// | `render_blender_clip` | runs Blender and stores a movie under the project directory | **yes** |
 /// | `import_lut_asset` | copies bytes under the project directory | **yes** (also brokered) |
 /// | `convert_legacy_look` | copies bytes under the project directory | **yes** (also brokered) |
 /// | `capture_room_tone` | writes 48 kHz samples under the project directory | **yes** (also brokered) |
@@ -316,7 +320,7 @@ const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// | `render_color_proof`, `get_frame_at`, `get_video_scopes*`, `track_*` and about a dozen `get_*` readers | decode work, shared-cache writes, CPU, and the same opportunistic analysis requests | **no** — deliberately allowed, bounded by the session's wall-time budget |
 /// | `apply_edit_plan` and the four generated destructive operation tools | — | **no entry needed**: `is_invocable_capability` already refuses all five |
 ///
-/// Three of the eleven, `cancel_export`, `cancel_analysis` and
+/// Three of the fourteen, `cancel_export`, `cancel_analysis` and
 /// `request_analysis`, are the ones a shorter list misses: they are
 /// registry capabilities, they pass `is_invocable_capability`, they are not
 /// `Operation`s so the proposal's destructive check never sees them, they are
@@ -346,9 +350,12 @@ const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// `in2_the_denylist_refuses_each_capability_through_invoke_capability`, so
 /// a capability added to the inventory and forgotten in the list below fails
 /// that test rather than passing silently.
-pub const INVESTIGATOR_CAPABILITY_DENYLIST: [&str; 11] = [
+pub const INVESTIGATOR_CAPABILITY_DENYLIST: [&str; 14] = [
     "clear_media_cache",        // destructiveHint, not a carrier
     "import_model",             // writes the local model store
+    "inspect_blender_scene",    // runs Blender, writes the local scene store
+    "render_blender_still",     // runs Blender
+    "render_blender_clip",      // runs Blender, writes the local render store
     "import_lut_asset",         // destructiveHint, not a carrier
     "convert_legacy_look",      // destructiveHint, not a carrier
     "capture_room_tone",        // destructiveHint, not a carrier
@@ -1581,6 +1588,8 @@ struct KinewrightMcp {
     task_control: Option<crate::writer_host::task_mcp::TaskMcp>,
     #[cfg(test)]
     task_admission_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// The installed Blender, which no test may start.
+    blender: Arc<dyn blender::Service>,
 }
 
 impl KinewrightMcp {
@@ -1649,6 +1658,7 @@ impl KinewrightMcp {
             task_control: None,
             #[cfg(test)]
             task_admission_hook: None,
+            blender: Arc::new(blender::Local),
         }
     }
 
@@ -2556,6 +2566,9 @@ impl KinewrightMcp {
                 models::Catalog::Cameras,
                 &decode_args("get_model_cameras", arguments)?,
             ),
+            blender::INSPECT => self.inspect_blender_scene(&decode_args(name, arguments)?),
+            blender::STILL => self.render_blender_still(decode_args(name, arguments)?),
+            blender::CLIP => self.render_blender_clip(decode_args(name, arguments)?),
             "import_media" => {
                 let args: ImportMediaArgs = decode_args("import_media", arguments)?;
                 Ok(self.import_media(args.expected_revision, &args.path))
@@ -6623,6 +6636,7 @@ mod tests {
     include!("server/paste_clips_tests.rs");
     include!("server/speed_ramps_tests.rs");
     include!("server/camera_match_tests.rs");
+    include!("server/blender_tests.rs");
     include!("server/tests/hdr_queue_tests.rs");
     include!("server/tests/hdr_lut_tests.rs");
     use super::*;
@@ -13116,7 +13130,7 @@ mod tests {
         }
         // IN1 §6.6: get_incidents and resolve_incident join the registry;
         // IN2 §4.1 rule 2 adds propose_fix beside them.
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 107);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 110);
 
         for name in [
             "plan_primary_correction",
@@ -17319,7 +17333,7 @@ mod tests {
             }
         }
 
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 107);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 110);
         // IN1 §6.1 rule 3: nothing the dispatcher accepted before is now
         // refused, and no generated operation tool became invocable.
         let stranded = crate::schema::INSPECTOR_TOOL_NAMES
@@ -18521,6 +18535,9 @@ mod tests {
     ///   (+1,783 schema, +741 descriptions). The served tools stay unchanged.
     /// - Core's note that a shot cannot hold `SetBlenderScene` adds 2 schema
     ///   bytes to `in_composite`.
+    /// - `inspect_blender_scene`, `render_blender_still` and
+    ///   `render_blender_clip` move the registry from 621,356 to 626,489 bytes
+    ///   (+3,619 schema, +1,010 descriptions). The served tools stay unchanged.
     #[test]
     fn served_surface_is_small_and_keeps_the_internal_registry_discoverable() {
         let registry = KinewrightMcp::capability_tools().unwrap();
@@ -18548,15 +18565,15 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (621_356, 5_660),
+            (626_489, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.input_schema_bytes, 429_889,
+            registry_metrics.input_schema_bytes, 433_508,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 159_506,
+            registry_metrics.description_bytes, 160_516,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
@@ -24161,7 +24178,7 @@ mod tests {
     }
 
     /// IN2 §9.1 item 27, §6 rule 2 and §9 clause 10: the denylist refuses
-    /// **eleven** capabilities through `invoke_capability`, and the same eleven
+    /// **fourteen** capabilities through `invoke_capability`, and the same fourteen
     /// succeed on a server with an empty denylist.
     ///
     /// The test runs in both directions: every denied name exists in
@@ -24169,8 +24186,8 @@ mod tests {
     /// every capability the §6 rule 2 inventory marks **yes** is on the list,
     /// so a capability added to the inventory cannot be forgotten.
     #[test]
-    // Eleven capabilities x two servers x two directions, plus the
-    // source read of the inventory: splitting it would put the eleven
+    // Fourteen capabilities x two servers x two directions, plus the
+    // source read of the inventory: splitting it would put the fourteen
     // refusals and the list they are taken from in different functions,
     // which is the drift this test exists to catch.
     #[allow(clippy::too_many_lines)]
@@ -24186,6 +24203,9 @@ mod tests {
         let arguments = |name: &str| match name {
             "clear_media_cache" => json!({"family": "preview_memory"}),
             "import_model" => json!({"expected_revision": 0, "path": "/nonexistent/triangle.glb"}),
+            "inspect_blender_scene" | "render_blender_still" | "render_blender_clip" => {
+                json!({"scene": 1})
+            }
             "import_lut_asset" => {
                 json!({"expected_revision": 0, "path": "/nonexistent/look.cube"})
             }
@@ -24262,8 +24282,8 @@ mod tests {
             );
         }
         assert_eq!(
-            refused, 11,
-            "IN2 §6 rule 2 plus transparent export and model import"
+            refused, 14,
+            "IN2 §6 rule 2 plus transparent export, model import and Blender"
         );
 
         // **Erratum D-R65**: the denylist is checked at the chokepoint, before
@@ -24344,7 +24364,7 @@ mod tests {
         inventory.sort();
         assert_eq!(
             inventory.len(),
-            11,
+            14,
             "the inventory's **yes** rows, parsed from the doc comment: {inventory:?}"
         );
         let mut declared = INVESTIGATOR_CAPABILITY_DENYLIST
@@ -24798,9 +24818,9 @@ mod tests {
                     .as_ref()
                     .is_some_and(|annotations| annotations.destructive_hint == Some(true)))
                 .count(),
-            20,
+            21,
             "M5 cut_dialogue added one destructiveHint to the 15 before it, MO3 two, and \
-             the project format and model import one each"
+             the project format, model import and Blender scene one each"
         );
     }
 
@@ -24876,12 +24896,13 @@ mod tests {
     /// `queue_transparent_export` adds one more.
     /// BL1 generates `add_model_clip`, `set_model_screen` and
     /// `set_model_camera`, and adds `import_model`, `get_model_parts`,
-    /// `get_model_cameras` and `plan_camera_match`.
+    /// `get_model_cameras`, `plan_camera_match`, `inspect_blender_scene`,
+    /// `render_blender_still` and `render_blender_clip`.
     #[test]
     fn in2_the_registry_grows_by_one_capability() {
         let registry = KinewrightMcp::capability_tools().unwrap();
-        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 194);
-        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 107);
+        assert_eq!(crate::schema::capability_tool_names().unwrap().len(), 197);
+        assert_eq!(crate::schema::INSPECTOR_TOOL_NAMES.len(), 110);
         assert_eq!(operation_tools().unwrap().len(), 85);
         let generated = operation_tools().unwrap();
         for name in [
