@@ -33,7 +33,7 @@ impl KinewrightMcp {
                 "agent exports are unavailable because this MCP server has no export backend",
             ));
         };
-        let (revision, document) = self.snapshot()?;
+        let (revision, document) = self.preview_snapshot()?;
         if request.expected_revision != revision {
             return Ok(revision_conflict_text(request.expected_revision, revision));
         }

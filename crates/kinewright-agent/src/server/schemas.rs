@@ -2232,6 +2232,18 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         )
         .with_annotations(read_only()),
         Tool::new(
+            "import_model",
+            "Import a self-contained GLB 3D model into a saved local project after confirmation. Returns model_asset.id for add_model_clip in prepare_edit_plan. The project keeps a copy. Identical files reuse the same id. Check placement with preview_solo.",
+            schema_object::<super::models::ImportModelArgs>(),
+        )
+        .with_annotations(
+            ToolAnnotations::new()
+                .read_only(false)
+                .destructive(true)
+                .idempotent(true)
+                .open_world(true),
+        ),
+        Tool::new(
             "import_media",
             "Probe a media path, then add the resulting asset metadata through Operation::AddAsset when expected_revision still matches.",
             schema_object::<ImportMediaArgs>(),

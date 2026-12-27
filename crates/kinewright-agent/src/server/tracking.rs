@@ -44,7 +44,7 @@ impl KinewrightMcp {
         &self,
         args: &TrackMaskArgs,
     ) -> Result<CallToolResult, McpError> {
-        let (revision, document) = self.snapshot()?;
+        let (revision, document) = self.preview_snapshot()?;
         let Some(clip) = document.clip(args.clip_id) else {
             return Ok(error_text(format!("clip {} does not exist", args.clip_id)));
         };
@@ -337,7 +337,7 @@ impl KinewrightMcp {
         &self,
         args: &InspectGradeMatteArgs,
     ) -> Result<CallToolResult, McpError> {
-        let (revision, document) = self.snapshot()?;
+        let (revision, document) = self.preview_snapshot()?;
         if let Some(expected) = args.expected_revision
             && expected != revision
         {
@@ -588,7 +588,7 @@ impl KinewrightMcp {
         args: &TrackMatteWindowArgs,
         for_mask: bool,
     ) -> Result<CallToolResult, McpError> {
-        let (revision, document) = self.snapshot()?;
+        let (revision, document) = self.preview_snapshot()?;
         if let Some(expected) = args.expected_revision
             && expected != revision
         {
@@ -1012,7 +1012,7 @@ impl KinewrightMcp {
         &self,
         args: &TrackReframeArgs,
     ) -> Result<CallToolResult, McpError> {
-        let (revision, document) = self.snapshot()?;
+        let (revision, document) = self.preview_snapshot()?;
         let Some(clip) = document.clip(args.clip_id) else {
             return Ok(error_text(format!("clip {} does not exist", args.clip_id)));
         };
