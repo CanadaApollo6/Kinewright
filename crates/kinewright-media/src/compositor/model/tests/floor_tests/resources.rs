@@ -141,7 +141,7 @@ fn consecutive_hard_and_soft_masks_match_isolated_layers_in_either_order() {
             .unwrap()
             .image;
         for ((l, r), combined) in left_pixels.iter().zip(&right_pixels).zip(&merged.pixels) {
-            assert!(l * r == 0.0);
+            assert_eq!(l * r, 0.0);
             assert_eq!(combined.to_bits(), (l + r).to_bits());
         }
     }

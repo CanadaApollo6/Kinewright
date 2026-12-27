@@ -1,6 +1,8 @@
 use super::*;
 use crate::mo2_fixtures::opacity;
-use kinewright_core::{ColorContext, CompositeId, CompositeShot, ModelScreen};
+use kinewright_core::{
+    AudioMix, ColorContext, CompositeId, CompositeShot, ModelScreen, TemplateFields,
+};
 
 const RED: [u8; 3] = [230, 78, 15];
 const BLUE: [u8; 3] = [10, 115, 247];
@@ -31,11 +33,11 @@ fn screen_with(temp: &TempDirectory, renderer: &mut FrameRenderer, glb: Vec<u8>)
             ..doc.tracks[0].clone()
         }],
         markers: vec![],
-        audio_mix: Default::default(),
+        audio_mix: AudioMix::default(),
         fps: Rational::new(30_000, 1001).unwrap(),
         resolution: (128, 96),
         duration: TimeCode(42),
-        template_fields: Default::default(),
+        template_fields: TemplateFields::default(),
     });
     Operation::SetModelScreen {
         clip: doc.tracks[1].clips[0].id,
@@ -132,7 +134,7 @@ fn a_screen_replaces_its_surface_without_leaking_or_relighting_the_shot() {
                     "screen at {at}: {pixel:?} vs {expected:?}"
                 );
             }
-            assert!(actual.pixels == working(&mut renderer, &doc, at).pixels);
+            assert_eq!(actual.pixels, working(&mut renderer, &doc, at).pixels);
         }
     }
 }
@@ -193,16 +195,8 @@ fn part_pick_uses_visible_coverage_and_verifies_a_legacy_catalog() {
     assert_eq!(gpu.full_frame_readbacks(), reads);
 }
 
-/// Each three-dimensional display depends on the next shot. All three
-/// placements share one mesh, even when they need a different picture.
-#[test]
-fn a_model_showing_a_model_uses_separate_pictures_in_dependency_order() {
-    let Some(gpu) = fixture_gpu_or_skip() else {
-        return;
-    };
-    let temp = TempDirectory::new("screen-on-screen");
-    let mut renderer = FrameRenderer::legacy_fixture(gpu.clone());
-    let mut doc = screen_scene(&temp, &mut renderer);
+fn nested_displays(temp: &TempDirectory, renderer: &mut FrameRenderer) -> Document {
+    let mut doc = screen_scene(temp, renderer);
     let outer = &mut doc.tracks[1].clips[0];
     outer.effects[0].keyframes.clear();
     let mut inner = outer.clone();
@@ -225,6 +219,78 @@ fn a_model_showing_a_model_uses_separate_pictures_in_dependency_order() {
     }
     .apply(&mut doc)
     .unwrap();
+    doc
+}
+
+#[test]
+fn nested_phones_cast_separate_shadows_on_the_screen_and_the_plate() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let temp = TempDirectory::new("screen-floors");
+    let mut renderer = FrameRenderer::legacy_fixture(gpu);
+    let mut doc = nested_displays(&temp, &mut renderer);
+    let plate = |id| {
+        let mut clip = solid(id, [180, 180, 180], BlendMode::Normal, vec![]);
+        clip.source_range.end = TimeCode(51);
+        clip
+    };
+    doc.tracks[0].clips[0].content = plate(1).content;
+    let background = Track {
+        id: TrackId(17),
+        clips: vec![plate(32)],
+        ..doc.tracks[0].clone()
+    };
+    doc.composites[1].tracks.insert(0, background);
+    let mut render = |outer, inner| {
+        let mut scene = doc.clone();
+        let shadow = |id, height| {
+            crate::mo2_fixtures::effect(
+                id,
+                "model_floor",
+                &[
+                    ("height_basis_points", height),
+                    ("opacity_basis_points", 8500),
+                ],
+            )
+        };
+        if outer {
+            scene.tracks[1].clips[0].effects.push(shadow(45, -1000));
+        }
+        if inner {
+            scene.composites[1].tracks[1].clips[0]
+                .effects
+                .push(shadow(46, -3000));
+        }
+        working(&mut renderer, &scene, 3).pixels
+    };
+    let neither = render(false, false);
+    let shot = render(false, true);
+    let plate = render(true, false);
+    let both = render(true, true);
+    let mut counts = [0; 2];
+    for (i, off) in neither.iter().enumerate().step_by(4) {
+        let inside = shot[i] < *off - 0.01;
+        let outside = plate[i] < *off - 0.01;
+        counts[0] += usize::from(inside);
+        counts[1] += usize::from(outside);
+        assert!(!inside || !outside);
+        assert!((both[i] - (shot[i] + plate[i] - off)).abs() < 0.002);
+    }
+    assert!(counts[0] > 5 && counts[1] > 5, "{counts:?}");
+    assert_eq!(both, render(true, true));
+}
+
+/// Each three-dimensional display depends on the next shot. The two
+/// placements share one mesh, even when they need a different picture.
+#[test]
+fn a_model_showing_a_model_uses_separate_pictures_in_dependency_order() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let temp = TempDirectory::new("screen-on-screen");
+    let mut renderer = FrameRenderer::legacy_fixture(gpu.clone());
+    let doc = nested_displays(&temp, &mut renderer);
     let mut nested = grouped(&doc, 13, &[1, 2]);
     let plain = crate::mo3_fixtures::shot_clip(&mut nested, 13).id;
     let mut clipped = nested.clone();
@@ -438,7 +504,7 @@ fn the_chosen_mesh_instance_respects_uv_one_cutout_and_clearing() {
         assert!(color[0] > 0.77 && color[2] < 0.01, "{color:?}");
         assert_eq!(px(&lit, 240 - x, 83), px(&plain, 240 - x, 83));
         show(&mut doc, None);
-        assert!(picture(&mut renderer, &doc) == plain);
+        assert_eq!(picture(&mut renderer, &doc), plain);
     }
 }
 
@@ -672,7 +738,7 @@ fn a_glowing_picture_keeps_the_light_above_a_black_screen_backing() {
         assert_eq!(sample(&off.pixels, 108), [0., 0., 0., 1.]);
         let near = sample(&on.pixels, 108);
         assert!(
-            near[0] > 0.01 && near[0] > near[1] && near[3] == 1.,
+            near[0] > 0.01 && near[0] > near[1] && near[3].to_bits() == 1.0_f32.to_bits(),
             "{near:?}"
         );
         assert!(sample(&on.pixels, 96)[0] < near[0]);

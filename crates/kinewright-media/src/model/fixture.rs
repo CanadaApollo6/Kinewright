@@ -81,7 +81,7 @@ pub(crate) fn two_panels() -> Vec<u8> {
         *uv = *uv * 0.25 + 0.5;
     }
     for i in 0..6 {
-        let alpha = (points[3 * i] + 1.) * 0.5;
+        let alpha = f32::midpoint(points[3 * i], 1.);
         points.extend([1., 1., 1., alpha]);
     }
     json["bufferViews"]

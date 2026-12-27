@@ -1,5 +1,6 @@
 use super::{
-    Compositor, CompositorInput, CompositorLayer, ModelFrame, OUTPUT_FORMAT, fixture_gpu_or_skip,
+    Compositor, CompositorInput, CompositorLayer, ModelFrame, ModelLook, OUTPUT_FORMAT,
+    TransitionRenderParams, fixture_gpu_or_skip,
 };
 use crate::compositor::{CompositeSource, FrameResources, Raster, ledger_probes};
 
@@ -51,7 +52,7 @@ fn screen_retains_one_extra_working_texture_until_gpu_completion() {
     let model = ModelFrame {
         draws: scene.pose(0.).unwrap().into(),
         scene: scene.into(),
-        look: Default::default(),
+        look: ModelLook::default(),
         floor: None,
     };
     let charge = |show| {
@@ -66,7 +67,7 @@ fn screen_retains_one_extra_working_texture_until_gpu_completion() {
             frame: &input,
             effects: &[],
             mode: super::LayerMode::NORMAL,
-            transition: Default::default(),
+            transition: TransitionRenderParams::default(),
         };
         let mut frame = FrameResources::default();
         let (steps, sources) = compositor
@@ -117,7 +118,7 @@ fn only_drawable_surfaces_need_a_shot_texture_and_it_must_fit_the_device() {
         model: ModelFrame {
             draws: scene.pose(0.).unwrap().into(),
             scene: scene.into(),
-            look: Default::default(),
+            look: ModelLook::default(),
             floor: None,
         },
         show: true,
@@ -129,7 +130,7 @@ fn only_drawable_surfaces_need_a_shot_texture_and_it_must_fit_the_device() {
             frame: input,
             effects: &[],
             mode: super::LayerMode::NORMAL,
-            transition: Default::default(),
+            transition: TransitionRenderParams::default(),
         };
         compositor
             .stage_frame(
