@@ -82,14 +82,17 @@ fn independent() -> Operation {
 #[test]
 fn cherry_pick_cannot_bind_a_placement_to_another_import_or_block_an_independent_edit() {
     let (live, branch) = scene();
-    commit(&branch.core(), vec![import("a"), place(1), independent()]);
+    commit(&branch.core(), vec![import("a")]);
+    commit(&branch.core(), vec![place(1), independent()]);
     commit(&live, vec![import("b")]);
     let before = live_snapshot(&live);
-    let refusal = branch
-        .cherry_pick_into(&live, before.0, &[3, 2])
-        .unwrap_err();
-    assert!(refusal.to_string().to_lowercase().contains("model"));
-    assert_eq!(live_snapshot(&live), before);
+    for indices in [&[2][..], &[3, 2]] {
+        assert_eq!(
+            branch.cherry_pick_into(&live, before.0, indices),
+            Err(BranchError::ModelDependencyChanged)
+        );
+        assert_eq!(live_snapshot(&live), before);
+    }
     assert!(matches!(
         branch.cherry_pick_into(&live, before.0, &[3]),
         Ok(BranchApplyOutcome::Applied { .. })
@@ -174,4 +177,66 @@ fn import_and_placement_merge_or_replay_together_and_undo_once() {
         live.request(Command::Undo).unwrap();
         assert_eq!(live_snapshot(&live).1, original);
     }
+}
+
+#[test]
+fn remaining_edits_use_the_binding_at_each_step_even_when_the_head_matches_live() {
+    let (live, branch) = scene();
+    commit(
+        &branch.core(),
+        vec![
+            import("a"),
+            place(1),
+            Operation::UpdateModelAsset { asset: asset("b") },
+        ],
+    );
+    commit(&live, vec![import("b")]);
+    let (_, document) = live_snapshot(&live);
+    let comparison = branch.compare().unwrap();
+    assert_eq!(comparison.document.model_assets, document.model_assets);
+    for indices in [&[2][..], &[3], &[2, 3]] {
+        assert_eq!(
+            comparison.check_model_replay(&document, indices),
+            Err(BranchError::ModelDependencyChanged)
+        );
+    }
+
+    // A prior pick of just the import can leave the correct model on live.
+    let mut same_bytes = asset("a");
+    same_bytes.source_path = "Other/Triangle.glb".into();
+    commit(
+        &live,
+        vec![Operation::UpdateModelAsset { asset: same_bytes }],
+    );
+    let (revision, matching) = live_snapshot(&live);
+    comparison.check_model_replay(&matching, &[2, 3]).unwrap();
+    assert!(matches!(
+        branch.cherry_pick_into(&live, revision, &[2]),
+        Ok(BranchApplyOutcome::Applied { .. })
+    ));
+}
+
+#[test]
+fn showing_a_shot_checks_its_nested_models_even_when_the_clip_ids_match() {
+    let (live, branch) = scene();
+    let show = Operation::AddCompositeClip {
+        track: TrackId(1),
+        composite: SHOT,
+        at: TimeCode(0),
+        source: TimeCode(0)..TimeCode(10),
+    };
+    commit(
+        &branch.core(),
+        vec![import("a"), place(2).inside(SHOT), show],
+    );
+    commit(&live, vec![import("b"), place(2).inside(SHOT)]);
+    let (revision, document) = live_snapshot(&live);
+    assert_eq!(
+        branch
+            .compare()
+            .unwrap()
+            .check_model_replay(&document, &[3]),
+        Err(BranchError::ModelDependencyChanged)
+    );
+    assert_eq!(live_snapshot(&live), (revision, document));
 }
