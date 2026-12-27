@@ -692,7 +692,7 @@ fn legacy_envelope<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<
         .map_err(|e| BundleError::Corrupt(e.to_string()))
 }
 
-fn refuse_activation_journal(path: &Path) -> Result<(), ProjectSaveError> {
+pub(crate) fn refuse_activation_journal(path: &Path) -> Result<(), ProjectSaveError> {
     let path = crate::canonical_project_identity(path)
         .map_err(|e| ProjectSaveError::Write(e.to_string()))?;
     if path

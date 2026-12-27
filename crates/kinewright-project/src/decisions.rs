@@ -13,10 +13,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fmt;
 
+mod admission;
 mod command;
 #[cfg(test)]
 mod tests;
 
+pub use admission::read_local_project;
 pub use command::{Request, parse};
 
 /// Events and standing entries together never exceed this, which leaves one
