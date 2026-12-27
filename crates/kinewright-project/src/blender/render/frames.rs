@@ -4,7 +4,7 @@ use std::io::Write as _;
 
 use kinewright_hash::sha256_bytes;
 
-use super::{Directory, Stopped, err, png};
+use super::{Directory, err, files, png};
 
 const MAX_PNG: u64 = 288 << 20;
 const DIGEST: usize = 64;
@@ -50,17 +50,22 @@ impl Frames {
         Ok(())
     }
 
-    pub fn prefix(&self, progress: impl Fn(u32) -> Result<(), String>) -> Result<u32, String> {
+    pub fn prefix(
+        &self,
+        fresh: bool,
+        progress: impl Fn(u32) -> Result<(), String>,
+    ) -> Result<u32, String> {
         for index in 0..self.count {
             progress(index)?;
-            if self
-                .dir
-                .find(&name(index), MAX_PNG + DIGEST as u64)?
-                .is_none()
+            if fresh
+                || self
+                    .dir
+                    .find(&name(index), MAX_PNG + DIGEST as u64)?
+                    .is_none()
             {
                 // No later frame can belong to a verified, contiguous run.
                 self.dir.discard("complete.json")?;
-                for stale in index + 1..self.count {
+                for stale in index..self.count {
                     if stale % 256 == 0 {
                         progress(index)?;
                     }
@@ -74,17 +79,28 @@ impl Frames {
         Ok(self.count)
     }
 
-    pub fn collect(&self, worker: &Stopped, completed: u32, success: bool) -> Result<(), String> {
+    pub fn collect(
+        &self,
+        completed: u32,
+        success: bool,
+        revoked: impl Fn() -> bool,
+        mut read: impl FnMut(&str, u64) -> Result<Vec<u8>, String>,
+    ) -> Result<(), String> {
         // Reserve the final frame for a worker with a matching completion reply.
         let until = if success { self.count } else { self.count - 1 };
         for index in completed..until {
             let leaf = format!("frame-{:06}.png", index - completed);
-            let saved = worker
-                .read(&leaf, MAX_PNG)
-                .and_then(|bytes| self.save(index, bytes));
+            files::check(&revoked)?;
+            let bytes = read(&leaf, MAX_PNG);
+            files::check(&revoked)?;
+            let saved = bytes.and_then(|bytes| self.save(index, bytes));
             if let Err(error) = saved {
                 if !success {
                     break;
+                }
+                // A malformed successful batch cannot seed the next attempt.
+                for new in completed..index {
+                    self.dir.discard(&name(new))?;
                 }
                 return Err(format!("Cannot keep Blender frame {}. {error}", index + 1));
             }

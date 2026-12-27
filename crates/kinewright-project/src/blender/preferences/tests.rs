@@ -100,11 +100,15 @@ fn check_job(project: &Path, installation: &Installation) {
     let make = || Job::start(project, installation, &media, &|| false);
     let job = make().unwrap();
     assert!(make().is_err());
-    job.range(10);
-    job.progress(3);
-    job.progress(2);
-    let progress = active_job(owner).unwrap();
-    assert_eq!((progress.completed, progress.total), (3, 10));
+    let progress = job.with_progress(10, || {
+        job.progress(3);
+        job.progress(2);
+        let progress = active_job(owner).unwrap();
+        assert_eq!((progress.completed, progress.total), (3, 10));
+        progress
+    });
+    let idle = active_job(owner).unwrap();
+    assert_eq!((idle.completed, idle.total), (0, 0));
     assert!(active_job(other).is_none());
     assert!(!cancel_job(other, progress.id));
     assert!(!job.cancelled());

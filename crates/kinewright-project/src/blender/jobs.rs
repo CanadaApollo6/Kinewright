@@ -134,16 +134,24 @@ impl<'a> Job<'a> {
     }
 
     pub(super) fn cancelled(&self) -> bool {
-        self.running.cancelled.load(Ordering::Acquire)
-            || (self.external)()
-            || self.analysis.visual_cache_identity() != Some(self.running.owner)
+        self.running.cancelled.load(Ordering::Acquire) || (self.external)() || self.session_lost()
+    }
+
+    pub(super) fn session_lost(&self) -> bool {
+        self.analysis.visual_cache_identity() != Some(self.running.owner)
     }
 
     pub(super) fn check(&self) -> Result<(), String> {
         check(&|| self.cancelled())
     }
 
-    pub(super) fn range(&self, count: u32) {
+    pub(super) fn with_progress<T>(&self, count: u32, render: impl FnOnce() -> T) -> T {
+        self.range(count);
+        let result = render();
+        self.range(0);
+        result
+    }
+    fn range(&self, count: u32) {
         self.running.done.store(0, Ordering::Relaxed);
         self.running.total.store(count, Ordering::Release);
     }

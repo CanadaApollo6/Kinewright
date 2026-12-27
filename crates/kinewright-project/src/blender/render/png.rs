@@ -1,5 +1,6 @@
 //! Keep the validated scanlines and sRGB tag. Drop ancillary data such as
-//! private paths, text, EXIF orientation and alternate colour profiles.
+//! private paths, text and Blender's EXIF resolution. The raster coordinates
+//! come from the render request. No EXIF transform applies to those pixels.
 use super::super::files::err;
 use std::io::Cursor;
 
@@ -22,7 +23,10 @@ pub(super) fn validate(bytes: &mut Vec<u8>, size: (u32, u32)) -> Result<(), Stri
             bytes.copy_within(read..next, keep);
             keep += next - read;
         } else if !tag[0].is_ascii_lowercase()
-            || matches!(tag, b"acTL" | b"fcTL" | b"fdAT" | b"tRNS")
+            || matches!(
+                tag,
+                b"acTL" | b"fcTL" | b"fdAT" | b"tRNS" | b"iCCP" | b"cICP"
+            )
         {
             return Err("Unexpected PNG frame format.".into());
         }
@@ -42,12 +46,13 @@ pub(super) fn validate(bytes: &mut Vec<u8>, size: (u32, u32)) -> Result<(), Stri
     decoder.set_limits(png::Limits { bytes: 8 << 20 });
     let mut reader = decoder.read_info().map_err(err)?;
     let info = reader.info();
-    if (info.width, info.height) != size
+    if info.srgb.is_none()
+        || (info.width, info.height) != size
         || info.interlaced
         || info.bit_depth != png::BitDepth::Sixteen
         || info.color_type != png::ColorType::Rgba
     {
-        return Err("Expected a 16-bit RGBA frame at the requested size.".into());
+        return Err("Expected a 16-bit sRGB RGBA frame at the requested size.".into());
     }
     for _ in 0..size.1 {
         reader
@@ -69,6 +74,7 @@ mod tests {
             let mut encoder = Encoder::new(&mut bytes, 3, 2);
             encoder.set_color(color);
             encoder.set_depth(depth);
+            encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
             encoder
                 .add_text_chunk("Note".into(), "Blender output".into())
                 .unwrap();
@@ -95,6 +101,22 @@ mod tests {
         let mut pixels = [0; 48];
         reader.next_frame(&mut pixels).unwrap();
         assert_eq!(pixels, [89; 48]);
+    }
+
+    #[test]
+    fn blender_must_say_srgb_and_cannot_override_it() {
+        let mut frame = sample(BitDepth::Sixteen, ColorType::Rgba);
+        let index = frame.windows(4).position(|tag| tag == b"sRGB").unwrap();
+        for tag in [b"iCCP", b"cICP"] {
+            let mut another = frame.clone();
+            another.splice(
+                index - 4..index - 4,
+                [0, 0, 0, 0, tag[0], tag[1], tag[2], tag[3], 0, 0, 0, 0],
+            );
+            assert!(validate(&mut another, (3, 2)).is_err());
+        }
+        frame.drain(index - 4..index + 9);
+        assert!(validate(&mut frame, (3, 2)).is_err());
     }
 
     #[test]

@@ -3,8 +3,9 @@
 use std::{io::Seek as _, sync::Arc};
 
 use kinewright_core::{
-    Analysis, AssetId, BlenderScene, Clip, ClipContent, ClipId, Document, MediaAsset, MediaError,
-    MediaKind, Rational, RgbaImage, TimeCode, Track, TrackId, TrackKind,
+    Analysis, AssetId, BlenderScene, Clip, ClipContent, ClipId, ColorBitDepth, ColorMatrix,
+    ColorPrimaries, ColorRange, ColorTransfer, Document, MediaAsset, MediaError, MediaKind,
+    Rational, RgbaImage, TimeCode, Track, TrackId, TrackKind,
 };
 use kinewright_hash::sha256_bytes;
 use kinewright_media::mux_png_movie;
@@ -13,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     Engine, Job, RenderRecord, RenderSettings, SceneInfo,
     files::{self, Directory, err},
-    launch::{Device, Stopped},
+    launch::Device,
     parse_completion,
     scenes::DRIVER,
     scripts_allowed,
@@ -71,7 +72,7 @@ struct Take<'a> {
 
 impl Job<'_> {
     /// Render a scene or reuse a verified movie. A fresh take keeps earlier
-    /// media intact. No project or timeline edits happen here.
+    /// media intact and always starts at the first requested frame. No project or timeline edits happen here.
     ///
     /// # Errors
     /// Refuses invalid settings, changed sources, partial or inconsistent
@@ -96,7 +97,6 @@ impl Job<'_> {
             script_sha256: None,
         };
         let key = record.key()?;
-        self.range(settings.count());
         let dir = Directory::under(&self.root, "renders", true)?;
         let take = Take {
             dir,
@@ -106,13 +106,21 @@ impl Job<'_> {
             key,
             fresh,
         };
-        take.execute(self)
+        self.with_progress(settings.count(), || take.execute(self))
     }
 }
 
 impl Take<'_> {
-    fn revoked(&self, job: &Job<'_>) -> bool {
-        job.cancelled() || (self.record.scripts && !scripts_allowed(&job.project))
+    fn access_lost(&self, job: &Job<'_>) -> bool {
+        job.session_lost() || self.scripts_revoked(job)
+    }
+
+    fn scripts_revoked(&self, job: &Job<'_>) -> bool {
+        self.record.scripts && !scripts_allowed(&job.project)
+    }
+
+    fn cancelled(&self, job: &Job<'_>) -> bool {
+        job.cancelled() || self.scripts_revoked(job)
     }
 
     fn execute(self, job: &Job<'_>) -> Result<Rendered, String> {
@@ -126,8 +134,8 @@ impl Take<'_> {
             self.key.clone()
         };
         let receipt = format!("{key}.json");
-        let cached = self.dir.find(&receipt, 65_536)?.is_some();
-        let result = if cached {
+        let cached = !self.fresh && self.dir.find(&receipt, 65_536)?.is_some();
+        let (result, pending) = if cached {
             let saved: Receipt =
                 serde_json::from_slice(&self.dir.read(&receipt, 65_536)?).map_err(err)?;
             if saved.record != self.record {
@@ -137,22 +145,19 @@ impl Take<'_> {
                 .dir
                 .find(&saved.filename(&key)?, u64::MAX)?
                 .ok_or("Missing Blender movie.")?;
-            if files::sha(&mut file, u64::MAX, &|| self.revoked(job))? != saved.movie_sha256 {
+            if files::sha(&mut file, u64::MAX, &|| self.cancelled(job))? != saved.movie_sha256 {
                 return Err("The saved Blender movie changed.".into());
             }
-            saved
+            (saved, None)
         } else {
             let work = if self.fresh { "redo" } else { "work" };
             let dir = self.dir.child(format!("{}.{work}", self.key), true)?;
             let frames = Frames { dir, size, count };
             let complete = self.generate(job, &frames)?;
             let result = self.package(job, &frames, &complete, &key, fps)?;
-            self.dir
-                .install(&receipt, &serde_json::to_vec(&result).map_err(err)?)?;
-            frames.clear()?;
-            result
+            (result, Some(frames))
         };
-        files::check(&|| self.revoked(job))?;
+        files::check(&|| self.cancelled(job))?;
         let movie = job.root.join("renders").join(result.filename(&key)?);
         let mut asset = job.analysis.probe(&movie).map_err(err)?;
         let kind = if count == 1 {
@@ -160,6 +165,15 @@ impl Take<'_> {
         } else {
             MediaKind::Video
         };
+        let color = &asset.color_description;
+        if color.bit_depth != ColorBitDepth::Sixteen
+            || color.primaries != ColorPrimaries::Bt709
+            || color.transfer != ColorTransfer::Srgb
+            || color.matrix != ColorMatrix::Rgb
+            || color.range != ColorRange::Full
+        {
+            return Err("Expected a 16-bit sRGB Blender movie.".into());
+        }
         if asset.kind != kind
             || asset.duration != TimeCode(i64::from(count))
             || asset.resolution != Some(size)
@@ -169,7 +183,14 @@ impl Take<'_> {
             return Err("Unexpected Blender movie dimensions or timing.".into());
         }
         asset.name = format!("{} ({}–{})", self.scene.title, settings.start, settings.end);
-        files::check(&|| self.revoked(job))?;
+        files::check(&|| self.cancelled(job))?;
+        if let Some(frames) = pending {
+            // Every published movie has its own record. Only an ordinary
+            // render can populate the cache for this combination of settings.
+            self.dir
+                .install(&receipt, &serde_json::to_vec(&result).map_err(err)?)?;
+            frames.clear()?;
+        }
         job.progress(count);
         Ok(Rendered {
             asset,
@@ -182,8 +203,8 @@ impl Take<'_> {
 
     fn generate(&self, job: &Job<'_>, frames: &Frames) -> Result<Complete, String> {
         let settings = &self.record.settings;
-        let mut completed = frames.prefix(|n| {
-            job.check()?;
+        let mut completed = frames.prefix(self.fresh, |n| {
+            files::check(&|| self.cancelled(job))?;
             job.progress(n);
             Ok(())
         })?;
@@ -207,17 +228,32 @@ impl Take<'_> {
         let worker = stage.run(
             &job.installation.path,
             Some((device, self.record.scripts)),
-            &|| self.revoked(job),
-            &mut |n| job.progress(completed + n.min(remaining)),
+            &|| self.cancelled(job),
+            &mut |n| job.progress(completed + n.min(remaining - 1)),
         )?;
-        let done = worker
-            .report
-            .check("render this scene")
-            .and_then(|()| parse_completion(&worker.read("result.json", 65_536)?, remaining));
-        frames.collect(&worker, completed, done.is_ok())?;
+        let report = &worker.report;
+        if report.interrupted && !report.oom && !report.timed_out && !self.fresh {
+            // Only user cancellation can extend an unfinished render.
+            // A re-render never resumes. Revoked jobs cannot save frames.
+            frames.collect(
+                completed,
+                false,
+                || self.access_lost(job),
+                |leaf, limit| worker.read(leaf, limit),
+            )?;
+        }
+        report.check("render this scene")?;
+        let blocked = parse_completion(&worker.read("result.json", 65_536)?, remaining)?;
+        frames.collect(
+            completed,
+            true,
+            || self.cancelled(job),
+            |leaf, limit| worker.read(leaf, limit),
+        )?;
+        files::check(&|| self.cancelled(job))?;
         let complete = Complete {
-            blocked: done?,
-            peak_bytes: worker.report.peak,
+            blocked,
+            peak_bytes: report.peak,
         };
         frames.dir.install(
             "complete.json",
@@ -234,7 +270,7 @@ impl Take<'_> {
         key: &str,
         fps: Rational,
     ) -> Result<Receipt, String> {
-        let cancelled = || self.revoked(job);
+        let cancelled = || self.cancelled(job);
         files::check(&cancelled)?;
         let mut output = self.dir.temporary()?;
         mux_png_movie(
