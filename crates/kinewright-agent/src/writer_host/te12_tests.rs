@@ -720,6 +720,12 @@ fn te12_hidden_operation_is_refused_before_planning() {
             "effect":{"id":2,"name":"model_floor","parameters":{}}})
         .to_string()
         .into(),
+        serde_json::json!({"op":"set_model_camera","clip":1,"camera":null}),
+        serde_json::json!({"InComposite":{"composite":1,"operation":{
+            "SetModelCamera":{"clip":1,"camera":{"file":{"key":"Dolly"}}}
+        }}}),
+        serde_json::json!({"op":"add_effect","clip":1,
+            "effect":{"id":2,"name":"model_shutter","parameters":{}}}),
         serde_json::json!({"op":"add_model_asset","asset":{"source_path":"triangle.glb"}}),
     ] {
         let reply = r.editor.wire(
