@@ -641,9 +641,9 @@ pub fn write_local_project(
     source: Option<&crate::LockfileHandle>,
     decisions: &mut crate::decisions::Local,
 ) -> Result<ProjectSaveReport, ProjectSaveError> {
-    let selected = decisions.source(source);
     let same_project =
         source.is_some_and(|old| old.resolved_identity() == writer.resolved_identity());
+    let selected = decisions.source(source, same_project);
     let mut report = write_pinned(json, document, writer, previous_store, cores, !same_project)?;
     let next = selected.and_then(|previous| match previous {
         Some((log, old)) => log.after_save(old, writer, json.as_bytes()),

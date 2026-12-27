@@ -1,26 +1,51 @@
-use super::{Author, Change, Log};
-use crate::{LockfileHandle, bundle::BundleWriteAdmission};
+use super::{Author, Change, Log, read_local_project};
+use crate::{LockfileHandle, SidecarMode, bundle::BundleWriteAdmission, sidecar::digest_bytes};
 
-/// One tab's decisions. Recovery copies and new documents start without a source.
+/// One tab's decisions. A restored edit cannot read or copy the original's
+/// history. It can preserve the history when saving back to the original.
 #[derive(Clone, Debug)]
-pub struct Local {
-    can_load: bool,
-    current: Option<Result<Log, String>>,
+pub struct Local(State);
+
+#[derive(Clone, Debug)]
+enum State {
+    New,
+    Unopened,
+    Restoring(Result<Log, String>),
+    Current(Result<Log, String>),
 }
 
 impl Local {
-    pub(crate) fn new(can_load: bool, suspended: bool) -> Self {
-        Self {
-            can_load,
-            current: suspended
-                .then(|| Err("Sidecar writes are suspended for this project.".into())),
+    pub(crate) fn new(
+        mode: &SidecarMode,
+        suspended: bool,
+        owner: Option<&LockfileHandle>,
+        saved_digest: &str,
+    ) -> Self {
+        if suspended {
+            return Self(State::Current(Err(
+                "Sidecar writes are suspended for this project.".into(),
+            )));
+        }
+        match (mode, owner) {
+            (SidecarMode::Load { .. }, _) => Self(State::Unopened),
+            (SidecarMode::RecoveryNoDigest, Some(owner)) if !saved_digest.is_empty() => {
+                // Pin both files now. A replacement before Save must not be adopted.
+                let original = read_local_project(owner).and_then(|admission| {
+                    if digest_bytes(admission.raw_bytes()) != saved_digest {
+                        return Err("The saved project changed during recovery.".into());
+                    }
+                    Log::open(owner, &admission)
+                });
+                Self(State::Restoring(original))
+            }
+            _ => Self(State::New),
         }
     }
 
     /// Observe the log only once. A change elsewhere never replaces this tab's view.
     pub fn load(&mut self, writer: &LockfileHandle, admission: &BundleWriteAdmission) {
-        if self.can_load && self.current.is_none() && admission.source().is_some() {
-            self.current = Some(Log::open(writer, admission));
+        if matches!(self.0, State::Unopened) && admission.source().is_some() {
+            self.0 = State::Current(Log::open(writer, admission));
         }
     }
 
@@ -31,7 +56,7 @@ impl Local {
         recovery: &std::path::Path,
     ) -> Option<LockfileHandle> {
         let source = admission.source()?;
-        if !self.can_load || self.current.is_some() || writer.names_project(source) {
+        if !matches!(self.0, State::Unopened) || writer.names_project(source) {
             return None;
         }
         match crate::lockfile::acquire_project_lock_with_policy(
@@ -44,7 +69,7 @@ impl Local {
         ) {
             Ok(claim) => Some(claim.handle),
             Err(error) => {
-                self.current = Some(Err(error.to_string()));
+                self.0 = State::Current(Err(error.to_string()));
                 None
             }
         }
@@ -53,11 +78,10 @@ impl Local {
     /// # Errors
     /// Returns the reason why this project has no local log.
     pub fn log(&self) -> Result<&Log, String> {
-        self.current
-            .as_ref()
-            .ok_or("Save the project to record decisions.")?
-            .as_ref()
-            .map_err(Clone::clone)
+        let State::Current(result) = &self.0 else {
+            return Err("Save the project to record decisions.".into());
+        };
+        result.as_ref().map_err(Clone::clone)
     }
 
     /// Publish one local composer command.
@@ -73,16 +97,19 @@ impl Local {
         let next = self
             .log()?
             .apply(writer, admission, change, Author::Composer)?;
-        self.current = Some(Ok(next));
+        self.saved(Ok(next));
         Ok(())
     }
 
     pub(crate) fn source<'a>(
         &'a self,
         owner: Option<&'a LockfileHandle>,
+        same_project: bool,
     ) -> Result<Option<(&'a Log, &'a LockfileHandle)>, String> {
-        let Some(result) = &self.current else {
-            return Ok(None);
+        let result = match &self.0 {
+            State::Current(result) => result,
+            State::Restoring(result) if same_project => result,
+            _ => return Ok(None),
         };
         let log = result.as_ref().map_err(Clone::clone)?;
         let writer = owner.ok_or("The original project is no longer open.")?;
@@ -91,6 +118,6 @@ impl Local {
     }
 
     pub(crate) fn saved(&mut self, next: Result<Log, String>) {
-        self.current = Some(next);
+        self.0 = State::Current(next);
     }
 }

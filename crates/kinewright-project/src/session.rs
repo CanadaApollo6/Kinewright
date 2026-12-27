@@ -272,8 +272,10 @@ impl SidecarSession {
         LoadedSidecarSession {
             session: Self {
                 decisions: crate::decisions::Local::new(
-                    matches!(mode, SidecarMode::Load { .. }),
+                    mode,
                     loaded.suspended,
+                    authority.as_ref(),
+                    &loaded.saved_digest,
                 ),
                 authority,
                 saved_digest: loaded.saved_digest,

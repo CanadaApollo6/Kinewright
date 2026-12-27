@@ -496,3 +496,110 @@ fn an_interrupted_close_restores_decisions_to_new_threads_only() {
     );
     assert!(old_reader(None, None).is_none());
 }
+
+fn restore_turnover(dir: &TempDirectory) -> Bench {
+    use kinewright_core::{JournalCommand, PROJECT_FORMAT_VERSION};
+    let path = dir.path("turnover.kinewright");
+    let mut editor = Bench::on(project());
+    editor.app.write_project(&path).unwrap();
+    record(
+        &mut editor,
+        "avoid Freeze the first touch | The freeze hid the pass",
+    );
+    let id = editor.app.focused().id;
+    let header = serde_json::json!({
+        "format_version": PROJECT_FORMAT_VERSION,
+        "project_path": path,
+        "initial_document": editor.document().as_ref(),
+    });
+    let unsaved = JournalCommand::Do(Operation::AddMarker {
+        marker: Marker {
+            id: MarkerId(921),
+            position: TimeCode(1),
+            label: "The catch".into(),
+            color_token: 0,
+        },
+    });
+    editor.app.new_project();
+    editor.app.close_project(id);
+    assert!(editor.app.projects.iter().all(|session| session.id != id));
+    let journal = dir.path("turnover.journal");
+    let mut bytes = kinewright_project::JOURNAL_MAGIC.to_vec();
+    bytes.extend(serde_json::to_vec(&header).unwrap());
+    bytes.push(b'\n');
+    bytes.extend(serde_json::to_vec(&unsaved).unwrap());
+    bytes.push(b'\n');
+    std::fs::write(&journal, bytes).unwrap();
+    let recovery = &mut editor.app.projects[0].recovery;
+    recovery.capture_pending_for_test(&journal);
+    let request = recovery.pending_restore_for_test(&journal);
+    assert!(request.damage.is_none());
+    editor.app.apply_restore_request(request);
+    assert_eq!(editor.document().markers.last().unwrap().id, MarkerId(921));
+    assert!(!editor.app.focused().recovery_suspended);
+    assert!(editor.app.focused().standing_decisions().is_err());
+    assert!(lookup_response(&editor, serde_json::json!({})).is_err());
+    editor
+}
+
+#[test]
+fn restoring_the_original_rebinds_its_decisions_only_when_saved() {
+    let dir = TempDirectory::new("restore-original-decisions");
+    let path = dir.path("turnover.kinewright");
+    let mut editor = restore_turnover(&dir);
+    let report = editor.app.write_project(&path).unwrap();
+    assert_eq!(report.decision_notice, None);
+    let current = lookup(&editor, serde_json::json!({}));
+    assert_eq!(current["standing"][0]["why"], "The freeze hid the pass");
+    record(&mut editor, "style Use sentence case");
+    let id = editor.app.focused().id;
+    editor.app.close_project(id);
+    assert!(editor.app.projects.iter().all(|session| session.id != id));
+    editor.app.open_project(&path);
+    assert_eq!(editor.document().markers.last().unwrap().id, MarkerId(921));
+    let history = editor.app.focused().standing_decisions().unwrap();
+    assert_eq!(history.standing()[0]["why"], "The freeze hid the pass");
+    assert_eq!(history.standing()[1]["text"], "Use sentence case");
+}
+
+#[test]
+fn restoring_to_a_copy_leaves_the_original_decisions_behind() {
+    let dir = TempDirectory::new("restore-separate-decisions");
+    let original = dir.path("turnover.kinewright");
+    let log = dir.path("turnover.kinewright-decisions.jsonl");
+    let mut editor = restore_turnover(&dir);
+    let before = std::fs::read(&log).unwrap();
+    let report = editor
+        .app
+        .write_project(&dir.path("alternative.kinewright"))
+        .unwrap();
+    assert_eq!(report.decision_notice, None);
+    assert!(!dir.path("alternative.kinewright-decisions.jsonl").exists());
+    assert_eq!(std::fs::read(&log).unwrap(), before);
+    let claim =
+        kinewright_project::lockfile::acquire_decisions_lock(&original, &dir.path("")).unwrap();
+    assert!(claim.reclaimed.is_none());
+    assert!(!claim.reclaimed_unreadable);
+    let admitted = kinewright_project::decisions::read_local_project(&claim.handle).unwrap();
+    let log = kinewright_project::decisions::Log::open(&claim.handle, &admitted).unwrap();
+    let (_, history) = log.view(&claim.handle).unwrap();
+    claim.handle.release().unwrap();
+    assert_eq!(history.standing()[0]["why"], "The freeze hid the pass");
+}
+
+#[test]
+fn restoring_never_adopts_a_log_replaced_before_save() {
+    let dir = TempDirectory::new("restore-changed-decisions");
+    let log = dir.path("turnover.kinewright-decisions.jsonl");
+    let mut editor = restore_turnover(&dir);
+    let original = std::fs::read(&log).unwrap();
+    std::fs::rename(&log, dir.path("previous")).unwrap();
+    std::fs::write(&log, &original).unwrap();
+    let report = editor
+        .app
+        .write_project(&dir.path("turnover.kinewright"))
+        .unwrap();
+    assert!(report.decision_notice.is_some());
+    assert_eq!(std::fs::read(&log).unwrap(), original);
+    assert!(editor.app.focused().standing_decisions().is_err());
+}
