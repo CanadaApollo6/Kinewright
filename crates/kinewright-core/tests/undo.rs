@@ -1405,7 +1405,7 @@ fn every_growing_kind_reaches_the_document_limit() {
         }
     }
     eprintln!("GROWING_KIND_COVERAGE {} {growing:?}", growing.len());
-    let non_growing: BTreeSet<_> = [
+    let non_growing = BTreeSet::from([
         "ClearEffectKeyframes",
         "DeleteClip",
         "RemoveAudioBus",
@@ -1414,8 +1414,8 @@ fn every_growing_kind_reaches_the_document_limit() {
         "RemoveEffect",
         "RemoveEffectKeyframe",
         "RemoveLutAsset",
-        "RemoveModelAsset",
         "RemoveMarker",
+        "RemoveModelAsset",
         "RemoveStringOut",
         "RemoveSyncGroup",
         "RemoveTrack",
@@ -1423,13 +1423,10 @@ fn every_growing_kind_reaches_the_document_limit() {
         "RippleDeleteClip",
         "TrimRemappedClip",
         "UnlinkClips",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect();
+    ]);
     let expected: BTreeSet<_> = oracle::operation_cases()
         .into_keys()
-        .filter(|k| !non_growing.contains(k))
+        .filter(|k| !non_growing.contains(k.as_str()))
         .collect();
     assert_eq!(growing, expected, "EVERY_GROWING_KIND_COVERED");
 }
