@@ -32,8 +32,14 @@ impl Plane {
             return None;
         }
         let scale = camera.placement.x_axis.truncate().length();
-        let height = scale * (model.scene.floor_y() + value(|f| f.height_basis_points) / 10_000.);
-        let angle = value(|f| f.tilt_tenths) / 10.0;
+        let offset = value(|f| f.height_basis_points) / 10_000.;
+        let (height, angle) = match model.camera {
+            Some(crate::model::View::Matched(_)) => (-1. + scale * offset, 0.),
+            _ => (
+                scale * (model.scene.floor_y() + offset),
+                value(|f| f.tilt_tenths) / 10.,
+            ),
+        };
         let (sin, cos) = angle.to_radians().sin_cos();
         let light = Vec3::from_slice(&camera.key);
         let incidence = cos * light.y - sin * light.z;

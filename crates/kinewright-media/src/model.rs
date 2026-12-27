@@ -81,11 +81,19 @@ pub(crate) struct Draw {
     pub mirrored: bool,
 }
 
+/// File poses vary across samples. A matched calibration is fixed to the
+/// plate and resolves the foot of each pose on the same reference plane.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum View {
+    File(CameraPose),
+    Matched(kinewright_core::MatchedCamera),
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelFrame {
     pub(crate) scene: Arc<Scene>,
     pub(crate) draws: Arc<[Draw]>,
-    pub(crate) camera: Option<CameraPose>,
+    pub(crate) camera: Option<View>,
     pub(crate) exposure: Option<Arc<exposure::Exposure>>,
     pub(crate) look: kinewright_core::ModelLook,
     pub(crate) floor: Option<kinewright_core::ModelFloorLook>,

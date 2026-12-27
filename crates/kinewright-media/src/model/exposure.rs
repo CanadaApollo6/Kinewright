@@ -92,9 +92,9 @@ impl Exposure {
             let seconds = self.seconds + self.frame_duration * (f64::from(ticks) / 5760.);
             let draws = model.scene.exposure_pose(seconds, self.seconds)?.into();
             let camera = match &self.camera {
-                Some(ModelCamera::File { key }) => {
-                    Some(model.scene.camera_pose(key, seconds, self.seconds)?)
-                }
+                Some(ModelCamera::File { key }) => Some(super::View::File(
+                    model.scene.camera_pose(key, seconds, self.seconds)?,
+                )),
                 _ => model.camera,
             };
             let pose = ModelFrame {

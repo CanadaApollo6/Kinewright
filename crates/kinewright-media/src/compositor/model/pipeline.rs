@@ -6,7 +6,7 @@ use kinewright_core::MediaError;
 use super::super::OUTPUT_FORMAT;
 use crate::{
     color_pipeline::GradeDomain,
-    model::{CameraPose, Material, ModelFrame, Texture, Vertex, exposure::Endpoint},
+    model::{CameraPose, Material, ModelFrame, Texture, Vertex, View, exposure::Endpoint},
 };
 
 pub(super) const SAMPLES: u32 = 4;
@@ -110,10 +110,48 @@ impl Camera {
                 GradeDomain::Hdr2020 { gamma, .. } => gamma.recip() - 1.0,
             },
         };
-        if let Some(pose) = model.camera {
-            camera.use_file(pose, size)?;
+        match model.camera {
+            None => {}
+            Some(View::File(pose)) => camera.use_file(pose, size)?,
+            Some(View::Matched(calibration)) => {
+                let view = calibration
+                    .view(size)
+                    .map_err(|reason| MediaError::Backend(reason.to_string()))?;
+                let anchor = [
+                    f64::from(value(|l| l.x_basis_points)) * f64::from(size.0) / 10_000.,
+                    f64::from(value(|l| l.y_basis_points)) * f64::from(size.1) / 10_000.,
+                ];
+                camera.use_match(&view, anchor, model.scene.floor_y());
+            }
         }
         Ok(camera)
+    }
+
+    fn use_match(
+        &mut self,
+        view: &kinewright_core::perspective::ReconstructedView,
+        anchor: [f64; 2],
+        foot: f32,
+    ) {
+        let basis = DMat3::from_cols_array_2d(&view.basis().room_to_eye_cols());
+        self.rotation = DQuat::from_mat3(&basis).as_quat();
+        self.projection = DVec4::from_array(view.projection_params())
+            .as_vec4()
+            .to_array();
+        self.eye = Vec3::ZERO;
+        // The eye sits one unit above the reference plane. Rotate and scale
+        // about the bind foot before moving it to the anchor ray's hit.
+        self.placement = match view.floor_contact_px(anchor) {
+            Ok(hit) => {
+                let [x, z] = hit.room_xz;
+                Mat4::from_translation(DVec3::new(x, -1., z).as_vec3())
+                    * self.placement
+                    * Mat4::from_translation(-Vec3::Y * foot)
+            }
+            // The ray can miss while the anchor is animated across the horizon.
+            // An empty pose contributes transparent black during an exposure.
+            Err(_) => Mat4::ZERO,
+        };
     }
 
     fn use_file(&mut self, pose: CameraPose, size: (u32, u32)) -> Result<(), MediaError> {

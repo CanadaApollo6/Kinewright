@@ -213,6 +213,11 @@ pub(crate) fn overhang(
     }))
 }
 
+/// Continuous program pixels to centred layer pixels, before crop and reframe.
+pub(crate) fn inverse_rows(layer: &LayerParams, size: [f64; 2]) -> [[f64; 3]; 2] {
+    Inverse::of(layer, size).0
+}
+
 pub(crate) fn source_pixel(
     layer: &LayerParams,
     frame: (u32, u32),

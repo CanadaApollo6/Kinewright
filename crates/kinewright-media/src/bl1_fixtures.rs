@@ -88,9 +88,10 @@ fn split(mut project: Document) -> Document {
     project
 }
 
-#[test]
-fn model_pose_and_keys_keep_the_original_clock_in_a_split_shot() {
-    let original = project(ModelAsset {
+mod perspective;
+
+fn animated_project() -> Document {
+    project(ModelAsset {
         id: ModelAssetId(1),
         sha256: "a".repeat(64),
         byte_len: 256,
@@ -101,7 +102,12 @@ fn model_pose_and_keys_keep_the_original_clock_in_a_split_shot() {
         triangles: 1,
         animation: Some("Roll".into()),
         ignored_extensions: vec![],
-    });
+    })
+}
+
+#[test]
+fn model_pose_and_keys_keep_the_original_clock_in_a_split_shot() {
+    let original = animated_project();
     let cut = split(original.clone());
     let nested = grouped(&cut, 1, &[1, 2, 3]);
     for i in 10..47 {

@@ -241,9 +241,12 @@ impl ModelCache {
         let draws = scene.pose(seconds)?.into();
         let camera = match &layer.camera {
             Some(kinewright_core::ModelCamera::File { key }) => {
-                Some(scene.camera_pose(key, seconds, seconds)?)
+                Some(super::View::File(scene.camera_pose(key, seconds, seconds)?))
             }
-            _ => None,
+            Some(kinewright_core::ModelCamera::Matched(camera)) => {
+                Some(super::View::Matched(*camera))
+            }
+            None => None,
         };
         check(grant, cancelled())?;
         Ok(ModelFrame {
