@@ -579,6 +579,16 @@ impl ProjectSession {
             .as_ref()
             .and_then(kinewright_agent::McpServer::export_queue);
         session.publish_project_path_to_agents();
+        if !session.sidecar_suspended
+            && !session.recovery_suspended
+            && !session.is_owned()
+            && let Some(owner) = session.sidecar.authority.as_ref()
+        {
+            session
+                .sidecar
+                .decisions
+                .load(owner, &session.source_admission);
+        }
         Ok(session)
     }
 

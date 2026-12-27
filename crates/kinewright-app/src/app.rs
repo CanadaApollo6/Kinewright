@@ -48,6 +48,7 @@ use crate::{
 };
 
 pub(crate) mod blender;
+pub(crate) mod decisions;
 pub(crate) mod model_workflow;
 mod motion_dialog;
 mod motion_library;
@@ -1849,8 +1850,9 @@ impl KinewrightApp {
             }
             Ok(_) => {}
         }
-        let write = || {
-            let session = self.focused();
+
+        let mut write = || {
+            let session = self.focused_mut();
             let path_update = save_as
                 .then(|| {
                     session.agent_project_path.try_write().map_err(|_| {
@@ -1861,12 +1863,14 @@ impl KinewrightApp {
             let histories: Vec<_> = std::iter::once(session.core.clone())
                 .chain(session.threads.iter().map(|thread| thread.branch.core()))
                 .collect();
-            let report = kinewright_project::project::write_project_bytes_with_history(
+            let report = kinewright_project::project::write_local_project(
                 &json,
                 to_write,
                 &writer,
                 previous_store.as_ref(),
                 &histories,
+                old_writer.as_ref(),
+                &mut session.sidecar.decisions,
             )?;
             if let Some(mut slot) = path_update {
                 *slot = Some(writer.resolved_identity().to_path_buf());
@@ -1881,6 +1885,7 @@ impl KinewrightApp {
                 self.focused_mut().project_path = old_path;
                 self.focused_mut().sidecar_suspended = was_suspended;
                 self.focused_mut().recovery_suspended = was_recovery_suspended;
+
                 return Err(error);
             }
         };
@@ -1903,6 +1908,7 @@ impl KinewrightApp {
         }
         report.path = path.to_path_buf();
         self.adopt_saved_path(path, &new_digest, document);
+
         if let Some(reason) = &report.lut_store_error {
             // Appendix B row 3: the project **was** saved.
             self.note_label(
@@ -2018,7 +2024,10 @@ impl KinewrightApp {
         }
         match self.write_project(&path) {
             Ok(report) => {
-                self.status = format!("Saved {}", report.path.display());
+                self.status = report
+                    .decision_notice
+                    .clone()
+                    .unwrap_or_else(|| format!("Saved {}", report.path.display()));
                 if let Some(summary) = report.copy_failure_summary() {
                     // Appendix B row 4.
                     self.note_label(
