@@ -39,6 +39,8 @@ mod media_workflow;
 mod mixer_pane_ui;
 mod mixer_ui;
 mod parent_ui;
+#[cfg(test)]
+mod particles_ui_tests;
 mod performance;
 mod presenter;
 mod preview_ui;
