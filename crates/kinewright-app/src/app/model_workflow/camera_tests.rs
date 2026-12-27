@@ -19,6 +19,15 @@ pub(super) const DEMO: CompositeId = CompositeId(1);
 const INSERT: CompositeId = CompositeId(2);
 
 pub(super) fn camera_bench(dir: &TempDirectory, legacy: bool, nested: bool) -> (Bench, String) {
+    camera_scene(dir, legacy, nested, |_| {})
+}
+
+pub(super) fn camera_scene(
+    dir: &TempDirectory,
+    legacy: bool,
+    nested: bool,
+    prepare: impl FnOnce(&mut kinewright_core::Document),
+) -> (Bench, String) {
     let path = dir.path("edit.kinewright");
     let source = dir.path("Display.glb");
     fs::write(&source, model_camera_fixture()).unwrap();
@@ -54,15 +63,21 @@ pub(super) fn camera_bench(dir: &TempDirectory, legacy: bool, nested: bool) -> (
         .apply(&mut doc)
         .unwrap();
     }
+    prepare(&mut doc);
     fs::write(
         &path,
         kinewright_project::serialize_project_document(&doc).unwrap(),
     )
     .unwrap();
-    let mut bench = Bench::on(crate::shapes_ui::tests::project());
-    bench.app.open_project(&path);
-    bench.settle();
+    let bench = open_camera_scene(dir, nested);
     assert_eq!(*bench.document(), doc);
+    (bench, camera)
+}
+
+pub(super) fn open_camera_scene(dir: &TempDirectory, nested: bool) -> Bench {
+    let mut bench = Bench::on(crate::shapes_ui::tests::project());
+    bench.app.open_project(&dir.path("edit.kinewright"));
+    bench.settle();
     if nested {
         bench.app.open_shot(INSERT);
         bench.settle();
@@ -71,7 +86,7 @@ pub(super) fn camera_bench(dir: &TempDirectory, legacy: bool, nested: bool) -> (
     bench.app.focused_mut().position = TimeCode(30);
     bench.screen.y = 2500.;
     bind_picture(&mut bench);
-    (bench, camera)
+    bench
 }
 
 pub(super) fn choose_dolly(bench: &mut Bench) {
@@ -179,8 +194,8 @@ fn model_camera_clip_copy_preserves_camera_screen_and_keyed_shutter() {
 }
 
 #[test]
-fn model_camera_legacy_discovery_drops_a_result_after_selection_or_revision_changes() {
-    for selection in [true, false] {
+fn model_camera_legacy_discovery_drops_a_result_after_selection_revision_or_grant_changes() {
+    for change in ["selection", "revision", "grant"] {
         let dir = TempDirectory::new("camera-stale");
         let (mut bench, _) = camera_bench(&dir, true, false);
         let hold = bench.app.focused().legacy_media().unwrap().hold_work();
@@ -188,10 +203,11 @@ fn model_camera_legacy_discovery_drops_a_result_after_selection_or_revision_chan
         bench.frame(Vec::new(), KinewrightApp::inspector);
         assert!(bench.app.focused().models.discovering.is_some());
         hold.wait(1);
-        if selection {
-            bench.app.focused_mut().selected_clip = None;
-        } else {
-            bench.add_marker();
+        match change {
+            "selection" => bench.app.focused_mut().selected_clip = None,
+            "revision" => bench.add_marker(),
+            "grant" => bench.app.focused().source_admission.revoke_legacy_media(),
+            _ => unreachable!(),
         }
         bench.settle();
         let before = bench.document();
@@ -290,5 +306,21 @@ fn model_camera_legacy_discovery_refuses_a_modified_saved_glb() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(bench.rect("model_camera_file:0").is_none());
+    assert_eq!(bench.document(), before);
+}
+
+#[test]
+fn model_camera_fast_light_click_never_requests_a_surface_pick() {
+    use crate::graphic_copy_ui::tests::button;
+    let dir = TempDirectory::new("camera-click");
+    let (mut bench, _) = camera_bench(&dir, false, false);
+    let before = bench.document();
+    picture(&mut bench);
+    let light = bench.rect("model_light").unwrap().center();
+    bench.frame(vec![egui::Event::PointerMoved(light)], viewer);
+    bench.frame(vec![button(light, true), button(light, false)], viewer);
+    assert!(bench.app.focused().models.picking.is_none());
+    assert!(bench.app.focused().models.pick.is_none());
+    bench.settle();
     assert_eq!(bench.document(), before);
 }

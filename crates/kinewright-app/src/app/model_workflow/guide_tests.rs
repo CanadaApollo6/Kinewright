@@ -1,0 +1,306 @@
+use eframe::egui;
+use kinewright_core::{EffectId, ModelCamera, Operation, TimeCode};
+use kinewright_media::test_support::TempDirectory;
+
+use super::{
+    camera_tests::{DEMO, camera_bench, camera_scene, choose_dolly, open_camera_scene},
+    screen_tests::{bind_picture, picture, viewer},
+};
+use crate::{
+    app::KinewrightApp,
+    graphic_copy_ui::tests::Bench,
+    inspector_ui::model_tests::{MODEL, enter, key, model},
+    shapes_ui::tests::effect,
+};
+
+fn start(bench: &mut Bench) -> egui::Rect {
+    bind_picture(bench);
+    bench.press("model_match", KinewrightApp::inspector);
+    let image = picture(bench);
+    assert!(bench.rect("model_ring").is_none());
+    assert!(bench.rect("model_light").is_none());
+    image
+}
+
+// A floor rectangle projected with a 36 mm lens at 23° tilt, 37° yaw and 8° roll.
+fn rectangle(image: egui::Rect, dx: f32) -> [egui::Pos2; 4] {
+    [
+        [1_077.068_2, 957.306_76],
+        [1_508.543, 664.866],
+        [1_122.826_2, 542.452],
+        [716.959_7, 741.697_8],
+    ]
+    .map(|[x, y]| image.min + image.size() * egui::vec2((x + dx) / 1920., y / 1080.))
+}
+
+fn draw(bench: &mut Bench, [a, b, c, d]: [egui::Pos2; 4]) {
+    bench.drag(a, a, viewer);
+    bench.drag(b, b, viewer);
+    for (start, end) in [(d, c), (b, c), (a, d)] {
+        bench.drag(start, end, viewer);
+    }
+    bench.settle();
+    picture(bench);
+    assert_eq!(bench.rects("model_guide").len(), 4);
+    assert!(bench.app.focused().models.picking.is_none());
+}
+
+#[test]
+fn model_camera_match_opens_on_the_picture_instead_of_dragging_the_layer() {
+    let dir = TempDirectory::new("camera-guides");
+    let (mut bench, _) = camera_bench(&dir, false, false);
+    let before = bench.document();
+    bench.app.playing = true;
+    let image = start(&mut bench);
+    assert!(!bench.app.playing);
+    let from = image.center();
+    bench.drag(from, from + egui::vec2(40., 10.), viewer);
+    bench.drag(from, from, viewer);
+    assert!(bench.app.focused().models.picking.is_none());
+    bench.settle();
+    assert_eq!(before, bench.document());
+    bench.press("model_cancel", KinewrightApp::inspector);
+    picture(&mut bench);
+    assert!(bench.rect("model_ring").is_some());
+    assert_eq!(before, bench.document());
+}
+
+#[test]
+fn model_camera_match_grid_survives_confirm_and_placement_on_main_and_in_a_shot() {
+    for nested in [false, true] {
+        let dir = TempDirectory::new("camera-match");
+        let (mut bench, _) = camera_bench(&dir, false, nested);
+        bench.press("model_shutter", KinewrightApp::inspector);
+        bench.settle();
+        enter(&mut bench, "shutter_degrees", "135");
+        key(&mut bench, "shutter_degrees");
+        bench.app.send_operation(Operation::AddEffect {
+            clip: MODEL,
+            effect: effect(EffectId(10), "transform", &[("x_percent", -10)]),
+        });
+        bench.settle();
+        if !nested {
+            let plate = bench.document().tracks[0].clips[0].id;
+            bench.app.send_operation(Operation::AddEffect {
+                clip: plate,
+                effect: effect(EffectId(11), "transform", &[("x_percent", 5)]),
+            });
+            bench.settle();
+        }
+        let before = bench.document();
+        let source = model(&bench).clone();
+        let image = start(&mut bench);
+        draw(&mut bench, rectangle(image, if nested { 0. } else { 96. }));
+        let grid = bench.rects("model_grid");
+        assert!(grid.len() > 2);
+        assert_eq!(bench.document(), before);
+        bench.press("model_confirm", KinewrightApp::inspector);
+        bench.settle();
+        let matched = bench.document();
+        let Some(ModelCamera::Matched(camera)) = model(&bench).content.model_camera() else {
+            panic!("{}", bench.app.status);
+        };
+        assert!(camera.lens_um.abs_diff(36_000) < 3, "{camera:?}");
+        assert!(camera.tilt_mdeg.abs_diff(23_000) < 2);
+        assert!(camera.yaw_mdeg.abs_diff(37_000) < 2);
+        assert!(camera.roll_mdeg.abs_diff(8_000) < 2);
+        assert_eq!(camera.center_x_ppm, if nested { 600_000 } else { 650_000 });
+        assert_eq!(camera.center_y_ppm, 500_000);
+        assert_eq!(model(&bench).effects, source.effects);
+        assert_eq!(
+            model(&bench).content.model_screen(),
+            source.content.model_screen()
+        );
+        bind_picture(&mut bench);
+        picture(&mut bench);
+        assert_eq!(bench.rects("model_grid"), grid);
+        let from = bench.rect("model_ring").unwrap().center();
+        bench.drag(from, from + egui::vec2(24., 12.), viewer);
+        bench.settle();
+        assert_ne!(model(&bench).effects, source.effects);
+        bind_picture(&mut bench);
+        picture(&mut bench);
+        assert_eq!(bench.rects("model_grid"), grid);
+        for expected in [matched, before] {
+            bench.app.undo();
+            bench.settle();
+            assert_eq!(bench.document(), expected);
+        }
+    }
+}
+
+#[test]
+fn model_camera_bad_guides_can_be_repaired_and_cancelled_after_a_valid_fit() {
+    let dir = TempDirectory::new("camera-repair");
+    let (mut bench, _) = camera_bench(&dir, false, false);
+    let before = bench.document();
+    let image = start(&mut bench);
+    let [a, b, c, d] = rectangle(image, 0.);
+    let bad = a + (c - b) * 0.8;
+    for (start, end) in [(a, b), (d, c), (b, c), (a, bad)] {
+        bench.drag(start, end, viewer);
+    }
+    picture(&mut bench);
+    assert!(bench.rect("model_grid").is_none());
+    bench.press("model_confirm", KinewrightApp::inspector);
+    bench.settle();
+    assert_eq!(before, bench.document());
+    bench.drag(bad, d, viewer);
+    picture(&mut bench);
+    assert!(bench.rect("model_grid").is_some());
+    bench.frame(
+        vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        viewer,
+    );
+    bench.settle();
+    picture(&mut bench);
+    assert!(bench.rect("model_ring").is_some());
+    assert!(bench.rect("model_grid").is_none());
+    assert_eq!(bench.document(), before);
+}
+
+#[test]
+fn model_camera_match_drops_a_stale_frame_revision_selection_or_grant() {
+    let dir = TempDirectory::new("camera-stale-match");
+    let (mut bench, _) = camera_bench(&dir, false, false);
+    for change in ["time", "seek", "revision", "clip", "grant"] {
+        bench.app.focused_mut().selected_clip = Some(MODEL);
+        bench.app.focused_mut().position = TimeCode(30);
+        let image = start(&mut bench);
+        draw(&mut bench, rectangle(image, 0.));
+        assert!(bench.rect("model_grid").is_some());
+        match change {
+            "time" => bench.app.focused_mut().position = TimeCode(31),
+            "seek" => bench.app.seek_to(TimeCode(30)),
+            "revision" => bench.add_marker(),
+            "clip" => bench.app.focused_mut().selected_clip = None,
+            "grant" => bench.app.focused().source_admission.revoke_legacy_media(),
+            _ => unreachable!(),
+        }
+        bench.settle();
+        picture(&mut bench);
+        assert!(bench.rect("model_grid").is_none(), "{change}");
+        bench.frame(Vec::new(), KinewrightApp::inspector);
+        assert!(bench.rect("model_confirm").is_none(), "{change}");
+        assert!(model(&bench).content.model_camera().is_none());
+    }
+}
+
+#[test]
+fn model_camera_overlap_requires_an_optical_centre_and_allows_offscreen_input() {
+    use kinewright_core::{TrackId, TrackKind};
+    let dir = TempDirectory::new("camera-centre");
+    let (mut bench, _) = camera_scene(&dir, false, false, |doc| {
+        let track = TrackId(20);
+        doc.tracks
+            .insert(0, crate::timeline_ui::empty_track(track, TrackKind::Video));
+        Operation::AddCompositeClip {
+            track,
+            composite: DEMO,
+            at: TimeCode::ZERO,
+            source: TimeCode::ZERO..TimeCode(100),
+        }
+        .apply(doc)
+        .unwrap();
+    });
+    let image = start(&mut bench);
+    // All four corners lie below the optical centre, one pixel above the frame.
+    let shifted = rectangle(image, 0.).map(|p| p - egui::vec2(0., image.height() * 541. / 1080.));
+    draw(&mut bench, shifted);
+    assert!(bench.rect("model_grid").is_none());
+    bench.frame(Vec::new(), KinewrightApp::inspector);
+    assert!(bench.shows("optical centre"));
+    bench.press("model_optical", KinewrightApp::inspector);
+    enter(&mut bench, "model_optical_y", "-1");
+    picture(&mut bench);
+    assert!(bench.rect("model_grid").is_some());
+    bench.press("model_confirm", KinewrightApp::inspector);
+    bench.settle();
+    let Some(ModelCamera::Matched(camera)) = model(&bench).content.model_camera() else {
+        panic!("{}", bench.app.status)
+    };
+    assert_eq!(camera.center_y_ppm, -926);
+    assert!(camera.lens_um.abs_diff(36_000) < 3);
+}
+
+#[test]
+fn model_camera_matching_over_a_file_camera_survives_save_and_reopen_in_a_shot() {
+    let dir = TempDirectory::new("camera-save");
+    let (mut bench, _) = camera_bench(&dir, false, true);
+    enter(&mut bench, "lens_mm", "85");
+    bench.press("model_floor", KinewrightApp::inspector);
+    bench.settle();
+    enter(&mut bench, "tilt_tenths", "19.5");
+    let fitted = model(&bench).clone();
+    choose_dolly(&mut bench);
+    let with_file = bench.document();
+    let image = start(&mut bench);
+    let corners = rectangle(image, 0.);
+    draw(&mut bench, corners);
+    assert!(bench.rect("model_grid").is_some());
+    bench.press("model_line:0", KinewrightApp::inspector);
+    // The first and fourth edges meet here. The selected edge owns this endpoint.
+    let moved = corners[0] + (corners[1] - corners[0]) * 0.1;
+    bench.drag(corners[0], moved, viewer);
+    picture(&mut bench);
+    let edited = bench.rects("model_guide")[0];
+    let expected = egui::Rect::from_two_pos(moved, corners[1]);
+    assert!(edited.min.distance(expected.min) < 0.001);
+    assert!(edited.max.distance(expected.max) < 0.001);
+    let grid = bench.rects("model_grid");
+    assert!(!grid.is_empty());
+    bench.press("model_confirm", KinewrightApp::inspector);
+    bench.settle();
+    let matched = bench.document();
+    assert!(matches!(
+        model(&bench).content.model_camera(),
+        Some(ModelCamera::Matched(_))
+    ));
+    assert_eq!(model(&bench).effects, fitted.effects);
+    bench.app.undo();
+    bench.settle();
+    assert_eq!(bench.document(), with_file);
+    bench.app.redo();
+    bench.settle();
+    assert_eq!(bench.document(), matched);
+    bench
+        .app
+        .write_project(&dir.path("edit.kinewright"))
+        .unwrap();
+    drop(bench);
+    let mut bench = open_camera_scene(&dir, true);
+    assert_eq!(bench.document(), matched);
+    picture(&mut bench);
+    assert_eq!(bench.rects("model_grid"), grid);
+    bench.press("model_camera", KinewrightApp::inspector);
+    bench.press("model_camera_fitted", KinewrightApp::inspector);
+    bench.settle();
+    assert_eq!(model(&bench), &fitted);
+    bench.frame(Vec::new(), KinewrightApp::inspector);
+    assert!(bench.rect("lens_mm").is_some() && bench.rect("tilt_tenths").is_some());
+}
+
+#[test]
+fn model_camera_rejects_an_old_picture_and_quits_when_the_open_timeline_changes() {
+    let dir = TempDirectory::new("camera-stale-timeline");
+    let (mut bench, _) = camera_bench(&dir, false, false);
+    let before = bench.document();
+    bench.app.seek_to(TimeCode(30));
+    bench.press("model_match", KinewrightApp::inspector);
+    bench.frame(Vec::new(), KinewrightApp::inspector);
+    assert!(bench.rect("model_confirm").is_none());
+    let image = start(&mut bench);
+    draw(&mut bench, rectangle(image, 0.));
+    assert!(bench.rect("model_grid").is_some());
+    bench.app.open_shot(DEMO);
+    bench.settle();
+    assert_eq!(bench.app.focused().open_timeline(), DEMO);
+    assert!(bench.app.focused().models.matching.is_none());
+    assert_eq!(bench.document(), before);
+}

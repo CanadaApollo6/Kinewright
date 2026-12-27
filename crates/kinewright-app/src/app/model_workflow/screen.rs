@@ -63,7 +63,7 @@ impl KinewrightApp {
         })
     }
 
-    pub(crate) fn model_part_gesture(
+    pub(crate) fn queue_model_part_pick(
         &mut self,
         ui: &egui::Ui,
         response: &egui::Response,
@@ -116,10 +116,9 @@ impl KinewrightApp {
         self.hold_the_picture();
         pick.state = State::Queued(pixel);
         self.focused_mut().models.pick = Some(pick);
-        self.poll_model_pick(ui.ctx());
     }
 
-    pub(in crate::app) fn poll_model_pick(&mut self, ctx: &egui::Context) {
+    pub(crate) fn poll_model_pick(&mut self, ctx: &egui::Context) {
         let session = self.focused_mut();
         if session
             .models

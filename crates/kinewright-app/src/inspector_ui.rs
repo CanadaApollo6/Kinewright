@@ -1655,6 +1655,9 @@ impl KinewrightApp {
             _ => "Adjustment",
         };
         ui.label(egui::RichText::new(kind).font(theme::semibold(type_size::BODY)));
+        if clip.content.model_asset().is_some() && self.camera_match_controls(ui, clip) {
+            return;
+        }
         let duration = document.clip_duration(clip).unwrap_or(TimeCode::ZERO);
         data_row(ui, "Duration", &frame_readout(duration, document.fps));
         let mut pending = InspectorEdits::default();

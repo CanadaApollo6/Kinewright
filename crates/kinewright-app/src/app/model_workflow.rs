@@ -23,6 +23,7 @@ use crate::{
 };
 
 mod camera;
+mod guides;
 mod screen;
 
 pub(super) fn missing_assignment(error: &kinewright_core::OpError) -> Option<String> {
@@ -84,6 +85,7 @@ impl ModelView {
 pub(crate) struct ModelWorkflow {
     pick: Option<screen::Pick>,
     cameras: Option<camera::Catalog>,
+    matching: Option<guides::Match>,
     discovering: Option<camera::Worker>,
     picking: Option<screen::Worker>,
     queue: VecDeque<Import>,
@@ -160,6 +162,7 @@ impl ModelWorkflow {
     pub(super) fn clear_view(&mut self) {
         self.cancel_pick();
         self.cameras = None;
+        self.matching = None;
     }
 
     pub(crate) fn cancel_pick(&mut self) {
@@ -627,6 +630,8 @@ impl KinewrightApp {
 
 #[cfg(test)]
 mod camera_tests;
+#[cfg(test)]
+mod guide_tests;
 #[cfg(test)]
 mod screen_tests;
 #[cfg(test)]

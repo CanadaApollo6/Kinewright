@@ -38,6 +38,44 @@ fn camera_name(key: &str, keys: &[String]) -> String {
     }
 }
 
+enum Choice {
+    Set(Option<ModelCamera>),
+    Inspect,
+    Match,
+}
+
+fn options(
+    ui: &mut egui::Ui,
+    current: Option<&ModelCamera>,
+    keys: Option<&[String]>,
+    catalog: Option<&Catalog>,
+) -> Option<Choice> {
+    let reset = ui.selectable_label(current.is_none(), "Fitted");
+    record_strip_rect("model_camera_fitted", reset.rect);
+    if reset.clicked() && current.is_some() {
+        return Some(Choice::Set(None));
+    }
+    if matches!(current, Some(ModelCamera::Matched(_))) {
+        let _ = ui.selectable_label(true, "Matched");
+    }
+    if let Some(keys) = keys {
+        for (i, key) in keys.iter().enumerate() {
+            let active = matches!(current, Some(ModelCamera::File { key: held }) if key == held);
+            let item = ui.selectable_label(active, camera_name(key, keys));
+            record_keyed_rect("model_camera_file", u64::try_from(i).unwrap(), item.rect);
+            if item.clicked() && !active {
+                return Some(Choice::Set(Some(ModelCamera::File { key: key.clone() })));
+            }
+        }
+    } else if matches!(catalog.map(|list| &list.state), Some(Discovery::Failed)) {
+        return ui.button("Retry").clicked().then_some(Choice::Inspect);
+    } else {
+        ui.spinner();
+        return catalog.is_none().then_some(Choice::Inspect);
+    }
+    None
+}
+
 impl KinewrightApp {
     fn discover_model_cameras(&mut self, ctx: &egui::Context, asset: ModelAsset) {
         let session = self.focused();
@@ -131,48 +169,39 @@ impl KinewrightApp {
             Some(ModelCamera::Matched(_)) => "Matched".into(),
             Some(ModelCamera::File { key }) => camera_name(key, keys.unwrap_or_default()),
         };
-        let mut choice = None;
-        let mut inspect = false;
         let allowed = !session.history_pending() && session.model_access().is_ok();
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Camera");
-            ui.add_enabled_ui(allowed, |ui| {
-                let combo = egui::ComboBox::from_id_salt(("model-camera", session.id, clip.id, session.revision.0))
-                    .selected_text(selected)
-                    .show_ui(ui, |ui| {
-                        let reset = ui.selectable_label(current.is_none(), "Fitted");
-                        record_strip_rect("model_camera_fitted", reset.rect);
-                        if reset.clicked() && current.is_some() {
-                            choice = Some(None);
-                        }
-                        if matches!(current, Some(ModelCamera::Matched(_))) {
-                            let _ = ui.selectable_label(true, "Matched");
-                        }
-                        if let Some(keys) = keys {
-                            for (i, key) in keys.iter().enumerate() {
-                                let active = matches!(current, Some(ModelCamera::File { key: held }) if key == held);
-                                let item = ui.selectable_label(active, camera_name(key, keys));
-                                record_keyed_rect("model_camera_file", u64::try_from(i).unwrap(), item.rect);
-                                if item.clicked() && !active {
-                                    choice = Some(Some(ModelCamera::File {key: key.clone()}));
-                                }
-                            }
-                        } else if matches!(catalog.map(|list| &list.state), Some(Discovery::Failed)) {
-                            inspect = ui.button("Retry").clicked();
-                        } else {
-                            ui.spinner();
-                            inspect = catalog.is_none();
-                        }
-                    });
-                record_strip_rect("model_camera", combo.response.rect);
-            });
-        });
-        if let Some(camera) = choice {
-            self.set_model_camera(clip, camera);
-        } else if allowed && inspect {
-            let asset = asset.clone();
-            self.hold_the_picture();
-            self.discover_model_cameras(ui.ctx(), asset);
+        let choice = ui
+            .add_enabled_ui(allowed, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Camera");
+                    let id = ("model-camera", session.id, clip.id, session.revision.0);
+                    let combo = egui::ComboBox::from_id_salt(id)
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| options(ui, current, keys, catalog));
+                    record_strip_rect("model_camera", combo.response.rect);
+                    let button = ui.add_enabled(
+                        self.can_match_camera(),
+                        egui::Button::new("Match perspective").small(),
+                    );
+                    record_strip_rect("model_match", button.rect);
+                    if button.clicked() {
+                        Some(Choice::Match)
+                    } else {
+                        combo.inner.flatten()
+                    }
+                })
+                .inner
+            })
+            .inner;
+        match choice {
+            Some(Choice::Match) => self.start_camera_match(clip.id),
+            Some(Choice::Set(camera)) => self.set_model_camera(clip, camera),
+            Some(Choice::Inspect) if allowed => {
+                let asset = asset.clone();
+                self.hold_the_picture();
+                self.discover_model_cameras(ui.ctx(), asset);
+            }
+            _ => {}
         }
     }
 
