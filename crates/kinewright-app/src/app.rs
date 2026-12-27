@@ -4124,7 +4124,9 @@ impl KinewrightApp {
                         live_audio_change(journal_command.as_ref(), &previous_view, &view)
                     };
                     if previous_document.model_assets != doc.model_assets {
-                        self.projects[project_index].models.refresh();
+                        self.projects[project_index]
+                            .models
+                            .catalog_changed(&doc.model_assets);
                         self.publish_models(project_index);
                     }
                     if previous_document.lut_assets != doc.lut_assets {

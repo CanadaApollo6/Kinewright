@@ -42,6 +42,7 @@ struct Import {
 
 #[derive(Default)]
 struct Checks {
+    imported: Option<ModelAsset>,
     status: BTreeMap<ModelAssetId, Status>,
     pending: Option<mpsc::Receiver<BTreeMap<ModelAssetId, Status>>>,
     next: Option<Instant>,
@@ -102,6 +103,21 @@ impl ModelWorkflow {
 
     pub(crate) fn refresh(&mut self) {
         self.checks = Checks::default();
+    }
+
+    pub(super) fn catalog_changed(&mut self, assets: &[ModelAsset]) {
+        let imported = self.checks.imported.take();
+        self.refresh();
+        if let Some(asset) = imported.filter(|asset| assets.contains(asset)) {
+            self.checks.status.insert(asset.id, Status::default());
+        }
+    }
+
+    fn available(&self, id: ModelAssetId) -> bool {
+        self.checks
+            .status
+            .get(&id)
+            .is_some_and(|card| card.missing.is_none())
     }
 
     fn authorized(&self, asset: &ModelAsset) -> bool {
@@ -298,6 +314,7 @@ impl KinewrightApp {
             .entry(asset.sha256.clone())
             .or_default()
             .insert(request.source);
+        let imported = asset.clone();
         let command = if let Some((_, expected)) = request.update {
             Command::DoIfRevision {
                 expected,
@@ -324,6 +341,8 @@ impl KinewrightApp {
                 IncidentSubject::Project,
                 "Core stopped while importing a model",
             );
+        } else {
+            project.models.checks.imported = Some(imported);
         }
     }
 }
@@ -454,7 +473,7 @@ impl KinewrightApp {
                 rect.set_bottom(top);
             }
             record_strip_rect("model_card", rect);
-            if unavailable.is_none() && missing.is_none() {
+            if unavailable.is_none() && session.models.available(asset.id) {
                 let card = ui.interact(
                     rect,
                     ui.make_persistent_id(("model-card", session.id, asset.id)),
@@ -513,6 +532,10 @@ impl KinewrightApp {
             || session.model_access().is_err()
         {
             self.status = "The project changed. Drag the model again.".into();
+            return;
+        }
+        if !session.models.available(drag.asset) {
+            self.status = "Model unavailable.".into();
             return;
         }
         let plan = crate::shapes_ui::add_layer(session.view(), at, |track, duration| {
