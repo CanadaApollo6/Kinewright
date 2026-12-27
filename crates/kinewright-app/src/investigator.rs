@@ -2459,7 +2459,8 @@ mod tests {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or("");
-            let sends_here = production.matches("send_user_message(").count();
+            let sends_here = production.matches("send_user_message(").count()
+                + production.matches("send_user_turn(").count();
             sends += sends_here;
             if name == "chat_ui.rs" {
                 chat_sends += sends_here;

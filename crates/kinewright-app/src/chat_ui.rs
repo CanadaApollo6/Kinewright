@@ -3256,8 +3256,52 @@ fn agent_error_display(project_name: &str, error: &str) -> (ChatEntry, String) {
 }
 
 #[cfg(test)]
+pub(crate) use tests::listen;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::graphic_copy_ui::tests::Bench;
+    use crossbeam_channel::{Receiver, Sender, unbounded};
+    use kinewright_core::HarnessId;
+    use std::path::PathBuf;
+
+    /// An agent session that only notes what it was sent.
+    struct Listener {
+        sent: Sender<String>,
+        events: Receiver<AgentEvent>,
+    }
+
+    impl AgentSession for Listener {
+        fn send_user_message(&mut self, text: String) -> Result<(), AgentError> {
+            self.sent.send(text).unwrap();
+            Ok(())
+        }
+
+        fn events(&self) -> Receiver<AgentEvent> {
+            self.events.clone()
+        }
+
+        fn interrupt(&mut self) {}
+    }
+
+    /// Connects an installed agent, so only the composer can hold a command back.
+    pub(crate) fn listen(bench: &mut Bench) -> Receiver<String> {
+        let harness = bench.app.active_thread().harness;
+        bench.app.harness[harness.index()].info = Some(HarnessInfo {
+            id: HarnessId(harness.key().into()),
+            executable: PathBuf::from("listener"),
+            version: None,
+            authentication: AuthenticationStatus::Authenticated,
+            subscription_tier: None,
+        });
+        let (sent, heard) = unbounded();
+        bench.app.active_thread_mut().session = Some(Box::new(Listener {
+            sent,
+            events: unbounded().1,
+        }));
+        heard
+    }
 
     /// C5 fix 6: what the app shows and records from every detection probe
     /// carries no provider bytes, whichever stream the provider wrote to.

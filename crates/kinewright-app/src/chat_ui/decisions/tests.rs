@@ -1,8 +1,4 @@
-use std::path::PathBuf;
-
-use crossbeam_channel::{Receiver, Sender, unbounded};
 use eframe::egui::{Event, Key, Modifiers};
-use kinewright_core::HarnessId;
 use kinewright_media::test_support::TempDirectory;
 use kinewright_project::decisions::History;
 
@@ -15,25 +11,6 @@ use crate::{
 const PANEL: Draw = KinewrightApp::agent_panel;
 const LOG: &str = "cut.kinewright-decisions.jsonl";
 
-/// An agent session that only notes what it was sent.
-struct Listener {
-    sent: Sender<String>,
-    events: Receiver<AgentEvent>,
-}
-
-impl AgentSession for Listener {
-    fn send_user_message(&mut self, text: String) -> Result<(), AgentError> {
-        self.sent.send(text).unwrap();
-        Ok(())
-    }
-
-    fn events(&self) -> Receiver<AgentEvent> {
-        self.events.clone()
-    }
-
-    fn interrupt(&mut self) {}
-}
-
 fn unsaved() -> Bench {
     let mut bench = Bench::on(project());
     bench.screen = egui::vec2(900.0, 1_800.0);
@@ -45,24 +22,6 @@ fn saved(dir: &TempDirectory) -> Bench {
     let path = dir.path("cut.kinewright");
     bench.app.write_project(&path).unwrap();
     bench
-}
-
-/// Connects an installed agent, so only the composer can hold a command back.
-fn listen(bench: &mut Bench) -> Receiver<String> {
-    let harness = bench.app.active_thread().harness;
-    bench.app.harness[harness.index()].info = Some(HarnessInfo {
-        id: HarnessId(harness.key().into()),
-        executable: PathBuf::from("listener"),
-        version: None,
-        authentication: AuthenticationStatus::Authenticated,
-        subscription_tier: None,
-    });
-    let (sent, heard) = unbounded();
-    bench.app.active_thread_mut().session = Some(Box::new(Listener {
-        sent,
-        events: unbounded().1,
-    }));
-    heard
 }
 
 fn key(key: Key, modifiers: Modifiers) -> Event {
