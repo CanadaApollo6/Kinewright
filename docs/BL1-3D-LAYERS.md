@@ -1,25 +1,23 @@
 # BL1: 3D models and particles beside footage
 
 Riel agreed on the order on 2026-12-25. [2D particles](MO9-PARTICLES.md), [native GLB models](#slice-1-a-model-on-footage),
-[model screens and floor shadows](#slice-2-a-phone-with-a-playing-screen), and
-[camera matching and motion blur](#slice-3-match-a-real-shot) are available in local projects.
+[model screens and floor shadows](#slice-2-a-phone-with-a-playing-screen),
+[camera matching and motion blur](#slice-3-match-a-real-shot), and [Blender renders](#render-from-blender) are available in local projects.
 
 This plan covers 3D models and particles in an edit. It replaces the parts of
 [BL0](BL0-BLENDER-PROGRAMME.md) listed at the end. The original code references are to `9f3da28c`. Links
 were read, and tests run on Riel's laptop, on 2026-12-24 and 2026-12-25. Anything inferred or not yet measured
-says so. The Blender operations below are proposals.
+says so. The Blender measurements below are from 2026-12-27.
 
 ## Recommendation
 
-**Draw glTF models inside Kinewright first. Add Blender later, as a background renderer whose result is an ordinary
-video clip. Ship 2D particles before either.**
+**Use a GLB when you want to adjust the model on the timeline. Render a Blender scene when you need the scene’s lighting, materials or simulation.**
 
 A model drawn by Kinewright changes while you drag it, plays without a render step, and uses the same keys, undo and
 export as every other layer. Most of what the brief asks for is this kind of work: device mockups, camera moves with
 depth, and 3D layers ([job E](PRODUCT-BRIEF-2026-10.md#jobs-in-priority-order)).
 
-Blender makes better pictures: bounced light, real glass, cloth, smoke. It also makes you wait. Until it is connected,
-you can still model in Blender yourself and export a `.glb` file.
+Blender can render bounced light, glass, cloth and smoke. You can keep editing while it works.
 
 I would change my mind if:
 
@@ -212,26 +210,30 @@ the normal edit plan. Planning leaves the project unchanged. For an imported cam
 **Fitted**. Older assets can be inspected with `import_model` and their `model_asset` ID.
 The optional `model_shutter` effect takes `shutter_degrees` from 0 to 360.
 
-### After that: render from Blender
+### Render from Blender
 
-This part is planned.
+1. Save a local project. Choose **Import** and select a `.blend` file. Keep its textures and other
+   resources packed in the scene. Kinewright stores a copy beside the project.
+2. Check the Blender version and location before approving it. Kinewright supports 5.2 LTS from
+   5.2.3 and stable 5.3 releases. Linux needs bubblewrap, unprivileged user namespaces and a
+   systemd user session with memory and process limits.
+3. Choose the camera, first and last frame, size, engine and samples. **Cycles CPU** runs without
+   GPU access. **EEVEE** uses Vulkan. **Cycles GPU** needs a supported compute device.
+4. Choose **Test frame** to check the first frame. If Blender reports blocked scripts, compare
+   the preview with the picture you expected. Only allow scripts for a project you trust.
+5. Choose **Render**. When the clip appears in the bin, place it where you want it. Undo removes the
+   bin entry in one step. **Cancel** preserves completed frames for a retry with the same settings.
+   **Re-render** makes a separate take and leaves the earlier movie alone.
 
-- **You click** **Import**, choose a `.blend`, pick its camera and frame range, and press **Test frame**. If it looks
-  right, press **Render**. The finished clip appears in the bin, and you place it.
-- **The agent calls** `inspect_blender_scene`, `render_blender_still` and `render_blender_clip`, all new. It can write
-  a scene script when you have allowed scripts in that project.
-- Start with the 5.2 LTS line. [5.2.6](https://download.blender.org/release/Blender5.2/) came out in mid-December 2026. Arch
-  currently packages [5.3.1](https://archlinux.org/packages/extra/x86_64/blender/), so accept both and record which
-  one made each render.
+Local agents have `inspect_blender_scene`, `render_blender_still` and `render_blender_clip`.
+A chat agent’s changes appear on its branch until you merge them. You must approve the Blender
+installation yourself. Creating a scene from a script also requires permission in that project.
 
-A finished render is an ordinary media asset, so it trims and grades like any video. It does not wait for
-[AW2](AW2-CODE-GENERATED-CLIPS.md), which has not started. Blender writes 16-bit PNG frames. Kinewright copies them
-into one `.mov` without encoding them again. On the system FFmpeg 9.0.2, 30 such frames kept identical pixels, alpha
-and sRGB tags. Kinewright's build has the PNG decoder and MOV writer (`scripts/ffmpeg-profile.json`), and its colour
-rules accept full-range sRGB (`crates/kinewright-core/src/color.rs:634`). I found an alpha test for stills
-(`decode.rs:5247`) and none for moving clips, so write that first. If PNG decodes too slowly at 1080p, add the FFV1
-encoder to the build. Keep the view the scene was made with and record it. Blender bakes it into the PNG and
-Kinewright adds no tone map of its own, so AgX is not applied twice. Standard cuts off highlights brighter than white.
+Blender writes 16-bit PNG frames with the scene’s display transform already applied. Kinewright
+checks each frame and copies its compressed image data into a QuickTime movie. Transparency
+survives the trip. Kinewright applies no second AgX transform. One frame appears as a still.
+The limits are 8,192 pixels per side, 33,554,432 pixels per frame, 4,096 samples, 100,000 frames
+and 1–240 fps. Leave room on disk for the frames and the resulting movie.
 
 ## Running Blender safely as an ordinary user
 
@@ -275,11 +277,10 @@ The script could not reach the home folder, the login's runtime folder, the inte
 sound, and could not change the scene. A process it left behind was gone when the job ended. It did manage to leave a
 link to `/etc/passwd` in the output folder, which is why the rule above exists. In an earlier run a 300 MiB limit
 stopped a program at about 290 MiB, and the NVIDIA card was visible to `nvidia-smi` only when `/sys` was shown read
-only. Blender is not installed, so its behaviour in the jail is untested. EEVEE without a window will also need a
-private runtime folder and a graphics backend that works without a display.
+only. A later run used Blender 5.2.6 with a private runtime folder and no display.
 
 The jail still trusts the Linux kernel and the graphics driver. A file that attacks those could escape. Rendering on
-the CPU without GPU devices narrows that risk, and is offered as **Render without the GPU**. That uses Cycles, because
+the CPU without GPU devices narrows that risk, and is offered as **Cycles CPU**. That uses Cycles, because
 [EEVEE needs the GPU](https://docs.blender.org/manual/en/5.2/render/eevee/limitations/limitations.html).
 
 **What you confirm.**
@@ -303,8 +304,7 @@ scene with unpacked files is refused with a list and the fix, which is Blender's
 Resources](https://docs.blender.org/manual/en/5.2/files/blend/packed_data.html).
 
 **Memory.** This machine has 15 GiB, and Kinewright has peaked between 0.9 and 3.0 GiB in tests ([PF1
-evidence](PF1-EVIDENCE.md), software Vulkan). Allow one render at a time, start at a 6 GiB limit with no swap, and
-read the scope's peak to tune it. The GPU has 6 GiB, and other programs held 3 GiB of it when checked. A render that
+evidence](PF1-EVIDENCE.md), software Vulkan). Kinewright runs one Blender job at a time with 6 GiB of memory, no swap and a limit of 512 tasks. The GPU has 6 GiB, and other programs held 3 GiB of it when checked. A render that
 runs out of memory fails with that reason.
 
 ## What the project stores
@@ -322,7 +322,9 @@ Clips without a camera choice keep their previous format.
 version and build, engine, samples, camera, frame range, frame rate, size, colour view, driver script version and
 whether scripts ran.
 
-The hash of that record names the render. Asking for the same render again returns the stored one, and a Blender
+The hash of that record identifies the render. The movie name also includes the file digest.
+Save As copies stored scenes. As with other imported media, the new project still points to the original
+movie paths. Keep those movies in place. Asking for the same render again returns the stored one, and a Blender
 update does not discard old ones. A re-render you ask for makes a new clip beside the first. After a cancel, a retry
 starts at the first missing frame.
 
@@ -363,6 +365,23 @@ the whole frame through readback, including three generated 1080p layers under t
 The four screen and camera cases produced identical frame 15 PNGs across runs.
 The highest tracked GPU memory use was 244,935,628 bytes with video and shutter blur.
 Each renderer returned its tracked memory to zero when dropped. NVIDIA results are unavailable.
+
+### Blender measurements
+
+On 2026-12-27, Blender 5.2.6 LTS rendered a synthetic phone at 1920×1080 with four samples,
+transparent film and two CPU threads. Each run started a new isolated Blender process. Times
+include startup and the ten PNGs, before packaging or playback. The memory column records the
+highest observed cgroup memory use. This is one run per engine on this laptop.
+
+| Engine | Ten frames | Peak memory |
+| --- | ---: | ---: |
+| EEVEE, Intel Vulkan | 11.90 s | 2,056 MiB |
+| Cycles CPU | 24.80 s | 375 MiB |
+| Cycles GPU, NVIDIA | No CUDA device available to Blender | Unmeasured |
+
+All twenty PNGs had valid checksums, 16-bit RGBA data and an sRGB tag. Each ten-frame sequence
+contained ten different images. The NVIDIA device appeared in `nvidia-smi` but CUDA initialization
+returned no device. The GPU request stopped without substituting CPU rendering.
 
 ## What stays from BL0
 
