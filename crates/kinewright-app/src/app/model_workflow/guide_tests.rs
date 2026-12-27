@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     app::KinewrightApp,
-    graphic_copy_ui::tests::Bench,
+    graphic_copy_ui::tests::{Bench, Draw},
     inspector_ui::model_tests::{MODEL, enter, key, model},
     shapes_ui::tests::effect,
 };
@@ -403,6 +403,14 @@ fn escape_in_the_optical_center_field_preserves_the_draft() {
         app.end_shape_gestures(ui.ctx());
         app.inspector(ui);
     }
+    fn another_panel_first(app: &mut KinewrightApp, ui: &mut egui::Ui) {
+        app.end_shape_gestures(ui.ctx());
+        // The Transcript panel checks its selection before the inspector is drawn.
+        if !ui.ctx().egui_wants_keyboard_input() {
+            ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        }
+        app.inspector(ui);
+    }
     let dir = TempDirectory::new("camera-field");
     let (mut bench, _) = camera_bench(&dir, false, false);
     let image = start(&mut bench);
@@ -411,13 +419,19 @@ fn escape_in_the_optical_center_field_preserves_the_draft() {
     let grid = bench.rects("model_grid");
     assert!(!grid.is_empty());
     bench.press("model_optical", edit);
-    bench.press("model_optical_x", edit);
-    bench.frame(vec![egui::Event::Text("123".into())], edit);
-    bench.frame(vec![escape_key()], edit);
-    bench.frame(Vec::new(), edit);
-    picture(&mut bench);
-    assert_eq!(bench.rects("model_guide"), lines);
-    assert_eq!(bench.rects("model_grid"), grid);
+    let cases: [(&str, Draw); 2] = [
+        ("model_optical_x", edit),
+        ("model_optical_y", another_panel_first),
+    ];
+    for (field, draw_fields) in cases {
+        bench.press(field, draw_fields);
+        bench.frame(vec![egui::Event::Text("123".into())], draw_fields);
+        bench.frame(vec![escape_key()], draw_fields);
+        bench.frame(Vec::new(), draw_fields);
+        picture(&mut bench);
+        assert_eq!(bench.rects("model_guide"), lines);
+        assert_eq!(bench.rects("model_grid"), grid);
+    }
 }
 
 fn escape_key() -> egui::Event {

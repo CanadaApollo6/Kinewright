@@ -23,6 +23,7 @@ pub(super) struct Match {
     active: usize,
     stroke: Option<Stroke>,
     center: Option<Point>,
+    editing_center: Option<egui::Id>,
     fit: Option<Result<Fit, String>>,
 }
 
@@ -36,8 +37,8 @@ impl egui::plugin::Plugin for KeyboardFocus {
         "Camera guide keyboard focus"
     }
 
-    fn on_end_pass(&mut self, ui: &mut egui::Ui) {
-        self.0 = ui.ctx().egui_wants_keyboard_input();
+    fn output_hook(&mut self, ctx: &egui::Context, _: &mut egui::FullOutput) {
+        self.0 = ctx.egui_wants_keyboard_input();
     }
 }
 
@@ -270,6 +271,7 @@ impl Match {
             self.center = manual.then_some([f64::from(width) / 2., f64::from(height) / 2.]);
             self.update();
         }
+        self.editing_center = None;
         if let Some(center) = &mut self.center {
             let mut changed = false;
             ui.horizontal_wrapped(|ui| {
@@ -289,10 +291,8 @@ impl Match {
                         },
                         field.rect,
                     );
-                    if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                        // DragValue checks lost focus again on the next pass.
-                        // Discard the cancelled text before it can be applied.
-                        ui.data_mut(|data| data.remove_temp::<String>(field.id));
+                    if field.has_focus() {
+                        self.editing_center = Some(field.id);
                     }
                     changed |= field.changed();
                 }
@@ -368,6 +368,7 @@ impl KinewrightApp {
             lines: [None; 4],
             active: 0,
             center: None,
+            editing_center: None,
             stroke: None,
             fit: None,
         });
@@ -386,6 +387,13 @@ impl KinewrightApp {
             if let Some(draft) = &mut self.focused_mut().models.matching {
                 draft.stroke = None;
             }
+        } else if let Some(field) = draft.editing_center
+            && ctx.memory(|memory| memory.had_focus_last_frame(field))
+            && escaped_or_left(ctx)
+        {
+            // Another panel can consume Escape before the inspector. Discard
+            // the pending text now so DragValue cannot commit it on focus loss.
+            ctx.data_mut(|data| data.remove_temp::<String>(field));
         } else if !ctx.egui_wants_keyboard_input()
             && !had_focus
             && escaped_or_left(ctx)
