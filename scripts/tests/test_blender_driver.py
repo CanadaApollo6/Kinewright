@@ -15,6 +15,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest.mock import patch
 import zlib
 
 try:
@@ -30,7 +31,6 @@ RENDER = {'action': 'render', 'scripts': False, 'camera': 'Wide', 'start': -1, '
 
 
 def build_scenes():
-    import ctypes
     import wave
 
     data = bpy.data
@@ -287,24 +287,6 @@ def build_scenes():
     thing.modifiers['Smoke'].domain_settings.cache_directory = '//blendcache_scene/'
     save('fluid')
 
-    # Blender sets the baked mark only in its window, so write it where the struct keeps it,
-    # just before the geometry mode.
-    scene, thing, *_ = shot()
-    thing.modifiers.new('Dust', 'PARTICLE_SYSTEM')
-    sea = thing.modifiers.new('Sea', 'OCEAN')
-    sea.filepath = '//blendcache_scene/'
-    size = ctypes.string_at(sea.as_pointer(), 400).index(b'//blendcache_scene/') + 1200
-    struct_bytes = (ctypes.c_char * size).from_address(sea.as_pointer())
-    before = struct_bytes.raw
-    sea.geometry_mode = 'DISPLACE'
-    mode, = (at for at in range(size) if struct_bytes.raw[at] != before[at])
-    struct_bytes[mode - 1] = 1
-    assert sea.is_cached and sea.filepath == '//blendcache_scene/'
-    save('sea')
-    sea.filepath = '//sea'
-    thing.modifiers.new('Calm', 'OCEAN').filepath = '//sea'
-    save('sea-twin')
-
     # Cloth that renders the same however the viewport hides it.
     def cloth(floor=False):
         scene = new('Drape')
@@ -341,6 +323,12 @@ def build_scenes():
         for name, value in values.items():
             setattr(modifier, name, value)
         return scene, thing, modifier
+
+    for viewport, label in ((4, 'matching'), (2, 'coarse')):
+        before_cloth('SCREW', steps=viewport, render_steps=4, angle=0.5)
+        save('cloth-screw-' + label)
+        before_cloth('OCEAN', viewport_resolution=viewport, resolution=4, spatial_size=1, size=0.3)
+        save('cloth-ocean-' + label)
 
     _, _, smooth = before_cloth('SUBSURF', levels=2, render_levels=2, show_render=False)
     save('cloth-preview-mesh')
@@ -493,6 +481,20 @@ class RequestTests(unittest.TestCase):
             if previous:
                 sys.modules['bpy'] = previous
 
+    def test_cached_ocean_is_found_even_when_an_uncached_modifier_uses_the_same_folder(self):
+        # Blender cannot bake an ocean in background mode. Supply the two
+        # values of its read-only is_cached flag through the public interface.
+        obj = types.SimpleNamespace(name='Water', modifiers=[], particle_systems=[])
+        data = types.SimpleNamespace(objects=[obj], scenes=[])
+        api = types.SimpleNamespace(Object=type(obj), Text=str)
+        with patch.object(self.driver, 'bpy', types.SimpleNamespace(data=data, types=api)):
+            for folder in ('//blendcache_scene/', '//sea'):
+                data.file_path_foreach = lambda visit: visit(obj, folder, None)
+                obj.modifiers = [types.SimpleNamespace(type='OCEAN', is_cached=False, filepath=folder)]
+                self.assertEqual(self.driver.unpacked_files(), [])
+                obj.modifiers.append(types.SimpleNamespace(type='OCEAN', is_cached=True, filepath=folder))
+                self.assertEqual(self.driver.unpacked_files(), [folder.strip('/')])
+
     def test_frame_rates_recover_the_exact_ratio(self):
         def stored(value):
             return struct.unpack('f', struct.pack('f', value))[0]
@@ -612,8 +614,7 @@ class SceneTests(unittest.TestCase):
                              ('simulation-disk-empty', []), ('simulation-disk-dust', []),
                              ('simulation-disk-shared', ['blendcache_scene']),
                              ('simulation-disk-custom', ['blendcache_scene']),
-                             ('fluid', ['blendcache_scene']), ('sea', ['blendcache_scene']),
-                             ('sea-twin', ['sea'])):
+                             ('fluid', ['blendcache_scene'])):
             with self.subTest(scene=scene):
                 self.assertEqual(self.inspect(scene)['unpacked'], names)
         self.assertEqual(len(self.inspect('crowded')['unpacked']), 32)
@@ -752,6 +753,12 @@ class SceneTests(unittest.TestCase):
                       'cloth-simplified-keys', 'cloth-multires'):
             with self.subTest(scene=scene):
                 self.check_simulation(scene, expected)
+
+    def test_cloth_uses_the_render_mesh_for_screw_and_ocean(self):
+        for modifier in ('screw', 'ocean'):
+            with self.subTest(modifier=modifier):
+                expected = self.motion(f'cloth-{modifier}-matching')
+                self.check_simulation(f'cloth-{modifier}-coarse', expected)
 
     def test_cloth_ignores_modifiers_that_only_the_viewport_shows(self):
         expected = self.motion('cloth')

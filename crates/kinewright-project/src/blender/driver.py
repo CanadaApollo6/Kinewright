@@ -122,6 +122,7 @@ def simulate_what_renders(scene):
     """Simulations advance only in the viewport, so turn on everything there that the render shows."""
     switches = [(owners, curves, curve) for owners, curves, curve in animation()
                 if re.search(r'(^hide|\.show)_(render|viewport)$|\.(render_)?levels$'
+                             r'|\.((render_)?steps|(viewport_)?resolution)$'
                              r'|^render\.simplify_subdivision(_render)?$', curve.data_path)]
     animated = {(owner, curve.data_path) for owners, _, curve in switches for owner in owners}
 
@@ -153,6 +154,10 @@ def simulate_what_renders(scene):
                 if modifier.type in ('SUBSURF', 'MULTIRES'):
                     copies[thing, f'{path}.render_levels'] = f'{path}.levels'
                     copies[scene, 'render.simplify_subdivision_render'] = 'render.simplify_subdivision'
+                elif modifier.type == 'SCREW':
+                    copies[thing, f'{path}.render_steps'] = f'{path}.steps'
+                elif modifier.type == 'OCEAN':
+                    copies[thing, f'{path}.resolution'] = f'{path}.viewport_resolution'
             elif rendered:
                 modifiers.append(modifier)
                 shown.add((thing, f'{path}.show_viewport'))
