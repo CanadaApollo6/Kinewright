@@ -391,3 +391,35 @@ fn a_known_model_free_origin_preserves_unrelated_clip_retries() {
     ));
     assert!(!live_snapshot(&live).1.clip(ClipId(1)).unwrap().enabled);
 }
+
+#[test]
+fn a_later_proposal_edit_cannot_resize_a_model_through_a_new_neighbor() {
+    let (live, _) = scene();
+    commit(&live, vec![solid(1, 0)]);
+    let branch = TimelineBranch::fork("Slide new clip", &live, false).unwrap();
+    let edits = vec![
+        solid(1, 10),
+        solid(1, 20),
+        Operation::SlideClip {
+            clip: ClipId(2),
+            to: TimeCode(11),
+        },
+    ];
+    commit(&branch.core(), edits.clone());
+    commit(
+        &live,
+        vec![
+            Operation::DeleteClip { clip: ClipId(1) },
+            import("a"),
+            place(1),
+        ],
+    );
+    let before = live_snapshot(&live);
+    assert_eq!(
+        branch
+            .proposal_origin()
+            .rebase(&live, before.0, branch.base_revision(), edits),
+        Err(BranchError::ModelDependencyChanged)
+    );
+    assert_eq!(live_snapshot(&live), before);
+}
