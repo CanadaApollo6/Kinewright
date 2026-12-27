@@ -241,11 +241,14 @@ mod camera_match {
     fn a_match_without_a_visible_grid_does_not_render_a_proof() {
         use kinewright_core::{Effect, EffectId, ParamValue};
         let mut doc = models(false);
-        for (id, name, field, value) in [(101,"transform","x_percent",100),(102,"crop","left_percent",20)] {
+        for (id, name, field, value) in [
+            (101, "transform", "x_percent", 100),
+            (102, "crop", "left_percent", 20),
+        ] {
             doc.tracks[0].clips[0].effects.push(Effect {
                 id: EffectId(id),
                 name: name.into(),
-                parameters: [(field.to_owned(),ParamValue::Integer(value))].into(),
+                parameters: [(field.to_owned(), ParamValue::Integer(value))].into(),
                 enabled: true,
                 keyframes: std::collections::BTreeMap::new(),
                 enabled_curve: None,
@@ -255,7 +258,11 @@ mod camera_match {
         let bench = Bench::new(doc, None);
         let before = bench.core.export_history().unwrap();
         let refused = bench.ask(true, 1);
-        assert!(refused.is_error == Some(true) && text(&refused).contains("grid is outside"), "{}", text(&refused));
+        assert!(
+            refused.is_error == Some(true) && text(&refused).contains("grid is outside"),
+            "{}",
+            text(&refused)
+        );
         assert_eq!(bench.renders.load(Ordering::SeqCst), 0);
         assert_eq!(bench.core.export_history().unwrap(), before);
     }
@@ -334,8 +341,11 @@ mod camera_match {
             let document = models(shot);
             let mut bench = Bench::new(document.clone(), Some(motion(&document)));
             bench.handler.host_scoped = true;
+            // An absent picture would return a visibility error if the solver ran first.
+            let mut outside = matching(&bench.revision(), 1);
+            outside["at"] = json!(30);
             for nested in [false, true] {
-                let refused = bench.ask(nested, 1);
+                let refused = bench.ask_with(nested, &outside);
                 assert_eq!(refused.is_error, Some(true), "{refused:?}");
                 assert!(text(&refused).contains("root_refused"), "{refused:?}");
                 assert_eq!(refused.content.len(), 1);
