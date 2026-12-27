@@ -188,7 +188,10 @@ async fn a_match_shows_the_frame_its_operations_make_when_prepared_and_applied()
             let middle = [0, 1].map(|axis| f64::midpoint(a[axis], b[axis]) * scale);
             let cyan = proof.enumerate_pixels().any(|(x, y, pixel)| {
                 let near = (f64::from(x) + 0.5 - middle[0]).hypot(f64::from(y) + 0.5 - middle[1]);
-                near < 1.0 && pixel[2] > 150 && pixel[1] > 120
+                near < 1.0
+                    && pixel[2] > 150
+                    && pixel[1] > 120
+                    && pixel[2].saturating_sub(pixel[0]) > 60
             });
             assert!(cyan, "no line at {middle:?}");
         }

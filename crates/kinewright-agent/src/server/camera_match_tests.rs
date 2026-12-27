@@ -190,6 +190,8 @@ mod camera_match {
                 let refused = bench.ask(nested, 2);
                 assert_eq!(refused.is_error, Some(true), "{refused:?}");
                 assert!(text(&refused).contains("clip:2"), "{refused:?}");
+                let unknown = bench.ask(nested, 99);
+                assert!(text(&unknown).contains("clip:99"), "{unknown:?}");
                 assert_eq!(bench.renders.load(Ordering::SeqCst), 0);
 
                 let matched = bench.ask(nested, 1);
@@ -218,6 +220,44 @@ mod camera_match {
                 assert_eq!(camera(2), None);
             }
         }
+    }
+
+    #[test]
+    fn a_camera_task_checks_the_target_before_interpreting_guides() {
+        for shot in [false, true] {
+            let document = models(shot);
+            let bench = Bench::new(document.clone(), Some(motion(&document)));
+            for nested in [false, true] {
+                let mut args = matching(&bench.revision(), 2);
+                args["at"] = json!(30);
+                let refused = bench.ask_with(nested, &args);
+                assert!(text(&refused).contains("clip:2"), "{refused:?}");
+            }
+            assert_eq!(bench.renders.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn a_match_without_a_visible_grid_does_not_render_a_proof() {
+        use kinewright_core::{Effect, EffectId, ParamValue};
+        let mut doc = models(false);
+        for (id, name, field, value) in [(101,"transform","x_percent",100),(102,"crop","left_percent",20)] {
+            doc.tracks[0].clips[0].effects.push(Effect {
+                id: EffectId(id),
+                name: name.into(),
+                parameters: [(field.to_owned(),ParamValue::Integer(value))].into(),
+                enabled: true,
+                keyframes: std::collections::BTreeMap::new(),
+                enabled_curve: None,
+            });
+        }
+        doc.validate().unwrap();
+        let bench = Bench::new(doc, None);
+        let before = bench.core.export_history().unwrap();
+        let refused = bench.ask(true, 1);
+        assert!(refused.is_error == Some(true) && text(&refused).contains("grid is outside"), "{}", text(&refused));
+        assert_eq!(bench.renders.load(Ordering::SeqCst), 0);
+        assert_eq!(bench.core.export_history().unwrap(), before);
     }
 
     #[test]
@@ -355,10 +395,11 @@ mod camera_match {
     #[test]
     fn grid_lines_are_drawn_at_the_scale_of_the_returned_frame() {
         use super::super::camera_match::{draw, proof_width};
-        assert_eq!(proof_width((1_920, 1_080)), 768);
-        assert_eq!(proof_width((1_080, 1_920)), 432);
-        assert_eq!(proof_width((160, 90)), 160);
-        assert_eq!(proof_width((1, 8_192)), 1);
+        assert_eq!(proof_width((1_920, 1_080)), Some(768));
+        assert_eq!(proof_width((1_080, 1_920)), Some(432));
+        assert_eq!(proof_width((160, 90)), Some(160));
+        assert_eq!(proof_width((1, 8_192)), None);
+        assert_eq!(proof_width((1, 768)), Some(1));
 
         let mut image = kinewright_core::RgbaImage {
             width: 40,
@@ -370,11 +411,17 @@ mod camera_match {
         draw(&mut image, (400, 200), &[line, [[-90.0, -90.0]; 2]]);
         let pixel = |x: usize, y: usize| &image.pixels[(y * 40 + x) * 4..][..4];
         for x in 0..40 {
-            assert_eq!(pixel(x, 10), [80, 220, 255, 77], "column {x}");
-            assert_eq!(pixel(x, 9), [40, 110, 128, 77]);
-            assert_eq!(pixel(x, 8), [100, 50, 25, 77]);
+            assert_eq!(pixel(x, 10), [80, 220, 255, 255], "column {x}");
+            assert_eq!(pixel(x, 9), [40, 110, 128, 255]);
+            assert_eq!(pixel(x, 8), [46, 23, 12, 166]);
             assert_eq!(pixel(x, 5), [200, 100, 50, 77]);
         }
+        let mut clear = plain.clone();
+        clear.pixels.fill(0);
+        draw(&mut clear, (400, 200), &[line]);
+        let pixels = clear.pixels.as_chunks::<4>().0;
+        assert_eq!(pixels[40 * 10], [80, 220, 255, 255]);
+        assert_eq!(pixels[40 * 5], [0; 4]);
         let mut nothing = plain.clone();
         draw(&mut nothing, (400, 200), &[]);
         assert_eq!(nothing, plain);

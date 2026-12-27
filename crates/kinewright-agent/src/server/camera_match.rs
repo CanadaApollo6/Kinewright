@@ -42,15 +42,31 @@ pub(super) struct Request {
 
 impl KinewrightMcp {
     pub(super) fn plan_camera_match(&self, request: &Request) -> Result<CallToolResult, McpError> {
+        if self.host_scoped {
+            let reason = kinewright_project::operation_history::Error::StudioModelsUnsupported;
+            return Ok(error_text(format!("root_refused: {reason}")));
+        }
         let (revision, document) = self.snapshot()?;
         if revision != request.expected_revision {
             return Ok(revision_conflict_text(request.expected_revision, revision));
         }
         let id = request.clip_id;
-        let opened = document
-            .timeline_of_clip(id)
-            .and_then(|shot| Some((shot, document.opened_at(shot)?)));
-        let Some((shot, opened)) = opened else {
+        let timeline = document.timeline_of_clip(id);
+        if let Some(endpoint) = &self.task_endpoint {
+            // Check the requested target before giving the caller any information
+            // about the clip or its picture. Only the private policy copy is edited.
+            let target = Operation::SetModelCamera {
+                clip: id,
+                camera: None,
+            }
+            .inside(timeline.unwrap_or(kinewright_core::MAIN_TIMELINE));
+            if let Err(reason) = endpoint.validate_batch(&document, &[target]) {
+                return Ok(error_text(reason));
+            }
+        }
+        let Some((shot, opened)) =
+            timeline.and_then(|shot| Some((shot, document.opened_at(shot)?)))
+        else {
             return Ok(error_text(format!("Clip {id} does not exist.")));
         };
         let Some(identity) = self.analysis.visual_cache_identity() else {
@@ -138,13 +154,19 @@ impl KinewrightMcp {
         let refusal = |error: kinewright_core::MediaError| error_text(error.to_string());
         let grid =
             kinewright_media::model_camera_grid(&shown, id, request.at, camera).map_err(refusal)?;
+        if grid.is_empty() {
+            return Err(error_text("The grid is outside the picture."));
+        }
         if let Some(error) = self.document_availability_error(&shown, "camera match") {
             return Err(error);
         }
         let size = shown.resolution;
+        let Some(width) = proof_width(size) else {
+            return Err(error_text("This frame is too narrow for a camera grid."));
+        };
         let mut image = self
             .analysis
-            .thumbnail_for_document(Arc::new(shown), request.at, proof_width(size))
+            .thumbnail_for_document(Arc::new(shown), request.at, width)
             .map_err(refusal)?;
         draw(&mut image, size, &grid);
         Ok((image, grid.len()))
@@ -159,13 +181,13 @@ fn media_inactive() -> CallToolResult {
     )
 }
 
-/// The width that keeps the longest side of a `size` frame in the proof bound.
-pub(super) fn proof_width((width, height): (u32, u32)) -> u32 {
+/// Return None if even a one-pixel-wide thumbnail would exceed the height limit.
+pub(super) fn proof_width((width, height): (u32, u32)) -> Option<u32> {
     let longest = u64::from(width.max(height)).max(1);
     let side = u64::from(PROOF_SIDE).min(longest);
     u32::try_from(u64::from(width) * side / longest)
-        .unwrap_or(PROOF_SIDE)
-        .max(1)
+        .ok()
+        .filter(|&w| w > 0)
 }
 
 /// Draw `grid`, in pixels of a `size` frame, over that frame at any scale.
@@ -226,11 +248,20 @@ fn stroke(image: &mut RgbaImage, [a, b]: Segment, (color, half): Stroke) {
                     away(x + part(point % 4), y + part(point / 4)) <= half
                 })
                 .count();
-            let covered = u16::try_from(covered).unwrap_or(16);
-            for (value, ink) in pixel.iter_mut().zip(color) {
-                let mixed = u16::from(*value) * (16 - covered) + u16::from(ink) * covered;
-                *value = u8::try_from((mixed + 8) / 16).unwrap_or(u8::MAX);
+            if covered == 0 {
+                continue;
             }
+            // Composite the ink over straight-alpha pixels, including
+            // transparent areas of a shot.
+            let covered = u32::try_from(covered).unwrap_or(16);
+            let ink_weight = covered * 255;
+            let background = (16 - covered) * u32::from(pixel[3]);
+            let alpha = ink_weight + background;
+            for (value, ink) in pixel.iter_mut().zip(color) {
+                let mixed = u32::from(*value) * background + u32::from(ink) * ink_weight;
+                *value = u8::try_from((mixed + alpha / 2) / alpha).unwrap_or(u8::MAX);
+            }
+            pixel[3] = u8::try_from((alpha + 8) / 16).unwrap_or(u8::MAX);
         }
     }
 }
