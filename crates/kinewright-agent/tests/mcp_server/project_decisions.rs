@@ -226,6 +226,9 @@ async fn bad_arguments_never_reach_the_history() {
         json!({"offset": 2}),
         json!({"id": 3, "offset": 1}),
         json!({"head": 7}),
+        json!({"head": "", "offset": 1}),
+        json!({"head": "a1\nb2"}),
+        json!({"head": "tête"}),
         json!({"path": "/tmp/other.kinewright"}),
         json!({"project": "other"}),
         json!({"approve": true}),
@@ -244,6 +247,7 @@ async fn bad_arguments_never_reach_the_history() {
         }
     }
     assert!(asked.lock().unwrap().is_empty());
+    assert_eq!(read(&client, json!({})).await["head"], "a1b2");
     client.cancel().await.unwrap();
     server.shutdown();
 }

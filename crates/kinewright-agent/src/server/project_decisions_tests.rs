@@ -116,7 +116,11 @@ mod project_decision_reads {
             handler.project_decisions.set(Some(counted(&calls)));
             assert!(!found(&handler), "{kind} finds it");
             assert!(!opened(&handler), "{kind} opens it");
-            for args in [json!({}), json!({"offset": 0}), json!({"id": 1, "path": "x"})] {
+            for args in [
+                json!({}),
+                json!({"offset": 0}),
+                json!({"id": 1, "path": "x"}),
+            ] {
                 let refused = invoke(&handler, &args);
                 assert_eq!(refused.is_error, Some(true), "{kind} {args}");
                 assert_eq!(refused.structured_content, None, "{kind} {args}");
@@ -195,13 +199,11 @@ mod project_decision_reads {
             let slot = handler.project_decisions.clone();
             let calls = Arc::new(AtomicUsize::new(0));
             let next = replace.then(|| counted(&calls));
-            handler
-                .project_decisions
-                .set(Some(Arc::new(move |_, _| {
-                    // Another project opened while this one was being read.
-                    slot.set(next.clone());
-                    Some(("h1".into(), json!([{"text": SECRET}])))
-                })));
+            handler.project_decisions.set(Some(Arc::new(move |_, _| {
+                // Another project opened while this one was being read.
+                slot.set(next.clone());
+                Some(("h1".into(), json!([{"text": SECRET}])))
+            })));
             let refused = invoke(&handler, &json!({}));
             assert_eq!(refused.is_error, Some(true), "replace={replace}");
             assert_eq!(refused.structured_content, None);
@@ -218,21 +220,38 @@ mod project_decision_reads {
         let bad = [
             (json!({}), String::new(), json!([])),
             (json!({}), "tête".into(), json!([])),
+            (json!({}), "h\n".into(), json!([])),
             (json!({}), head.clone(), json!({"events": [SECRET]})),
             (json!({}), head.clone(), json!(SECRET)),
             (json!({}), head.clone(), fill(7_169)),
             // Data at its own limit, and a head that takes the reply past 8,192.
             (json!({}), "h".repeat(1_024), fill(7_168)),
             (json!({"offset": 0}), head.clone(), json!([SECRET])),
-            (json!({"offset": 0}), head.clone(), json!({"events": [SECRET]})),
+            (
+                json!({"offset": 0}),
+                head.clone(),
+                json!({"events": [SECRET]}),
+            ),
             (
                 json!({"offset": 0}),
                 head.clone(),
                 page(json!(SECRET), Value::Null),
             ),
-            (json!({"offset": 0}), head.clone(), page(json!([]), json!(0))),
-            (json!({"offset": 0}), head.clone(), page(json!([]), json!(257))),
-            (json!({"offset": 0}), head.clone(), page(json!([]), json!("8"))),
+            (
+                json!({"offset": 0}),
+                head.clone(),
+                page(json!([]), json!(0)),
+            ),
+            (
+                json!({"offset": 0}),
+                head.clone(),
+                page(json!([]), json!(257)),
+            ),
+            (
+                json!({"offset": 0}),
+                head.clone(),
+                page(json!([]), json!("8")),
+            ),
             (
                 json!({"offset": 8, "head": "h"}),
                 head.clone(),
@@ -242,9 +261,9 @@ mod project_decision_reads {
         let (_core, handler) = chat();
         for (args, head, data) in bad {
             let shown = format!("{args} {:.60}", data.to_string());
-            handler
-                .project_decisions
-                .set(Some(Arc::new(move |_, _| Some((head.clone(), data.clone())))));
+            handler.project_decisions.set(Some(Arc::new(move |_, _| {
+                Some((head.clone(), data.clone()))
+            })));
             let refused = invoke(&handler, &args);
             assert_eq!(refused.is_error, Some(true), "{shown}");
             assert_eq!(refused.structured_content, None, "{shown}");
@@ -253,9 +272,9 @@ mod project_decision_reads {
 
         // The largest answer the app may give still fits.
         let data = fill(7_168);
-        handler
-            .project_decisions
-            .set(Some(Arc::new(move |_, _| Some(("h".repeat(64), data.clone())))));
+        handler.project_decisions.set(Some(Arc::new(move |_, _| {
+            Some(("h".repeat(64), data.clone()))
+        })));
         let read = invoke(&handler, &json!({}));
         assert_eq!(read.is_error, Some(false));
         assert!(read.structured_content.unwrap().to_string().len() <= 8_192);
