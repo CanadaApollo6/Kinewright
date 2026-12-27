@@ -214,6 +214,11 @@ fn assert_studio_refuses_model_edits(asset: &ModelAsset, screen: ModelScreen, tr
             screen: None,
         }
         .inside(CompositeId(1)),
+        Operation::InsertEffect {
+            clip: ClipId(1),
+            index: 1,
+            effect: floor.clone(),
+        },
         Operation::AddEffect {
             clip: ClipId(1),
             effect: floor,
