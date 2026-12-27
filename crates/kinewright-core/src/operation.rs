@@ -5,6 +5,7 @@ pub use overwrite::ClipMove;
 pub(crate) mod paste;
 mod remap;
 mod sample;
+mod span_targets;
 pub use paste::PastedClip;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -796,86 +797,6 @@ impl Operation {
             Self::InComposite { operation, .. } => operation,
             _ => self,
         }
-    }
-
-    /// Clips that a slide, overwrite or ripple can cut, resize or shift
-    /// without naming them as inputs. Used before replaying a branch edit.
-    /// Invalid placements still go through ordinary operation validation.
-    #[must_use]
-    pub fn indirect_span_edits(&self, doc: &Document) -> Vec<ClipId> {
-        let target = self.timeline(doc.timeline_id());
-        let Some(timeline) = doc.timelines().find(|timeline| timeline.id == target) else {
-            return Vec::new();
-        };
-        let mut ids = Vec::new();
-        let mut ripple = |targets: HashSet<TrackId>, at, split| {
-            for track in timeline.tracks {
-                if !track.sync_lock && !targets.contains(&track.id) {
-                    continue;
-                }
-                for clip in &track.clips {
-                    if clip.timeline_start >= at
-                        || (split
-                            && timeline
-                                .clip_duration(clip)
-                                .ok()
-                                .and_then(|duration| clip.timeline_start.checked_add(duration))
-                                .is_some_and(|end| end > at))
-                    {
-                        ids.push(clip.id);
-                    }
-                }
-            }
-        };
-        match self.edit() {
-            Self::SlideClip { clip, .. } => {
-                if let Some(window) = timeline
-                    .tracks
-                    .iter()
-                    .flat_map(|track| track.clips.windows(3))
-                    .find(|window| window[1].id == *clip)
-                {
-                    ids.extend([window[0].id, window[2].id]);
-                }
-            }
-            Self::OverwriteMove { moves } => {
-                if let Ok(covered) = overwrite::coverage(timeline, moves) {
-                    ids.extend(covered.into_keys());
-                }
-            }
-            Self::PasteClips {
-                mode: ThreePointMode::Overwrite,
-                clips,
-                remove,
-            } => {
-                if let Ok(covered) = paste::coverage(timeline, clips, remove) {
-                    ids.extend(covered.into_keys());
-                }
-            }
-            Self::PasteClips {
-                mode: ThreePointMode::Insert,
-                clips,
-                ..
-            } => {
-                if let Ok((at, _)) = paste::extent(timeline, clips) {
-                    ripple(clips.iter().map(|clip| clip.track).collect(), at, true);
-                }
-            }
-            Self::RippleInsertGap { track, at, .. } => ripple(HashSet::from([*track]), *at, false),
-            Self::RippleDeleteClip { clip } => {
-                for track in timeline.tracks {
-                    if let Some(removed) = track.clips.iter().find(|c| c.id == *clip)
-                        && let Ok(duration) = timeline.clip_duration(removed)
-                        && let Some(end) = removed.timeline_start.checked_add(duration)
-                    {
-                        ripple(HashSet::from([track.id]), end, false);
-                        break;
-                    }
-                }
-            }
-            _ => {}
-        }
-        ids
     }
 
     /// The timeline this operation addresses when applied to a document at
@@ -3540,7 +3461,7 @@ fn three_point_edit(
     validate_track_compatibility(&asset, track)?;
 
     let (source, timeline) = derive_three_point_ranges(
-        doc,
+        doc.fps,
         &asset,
         source_in,
         source_out,
@@ -3596,7 +3517,7 @@ fn validate_three_point_selection(
 
 #[allow(clippy::too_many_arguments)]
 fn derive_three_point_ranges(
-    doc: &Document,
+    fps: crate::Rational,
     asset: &MediaAsset,
     source_in: Option<TimeCode>,
     source_out: Option<TimeCode>,
@@ -3607,7 +3528,7 @@ fn derive_three_point_ranges(
         (Some(source_in), Some(source_out), Some(timeline_in), None) => {
             let source = source_in..source_out;
             validate_source_range(asset, &source)?;
-            let duration = map_source_range_to_project(source.clone(), asset.fps, doc.fps)?;
+            let duration = map_source_range_to_project(source.clone(), asset.fps, fps)?;
             let timeline_out = timeline_in
                 .checked_add(duration)
                 .ok_or(OpError::TimeOverflow)?;
@@ -3616,7 +3537,7 @@ fn derive_three_point_ranges(
         (Some(source_in), Some(source_out), None, Some(timeline_out)) => {
             let source = source_in..source_out;
             validate_source_range(asset, &source)?;
-            let duration = map_source_range_to_project(source.clone(), asset.fps, doc.fps)?;
+            let duration = map_source_range_to_project(source.clone(), asset.fps, fps)?;
             let timeline_in = timeline_out
                 .checked_sub(duration)
                 .ok_or(OpError::TimeOverflow)?;
@@ -3631,7 +3552,7 @@ fn derive_three_point_ranges(
                 source_in,
                 asset.duration,
                 asset.fps,
-                doc.fps,
+                fps,
                 duration,
             )
             .ok_or(OpError::InvalidThreePointSource {
@@ -3649,7 +3570,7 @@ fn derive_three_point_ranges(
                 TimeCode::ZERO,
                 source_out,
                 asset.fps,
-                doc.fps,
+                fps,
                 duration,
             )
             .ok_or(OpError::InvalidThreePointSource {
@@ -3663,7 +3584,7 @@ fn derive_three_point_ranges(
     validate_source_range(asset, &source)?;
     validate_timeline_range(timeline.start, timeline.end)?;
     let duration = timeline_duration(&timeline)?;
-    let mapped = map_source_range_to_project(source.clone(), asset.fps, doc.fps)?;
+    let mapped = map_source_range_to_project(source.clone(), asset.fps, fps)?;
     if mapped != duration {
         return Err(OpError::InvalidThreePointSource {
             start: source.start,
@@ -3699,7 +3620,7 @@ fn patched_three_point_edit(
         .clone();
     let target_tracks = validate_source_patch_routes(doc, &asset, video_track, audio_track)?;
     let (source, timeline) = derive_three_point_ranges(
-        doc,
+        doc.fps,
         &asset,
         source_in,
         source_out,

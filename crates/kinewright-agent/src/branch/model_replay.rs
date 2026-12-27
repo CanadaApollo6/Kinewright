@@ -80,6 +80,8 @@ pub(super) fn unverified(
                 | Operation::PasteClips { .. }
                 | Operation::AddCompositeClip { .. }
                 | Operation::RemoveComposite { .. }
+                | Operation::ThreePointEdit { .. }
+                | Operation::PatchedThreePointEdit { .. }
                 | Operation::RippleInsertGap { .. }
                 | Operation::RemoveTrack { .. }
         );
