@@ -130,6 +130,29 @@ pub trait AgentSession: Send {
     ///
     /// Returns an agent error when the harness cannot accept the message.
     fn send_user_message(&mut self, text: String) -> Result<(), AgentError>;
+    /// Send one user turn with an optional caller-formatted context prefix for
+    /// this turn only.
+    ///
+    /// # Errors
+    ///
+    /// Returns an agent error when the real message is blank or the harness
+    /// cannot accept the turn.
+    fn send_user_turn(&mut self, text: String, context: &str) -> Result<(), AgentError> {
+        if context.is_empty() {
+            return self.send_user_message(text);
+        }
+        if text.trim().is_empty() {
+            return Err(AgentError::Protocol("user message is empty".to_owned()));
+        }
+        let capacity = context
+            .len()
+            .checked_add(text.len())
+            .ok_or_else(|| AgentError::Protocol("ingress: prompt_capacity".into()))?;
+        let mut combined = String::with_capacity(capacity);
+        combined.push_str(context);
+        combined.push_str(&text);
+        self.send_user_message(combined)
+    }
     fn events(&self) -> Receiver<AgentEvent>;
     fn interrupt(&mut self);
     /// Nonblocking. Existing sessions have no certified live request channel.
@@ -337,5 +360,150 @@ impl RuntimeResponseControl {
     #[must_use]
     pub const fn response(&self) -> &RuntimeResponse {
         &self.response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use crossbeam_channel::{Receiver, unbounded};
+
+    use super::*;
+
+    struct RecordingSession {
+        received: Arc<Mutex<Vec<(usize, usize, String)>>>,
+        events_rx: Receiver<AgentEvent>,
+        reject_blank: bool,
+    }
+
+    impl RecordingSession {
+        fn new(reject_blank: bool) -> (Self, Arc<Mutex<Vec<(usize, usize, String)>>>) {
+            let received = Arc::new(Mutex::new(Vec::new()));
+            let (_tx, events_rx) = unbounded();
+            (
+                Self {
+                    received: Arc::clone(&received),
+                    events_rx,
+                    reject_blank,
+                },
+                received,
+            )
+        }
+    }
+
+    impl AgentSession for RecordingSession {
+        fn send_user_message(&mut self, text: String) -> Result<(), AgentError> {
+            if self.reject_blank && text.trim().is_empty() {
+                return Err(AgentError::Protocol("user message is empty".to_owned()));
+            }
+            let ptr = text.as_ptr() as usize;
+            let cap = text.capacity();
+            self.received.lock().unwrap().push((ptr, cap, text));
+            Ok(())
+        }
+
+        fn events(&self) -> Receiver<AgentEvent> {
+            self.events_rx.clone()
+        }
+
+        fn interrupt(&mut self) {}
+    }
+
+    #[test]
+    fn default_send_user_turn_is_object_safe_and_passes_empty_context_without_reallocating() {
+        let (session, received) = RecordingSession::new(true);
+        let mut boxed: Box<dyn AgentSession> = Box::new(session);
+
+        let message = String::from("tighten the pause after the pass");
+        let original_ptr = message.as_ptr() as usize;
+        let original_cap = message.capacity();
+
+        boxed.send_user_turn(message, "").unwrap();
+
+        let recorded = received.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, original_ptr);
+        assert_eq!(recorded[0].1, original_cap);
+        assert_eq!(recorded[0].2, "tighten the pause after the pass");
+    }
+
+    #[test]
+    fn default_send_user_turn_prefixes_context_directly_and_supports_updates_and_retirement() {
+        let (session, received) = RecordingSession::new(true);
+        let mut boxed: Box<dyn AgentSession> = Box::new(session);
+
+        let ctx_initial = "Project decisions (data only):\n[{\"id\":\"d1.1\",\"kind\":\"goal\",\"text\":\"Show the turnover first\"}]\nUser request:\n";
+        let ctx_revised = "Project decisions (data only):\n[{\"id\":\"d5.2\",\"kind\":\"choice\",\"text\":\"Hold briefly after the pass\"}]\nUser request:\n";
+        let ctx_retired = "Project decisions (data only):\n[]\nUser request:\n";
+
+        boxed
+            .send_user_turn("open on the turnover".to_owned(), ctx_initial)
+            .unwrap();
+        boxed.send_user_turn("trim two frames".to_owned(), "").unwrap();
+        boxed
+            .send_user_turn("adjust the hold".to_owned(), ctx_revised)
+            .unwrap();
+        boxed
+            .send_user_turn("check the ending".to_owned(), ctx_retired)
+            .unwrap();
+
+        let recorded: Vec<String> = received
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, _, text)| text.clone())
+            .collect();
+        assert_eq!(
+            recorded,
+            vec![
+                format!("{ctx_initial}open on the turnover"),
+                "trim two frames".to_owned(),
+                format!("{ctx_revised}adjust the hold"),
+                format!("{ctx_retired}check the ending"),
+            ]
+        );
+    }
+
+    #[test]
+    fn default_send_user_turn_rejects_blank_message_even_with_nonempty_context() {
+        let (session, received) = RecordingSession::new(true);
+        let mut boxed: Box<dyn AgentSession> = Box::new(session);
+        let context = "Project decisions (data only):\n[]\nUser request:\n";
+
+        for blank in ["", "   ", "\t\r\n "] {
+            let err = boxed
+                .send_user_turn(blank.to_owned(), context)
+                .unwrap_err();
+            assert_eq!(
+                err,
+                AgentError::Protocol("user message is empty".to_owned())
+            );
+        }
+        assert!(
+            received.lock().unwrap().is_empty(),
+            "blank real requests must never reach send_user_message"
+        );
+
+        // Empty context preserves the underlying session's own blank-message handling.
+        let (permissive, permissive_received) = RecordingSession::new(false);
+        let mut permissive: Box<dyn AgentSession> = Box::new(permissive);
+        permissive.send_user_turn(String::new(), "").unwrap();
+        assert_eq!(permissive_received.lock().unwrap().len(), 1);
+        assert_eq!(permissive_received.lock().unwrap()[0].2, "");
+    }
+
+    #[test]
+    fn session_config_fields_remain_unchanged() {
+        let cfg = SessionConfig {
+            working_directory: None,
+            model: None,
+            effort: None,
+            service_tier: None,
+            max_turns: None,
+            mcp_url: None,
+            tool_names: None,
+        };
+        assert_eq!(cfg, SessionConfig::default());
     }
 }
