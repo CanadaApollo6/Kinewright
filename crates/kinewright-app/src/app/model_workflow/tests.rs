@@ -507,3 +507,48 @@ fn ordinary_save_keeps_the_in_flight_model_import() {
         bench.app.status
     );
 }
+
+#[test]
+fn a_card_waiting_for_verification_cannot_start_a_drag() {
+    fn unchecked(app: &mut KinewrightApp, ui: &mut egui::Ui) {
+        editor(app, ui);
+        assert!(!egui::DragAndDrop::has_payload_of_type::<super::ModelDrag>(
+            ui.ctx()
+        ));
+    }
+    let dir = TempDirectory::new("unchecked-model-drag");
+    let mut bench = saved(&dir, project());
+    import(&mut bench, &triangle(&dir));
+    let grant = bench.app.focused().legacy_media().unwrap();
+    let hold = grant.hold_work();
+    let (from, to) = endpoints(&mut bench);
+    bench.app.focused_mut().models.refresh();
+    bench.frame(vec![egui::Event::PointerMoved(from)], unchecked);
+    bench.frame(vec![button(from, true)], unchecked);
+    bench.frame(vec![egui::Event::PointerMoved(to)], unchecked);
+    drop(hold);
+}
+
+#[test]
+fn a_model_drop_rechecks_the_card_after_a_refresh() {
+    let dir = TempDirectory::new("stale-model-drag");
+    let mut bench = saved(&dir, project());
+    import(&mut bench, &triangle(&dir));
+    until(&mut bench, |b| {
+        !b.app.focused().models.checks.status.is_empty()
+    });
+    let (from, to) = endpoints(&mut bench);
+    let before = bench.document();
+    bench.frame(vec![egui::Event::PointerMoved(from)], editor);
+    bench.frame(vec![button(from, true)], editor);
+    bench.frame(vec![egui::Event::PointerMoved(to)], editor);
+    let grant = bench.app.focused().legacy_media().unwrap();
+    let hold = grant.hold_work();
+    let store = ModelStore::for_project(&dir.path("edit.kinewright")).unwrap();
+    std::fs::remove_file(store.path_for(&before.model_assets[0].sha256).unwrap()).unwrap();
+    bench.app.focused_mut().models.refresh();
+    bench.frame(vec![button(to, false)], editor);
+    drop(hold);
+    until(&mut bench, |b| b.shows("Missing model"));
+    assert_eq!(bench.document(), before);
+}
