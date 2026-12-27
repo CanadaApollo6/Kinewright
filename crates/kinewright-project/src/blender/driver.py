@@ -121,7 +121,7 @@ def enabled(collection, hidden):
 def simulate_what_renders(scene):
     """Simulations advance only in the viewport, so turn on everything there that the render shows."""
     switches = [(owners, curves, curve) for owners, curves, curve in animation()
-                if re.search(r'(^hide|\.show)_(render|viewport)$', curve.data_path)]
+                if re.search(r'(^hide|\.show)_(render|viewport)$|\.levels$', curve.data_path)]
     animated = {(owner, curve.data_path) for owners, _, curve in switches for owner in owners}
 
     def unseen(thing):
@@ -140,9 +140,17 @@ def simulate_what_renders(scene):
         thing.hide_viewport = thing not in active
     modifiers = []
     for thing in bpy.data.objects:
-        for modifier in thing.modifiers:
+        # An unbaked cloth or soft body needs the same vertices in replay and render.
+        # Subdivision after the simulation only smooths its result.
+        before_physics = False
+        for modifier in reversed(list(thing.modifiers)):
+            if modifier.type in ('CLOTH', 'SOFT_BODY') and not modifier.point_cache.is_baked:
+                before_physics = True
             path = modifier.path_from_id('show_render')
             if modifier.show_render or (thing, path) in animated:
+                if before_physics and modifier.type == 'SUBSURF':
+                    modifier.levels = modifier.render_levels
+                    shown.add((thing, modifier.path_from_id('levels')))
                 modifiers.append(modifier)
                 shown.add((thing, modifier.path_from_id('show_viewport')))
     for owners, curves, curve in switches:

@@ -305,6 +305,15 @@ def build_scenes():
 
     cloth()
     save('cloth')
+    _, thing, _ = cloth()
+    smooth = thing.modifiers.new('Smooth', 'SUBSURF')
+    thing.modifiers.move(1, 0)
+    smooth.render_levels = smooth.levels = 2
+    save('cloth-fine')
+    smooth.levels = 1
+    save('cloth-coarse')
+    key(smooth, 'levels', 0, 1, 1)
+    save('cloth-preview-keys')
     *_, modifier = cloth()
     modifier.show_viewport = False
     save('cloth-modifier')
@@ -654,6 +663,12 @@ class SceneTests(unittest.TestCase):
     def test_cloth_hidden_in_the_viewport_moves_in_the_render(self):
         expected = self.motion('cloth')
         for scene in ('cloth-modifier', 'cloth-object', 'cloth-collection'):
+            with self.subTest(scene=scene):
+                self.check_simulation(scene, expected)
+
+    def test_cloth_uses_render_subdivisions_before_the_simulation(self):
+        expected = self.motion('cloth-fine')
+        for scene in ('cloth-coarse', 'cloth-preview-keys'):
             with self.subTest(scene=scene):
                 self.check_simulation(scene, expected)
 
