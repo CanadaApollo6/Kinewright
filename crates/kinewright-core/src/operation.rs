@@ -3858,6 +3858,11 @@ fn roll_edit(
     let right_duration = right_end.checked_sub(to).ok_or(OpError::TimeOverflow)?;
     let right_source_in = match doc.clip_source(&right)? {
         Some(source) => resized_source_start(&right, source.fps, doc.fps, right_duration)?,
+        None if matches!(right.content, ClipContent::Model(_)) => right
+            .source_range
+            .end
+            .checked_sub(right_duration)
+            .filter(|start| *start >= TimeCode::ZERO),
         // MO1 R9: spans have no earlier source and must stay non-negative,
         // so the origin never moves — the window resizes around it below.
         None => Some(right.source_range.start),
@@ -3866,7 +3871,7 @@ fn roll_edit(
         clip: right_id,
         at: to,
     })?;
-    if right.content.is_span() {
+    if right.content.is_span() && !matches!(right.content, ClipContent::Model(_)) {
         let span_end = right
             .source_range
             .start
