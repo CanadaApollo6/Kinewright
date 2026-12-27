@@ -703,6 +703,69 @@ fn review_tracks_screen_titles_without_inventing_a_flat_rectangle() {
             .unwrap();
         assert!(title.placed.is_empty(), "invisible clip {target:?}");
     }
+    let kinewright_core::ClipContent::Title(text) =
+        &mut doc.composites[0].tracks[0].clips[0].content
+    else {
+        unreachable!();
+    };
+    text.words_revealed = 0;
+    doc.validate().unwrap();
+    let runs =
+        crate::shot_picture_runs(&doc, Some((480, 288)), |_| Ok::<_, MediaError>(())).unwrap();
+    let title = runs
+        .iter()
+        .find(|run| run.clip_path == [model, id])
+        .unwrap();
+    assert!(
+        title.placed.is_empty(),
+        "unrevealed text: {:?}",
+        title.placed
+    );
+}
+
+#[test]
+fn review_tracks_screen_titles_from_the_first_frame_with_ink() {
+    use kinewright_core::{
+        ClipContent, KeyframeInterpolation, Lettering, MediaError, TextMove, TextOffsets,
+        TextOrder, TextUnit, Title,
+    };
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let temp = TempDirectory::new("screen-lettering");
+    let mut renderer = FrameRenderer::legacy_fixture(gpu);
+    let mut doc = screen_scene(&temp, &mut renderer);
+    let title = &mut doc.composites[0].tracks[0].clips[0];
+    title.content = ClipContent::Title(Title {
+        text: "Screen".into(),
+        background_scrim: false,
+        lettering: Some(Box::new(Lettering {
+            entrance: Some(TextMove {
+                unit: TextUnit::Letter,
+                order: TextOrder::Forwards,
+                delay_hundredths: 0,
+                length_frames: 3,
+                offsets: TextOffsets {
+                    scale_percent: 0,
+                    ..TextOffsets::REST
+                },
+                easing: KeyframeInterpolation::Linear,
+            }),
+            ..Lettering::default()
+        })),
+        ..Title::default()
+    });
+    let id = title.id;
+    let model = doc.tracks[1].clips[0].id;
+    doc.validate().unwrap();
+    let runs =
+        crate::shot_picture_runs(&doc, Some((480, 288)), |_| Ok::<_, MediaError>(())).unwrap();
+    let title = runs
+        .iter()
+        .find(|run| run.clip_path == [model, id])
+        .unwrap();
+    assert_eq!(title.project.start, TimeCode(3));
+    assert_eq!(title.placed[0].project.start, TimeCode(4));
 }
 
 #[test]
@@ -770,6 +833,14 @@ fn a_part_is_pickable_while_a_colour_fade_still_shows_its_picture() {
         name: "fade_from_black".into(),
         duration: TimeCode(7),
     });
+    let black = center(&working(&mut renderer, &doc, 3).pixels);
+    assert!(black[..3].iter().all(|value| value.abs() < 0.001));
+    assert_eq!(
+        renderer
+            .pick_model_part(&doc, TimeCode(3), clip, pixel)
+            .unwrap(),
+        None
+    );
     let halfway = center(&working(&mut renderer, &doc, at.0).pixels)[0];
     assert!((halfway - 0.5 * red).abs() < 0.001, "{halfway} vs {red}");
     assert_eq!(
