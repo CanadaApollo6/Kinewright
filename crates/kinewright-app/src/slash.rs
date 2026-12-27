@@ -16,6 +16,8 @@ pub(crate) enum SlashAction {
     Settings,
     Undo,
     Redo,
+    /// List the project's standing decisions.
+    Decisions,
     Help,
     /// Expand into this agent prompt and start a turn.
     Prompt(&'static str),
@@ -90,6 +92,11 @@ pub(crate) const SLASH_COMMANDS: &[SlashCommand] = &[
         name: "redo",
         description: "Redo the last undone edit",
         action: SlashAction::Redo,
+    },
+    SlashCommand {
+        name: "decisions",
+        description: "List or record project decisions",
+        action: SlashAction::Decisions,
     },
     SlashCommand {
         name: "help",
