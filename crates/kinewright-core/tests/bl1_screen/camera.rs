@@ -74,6 +74,9 @@ fn invalid_camera_payloads_cannot_fall_back_to_a_screen_or_clear() {
     let mut partial = calibration;
     partial.as_object_mut().unwrap().remove("roll_mdeg");
     let good = json!({"model":{"asset":7,"camera":matched}});
+    stored["tracks"][0]["clips"][0]["content"] = good.clone();
+    clip_support_fields(&stored["tracks"][0]["clips"][0]).unwrap();
+    document_support_fields(&stored).unwrap();
     let parsed: ClipContent = serde_json::from_value(good.clone()).unwrap();
     assert_eq!(parsed.model_camera(), Some(&ModelCamera::Matched(MATCH)));
     assert_eq!(serde_json::to_value(parsed).unwrap(), good);
@@ -609,10 +612,25 @@ fn maximum_camera_catalog_survives_split_multi_clip_paste_and_history_replay() {
         assert_eq!(clip.content.model_camera(), Some(&camera));
         assert_eq!(clip.content.model_screen(), Some(&screen()));
     }
-    let copy = CopiedClips::copy(fork.document(), &[CLIP, ClipId(2)].into()).unwrap();
-    let paste = copy
-        .paste(fork.document(), TimeCode(10), ThreePointMode::Insert)
-        .unwrap();
+    let paste_both = |doc: &Document| {
+        CopiedClips::copy(doc, &[CLIP, ClipId(2)].into())
+            .unwrap()
+            .paste(doc, TimeCode(10), ThreePointMode::Insert)
+            .unwrap()
+    };
+    let paste = paste_both(fork.document());
+    let mut no_camera = fork.document().as_ref().clone();
+    for clip in [CLIP, ClipId(2)] {
+        select(clip, None).apply(&mut no_camera).unwrap();
+    }
+    let baseline = undo::batch_charge(&paste_both(&no_camera).operations).unwrap();
+    let with_cameras = undo::batch_charge(&paste.operations).unwrap();
+    // Each pasted clip owns a camera box and a 64-byte key. History
+    // reserves a 16-byte allocation header for each of those allocations.
+    assert_eq!(
+        with_cameras.decoded - baseline.decoded,
+        2 * (size_of::<ModelCamera>() as u64 + 64 + 2 * 16)
+    );
     fork.execute(Command::DoBatch(paste.operations)).unwrap();
     assert_eq!(fork.document().every_clip().count(), 5);
     for clip in fork.document().every_clip() {
