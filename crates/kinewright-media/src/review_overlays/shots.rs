@@ -6,7 +6,7 @@
 use std::ops::Range;
 
 use kinewright_core::{
-    Clip, ClipContent, ClipId, Document, ExportCancellation, MediaError, TimeCode, TrackKind,
+    Clip, ClipId, Document, ExportCancellation, MediaError, TimeCode, TrackKind,
     output_review::{ReviewExpectations, ReviewOverlay},
 };
 
@@ -27,12 +27,7 @@ pub(super) fn clip_on_path<'a>(document: &'a Document, path: &[ClipId]) -> Optio
             .flat_map(|track| &track.clips)
             .find(|clip| clip.id == *id)?;
         if depth + 1 < path.len() {
-            let ClipContent::Composite(shot) = clip.content else {
-                return None;
-            };
-            tracks = &(document.composites.iter())
-                .find(|it| it.id == shot)?
-                .tracks;
+            tracks = &document.composite(clip.content.pictured_shot()?)?.tracks;
         }
         found = Some(clip);
     }

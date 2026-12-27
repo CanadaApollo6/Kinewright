@@ -142,7 +142,7 @@ struct Screen {
 struct DrawRecords {
     primitives: Vec<usize>,
     records: Vec<pipeline::Uniform>,
-    screen: Option<Screen>,
+    screen_index: Option<usize>,
 }
 
 impl Compositor {
@@ -167,33 +167,31 @@ impl Compositor {
     }
 
     fn draw_records(
-        &self,
         model: &ModelFrame,
         camera: &Camera,
-        picture: Option<(&str, wgpu::TextureView)>,
+        part: Option<&str>,
     ) -> Result<DrawRecords, MediaError> {
-        let requested = picture
-            .map(|(key, view)| {
-                let index = model
+        let requested = part
+            .map(|key| {
+                model
                     .scene
                     .screen_draw(key)
-                    .ok_or_else(|| MediaError::Backend(format!("Missing model surface {key}")))?;
-                Ok::<_, MediaError>((index, view))
+                    .ok_or_else(|| MediaError::Backend(format!("Missing model surface {key}")))
             })
             .transpose()?;
         let mut primitives = Vec::with_capacity(model.draws.len());
         let mut records = Vec::with_capacity(model.draws.len());
-        let mut screen = None;
+        let mut screen_index = None;
         for (slot, draw) in model.draws.iter().enumerate() {
             let material = &model.scene.primitives[draw.primitive].material;
             let Some(mut uniform) = camera.uniform(draw.transform, draw.mirrored, material) else {
                 continue;
             };
-            if let Some((_, view)) = requested.as_ref().filter(|(index, _)| *index == slot)
+            if requested == Some(slot)
                 && let Some(part) = model.scene.screen_part(slot)
             {
                 uniform.show_screen(part.uv, part.bounds);
-                screen = Some(self.screen_binding(records.len(), view));
+                screen_index = Some(records.len());
             }
             primitives.push(draw.primitive);
             records.push(uniform);
@@ -201,18 +199,21 @@ impl Compositor {
         Ok(DrawRecords {
             primitives,
             records,
-            screen,
+            screen_index,
         })
     }
 
-    pub(super) fn stage_model(
+    pub(super) fn stage_model<F>(
         &self,
         model: &ModelFrame,
         size: (u32, u32),
         domain: GradeDomain,
-        picture: Option<(&str, wgpu::TextureView)>,
+        picture: Option<(&str, F)>,
         staging: &mut Staging<'_>,
-    ) -> Result<wgpu::TextureView, MediaError> {
+    ) -> Result<wgpu::TextureView, MediaError>
+    where
+        F: FnOnce(&mut Staging<'_>) -> Result<wgpu::TextureView, MediaError>,
+    {
         let (width, height) = size;
         if width.min(height) == 0
             || width.max(height) > self.gpu.device.limits().max_texture_dimension_2d
@@ -223,11 +224,16 @@ impl Compositor {
         let DrawRecords {
             primitives,
             records,
-            screen,
-        } = self.draw_records(model, &camera, picture)?;
+            screen_index,
+        } = Self::draw_records(model, &camera, picture.as_ref().map(|p| p.0))?;
         if records.is_empty() {
             return Ok(self.dummy_accumulator.0.clone());
         }
+        let screen = if let Some((index, (_, draw))) = screen_index.zip(picture) {
+            Some(self.screen_binding(index, &draw(staging)?))
+        } else {
+            None
+        };
         let device = &self.gpu.device;
         let (uniform_layout, material_layout) = self.model_pipelines.render(device);
         let (geometry, targets) = {

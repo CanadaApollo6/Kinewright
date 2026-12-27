@@ -67,6 +67,11 @@ impl<'a> ShotOverlayPlacer<'a> {
         for (depth, id) in path.iter().enumerate() {
             let index = siblings.iter().position(|layer| layer.clip() == *id)?;
             let (layer, above) = (&siblings[index], &siblings[index + 1..]);
+            // A mesh can bend or occlude any part of a title. Its shot raster
+            // tells us what was drawn, but cannot locate a rectangle on output.
+            if depth + 1 < path.len() && matches!(layer, TimelineVisualLayer::Model(_)) {
+                return Some(Err(OverlayUnknown::GeometryUnavailable));
+            }
             let params = drawn_params(layer);
             if params.opacity <= 0.0 {
                 return None;

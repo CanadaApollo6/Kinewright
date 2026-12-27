@@ -626,7 +626,7 @@ fn a_glowing_picture_keeps_the_light_above_a_black_screen_backing() {
     doc.tracks[1].clips[0].effects[0].keyframes.clear();
     doc.composites[0].tracks[0].clips[0]
         .effects
-        .push(effect(44, "crop", &[("left_percent", 50)]));
+        .push(effect(44, "crop", &[("left_percent", 40)]));
     for context in [ColorContext::default(), ColorContext::hdr_rec2020()] {
         doc.color_context = context;
         let sample = |picture: &[f32], x| picture.as_chunks::<4>().0[72usize * 240 + x];
@@ -644,8 +644,8 @@ fn a_glowing_picture_keeps_the_light_above_a_black_screen_backing() {
                 ],
             ));
         let on = working(&mut renderer, &glowing, 3);
-        assert_eq!(sample(&off.pixels, 116), [0., 0., 0., 1.]);
-        let near = sample(&on.pixels, 116);
+        assert_eq!(sample(&off.pixels, 108), [0., 0., 0., 1.]);
+        let near = sample(&on.pixels, 108);
         assert!(
             near[0] > 0.01 && near[0] > near[1] && near[3] == 1.,
             "{near:?}"

@@ -67,9 +67,30 @@ impl FrameRenderer {
     fn model_covers_pixel(
         &mut self,
         document: &Document,
-        layer: TimelineVisualLayer,
+        mut layer: TimelineVisualLayer,
         pixel: (u32, u32),
     ) -> Result<bool, MediaError> {
+        let target = match &mut layer {
+            TimelineVisualLayer::Matted(matted) => matted.layer.as_mut(),
+            layer => layer,
+        };
+        let TimelineVisualLayer::Model(model) = target else {
+            return Ok(false);
+        };
+        // Coverage belongs to the surface, not to what spills out of its mask.
+        // Leave the matte source intact, including its colour for luma mattes.
+        model.effects.retain(|effect| {
+            !matches!(effect.name.as_str(), "drop_shadow" | "glow" | "model_floor")
+        });
+        // A screen replaces RGB over opaque black. Only a colour key needs
+        // those pixels to decide coverage. An offline shot can be replaced.
+        if !model
+            .effects
+            .iter()
+            .any(|effect| effect.name == "chroma_key" && effect.enabled)
+        {
+            model.screen = None;
+        }
         let size = document.resolution;
         let scale = RenderScale::FullResolution;
         let stack = std::slice::from_ref(&layer);

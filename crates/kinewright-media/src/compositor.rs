@@ -2586,18 +2586,18 @@ impl Compositor {
                 && let Some(model) = layer.frame.model()
             {
                 let size = (layer.frame.width(), layer.frame.height());
-                let mut lit = false;
-                let screen = if let Some((key, shot)) = layer.frame.model_screen() {
-                    let (view, glows) =
-                        self.stage_shot(&shot, library, validity, raster.domain, staging)?;
-                    lit = glows;
-                    Some((key, view))
-                } else {
-                    None
-                };
+                let screen = layer.frame.model_screen().map(|(key, shot)| {
+                    let draw = move |staging: &mut Staging<'_>| {
+                        self.stage_shot(&shot, library, validity, raster.domain, staging)
+                            .map(|(view, _)| view)
+                    };
+                    (key, draw)
+                });
+                // The screen keeps the shot's light, including glow outside
+                // alpha. Its black backing gives that light opaque coverage.
                 Some((
                     self.stage_model(model, size, raster.domain, screen, staging)?,
-                    lit,
+                    false,
                 ))
             } else if !adjustment(layer)
                 && let Some(field) = layer.frame.particles()
@@ -2747,6 +2747,11 @@ impl Compositor {
             return Err(MediaError::Backend(
                 "composite shot resolution must be non-zero".to_owned(),
             ));
+        }
+        if width.max(height) > self.gpu.device.limits().max_texture_dimension_2d {
+            return Err(MediaError::Backend(format!(
+                "Shot size {width}×{height} exceeds the GPU texture limit"
+            )));
         }
         let key = TexturePoolKey {
             width,
