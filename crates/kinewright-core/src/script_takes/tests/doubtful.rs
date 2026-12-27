@@ -279,9 +279,12 @@ fn a_cut_stays_inside_the_recording() {
     };
     let cut = |from, to| TimeCode(from)..TimeCode(to);
     assert_eq!(facts([10, 20, 30, 40, 50]), (cut(18, 50), false));
-    // The starts increase, but the middle word overlaps its predecessor.
-    assert_eq!(facts([10, 20, 27, 40, 50]), (cut(18, 50), true));
+    // Rounding the start down and the end up can share one frame at any join.
+    assert_eq!(facts([10, 17, 24, 40, 47]), (cut(17, 48), false));
+    assert_eq!(facts([10, 20, 27, 40, 50]), (cut(18, 50), false));
     assert_eq!(facts([10, 20, 28, 40, 50]), (cut(18, 50), false));
+    assert_eq!(facts([10, 20, 26, 40, 50]), (cut(18, 50), true));
+    assert_eq!(facts([10, 20, 30, 40, 46]), (cut(18, 48), true));
     // The next word starts after the end.
     assert_eq!(facts([60, 70, 80, 91, 120]), (cut(68, 100), true));
     // The take itself runs past the end.

@@ -186,6 +186,60 @@ async fn the_script_search_opens_with_a_short_guide_to_reviewing_the_cut() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn reimporting_a_recording_keeps_its_transcript_and_rounded_word_boundaries() {
+    use kinewright_core::{
+        Analysis as _, AssetId, AssetTranscript, FrameRounding, Rational, map_frames_with_rounding,
+    };
+
+    let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
+    let mut words = super::words("He waits, <34> then makes the pass.");
+    // The recognizer ends "then" exactly where "makes" begins at 3.010 seconds.
+    let boundary = |rounding| {
+        map_frames_with_rounding(
+            TimeCode(3_010_000),
+            Rational::new(1_000_000, 1).unwrap(),
+            Rational::new(24, 1).unwrap(),
+            rounding,
+        )
+        .unwrap()
+    };
+    words[2].source_end = boundary(FrameRounding::Ceil);
+    words[3].source_start = boundary(FrameRounding::Floor);
+    let recording = super::record(&words, 24);
+    let mut original = media.probe(recording.path()).unwrap();
+    original.id = AssetId(11);
+    let transcript = AssetTranscript {
+        asset: original.id,
+        content_sha256: kinewright_media::sha256_file(&original.path).unwrap(),
+        source_fps: original.fps,
+        words,
+    };
+    media.register_transcript(&original, transcript).unwrap();
+    let mut second = media.probe(recording.path()).unwrap();
+    second.id = AssetId(22);
+    let mut document = single_clip_document(original);
+    document.media_pool.push(second);
+    let core = Core::for_test(document).unwrap();
+    let server = McpServer::start(core, media.clone(), media).unwrap();
+    let client =
+        ().serve(StreamableHttpClientTransport::from_uri(server.endpoint()))
+            .await
+            .unwrap();
+    let found = body(search(&client, 0).await);
+    assert_eq!(found["recordings"][1]["searched"], true, "{found}");
+    assert_eq!(found["recordings"][1]["same_recording_as"], 11);
+    assert_eq!(
+        facts(&found, &["asset_id", "duration_ms"]),
+        json!([[11, 3833], [22, 3833]])
+    );
+    for take in found["lines"][0]["takes"].as_array().unwrap() {
+        assert_eq!(take["gap"]["ms"], 1500);
+    }
+    client.cancel().await.unwrap();
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn compared_takes_show_the_pause_a_cut_keeps_through_restore_and_undo() {
     let media = Arc::new(FfmpegMediaEngine::legacy_fixture().unwrap());
     // A false start, then the line with a pause of 34 + 2 frames.
@@ -251,7 +305,7 @@ async fn compared_takes_show_the_pause_a_cut_keeps_through_restore_and_undo() {
     assert_eq!(planned["target"], "prepared_plan");
     assert_eq!(query_document(&core), document);
     let kept = kept_pause(&planned, take);
-    assert!((1..72_000).contains(&kept), "{kept} of 72000 samples");
+    assert_eq!(kept, 8_000);
 
     au5_commit_prepared(&client, &plan).await;
     let cut = query_document(&core);

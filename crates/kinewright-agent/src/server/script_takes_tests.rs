@@ -168,8 +168,15 @@ fn the_first_longest_gap_names_its_words_on_the_recording_clock() {
         })
     );
 
-    // A later gap is still positive, but these timings no longer establish a boundary.
+    // Touching words can share a frame. The later gap still measures two frames.
     Arc::make_mut(&mut transcript).words[2].source_end = TimeCode(31);
+    let rounded = read(transcript.clone());
+    assert_eq!(rounded["duration_ms"], 1168);
+    assert_eq!(rounded["gap"]["left_index"], 3);
+    assert_eq!(rounded["gap"]["ms"], 83);
+
+    // Sharing two frames cannot be explained by boundary rounding.
+    Arc::make_mut(&mut transcript).words[2].source_end = TimeCode(32);
     let overlap = read(transcript.clone());
     assert_eq!(overlap["check"], json!(["word_times"]));
     assert_eq!(overlap.get("duration_ms"), Some(&Value::Null));
@@ -200,22 +207,22 @@ fn a_clipped_gap_label_keeps_the_original_word_index_and_boundaries() {
 fn a_changed_recording_cannot_supply_an_alternative_or_continue_a_page() {
     let mut recording = asset(1);
     let mut query = request(&"Wait here.\n".repeat(20));
-    let run = |query: &Request, asset: &MediaAsset, id| {
-        let source = Source::new(asset, heard(id, "Wait here."));
+    let run = |query: &Request, asset: &MediaAsset| {
+        let source = Source::new(asset, heard(1, "Wait here."));
         reply(query, TimelineRevision(0), &[source])
     };
-    let (_, body) = run(&query, &recording, 1).unwrap();
+    let (_, body) = run(&query, &recording).unwrap();
     query.cursor = Some(body["next_cursor"].as_str().unwrap().to_string());
     recording.duration = TimeCode(17);
-    assert!(run(&query, &recording, 1).is_err());
+    assert!(run(&query, &recording).is_err());
 
-    query.cursor = None;
-    for id in [2, 1] {
-        let mut other = asset(1);
-        if id == 1 {
-            other.source_fingerprint.content_sha256 = Some("replaced".into());
-        }
-        let (_, page) = run(&query, &other, id).unwrap();
+    let mut replaced = asset(1);
+    replaced.source_fingerprint.content_sha256 = Some("replaced".into());
+    let mut retimed = asset(1);
+    retimed.fps = Rational::new(24, 1).unwrap();
+    for other in [replaced, retimed] {
+        assert!(run(&query, &other).is_err());
+        let (_, page) = run(&request("Wait here."), &other).unwrap();
         assert_eq!(page["recordings"][0]["searched"], false);
         assert_eq!(page["lines"][0]["state"], "search_incomplete");
         assert_eq!(page["lines"][0]["takes_total"], 0);
@@ -237,8 +244,9 @@ fn recording_statuses_and_the_whole_script_summary_leave_room_for_gap_evidence()
     query.cursor = Some(body["next_cursor"].as_str().unwrap().to_owned());
     let bytes = crate::runtime::serialized_size(&success_structured(text, body)).unwrap();
     assert!(bytes < 64 * 1024, "{bytes}");
-    let (_, next) = ask(&query, &statuses).unwrap();
+    let (text, next) = ask(&query, &statuses).unwrap();
     assert_eq!(next["lines"][0]["takes"][0]["take"], count + 1);
+    assert!(crate::runtime::serialized_size(&success_structured(text, next)).unwrap() < 64 * 1024);
 }
 
 #[test]
