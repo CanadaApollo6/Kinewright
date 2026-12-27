@@ -28,7 +28,12 @@ between clean dialogue, the planner:
 5. reports the available pause, configured maximum, per-flank maximum,
    retained pause, acoustic source range, and measurement mode.
 
-The option is additive. Existing callers that omit it retain the v3 behavior.
+Each selection reports only the bridges it uses. Both neighbouring words
+must reach into the selection and the bridge must fit inside it. If the
+central cut would remove part of a word the editor wants to keep, the
+planner falls back to ordinary cleanup. Overlapping word times can leave
+some filler audio or extra silence. Review the cut before committing it.
+With filler removal off, the bridge list is empty.
 
 The deterministic dialogue and caption-correction planners now validate their
 operations server-side and return an opaque `prepared_edit_plan` handle. The
