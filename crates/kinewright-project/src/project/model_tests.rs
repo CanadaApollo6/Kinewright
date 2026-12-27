@@ -218,6 +218,15 @@ fn assert_studio_refuses_model_edits(asset: &ModelAsset, screen: ModelScreen, tr
             clip: ClipId(1),
             effect: floor,
         },
+        Operation::AddEffect {
+            clip: ClipId(1),
+            effect: track.clips[0]
+                .effects
+                .iter()
+                .find(|effect| effect.name == kinewright_core::MODEL_EFFECT)
+                .unwrap()
+                .clone(),
+        },
         Operation::AddTrack { track },
     ] {
         assert!(!ManualInputs::imports(std::slice::from_ref(&op)));
@@ -229,18 +238,32 @@ fn assert_studio_refuses_model_edits(asset: &ModelAsset, screen: ModelScreen, tr
 }
 
 fn assert_studio_refuses_model_envelope(before: &str) {
-    use crate::bundle::BundleWriteAdmission;
-    let mut studio_envelope: serde_json::Value = serde_json::from_str(before).unwrap();
-    studio_envelope["format_version"] = 3.into();
-    studio_envelope["studio"] = serde_json::json!({});
-    let studio_admission =
-        BundleWriteAdmission::from_bytes(None, serde_json::to_vec(&studio_envelope).unwrap())
-            .unwrap();
-    assert!(
-        studio_admission
-            .refusal()
-            .is_some_and(|reason| reason.contains("Studio"))
-    );
+    use crate::bundle::{
+        BundleError, BundleWriteAdmission, STUDIO_MODELS_UNSUPPORTED, require_studio_document,
+    };
+    let mut envelope: serde_json::Value = serde_json::from_str(before).unwrap();
+    envelope["format_version"] = 3.into();
+    envelope["studio"] = serde_json::json!({});
+    // Refuse a dangling screened clip even if its catalog was stripped.
+    for keep_catalog in [true, false] {
+        if !keep_catalog {
+            envelope
+                .as_object_mut()
+                .unwrap()
+                .remove("model_assets")
+                .unwrap();
+        }
+        let admission =
+            BundleWriteAdmission::from_bytes(None, serde_json::to_vec(&envelope).unwrap()).unwrap();
+        assert_eq!(admission.refusal(), Some(STUDIO_MODELS_UNSUPPORTED));
+    }
+    envelope.as_object_mut().unwrap().remove("studio");
+    envelope.as_object_mut().unwrap().remove("format_version");
+    let dangling: Document = serde_json::from_value(envelope).unwrap();
+    assert!(matches!(
+        require_studio_document(&dangling),
+        Err(BundleError::Unsupported(reason)) if reason == STUDIO_MODELS_UNSUPPORTED
+    ));
 }
 
 #[test]
@@ -892,6 +915,8 @@ fn screen_save_as_retains_cross_timeline_models_floor_and_branches() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn damaged_model_screen_and_floor_saves_are_refused_on_load() {
+    type Mutation = Box<dyn FnOnce(&mut serde_json::Value)>;
+
     let dir = TempDirectory::new("bl1-damaged-screen");
     let path = dir.path("screen.kinewright");
     let store = ModelStore::for_project(&path).unwrap();
@@ -966,7 +991,6 @@ fn damaged_model_screen_and_floor_saves_are_refused_on_load() {
     assert_eq!(load_document(&path).unwrap().0, doc);
 
     let other_part = part.replace("Display", "Glass");
-    type Mutation = Box<dyn FnOnce(&mut serde_json::Value)>;
     let mutations: Vec<(&str, Mutation)> = vec![
         (
             "missing parts field for screened clip",
