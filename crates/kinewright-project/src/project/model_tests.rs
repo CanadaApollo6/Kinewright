@@ -83,7 +83,10 @@ fn save_as_carries_exactly_the_models_available_to_portable_undo_and_redo() {
     let target = dir.path("copy.kinewright");
     save(&peer, &target, &old).unwrap();
     let (reopened, _, _) = load_document(&target).unwrap();
-    assert_eq!(reopened.model_assets, [second.clone()]);
+    assert_eq!(
+        reopened.model_assets.as_slice(),
+        std::slice::from_ref(&second)
+    );
     let clip = &reopened.tracks[0].clips[0];
     assert_eq!(clip.content, ClipContent::Model(first.id));
     let copy = ModelStore::for_project(&target).unwrap();
