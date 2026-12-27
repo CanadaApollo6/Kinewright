@@ -116,9 +116,10 @@ impl Snapshot {
 
     #[must_use]
     pub fn head(&self) -> String {
-        self.log
-            .as_ref()
-            .map_or_else(|| "absent".into(), |log| log.data.head.clone())
+        self.log.as_ref().map_or_else(
+            || envelope::digest(b"absent:", self.path.as_os_str().as_encoded_bytes()),
+            |log| log.data.head.clone(),
+        )
     }
 
     #[must_use]

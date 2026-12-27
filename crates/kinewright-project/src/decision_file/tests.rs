@@ -511,3 +511,17 @@ fn writes_recheck_the_filesystem_of_the_open_project() {
     assert!(observed.replace(&writer, GOAL).is_err());
     assert!(!project.log.exists());
 }
+
+#[test]
+fn empty_histories_are_scoped_to_their_project_without_creating_files() {
+    let project = Project::new();
+    let writer = project.lock();
+    let empty = project.read(&writer);
+    let copy = Project::new();
+    let destination = copy.lock();
+    let fork = empty.after_save(&destination, &copy.bytes, true).unwrap();
+    assert_ne!(empty.head(), fork.head());
+    assert_eq!(fork.head(), copy.read(&destination).head());
+    assert_eq!(empty.head(), project.read(&writer).head());
+    assert!(!copy.log.exists() && !project.log.exists());
+}

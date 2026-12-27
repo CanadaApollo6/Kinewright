@@ -176,7 +176,7 @@ pub(super) fn random_id() -> Result<String, String> {
     Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
 }
 
-fn digest(prefix: &[u8], body: &[u8]) -> String {
+pub(super) fn digest(prefix: &[u8], body: &[u8]) -> String {
     let mut hash = Sha256::new();
     hash.update(prefix);
     hash.update(body);
