@@ -2744,6 +2744,7 @@ impl BundleRecord for kinewright_core::Document {
         preflight_document_value(bytes, limits)
     }
     fn validate(&self, _: &StorageLimits) -> Result<(), BundleError> {
+        crate::bundle::require_studio_document(self)?;
         self.validate()
             .map_err(|e| BundleError::Corrupt(e.to_string()))
     }

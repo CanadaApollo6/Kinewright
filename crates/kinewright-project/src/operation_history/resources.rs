@@ -2,6 +2,8 @@ use kinewright_core::{ClipContent, Document, MediaSourceFingerprint, Operation};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) type ModelFiles = BTreeSet<(String, u64)>;
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Resource {
     Media {
@@ -14,6 +16,18 @@ pub enum Resource {
         byte_len: u64,
     },
     TitleFont,
+    Model {
+        sha256: String,
+        byte_len: u64,
+    },
+}
+impl Resource {
+    pub(super) fn model(asset: &kinewright_core::ModelAsset) -> Self {
+        Self::Model {
+            sha256: asset.sha256.clone(),
+            byte_len: asset.byte_len,
+        }
+    }
 }
 fn media(asset: u64, fingerprint: &MediaSourceFingerprint) -> Resource {
     Resource::Media {
@@ -28,7 +42,7 @@ pub struct Resources {
     pub(super) counts: BTreeMap<Resource, u64>,
 }
 impl Resources {
-    // Media and LUT bytes belong to their document asset tables. The embedded
+    // Media, LUT and model bytes belong to their document asset tables. The embedded
     // title font is the clip-local resource, including implicitly created clips.
     pub(crate) fn clip_content(content: &ClipContent) -> Option<Resource> {
         match content {
@@ -40,7 +54,8 @@ impl Resources {
             | ClipContent::Solid(_)
             | ClipContent::Composite(_)
             | ClipContent::Shape(_)
-            | ClipContent::Particles(_) => None,
+            | ClipContent::Particles(_)
+            | ClipContent::Model(_) => None,
         }
     }
     #[must_use]
@@ -55,6 +70,7 @@ impl Resources {
             sha256: a.sha256.clone(),
             byte_len: a.byte_len,
         }));
+        result.extend(document.model_assets.iter().map(Resource::model));
         result.extend(
             document
                 .every_clip()
@@ -77,6 +93,9 @@ impl Resources {
                     asset, candidate, ..
                 } => {
                     result.insert(media(asset.0, &candidate.fingerprint));
+                }
+                Operation::AddModelAsset { asset } | Operation::UpdateModelAsset { asset } => {
+                    result.insert(Resource::model(asset));
                 }
                 Operation::AddLutAsset { asset } => {
                     result.insert(Resource::Lut {
@@ -102,12 +121,19 @@ impl Resources {
             counts: BTreeMap::new(),
         }
     }
+    pub(super) fn retained(&self) -> impl Iterator<Item = &Resource> {
+        self.baseline.iter().chain(self.counts.keys())
+    }
+    pub(crate) fn model_files(&self) -> ModelFiles {
+        self.retained()
+            .filter_map(|resource| match resource {
+                Resource::Model { sha256, byte_len } => Some((sha256.clone(), *byte_len)),
+                _ => None,
+            })
+            .collect()
+    }
     pub fn values(&self) -> impl Iterator<Item = &Resource> {
-        self.baseline
-            .iter()
-            .chain(self.counts.keys())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
+        self.retained().collect::<BTreeSet<_>>().into_iter()
     }
     #[must_use]
     pub fn contains(&self, resource: &Resource) -> bool {

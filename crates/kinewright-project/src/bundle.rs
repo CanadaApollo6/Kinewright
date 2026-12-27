@@ -2,6 +2,23 @@
 #![allow(clippy::missing_errors_doc)]
 use std::{fmt, io};
 
+pub(crate) const STUDIO_MODELS_UNSUPPORTED: &str =
+    "Studio does not support 3D models. Keep this project local.";
+
+pub(crate) fn require_studio_document(document: &Document) -> Result<(), BundleError> {
+    if !document.model_assets.is_empty() {
+        return Err(BundleError::Unsupported(STUDIO_MODELS_UNSUPPORTED.into()));
+    }
+    Ok(())
+}
+
+pub(crate) fn require_studio_history(core: &Core) -> Result<(), BundleError> {
+    if !core.model_files().map_err(operation_error)?.is_empty() {
+        return Err(BundleError::Unsupported(STUDIO_MODELS_UNSUPPORTED.into()));
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub enum BundleError {
     Operation(crate::operation_actor::Error),
@@ -457,6 +474,13 @@ impl BundleWriteAdmission {
             refusal.get_or_insert(error.to_string());
         }
         let document: Option<Document> = serde_json::from_value(raw).ok();
+        if studio_key
+            && document
+                .as_ref()
+                .is_some_and(|doc| !doc.model_assets.is_empty())
+        {
+            refusal.get_or_insert(STUDIO_MODELS_UNSUPPORTED.into());
+        }
         let studio = match studio_raw {
             None | Some(serde_json::Value::Null) => None,
             Some(raw) => match serde_json::from_value::<StudioRoot>(raw) {
@@ -1040,6 +1064,9 @@ impl ProjectBundle {
         pool: &crate::operation_history::HistoryPool,
     ) -> Result<Self, BundleError> {
         admission.require_supported()?;
+        if let Some(document) = admission.inspection_document() {
+            require_studio_document(document)?;
+        }
         if admission.is_studio() {
             let mut loaded = LoadedBundle::read(path, pool)?;
             if loaded.admission.raw_bytes() != admission.raw_bytes() {
@@ -1822,6 +1849,7 @@ impl From<crate::operation_history::Error> for BundleError {
     fn from(error: crate::operation_history::Error) -> Self {
         use crate::operation_history::Error;
         match error {
+            Error::StudioModelsUnsupported => Self::Unsupported(STUDIO_MODELS_UNSUPPORTED.into()),
             Error::StoreCapacity(reason) => Self::Capacity(reason),
             Error::StoreCorrupt(reason) => Self::Corrupt(reason),
             Error::StoreUnsettled => Self::Unsettled,

@@ -1002,6 +1002,15 @@ fn reached(
                 "EVERY_REACHABLE_MEDIA_RESOURCE {context}"
             );
         }
+        for asset in &document.model_assets {
+            assert!(
+                history.resources().contains(&Resource::Model {
+                    sha256: asset.sha256.clone(),
+                    byte_len: asset.byte_len,
+                }),
+                "ALL_REPLAYED_MODEL_HASHES_RETAINED"
+            );
+        }
         for asset in &document.lut_assets {
             assert!(
                 history.resources().contains(&Resource::Lut {

@@ -216,13 +216,13 @@ fn a_title_only_inside_a_shot_keeps_its_font() {
 }
 
 #[test]
-fn media_and_looks_added_through_a_shot_are_the_projects_own() {
-    let outer: Vec<_> = ["AddAsset", "AddLutAsset"]
+fn media_looks_and_models_added_through_a_shot_are_the_projects_own() {
+    let outer: Vec<_> = ["AddAsset", "AddLutAsset", "AddModelAsset"]
         .map(|name| case(name).1)
         .to_vec();
     let wrapped: Vec<_> = outer.iter().cloned().map(inside).collect();
     let expected = Resources::payload(&outer, &[]);
-    assert_eq!(expected.len(), 2);
+    assert_eq!(expected.len(), 3);
     assert_eq!(
         Resources::payload(&wrapped, &[]),
         expected,
@@ -256,6 +256,15 @@ fn media_and_looks_added_through_a_shot_are_the_projects_own() {
             .iter()
             .any(|resource| matches!(resource, Resource::Lut { .. })),
         "FOLDED_WRAPPED_REMOVAL"
+    );
+    let model = &story.document().model_assets[0];
+    assert_eq!(asset.0, model.id.0);
+    assert!(
+        story
+            .owner
+            .resources()
+            .baseline
+            .contains(&Resource::model(model))
     );
 }
 

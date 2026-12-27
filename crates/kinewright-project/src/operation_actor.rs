@@ -409,6 +409,7 @@ enum Message {
         Sender<Result<(OwnerHistory, TimelineRevision), Error>>,
     ),
     Capture(Sender<Result<CapturedHistory, Error>>),
+    ModelFiles(Sender<Result<crate::operation_history::ModelFiles, Error>>),
     Preview(Command, Sender<Result<OwnerSnapshot, Error>>),
     BatchCapacity(kinewright_core::undo::Charge, Sender<Result<(), Error>>),
     Approval(
@@ -773,6 +774,9 @@ impl Core {
     }
     pub fn change_id(&self) -> Result<ChangeId, Error> {
         self.call(Message::Change)?
+    }
+    pub(crate) fn model_files(&self) -> Result<crate::operation_history::ModelFiles, Error> {
+        self.call(Message::ModelFiles)?
     }
     pub fn export_history(&self) -> Result<OwnerSnapshot, Error> {
         Ok(self.capture_state()?.snapshot)
@@ -1205,6 +1209,9 @@ impl State {
                             .map_err(Error::from)
                     });
                     let _ = reply.send(result);
+                }
+                Message::ModelFiles(reply) => {
+                    let _ = reply.send(self.history().map(|owner| owner.resources().model_files()));
                 }
                 Message::Capture(reply) => {
                     let _ = reply.send(self.capture_history());
