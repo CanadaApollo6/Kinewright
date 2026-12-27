@@ -24,6 +24,7 @@ const STALE: &str = "The project or its decisions changed. Reopen the project.";
 #[serde(deny_unknown_fields)]
 struct Binding {
     stamp: Stamp,
+    filesystem: u64,
     sha256: String,
 }
 
@@ -34,10 +35,26 @@ impl Binding {
         if stamp.length != bytes.len() as u64 {
             return Err(STALE.into());
         }
+        let filesystem = rustix::fs::statvfs(writer.io_path())
+            .map_err(|e| e.to_string())?
+            .f_fsid;
         Ok(Self {
+            filesystem,
             stamp,
             sha256: kinewright_hash::sha256_bytes(bytes),
         })
+    }
+
+    fn matches(&self, current: &Self) -> bool {
+        // A remounted filesystem can have a different device number. Only
+        // relax that comparison on reopen when a filesystem ID is available.
+        let mut stored = self.stamp.clone();
+        if self.filesystem != 0 {
+            stored.device = current.stamp.device;
+        }
+        self.filesystem == current.filesystem
+            && self.sha256 == current.sha256
+            && stored == current.stamp
     }
 }
 
@@ -87,7 +104,7 @@ impl Snapshot {
     pub fn is_bound(&self) -> bool {
         self.log
             .as_ref()
-            .is_none_or(|log| log.data.project() == &self.project)
+            .is_none_or(|log| log.data.project().matches(&self.project))
     }
 
     #[must_use]
@@ -204,7 +221,7 @@ impl Snapshot {
         fresh_id: bool,
         source: Option<&Self>,
     ) -> Result<Self, String> {
-        let previous = source.unwrap_or(self).log.as_ref().map(|log| &log.data);
+        let previous = self.log.as_ref().map(|log| &log.data);
         let data = Envelope::encode(previous, &writer.claim, &self.project, body, fresh_id)?;
         let path = writer.io_path();
         let stamp = storage::publish(

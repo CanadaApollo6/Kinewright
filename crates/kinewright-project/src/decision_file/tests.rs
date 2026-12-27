@@ -257,7 +257,7 @@ fn exact_body_budget_round_trips_and_overflows_leave_the_log_alone() {
     let before = fs::read(&project.log).unwrap();
     for invalid in [
         b"{}\n".repeat(257),
-        format!(" {line}").into_bytes(),
+        line.replacen('a', "aa", 1).into_bytes(),
         b"{}".to_vec(),
         b"{}\n\n".to_vec(),
         b"{} {}\n".to_vec(),
@@ -364,6 +364,12 @@ fn reclaim_warnings_preserve_only_time_and_pid_or_unreadable() {
     });
     let saved = project.read(&second).replace(&second, GOAL).unwrap();
     assert_eq!(saved.warning(), Some(known.clone()));
+    let copy = Project::new();
+    let destination = copy.lock();
+    let fork = saved.after_save(&destination, &copy.bytes, true).unwrap();
+    assert_eq!(fork.body(), GOAL);
+    assert_eq!(copy.read(&destination).warning(), None);
+    assert_eq!(project.read(&second).warning(), Some(known.clone()));
     second.release().unwrap();
     let third = project.lock();
     let normal = project.read(&third).replace(&third, STYLE).unwrap();
@@ -453,4 +459,25 @@ fn pre_versioned_projects_keep_their_bytes_until_the_editor_saves() {
     let reopened = Snapshot::read(&project.lock(), current.as_bytes()).unwrap();
     assert!(reopened.is_bound());
     assert_eq!(reopened.body(), GOAL);
+}
+
+#[test]
+fn a_new_mount_number_does_not_detach_the_same_file_on_the_same_filesystem() {
+    let project = Project::new();
+    let writer = project.lock();
+    let saved = project.read(&writer).replace(&writer, GOAL).unwrap();
+
+    let mut remounted = saved.clone();
+    remounted.project.stamp.device ^= 1;
+    assert!(remounted.verify(&writer).is_err());
+
+    let mut stored = saved.project.clone();
+    stored.filesystem = 42;
+    remounted.project.filesystem = 42;
+    assert!(stored.matches(&remounted.project));
+    remounted.project.filesystem = 43;
+    assert!(!stored.matches(&remounted.project));
+    stored.filesystem = 0;
+    remounted.project.filesystem = 0;
+    assert!(!stored.matches(&remounted.project));
 }

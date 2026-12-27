@@ -27,7 +27,7 @@ pub(super) fn log_path(project: &Path) -> Result<PathBuf, String> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Stamp {
-    device: u64,
+    pub(super) device: u64,
     inode: u64,
     created: Option<SystemTime>,
     changed: (i64, i64),
