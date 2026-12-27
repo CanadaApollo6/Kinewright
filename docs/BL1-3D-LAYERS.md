@@ -1,11 +1,11 @@
 # BL1: 3D models and particles beside footage
 
-Riel agreed on the order on 2026-12-25. [2D particles](MO9-PARTICLES.md) are available. Native models come next.
+Riel agreed on the order on 2026-12-25. [2D particles](MO9-PARTICLES.md) and [native GLB models](#slice-1-a-model-on-footage) are available in local projects.
 
 This plan covers 3D models and particles in an edit. It replaces the parts of
 [BL0](BL0-BLENDER-PROGRAMME.md) listed at the end. The original code references are to `9f3da28c`. Links
 were read, and tests run on Riel's laptop, on 2026-12-24 and 2026-12-25. Anything inferred or not yet measured
-says so. Names for the model operations are proposals.
+says so. Operation names after slice 1 are proposals.
 
 ## Recommendation
 
@@ -89,20 +89,43 @@ come after slice 3. Smoke and fluid belong to Blender.
 
 ### Slice 1: a model on footage
 
-- **You click** **Import** and choose a `.glb`. Drag its card to the timeline. In the viewer, drag to move the model,
-  drag its ring to turn it, and scroll to resize it. The Inspector has position, rotation, scale, lens, light
-  direction, light strength and surround strength. Each takes keys. Play it, export it, undo it.
-- **The agent calls** `import_model` (new, beside `import_media`), then `prepare_edit_plan` with `AddModelClip` and
-  the ordinary effect and key operations. It looks at the result with `preview_solo`.
-- **Included:** solid and cut-out materials, metal and roughness, normal maps, glowing parts, textures, one animation
-  from the file, one main light and a built-in studio surround.
-- **Refused with a reason:** skinned characters, shape keys, see-through materials, compressed meshes, links to
-  outside files, and any extension the file marks as required that we do not support. An optional extension we ignore
-  is listed on the card. Files start with a limit of 64 MiB, 500,000 triangles and 4096-pixel textures.
+1. Save a local project. Choose **Import** and select a self-contained `.glb`, or drop the file into
+   the editor. Keep the project's `.kinewright-assets` folder beside it. Studio projects don't yet
+   support model files.
+2. Drag the model's card from the Media Bin to the frame where it should appear. This places a
+   two-second clip above the picture, in the main timeline or the shot you have open. Extend the
+   clip to see more of the animation. Kinewright plays the first animation once and holds its last pose.
+3. Select the clip. In the viewer, drag the centre to move it, drag the ring to turn it about Z,
+   or scroll over the control to resize it. Use **Model** in the Inspector to tip the object about
+   X or Y. **Scale** resizes it. **Lens** changes perspective.
+4. Under **Lighting**, use **Azimuth** and **Elevation** to aim the main light. Set both to zero
+   to shine it straight at the model. Raise **Surround** to bring up the unlit side. All eleven
+   model and lighting controls accept keys. For a product turn, key **Rotation Y** at 0° near the
+   start and 360° near the end. The model's own animation continues underneath that move.
 
-Placement, lens and light are stored as effects that only model clips accept. The keyframe editor, saved moves, copy
-and paste, and the agent's key operations then work without new code paths. That is inferred from how `transform`
-works, and it is the first thing to prove.
+**Changing the original.** Preview and export read the stored copy. While the original you chose is
+available in the session, **Newer file found** offers **Update** on the card. Updating changes all
+uses of that model, including inside shots. Undo restores the old version. Opening a project alone
+doesn't give it permission to monitor the original. If the stored copy is missing, restore it from
+backup or import the identical file again, then refresh the bin.
+
+**Moving the edit.** Save As copies the models used in the project, the versions retained for Undo
+and Redo, and the models in open agent branches. It doesn't merge the branches or save the local
+Undo stack for the next session.
+
+**Preparing a file.** Use solid or cut-out materials and embed PNG or JPEG textures. Kinewright
+draws metallic and rough surfaces, normal maps and emissive parts. A card lists optional extensions
+that Kinewright ignored. Export the mesh without skinning, shape keys, translucent materials,
+compressed geometry or external file links. Unsupported required extensions stop import.
+
+The file limit is 64 MiB. The selected scene can draw up to 500,000 triangles including instances.
+Textures are limited to 4,096 pixels on either side and 33,554,432 decoded pixels in total.
+
+**Agent edits.** Approve `import_model` to add the asset to a saved local project. A
+`prepare_edit_plan` can then use `add_model_clip`, set keys on the clip's existing `model`
+effect and use saved moves. After applying the plan, check the model with `preview_solo`.
+
+The following slices are planned.
 
 ### Slice 2: a phone with a playing screen
 
@@ -221,7 +244,7 @@ runs out of memory fails with that reason.
 
 ## What the project stores
 
-**Models** copy the way LUTs work (`crates/kinewright-core/src/model.rs:1219`). The file is copied to
+**Models.** Kinewright copies each file to
 `<project>.kinewright-assets/models/<sha256>.glb`. The project holds its id, hash, name, size and origin. The renderer
 reads only the stored copy and checks its hash. Projects without models save byte for byte as before.
 
