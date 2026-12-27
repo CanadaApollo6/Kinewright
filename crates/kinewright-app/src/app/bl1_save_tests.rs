@@ -67,3 +67,111 @@ fn a_branch_can_review_and_merge_its_first_model_after_save_as() {
         kinewright_agent::BranchApplyOutcome::Applied { .. }
     ));
 }
+
+fn saved_model(dir: &TempDirectory) -> (Bench, crate::media_access::MediaPorts) {
+    let mut bench = Bench::on(Document {
+        resolution: (240, 144),
+        tracks: vec![Track {
+            id: TrackId(1),
+            kind: TrackKind::Video,
+            name: None,
+            sync_lock: true,
+            clips: vec![],
+        }],
+        ..Document::default()
+    });
+    let initial = bench.app.focused().media();
+    let project = dir.path("live.kinewright");
+    bench.app.write_project(&project).unwrap();
+    let path = dir.path("mesh.glb");
+    fs::write(&path, model_fixture()).unwrap();
+    let asset = ModelStore::for_project(&project)
+        .unwrap()
+        .import(&path, ModelAssetId(1))
+        .unwrap();
+    fs::remove_file(path).unwrap();
+    let event = bench
+        .app
+        .focused()
+        .core
+        .request(Command::DoBatch(vec![
+            Operation::AddModelAsset { asset },
+            Operation::AddModelClip {
+                model_asset: ModelAssetId(1),
+                track: TrackId(1),
+                timeline_start: TimeCode(0),
+                duration: TimeCode(12),
+                effects: vec![],
+            },
+        ]))
+        .unwrap();
+    assert!(matches!(
+        event,
+        kinewright_core::Event::DocumentChanged { .. }
+    ));
+    bench.settle();
+    assert_eq!(bench.document().model_assets.len(), 1);
+    (bench, initial)
+}
+
+#[test]
+fn a_thread_open_before_save_as_can_preview_after_the_original_store_goes_offline() {
+    let dir = TempDirectory::new("bl1-retained-thread");
+    let (mut bench, _) = saved_model(&dir);
+    let thread = bench.app.focused().analysis();
+    let document = bench.document();
+    let frame = || {
+        thread
+            .thumbnail_for_document(document.clone(), TimeCode(5), 240)
+            .unwrap()
+    };
+    let before = frame();
+    let next = dir.path("moved.kinewright");
+    bench.app.write_project(&next).unwrap();
+    fs::rename(dir.path("live.kinewright-assets"), dir.path("offline")).unwrap();
+    thread.publish_model_store(&document, &next);
+    assert!(before.pixels == frame().pixels);
+}
+
+#[test]
+fn an_exporter_created_before_first_save_can_render_a_later_thread_document() {
+    use kinewright_core::{DeliveryEncodeDepth, DeliveryProfile, ExportCancellation};
+    let dir = TempDirectory::new("bl1-retained-queue");
+    let (bench, initial) = saved_model(&dir);
+    let document = bench.document();
+    bench
+        .app
+        .focused()
+        .analysis()
+        .publish_model_store(&document, &dir.path("live.kinewright"));
+    let out = dir.path("queued.mp4");
+    let settings = DeliveryProfile::SourceMaster.export_settings(
+        &document,
+        DeliveryEncodeDepth::Eight,
+        ExportCancellation::default(),
+    );
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    initial
+        .exporter
+        .export_document(document, &out, settings, tx)
+        .unwrap();
+    assert!(out.metadata().unwrap().len() > 100);
+}
+
+#[test]
+fn rendering_the_export_snapshot_survives_removal_from_the_live_catalog() {
+    let dir = TempDirectory::new("bl1-export-snapshot");
+    let (mut bench, _) = saved_model(&dir);
+    let snapshot = bench.document();
+    let analysis = bench.app.focused().analysis();
+    let render = || {
+        analysis
+            .thumbnail_for_document(snapshot.clone(), TimeCode(5), 240)
+            .unwrap()
+    };
+    let before = render();
+    bench.app.undo();
+    bench.settle();
+    assert!(bench.document().model_assets.is_empty());
+    assert!(before.pixels == render().pixels);
+}
