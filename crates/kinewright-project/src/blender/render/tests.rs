@@ -30,24 +30,35 @@ fn restart_before_mux_discards_stale_frames_after_a_gap() {
 }
 
 #[test]
-fn a_test_frame_has_a_one_frame_preview_timeline() {
+fn a_test_frame_is_one_frame_and_fits_the_preview_on_both_axes() {
+    for (size, expected) in [
+        ((32, 18), (32, 18)),
+        ((1, 1024), (1, 512)),
+        ((1024, 1), (512, 1)),
+        ((360, 720), (256, 512)),
+    ] {
+        check_preview(size, expected);
+    }
+}
+
+fn check_preview(size: (u32, u32), expected: (u32, u32)) {
     let temp = TempDirectory::new("blender-still");
     let path = temp.path("test.mov");
     let mut bytes = vec![];
     {
-        let mut encoder = ::png::Encoder::new(&mut bytes, 32, 18);
+        let mut encoder = ::png::Encoder::new(&mut bytes, size.0, size.1);
         encoder.set_color(::png::ColorType::Rgba);
         encoder.set_depth(::png::BitDepth::Sixteen);
         encoder.set_source_srgb(::png::SrgbRenderingIntent::Perceptual);
         encoder
             .write_header()
             .unwrap()
-            .write_image_data(&[82; 32 * 18 * 8])
+            .write_image_data(&[255, 255, 0, 0, 0, 0, 255, 255].repeat((size.0 * size.1) as usize))
             .unwrap();
     }
     mux_png_movie(
         std::fs::File::create(&path).unwrap(),
-        (32, 18),
+        size,
         Rational::default(),
         1,
         |_| Ok(bytes.clone()),
@@ -57,9 +68,19 @@ fn a_test_frame_has_a_one_frame_preview_timeline() {
     let media = kinewright_media::FfmpegMediaEngine::legacy_fixture().unwrap();
     let asset = media.probe(&path).unwrap();
     assert_eq!(asset.kind, MediaKind::Image);
-    let doc = preview_document(&asset, (32, 18));
+    let doc = preview_document(&asset, size);
     assert_eq!(doc.duration, TimeCode(1));
     doc.validate().unwrap();
+    let image = preview(&asset, &media).unwrap();
+    assert_eq!((image.width, image.height), expected, "{size:?}");
+    assert!(
+        image
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| p[0] > 245 && p[1] < 8 && p[2] < 8 && p[3] == 255)
+    );
 }
 
 fn picture() -> Vec<u8> {

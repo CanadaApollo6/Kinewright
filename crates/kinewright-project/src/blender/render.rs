@@ -312,8 +312,11 @@ pub fn preview(asset: &MediaAsset, analysis: &dyn Analysis) -> Result<RgbaImage,
     if resolution.0 == 0 || resolution.1 == 0 || resolution.0.max(resolution.1) > 8192 {
         return Err("Invalid Blender preview dimensions.".into());
     }
-    let doc = preview_document(asset, resolution);
-    let width = (512 * resolution.0 / resolution.0.max(resolution.1)).max(1);
+    // A width-only thumbnail cannot bound the height of a 1 × 8192 source.
+    let longest = resolution.0.max(resolution.1).max(512);
+    let fit = |side: u32| (512 * side / longest).max(1);
+    let width = fit(resolution.0);
+    let doc = preview_document(asset, (width, fit(resolution.1)));
     analysis
         .thumbnail_for_document(Arc::new(doc), TimeCode::ZERO, width)
         .map_err(err)
