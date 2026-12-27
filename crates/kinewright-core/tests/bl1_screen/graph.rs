@@ -159,10 +159,22 @@ fn screen_depth_and_repeated_clips_are_bounded_even_in_unused_shots() {
         })
     );
     let mut many = nested_models(6, 9, false);
-    apply_batch(&mut many, &[set(CLIP, SHOT), place(1, 40)]).unwrap();
-    let second = many.tracks[0].clips[1].id;
+    let wrapper = CompositeId(10);
+    apply_batch(
+        &mut many,
+        &[
+            add_shot(wrapper),
+            track(60).inside(wrapper),
+            place(60, 0).inside(wrapper),
+            place(60, 40).inside(wrapper),
+        ],
+    )
+    .unwrap();
+    let clips = &many.composite(wrapper).unwrap().tracks[0].clips;
+    let (first, second) = (clips[0].id, clips[1].id);
+    set(first, SHOT).inside(wrapper).apply(&mut many).unwrap();
     assert_eq!(
-        set(second, SHOT).apply(&mut many),
+        set(second, SHOT).inside(wrapper).apply(&mut many),
         Err(OpError::CompositeTooManyClips {
             limit: COMPOSITE_CLIPS_MAX
         })
@@ -374,5 +386,124 @@ fn a_shot_inside_a_screen_keeps_its_shape_even_when_also_shown_flat() {
         let flat = document_for_delivery_variant(&flat_only, variant).unwrap();
         assert_eq!(flat.composite(inner).unwrap().resolution, flat.resolution);
         assert!(flat.tracks[1].clips[0].effects.is_empty());
+    }
+}
+
+#[test]
+fn isolating_a_screen_retains_even_the_shots_on_its_silent_audio_tracks() {
+    let mut doc = playing_screen();
+    let audio = CompositeId(4);
+    apply_batch(
+        &mut doc,
+        &[
+            add_shot(audio),
+            Operation::AddCompositeClip {
+                track: TrackId(3),
+                composite: audio,
+                at: TimeCode(8),
+                source: TimeCode::ZERO..TimeCode(4),
+            }
+            .inside(SHOT),
+        ],
+    )
+    .unwrap();
+    let isolated = isolate_clip(&doc, CLIP).unwrap();
+    let picture = &isolated.document;
+    assert!(picture.composite(audio).is_some());
+    assert!(
+        picture
+            .reachable_tracks()
+            .iter()
+            .all(|t| t.id != TrackId(3))
+    );
+    picture.validate().unwrap();
+}
+
+fn reversed(doc: &mut Document) {
+    use kinewright_core::{
+        AutomationCurve, FrameSampling, Keyframe, KeyframeInterpolation, MILLI_FRAMES, TimeRemap,
+    };
+    Operation::MakeComposite {
+        composite: CompositeId(4),
+        name: "Reversed".into(),
+        clips: doc.tracks[0].clips.iter().map(|clip| clip.id).collect(),
+    }
+    .apply(doc)
+    .unwrap();
+    let last = doc.duration.0 - 1;
+    let key = |t| Keyframe {
+        at: TimeCode(t),
+        value: (last - t) * MILLI_FRAMES,
+        interpolation: KeyframeInterpolation::Linear,
+        tangent_in: 0,
+        tangent_out: 0,
+    };
+    Operation::SetClipTimeRemap {
+        clip: doc.tracks[0].clips[0].id,
+        remap: TimeRemap {
+            curve: AutomationCurve {
+                keyframes: vec![key(0), key(last)],
+                motion: None,
+            },
+            duration: doc.duration,
+            fractions: None,
+            sampling: FrameSampling::Nearest,
+        },
+    }
+    .apply(doc)
+    .unwrap();
+}
+
+#[test]
+fn fractional_screen_clock_survives_a_split_and_a_reversed_parent() {
+    for fps in [30, 18] {
+        let mut doc = playing_screen();
+        doc.fps = Rational::new(24, 1).unwrap();
+        let rate = Rational::new(fps, 1).unwrap();
+        doc.composites[0].fps = rate;
+        for asset in &mut doc.media_pool {
+            asset.fps = rate;
+        }
+        Operation::SplitClip {
+            clip: CLIP,
+            at: TimeCode(1),
+        }
+        .apply(&mut doc)
+        .unwrap();
+        for reverse in [false, true] {
+            if reverse {
+                reversed(&mut doc);
+            }
+            let mut job = DeliveryProfile::SourceMaster.export_settings(
+                &doc,
+                DeliveryEncodeDepth::Eight,
+                ExportCancellation::default(),
+            );
+            job.fps = Rational::new(12, 1).unwrap();
+            for start in 0..8 {
+                for end in start + 1..=8 {
+                    // A 12 fps delivery samples every second parent frame. Only
+                    // shot frames 5 and 6 have pictures, each from a different file.
+                    let expected = (start..end)
+                        .step_by(2)
+                        .filter_map(|at| {
+                            let trimmed = 2 + if reverse { 7 - at } else { at };
+                            match trimmed * i64::from(fps) / 24 {
+                                5 => Some(AssetId(1)),
+                                6 => Some(AssetId(2)),
+                                _ => None,
+                            }
+                        })
+                        .collect();
+                    let assets = job
+                        .delivery_visual_assets(&doc, TimeCode(start)..TimeCode(end))
+                        .unwrap();
+                    assert_eq!(
+                        assets, expected,
+                        "{fps} fps, reverse={reverse}, {start}..{end}"
+                    );
+                }
+            }
+        }
     }
 }

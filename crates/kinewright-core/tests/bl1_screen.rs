@@ -39,6 +39,7 @@ fn model_content_and_required_nullable_edit_are_strict() {
     assert_eq!(content.pictured_shot(), Some(SHOT));
     assert_eq!(content.composite(), None);
     assert_eq!(ClipContent::Composite(SHOT).pictured_shot(), Some(SHOT));
+    let mut stored = serde_json::to_value(project()).unwrap();
     for bad in [
         json!([7, screen()]),
         json!({"asset":7}),
@@ -46,8 +47,16 @@ fn model_content_and_required_nullable_edit_are_strict() {
         json!({"asset":7,"screen":screen(),"extra":0}),
         json!({"asset":7,"screen":{"part":PART,"shot":3,"extra":0}}),
     ] {
-        assert!(serde_json::from_value::<ClipContent>(json!({"model":bad})).is_err());
+        let clip = &mut stored["tracks"][0]["clips"][0];
+        clip["content"] = json!({"model":bad});
+        assert!(serde_json::from_value::<ClipContent>(clip["content"].clone()).is_err());
+        assert!(clip_support_fields(clip).is_err());
+        assert!(document_support_fields(&stored).is_err());
     }
+    stored["tracks"][0]["clips"][0]["content"] = json!({"model":7});
+    document_support_fields(&stored).unwrap();
+    stored["model_assets"][0]["extra"] = json!(0);
+    assert!(document_support_fields(&stored).is_err());
     for value in [Some(screen()), None] {
         let wire = json!({"SetModelScreen":{"clip":1,"screen":value}});
         let op = Operation::SetModelScreen {
@@ -458,7 +467,12 @@ fn pasted_screens_require_current_parts_and_file_specific_keys_require_the_origi
             copied.same_after(&before, &doc, Some(&JournalCommand::Do(update))),
             stable
         );
-        assert_eq!(paste(&doc).is_ok(), stable);
+        assert!(!copied.same_after(&before, &doc, None));
+        assert!(!copied.same_after(&doc, &before, Some(&JournalCommand::Undo)));
+        let missing = PasteError::Operation(OpError::ModelPartMissing {
+            clip: CLIP,
+            part: attached.part.clone(),
+        });
         if stable {
             let mut destination = doc.clone();
             apply_batch(&mut destination, &paste(&doc).unwrap().operations).unwrap();
@@ -466,16 +480,42 @@ fn pasted_screens_require_current_parts_and_file_specific_keys_require_the_origi
                 destination.clip(ClipId(2)).unwrap().content.model_screen(),
                 Some(&attached)
             );
+        } else {
+            assert_eq!(paste(&doc), Err(missing.clone()));
         }
+        let mut recycled = before.clone();
+        let replace = vec![
+            Operation::DeleteClip { clip: CLIP },
+            Operation::RemoveModelAsset { model_asset: MODEL },
+            Operation::AddModelAsset {
+                asset: doc.model_assets[0].clone(),
+            },
+        ];
+        apply_batch(&mut recycled, &replace).unwrap();
+        assert!(!copied.same_after(&before, &recycled, Some(&JournalCommand::DoBatch(replace))));
+        if !stable {
+            assert_eq!(paste(&recycled), Err(missing.clone()));
+        }
+        doc.model_assets[0] = before.model_assets[0].clone();
         doc.model_assets[0].parts = Some(vec![]);
-        assert!(paste(&doc).is_err());
-        assert!(apply_batch(&mut doc, &stale).is_err());
+        assert_eq!(paste(&doc), Err(missing));
+        assert!(
+            matches!(apply_batch(&mut doc, &stale), Err(kinewright_core::BatchError::OperationFailed {
+            error: OpError::ModelPartMissing { ref part, .. }, ..
+        }) if part == &attached.part)
+        );
         doc.model_assets[0] = before.model_assets[0].clone();
         Operation::RemoveComposite { composite: SHOT }
             .apply(&mut doc)
             .unwrap();
         assert_eq!(paste(&doc), Err(PasteError::MissingShot));
-        assert!(apply_batch(&mut doc, &stale).is_err());
+        assert!(matches!(
+            apply_batch(&mut doc, &stale),
+            Err(kinewright_core::BatchError::OperationFailed {
+                error: OpError::MissingComposite(SHOT),
+                ..
+            })
+        ));
     }
 }
 

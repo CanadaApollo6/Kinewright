@@ -967,26 +967,28 @@ fn all_floor_controls_use_model_uniforms_and_accept_sdr_and_hdr_keys() {
                 name: name.into(),
                 value: ParamValue::Integer(value),
             };
-            let upsert = |value| Operation::UpsertEffectKeyframe {
+            let upsert = |at, value| Operation::UpsertEffectKeyframe {
                 clip: CLIP,
                 effect: FLOOR,
                 name: name.into(),
-                key: key(20, value),
+                key: key(at, value),
             };
-            for value in [min, max] {
-                apply_batch(&mut doc, &[set(value), upsert(value)]).unwrap();
+            for (start, end) in [(min, max), (max, min)] {
+                apply_batch(&mut doc, &[set(start), upsert(0, start), upsert(20, end)]).unwrap();
                 let effects = &doc.clip(CLIP).unwrap().effects;
-                let frame = effects
-                    .iter()
-                    .map(|effect| effect.evaluated_at(TimeCode(20)))
-                    .collect::<Vec<_>>();
-                assert_eq!(
-                    ModelFloorLook::of(&frame).unwrap().parameters()[name],
-                    ParamValue::Integer(value)
-                );
+                for (at, expected) in [(10, i64::midpoint(start, end)), (20, end)] {
+                    let frame = effects
+                        .iter()
+                        .map(|effect| effect.evaluated_at(TimeCode(at)))
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        ModelFloorLook::of(&frame).unwrap().parameters()[name],
+                        ParamValue::Integer(expected)
+                    );
+                }
             }
             for value in [min - 1, max + 1] {
-                for change in [set(value), upsert(value)] {
+                for change in [set(value), upsert(20, value)] {
                     assert!(matches!(
                         change.apply(&mut doc),
                         Err(OpError::EffectParamOutOfRange { .. })
