@@ -1,5 +1,5 @@
-use super::{check_cancel, invalid, storage, valid_name};
-use glam::{DMat4, DQuat, DVec4, Mat4, Quat, Vec3, Vec4};
+use super::{camera::Uniform, check_cancel, invalid, storage, valid_name};
+use glam::{DMat3, DMat4, DQuat, DVec3, DVec4, Mat4, Quat, Vec3, Vec4};
 use gltf::{
     accessor::{DataType, Dimensions},
     animation::{Channel, Interpolation, Property, util::ReadOutputs},
@@ -171,6 +171,28 @@ impl Track {
         })
     }
 
+    /// Every value of the track is a weighted average of these. A cubic segment
+    /// stays inside its Bezier control points.
+    fn hull(&self) -> impl Iterator<Item = DVec3> {
+        let cubic = self.interpolation == Interpolation::CubicSpline;
+        (0..self.times.len()).flat_map(move |i| {
+            let value = |key: usize| self.values[key].truncate().as_dvec3();
+            if !cubic {
+                return [value(i); 3];
+            }
+            let third = |from: usize, to: usize| {
+                let to = to.min(self.times.len() - 1);
+                (f64::from(self.times[to]) - f64::from(self.times[from])) / 3.
+            };
+            let key = value(3 * i + 1);
+            [
+                key - value(3 * i) * third(i.saturating_sub(1), i),
+                key,
+                key + value(3 * i + 2) * third(i, i + 1),
+            ]
+        })
+    }
+
     fn sample(&self, seconds: f64) -> DVec4 {
         let end = self.times.partition_point(|&t| f64::from(t) <= seconds);
         let start = end.saturating_sub(1);
@@ -284,6 +306,19 @@ impl Local {
             }
         }
         Ok(DMat4::from_scale_rotation_translation(s, r, t))
+    }
+
+    /// Bounds the scale over every pose. `None` if one of them could be flat or reflected.
+    pub fn uniform(&self) -> Option<Uniform> {
+        match self {
+            Self::Static(m) => Uniform::of_matrix(DMat3::from_mat4(m.as_dmat4())),
+            Self::Animated { scale, tracks, .. } => {
+                match tracks.iter().find(|track| track.target == Property::Scale) {
+                    Some(track) => Uniform::of_scales(track.hull()),
+                    None => Uniform::of_scales(std::iter::once(scale.as_dvec3())),
+                }
+            }
+        }
     }
 
     pub fn heap_bytes(&self) -> usize {

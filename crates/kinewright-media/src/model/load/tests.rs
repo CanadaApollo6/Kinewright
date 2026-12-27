@@ -3,6 +3,7 @@ use glam::Vec3;
 use kinewright_core::MediaError;
 use serde_json::{Value, json};
 
+mod camera;
 mod exposure;
 mod screen;
 
