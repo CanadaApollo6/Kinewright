@@ -112,20 +112,25 @@ fn binding(document: &Document, clip: Option<ClipId>, model: ModelAssetId) -> Mo
     }
 }
 
-/// A split or removal can send a child to another fragment, even on a
-/// different track. Inspect the links Core rewrote and every layer carried
-/// by those links. Layers on the untouched side of a cut stay independent.
+/// A parent edit or cut can change what carries a model without editing the
+/// model itself. Inspect the links Core rewrote and the layers they carry.
+/// Unchanged siblings and layers on the untouched side stay independent.
 pub(super) fn advance<'a>(
     document: &'a mut Document,
     operation: &Operation,
 ) -> Option<BTreeSet<ModelInput<'a>>> {
     let mut previous = std::collections::BTreeMap::new();
     if !document.model_assets.is_empty() {
-        previous.extend(
-            document
-                .every_clip()
-                .filter_map(|clip| Some((clip.id, clip.parent_clip()?))),
-        );
+        for clip in document.every_clip() {
+            if let Some(&link) = clip.parent.as_deref() {
+                previous.insert(clip.id, link);
+                if let Some(parent) = link.clip {
+                    // Keep the root even if it follows nothing yet. Its own
+                    // link, if present, wins regardless of track order.
+                    previous.entry(parent).or_default();
+                }
+            }
+        }
     }
     operation.apply_to_unpublished(document).ok()?;
     let mut moved = BTreeSet::new();
@@ -133,9 +138,9 @@ pub(super) fn advance<'a>(
         let changed: BTreeSet<_> = document
             .every_clip()
             .filter(|clip| {
-                previous
-                    .get(&clip.id)
-                    .is_some_and(|id| Some(*id) != clip.parent_clip())
+                previous.get(&clip.id).is_some_and(|link| {
+                    *link != clip.parent.as_deref().copied().unwrap_or_default()
+                })
             })
             .map(|clip| clip.id)
             .collect();
@@ -145,7 +150,7 @@ pub(super) fn advance<'a>(
                 .filter(|clip| {
                     // The first changed link in a chain is reachable through
                     // the old links, including when its new parent is absent.
-                    std::iter::successors(Some(clip.id), |id| previous.get(id).copied())
+                    std::iter::successors(Some(clip.id), |id| previous.get(id)?.clip)
                         .take(kinewright_core::PARENT_DEPTH_MAX + 1)
                         .any(|id| changed.contains(&id))
                 })
