@@ -393,9 +393,9 @@ fn badge(ui: &mut egui::Ui, keyed: bool) {
     }
 }
 
-fn display_units<'a>(field: egui::DragValue<'a>, name: &str) -> egui::DragValue<'a> {
+pub(super) fn display_units<'a>(field: egui::DragValue<'a>, name: &str) -> egui::DragValue<'a> {
     match name {
-        "amount" | "seed" => field.speed(1.0),
+        "amount" | "seed" | "red" | "green" | "blue" => field.speed(1.0),
         "lifetime_ms" => field.speed(10.0).suffix(" ms"),
         "shutter_degrees" => field.speed(1.0).suffix("°"),
         "direction_tenths" | "spread_tenths" => field

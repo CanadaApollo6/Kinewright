@@ -4808,18 +4808,19 @@ pub(crate) fn keyframe_row(
     min_frame: i64,
     focused: bool,
 ) -> KeyframeRowAction {
-    keyframe_row_with_easing(ui, key, curve, index, min_frame, focused, true)
+    parameter_keyframe_row(ui, key, curve, index, min_frame, focused, None)
 }
 
-fn keyframe_row_with_easing(
+fn parameter_keyframe_row(
     ui: &mut egui::Ui,
     key: &str,
     curve: &AutomationCurve,
     index: usize,
     min_frame: i64,
     focused: bool,
-    can_ease: bool,
+    parameter: Option<(&str, &str)>,
 ) -> KeyframeRowAction {
+    let can_ease = parameter.is_none_or(|(effect, name)| !is_hold_only_parameter(effect, name));
     let mut action = KeyframeRowAction::default();
     let Some(stored) = curve.keyframes.get(index) else {
         return action;
@@ -4842,9 +4843,15 @@ fn keyframe_row_with_easing(
             let level = ui.add(crate::inspector_ui::intent_drag_value(
                 &mut value,
                 |field| {
-                    field
+                    let field = field
                         .range(i64::from(i32::MIN)..=i64::from(i32::MAX))
-                        .update_while_editing(false)
+                        .update_while_editing(false);
+                    match parameter {
+                        Some((kinewright_core::PARTICLE_EFFECT, name)) => {
+                            generated_section::display_units(field, name)
+                        }
+                        _ => field,
+                    }
                 },
             ));
             crate::mixer_ui::record_strip_rect("keyframe_row_value", level.rect);
@@ -5358,14 +5365,14 @@ fn motion_curve_list(
                     .get(index)
                     .is_some_and(|key| key.at == frame)
             });
-            let action = keyframe_row_with_easing(
+            let action = parameter_keyframe_row(
                 ui,
                 &row_key,
                 curve,
                 index,
                 -MAX_KEY_FRAME_OFFSET,
                 focused,
-                !is_hold_only_parameter(&effect.name, name),
+                Some((&effect.name, name)),
             );
             if action.gesture_started {
                 pending.begin_gesture();
