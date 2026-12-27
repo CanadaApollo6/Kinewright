@@ -1037,14 +1037,19 @@ fn shots_laid_out_again(document: &Document, aspect_basis_points: i64) -> BTreeS
     let mut waiting = vec![document.timeline()];
     while let Some(timeline) = waiting.pop() {
         for clip in timeline.tracks.iter().flat_map(|track| &track.clips) {
-            let ClipContent::Composite(id) = clip.content else {
+            let Some(id) = clip.content.pictured_shot() else {
                 continue;
             };
-            if authored_reframe(clip, aspect_basis_points).is_some() {
-                pictures.insert(id);
-            }
+            // Visit the contents of screens, but only ordinary placements
+            // can cause the shot itself to take on the delivery aspect.
             let first = !shown.contains_key(&id);
-            shown.entry(id).or_default().insert(timeline.id);
+            let parents = shown.entry(id).or_default();
+            if clip.content.composite().is_some() {
+                parents.insert(timeline.id);
+                if authored_reframe(clip, aspect_basis_points).is_some() {
+                    pictures.insert(id);
+                }
+            }
             if first && let Some(shot) = document.composite_timeline(id) {
                 let (width, height) = shot.resolution;
                 if u64::from(width) * u64::from(document.resolution.1)
@@ -1057,9 +1062,8 @@ fn shots_laid_out_again(document: &Document, aspect_basis_points: i64) -> BTreeS
         }
     }
     let mut laid_out: BTreeSet<_> = shown
-        .keys()
-        .copied()
-        .filter(|id| !pictures.contains(id))
+        .iter()
+        .filter_map(|(&id, parents)| (!parents.is_empty() && !pictures.contains(&id)).then_some(id))
         .collect();
     loop {
         let kept: BTreeSet<_> = laid_out
