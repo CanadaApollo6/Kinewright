@@ -46,6 +46,8 @@ mod journal;
 mod mask_windows;
 mod media;
 mod model;
+mod model_assets;
+mod model_look;
 mod motion_timing;
 mod motion_track;
 mod multicam;
@@ -316,14 +318,19 @@ pub use model::{
     ENVELOPE_DISPLAY_MIN_TENTH_DB, Effect, EffectId, FreezeFrame, InvestigatorPreferences,
     LUT_ASSET_ID_MAX, LUT_SIZE_MAX, LUT_SIZE_MIN, LinkId, LutAsset, LutAssetId, LutAssetKind,
     LutAssetSource, MARKER_COLOR_TOKEN_COUNT, Marker, MarkerId, MediaAsset, MediaBin, MediaCatalog,
-    MediaKind, MediaSourceFingerprint, PROJECT_FORMAT_MISMATCH, PROJECT_FORMAT_VERSION, PanLaw,
-    ParamValue, RelinkCandidate, RemoteLocator, SolidColor, SourceSelect, StringOut, StringOutId,
-    SyncGroup, SyncGroupId, SyncGroupMember, TRACK_AUTOMATION_PARAMETERS, TRACK_MIX_GAIN_MAX,
-    TRACK_MIX_GAIN_MIN, TRACK_MIX_PAN_MAX, TRACK_MIX_PAN_MIN, Track, TrackId, TrackKind, TrackMix,
-    Transition, chain_lookahead_milliseconds, deserialize_format_version, envelope_coalesce_key,
+    MediaKind, MediaSourceFingerprint, ModelAssetId, PROJECT_FORMAT_MISMATCH,
+    PROJECT_FORMAT_VERSION, PanLaw, ParamValue, RelinkCandidate, RemoteLocator, SolidColor,
+    SourceSelect, StringOut, StringOutId, SyncGroup, SyncGroupId, SyncGroupMember,
+    TRACK_AUTOMATION_PARAMETERS, TRACK_MIX_GAIN_MAX, TRACK_MIX_GAIN_MIN, TRACK_MIX_PAN_MAX,
+    TRACK_MIX_PAN_MIN, Track, TrackId, TrackKind, TrackMix, Transition,
+    chain_lookahead_milliseconds, deserialize_format_version, envelope_coalesce_key,
     project_format_version, sync_offset_limit, track_automation_coalesce_key, validate_lut_asset,
 };
 pub use model::{clip_support_fields, document_support_fields, operation_support_fields};
+pub use model_assets::{
+    MODEL_ASSET_ID_MAX, MODEL_BYTE_LIMIT, MODEL_TRIANGLE_LIMIT, ModelAsset, validate_model_asset,
+};
+pub use model_look::{MODEL_EFFECT, ModelLook, model_effect};
 pub use motion_timing::{MOTION_EFFECT_NAMES, MotionTiming, ProtectedFrames};
 pub use multicam::{
     ReframeFocusBounds, SpeakerAngleAssignment, SpeakerMulticamCut, SpeakerMulticamError,

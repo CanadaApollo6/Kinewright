@@ -2528,6 +2528,22 @@ impl ReviewMedia {
 }
 
 pub trait Analysis: Send + Sync {
+    /// Import a local model into the saved project's store.
+    ///
+    /// # Errors
+    /// Refuses imports without store access or when the source is invalid.
+    fn import_model(
+        &self,
+        _project_path: &std::path::Path,
+        _source: &std::path::Path,
+        _id: crate::ModelAssetId,
+    ) -> Result<crate::ModelAsset, MediaError> {
+        Err(MediaError::MediaAdmissionRequired)
+    }
+
+    /// Give previews the store of the saved project these models belong to.
+    fn publish_model_store(&self, _document: &Document, _project_path: &std::path::Path) {}
+
     /// Return the selected stream and decoded stereo frame count at 48 kHz.
     ///
     /// # Errors
@@ -3828,6 +3844,17 @@ mod tests {
         fn visual_asset_results(&self) -> Receiver<VisualAssetResult> {
             self.visual_results.clone()
         }
+    }
+
+    #[test]
+    fn model_import_requires_store_access_by_default() {
+        let analysis = MinimalAnalysis::new();
+        let path = Path::new("project.kinewright");
+        analysis.publish_model_store(&document_with_video_audio_and_unused(), path);
+        assert_eq!(
+            analysis.import_model(path, Path::new("scene.glb"), crate::ModelAssetId(1)),
+            Err(MediaError::MediaAdmissionRequired)
+        );
     }
 
     /// CC5 §4.1: the matte proof is a defaulted trait method, so a backend

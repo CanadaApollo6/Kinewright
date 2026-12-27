@@ -1414,6 +1414,7 @@ fn every_growing_kind_reaches_the_document_limit() {
         "RemoveEffect",
         "RemoveEffectKeyframe",
         "RemoveLutAsset",
+        "RemoveModelAsset",
         "RemoveMarker",
         "RemoveStringOut",
         "RemoveSyncGroup",

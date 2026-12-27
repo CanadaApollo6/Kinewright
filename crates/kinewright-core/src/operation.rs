@@ -23,12 +23,12 @@ use crate::{
     ColorContext, ColorDescription, ColorProvenance, CompositeId, Document, Effect, EffectId,
     FrameRounding, FreezeFrame, IncidentCode, IncidentSubject, Keyframe, KeyframeInterpolation,
     LinkId, LutAsset, LutAssetId, MARKER_COLOR_TOKEN_COUNT, Marker, MarkerId, MediaAsset, MediaBin,
-    MediaSourceFingerprint, PanLaw, ParamValue, RelinkCandidate, SolidColor, StringOut,
-    StringOutId, SyncGroup, SyncGroupId, TRACK_AUTOMATION_PARAMETERS, TRACK_MIX_GAIN_MAX,
-    TRACK_MIX_GAIN_MIN, TRACK_MIX_PAN_MAX, TRACK_MIX_PAN_MIN, ThreePointMode, TimeCode,
-    TimeMappingError, Title, TitleAlignment, TitleAnimation, TitleParameterKind, TitlePosition,
-    Track, TrackId, TrackKind, TrackMix, Transition, is_audio_effect, map_frames_with_rounding,
-    map_source_range_to_project, title_parameter_descriptor,
+    MediaSourceFingerprint, ModelAsset, ModelAssetId, PanLaw, ParamValue, RelinkCandidate,
+    SolidColor, StringOut, StringOutId, SyncGroup, SyncGroupId, TRACK_AUTOMATION_PARAMETERS,
+    TRACK_MIX_GAIN_MAX, TRACK_MIX_GAIN_MIN, TRACK_MIX_PAN_MAX, TRACK_MIX_PAN_MIN, ThreePointMode,
+    TimeCode, TimeMappingError, Title, TitleAlignment, TitleAnimation, TitleParameterKind,
+    TitlePosition, Track, TrackId, TrackKind, TrackMix, Transition, is_audio_effect,
+    map_frames_with_rounding, map_source_range_to_project, title_parameter_descriptor,
 };
 
 #[allow(clippy::large_enum_variant)]
@@ -661,6 +661,23 @@ pub enum Operation {
     SetShapeKind {
         clip: ClipId,
         shape: crate::ShapeKind,
+    },
+    AddModelAsset {
+        asset: ModelAsset,
+    },
+    UpdateModelAsset {
+        asset: ModelAsset,
+    },
+    RemoveModelAsset {
+        model_asset: ModelAssetId,
+    },
+    AddModelClip {
+        model_asset: ModelAssetId,
+        track: TrackId,
+        timeline_start: TimeCode,
+        duration: TimeCode,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        effects: Vec<Effect>,
     },
     /// Place particles on a video track. The preset supplies missing
     /// controls of the `particles` effect. Change and key them there.
@@ -1760,6 +1777,35 @@ pub enum OpError {
     ParticleClipHasNoAudio(ClipId),
     #[error("clip {clip}: {reason}")]
     InvalidParticle { clip: ClipId, reason: &'static str },
+    #[error("model {0} does not exist")]
+    UnknownModelAsset(ModelAssetId),
+    #[error("model {0} already exists")]
+    DuplicateModelAsset(ModelAssetId),
+    #[error("model {0} duplicates a file already in the project")]
+    DuplicateModelHash(ModelAssetId),
+    #[error("model {model_asset}: {reason}")]
+    InvalidModelAsset {
+        model_asset: ModelAssetId,
+        reason: &'static str,
+    },
+    #[error("model {model_asset} needs the animation {animation:?}")]
+    ModelAnimationMissing {
+        model_asset: ModelAssetId,
+        animation: String,
+    },
+    #[error("clip {clip} still uses model {model_asset}")]
+    ModelAssetInUse {
+        model_asset: ModelAssetId,
+        clip: ClipId,
+    },
+    #[error("model asset id space is exhausted")]
+    ModelAssetIdExhausted,
+    #[error("a model needs a video track, and track {0} is an audio track")]
+    ModelOnAudioTrack(TrackId),
+    #[error("model clip {0} has no sound")]
+    ModelClipHasNoAudio(ClipId),
+    #[error("clip {clip}: {reason}")]
+    InvalidModel { clip: ClipId, reason: &'static str },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -2200,6 +2246,26 @@ pub(crate) fn apply_edit(operation: &Operation, doc: &mut Document) -> Result<()
             let (track_index, clip_index) = find_clip(doc, *clip)?;
             crate::shape::set_kind(&mut doc.tracks[track_index].clips[clip_index], *shape)
         }
+        Operation::AddModelAsset { asset } => {
+            doc.model_assets.push(asset.clone());
+            Ok(())
+        }
+        Operation::UpdateModelAsset { asset } => doc.update_model_asset(asset),
+        Operation::RemoveModelAsset { model_asset } => doc.remove_model_asset(*model_asset),
+        Operation::AddModelClip {
+            model_asset,
+            track,
+            timeline_start,
+            duration,
+            effects,
+        } => add_generated_clip(
+            doc,
+            *track,
+            *timeline_start,
+            *duration,
+            ClipContent::Model(*model_asset),
+            crate::model_look::starting_effects(effects.clone())?,
+        ),
         Operation::AddParticleClip {
             track,
             timeline_start,
@@ -2250,6 +2316,7 @@ fn add_generated_clip(
         return Err(match content {
             ClipContent::Adjustment => OpError::AdjustmentOnAudioTrack(track_id),
             ClipContent::Shape(_) => OpError::ShapeOnAudioTrack(track_id),
+            ClipContent::Model(_) => OpError::ModelOnAudioTrack(track_id),
             ClipContent::Particles(_) => OpError::ParticleOnAudioTrack(track_id),
             _ => OpError::SolidOnAudioTrack(track_id),
         });
@@ -2514,6 +2581,7 @@ fn set_clip_gain_envelope(
         ClipContent::Adjustment => return Err(OpError::AdjustmentClipHasNoAudio(clip_id)),
         ClipContent::Solid(_) => return Err(OpError::SolidClipHasNoAudio(clip_id)),
         ClipContent::Shape(_) => return Err(OpError::ShapeClipHasNoAudio(clip_id)),
+        ClipContent::Model(_) => return Err(OpError::ModelClipHasNoAudio(clip_id)),
         ClipContent::Particles(_) => return Err(OpError::ParticleClipHasNoAudio(clip_id)),
         ClipContent::Media if clip.picture_only => {
             return Err(OpError::PictureOnlyClipHasNoAudio(clip_id));
@@ -3337,6 +3405,11 @@ fn move_clip(
         ClipContent::Particles(_) => {
             if doc.tracks[target_track_index].kind != TrackKind::Video {
                 return Err(OpError::ParticleOnAudioTrack(target_track_id));
+            }
+        }
+        ClipContent::Model(_) => {
+            if doc.tracks[target_track_index].kind != TrackKind::Video {
+                return Err(OpError::ModelOnAudioTrack(target_track_id));
             }
         }
         // A shot has both a picture and sound, so either kind of track fits.
@@ -5286,6 +5359,7 @@ fn copy_clip_attributes(
         None => match effect_name {
             crate::SHAPE_EFFECT => matches!(destination, ClipContent::Shape(_)),
             crate::PARTICLE_EFFECT => matches!(destination, ClipContent::Particles(_)),
+            crate::MODEL_EFFECT => matches!(destination, ClipContent::Model(_)),
             _ => true,
         },
     };
@@ -5562,6 +5636,7 @@ fn set_clip_audio(
         ClipContent::Adjustment => return Err(OpError::AdjustmentClipHasNoAudio(clip_id)),
         ClipContent::Solid(_) => return Err(OpError::SolidClipHasNoAudio(clip_id)),
         ClipContent::Shape(_) => return Err(OpError::ShapeClipHasNoAudio(clip_id)),
+        ClipContent::Model(_) => return Err(OpError::ModelClipHasNoAudio(clip_id)),
         ClipContent::Particles(_) => return Err(OpError::ParticleClipHasNoAudio(clip_id)),
         ClipContent::Media if clip.picture_only => {
             return Err(OpError::PictureOnlyClipHasNoAudio(clip_id));
@@ -6120,6 +6195,7 @@ fn validate_clip_audio(clip: &Clip, clip_duration: TimeCode) -> Result<(), OpErr
             ClipContent::Adjustment => Err(OpError::AdjustmentClipHasNoAudio(clip.id)),
             ClipContent::Solid(_) => Err(OpError::SolidClipHasNoAudio(clip.id)),
             ClipContent::Shape(_) => Err(OpError::ShapeClipHasNoAudio(clip.id)),
+            ClipContent::Model(_) => Err(OpError::ModelClipHasNoAudio(clip.id)),
             ClipContent::Particles(_) => Err(OpError::ParticleClipHasNoAudio(clip.id)),
             ClipContent::Media | ClipContent::SampleAudio(_) | ClipContent::Composite(_) => Ok(()),
         };
@@ -6425,6 +6501,7 @@ pub(crate) fn validate_document(doc: &Document) -> Result<(), OpError> {
         });
     }
 
+    let model_asset_ids = doc.validate_model_assets()?;
     let mut lut_asset_ids = HashSet::new();
     for asset in &doc.lut_assets {
         if !lut_asset_ids.insert(asset.id) {
@@ -6445,7 +6522,7 @@ pub(crate) fn validate_document(doc: &Document) -> Result<(), OpError> {
     let mut link_ids = HashMap::new();
     let mut decoded = HashMap::new();
     for timeline in doc.timelines() {
-        validate_timeline(timeline, &mut track_ids, &mut clip_ids)?;
+        validate_timeline(timeline, &mut track_ids, &mut clip_ids, &model_asset_ids)?;
         for clip in timeline.tracks.iter().flat_map(|track| &track.clips) {
             if let Some(audio) = clip.sample_audio()
                 && decoded
@@ -6474,6 +6551,7 @@ fn validate_timeline(
     timeline: Timeline<'_>,
     track_ids: &mut HashSet<TrackId>,
     clip_ids: &mut HashSet<ClipId>,
+    model_asset_ids: &HashSet<ModelAssetId>,
 ) -> Result<(), OpError> {
     let doc = timeline.project;
     if !timeline.fps.is_valid() {
@@ -6552,6 +6630,15 @@ fn validate_timeline(
                     }
                     validate_title_range(&clip.source_range)?;
                 }
+                ClipContent::Model(id) => {
+                    if !model_asset_ids.contains(id) {
+                        return Err(OpError::UnknownModelAsset(*id));
+                    }
+                    if track.kind != TrackKind::Video {
+                        return Err(OpError::ModelOnAudioTrack(track.id));
+                    }
+                    validate_title_range(&clip.source_range)?;
+                }
                 ClipContent::Particles(_) => {
                     if track.kind != TrackKind::Video {
                         return Err(OpError::ParticleOnAudioTrack(track.id));
@@ -6610,6 +6697,7 @@ fn validate_timeline(
             }
             crate::shape::validate(clip)?;
             crate::particles::validate(clip)?;
+            crate::model_look::validate(clip)?;
             let color_nodes = crate::managed_color_node_count(&clip.effects);
             if color_nodes > crate::COLOR_NODE_LIMIT_PER_LAYER {
                 return Err(OpError::TooManyColorNodes {
@@ -7256,6 +7344,9 @@ impl OpError {
             | Self::InvalidTimeRemap { .. }
             | Self::ShapeClipHasNoAudio { .. }
             | Self::ParticleClipHasNoAudio { .. }
+            | Self::InvalidModel { .. }
+            | Self::ModelClipHasNoAudio { .. }
+            | Self::InvalidModelAsset { .. }
             | Self::InvalidParticle { .. }
             | Self::NotShapeClip { .. }
             | Self::InvalidShape { .. } => IncidentFamily::Malformed,
@@ -7276,6 +7367,8 @@ impl OpError {
             | Self::DuplicateClipSelection { .. }
             | Self::DuplicateMarker { .. }
             | Self::DuplicateEffect { .. }
+            | Self::DuplicateModelAsset { .. }
+            | Self::DuplicateModelHash { .. }
             | Self::DuplicateLutAsset { .. }
             | Self::DuplicateTransition { .. }
             | Self::DuplicateTrackMix { .. }
@@ -7297,6 +7390,7 @@ impl OpError {
             | Self::SpeedOnNonMediaClip { .. }
             | Self::NotACompositeClip { .. }
             | Self::ShapeOnAudioTrack { .. }
+            | Self::ModelOnAudioTrack { .. }
             | Self::ParticleOnAudioTrack { .. } => IncidentFamily::Placement,
             Self::MissingMotionTrack { .. }
             | Self::MissingBin { .. }
@@ -7310,6 +7404,8 @@ impl OpError {
             | Self::MissingMarker { .. }
             | Self::MissingEffect { .. }
             | Self::MissingLutAsset { .. }
+            | Self::UnknownModelAsset { .. }
+            | Self::ModelAnimationMissing { .. }
             | Self::UnknownLutAsset { .. }
             | Self::MissingTransition { .. }
             | Self::MissingComposite { .. } => IncidentFamily::Missing,
@@ -7326,6 +7422,7 @@ impl OpError {
             | Self::MarkersUnsorted { .. }
             | Self::CaptionPresetMismatch { .. }
             | Self::CurvePointCountAnimatedWithPoints { .. }
+            | Self::ModelAssetInUse { .. }
             | Self::LutAssetInUse { .. }
             | Self::ColorStageOrderViolation { .. }
             | Self::TrackMixUnsorted { .. }
@@ -7367,6 +7464,7 @@ impl OpError {
             | Self::TrackIdExhausted { .. }
             | Self::CompositeIdExhausted { .. }
             | Self::LinkIdExhausted { .. }
+            | Self::ModelAssetIdExhausted { .. }
             | Self::LutAssetIdExhausted { .. }
             | Self::TimeOverflow { .. } => IncidentFamily::Internal,
             Self::InvalidColorManagement { .. }
@@ -7504,6 +7602,7 @@ impl Operation {
             | Self::AddSolidClip { track, .. }
             | Self::AddCompositeClip { track, .. }
             | Self::AddShapeClip { track, .. }
+            | Self::AddModelClip { track, .. }
             | Self::AddParticleClip { track, .. }
             | Self::RippleInsertGap { track, .. } => IncidentSubject::Track(*track),
             // Chain: one bus, or the master.
@@ -7534,6 +7633,9 @@ impl Operation {
             | Self::MakeComposite { .. }
             | Self::BreakComposite { .. }
             | Self::PasteClips { .. }
+            | Self::AddModelAsset { .. }
+            | Self::UpdateModelAsset { .. }
+            | Self::RemoveModelAsset { .. }
             | Self::SetProjectFormat { .. } => IncidentSubject::Project,
             // Whatever the edit inside the shot is about.
             Self::InComposite { operation, .. } => operation.incident_subject(),
@@ -7665,7 +7767,7 @@ mod tests {
     /// another fails here instead of cancelling out against another move
     /// (review-2 S4, review-1 N2). It is transcribed from
     /// `docs/IN1B-ERROR-MIGRATION.md`'s Appendix A, not from the accessor.
-    const APPENDIX_A: [(&str, &str); 206] = [
+    const APPENDIX_A: [(&str, &str); 216] = [
         ("InvalidMotionTrack", "Malformed"),
         ("MissingMotionTrack", "Missing"),
         ("MotionTrackInUse", "Structure"),
@@ -7873,6 +7975,16 @@ mod tests {
         ("ParticleOnAudioTrack", "Placement"),
         ("ParticleClipHasNoAudio", "Malformed"),
         ("InvalidParticle", "Malformed"),
+        ("UnknownModelAsset", "Missing"),
+        ("DuplicateModelAsset", "Duplicate"),
+        ("DuplicateModelHash", "Duplicate"),
+        ("InvalidModelAsset", "Malformed"),
+        ("ModelAnimationMissing", "Missing"),
+        ("ModelAssetInUse", "Structure"),
+        ("ModelAssetIdExhausted", "Internal"),
+        ("ModelOnAudioTrack", "Placement"),
+        ("ModelClipHasNoAudio", "Malformed"),
+        ("InvalidModel", "Malformed"),
     ];
 
     /// §3.3 rule 20's precedence applied **per variant**: all `Operation`
@@ -7881,7 +7993,7 @@ mod tests {
     /// Read off `Operation`'s own declaration — which id fields the variant
     /// carries — rather than off the accessor, so a variant that answers with
     /// the wrong kind fails here (review-2 S4).
-    const OPERATION_SUBJECTS: [(&str, &str); 90] = [
+    const OPERATION_SUBJECTS: [(&str, &str); 94] = [
         ("SetMotionTrack", "Project"),
         ("AddAsset", "Asset"),
         ("RelinkAsset", "Asset"),
@@ -7972,6 +8084,10 @@ mod tests {
         ("AddShapeClip", "Track"),
         ("SetShapeKind", "Clip"),
         ("AddParticleClip", "Track"),
+        ("AddModelAsset", "Project"),
+        ("UpdateModelAsset", "Project"),
+        ("RemoveModelAsset", "Project"),
+        ("AddModelClip", "Track"),
     ];
 
     /// `IN1b` §9 clause 1: the match is exhaustive over all `OpError`
@@ -8000,10 +8116,10 @@ mod tests {
             .collect();
         assert_eq!(
             declared.len(),
-            206,
-            "Appendix A names 206 distinct variants"
+            216,
+            "Appendix A names 216 distinct variants"
         );
-        assert_eq!(implemented.len(), 206, "the accessor names 206 variants");
+        assert_eq!(implemented.len(), 216, "the accessor names 216 variants");
         for (variant, family) in &declared {
             assert_eq!(
                 implemented.get(variant),
@@ -8230,8 +8346,8 @@ mod tests {
             .iter()
             .map(|(variant, kind)| ((*variant).to_owned(), (*kind).to_owned()))
             .collect();
-        assert_eq!(declared.len(), 90, "`Operation` has 90 distinct variants");
-        assert_eq!(implemented.len(), 90, "the accessor covers every variant");
+        assert_eq!(declared.len(), 94, "`Operation` has 94 distinct variants");
+        assert_eq!(implemented.len(), 94, "the accessor covers every variant");
         for (variant, kind) in &declared {
             assert_eq!(
                 implemented.get(variant),

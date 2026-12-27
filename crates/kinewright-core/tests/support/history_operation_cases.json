@@ -1235,6 +1235,148 @@
       }
     }
   },
+  "AddModelAsset": {
+    "document": {
+      "color_context": {
+        "delivery": {
+          "bit_depth": 8,
+          "confidence_basis_points": 10000,
+          "matrix": "bt709",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "limited",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "monitoring": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "pipeline_state": "managed_sdr_v1",
+        "working": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "linear",
+          "white_point": "d65"
+        }
+      },
+      "duration": 0,
+      "fps": {
+        "denominator": 1,
+        "numerator": 30
+      },
+      "media_pool": [],
+      "resolution": [
+        1920,
+        1080
+      ],
+      "tracks": [
+        {
+          "clips": [],
+          "id": 1,
+          "kind": "Video"
+        }
+      ]
+    },
+    "operation": {
+      "AddModelAsset": {
+        "asset": {
+          "animation": "Spin",
+          "byte_len": 144,
+          "id": 1,
+          "ignored_extensions": [],
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "source_path": "/original/phone.glb",
+          "title": "Phone",
+          "triangles": 4
+        }
+      }
+    }
+  },
+  "AddModelClip": {
+    "document": {
+      "color_context": {
+        "delivery": {
+          "bit_depth": 8,
+          "confidence_basis_points": 10000,
+          "matrix": "bt709",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "limited",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "monitoring": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "pipeline_state": "managed_sdr_v1",
+        "working": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "linear",
+          "white_point": "d65"
+        }
+      },
+      "duration": 0,
+      "fps": {
+        "denominator": 1,
+        "numerator": 30
+      },
+      "media_pool": [],
+      "model_assets": [
+        {
+          "animation": "Spin",
+          "byte_len": 144,
+          "id": 1,
+          "ignored_extensions": [],
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "source_path": "/original/phone.glb",
+          "title": "Phone",
+          "triangles": 4
+        }
+      ],
+      "resolution": [
+        1920,
+        1080
+      ],
+      "tracks": [
+        {
+          "clips": [],
+          "id": 1,
+          "kind": "Video"
+        }
+      ]
+    },
+    "operation": {
+      "AddModelClip": {
+        "duration": 15,
+        "model_asset": 1,
+        "timeline_start": 10,
+        "track": 1
+      }
+    }
+  },
   "AddParticleClip": {
     "document": {
       "color_context": {
@@ -6269,6 +6411,77 @@
     "operation": {
       "RemoveMarker": {
         "marker": 1
+      }
+    }
+  },
+  "RemoveModelAsset": {
+    "document": {
+      "color_context": {
+        "delivery": {
+          "bit_depth": 8,
+          "confidence_basis_points": 10000,
+          "matrix": "bt709",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "limited",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "monitoring": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "pipeline_state": "managed_sdr_v1",
+        "working": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "linear",
+          "white_point": "d65"
+        }
+      },
+      "duration": 0,
+      "fps": {
+        "denominator": 1,
+        "numerator": 30
+      },
+      "media_pool": [],
+      "model_assets": [
+        {
+          "animation": "Spin",
+          "byte_len": 144,
+          "id": 1,
+          "ignored_extensions": [],
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "source_path": "/original/phone.glb",
+          "title": "Phone",
+          "triangles": 4
+        }
+      ],
+      "resolution": [
+        1920,
+        1080
+      ],
+      "tracks": [
+        {
+          "clips": [],
+          "id": 1,
+          "kind": "Video"
+        }
+      ]
+    },
+    "operation": {
+      "RemoveModelAsset": {
+        "model_asset": 1
       }
     }
   },
@@ -12268,6 +12481,88 @@
         "clips": [
           1
         ]
+      }
+    }
+  },
+  "UpdateModelAsset": {
+    "document": {
+      "color_context": {
+        "delivery": {
+          "bit_depth": 8,
+          "confidence_basis_points": 10000,
+          "matrix": "bt709",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "limited",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "monitoring": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "bt709",
+          "white_point": "d65"
+        },
+        "pipeline_state": "managed_sdr_v1",
+        "working": {
+          "bit_depth": "float16",
+          "confidence_basis_points": 10000,
+          "matrix": "rgb",
+          "primaries": "bt709",
+          "provenance": "application_default",
+          "range": "full",
+          "transfer": "linear",
+          "white_point": "d65"
+        }
+      },
+      "duration": 0,
+      "fps": {
+        "denominator": 1,
+        "numerator": 30
+      },
+      "media_pool": [],
+      "model_assets": [
+        {
+          "animation": "Spin",
+          "byte_len": 144,
+          "id": 1,
+          "ignored_extensions": [],
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "source_path": "/original/phone.glb",
+          "title": "Phone",
+          "triangles": 4
+        }
+      ],
+      "resolution": [
+        1920,
+        1080
+      ],
+      "tracks": [
+        {
+          "clips": [],
+          "id": 1,
+          "kind": "Video"
+        }
+      ]
+    },
+    "operation": {
+      "UpdateModelAsset": {
+        "asset": {
+          "animation": "Spin",
+          "byte_len": 144,
+          "id": 1,
+          "ignored_extensions": [
+            "EXAMPLE_material"
+          ],
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "source_path": "/original/phone.glb",
+          "title": "Blue phone",
+          "triangles": 4
+        }
       }
     }
   },
