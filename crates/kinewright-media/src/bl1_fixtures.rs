@@ -270,3 +270,64 @@ fn model_publication_reaches_preview_and_checked_export_with_local_authority_onl
             .is_err()
     );
 }
+
+#[test]
+fn a_reversed_shot_replays_the_embedded_animation_through_a_split() {
+    use kinewright_core::{FrameSampling, TimeRemap};
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let temp = TempDirectory::new("bl1-reverse");
+    let store = ModelStore::for_project(&temp.path("p.kinewright")).unwrap();
+    let source = temp.path("slide.glb");
+    fs::write(&source, crate::model::fixture::animated_triangle()).unwrap();
+    let asset = store.import(&source, ModelAssetId(1)).unwrap();
+    assert_eq!(asset.animation.as_deref(), Some("Slide"));
+    let mut doc = project(asset);
+    doc.tracks[1].clips[0].effects[0].keyframes.clear();
+    let forward = grouped(&doc, 1, &[1, 2]);
+    let mut reverse = grouped(&split(doc), 1, &[1, 2, 3]);
+    let clip = crate::mo3_fixtures::shot_clip(&mut reverse, 1).id;
+    let keyframes = [(0, 46_000), (36, 10_000)]
+        .map(|(at, value)| Keyframe {
+            at: TimeCode(at),
+            value,
+            interpolation: KeyframeInterpolation::Linear,
+            tangent_in: 0,
+            tangent_out: 0,
+        })
+        .to_vec();
+    Operation::SetClipTimeRemap {
+        clip,
+        remap: TimeRemap {
+            fractions: None,
+            curve: AutomationCurve {
+                keyframes,
+                motion: None,
+            },
+            duration: TimeCode(37),
+            sampling: FrameSampling::Nearest,
+        },
+    }
+    .apply(&mut reverse)
+    .unwrap();
+    reverse.validate().unwrap();
+    let mut renderer = FrameRenderer::legacy_fixture(gpu);
+    let grant = renderer.legacy_grant().unwrap();
+    let mut published = crate::model::PublishedModels::default();
+    published.publish(grant, &forward.model_assets, &store);
+    let mut lib = LutLibrary::default();
+    lib.models = published.bind(Some(grant), &forward.model_assets);
+    renderer.set_lut_library(Arc::new(lib));
+    let mut frames = Vec::new();
+    for at in [0, 36, 17, 18, 19, 27, 1] {
+        let expected = working(&mut renderer, &forward, 46 - at);
+        let actual = working(&mut renderer, &reverse, at);
+        assert!(actual.pixels == expected.pixels, "wrong animation at {at}");
+        assert!(
+            frames.iter().all(|other| other != &actual.pixels),
+            "animation stopped at {at}"
+        );
+        frames.push(actual.pixels);
+    }
+}
