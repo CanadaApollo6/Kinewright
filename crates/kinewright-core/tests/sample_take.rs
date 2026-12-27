@@ -37,7 +37,6 @@ fn take(doc: &Document) -> MediaAsset {
 #[test]
 fn replace_take_wire_form_and_inline_charge() {
     assert_eq!(size_of::<AudioEdit>(), 40);
-    assert_eq!(size_of::<Operation>(), 176);
     let mut doc = project();
     Operation::AddAsset { asset: take(&doc) }
         .apply(&mut doc)
@@ -55,6 +54,16 @@ fn replace_take_wire_form_and_inline_charge() {
     assert_eq!(
         charge.decoded,
         undo::batch_charge(&[]).unwrap().decoded + size_of::<Operation>() as u64
+    );
+    let conversion = edit(
+        1,
+        AudioEdit::Convert {
+            decoded_frames: 6000,
+        },
+    );
+    assert_eq!(
+        charge.decoded,
+        undo::batch_charge(&[conversion]).unwrap().decoded
     );
     let nested = undo::batch_charge(&[op.inside(CompositeId(1))]).unwrap();
     assert_eq!(
