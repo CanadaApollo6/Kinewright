@@ -74,6 +74,26 @@ mod tests {
     }
 
     #[test]
+    fn a_supported_studio_bundle_cannot_open_a_local_decision_log() {
+        let directory = TempDirectory::new("decision-studio");
+        let writer = project(&directory);
+        let studio = include_bytes!(
+            "../../../kinewright-agent/tests/fixtures/ja/s1-v3-bundle/studio.kinewright"
+        );
+        fs::write(writer.io_path(), studio).unwrap();
+        let admission = BundleWriteAdmission::read(writer.resolved_identity()).unwrap();
+        assert!(admission.is_studio());
+        let err = crate::decisions::Log::open(&writer, &admission).unwrap_err();
+        assert_eq!(err, "Decisions are unavailable in Studio.");
+        assert_eq!(read_local_project(&writer).unwrap_err(), err);
+        assert!(
+            !directory
+                .path("turnover.kinewright-decisions.jsonl")
+                .exists()
+        );
+    }
+
+    #[test]
     fn a_replacement_link_cannot_redirect_the_project_read() {
         let directory = TempDirectory::new("decision-redirect");
         let writer = project(&directory);
