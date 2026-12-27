@@ -279,3 +279,50 @@ fn a_full_hdr_emitter_clears_at_zero_with_one_readback_per_frame() {
         }
     }
 }
+
+#[test]
+fn reversing_a_shot_replays_the_same_keyed_particles_across_the_cut() {
+    use kinewright_core::{FrameSampling, TimeRemap};
+
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let original = animated();
+    let mut reversed = grouped(&edited(&original), 1, &[1, 2, 3]);
+    let clip = crate::mo3_fixtures::shot_clip(&mut reversed, 1).id;
+    let keyframes = [(0, 80_000), (66, 14_000)]
+        .map(|(at, value)| Keyframe {
+            at: TimeCode(at),
+            value,
+            interpolation: KeyframeInterpolation::Linear,
+            tangent_in: 0,
+            tangent_out: 0,
+        })
+        .to_vec();
+    Operation::SetClipTimeRemap {
+        clip,
+        remap: TimeRemap {
+            fractions: None,
+            curve: AutomationCurve {
+                keyframes,
+                motion: None,
+            },
+            duration: TimeCode(67),
+            sampling: FrameSampling::Nearest,
+        },
+    }
+    .apply(&mut reversed)
+    .unwrap();
+    reversed.validate().unwrap();
+    let mut reference = FrameRenderer::legacy_fixture(gpu.clone());
+    let mut preview = FrameRenderer::legacy_fixture(gpu);
+    for frame in [0, 1, 32, 33, 34, 65, 66] {
+        let expected = working(&mut reference, &original, 80 - frame);
+        let actual = working(&mut preview, &reversed, frame);
+        same_pixels(
+            bytemuck::cast_slice::<f32, u32>(&actual.pixels),
+            bytemuck::cast_slice::<f32, u32>(&expected.pixels),
+            &format!("reversed frame {frame}"),
+        );
+    }
+}
