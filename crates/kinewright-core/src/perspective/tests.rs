@@ -9,6 +9,9 @@ use super::{
     vec::{add3, cross3, dot3, norm3, scale3, sub3},
 };
 
+mod grid;
+use grid::grid_shift_px;
+
 struct ReferenceCase {
     size: (u32, u32),
     camera: MatchedCamera,
@@ -343,8 +346,8 @@ fn quantized_line_error_and_clipped_grid_follow_stored_camera_without_refitting(
             "grid should include both room X and room Z lines"
         );
 
-        let perturbed_grid = perturbed_view.floor_grid();
-        assert_ne!(grid, perturbed_grid, "1 deg tilt change must change grid");
+        let shift = grid_shift_px(&grid, &perturbed_view.floor_grid());
+        assert!(shift > 1.0, "1 deg tilt moves the grid by {shift} px");
     }
 }
 
@@ -374,6 +377,7 @@ fn clipped_grid_handles_zero_yaw_sky_view_extreme_regimes_and_near_plane_clippin
         (300_000, 23_000, 0, 0, 500_000, 500_000),
         (36_000, 80_000, 15_000, 0, 500_000, 500_000),
         (36_000, -5_000, 0, 0, 500_000, 500_000),
+        (36_000, -17_500, 0, 0, 500_000, 500_000),
         (36_000, 23_000, 37_000, 8_000, 750_000, 500_000),
         (36_000, 23_000, 37_000, 8_000, -500_000, 500_000),
     ];
@@ -426,6 +430,13 @@ fn clipped_grid_handles_zero_yaw_sky_view_extreme_regimes_and_near_plane_clippin
     for pt in oblique {
         assert!((0.0..=1920.0).contains(&pt[0]) && (0.0..=1080.0).contains(&pt[1]));
     }
+
+    // Here the near plane cuts first, a quarter of the way along at (-0.25, -0.5, -2).
+    let near_cut = zy_view
+        .clip_segment_eye([-0.5, -0.5, -1.0], [0.5, -0.5, -5.0], 2.0)
+        .expect("segment crosses the near plane inside the frame");
+    assert!(dist2(near_cut[0], [757.5, 945.0]) <= 1e-9, "{near_cut:?}");
+    assert!(dist2(near_cut[1], [1_122.0, 702.0]) <= 1e-9, "{near_cut:?}");
 }
 
 #[test]
@@ -478,7 +489,8 @@ fn wrong_focal_roll_and_yaw_diverge_on_residual_grid_and_witness() {
         let wrong_view = wrong.view(REF_LANDSCAPE.size).expect("wrong view");
         let err = wrong_view.line_error_px(pairs).expect("wrong err");
         assert!(err > 1.0, "wrong camera must raise residual, got {err}");
-        assert_ne!(wrong_view.floor_grid(), base_grid);
+        let shift = grid_shift_px(&base_grid, &wrong_view.floor_grid());
+        assert!(shift > 1.0, "{wrong:?} moves the grid by {shift} px");
 
         let basis = wrong_view.basis();
         let witness_eye = add3(

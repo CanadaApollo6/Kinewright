@@ -10,8 +10,9 @@ use super::{
 };
 
 const MIN_GRID_SEGMENT_PX: f64 = 1e-6;
-const MIN_GRID_FAR_DEPTH: f64 = 20.0;
-const GRID_FAR_DEPTH_MULTIPLIER: f64 = 12.0;
+/// Grid depth as a multiple of the nearest visible floor depth. Four reaches three quarters of the
+/// way to the horizon in the picture. More depth widens the cells past a marked tabletop.
+const GRID_FAR_DEPTH_MULTIPLIER: f64 = 4.0;
 
 /// Right-handed orthonormal room basis expressed in camera/eye space
 /// (`+X` right, `+Y` up, `-Z` forward, eye at origin).
@@ -535,9 +536,7 @@ impl ReconstructedView {
             let eye = self.eye_point_for_floor(uv);
             min_depth = min_depth.min(-eye[2]);
         }
-        let grid_far = (min_depth * GRID_FAR_DEPTH_MULTIPLIER)
-            .max(MIN_GRID_FAR_DEPTH)
-            .clamp(options.near, options.max_distance);
+        let grid_far = (min_depth * GRID_FAR_DEPTH_MULTIPLIER).min(options.max_distance);
         let visible_poly = self.visible_floor_polygon(options.near, grid_far, options.max_distance);
         if visible_poly.is_empty() {
             return Ok(FloorGrid {
