@@ -31,6 +31,8 @@ pub(crate) struct Workflow {
     sources: Sources,
     #[cfg(test)]
     responder: Option<tests::Responder>,
+    #[cfg(test)]
+    refuse_spawn: bool,
 }
 
 struct Pending {

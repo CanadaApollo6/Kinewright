@@ -549,3 +549,36 @@ fn a_bad_preview_leaves_the_scene_usable_and_the_bin_unchanged() {
     assert!(bench.shows("Disable scripts"));
     assert_eq!(bench.document(), before);
 }
+
+mod lifecycle;
+
+#[test]
+fn allowing_scripts_clears_inspection_warnings_but_keeps_actual_render_warnings() {
+    let dir = TempDirectory::new("blender-warnings");
+    let mut bench = saved(&dir);
+    import(&mut bench, Arc::new(|request, _, _| {
+        let blocked = SceneInfo { scripts: true, blocked: true, ..info() };
+        Ok(match request.action {
+            Action::Import(..) => Output::Scene(scene(), blocked, Some(true)),
+            Action::Inspect(_) => Output::Scene(scene(), blocked, Some(false)),
+            Action::Scripts(_, allow) => Output::Scripts(allow),
+            Action::Render(_, _, Render::Test, true) => Output::Preview(
+                egui::ColorImage::filled([2, 2], egui::Color32::BLACK), true,
+            ),
+            _ => panic!("Unexpected job"),
+        })
+    }));
+    assert!(bench.shows("Disable scripts"));
+    assert!(!bench.shows("Scripts blocked"));
+    bench.press("Disable scripts", dialog);
+    until(&mut bench, "Allow scripts…");
+    bench.app.start_blender(Action::Inspect(scene()));
+    until(&mut bench, "Scripts blocked");
+    bench.press("Allow scripts…", dialog);
+    bench.press("Allow scripts", dialog);
+    until(&mut bench, "Disable scripts");
+    assert!(!bench.shows("Scripts blocked"));
+    bench.press("Test frame", dialog);
+    until(&mut bench, "Scripts blocked");
+    assert!(bench.shows("Disable scripts"));
+}

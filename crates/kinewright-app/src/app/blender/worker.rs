@@ -89,6 +89,10 @@ impl super::KinewrightApp {
         access: Access,
         work: impl FnOnce(&dyn Fn() -> bool) -> T + Send + 'static,
     ) -> Result<Worker<T>, String> {
+        #[cfg(test)]
+        if self.focused().blender.refuse_spawn {
+            return Err("Blender worker unavailable".into());
+        }
         let (tx, rx) = mpsc::channel();
         let worker = Worker {
             rx,
