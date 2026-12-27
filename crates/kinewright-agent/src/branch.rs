@@ -813,7 +813,7 @@ mod tests {
         assert_eq!(recovered.branch_revision, TimelineRevision(1));
     }
 
-    fn asset(id: u64) -> MediaAsset {
+    pub(super) fn asset(id: u64) -> MediaAsset {
         MediaAsset {
             remote_locator: None,
             id: AssetId(id),

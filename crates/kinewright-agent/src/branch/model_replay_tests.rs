@@ -497,3 +497,72 @@ fn rippling_a_changed_model_checks_the_tracks_that_follow_the_cut() {
         }
     }
 }
+
+#[test]
+fn three_point_routes_check_models_under_the_destination_and_across_sync_locks() {
+    for (patched, mode) in [
+        (false, ThreePointMode::Overwrite),
+        (true, ThreePointMode::Overwrite),
+        (false, ThreePointMode::Insert),
+        (true, ThreePointMode::Insert),
+    ] {
+        let (live, _) = scene();
+        let mut video = tests::asset(1);
+        video.fps = live_snapshot(&live).1.fps;
+        let asset = video.id;
+        commit(
+            &live,
+            vec![
+                import("a"),
+                place(1),
+                Operation::AddTrack { track: track(3) },
+                Operation::AddAsset { asset: video },
+            ],
+        );
+        let branch = TimelineBranch::fork("Three point", &live, false).unwrap();
+        let (track, end) = match mode {
+            ThreePointMode::Overwrite => (TrackId(1), TimeCode(10)),
+            ThreePointMode::Insert => (TrackId(3), TimeCode(15)),
+        };
+        let op = if patched {
+            Operation::PatchedThreePointEdit {
+                asset,
+                source_in: Some(TimeCode(0)),
+                source_out: Some(TimeCode(10)),
+                timeline_in: None,
+                timeline_out: Some(end),
+                mode,
+                video_track: Some(track),
+                audio_track: None,
+            }
+        } else {
+            Operation::ThreePointEdit {
+                asset,
+                track,
+                source_in: Some(TimeCode(0)),
+                source_out: Some(TimeCode(10)),
+                timeline_in: None,
+                timeline_out: Some(end),
+                mode,
+            }
+        };
+        commit(&branch.core(), vec![op.clone()]);
+        let document = branch.compare().unwrap().document;
+        let count = document.model_asset_references(MODEL).len();
+        assert_eq!(
+            count,
+            if mode == ThreePointMode::Overwrite {
+                0
+            } else {
+                2
+            }
+        );
+        refuse_after_change(&live, &branch);
+        let before = live_snapshot(&live);
+        assert_eq!(
+            apply_rebased_to_live(&live, before.0, vec![op]),
+            Err(BranchError::ModelDependencyChanged)
+        );
+        assert_eq!(live_snapshot(&live), before);
+    }
+}
