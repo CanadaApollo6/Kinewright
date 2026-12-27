@@ -19,7 +19,7 @@ Blender 5.2.6 LTS
 \tbuild type: Release
 \tbuild c flags:  -Wall -O2
 \tbuild c++ flags:  -Wall -O2
-\tbuild link flags: 
+\tbuild link flags:\x20
 \tbuild system: CMake
 Error: Not freed memory blocks: 1, total unfreed memory 0.000023 MB
 ";
