@@ -109,7 +109,9 @@ fn shade(n: vec3f, eye: vec3f, base: vec3f, metal: f32, roughness: f32, ao: f32)
     let vh = clamp(dot(eye, h), 0.0, 1.0);
     let f0 = mix(vec3f(0.04), base, metal);
     let diffuse = (1.0 - metal) * base;
-    let fresnel = mix(f0, vec3f(1.0), pow(1.0 - vh, 5.0));
+    let schlick = pow(1.0 - vh, 5.0);
+    let dielectric = mix(0.04, 1.0, schlick);
+    let fresnel = mix(f0, vec3f(1.0), schlick);
 
     // Trowbridge-Reitz GGX with height-correlated Smith visibility.
     let a = max(roughness * roughness, 0.002);
@@ -119,11 +121,13 @@ fn shade(n: vec3f, eye: vec3f, base: vec3f, metal: f32, roughness: f32, ao: f32)
     let ggx_v = nl * sqrt(nv * nv * (1.0 - a2) + a2);
     let ggx_l = nv * sqrt(nl * nl * (1.0 - a2) + a2);
     let visibility = 0.5 / (ggx_v + ggx_l);
-    let direct = (1.0 - fresnel) * diffuse + fresnel * distribution * visibility;
+    let direct = (1.0 - dielectric) * diffuse + fresnel * distribution * visibility;
 
-    let grazing = max(vec3f(1.0 - roughness), f0);
-    let specular = mix(f0, grazing, pow(1.0 - nv, 5.0));
-    let ambient = hemisphere(n.y) * (1.0 - specular) * diffuse
+    let grazing = pow(1.0 - nv, 5.0);
+    let dielectric_env = mix(0.04, max(0.04, 1.0 - roughness), grazing);
+    let metal_env = mix(base, max(base, vec3f(1.0 - roughness)), grazing);
+    let specular = mix(vec3f(dielectric_env), metal_env, metal);
+    let ambient = hemisphere(n.y) * (1.0 - dielectric_env) * diffuse
                 + studio(reflect(-eye, n), roughness) * specular;
     return draw.key.w * nl * direct / 3.14159265 + draw.camera.z * ao * ambient;
 }
