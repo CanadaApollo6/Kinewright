@@ -564,11 +564,19 @@ fn a_masked_panel_can_be_picked_to_replace_missing_screen_media() {
     doc.media_pool.push(asset);
     doc.tracks[1].clips[0].effects.push(pick_mask());
     let clip = doc.tracks[1].clips[0].id;
-    assert!(
+    let part = &doc.model_assets[0].parts.as_ref().unwrap()[0];
+    assert_eq!(
         renderer
             .pick_model_part(&doc, TimeCode(3), clip, (120, 72))
             .unwrap()
-            .is_some()
+            .map(|pick| pick.part),
+        Some(part.clone())
+    );
+    assert_eq!(
+        renderer
+            .pick_model_part(&doc, TimeCode(3), clip, (147, 72))
+            .unwrap(),
+        None
     );
 }
 
@@ -612,6 +620,23 @@ fn review_tracks_screen_titles_without_inventing_a_flat_rectangle() {
                 .all(|r| r.placed.is_empty())
         );
     }
+    for target in [model, id] {
+        let mut hidden = doc.clone();
+        if target == model {
+            hidden.tracks[1].clips[0].effects.push(opacity(52, 0));
+        } else {
+            hidden.composites[0].tracks[0].clips[0]
+                .effects
+                .push(opacity(52, 0));
+        }
+        let runs = crate::shot_picture_runs(&hidden, Some((480, 288)), |_| Ok::<_, MediaError>(()))
+            .unwrap();
+        let title = runs
+            .iter()
+            .find(|run| run.clip_path == [model, id])
+            .unwrap();
+        assert!(title.placed.is_empty(), "invisible clip {target:?}");
+    }
 }
 
 #[test]
@@ -653,4 +678,45 @@ fn a_glowing_picture_keeps_the_light_above_a_black_screen_backing() {
         assert!(sample(&on.pixels, 96)[0] < near[0]);
         assert_eq!(sample(&off.pixels, 40), sample(&on.pixels, 40));
     }
+}
+
+#[test]
+fn a_part_is_pickable_while_a_colour_fade_still_shows_its_picture() {
+    let Some(gpu) = fixture_gpu_or_skip() else {
+        return;
+    };
+    let temp = TempDirectory::new("screen-fade");
+    let mut renderer = FrameRenderer::legacy_fixture(gpu);
+    let mut doc = screen_scene(&temp, &mut renderer);
+    let clip = doc.tracks[1].clips[0].id;
+    let part = doc.model_assets[0].parts.as_ref().unwrap()[0].clone();
+    let pixel = (120, 72);
+    let at = TimeCode(6);
+    let red = center(&working(&mut renderer, &doc, at.0).pixels)[0];
+    assert!(red > 0.5);
+    doc.tracks[1].clips[0].effects.push(opacity(42, 0));
+    assert!(center(&working(&mut renderer, &doc, at.0).pixels)[0] < 0.1);
+    assert_eq!(
+        renderer.pick_model_part(&doc, at, clip, pixel).unwrap(),
+        None
+    );
+    doc.tracks[1].clips[0].transition_in = Some(kinewright_core::Transition {
+        name: "fade_from_black".into(),
+        duration: TimeCode(7),
+    });
+    let halfway = center(&working(&mut renderer, &doc, at.0).pixels)[0];
+    assert!((halfway - 0.5 * red).abs() < 0.001, "{halfway} vs {red}");
+    assert_eq!(
+        renderer
+            .pick_model_part(&doc, at, clip, pixel)
+            .unwrap()
+            .map(|pick| pick.part),
+        Some(part)
+    );
+    assert_eq!(
+        renderer
+            .pick_model_part(&doc, TimeCode(9), clip, pixel)
+            .unwrap(),
+        None
+    );
 }

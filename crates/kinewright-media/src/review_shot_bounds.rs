@@ -61,20 +61,30 @@ impl<'a> ShotOverlayPlacer<'a> {
         at: TimeCode,
     ) -> Option<ShotOverlayBounds> {
         let mut siblings = layers;
+        let mut projected = false;
         let (mut authored, mut drawn) = (self.document.resolution, self.raster);
         let mut unknown = None;
         let mut steps = Vec::with_capacity(path.len());
         for (depth, id) in path.iter().enumerate() {
             let index = siblings.iter().position(|layer| layer.clip() == *id)?;
             let (layer, above) = (&siblings[index], &siblings[index + 1..]);
-            // A mesh can bend or occlude any part of a title. Its shot raster
-            // tells us what was drawn, but cannot locate a rectangle on output.
-            if depth + 1 < path.len() && matches!(layer, TimelineVisualLayer::Model(_)) {
-                return Some(Err(OverlayUnknown::GeometryUnavailable));
-            }
             let params = drawn_params(layer);
             if params.opacity <= 0.0 {
                 return None;
+            }
+            // A mesh can bend or occlude a title. Follow the remaining path
+            // for visibility, without placing a flat rectangle on the output.
+            if let TimelineVisualLayer::Model(model) = layer {
+                siblings = &model.screen.as_ref()?.layers;
+                projected = true;
+                continue;
+            }
+            if projected {
+                if let TimelineVisualLayer::Composite(shot) = layer {
+                    siblings = &shot.layers;
+                    continue;
+                }
+                return Some(Err(OverlayUnknown::GeometryUnavailable));
             }
             unknown = unknown
                 .or_else(|| own_unknown(layer, path.len() > 1))

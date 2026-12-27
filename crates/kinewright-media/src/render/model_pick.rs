@@ -34,7 +34,7 @@ impl FrameRenderer {
         let Some(source) = crate::shape::source_pixel(&params, size, pixel) else {
             return Ok(None);
         };
-        if params.opacity <= 0.0 {
+        if params.opacity <= 0.0 && params.fade_mix <= 0.0 {
             return Ok(None);
         }
         let frame = self.model_frame(document, model)?;
