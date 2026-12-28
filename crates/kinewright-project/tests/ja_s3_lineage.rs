@@ -215,6 +215,14 @@ fn s3_old_feedback_reverse_split_ancestry() {
             frame: 8
         }]
     );
+    // The surviving left half predates this note on the right half.
+    apply(&core, Operation::DeleteClip { clip: child });
+    owner.save_branch(&branch, &core).unwrap();
+    let deleted = owner
+        .resolve_feedback(&request(&owner, &original, &branch), None)
+        .unwrap();
+    assert_eq!(deleted.resolution.temporal, TemporalStatus::Removed);
+    assert!(deleted.candidates.is_empty());
 }
 
 #[test]
@@ -706,7 +714,7 @@ fn feedback_is_not_called_removed_after_its_shot_is_broken_apart() {
 
 /// Another use of the same footage, added by hand, is not where the comment was.
 #[test]
-fn feedback_on_a_deleted_clip_is_removed_beside_another_use_of_its_footage() {
+fn feedback_distinguishes_trimming_the_noted_frame_from_deleting_the_clip() {
     let mut story = Commented::new("s3-same-footage");
     let old = story.main_clip();
     apply(
@@ -718,8 +726,32 @@ fn feedback_on_a_deleted_clip_is_removed_beside_another_use_of_its_footage() {
             source: old.source_range.clone(),
         },
     );
+    // Source frame 6 now appears only in the other use of the recording.
+    apply(
+        &story.core,
+        Operation::TrimClip {
+            clip: old.id,
+            new_source: old.source_range.start..TimeCode(6),
+        },
+    );
+    assert_eq!(story.resolve(), (TemporalStatus::Unresolved, vec![]));
+    core_undo(&story.core);
+    assert_eq!(story.resolve(), (TemporalStatus::Exact, vec![8]));
     apply(&story.core, Operation::DeleteClip { clip: old.id });
     assert_eq!(story.resolve(), (TemporalStatus::Removed, vec![]));
+}
+
+#[test]
+fn disabling_the_noted_clip_does_not_remove_it() {
+    let mut story = Commented::new("s3-disabled-note");
+    apply(
+        &story.core,
+        Operation::SetClipEnabled {
+            clip: story.clip,
+            enabled: false,
+        },
+    );
+    assert_eq!(story.resolve(), (TemporalStatus::Unresolved, vec![]));
 }
 
 /// A slowed clip holds each source frame for several of the shot's. A shot
