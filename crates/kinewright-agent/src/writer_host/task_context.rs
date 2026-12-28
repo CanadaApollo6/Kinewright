@@ -861,7 +861,7 @@ impl HostCommandOwner {
             let Ok(mapped) = owner.resolve_feedback(&request, None) else {
                 continue;
             };
-            let status = mapped.resolution.temporal;
+            let status = &mapped.resolution.temporal;
             if !matches!(status, TemporalStatus::Exact | TemporalStatus::Mapped) {
                 note["target"] = json!({"status":status});
                 continue;
@@ -884,9 +884,15 @@ impl HostCommandOwner {
                 && scope.objects.contains(&format!("clip:{}", clip.id))
                 && scope.objects.contains(&format!("asset:{}", clip.asset))
             {
+                let placement = match mapped.same_placement() {
+                    Some(p) if p.same_source_range => "same_use_and_range",
+                    Some(_) => "same_use_changed_range",
+                    None => "frame_only",
+                };
                 note["target"] = json!({
                     "status":status, "frame":place.frame, "track_id":track.id,
                     "clip_id":clip.id, "asset_id":clip.asset, "spatial":mapped.resolution.spatial,
+                    "placement":placement,
                 });
             }
         }

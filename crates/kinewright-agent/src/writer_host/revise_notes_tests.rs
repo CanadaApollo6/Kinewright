@@ -90,6 +90,7 @@ enum Recut {
     Both,
     Nested,
     Split,
+    Insert,
     Overwrite,
     Scripted,
 }
@@ -233,7 +234,7 @@ fn recut_notes_for(case: Recut) -> RecutNotes {
             }],
         );
     }
-    if matches!(case, Recut::Split | Recut::Overwrite) {
+    if matches!(case, Recut::Split | Recut::Insert | Recut::Overwrite) {
         let at = TimeCode(34);
         let edit = if matches!(case, Recut::Split) {
             Operation::SplitClip { clip: close, at }
@@ -245,7 +246,11 @@ fn recut_notes_for(case: Recut) -> RecutNotes {
                 source_out: Some(TimeCode(2)),
                 timeline_in: Some(at),
                 timeline_out: None,
-                mode: kinewright_core::ThreePointMode::Overwrite,
+                mode: if matches!(case, Recut::Insert) {
+                    kinewright_core::ThreePointMode::Insert
+                } else {
+                    kinewright_core::ThreePointMode::Overwrite
+                },
             }
         };
         recut_save(&f, vec![edit]);
@@ -458,6 +463,7 @@ fn recut_note_reaches_the_director_untouched_and_alone() {
 fn recut_note_distinguishes_the_marked_frame_from_the_whole_shot() {
     for (case, placement) in [
         (Recut::Split, "frame_only"),
+        (Recut::Insert, "same_use_changed_range"),
         (Recut::Overwrite, "same_use_changed_range"),
     ] {
         let r = recut_notes_for(case);

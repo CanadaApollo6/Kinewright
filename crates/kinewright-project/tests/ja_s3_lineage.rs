@@ -6,12 +6,19 @@ use kinewright_project::{
     bundle::{LoadedBundle, ProjectBundle},
     bundle_records::{BranchId, ObjectRef, RecordKind},
     c0_fixtures::build_c0_fixture_pair,
-    feedback_mapping::{FeedbackBeatOwner, MappedFeedback, MappedFrame},
+    feedback_mapping::{FeedbackBeatOwner, MappedFeedback, MappedFrame, RetainedPlacement},
     receipts::{CommandId, ReceiptLookup, ReceiptResult},
     store::SealedObject,
     studio_records::*,
 };
 use std::path::Path;
+
+fn same_range(clip: kinewright_core::ClipId) -> RetainedPlacement {
+    RetainedPlacement {
+        clip,
+        same_source_range: true,
+    }
+}
 
 fn metadata(b: &mut ProjectBundle, scope: MetadataScope, change: MetadataChange) -> MetadataResult {
     let id = CommandId {
@@ -220,7 +227,7 @@ fn s3_old_feedback_reverse_split_ancestry() {
             frame: 8
         }]
     );
-    assert_eq!(redone.same_placement(), Some(child));
+    assert_eq!(redone.same_placement(), Some(same_range(child)));
     // The surviving left half predates this note on the right half.
     apply(&core, Operation::DeleteClip { clip: child });
     owner.save_branch(&branch, &core).unwrap();
@@ -268,10 +275,25 @@ fn s3_old_feedback_mapping() {
         .unwrap();
     drop(baseline);
     let core = open_branch(&b, &branch);
+    let mut general = original_revision.clone();
+    general.comment_id = CommentId::fresh().unwrap();
+    general.anchor.target = None;
+    let MetadataResult::Feedback(general) = metadata(
+        &mut b,
+        MetadataScope::Feedback,
+        MetadataChange::SaveFeedback(general),
+    ) else {
+        panic!("general note")
+    };
+    let unchosen = b
+        .resolve_feedback(&request(&b, &general, &branch), None)
+        .unwrap();
+    assert!(unchosen.candidates.is_empty());
+    assert_eq!(unchosen.same_placement(), None);
     let exact = b
         .resolve_feedback(&request(&b, &original, &branch), None)
         .unwrap();
-    assert_eq!(exact.same_placement(), Some(clip));
+    assert_eq!(exact.same_placement(), Some(same_range(clip)));
     assert_eq!(
         (exact.resolution.temporal, exact.resolution.spatial),
         (TemporalStatus::Exact, SpatialStatus::Exact)
@@ -289,7 +311,7 @@ fn s3_old_feedback_mapping() {
         .resolve_feedback(&request(&b, &original, &branch), None)
         .unwrap();
     assert_eq!(moved.candidates[0].frame, 38);
-    assert_eq!(moved.same_placement(), Some(clip));
+    assert_eq!(moved.same_placement(), Some(same_range(clip)));
     assert_eq!(
         (moved.resolution.temporal, moved.resolution.spatial),
         (TemporalStatus::Mapped, SpatialStatus::Exact)
@@ -307,7 +329,13 @@ fn s3_old_feedback_mapping() {
         .unwrap();
     assert_eq!(trimmed.candidates[0].frame, 38);
     assert_eq!(trimmed.resolution.temporal, TemporalStatus::Mapped);
-    assert_eq!(trimmed.same_placement(), Some(clip));
+    assert_eq!(
+        trimmed.same_placement(),
+        Some(RetainedPlacement {
+            clip,
+            same_source_range: false
+        })
+    );
     apply(
         &core,
         Operation::SplitClip {
@@ -321,6 +349,7 @@ fn s3_old_feedback_mapping() {
         .unwrap();
     assert_eq!(split.candidates[0].frame, 38);
     assert_eq!(split.resolution.temporal, TemporalStatus::Mapped);
+    assert_eq!(split.same_placement(), None);
     core.request(Command::Undo).unwrap();
     b.save_branch(&branch, &core).unwrap();
     assert_eq!(
@@ -712,9 +741,9 @@ fn a_split_keeps_the_marked_frame_but_not_the_marked_placement() {
     let clip = story.clip;
     let at = TimeCode(10);
     apply(&story.core, Operation::SplitClip { clip, at });
-    assert_eq!(story.resolve(), (TemporalStatus::Exact, vec![8]));
     let split = story.mapped();
-    assert_eq!(split.candidates[0].clip, clip, "the left half keeps the id");
+    assert_eq!(split.resolution.temporal, TemporalStatus::Exact);
+    assert_eq!(split.candidates, [MappedFrame { clip, frame: 8 }]);
     assert_eq!(
         split.same_placement(),
         None,
@@ -722,30 +751,25 @@ fn a_split_keeps_the_marked_frame_but_not_the_marked_placement() {
     );
     drop(split);
     core_undo(&story.core);
-    assert_eq!(story.mapped().same_placement(), Some(clip));
+    assert_eq!(story.mapped().same_placement(), Some(same_range(clip)));
 }
 
 #[test]
 fn a_marked_placement_is_only_known_directly_on_the_main_timeline() {
     let mut story = Commented::new("s3-nested-placement");
     let clip = story.clip;
+    let check = |mapped: MappedFeedback| {
+        assert_eq!(mapped.resolution.temporal, TemporalStatus::Exact);
+        assert_eq!(mapped.candidates, [MappedFrame { clip, frame: 8 }]);
+        assert_eq!(mapped.same_placement(), None);
+    };
     story.make_shot(clip);
-    assert_eq!(story.resolve(), (TemporalStatus::Exact, vec![8]));
-    assert_eq!(
-        story.mapped().same_placement(),
-        None,
-        "S3_NESTED_CLIP_IS_NOT_A_MAIN_PLACEMENT"
-    );
+    check(story.mapped());
     // Marked inside the shot, then back on the main timeline as the same use.
     let key = publish(&mut story.bundle, &story.branch);
     story.comment = feedback(&mut story.bundle, key, clip);
     core_undo(&story.core);
-    assert_eq!(story.resolve(), (TemporalStatus::Exact, vec![8]));
-    assert_eq!(
-        story.mapped().same_placement(),
-        None,
-        "S3_NESTED_ORIGIN_IS_NOT_A_MAIN_PLACEMENT"
-    );
+    check(story.mapped());
 }
 
 #[test]
@@ -814,12 +838,26 @@ fn feedback_distinguishes_trimming_the_noted_frame_from_deleting_the_clip() {
             new_source: old.source_range.start..TimeCode(6),
         },
     );
-    assert_eq!(story.resolve(), (TemporalStatus::Unresolved, vec![]));
+    let trimmed = story.mapped();
+    assert_eq!(trimmed.resolution.temporal, TemporalStatus::Unresolved);
+    assert!(trimmed.candidates.is_empty());
+    assert_eq!(trimmed.same_placement(), None);
     core_undo(&story.core);
-    assert_eq!(story.resolve(), (TemporalStatus::Exact, vec![8]));
-    assert_eq!(story.mapped().same_placement(), Some(old.id));
+    let restored = story.mapped();
+    assert_eq!(restored.resolution.temporal, TemporalStatus::Exact);
+    assert_eq!(
+        restored.candidates,
+        [MappedFrame {
+            clip: old.id,
+            frame: 8
+        }]
+    );
+    assert_eq!(restored.same_placement().unwrap().clip, old.id);
     apply(&story.core, Operation::DeleteClip { clip: old.id });
-    assert_eq!(story.resolve(), (TemporalStatus::Removed, vec![]));
+    let deleted = story.mapped();
+    assert_eq!(deleted.resolution.temporal, TemporalStatus::Removed);
+    assert!(deleted.candidates.is_empty());
+    assert_eq!(deleted.same_placement(), None);
 }
 
 #[test]

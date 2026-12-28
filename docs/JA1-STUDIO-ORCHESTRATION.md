@@ -791,11 +791,20 @@ When the editor selected a layer, `target` describes that mark on the task's can
 Only a unique, in-scope match gives a main timeline frame, track, clip and asset. For example,
 trimming eight frames from the opening can move a note on the second use of a recording from
 frame 38 to frame 30. The anchor still says 38. Check `target.spatial` separately for a drawing.
-A frame match gives no authority to edit a shot.
+For a unique location, check `target.placement` before treating the note as a request about the
+whole shot. It describes the selected use of the recording in the published version and in this cut.
+
+| Placement | What the host verified |
+| --- | --- |
+| `same_use_and_range` | The same use still has both original source endpoints. It may have moved. |
+| `same_use_changed_range` | The same use remains, but at least one source endpoint changed. A trim, insert or overwrite can leave just a fragment. |
+| `frame_only` | The mark still maps to a frame. For example, the left piece of a split can keep the clip ID while getting a new occurrence. |
+
+These checks do not establish unchanged speed, effects or visibility. They grant no edit rights.
 
 Studio withholds coordinates for a mark inside a nested shot. The shot's track and the main
 timeline frame belong to different timelines. Studio also withholds coordinates if the candidate
-has advanced, the task has edits in its history or the live attempt no longer matches.
+has advanced, the task has applied edits or the live attempt no longer matches.
 Recreating a clip with the same ID and timing cannot restore the original mark.
 An ambiguous, removed or unresolved mark carries only its status. General notes have no target.
 When the added locations would exceed the 256 KiB input limit, Studio omits them as a group

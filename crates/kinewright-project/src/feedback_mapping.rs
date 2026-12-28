@@ -37,6 +37,17 @@ pub struct MappedFrame {
     pub frame: i64,
 }
 
+/// The marked source frame maps once in the candidate. Both cuts place
+/// that use of the recording directly on a main timeline video track.
+/// A recorded split gives each piece a new identity. An insert or overwrite
+/// can leave a shorter prefix with the original identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetainedPlacement {
+    pub clip: ClipId,
+    /// Compares source in and out points only. Timing and effects can differ.
+    pub same_source_range: bool,
+}
+
 pub struct MappedFeedback {
     pub resolution: CommentResolution,
     pub candidates: Vec<MappedFrame>,
@@ -44,18 +55,14 @@ pub struct MappedFeedback {
     pub original_frame_proof: ObjectRef,
     /// A proposal only. The saved strokes and frame proof remain untouched.
     pub proposed_points: Option<Vec<[f64; 2]>>,
-    same_placement: Option<ClipId>,
+    same_placement: Option<RetainedPlacement>,
     _pin: crate::store::StorePin,
 }
 
 impl MappedFeedback {
-    /// The clip in the candidate that is the very use the comment was put on,
-    /// when both cuts have it directly on the main timeline and it shows the
-    /// marked frame once. A piece of a recorded split is not that use, whatever
-    /// its clip ID. An overwrite records no split, so the first piece it leaves
-    /// still counts. Evidence only: it does not allow an edit.
+    /// Evidence about the selected use of the recording. Grants no edit rights.
     #[must_use]
-    pub fn same_placement(&self) -> Option<ClipId> {
+    pub fn same_placement(&self) -> Option<RetainedPlacement> {
         self.same_placement
     }
 }
@@ -323,10 +330,13 @@ impl ProjectBundle {
         if source_mapping
             && let [one] = result.candidates.as_slice()
             && new_lineage.occurrences.get(&one.clip) == Some(occurrence)
-            && on_main_video(&origin, target.local_clip_id)
-            && on_main_video(&candidate, one.clip)
+            && let Some(before) = main_video_clip(&origin, target.local_clip_id)
+            && let Some(after) = main_video_clip(&candidate, one.clip)
         {
-            result.same_placement = Some(one.clip);
+            result.same_placement = Some(RetainedPlacement {
+                clip: one.clip,
+                same_source_range: before.source_range == after.source_range,
+            });
         }
         if result.resolution.temporal == TemporalStatus::Removed {
             result.resolution.spatial = SpatialStatus::Removed;
@@ -371,15 +381,15 @@ impl ProjectBundle {
     }
 }
 
-/// Whether a clip is itself on a video track of the main timeline, not only
-/// inside a composite shot.
-fn on_main_video(document: &Document, clip: ClipId) -> bool {
+fn main_video_clip(document: &Document, clip: ClipId) -> Option<&Clip> {
     document
         .timelines()
-        .filter(|timeline| timeline.id == MAIN_TIMELINE)
-        .flat_map(|timeline| timeline.tracks)
+        .find(|timeline| timeline.id == MAIN_TIMELINE)?
+        .tracks
+        .iter()
         .filter(|track| track.kind == TrackKind::Video)
-        .any(|track| track.clips.iter().any(|each| each.id == clip))
+        .flat_map(|track| &track.clips)
+        .find(|each| each.id == clip)
 }
 
 /// The footage in the picture at a main-timeline frame, bottom to top, with
