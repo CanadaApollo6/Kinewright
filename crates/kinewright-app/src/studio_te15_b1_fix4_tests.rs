@@ -807,6 +807,7 @@ fn studio_exposure_versions_button_needs_a_verified_readout() {
     const SAVE: &str = "Save A/B versions";
     let (_project, mut app, ctx, _) = exposure_notes(|proposal| Ok(Some(proposal)));
     let shown = notes_text(&ctx, &mut app);
+    assert!(shown.iter().all(|(text, _)| text != "Play A/B"));
     for label in ["Exposure proposal · -0.075 stops · frame 30", SAVE] {
         let (_, rect) = shown
             .iter()
@@ -823,7 +824,7 @@ fn studio_exposure_versions_button_needs_a_verified_readout() {
         assert!(
             notes_text(&ctx, &mut app)
                 .iter()
-                .all(|(text, _)| text != SAVE)
+                .all(|(text, _)| text != SAVE && text != "Play A/B")
         );
         in1_shutdown(&mut app);
     }
@@ -868,7 +869,8 @@ fn studio_exposure_versions_retry_then_show_both_labels() {
         has(&shown, READOUT)
             && has(&shown, "A/B versions unavailable")
             && !has(&shown, retry)
-            && !has(&shown, SAVE),
+            && !has(&shown, SAVE)
+            && !has(&shown, "Play A/B"),
         "{shown:?}"
     );
     assert!(!shown.iter().any(|(text, _)| text.starts_with("Before · ")));
@@ -897,8 +899,11 @@ fn studio_exposure_versions_retry_then_show_both_labels() {
     assert_eq!(app.focused().studio.versions, listed);
     assert!(app.focused().studio.selection.is_none());
     let shown = notes_text(&ctx, &mut app);
-    for label in [READOUT, "Before · v2", "After · v3"] {
-        let (_, rect) = shown.iter().find(|(text, _)| text == label).unwrap();
+    for label in [READOUT, "Before · v2", "After · v3", "Play A/B"] {
+        let (_, rect) = shown
+            .iter()
+            .find(|(text, _)| text == label)
+            .unwrap_or_else(|| panic!("MISSING_SAVED_PAIR_CONTROL {label}"));
         assert!(rect.right() <= 340.0, "{label} {rect:?}");
     }
     assert!(!has(&shown, SAVE), "a saved pair offers no second save");
