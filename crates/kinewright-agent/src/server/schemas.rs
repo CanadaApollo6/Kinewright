@@ -2130,7 +2130,7 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         .with_annotations(read_only()),
         Tool::new(
             "get_cut_neighborhoods",
-            "Render exact outgoing and incoming frames around every selected contiguous media cut on one video track. Use this after editing to catch one-frame flashes, dirty source handles, baked cuts immediately after an in-point, and near-match hard cuts that read as a stutter. It measures adjacent-frame RGB change, marks likely secondary cuts inside the incoming handle, and returns an explicit clean boolean plus issues; the intentional hard cut itself is measured but never rejected. The manifest maps every cell to its exact project frame and clip boundary; this inspector never changes the timeline.",
+            "Render exact outgoing and incoming program frames at selected contiguous media cuts on one video track. Check for flashes, dirty handles and baked cuts. Each side stops at its clip boundary. An RGB change above the threshold between adjacent incoming frames triggers FAILED. Missing requested frames or fewer than two incoming frames give INCOMPLETE unless a change already triggered FAILED. Only PASSED sets clean to true. Check the pictures for stutters and overlays even on a clean sheet.",
             schema_object::<CutNeighborhoodsArgs>(),
         )
         .with_annotations(read_only()),
