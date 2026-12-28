@@ -2088,6 +2088,9 @@ fn sample_edits_review_evidence_keeps_neighboring_sources_separate() {
     assert_eq!(segments[1].output, exact(3204)..exact(3205));
     assert_eq!(segments[0].source, exact(199)..exact(200));
     assert_eq!(segments[1].source, exact(16)..exact(17));
+    let spans = crate::dialogue_tools::spans(&document).unwrap();
+    assert_eq!(spans.len(), 2);
+    assert!(spans.iter().all(|s| !s.proven));
 }
 
 #[test]
@@ -2172,11 +2175,12 @@ fn check_converted_speech(timeline: kinewright_core::CompositeId) {
 fn a_frame_split_keeps_review_and_dialogue_on_the_same_recording_sample() {
     let mut sound = asset(1, MediaKind::Audio);
     sound.fps = Rational::new(30, 1).unwrap();
-    let mut audio = track(1, vec![clip(1, 1, 0, 0, 105)]);
+    // The 106 source frames end 400 samples before the last project frame ends.
+    let mut audio = track(1, vec![clip(1, 1, 0, 0, 106)]);
     audio.kind = TrackKind::Audio;
     let mut document = doc(vec![sound], vec![audio]);
     document.fps = Rational::new(24, 1).unwrap();
-    document.duration = TimeCode(84);
+    document.duration = TimeCode(85);
     kinewright_core::Operation::SplitClip {
         clip: ClipId(1),
         at: TimeCode(37),
@@ -2185,17 +2189,18 @@ fn a_frame_split_keeps_review_and_dialogue_on_the_same_recording_sample() {
     .unwrap();
     let record = derive(&document, &manifest(&document), &[], &annotations()).unwrap();
     let spans = crate::dialogue_tools::spans(&document).unwrap();
-    let seam = ExactMicros::new(74_000 * 1_000_000, 48_000).unwrap();
+    let sample = |n: u64| ExactMicros::new(u128::from(n) * 1_000_000, 48_000).unwrap();
+    let seam = sample(74_000);
     let [left, right] = record.segments.as_slice() else {
         panic!("one review interval per half");
     };
     assert_eq!((left.output.end, right.output.start), (seam, seam));
     assert_eq!((left.source.end, right.source.start), (seam, seam));
     assert_eq!(spans.len(), 2);
-    assert!(
-        spans
-            .iter()
-            .all(|s| s.proven && s.source.padding == ExactMicros::ZERO)
-    );
+    assert!(spans.iter().all(|s| s.proven));
     assert_eq!((spans[0].source.end, spans[1].source.start), (seam, seam));
+    assert_eq!(spans[0].source.padding, ExactMicros::ZERO);
+    assert_eq!(spans[1].source.padding, sample(400));
+    assert_eq!(right.output.end, sample(169_600));
+    assert_eq!(spans[1].source.end, right.source.end);
 }
