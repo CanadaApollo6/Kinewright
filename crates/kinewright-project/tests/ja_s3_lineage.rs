@@ -320,7 +320,7 @@ fn s3_old_feedback_mapping() {
         &core,
         Operation::TrimClip {
             clip,
-            new_source: TimeCode(2)..TimeCode(10),
+            new_source: TimeCode(2)..TimeCode(12),
         },
     );
     b.save_branch(&branch, &core).unwrap();
@@ -773,6 +773,72 @@ fn a_marked_placement_is_only_known_directly_on_the_main_timeline() {
 }
 
 #[test]
+fn a_speed_curve_in_either_cut_can_hide_changes_between_the_same_endpoints() {
+    let mut story = Commented::new("s3-remap-extremes");
+    let before = story.main_clip();
+    let clip = story.clip;
+    // Only three source frames survive. Frame 6 still appears at timeline frame 8.
+    let remap = serde_json::from_value(serde_json::json!({
+        "curve": { "keyframes": [
+            { "at": 0, "value": 0, "interpolation": "hold" },
+            { "at": 8, "value": 6_000, "interpolation": "hold" },
+            { "at": 9, "value": 11_000, "interpolation": "hold" }
+        ] },
+        "duration": 10
+    }))
+    .unwrap();
+    apply(&story.core, Operation::SetClipTimeRemap { clip, remap });
+    assert_eq!(story.main_clip().source_range, before.source_range);
+    let check = |mapped: MappedFeedback| {
+        assert_eq!(mapped.resolution.temporal, TemporalStatus::Exact);
+        assert_eq!(mapped.candidates, [MappedFrame { clip, frame: 8 }]);
+        assert_eq!(mapped.same_placement(), None);
+    };
+    check(story.mapped());
+    let key = publish(&mut story.bundle, &story.branch);
+    story.comment = feedback(&mut story.bundle, key, clip);
+    core_undo(&story.core);
+    check(story.mapped());
+}
+
+#[test]
+fn replacing_footage_in_place_preserves_the_use_of_the_recording() {
+    let mut story = Commented::new("s3-in-place");
+    let original = story.main_clip();
+    let clip = original.id;
+    let asset = original.asset;
+    apply(
+        &story.core,
+        Operation::FitToFill {
+            clip,
+            asset,
+            source: TimeCode(2)..TimeCode(10),
+        },
+    );
+    let fitted = story.mapped();
+    assert_eq!(fitted.candidates.len(), 1);
+    assert_eq!(
+        fitted.same_placement(),
+        Some(RetainedPlacement {
+            clip,
+            same_source_range: false,
+        })
+    );
+    drop(fitted);
+    apply(
+        &story.core,
+        Operation::ReplaceClip {
+            clip,
+            asset,
+            source: original.source_range,
+        },
+    );
+    let restored = story.mapped();
+    assert_eq!(restored.candidates, [MappedFrame { clip, frame: 8 }]);
+    assert_eq!(restored.same_placement(), Some(same_range(clip)));
+}
+
+#[test]
 fn a_placement_that_shows_the_marked_frame_twice_is_ambiguous() {
     let mut story = Commented::new("s3-repeated-placement");
     let remap = serde_json::from_value(serde_json::json!({
@@ -852,7 +918,7 @@ fn feedback_distinguishes_trimming_the_noted_frame_from_deleting_the_clip() {
             frame: 8
         }]
     );
-    assert_eq!(restored.same_placement().unwrap().clip, old.id);
+    assert_eq!(restored.same_placement(), Some(same_range(old.id)));
     apply(&story.core, Operation::DeleteClip { clip: old.id });
     let deleted = story.mapped();
     assert_eq!(deleted.resolution.temporal, TemporalStatus::Removed);
@@ -1327,4 +1393,47 @@ fn compound_head_overwrite_keeps_the_noted_picture_on_the_tail() {
     core_undo(&story.core);
     assert_eq!(story.main_clip().id, story.clip);
     assert_eq!(story.resolve(), (TemporalStatus::Exact, vec![8]));
+}
+
+#[test]
+fn extending_a_split_piece_back_to_both_source_endpoints_keeps_its_new_identity() {
+    let mut story = Commented::new("s3-restored-prefix");
+    let original = story.main_clip();
+    three_point(&story, kinewright_core::ThreePointMode::Insert, 10, 4);
+    let (insert, tail) = {
+        let history = story.core.export_history().unwrap();
+        let [left, insert, right] = history.history().document.tracks[0].clips.as_slice() else {
+            panic!("expected both pieces and the insert");
+        };
+        assert_eq!(left.id, original.id);
+        assert_eq!(left.source_range.end, right.source_range.start);
+        assert_eq!(right.timeline_start, TimeCode(15));
+        (insert.id, right.id)
+    };
+    apply(&story.core, Operation::DeleteClip { clip: insert });
+    apply(
+        &story.core,
+        Operation::TrimClip {
+            clip: original.id,
+            new_source: original.source_range.clone(),
+        },
+    );
+    {
+        let history = story.core.export_history().unwrap();
+        let doc = &history.history().document;
+        assert_eq!(
+            doc.clip(original.id).unwrap().source_range,
+            original.source_range
+        );
+        assert!(doc.clip(tail).is_some());
+    }
+    let mapped = story.mapped();
+    assert_eq!(
+        mapped.candidates,
+        [MappedFrame {
+            clip: original.id,
+            frame: 8
+        }]
+    );
+    assert_eq!(mapped.same_placement(), None);
 }

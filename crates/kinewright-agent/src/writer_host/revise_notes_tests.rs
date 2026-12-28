@@ -89,6 +89,7 @@ enum Recut {
     Close,
     Both,
     Nested,
+    Trim,
     Split,
     Insert,
     Overwrite,
@@ -231,6 +232,15 @@ fn recut_notes_for(case: Recut) -> RecutNotes {
                 composite: kinewright_core::CompositeId(1),
                 name: "Close".into(),
                 clips: vec![close],
+            }],
+        );
+    }
+    if matches!(case, Recut::Trim) {
+        recut_save(
+            &f,
+            vec![Operation::TrimClip {
+                clip: close,
+                new_source: TimeCode::ZERO..TimeCode(18),
             }],
         );
     }
@@ -450,6 +460,7 @@ fn recut_note_reaches_the_director_untouched_and_alone() {
     let target = &note["target"];
     assert_eq!(target["status"], "mapped", "RECUT_NOTE_TARGET");
     assert_eq!(target["spatial"], "exact");
+    assert_eq!(target["placement"], "same_use_and_range");
     assert_eq!(target["clip_id"], r.close.0);
     assert_eq!(target["frame"], 30);
     assert_eq!(target["track_id"], 1);
@@ -461,21 +472,31 @@ fn recut_note_reaches_the_director_untouched_and_alone() {
 
 #[test]
 fn recut_note_distinguishes_the_marked_frame_from_the_whole_shot() {
-    for (case, placement) in [
-        (Recut::Split, "frame_only"),
-        (Recut::Insert, "same_use_changed_range"),
-        (Recut::Overwrite, "same_use_changed_range"),
+    for (case, tail_start) in [
+        (Recut::Trim, None),
+        (Recut::Split, Some(18)),
+        (Recut::Insert, Some(18)),
+        (Recut::Overwrite, Some(20)),
     ] {
         let r = recut_notes_for(case);
         let doc = recut_document(&r.f);
         let piece = doc.clip(r.close).unwrap();
         assert_eq!(piece.source_range.end.0, 18);
+        let tail = doc.tracks[0].clips.iter().find(|clip| {
+            clip.id != piece.id && clip.asset == piece.asset && clip.source_range.end.0 == 24
+        });
+        assert_eq!(tail.map(|clip| clip.source_range.start.0), tail_start);
         let note = &r.prompt["data"]["notes"][0];
         assert_eq!(note["anchor"]["frame"], 38);
         let target = &note["target"];
         assert_eq!(target["status"], "mapped");
         assert_eq!(target["frame"], 30);
         assert_eq!(target["clip_id"], r.close.0);
+        let placement = if tail_start.is_some() {
+            "frame_only"
+        } else {
+            "same_use_changed_range"
+        };
         assert_eq!(target["placement"], placement);
     }
 }
