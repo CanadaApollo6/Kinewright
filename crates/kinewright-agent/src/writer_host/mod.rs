@@ -2461,6 +2461,7 @@ impl HostCommandOwner {
             | HostCommand::DispatchOrchestration { .. }
             | HostCommand::ObserveRun { .. }
             | HostCommand::ReadExposureProposal { .. }
+            | HostCommand::SaveExposureVersions { .. }
             | HostCommand::ResolveAttention { .. }
             | HostCommand::DecideRulebook { .. }
             | HostCommand::DetachForContinuation
@@ -2481,7 +2482,8 @@ impl HostCommandOwner {
                     MetadataChange::SaveFeedback(_)
                     | MetadataChange::SaveVoice(_)
                     | MetadataChange::SubmitBatch { .. } => MetadataScope::Feedback,
-                    MetadataChange::RetainEditorial { .. }
+                    MetadataChange::PublishComparison { .. }
+                    | MetadataChange::RetainEditorial { .. }
                     | MetadataChange::ProposeRulebook(_)
                     | MetadataChange::DecideRulebook(_)
                     | MetadataChange::Orchestration { .. }

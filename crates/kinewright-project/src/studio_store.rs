@@ -18,6 +18,8 @@ use crate::{
 };
 use std::collections::BTreeSet;
 
+mod comparison;
+
 /// The G20 mutation's added delay: above the 250 ms durable-comment target.
 #[cfg(all(feature = "g20-comment-delay", debug_assertions))]
 const G20_COMMENT_DELAY_MS: u64 = 300;
@@ -957,18 +959,18 @@ impl ProjectBundle {
                 MetadataChange::SaveFeedback(_)
                     | MetadataChange::SaveVoice(_)
                     | MetadataChange::SubmitBatch { .. }
-            ) | (MetadataScope::Snapshot, MetadataChange::PublishSnapshot(_))
-                | (
-                    MetadataScope::Editorial,
-                    MetadataChange::RetainEditorial { .. }
-                        | MetadataChange::ProposeRulebook(_)
-                        | MetadataChange::DecideRulebook(_)
-                )
-                | (
-                    MetadataScope::Orchestration,
-                    MetadataChange::Orchestration { .. }
-                        | MetadataChange::OrchestrationUpdate { .. }
-                )
+            ) | (
+                MetadataScope::Snapshot,
+                MetadataChange::PublishSnapshot(_) | MetadataChange::PublishComparison { .. }
+            ) | (
+                MetadataScope::Editorial,
+                MetadataChange::RetainEditorial { .. }
+                    | MetadataChange::ProposeRulebook(_)
+                    | MetadataChange::DecideRulebook(_)
+            ) | (
+                MetadataScope::Orchestration,
+                MetadataChange::Orchestration { .. } | MetadataChange::OrchestrationUpdate { .. }
+            )
         );
         if !allowed || envelope.project_id != self.project_id {
             return Err(BundleError::Identity("metadata scope/project".into()));
@@ -1217,65 +1219,9 @@ impl ProjectBundle {
                 pending.runs = Some(index_ref);
                 MetadataResult::Orchestration(vec![RunId(transition.projection().run.0.clone())])
             }
-            MetadataChange::PublishSnapshot(p) => {
-                let original_versions = self.version_index()?;
-                let _version_charge = charge_value(&self.store, &*original_versions)?;
-                let mut versions = (*original_versions).clone();
-                if versions.snapshots.contains_key(&p.version)
-                    || versions.snapshots.len() as u64 >= self.store.limits().versions
-                {
-                    return Err(BundleError::Capacity("Studio versions"));
-                }
-                let checkpoint = self
-                    .store
-                    .read_record::<BranchCheckpoint>(&p.checkpoint_ref)?;
-                if checkpoint.head_id != p.expected_head
-                    || self.checkpoint_reference(&checkpoint.branch_id)? != p.checkpoint_ref
-                {
-                    return Err(BundleError::HistoryChanged);
-                }
-                // JA-1 S6 C4: the next number in publish order.
-                let number = versions
-                    .snapshots
-                    .values()
-                    .map(|descriptor| descriptor.number)
-                    .max()
-                    .unwrap_or(0)
-                    .checked_add(1)
-                    .ok_or(BundleError::Capacity("Studio versions"))?;
-                let key = SnapshotKey {
-                    project: self.project_id.clone(),
-                    version: p.version.clone(),
-                    head: checkpoint.head_id.clone(),
-                    document_hash: checkpoint.document_ref.sha256.clone(),
-                    input_manifest_ref: checkpoint.input_manifest_ref.clone(),
-                };
-                let descriptor = SnapshotDescriptor {
-                    key: key.clone(),
-                    checkpoint_ref: p.checkpoint_ref.clone(),
-                    document_ref: checkpoint.document_ref.clone(),
-                    owner_ref: checkpoint.owner_ref.clone(),
-                    identity: checkpoint.identity,
-                    input_manifest_ref: checkpoint.input_manifest_ref.clone(),
-                    revision_refs: p.revision_refs.clone(),
-                    audit_ref: None,
-                    rulebook_ref: None,
-                    editorial_rationale_ref: None,
-                    review_annotations_ref: None,
-                    review_evidence_ref: None,
-                    parent_version: p.parent_version.clone(),
-                    run_provenance: p.run_provenance.clone(),
-                    number,
-                };
-                self.validate_snapshot(&descriptor)?;
-                for r in &p.revision_refs {
-                    self.read_feedback(r)?;
-                }
-                versions.snapshots.insert(p.version.clone(), descriptor);
-                let sealed = self.store.admit_record(&versions)?;
-                pending.versions = Some(sealed.reference.clone());
-                pending.seals.push(sealed);
-                MetadataResult::Snapshot(key)
+            MetadataChange::PublishSnapshot(p) => self.stage_snapshots(p, None, &mut pending)?,
+            MetadataChange::PublishComparison { run, task } => {
+                self.stage_comparison(run, task, &mut pending)?
             }
             MetadataChange::SaveFeedback(revision) => {
                 // JA-1 S6 C5 G20 mutation: a delayed durable comment write,
@@ -1421,7 +1367,10 @@ impl ProjectBundle {
                 MetadataResult::Orchestration(runs.iter().map(|r| r.run_id.clone()).collect())
             }
         };
-        if !matches!(update.change, MetadataChange::PublishSnapshot(_)) {
+        if !matches!(
+            update.change,
+            MetadataChange::PublishSnapshot(_) | MetadataChange::PublishComparison { .. }
+        ) {
             let sealed = self.store.admit_record(&feedback)?;
             pending.feedback = Some(sealed.reference.clone());
             pending.seals.push(sealed);

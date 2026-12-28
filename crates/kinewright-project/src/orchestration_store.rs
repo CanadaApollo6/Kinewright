@@ -127,6 +127,28 @@ impl PublishedRunCut {
     }
 }
 
+impl crate::store::ProjectStore {
+    /// Latest retained history decision, before checking its identity against the run.
+    pub fn latest_task_history(
+        &self,
+        task: &crate::orchestration_records::TaskRecord,
+    ) -> Result<Option<crate::orchestration_records::TaskHistoryRecord>, BundleError> {
+        for reference in task
+            .progress
+            .decisions
+            .iter()
+            .rev()
+            .filter(|r| r.record_kind == RecordKind::RunIndex)
+        {
+            let record = self.read_run_record(reference)?;
+            if let OrchestrationPayload::TaskHistory(history) = record.payload {
+                return Ok(Some(*history));
+            }
+        }
+        Ok(None)
+    }
+}
+
 impl ProjectBundle {
     pub(crate) fn validate_run_publication_binding(
         &self,

@@ -35,6 +35,7 @@ pub(super) fn connector_command(command: &HostCommand) -> bool {
             | HostCommand::DispatchOrchestration { .. }
             | HostCommand::ObserveRun { .. }
             | HostCommand::ReadExposureProposal { .. }
+            | HostCommand::SaveExposureVersions { .. }
             | HostCommand::ResolveAttention { .. }
             | HostCommand::DetachForContinuation
             | HostCommand::ReviseCut { .. }

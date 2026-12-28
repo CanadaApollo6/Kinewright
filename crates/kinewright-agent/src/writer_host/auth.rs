@@ -129,7 +129,10 @@ impl Attachment {
                 | kinewright_project::studio_records::MetadataChange::SubmitBatch { .. } => {
                     matches!(self.role, AttachmentRole::Viewer | AttachmentRole::Editor)
                 }
-                kinewright_project::studio_records::MetadataChange::RetainEditorial { .. }
+                kinewright_project::studio_records::MetadataChange::PublishComparison {
+                    ..
+                }
+                | kinewright_project::studio_records::MetadataChange::RetainEditorial { .. }
                 | kinewright_project::studio_records::MetadataChange::ProposeRulebook(_)
                 | kinewright_project::studio_records::MetadataChange::DecideRulebook(_)
                 | kinewright_project::studio_records::MetadataChange::Orchestration { .. }
@@ -148,9 +151,9 @@ impl Attachment {
             | HostCommand::ReadFeedbackView { .. } => {
                 matches!(self.role, AttachmentRole::Viewer | AttachmentRole::Editor)
             }
-            HostCommand::Review(_) | HostCommand::ReadExposureProposal { .. } => {
-                self.role == AttachmentRole::Editor
-            }
+            HostCommand::Review(_)
+            | HostCommand::ReadExposureProposal { .. }
+            | HostCommand::SaveExposureVersions { .. } => self.role == AttachmentRole::Editor,
             HostCommand::ReadEditorial { .. } => self.role != AttachmentRole::Producer,
             HostCommand::ListVersions
             | HostCommand::LeaseSnapshot { .. }

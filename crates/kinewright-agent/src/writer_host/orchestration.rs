@@ -270,6 +270,7 @@ pub(super) fn is_hook(command: &HostCommand) -> bool {
             | HostCommand::DispatchOrchestration { .. }
             | HostCommand::ObserveRun { .. }
             | HostCommand::ReadExposureProposal { .. }
+            | HostCommand::SaveExposureVersions { .. }
             | HostCommand::ResolveAttention { .. }
             | HostCommand::DecideRulebook { .. }
             | HostCommand::DetachForContinuation
@@ -565,6 +566,9 @@ impl HostCommandOwner {
                 }
                 HostCommand::DispatchOrchestration { request } => {
                     reply.orchestration = Some(self.dispatch_orchestration(index, &request)?);
+                }
+                HostCommand::SaveExposureVersions { run } => {
+                    reply.exposure_versions = self.save_exposure_versions(index, &run)?;
                 }
                 HostCommand::ReadExposureProposal { run } => {
                     reply.exposure_proposal = self.read_exposure_proposal(&run)?;

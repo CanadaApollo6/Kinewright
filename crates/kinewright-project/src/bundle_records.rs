@@ -49,6 +49,12 @@ identity!(BranchId);
 identity!(HeadId);
 identity!(BatchId);
 identity!(SessionId);
+impl SessionId {
+    pub(crate) fn comparison_side(run: &Self, side: &str) -> Self {
+        let name = format!("kinewright/merge-comparison/v1/{}/{side}", run.as_str());
+        Self(kinewright_media::sha256_bytes(name.as_bytes())[..32].to_owned())
+    }
+}
 impl BatchId {
     pub(crate) fn command(id: &CommandId) -> Result<Self, BundleError> {
         let bytes = serde_json::to_vec(&("kinewright/command-origin/v1", id))
