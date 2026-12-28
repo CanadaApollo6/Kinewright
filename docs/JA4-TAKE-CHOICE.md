@@ -1,8 +1,8 @@
 # JA-4: script alignment and durable take choice
 
-Status: **design accepted 2026-10-20** (revision 2). The text search of S1 and S2 is built and described
-in [What is built](#what-is-built). Stored choices, acoustic checks, sync, the Studio screens and every other
-stage have not started. Windows support was dropped on 2026-12-21, so the Windows gates no longer apply.
+Status: **design accepted 2026-10-20** (revision 2). [What is built](#what-is-built) covers text search (S1 and S2)
+and the first storage work in S3. The local Project API can remember one reading. The Studio screens,
+acoustic checks and sync are still pending. Windows support was dropped on 2026-12-21, so the Windows gates no longer apply.
 Numerical limits are proposed targets until measurements replace them.
 
 Part of job A (talking head) in the [product brief](PRODUCT-BRIEF-2026-10.md#programme-mapping).
@@ -248,10 +248,36 @@ In a synthetic session of ten lines with false starts, repeats and asides, 8 lin
 without it. That reply is 7 KiB and shows the words around every take.
 `chosen_script_takes_become_a_cut_in_script_order` goes from a script to a committed cut through the real MCP server.
 
+### Remember one reading in a saved cut
+
+Suppose a speaker says the same line twice. The local Project API can remember the second reading and
+check whether a later trim cut into its words. An identical line elsewhere cannot stand in for it.
+The agent tools above and the Studio interface do not yet offer this action.
+
+On a clean, saved manual branch with no live stream, the local editor can call
+`Ja1EditingSession::remember_reading` with a script line, a clip, a transcript, a half-open range of
+word numbers starting at zero, and a reason. Project requires a complete search, a clean match with
+certain timing and an audio source it can verify against the owned recording. The selected word frames
+must fit in a single enabled clip playing at normal speed. A second choice on that branch is refused.
+
+The project saves the choice, the original checkpoint reference and the receipt together. This keeps
+the original media and history in the project, even after a later cut removes the clip. Reuse the same
+request and command envelope after a lost reply. Reconcile an uncertain publication first. Projects
+that retain this evidence require the `take-choice` API. Older readers must refuse them.
+
+`check_reading` checks the saved checkpoint. Compare the returned checkpoint with the cut on screen
+before using the result. `Covered` means that the same occurrence still contains the selected source
+frames. `WordsCut` means that a trim lost at least one frame. A split or a replacement with a reused
+clip ID can leave the original occurrence missing. A changed source or unsupported playback also
+prevents a coverage claim. Undo and Redo affect the edit. They leave the choice in place.
+
+The transcript and word times come from the caller. This check cannot verify what was said or
+whether the words can be heard in the mix.
+
 ### How this differs from the design
 
-- The search runs from the start on each page and keeps nothing between calls. Stored progress, choices and pins belong
-  to S3.
+- The search runs from the start on each page and keeps nothing between calls. The separate Project API above
+  saves one explicit choice. Search progress, multiple choices and pins are still pending.
 - Two readings that cover the same words, such as either of two "um"s, are one take.
 - Near misses compare the line with the whole recording, so the 256-word windows in §5.4 were not needed. They are only
   worked out for the lines on the page. A wrong word costs 5 instead of 6, and 7 across a sentence end, so a wrong last
