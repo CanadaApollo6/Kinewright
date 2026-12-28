@@ -559,10 +559,10 @@ fn te14_prefix_bytes_are_stable_across_distinct_tasks_of_each_role() {
         b.brief.provider.model = "other person choice".into();
         let prefix = super::super::task_context::application_prefix(role).unwrap();
         let first = host
-            .codex_prompt(&a, b"brief A", &te12_fixed_context())
+            .codex_prompt(None, &a, b"brief A", &te12_fixed_context())
             .unwrap();
         let second = host
-            .codex_prompt(&b, b"brief B", &te12_fixed_context())
+            .codex_prompt(None, &b, b"brief B", &te12_fixed_context())
             .unwrap();
         assert_ne!(first, second, "TE14_VARIABLE_TASKS_DIFFER");
         assert_eq!(

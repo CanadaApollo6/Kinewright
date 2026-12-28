@@ -659,7 +659,7 @@ fn te14_fix1_notes_prompt() -> Result<Vec<u8>, HostError> {
     let state = f.projection(&run_of(&run_id));
     let owner = f.host.owner.upgrade().unwrap();
     let host = owner.lock().unwrap();
-    host.codex_prompt(&state.tasks[0], b"inspect", &te12_fixed_context())
+    host.codex_prompt(None, &state.tasks[0], b"inspect", &te12_fixed_context())
 }
 #[test]
 fn te14_fix1_note_capacity_is_unchanged() {

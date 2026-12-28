@@ -14,7 +14,12 @@ fn te12_full_prompt_pins_the_reply_contract() {
     let host = f.host.owner.upgrade().unwrap();
     let owner = host.lock().unwrap();
     let bytes = owner
-        .codex_prompt(&task, b"frozen application payload", &te12_fixed_context())
+        .codex_prompt(
+            None,
+            &task,
+            b"frozen application payload",
+            &te12_fixed_context(),
+        )
         .unwrap();
     let hash = kinewright_media::sha256_bytes(&bytes);
     println!("TE1_FULL_PROMPT {hash}");

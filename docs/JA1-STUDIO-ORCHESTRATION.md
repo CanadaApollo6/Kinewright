@@ -790,7 +790,10 @@ trimming eight frames from the opening can move a note on the second use of a re
 frame 38 to frame 30. The anchor still says 38. Check `target.spatial` separately for a drawing.
 A frame match gives no authority to edit a shot.
 
-If the candidate has advanced or the task has changed the cut, the location is unresolved.
+Studio withholds coordinates for a mark inside a nested shot. The shot's track and the main
+timeline frame belong to different timelines. Studio also withholds coordinates if the candidate
+has advanced, the task has edits in its history or the live attempt no longer matches.
+Recreating a clip with the same ID and timing cannot restore the original mark.
 An ambiguous, removed or unresolved mark carries only its status. General notes have no target.
 When the added locations would exceed the 256 KiB input limit, Studio omits them as a group
 and checks the original packet against the same limit.

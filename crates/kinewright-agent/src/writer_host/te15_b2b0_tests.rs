@@ -232,7 +232,7 @@ fn te15_b2b0_over_budget_keeps_feedback_and_does_not_send() {
         "B2B0_TRUE_WORDS {error}"
     );
     let prompt = host
-        .codex_prompt(&before.tasks[0], b"inspect", &te12_fixed_context())
+        .codex_prompt(None, &before.tasks[0], b"inspect", &te12_fixed_context())
         .unwrap();
     let value: serde_json::Value = serde_json::from_slice(&prompt).unwrap();
     assert_eq!(
@@ -374,7 +374,7 @@ fn te15_b2b0_every_role_has_exact_input_and_no_file_tool() {
         let mut task = state.tasks[0].clone();
         task.brief.role = role;
         let bytes = host
-            .codex_prompt(&task, b"inspect exact data", &te12_fixed_context())
+            .codex_prompt(None, &task, b"inspect exact data", &te12_fixed_context())
             .unwrap();
         let hash = kinewright_media::sha256_bytes(&bytes);
         let binding = crate::job_guardian::protocol::InputBinding::new(&bytes).unwrap();

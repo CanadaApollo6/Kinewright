@@ -88,6 +88,7 @@ enum Recut {
     Close,
     Both,
     Nested,
+    Scripted,
 }
 fn recut_notes() -> RecutNotes {
     recut_notes_for(Recut::Close)
@@ -233,14 +234,18 @@ fn recut_notes_for(case: Recut) -> RecutNotes {
     if matches!(case, Recut::Both) {
         revision_refs.push(shorten.0.clone());
     }
-    // As in c5_tests: the real Director choice, on a host that cannot launch it.
-    f.host
-        .owner
-        .upgrade()
-        .unwrap()
-        .lock()
-        .unwrap()
-        .qualification_director = Some(crate::orchestration::adapters::codex_candidate());
+    if matches!(case, Recut::Scripted) {
+        configure_director(&f);
+    } else {
+        // As in c5_tests, select a real Director without launching it.
+        f.host
+            .owner
+            .upgrade()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .qualification_director = Some(crate::orchestration::adapters::codex_candidate());
+    }
     let issued = Fixture::issue(&f.editor);
     let request = ReviseRequest {
         command_id: issued.envelope.id.clone(),
@@ -293,7 +298,7 @@ fn recut_notes_for(case: Recut) -> RecutNotes {
     let store = host.owner().unwrap().store().unwrap();
     let assignment = store.read_evidence(&task.brief.assignment).unwrap();
     let prompt = host
-        .codex_prompt(&task, &assignment, &te12_fixed_context())
+        .codex_prompt(Some(identity), &task, &assignment, &te12_fixed_context())
         .unwrap();
     RecutNotes {
         prompt: serde_json::from_slice(&prompt).unwrap(),
@@ -310,7 +315,7 @@ fn recut_notes_for(case: Recut) -> RecutNotes {
     }
 }
 
-/// What must hold with or without a target beside the note.
+/// The new location must leave the submitted revision and its original evidence intact.
 #[test]
 fn recut_note_reaches_the_director_untouched_and_alone() {
     use kinewright_project::studio_records::TemporalStatus;
@@ -445,7 +450,12 @@ fn recut_note_withholds_the_old_location_if_the_task_cut_changes() {
     let host = host.lock().unwrap();
     let prompt: serde_json::Value = serde_json::from_slice(
         &host
-            .codex_prompt(&r.task, b"follow up", &te12_fixed_context())
+            .codex_prompt(
+                Some(&r.identity),
+                &r.task,
+                b"follow up",
+                &te12_fixed_context(),
+            )
             .unwrap(),
     )
     .unwrap();
@@ -466,8 +476,13 @@ fn recut_note_locations_fit_or_drop_as_a_group() {
     let host = r.f.host.owner.upgrade().unwrap();
     let host = host.lock().unwrap();
     let render = |len: usize| {
-        host.codex_prompt(&r.task, &vec![b'x'; len], &te12_fixed_context())
-            .unwrap()
+        host.codex_prompt(
+            Some(&r.identity),
+            &r.task,
+            &vec![b'x'; len],
+            &te12_fixed_context(),
+        )
+        .unwrap()
     };
     let full = render(0);
     let mut original: serde_json::Value = serde_json::from_slice(&full).unwrap();
@@ -527,15 +542,42 @@ fn recut_note_requires_a_live_attempt() {
     let host = r.f.host.owner.upgrade().unwrap();
     let host = host.lock().unwrap();
     let endpoint = host.hooks.runs[&r.identity.run].tasks[&r.task.id].endpoint();
+    let withheld = |id: &ExecutionIdentity| {
+        let bytes = host
+            .codex_prompt(Some(id), &r.task, b"follow up", &te12_fixed_context())
+            .unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(data["data"]["overview"]["omitted"], true);
+        assert_eq!(
+            data["data"]["notes"][0]["target"],
+            serde_json::json!({"status":"unresolved"})
+        );
+    };
+    let mut stale = r.identity.clone();
+    stale.attempt = AttemptId(kinewright_project::bundle_records::SessionId::fresh().unwrap());
+    withheld(&stale);
+    let mut wrong_run = r.identity.clone();
+    wrong_run.run = RunId(kinewright_project::bundle_records::SessionId::fresh().unwrap());
+    withheld(&wrong_run);
     endpoint.set_paused(true);
-    let bytes = host
-        .codex_prompt(&r.task, b"follow up", &te12_fixed_context())
-        .unwrap();
-    let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(
-        data["data"]["notes"][0]["target"],
-        serde_json::json!({"status":"unresolved"})
-    );
+    withheld(&r.identity);
+    endpoint.set_paused(false);
+    endpoint.revoke();
+    withheld(&r.identity);
+}
+
+#[test]
+fn recut_note_reaches_the_charged_assignment() {
+    let r = recut_notes_for(Recut::Scripted);
+    let admitted = native_admitted(&r.f, &r.identity);
+    let (profile, _, scratch) = native_profile(&r.f, &admitted);
+    let invocation = native_charge(&r.f, &admitted, profile);
+    let input: serde_json::Value = serde_json::from_slice(invocation.invocation().bytes()).unwrap();
+    let notes = &input["data"]["notes"];
+    assert_eq!(notes, &r.prompt["data"]["notes"]);
+    assert_eq!(notes[0]["target"]["clip_id"], r.close.0);
+    assert_eq!(notes[0]["target"]["frame"], 30);
+    std::fs::remove_dir_all(scratch).unwrap();
 }
 
 #[test]
@@ -602,9 +644,18 @@ fn recut_note_does_not_follow_a_recreated_clip_after_reopen() {
         .tasks
         .insert(r.task.id.clone(), reopened);
     let bytes = host
-        .codex_prompt(&r.task, b"follow up", &te12_fixed_context())
+        .codex_prompt(
+            Some(&r.identity),
+            &r.task,
+            b"follow up",
+            &te12_fixed_context(),
+        )
         .unwrap();
     let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        data["data"]["overview"]["duration"],
+        serde_json::json!(doc.duration)
+    );
     assert_eq!(
         data["data"]["notes"][0]["target"],
         serde_json::json!({"status":"unresolved"})

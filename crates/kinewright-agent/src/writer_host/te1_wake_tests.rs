@@ -166,7 +166,7 @@ fn te12_full_director_wake_moves_only_reply_metadata() {
             .context_result_wake(&wake_state, &task.id, &[&stored.reference])
             .unwrap();
         let prompt = owner
-            .codex_prompt(&task, &payload, &te12_fixed_context())
+            .codex_prompt(None, &task, &payload, &te12_fixed_context())
             .unwrap();
         let name = match ordinal {
             3 => "pending",
@@ -252,7 +252,7 @@ fn te12_full_director_wake_moves_only_reply_metadata() {
             old_prompt["payload"] = serde_json::json!(std::str::from_utf8(&before).unwrap());
             let old_prompt = serde_json::to_vec(&old_prompt).unwrap();
             let new_prompt = owner
-                .codex_prompt(&task, &after, &te12_fixed_context())
+                .codex_prompt(None, &task, &after, &te12_fixed_context())
                 .unwrap();
             let sizes = serde_json::json!({"full_payload_before":legacy_payload.len(),"full_payload_after":payload.len(),"full_prompt_before":baseline.len(),"full_prompt_after":prompt.len(),"summary_payload_before":before.len(),"summary_payload_after":after.len(),"summary_prompt_before":old_prompt.len(),"summary_prompt_after":new_prompt.len()});
             println!("TE14_WAKE_SIZES {sizes}");

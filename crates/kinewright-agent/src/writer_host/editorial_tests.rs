@@ -129,7 +129,7 @@ fn s5_brief_rules(f: &Fixture, execution: &ExecutionIdentity) -> serde_json::Val
     let prompt = host
         .lock()
         .unwrap()
-        .codex_prompt(task, b"scripted", &te12_fixed_context())
+        .codex_prompt(Some(execution), task, b"scripted", &te12_fixed_context())
         .unwrap();
     let prompt: serde_json::Value = serde_json::from_slice(&prompt).unwrap();
     prompt["data"]["rulebook"].clone()

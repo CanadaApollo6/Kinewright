@@ -846,7 +846,8 @@ impl HostCommandOwner {
         let scope = &task.brief.scope;
         let base = &scope.base;
         let owner = self.owner()?;
-        if owner.candidate_binding(&base.branch).as_ref().ok() != Some(base)
+        if document.timeline_id() != kinewright_core::MAIN_TIMELINE
+            || owner.candidate_binding(&base.branch).as_ref().ok() != Some(base)
             || kinewright_media::sha256_bytes(&serde_json::to_vec(document)?) != base.document_hash
         {
             return Ok(());
@@ -868,7 +869,7 @@ impl HostCommandOwner {
             let [place] = mapped.candidates.as_slice() else {
                 continue;
             };
-            let Some((track, clip)) = document.every_track().find_map(|track| {
+            let Some((track, clip)) = document.tracks.iter().find_map(|track| {
                 track
                     .clips
                     .iter()

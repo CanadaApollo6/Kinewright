@@ -2,6 +2,7 @@
 impl HostCommandOwner {
     pub(super) fn codex_prompt(
         &self,
+        identity: Option<&ExecutionIdentity>,
         task: &crate::orchestration::orchestration_records::TaskRecord,
         payload: &[u8],
         live: &serde_json::Value,
@@ -9,17 +10,37 @@ impl HostCommandOwner {
         let notes = self.prompt_notes(task)?;
         let rulebook = self.task_rulebook(task)?;
         let editorial_versions = self.task_editorial_versions(task)?;
-        let active = self.hooks.runs.iter().find_map(|(run, runtime)| {
-            let editor = runtime.tasks.get(&task.id)?;
-            editor
-                .endpoint()
-                .matches_brief(&task.brief)
-                .then_some((run, editor))
+        let targeted = notes.iter().any(|note| !note["anchor"]["target"].is_null());
+        let active = identity.and_then(|id| {
+            let editor = self.hooks.runs.get(&id.run)?.tasks.get(&id.task)?;
+            let endpoint = editor.endpoint();
+            let authority = endpoint.authority();
+            (id.task == task.id
+                && authority.project == id.project
+                && authority.run == id.run
+                && authority.task == id.task
+                && authority.attempt == id.attempt
+                && endpoint.media_read_live()
+                && endpoint.matches_brief(&task.brief))
+            .then_some((&id.run, editor))
         });
         let (overview, current) = if let Some((run, editor)) = active {
-            let (revision, document) = self.context_snapshot(run, &task.id)?;
+            // Recreating a clip can preserve every document field, including its ID.
+            // Task history never folds. Only its unedited base proves the occurrence.
+            let (revision, document, at_base) =
+                if targeted && let Ok(capture) = editor.core().capture_state() {
+                    let history = capture.snapshot.history();
+                    (
+                        capture.change.revision,
+                        Arc::clone(&history.document),
+                        history.undo.is_empty(),
+                    )
+                } else {
+                    let (revision, document) = self.context_snapshot(run, &task.id)?;
+                    (revision, document, false)
+                };
             let overview = self.context_overview(run, task, revision, &document)?;
-            (overview, (!editor.had_approved_edit()).then_some(document))
+            (overview, at_base.then_some(document))
         } else {
             (
                 serde_json::json!({"omitted":true,"reason":"task Core unavailable","read_route":"get_timeline_state"}),
@@ -42,9 +63,9 @@ impl HostCommandOwner {
         // submitted notes to include based on their position in the batch.
         let original = render(&data)?;
         let limit = crate::job_guardian::protocol::INPUT_BYTES;
-        if original.len() < limit
+        if targeted
+            && original.len() < limit
             && let Some(notes) = data["notes"].as_array_mut()
-            && notes.iter().any(|note| !note["anchor"]["target"].is_null())
         {
             self.locate_prompt_notes(task, current.as_deref(), notes)?;
             let located = render(&data)?;
