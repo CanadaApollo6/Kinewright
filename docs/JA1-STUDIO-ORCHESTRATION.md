@@ -779,6 +779,9 @@ frame**. Only transfer a region through a verified mapping with correct bounds/v
 geometry after crop/transform/vertical reframe. Keep its original drawing; do not copy the box. Take replacement maps meaning, not pixels. No optical-flow
 tracking in v1.
 
+If a trim cuts out the marked frame or the editor disables the shot, the same occurrence and recording can still be in the edit.
+When no frame maps, Studio reports `unresolved` and keeps the note in review. Another use of the same recording cannot take its place.
+
 The lead inspects preserved old/new frames for ambiguity/removal and records a disposition; it does not routinely ask Riel to recover machine bookkeeping. Close
 feedback only with exact resulting evidence or a reasoned removed-target disposition, reviewed against the original request. G10 covers ID reuse, branch
 collision, undone splits and spatial changes.

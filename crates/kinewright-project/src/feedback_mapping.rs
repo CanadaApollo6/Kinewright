@@ -44,7 +44,20 @@ pub struct MappedFeedback {
     pub original_frame_proof: ObjectRef,
     /// A proposal only. The saved strokes and frame proof remain untouched.
     pub proposed_points: Option<Vec<[f64; 2]>>,
+    same_placement: Option<ClipId>,
     _pin: crate::store::StorePin,
+}
+
+impl MappedFeedback {
+    /// The clip in the candidate that is the very use the comment was put on,
+    /// when both cuts have it directly on the main timeline and it shows the
+    /// marked frame once. A piece of a recorded split is not that use, whatever
+    /// its clip ID. An overwrite records no split, so the first piece it leaves
+    /// still counts. Evidence only: it does not allow an edit.
+    #[must_use]
+    pub fn same_placement(&self) -> Option<ClipId> {
+        self.same_placement
+    }
 }
 
 impl ProjectBundle {
@@ -151,6 +164,7 @@ impl ProjectBundle {
             original_frame: revision.anchor.frame,
             original_frame_proof: revision.frame_proof_ref.clone(),
             proposed_points: None,
+            same_placement: None,
             _pin: pin,
         };
         let Some(target) = &revision.anchor.target else {
@@ -250,19 +264,19 @@ impl ProjectBundle {
                         .entries
                         .iter()
                         .any(|entry| entry == *old_entry && entry.matches_media_asset(asset))
-                    || !clip.source_range.contains(&old_layer.source.source_at)
                 {
                     continue;
                 }
+                // The shot survives even if a trim, a disabled layer or a
+                // composite hides the frame on which the note was made.
+                removal_proven = false;
                 let at = old_layer.source.source_at;
+                if !clip.source_range.contains(&at) {
+                    continue;
+                }
                 let wanted = at..TimeCode(at.0.saturating_add(1));
                 let shown = shown_frames(clip, &wanted, asset.fps, timeline.fps)?;
                 let frames = main_frames(&candidate, timeline, shown)?;
-                if frames.is_empty() {
-                    // The shot holding the clip is not in the film, or skips
-                    // this frame. The clip is still there, so nothing is gone.
-                    removal_proven = false;
-                }
                 for frame in frames {
                     let layers = shown_footage(&candidate, frame)?;
                     if layers.iter().any(|l| {
@@ -306,6 +320,14 @@ impl ProjectBundle {
             [_] => TemporalStatus::Mapped,
             _ => TemporalStatus::Ambiguous,
         };
+        if source_mapping
+            && let [one] = result.candidates.as_slice()
+            && new_lineage.occurrences.get(&one.clip) == Some(occurrence)
+            && on_main_video(&origin, target.local_clip_id)
+            && on_main_video(&candidate, one.clip)
+        {
+            result.same_placement = Some(one.clip);
+        }
         if result.resolution.temporal == TemporalStatus::Removed {
             result.resolution.spatial = SpatialStatus::Removed;
         } else if source_mapping && let [one] = result.candidates.as_slice() {
@@ -347,6 +369,17 @@ impl ProjectBundle {
         }
         Ok(result)
     }
+}
+
+/// Whether a clip is itself on a video track of the main timeline, not only
+/// inside a composite shot.
+fn on_main_video(document: &Document, clip: ClipId) -> bool {
+    document
+        .timelines()
+        .filter(|timeline| timeline.id == MAIN_TIMELINE)
+        .flat_map(|timeline| timeline.tracks)
+        .filter(|track| track.kind == TrackKind::Video)
+        .any(|track| track.clips.iter().any(|each| each.id == clip))
 }
 
 /// The footage in the picture at a main-timeline frame, bottom to top, with
