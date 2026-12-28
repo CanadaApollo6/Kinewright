@@ -157,6 +157,7 @@ impl Door {
             | HostCommand::IssueMetadataIssuer { .. }
             | HostCommand::DispatchOrchestration { .. }
             | HostCommand::ObserveRun { .. }
+            | HostCommand::ReadExposureProposal { .. }
             | HostCommand::ResolveAttention { .. }
             | HostCommand::DetachForContinuation
             | HostCommand::ReviseCut { .. }

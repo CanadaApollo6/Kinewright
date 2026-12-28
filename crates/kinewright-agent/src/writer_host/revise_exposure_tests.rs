@@ -17,6 +17,16 @@ fn recut_colour_brief(r: &RecutNotes) -> TaskBrief {
             .unwrap();
     child
 }
+fn recut_proposal(f: &Fixture, run: &RunId) -> Option<ExposureProposal> {
+    ok(
+        f.editor
+            .request(HostCommand::ReadExposureProposal { run: run.clone() })
+            .unwrap(),
+        "RECUT_PROPOSAL",
+    )
+    .exposure_proposal
+}
+
 #[test]
 fn recut_note_only_the_selected_use_can_receive_a_static_exposure_adjustment() {
     let mut r = recut_notes_for(Recut::Exposure);
@@ -99,11 +109,22 @@ fn recut_note_only_the_selected_use_can_receive_a_static_exposure_adjustment() {
         target: r.task.brief.scope.base.clone(),
         result,
     }));
+    assert_eq!(recut_proposal(&r.f, run), None);
     let merged = director.invoke("merge_task", merge.clone());
     assert_eq!(merged.is_error, Some(false), "{merged:?}");
     let again = director.invoke("merge_task", merge);
     assert_eq!(again.is_error, Some(false), "{again:?}");
     assert_eq!(merged.structured_content, again.structured_content);
+    let base = &r.task.brief.scope.base;
+    let expected_proposal = ExposureProposal {
+        baseline: base.clone(),
+        result: recut_session(&r.f, |owner| owner.candidate_binding(&base.branch).unwrap()),
+        clip: r.close,
+        frame: 30,
+        exposure_milli_stops: 250,
+    };
+    let proposal = recut_proposal(&r.f, run).unwrap();
+    assert_eq!(proposal, expected_proposal);
     // A lost assignment reply still reconciles, but a fresh assignment cannot
     // carry the same offer to the new candidate head.
     let occupied = recut_session(&r.f, |owner| {
@@ -136,7 +157,7 @@ fn recut_note_only_the_selected_use_can_receive_a_static_exposure_adjustment() {
     assert_eq!(denied.is_error, Some(true), "{denied:?}");
     assert_eq!(r.f.projection(run).tasks.len(), 2);
     assert_eq!(recut_document(&r.f), baseline);
-    let (before, after) = recut_merged_documents(&r);
+    let (before, after) = recut_merged_documents(&r, &proposal);
     assert_eq!(before, baseline);
     let mut expected = baseline.clone();
     let close = expected.tracks[0]
@@ -199,18 +220,10 @@ fn edit_recut_exposure(
     }
 }
 
-fn recut_merged_documents(r: &RecutNotes) -> (Document, Document) {
-    let run = &r.identity.run;
-    let state = r.f.projection(run);
+fn recut_merged_documents(r: &RecutNotes, proposal: &ExposureProposal) -> (Document, Document) {
     let host = r.f.host.owner.upgrade().unwrap();
     let host = host.lock().unwrap();
-    let chain = host.run_candidate_bases(&state).unwrap();
-    let [start, end] = chain.as_slice() else {
-        panic!("expected exactly one acknowledged candidate merge");
-    };
-    assert_eq!(start, &r.task.brief.scope.base);
     let owner = host.owner().unwrap();
-    assert_eq!(owner.candidate_binding(&start.branch).unwrap(), *end);
     let store = owner.store().unwrap();
     let read = |binding: &kinewright_project::editing_session::BranchBinding| {
         let checkpoint = store
@@ -218,14 +231,16 @@ fn recut_merged_documents(r: &RecutNotes) -> (Document, Document) {
                 &binding.checkpoint,
             )
             .unwrap();
+        assert_eq!(checkpoint.branch_id, binding.branch);
         assert_eq!(checkpoint.head_id, binding.head);
+        assert_eq!(checkpoint.input_manifest_ref, r.task.brief.inputs);
         assert_eq!(checkpoint.document_ref.sha256, binding.document_hash);
         (*store
             .read_record::<Document>(&checkpoint.document_ref)
             .unwrap())
         .clone()
     };
-    (read(start), read(end))
+    (read(&proposal.baseline), read(&proposal.result))
 }
 
 fn check_recut_render(r: &RecutNotes, before: Document, after: Document) {
