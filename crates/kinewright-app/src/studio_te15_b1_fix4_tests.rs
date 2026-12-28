@@ -660,9 +660,18 @@ fn te15_b2b_feedback_capacity_label() {
     );
 }
 
+fn show_colour_task(page: &mut RunViewPage) {
+    use kinewright_project::orchestration_records::Role;
+    let mut colour = page.projection.tasks[0].clone();
+    colour.parent = Some(colour.id.clone());
+    colour.id.0 = kinewright_project::bundle_records::SessionId::fresh().unwrap();
+    colour.brief.role = Role::Colour;
+    colour.brief.scope.operations = ["note_exposure".to_owned()].into();
+    page.projection.tasks.push(colour);
+}
+
 #[test]
 fn studio_exposure_check_reads_the_selected_run_from_details() {
-    use kinewright_project::orchestration_records::Role;
     let (mut project, attachment, run) = wait_fixture();
     let mut page = with_host(&attachment, |port| port.run_view(&run).unwrap());
     let sequence = page.projection.sequence;
@@ -678,12 +687,7 @@ fn studio_exposure_check_reads_the_selected_run_from_details() {
     click_notes(&ctx, &mut app, 340.0, "Run details");
     // Only the displayed task list advertises Colour. The real writer has
     // no merge, so even this row must not claim that exposure changed.
-    let mut colour = page.projection.tasks[0].clone();
-    colour.parent = Some(colour.id.clone());
-    colour.id.0 = kinewright_project::bundle_records::SessionId::fresh().unwrap();
-    colour.brief.role = Role::Colour;
-    colour.brief.scope.operations = ["note_exposure".to_owned()].into();
-    page.projection.tasks.push(colour);
+    show_colour_task(&mut page);
     page.projection.phase = RunPhase::Finished;
     page.projection.outcome = RunOutcome::Ready;
     page.projection.cleanup = RunCleanup::Settled;
@@ -707,4 +711,36 @@ fn studio_exposure_check_reads_the_selected_run_from_details() {
         .unwrap();
     assert_eq!(after.projection.sequence, sequence);
     in1_shutdown(&mut app);
+}
+
+#[test]
+fn studio_exposure_details_keep_the_sign_and_remapped_frame() {
+    let (_project, attachment, run) = wait_fixture();
+    let mut page = with_host(&attachment, |port| port.run_view(&run).unwrap());
+    let baseline = page.projection.tasks[0].brief.scope.base.clone();
+    show_colour_task(&mut page);
+    assert_eq!(RunState::of(&page).exposure, ExposureCheck::Hidden);
+    page.projection.phase = RunPhase::Finished;
+    page.projection.cleanup = RunCleanup::Settled;
+    page.projection.outcome = RunOutcome::Ready;
+    assert_eq!(RunState::of(&page).exposure, ExposureCheck::Available);
+    page.projection.tasks.pop();
+    assert_eq!(RunState::of(&page).exposure, ExposureCheck::Hidden);
+    assert_eq!(
+        ExposureCheck::from_reply(Err("busy".into())),
+        ExposureCheck::Retry
+    );
+    for (value, expected) in [(250, "+0.250"), (-75, "-0.075")] {
+        let proposal = ExposureProposal {
+            baseline: baseline.clone(),
+            result: baseline.clone(),
+            clip: ClipId(3),
+            frame: 30,
+            exposure_milli_stops: value,
+        };
+        assert_eq!(
+            ExposureCheck::from_reply(Ok(Some(proposal))),
+            ExposureCheck::Report(format!("Exposure proposal · {expected} stops · frame 30"))
+        );
+    }
 }

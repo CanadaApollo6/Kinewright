@@ -1,5 +1,5 @@
 //! Authority for one proposed change on a Revise cut candidate.
-use super::super::{ExposureProposal, codex_instructions::TaskRoute};
+use super::super::{ExposureProposal, RunViewPage, codex_instructions::TaskRoute};
 use super::{
     HostCommandOwner, HostError, ObjectRef, Role, RunId, TaskBrief, assignment_bytes, evidence_ref,
     policy, same_identity,
@@ -73,6 +73,21 @@ pub(super) fn selected_shot(
 struct ExposureAssignment {
     target: MappedFrame,
     document: StorageReservation<Document>,
+}
+
+fn has_exposure_task(state: &RunProjection) -> bool {
+    state.tasks.iter().any(|task| {
+        task.brief.role == Role::Colour
+            && task.brief.scope.operations.contains(policy::NOTE_EXPOSURE)
+    })
+}
+
+impl RunViewPage {
+    /// A reason to offer a check. Only the saved merge proves a change.
+    #[must_use]
+    pub fn has_exposure_task(&self) -> bool {
+        has_exposure_task(&self.projection)
+    }
 }
 
 impl HostCommandOwner {
@@ -194,10 +209,7 @@ impl HostCommandOwner {
         if state.run != *run
             || !matches!(state.outcome, RunOutcome::Pending | RunOutcome::Ready)
             || state.tasks.iter().filter(|t| t.parent.is_none()).count() != 1
-            || !state
-                .tasks
-                .iter()
-                .any(|t| t.brief.scope.operations.contains(policy::NOTE_EXPOSURE))
+            || !has_exposure_task(&state)
         {
             return Ok(None);
         }

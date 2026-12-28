@@ -858,6 +858,14 @@ and a single nonzero integer `exposure_milli_stops` between −5000 and 5000. It
 or other operations. The host checks the edit again at commit and merge. The result stays on
 the run candidate. The editor's manual cut and the note's review status stay unchanged.
 
+In **Notes**, expand **Run details** on a completed run with a Colour exposure task and
+choose **Check exposure proposal**. The host reads the cut submitted to Studio and the
+result recorded by the Colour merge. It checks the edit against both saved documents
+and reports the signed change in stops and the note's frame on that cut. Later edits
+on the run branch stay outside the comparison. If the read fails, **Retry exposure check**
+repeats only the read. This check leaves the edit, published versions and review status
+unchanged.
+
 ## 8. Agent surface, scoped tasks and run behavior
 
 ### 8.1 Models, connectors and roles
