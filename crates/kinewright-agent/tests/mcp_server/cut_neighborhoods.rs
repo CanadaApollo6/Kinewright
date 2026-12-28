@@ -1,10 +1,11 @@
 //! Which shot a frame near a cut belongs to, through the real server and renderer.
 
 use super::{
-    Analysis, Arc, ClipId, Core, Document, FfmpegMediaEngine, GeneratedMedia,
+    Analysis, Arc, BASE64, ClipId, Core, Document, FfmpegMediaEngine, GeneratedMedia,
     MANAGED_BT709_ENCODE_ARGUMENTS, McpServer, StreamableHttpClientTransport, TimeCode,
     invoke_capability, json, query_document, single_clip_document,
 };
+use base64::Engine as _;
 use rmcp::ServiceExt as _;
 use serde_json::Value;
 use std::ops::Range;
@@ -67,7 +68,12 @@ fn placed(document: &Document) -> Vec<(u64, Range<i64>)> {
 
 /// Inspect one cut with the default threshold and check the parts that hold
 /// for every case.
-async fn inspect(fixture: &Fixture, cut_index: usize, before: i64, after: i64) -> Value {
+async fn inspect(
+    fixture: &Fixture,
+    cut_index: usize,
+    before: i64,
+    after: i64,
+) -> (Value, image::GrayImage) {
     let core = Core::for_test(fixture.document.clone()).unwrap();
     let media = fixture.media.clone();
     let server = McpServer::start(core.clone(), media.clone(), media).unwrap();
@@ -86,7 +92,15 @@ async fn inspect(fixture: &Fixture, cut_index: usize, before: i64, after: i64) -
     )
     .await;
     assert_eq!(reply.is_error, Some(false), "{reply:?}");
-    assert!(reply.content.iter().any(|block| block.as_image().is_some()));
+    let image = reply
+        .content
+        .iter()
+        .find_map(|block| block.as_image())
+        .unwrap();
+    assert_eq!(image.mime_type, "image/png");
+    let pixels = image::load_from_memory(&BASE64.decode(&image.data).unwrap())
+        .unwrap()
+        .into_luma8();
     assert_eq!(query_document(&core), original);
     client.cancel().await.unwrap();
     server.shutdown();
@@ -110,7 +124,7 @@ async fn inspect(fixture: &Fixture, cut_index: usize, before: i64, after: i64) -
     assert!(sides.contains(&("incoming", incoming.1.start)), "{body}");
     let across = change(&body, -1);
     assert!(across > threshold(&body), "{body}");
-    body
+    (body, pixels)
 }
 
 fn threshold(body: &Value) -> i64 {
@@ -131,7 +145,12 @@ fn change(body: &Value, from_offset: i64) -> i64 {
 fn labelled_frames(body: &Value) -> Vec<(&str, i64)> {
     let cells = body["cells"].as_array().unwrap().iter();
     cells
-        .filter_map(|cell| Some((cell["side"].as_str()?, cell["project_frame"].as_i64()?)))
+        .map(|cell| {
+            (
+                cell["side"].as_str().unwrap(),
+                cell["project_frame"].as_i64().unwrap(),
+            )
+        })
         .collect()
 }
 
@@ -144,20 +163,6 @@ fn suspected_jumps(body: &Value) -> Vec<i64> {
         .collect()
 }
 
-/// Frames labelled as one side of the cut that lie outside that side's shot.
-fn frames_from_other_shots<'a>(
-    body: &'a Value,
-    shots: &[(u64, Range<i64>)],
-) -> Vec<(&'a str, i64)> {
-    let mut frames = labelled_frames(body);
-    frames.retain(|(side, frame)| {
-        let clip = &body["cuts"][0][format!("{side}_clip_id")];
-        let shot = shots.iter().find(|(id, _)| clip == *id);
-        shot.is_some_and(|(_, range)| !range.contains(frame))
-    });
-    frames
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn the_cut_after_a_one_frame_shot_is_not_a_jump_inside_it() {
     let fixture = fixture(&SHORT_SHOT);
@@ -165,8 +170,12 @@ async fn the_cut_after_a_one_frame_shot_is_not_a_jump_inside_it() {
         placed(&fixture.document),
         [(1, 0..20), (2, 20..21), (3, 21..60)]
     );
-    let body = inspect(&fixture, 0, 1, 3).await;
-    assert_eq!(suspected_jumps(&body), [0; 0], "{body}");
+    let (body, sheet) = inspect(&fixture, 0, 1, 3).await;
+    assert_eq!(sheet.dimensions(), (324, 90));
+    assert!(sheet.get_pixel(80, 45).0[0] > 200);
+    assert!(sheet.get_pixel(244, 45).0[0] < 40);
+    assert_eq!(labelled_frames(&body), [("outgoing", 19), ("incoming", 20)]);
+    assert!(suspected_jumps(&body).is_empty(), "{body}");
     assert_eq!(body["clean"], false);
     assert_eq!(body["complete"], false);
     assert_eq!(body["issue_count"], 0);
@@ -181,20 +190,35 @@ async fn the_cut_after_a_one_frame_shot_is_not_a_jump_inside_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn frames_past_a_one_frame_incoming_shot_are_not_labelled_as_that_shot() {
-    let fixture = fixture(&SHORT_SHOT);
-    let body = inspect(&fixture, 0, 1, 3).await;
-    let strays = frames_from_other_shots(&body, &placed(&fixture.document));
-    assert_eq!(strays, [("", 0); 0], "{body}");
+async fn a_two_frame_source_at_double_speed_only_supplies_one_incoming_frame() {
+    let mut fixture = fixture(&SHORT_SHOT);
+    let middle = &mut fixture.document.tracks[0].clips[1];
+    middle.source_range.end = TimeCode(12);
+    middle.speed_percent = 200;
+    assert_eq!(placed(&fixture.document)[1], (2, 20..21));
+    let (body, _) = inspect(&fixture, 0, 1, 3).await;
+    assert_eq!(labelled_frames(&body), [("outgoing", 19), ("incoming", 20)]);
+    assert_eq!(body["complete"], false);
+    assert_eq!(body["issue_count"], 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn frames_before_a_one_frame_outgoing_shot_are_not_labelled_as_that_shot() {
     let fixture = fixture(&SHORT_SHOT);
-    let body = inspect(&fixture, 1, 3, 3).await;
-    assert_eq!(suspected_jumps(&body), [0; 0], "{body}");
-    let strays = frames_from_other_shots(&body, &placed(&fixture.document));
-    assert_eq!(strays, [("", 0); 0], "{body}");
+    let (body, sheet) = inspect(&fixture, 1, 3, 3).await;
+    assert!(suspected_jumps(&body).is_empty(), "{body}");
+    assert_eq!(sheet.dimensions(), (652, 90));
+    assert!(sheet.get_pixel(80, 45).0[0] < 40);
+    assert!(sheet.get_pixel(244, 45).0[0] > 200);
+    assert_eq!(
+        labelled_frames(&body),
+        [
+            ("outgoing", 20),
+            ("incoming", 21),
+            ("incoming", 22),
+            ("incoming", 23)
+        ]
+    );
     assert_eq!(body["cuts"][0]["outgoing_frames"], 1);
     assert_eq!(body["cuts"][0]["incoming_frames"], 3);
     assert_eq!(body["complete"], false);
@@ -220,20 +244,19 @@ async fn a_jump_inside_a_longer_shot_is_still_suspected() {
         assert_eq!(white, frame != 20, "frame {frame}");
     }
 
-    let body = inspect(&long, 0, 1, 3).await;
+    let (body, _) = inspect(&long, 0, 1, 3).await;
     assert_eq!(suspected_jumps(&body), [21], "{body}");
     assert!(change(&body, 0) > threshold(&body), "{body}");
     assert_eq!(body["clean"], false);
-    let strays = frames_from_other_shots(&body, &placed(&long.document));
-    assert_eq!(strays, [("", 0); 0], "{body}");
+    assert_eq!(body["complete"], true);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_ordinary_cut_between_different_shots_is_clean() {
     let fixture = fixture(&ORDINARY_CUT);
     assert_eq!(placed(&fixture.document), [(1, 0..20), (2, 20..49)]);
-    let body = inspect(&fixture, 0, 3, 3).await;
-    assert_eq!(suspected_jumps(&body), [0; 0], "{body}");
+    let (body, _) = inspect(&fixture, 0, 3, 3).await;
+    assert!(suspected_jumps(&body).is_empty(), "{body}");
     assert_eq!(body["clean"], true, "{body}");
     assert_eq!(body["complete"], true);
     assert_eq!(
