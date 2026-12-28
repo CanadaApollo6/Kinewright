@@ -1024,8 +1024,12 @@ to follow, ask the editor to step through those frames in Program.
 
 Check the commentary separately. The cut falls at sample 24,000 of this
 review WAV. Follow the clip through `audio.inputs` and [trace the word](#trace-a-word-to-its-source)
-across the cut. A continuous input can be quiet in the final mix. Listen
-to the WAV if available and say which checks you could complete.
+across the cut. For unbroken commentary from the same recording, check
+that both `project_samples` and `source_samples` run continuously. Two
+clips can meet exactly on the timeline yet skip a whole word in the
+recording. That word won't appear in `cached_words`, even as a partial
+word. A continuous input can be quiet in the final mix. Listen to the
+WAV if available and say which checks you could complete.
 
 To preview a correction, prepare a `slip_clip` on Close from source
 frame 16 to 26, leaving the independent commentary alone. In
@@ -1039,15 +1043,20 @@ the new revision after merging or using Undo.
 
 - `examined` gives the interval of possible cut frames, end excluded.
   Each take reports up to 16 top-level picture changes. If `truncated`,
-  resume at `examined.end`. When `outgoing_reviewed` is false, the previous
-  frame supplied placement information only. Include it in the next review.
+  the first omitted change is at `examined.end`. Start the next review
+  a few frames earlier to include the outgoing pictures. When
+  `outgoing_reviewed` is false, the previous frame supplied placement
+  information only.
   A roll can move the cut outside the window. An empty list cannot clear it.
 - `step_back_frames` is positive for a step back and negative for a skip.
-  Adjacent, normal-speed clips on one track use the same asset or a single
-  shared sync group. `compare` pairs only frames covered on both sides.
+  A step requires adjacent, normal-speed clips on one track with the
+  same asset or a single shared sync group. `compare` pairs only frames
+  covered on both sides.
   It is null when no pair fits.
-- For one asset, `shared_source_frames` lists source frames mapped on both
-  sides. Check `rate_conversion` before judging a hold or skip. At 60 fps
+- For one asset, `shared_source_frames` lists source frames mapped in both
+  reviewed runs. Check `rate_conversion` before judging a hold or skip.
+  Converting a recording or a saved sync offset to the open timeline’s
+  frame rate can round the timing. At 60 fps
   on a 24 fps timeline a shot trimmed to [0, 5) can show only frames 0 and
   2. A following shot starting at 3 shares no displayed frame.
 - If `limitation` is present, inspect the pictures and layer landmarks.

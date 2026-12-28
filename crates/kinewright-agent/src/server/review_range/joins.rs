@@ -33,10 +33,12 @@ impl Frame {
             [] => Some("gap_or_disabled"),
             [TimelineVisualLayer::Video(layer)] => {
                 source = Some(layer.source);
-                // A parent transform alone is not a transition.
+                // The parent transform persists outside transitions. So does
+                // the fade colour, which only contributes while fade_mix > 0.
                 if layer.transition
                     != (TransitionRenderParams {
                         carrier: layer.transition.carrier,
+                        fade_white: layer.transition.fade_white,
                         ..TransitionRenderParams::default()
                     })
                 {

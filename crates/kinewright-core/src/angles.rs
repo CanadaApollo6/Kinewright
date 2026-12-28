@@ -492,19 +492,21 @@ fn member(group: &SyncGroup, asset: AssetId) -> Option<&SyncGroupMember> {
     group.members.iter().find(|member| member.asset == asset)
 }
 
+/// Sync offsets use the main timeline's frames even inside an open shot.
+fn sync_rate(document: &Document) -> Option<Rational> {
+    document
+        .timelines()
+        .find(|timeline| timeline.id == MAIN_TIMELINE)
+        .map(|main| main.fps)
+}
+
 /// Where a recording starts in the group, in frames of the open timeline.
-/// Offsets are stored in the project's own frames, and an open composite shot
-/// can run at another rate.
 fn offset(document: &Document, member: &SyncGroupMember) -> Option<i64> {
     if document.timeline_id() == MAIN_TIMELINE {
         return Some(member.offset.0);
     }
-    let main = document
-        .composites
-        .iter()
-        .find(|held| held.id == MAIN_TIMELINE)?;
     let length = TimeCode(member.offset.0.checked_abs()?);
-    let mapped = map_frames(length, main.fps, document.fps).ok()?;
+    let mapped = map_frames(length, sync_rate(document)?, document.fps).ok()?;
     Some(mapped.0 * member.offset.0.signum())
 }
 
@@ -537,6 +539,9 @@ pub fn picture_timing(document: &Document, left: &Clip, right: &Clip) -> Picture
     let (Some(a), Some(b)) = (camera(document, left.asset), camera(document, right.asset)) else {
         return PictureTiming::Unavailable;
     };
+    if !has_recording_clock(left) || !has_recording_clock(right) {
+        return PictureTiming::Unavailable;
+    }
     let group = if a.id == b.id {
         None
     } else {
@@ -561,7 +566,9 @@ pub fn picture_timing(document: &Document, left: &Clip, right: &Clip) -> Picture
         Some(step_back_frames) => PictureTiming::Measured {
             step_back_frames,
             sync_group: group.map(|group| group.id),
-            rate_conversion: a.fps != document.fps || b.fps != document.fps,
+            rate_conversion: a.fps != document.fps
+                || b.fps != document.fps
+                || (group.is_some() && sync_rate(document) != Some(document.fps)),
         },
         None => PictureTiming::Unavailable,
     }
@@ -574,8 +581,12 @@ fn origin(document: &Document, group: &SyncGroup, clip: &Clip) -> Option<i64> {
     recording_origin(document, clip)?.checked_sub(offset)
 }
 
+fn has_recording_clock(clip: &Clip) -> bool {
+    clip.content.is_media() && clip.plays_in_real_time()
+}
+
 fn recording_origin(document: &Document, clip: &Clip) -> Option<i64> {
-    if !clip.content.is_media() || !clip.plays_in_real_time() {
+    if !has_recording_clock(clip) {
         return None;
     }
     let asset = document.asset(clip.asset)?;
