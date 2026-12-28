@@ -439,3 +439,50 @@ fn recut_note_withholds_the_old_location_if_the_task_cut_changes() {
     assert_eq!(note["anchor"]["frame"], 38);
     assert_eq!(note["target"], serde_json::json!({"status":"unresolved"}));
 }
+
+#[test]
+fn recut_note_keeps_the_original_packet_when_the_location_would_exceed_the_limit() {
+    let r = recut_notes();
+    let host = r.f.host.owner.upgrade().unwrap();
+    let host = host.lock().unwrap();
+    let render = |payload: &[u8]| {
+        host.codex_prompt(&r.task, payload, &te12_fixed_context())
+            .unwrap()
+    };
+    let mut original: serde_json::Value = serde_json::from_slice(&render(b"")).unwrap();
+    let note = &mut original["data"]["notes"][0];
+    assert!(note.as_object_mut().unwrap().remove("target").is_some());
+    let payload =
+        vec![b'x'; crate::job_guardian::protocol::INPUT_BYTES - original.to_string().len()];
+    let at_limit = render(&payload);
+    assert_eq!(at_limit.len(), crate::job_guardian::protocol::INPUT_BYTES);
+    original["data"]["payload"] = serde_json::json!(String::from_utf8(payload).unwrap());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&at_limit).unwrap(),
+        original
+    );
+}
+
+#[test]
+fn recut_note_needs_the_clip_track_and_asset_in_the_task_scope() {
+    let r = recut_notes();
+    let doc = recut_document(&r.f);
+    let asset = doc.clip(r.close).unwrap().asset;
+    let host = r.f.host.owner.upgrade().unwrap();
+    let host = host.lock().unwrap();
+    for key in [
+        format!("clip:{}", r.close),
+        "track:1".to_owned(),
+        format!("asset:{asset}"),
+    ] {
+        let mut task = r.task.clone();
+        assert!(task.brief.scope.objects.remove(&key));
+        let mut notes = host.prompt_notes(&task).unwrap();
+        host.locate_prompt_notes(&task, &doc, &mut notes).unwrap();
+        assert_eq!(
+            notes[0]["target"],
+            serde_json::json!({"status":"unresolved"}),
+            "{key}"
+        );
+    }
+}

@@ -822,8 +822,72 @@ impl HostCommandOwner {
         for note in &mut notes {
             let reference: ObjectRef = serde_json::from_value(note["text_ref"].clone())?;
             note["text"] = self.prompt_note_text(&reference)?;
+            if !note["anchor"]["target"].is_null() {
+                note["target"] = json!({"status":"unresolved"});
+            }
         }
         Ok(notes)
+    }
+    // The anchor belongs to the published version. Resolve only the submitted
+    // revisions, and only against the same cut used for the task overview.
+    pub(super) fn locate_prompt_notes(
+        &self,
+        task: &TaskRecord,
+        document: &Document,
+        notes: &mut [Value],
+    ) -> Result<(), HostError> {
+        use kinewright_project::studio_records::{ResolveFeedback, TemporalStatus};
+
+        if !notes.iter().any(|note| note.get("target").is_some()) {
+            return Ok(());
+        }
+        let scope = &task.brief.scope;
+        let base = &scope.base;
+        let owner = self.owner()?;
+        if owner.candidate_binding(&base.branch).as_ref().ok() != Some(base)
+            || kinewright_media::sha256_bytes(&serde_json::to_vec(document)?) != base.document_hash
+        {
+            return Ok(());
+        }
+        for note in notes.iter_mut().filter(|note| note.get("target").is_some()) {
+            let request = ResolveFeedback {
+                comment_revision_ref: serde_json::from_value(note["detail_ref"].clone())?,
+                candidate_checkpoint_ref: base.checkpoint.clone(),
+                beat_map_ref: None,
+            };
+            let Ok(mapped) = owner.resolve_feedback(&request, None) else {
+                continue;
+            };
+            let status = mapped.resolution.temporal;
+            if !matches!(status, TemporalStatus::Exact | TemporalStatus::Mapped) {
+                note["target"] = json!({"status":status});
+                continue;
+            }
+            let [place] = mapped.candidates.as_slice() else {
+                continue;
+            };
+            let Some((track, clip)) = document.every_track().find_map(|track| {
+                track
+                    .clips
+                    .iter()
+                    .find(|clip| clip.id == place.clip)
+                    .map(|clip| (track, clip))
+            }) else {
+                continue;
+            };
+            let track_key = format!("track:{}", track.id);
+            if scope.tracks.contains(&track_key)
+                && scope.objects.contains(&track_key)
+                && scope.objects.contains(&format!("clip:{}", clip.id))
+                && scope.objects.contains(&format!("asset:{}", clip.asset))
+            {
+                note["target"] = json!({
+                    "status":status, "frame":place.frame, "track_id":track.id,
+                    "clip_id":clip.id, "asset_id":clip.asset, "spatial":mapped.resolution.spatial,
+                });
+            }
+        }
+        Ok(())
     }
     #[cfg(target_os = "linux")]
     pub(super) fn prompt_note_text(&self, reference: &ObjectRef) -> Result<Value, HostError> {
