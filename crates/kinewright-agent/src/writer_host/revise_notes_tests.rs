@@ -22,6 +22,7 @@ struct RecutNotes {
     ); 2],
     request: ReviseRequest,
     accepted: ReviseResult,
+    identity: ExecutionIdentity,
     task: TaskRecord,
     prompt: serde_json::Value,
 }
@@ -83,11 +84,19 @@ fn recut_note(
     };
     (reference, revision)
 }
+enum Recut {
+    Close,
+    Both,
+    Nested,
+}
+fn recut_notes() -> RecutNotes {
+    recut_notes_for(Recut::Close)
+}
 #[allow(
     clippy::too_many_lines,
     reason = "One saved project goes from the published version to the Director's prompt"
 )]
-fn recut_notes() -> RecutNotes {
+fn recut_notes_for(case: Recut) -> RecutNotes {
     use kinewright_core::{Operation, TimeCode, Track, TrackId, TrackKind};
     use kinewright_project::studio_records::{
         CommentId, FeedbackAnchor, FeedbackRevision, FeedbackTarget, FrameRate, Orientation,
@@ -210,6 +219,20 @@ fn recut_notes() -> RecutNotes {
             },
         ],
     );
+    if matches!(case, Recut::Nested) {
+        recut_save(
+            &f,
+            vec![Operation::MakeComposite {
+                composite: kinewright_core::CompositeId(1),
+                name: "Close".into(),
+                clips: vec![close],
+            }],
+        );
+    }
+    let mut revision_refs = vec![lift.0.clone()];
+    if matches!(case, Recut::Both) {
+        revision_refs.push(shorten.0.clone());
+    }
     // As in c5_tests: the real Director choice, on a host that cannot launch it.
     f.host
         .owner
@@ -235,7 +258,7 @@ fn recut_notes() -> RecutNotes {
                     change: MetadataChange::SubmitBatch {
                         batch: FeedbackBatch {
                             batch_id: request.batch_id.clone(),
-                            revision_refs: vec![lift.0.clone()],
+                            revision_refs,
                         },
                         request: request.clone(),
                     },
@@ -282,6 +305,7 @@ fn recut_notes() -> RecutNotes {
         unsent: [later, shorten],
         request,
         accepted,
+        identity: identity.clone(),
         task,
     }
 }
@@ -386,13 +410,7 @@ fn recut_note_reaches_the_director_untouched_and_alone() {
         (TemporalStatus::Exact, vec![(r.opening, 14)]),
         "RECUT_MAPPER"
     );
-}
 
-/// The Director is told where the note sits in the cut it edits: the second
-/// use, at its new time.
-#[test]
-fn recut_note_names_its_place_in_the_cut_the_director_edits() {
-    let r = recut_notes();
     assert_eq!(
         r.prompt["data"]["overview"]["duration"],
         serde_json::json!(recut_document(&r.f).duration)
@@ -401,6 +419,7 @@ fn recut_note_names_its_place_in_the_cut_the_director_edits() {
     assert_eq!(note["text"], LIFT, "RECUT_SELECTED_NOTE");
     let target = &note["target"];
     assert_eq!(target["status"], "mapped", "RECUT_NOTE_TARGET");
+    assert_eq!(target["spatial"], "exact");
     assert_eq!(target["clip_id"], r.close.0);
     assert_eq!(target["frame"], 30);
     assert_eq!(target["track_id"], 1);
@@ -441,25 +460,154 @@ fn recut_note_withholds_the_old_location_if_the_task_cut_changes() {
 }
 
 #[test]
-fn recut_note_keeps_the_original_packet_when_the_location_would_exceed_the_limit() {
+fn recut_note_locations_fit_or_drop_as_a_group() {
+    use crate::job_guardian::protocol::INPUT_BYTES;
+    let r = recut_notes_for(Recut::Both);
+    let host = r.f.host.owner.upgrade().unwrap();
+    let host = host.lock().unwrap();
+    let render = |len: usize| {
+        host.codex_prompt(&r.task, &vec![b'x'; len], &te12_fixed_context())
+            .unwrap()
+    };
+    let full = render(0);
+    let mut original: serde_json::Value = serde_json::from_slice(&full).unwrap();
+    let notes = original["data"]["notes"].as_array_mut().unwrap();
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes[0]["target"]["status"], "mapped");
+    assert_eq!(notes[1]["target"]["status"], "exact");
+    for note in notes {
+        note.as_object_mut().unwrap().remove("target");
+    }
+    let room = INPUT_BYTES - full.len();
+    let bare = INPUT_BYTES - original.to_string().len();
+    let exact = render(room);
+    assert_eq!(exact.len(), INPUT_BYTES);
+    let data = serde_json::from_slice::<serde_json::Value>(&exact).unwrap();
+    assert_eq!(data["data"]["notes"], r.prompt["data"]["notes"]);
+    // One more byte would still leave room for either target alone.
+    for len in [room + 1, bare - 1, bare] {
+        let bytes = render(len);
+        assert_eq!(bytes.len(), INPUT_BYTES - (bare - len));
+        original["data"]["payload"] = serde_json::json!("x".repeat(len));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            original
+        );
+    }
+}
+
+#[test]
+fn recut_note_does_not_pair_an_inner_track_with_a_main_timeline_frame() {
+    let r = recut_notes_for(Recut::Nested);
+    let places = recut_session(&r.f, |owner| {
+        owner
+            .resolve_feedback(
+                &kinewright_project::studio_records::ResolveFeedback {
+                    comment_revision_ref: r.lift.0.clone(),
+                    candidate_checkpoint_ref: r.task.brief.scope.base.checkpoint.clone(),
+                    beat_map_ref: None,
+                },
+                None,
+            )
+            .unwrap()
+            .candidates
+            .clone()
+    });
+    assert_eq!(places.len(), 1);
+    assert_eq!((places[0].clip, places[0].frame), (r.close, 30));
+    assert_eq!(
+        r.prompt["data"]["notes"][0]["target"],
+        serde_json::json!({"status":"unresolved"})
+    );
+}
+
+#[test]
+fn recut_note_requires_a_live_attempt() {
     let r = recut_notes();
     let host = r.f.host.owner.upgrade().unwrap();
     let host = host.lock().unwrap();
-    let render = |payload: &[u8]| {
-        host.codex_prompt(&r.task, payload, &te12_fixed_context())
-            .unwrap()
-    };
-    let mut original: serde_json::Value = serde_json::from_slice(&render(b"")).unwrap();
-    let note = &mut original["data"]["notes"][0];
-    assert!(note.as_object_mut().unwrap().remove("target").is_some());
-    let payload =
-        vec![b'x'; crate::job_guardian::protocol::INPUT_BYTES - original.to_string().len()];
-    let at_limit = render(&payload);
-    assert_eq!(at_limit.len(), crate::job_guardian::protocol::INPUT_BYTES);
-    original["data"]["payload"] = serde_json::json!(String::from_utf8(payload).unwrap());
+    let endpoint = host.hooks.runs[&r.identity.run].tasks[&r.task.id].endpoint();
+    endpoint.set_paused(true);
+    let bytes = host
+        .codex_prompt(&r.task, b"follow up", &te12_fixed_context())
+        .unwrap();
+    let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&at_limit).unwrap(),
-        original
+        data["data"]["notes"][0]["target"],
+        serde_json::json!({"status":"unresolved"})
+    );
+}
+
+#[test]
+fn recut_note_does_not_follow_a_recreated_clip_after_reopen() {
+    use kinewright_core::{Command, Operation};
+    let r = recut_notes();
+    let run = &r.identity.run;
+    let core = te13_core(&r.f, run, &r.task.id);
+    let doc = recut_document(&r.f);
+    let sound = &doc.tracks[1].clips[0];
+    let restore = |index: usize, clip: &kinewright_core::Clip| Operation::AddClip {
+        track: doc.tracks[index].id,
+        asset: clip.asset,
+        at: clip.timeline_start,
+        source: clip.source_range.clone(),
+    };
+    // Remove the higher numbered audio placement too so AddClip reuses both IDs.
+    core.request(Command::DoBatch(vec![
+        Operation::DeleteClip { clip: sound.id },
+        Operation::DeleteClip { clip: r.close },
+        restore(0, doc.clip(r.close).unwrap()),
+        restore(1, sound),
+    ]))
+    .unwrap();
+    drop(core);
+    let producer = r.f.producer(run);
+    let host = r.f.host.owner.upgrade().unwrap();
+    let mut host = host.lock().unwrap();
+    let saved = host
+        .checkpoint_task_history(&producer, run, &r.task.id)
+        .unwrap();
+    let previous = host
+        .hooks
+        .runs
+        .get_mut(run)
+        .unwrap()
+        .tasks
+        .remove(&r.task.id)
+        .unwrap();
+    let authority = previous.endpoint().authority().clone();
+    previous.endpoint().revoke();
+    assert!(
+        previous
+            .release_checkpointed(host.owner_mut().unwrap())
+            .unwrap()
+    );
+    let reopened = crate::orchestration::tasks::EditorTask::reopen(
+        host.owner_mut().unwrap(),
+        r.task.brief.clone(),
+        authority,
+        saved.source.branch,
+        &saved.base_ref,
+        None,
+    )
+    .unwrap();
+    let history = reopened.core().export_history().unwrap();
+    assert_eq!(*history.history().document, doc);
+    assert_eq!(history.history().undo.len(), 1);
+    assert!(!reopened.had_approved_edit());
+    host.hooks
+        .runs
+        .get_mut(run)
+        .unwrap()
+        .tasks
+        .insert(r.task.id.clone(), reopened);
+    let bytes = host
+        .codex_prompt(&r.task, b"follow up", &te12_fixed_context())
+        .unwrap();
+    let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        data["data"]["notes"][0]["target"],
+        serde_json::json!({"status":"unresolved"})
     );
 }
 
