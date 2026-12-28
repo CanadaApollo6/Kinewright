@@ -744,7 +744,7 @@ impl HostCommandOwner {
             #[cfg(not(any(test, feature = "test-util")))]
             return Err(refused("task prompt endpoint missing"));
         };
-        let payload = self.codex_prompt(task, &payload, &live)?;
+        let payload = self.codex_prompt(Some(identity), task, &payload, &live)?;
         if payload.len() > crate::job_guardian::protocol::INPUT_BYTES {
             return Err(HostRefusal::new(
                 "feedback_too_long",

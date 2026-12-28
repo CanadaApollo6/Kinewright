@@ -786,6 +786,21 @@ The lead inspects preserved old/new frames for ambiguity/removal and records a d
 feedback only with exact resulting evidence or a reasoned removed-target disposition, reviewed against the original request. G10 covers ID reuse, branch
 collision, undone splits and spatial changes.
 
+For **Revise cut**, the task prompt keeps each submitted revision's original text and `anchor`.
+When the editor selected a layer, `target` describes that mark on the task's candidate checkpoint.
+Only a unique, in-scope match gives a main timeline frame, track, clip and asset. For example,
+trimming eight frames from the opening can move a note on the second use of a recording from
+frame 38 to frame 30. The anchor still says 38. Check `target.spatial` separately for a drawing.
+A frame match gives no authority to edit a shot.
+
+Studio withholds coordinates for a mark inside a nested shot. The shot's track and the main
+timeline frame belong to different timelines. Studio also withholds coordinates if the candidate
+has advanced, the task has edits in its history or the live attempt no longer matches.
+Recreating a clip with the same ID and timing cannot restore the original mark.
+An ambiguous, removed or unresolved mark carries only its status. General notes have no target.
+When the added locations would exceed the 256 KiB input limit, Studio omits them as a group
+and checks the original packet against the same limit.
+
 ## 8. Agent surface, scoped tasks and run behavior
 
 ### 8.1 Models, connectors and roles
