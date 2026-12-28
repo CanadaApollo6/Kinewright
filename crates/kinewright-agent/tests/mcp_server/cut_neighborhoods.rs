@@ -167,6 +167,17 @@ async fn the_cut_after_a_one_frame_shot_is_not_a_jump_inside_it() {
     );
     let body = inspect(&fixture, 0, 1, 3).await;
     assert_eq!(suspected_jumps(&body), [0; 0], "{body}");
+    assert_eq!(body["clean"], false);
+    assert_eq!(body["complete"], false);
+    assert_eq!(body["issue_count"], 0);
+    assert_eq!(body["next_cut_offset"], 1);
+    assert_eq!(
+        body["cuts"][0]["adjacent_changes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -184,6 +195,10 @@ async fn frames_before_a_one_frame_outgoing_shot_are_not_labelled_as_that_shot()
     assert_eq!(suspected_jumps(&body), [0; 0], "{body}");
     let strays = frames_from_other_shots(&body, &placed(&fixture.document));
     assert_eq!(strays, [("", 0); 0], "{body}");
+    assert_eq!(body["cuts"][0]["outgoing_frames"], 1);
+    assert_eq!(body["cuts"][0]["incoming_frames"], 3);
+    assert_eq!(body["complete"], false);
+    assert_eq!(body["next_cut_offset"], Value::Null);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -220,6 +235,7 @@ async fn an_ordinary_cut_between_different_shots_is_clean() {
     let body = inspect(&fixture, 0, 3, 3).await;
     assert_eq!(suspected_jumps(&body), [0; 0], "{body}");
     assert_eq!(body["clean"], true, "{body}");
+    assert_eq!(body["complete"], true);
     assert_eq!(
         labelled_frames(&body),
         [
