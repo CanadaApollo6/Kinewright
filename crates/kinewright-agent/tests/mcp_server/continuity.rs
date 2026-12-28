@@ -101,7 +101,7 @@ fn assert_picture(take: &Take, source_in: usize) {
         assert_eq!(seen, (asset, event), "picture at frame {frame}");
         assert_eq!(
             take.manifest["landmarks"][frame - WINDOW.start]["layers"],
-            json!([{"clip_id":clip,"asset_id":asset,"source_frame":source}]),
+            json!([{"clip_id":clip,"asset_id":asset,"source_frame":source,"track_id":7}]),
             "landmark at frame {frame}"
         );
     }
@@ -139,43 +139,19 @@ fn assert_commentary(take: &Take) {
     assert_eq!(words[0]["partial"], false);
 }
 
-/// The required fields of `picture_joins`. Any others are ignored.
-fn required_joins(manifest: &serde_json::Value) -> serde_json::Value {
-    let found = &manifest["picture_joins"];
-    let Some(joins) = found["joins"].as_array() else {
-        return found.clone();
-    };
-    let side = |shot: &serde_json::Value| {
-        json!({
-            "clip_id": shot["clip_id"], "track_id": shot["track_id"],
-            "asset_id": shot["asset_id"], "source_frame": shot["source_frame"],
-        })
-    };
-    let joins: Vec<_> = joins
-        .iter()
-        .map(|join| {
-            json!({
-                "cut": join["cut"],
-                "outgoing": side(&join["outgoing"]),
-                "incoming": side(&join["incoming"]),
-                "clock": {
-                    "basis": join["clock"]["basis"],
-                    "sync_group_id": join["clock"]["sync_group_id"],
-                },
-                "step_back_frames": join["step_back_frames"],
-            })
-        })
-        .collect();
-    json!({"truncated": found["truncated"], "joins": joins})
-}
-
 /// The last Wide frame meets the first Close frame on the saved camera clock.
 fn expected_joins(source_in: usize) -> serde_json::Value {
-    json!({"truncated": false, "joins": [{
+    let compare = (source_in == 16).then(|| {
+        json!({
+            "first":{"start":26,"end":36}, "again":{"start":36,"end":46}
+        })
+    });
+    json!({"examined":WINDOW, "truncated": false, "joins": [{
+        "outgoing_reviewed": true, "compare":compare,
         "cut": CUT,
         "outgoing": {"clip_id": 11, "track_id": 7, "asset_id": WIDE.0, "source_frame": CUT - 1},
         "incoming": {"clip_id": 12, "track_id": 7, "asset_id": CLOSE.0, "source_frame": source_in},
-        "clock": {"basis": "sync_group", "sync_group_id": 5},
+        "clock": {"basis": "sync_group", "sync_group_id": 5, "rate_conversion":false},
         "step_back_frames": CUT - 10 - source_in,
     }]})
 }
@@ -235,6 +211,50 @@ fn synced_match(wide: MediaAsset, close: MediaAsset, sound: MediaAsset) -> Docum
     doc
 }
 
+async fn check_tail(client: &RunningService<RoleClient, ()>, mut tail: serde_json::Value) {
+    tail["range"] = json!(80..84);
+    let reply = invoke_capability(client, "get_review_range", tail).await;
+    assert_eq!(reply.is_error, Some(false));
+    let details = &reply.content.last().unwrap().as_text().unwrap().text;
+    let tail: serde_json::Value = serde_json::from_str(details).unwrap();
+    for (take, last) in [("A", 63), ("B", 73)] {
+        let frame = &tail["takes"][take]["landmarks"][3]["layers"][0];
+        assert_eq!(frame["clip_id"], 12);
+        assert_eq!(frame["source_frame"], last);
+    }
+}
+
+async fn check_controls(client: &RunningService<RoleClient, ()>, revision: u64) {
+    let proposed = |ops| async move {
+        let plan = prepare_plan(client, revision, ops).await;
+        assert_eq!(plan.is_error, Some(false), "{plan:?}");
+        let args = json!({
+            "expected_revision":revision, "range":WINDOW, "format":"motion",
+            "plan_id":plan.structured_content.unwrap()["plan_id"]
+        });
+        takes(&invoke_capability(client, "get_review_range", args).await).remove(0)
+    };
+    let muted = proposed(json!([{
+        "op":"set_track_mix","track":9,"gain_tenth_db":0,"pan_percent":0,"mute":true,"solo":false
+    }]))
+    .await;
+    assert_eq!(muted.manifest["audio"]["inputs"], json!([]));
+    assert_eq!(muted.manifest["cached_words"]["words"], json!([]));
+    assert_eq!(muted.wav.len(), 44 + WINDOW.len() * SAMPLES_PER_FRAME * 4);
+    assert!(muted.wav[44..].iter().all(|&byte| byte == 0));
+    assert_eq!(muted.manifest["picture_joins"], expected_joins(16));
+
+    let rolled = proposed(json!([{"op":"roll_edit","left_clip":11,"right_clip":12,"to":48}])).await;
+    assert!(rolled.seen.iter().all(|&(asset, _)| asset == WIDE.0));
+    assert_eq!(
+        rolled.manifest["picture_joins"],
+        json!({
+            "examined": WINDOW, "truncated":false, "joins":[]
+        })
+    );
+    assert_commentary(&rolled);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_camera_change_that_replays_the_pass_carries_its_clock_evidence_in_every_take() {
     let wide = camera(WIDE.1, 0);
@@ -285,6 +305,7 @@ async fn a_camera_change_that_replays_the_pass_carries_its_clock_evidence_in_eve
     let (b, a) = (both.pop().unwrap(), both.pop().unwrap());
     assert_eq!(a.manifest["target"], "program");
     assert_eq!(b.manifest["target"], "prepared_plan");
+    check_tail(&client, compare.clone()).await;
     assert_eq!(query_document(&core), doc, "reviewing changes nothing");
     assert_eq!(cc7_revision(&client).await, 0);
 
@@ -322,17 +343,14 @@ async fn a_camera_change_that_replays_the_pass_carries_its_clock_evidence_in_eve
         assert_picture(take, source_in);
         assert_commentary(take);
         assert!(take.wav == program.wav, "{name} changed the commentary");
+        assert_eq!(
+            take.manifest["picture_joins"],
+            expected_joins(source_in),
+            "{name}"
+        );
     }
-
-    let wrong: Vec<_> = reviewed
-        .iter()
-        .filter_map(|(name, take, source_in)| {
-            let (found, wanted) = (required_joins(&take.manifest), expected_joins(*source_in));
-            (found != wanted).then(|| format!("{name}\n   found {found}\n  wanted {wanted}"))
-        })
-        .collect();
-    assert!(wrong.is_empty(), "picture_joins:\n{}", wrong.join("\n"));
-
+    check_controls(&client, cc7_revision(&client).await).await;
+    assert_eq!(query_document(&core), doc);
     client.cancel().await.unwrap();
     server.shutdown();
 }

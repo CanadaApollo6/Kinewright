@@ -165,6 +165,28 @@ async fn the_script_search_is_found_by_comparing_takes_or_their_pause() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn continuity_search_finds_the_motion_review_and_its_guide() {
+    let replies = ask_registry(vec![
+        ("search_capabilities", json!({"query":"cut continuity"})),
+        ("get_capability", json!({"name":"get_review_range"})),
+    ])
+    .await;
+    let found = replies[0]["capabilities"].as_array().unwrap();
+    assert!(found.iter().any(|hit| hit["name"] == "get_review_range"));
+    assert!(found.iter().all(|hit| hit.get("guide").is_none()));
+    let guide = replies[1]["guide"].as_str().unwrap();
+    for word in [
+        "picture_joins",
+        "step_back_frames",
+        "compare_motion",
+        "audio.inputs",
+    ] {
+        assert!(guide.contains(word), "{guide}");
+    }
+    assert!(guide.len() < 2_000);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_script_search_opens_with_a_short_guide_to_reviewing_the_cut() {
     let names = [
         "get_script_takes",
@@ -177,7 +199,8 @@ async fn the_script_search_opens_with_a_short_guide_to_reviewing_the_cut() {
         panic!("three capabilities: {opened:?}");
     };
     assert_eq!(search["capability"]["name"], "get_script_takes");
-    assert_eq!([&review["guide"], &assembly["guide"]], [&Value::Null; 2]);
+    assert!(review["guide"].as_str().unwrap().contains("picture_joins"));
+    assert_eq!(assembly["guide"], Value::Null);
     let guide = search["guide"]
         .as_str()
         .expect("a guide on get_script_takes");

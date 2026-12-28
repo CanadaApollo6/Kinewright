@@ -1,4 +1,5 @@
 //! A short source, program or prepared-plan audition on one immutable snapshot.
+mod joins;
 mod motion;
 mod sound;
 
@@ -16,6 +17,11 @@ use kinewright_media::{REVIEW_AUDIO_RATE, TimelineVisualLayer, visual_layers_at}
 use rmcp::model::ResourceContents;
 use serde_json::{Value, json};
 use std::ops::Range;
+
+pub(super) const GUIDE: &str = "For cut continuity, find the placements and revision in get_timeline_state. Request motion across both sides. For a prepared change use compare_motion with plan_id. Read the last text block for picture_joins in each program or plan take (takes.A and takes.B for comparison).
+Match the cut by clip and track in each take. examined gives the range of cut frames, end excluded. If truncated, resume at examined.end. If the join is missing or outgoing_reviewed is false, recenter or widen the review. A moved cut can leave the window. A limitation means inspect the layers and pictures yourself.
+Positive step_back_frames goes back in project frames by the recording clock or saved camera sync. Negative skips ahead. Check sync and rate_conversion. compare gives two reviewed intervals to inspect, ends excluded. For one recording, shared_source_frames lists mapped frames in both adjoining runs. Holds and skips can come from rate conversion. blend_next gives thousandths of the next frame. Check the action in the pictures and any replay decision before suggesting a slip. If unclear ask for Program playback.
+Trace commentary through audio.inputs by track, clip_path and asset at 48000 Hz. Check cached_words for partial words and truncation. Routing precedes gain and effects. Listen to the mixed WAV at the landmark's wav_sample if available. Say what you saw and heard and what remains unchecked. Verify both ends of any slip and recheck at the new revision.";
 
 /// Codex 0.179 uses structuredContent *instead of* the media blocks when
 /// both are present. Keep the manifest available once, in the text channel.
@@ -207,7 +213,12 @@ impl KinewrightMcp {
             window.range.clone(),
             source,
         )?;
-        let mut marks = landmarks(document, &window.frames, source)?;
+        let (mut marks, picture_joins) = landmarks(
+            document,
+            &window.frames,
+            source,
+            window.format.motion_limit().is_some(),
+        )?;
         let media = self
             .analysis
             .review_range(
@@ -261,7 +272,7 @@ impl KinewrightMcp {
                 blocks.push(ContentBlock::audio(BASE64.encode(media.bytes), "audio/wav"));
             }
         }
-        Ok(json!({
+        let mut manifest = json!({
             "target": target,
             "resolution": resolution,
             "audio": {
@@ -274,7 +285,11 @@ impl KinewrightMcp {
             "cached_words": sound.cached_words,
             "sheet_columns": (window.format == ReviewOutput::FramesAndAudio)
                 .then_some(STORYBOARD_COLUMNS.min(u32::try_from(window.frames.len()).unwrap_or(12))),
-        }))
+        });
+        if let Some(joins) = picture_joins {
+            manifest["picture_joins"] = joins;
+        }
+        Ok(manifest)
     }
 }
 
@@ -363,8 +378,14 @@ impl ReviewOutput {
 
 // Follow the renderer's own mapping at each sample, including nested shots,
 // enabled curves, differing frame rates, freezes and retiming.
-fn landmarks(document: &Document, frames: &[TimeCode], source: bool) -> Result<Vec<Value>, String> {
-    frames
+fn landmarks(
+    document: &Document,
+    frames: &[TimeCode],
+    source: bool,
+    motion: bool,
+) -> Result<(Vec<Value>, Option<Value>), String> {
+    let mut pictures = Vec::new();
+    let marks = frames
         .iter()
         .map(|at| {
             if source {
@@ -372,13 +393,22 @@ fn landmarks(document: &Document, frames: &[TimeCode], source: bool) -> Result<V
             }
             let layers = visual_layers_at(document, *at).map_err(|e| e.to_string())?;
             let mut remaining = 64;
-            let layers = layer_map(&layers, &mut remaining)?;
-            Ok(json!({"program_frame":at,"layers":layers}))
+            let mapped = layer_map(&layers, &mut remaining, motion)?;
+            if motion {
+                pictures.push(joins::Frame::new(*at, &layers));
+            }
+            Ok(json!({"program_frame":at,"layers":mapped}))
         })
-        .collect()
+        .collect::<Result<_, String>>()?;
+    let joins = (!pictures.is_empty()).then(|| joins::report(document, &pictures));
+    Ok((marks, joins))
 }
 
-fn layer_map(layers: &[TimelineVisualLayer], remaining: &mut usize) -> Result<Vec<Value>, String> {
+fn layer_map(
+    layers: &[TimelineVisualLayer],
+    remaining: &mut usize,
+    motion: bool,
+) -> Result<Vec<Value>, String> {
     *remaining = remaining
         .checked_sub(layers.len())
         .ok_or("review landmark exceeds 64 visual layers")?;
@@ -386,11 +416,7 @@ fn layer_map(layers: &[TimelineVisualLayer], remaining: &mut usize) -> Result<Ve
         .iter()
         .map(|layer| {
             Ok(match layer {
-                TimelineVisualLayer::Video(video) => json!({
-                    "clip_id": layer.clip(),
-                    "asset_id": video.source.asset,
-                    "source_frame": video.source.source_at,
-                }),
+                TimelineVisualLayer::Video(video) => joins::video(video.source, motion),
                 TimelineVisualLayer::Model(model) => {
                     let mut entry = json!({
                         "clip_id": model.clip,
@@ -402,7 +428,7 @@ fn layer_map(layers: &[TimelineVisualLayer], remaining: &mut usize) -> Result<Ve
                             "part": screen.part,
                             "shot_id": screen.shot,
                             "shot_frame": screen.at,
-                            "layers": layer_map(&screen.layers, remaining)?,
+                            "layers": layer_map(&screen.layers, remaining, motion)?,
                         });
                     }
                     if let Some(camera) = &model.camera {
@@ -414,11 +440,11 @@ fn layer_map(layers: &[TimelineVisualLayer], remaining: &mut usize) -> Result<Ve
                     "clip_id": shot.clip,
                     "shot_id": shot.composite,
                     "shot_frame": shot.at,
-                    "layers": layer_map(&shot.layers, remaining)?,
+                    "layers": layer_map(&shot.layers, remaining, motion)?,
                 }),
                 TimelineVisualLayer::Matted(matted) => {
                     let mut one = |layer: &TimelineVisualLayer| {
-                        layer_map(std::slice::from_ref(layer), remaining)
+                        layer_map(std::slice::from_ref(layer), remaining, motion)
                             .map(|mut found| found.remove(0))
                     };
                     let mut entry = one(&matted.layer)?;
@@ -443,7 +469,7 @@ mod tests {
     #[test]
     fn a_landmark_names_what_a_model_screen_shows() {
         let (document, model, inner) = crate::shots::tests::screen_document();
-        let found = landmarks(&document, &[TimeCode(4)], false).unwrap();
+        let (found, _) = landmarks(&document, &[TimeCode(4)], false, false).unwrap();
         let layer = &found[0]["layers"][0];
         assert_eq!(layer["clip_id"], model.0);
         assert_eq!(
@@ -467,7 +493,7 @@ mod tests {
                 camera: Some(camera.clone()),
             };
             kinewright_core::apply_batch(&mut document, &[set]).unwrap();
-            let found = landmarks(&document, &[TimeCode(4)], false).unwrap();
+            let (found, _) = landmarks(&document, &[TimeCode(4)], false, false).unwrap();
             assert_eq!(found[0]["layers"][0]["camera"], json!(camera));
             assert_eq!(found[0]["layers"][0]["screen"]["shot_id"], 1);
             let status = crate::color_status::color_context_value(
