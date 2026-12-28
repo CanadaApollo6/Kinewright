@@ -318,7 +318,7 @@ pub use lut_store::{
 pub use png_movie::mux_png_movie;
 pub use render::{thumbnail_resolution, validate_managed_context};
 pub use review_geometry::{
-    OverlayGeometry, layer_coordinates_at, project_text_box, review_layer_can_disturb_below,
+    OverlayGeometry, layer_coordinates_at, project_text_boxes, review_layer_can_disturb_below,
     review_layer_can_reshape_below, review_layer_disturbs_below_at, review_layer_reshapes_below_at,
     review_overlay_geometry,
 };

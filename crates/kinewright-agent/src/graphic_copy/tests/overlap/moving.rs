@@ -199,6 +199,36 @@ fn the_clearest_moment_of_a_clash_is_reported() {
 }
 
 #[test]
+fn a_clash_in_a_short_stop_before_the_hold_is_reported() {
+    // The score stops in the row of the name from frame 5 to 15. The name has
+    // faded in by frame 7, and nothing changes from there until 15.
+    let mut document = result();
+    let stop = [(0, 40), (5, 0), (15, 0), (20, -40)];
+    edit(
+        &mut document,
+        [add_effect(SCORE, percent(5, "y_percent", &stop))],
+    );
+    assert_eq!(found(&document, &too_long())[0].at, TimeCode(7));
+}
+
+#[test]
+fn a_long_animation_is_checked_at_even_steps() {
+    use crate::graphic_copy::overlap::evenly;
+
+    let ranges = [2..5, 9..10, 20..26];
+    let all: Vec<_> = ranges.iter().cloned().flatten().collect();
+    for limit in [10, 11, usize::MAX] {
+        assert_eq!(evenly(&ranges, limit), all);
+    }
+    assert_eq!(evenly(&ranges, 5), [2, 4, 20, 22, 24]);
+    assert_eq!(evenly(&ranges, 1), [2]);
+    assert!(evenly(&ranges, 0).is_empty() && evenly(&[], 5).is_empty());
+    let longest = evenly(std::slice::from_ref(&(0..i64::MAX)), 1_000);
+    assert_eq!(longest.len(), 1_000);
+    assert!(longest.is_sorted() && longest[999] > i64::MAX / 1_000 * 998);
+}
+
+#[test]
 fn a_box_that_is_not_where_the_letters_are_is_not_reported() {
     let clip = SCORE;
     let clash = found(&rising_score(), &too_long());
@@ -227,6 +257,11 @@ fn a_box_that_is_not_where_the_letters_are_is_not_reported() {
         ..Lettering::default()
     }));
     assert!(found(&document, &too_long()).is_empty());
+
+    // They have landed while the score is still in the row.
+    let lettering = title(&mut document, clip).lettering.as_mut().unwrap();
+    lettering.entrance.as_mut().unwrap().length_frames = 3;
+    assert_eq!(found(&document, &too_long())[0].at, TimeCode(3));
 
     // Letters closer together than the room kept for them.
     let mut document = rising_score();
@@ -258,10 +293,9 @@ fn a_box_that_is_not_where_the_letters_are_is_not_reported() {
     assert!(found(&document, &too_long()).is_empty());
 }
 
-/// A shot at the limit for layers, every one of them edited and moving for an
-/// hour, still gives one answer.
+/// Many layers, every one of them edited and moving for an hour.
 #[test]
-fn the_longest_and_fullest_template_gets_the_same_answer_twice() {
+fn an_hour_of_crowded_movement_gets_the_same_answer_twice() {
     let mut document = Document {
         resolution: (1_280, 720),
         ..Document::default()
@@ -273,7 +307,7 @@ fn the_longest_and_fullest_template_gets_the_same_answer_twice() {
         let track = 10 + index;
         steps.push(lane(track, TrackKind::Video, "Layer"));
         steps.push(words(track, 0, length, line("0", 0, TitleAlignment::Left)));
-        let place = (index as i64 % 20) * 4 - 40;
+        let place = (index.cast_signed() % 20) * 4 - 40;
         let drift = percent(1, "y_percent", &[(0, place), (length - 1, place + 1)]);
         steps.push(add_effect(ClipId(index + 1), drift));
     }
@@ -290,8 +324,10 @@ fn the_longest_and_fullest_template_gets_the_same_answer_twice() {
         .map(|id| title_text(ClipId(id), "A much longer line of words"))
         .collect();
     let first = found(&document, &long);
-    assert!(first.len() > 20, "{}", first.len());
-    assert!(first.is_sorted_by_key(|pair| (pair.first, pair.second)));
+    // Two titles share each row.
+    let pairs: Vec<_> = first.iter().map(|it| (it.first.0, it.second.0)).collect();
+    let rows: Vec<_> = (1..=titles / 2).map(|id| (id, id + titles / 2)).collect();
+    assert_eq!(pairs, rows);
     assert!(first.iter().all(|pair| pair.at.0 < length));
     assert_eq!(found(&document, &long), first);
 }

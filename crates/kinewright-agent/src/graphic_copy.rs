@@ -98,11 +98,13 @@ pub struct Plan {
     pub creates_track: bool,
     /// The length of the new shot and of the clip that shows it.
     pub duration: TimeCode,
-    /// Pairs of titles that the new words push into each other, in ID order.
-    /// None of them stops the copy from being placed.
+    /// Pairs of titles that the new words push into each other. Those that
+    /// overlap on the first still frame come before those that only do so while
+    /// something moves. None of them stops the copy from being placed.
     ///
-    /// No pairs does not mean that the text is clear. This compares text areas
-    /// on the first still frame only, and leaves out what it cannot follow.
+    /// No pairs does not mean that the text is clear. This compares text boxes,
+    /// leaves out what it cannot follow, and skips frames in a long or crowded
+    /// graphic.
     pub text_overlaps: Vec<TextOverlap>,
     /// Fields of a built-in graphic whose words had to be drawn smaller than
     /// reads well. A copy of a shot never lists any.

@@ -630,8 +630,8 @@ fn a_results_card_warns_when_the_longer_name_covers_the_score() {
     }
 }
 
-/// The score starts beside the name and is clear of it before the card holds
-/// still, so only the first frames can clash.
+/// The score waits beside the name until both have faded in, and is clear of it
+/// before the card holds still, so only the first frames can clash.
 #[test]
 fn a_results_card_warns_when_the_longer_name_covers_the_score_as_it_arrives() {
     let media = FfmpegMediaEngine::legacy_fixture().unwrap();
@@ -639,7 +639,7 @@ fn a_results_card_warns_when_the_longer_name_covers_the_score_as_it_arrives() {
     let rise = json!({
         "id": 2, "name": "transform", "parameters": {},
         "keyframes": {"y_percent": {"keyframes": [
-            {"at": 0, "value": 0, "interpolation": "linear"},
+            {"at": 3, "value": 0, "interpolation": "linear"},
             {"at": 8, "value": -32, "interpolation": "linear"}
         ]}}
     });

@@ -753,7 +753,7 @@ pub(crate) fn tight_text(tight: &[String]) -> Option<String> {
     ))
 }
 
-/// The planner compares text boxes on one frame, so this never says "will".
+/// The planner compares text boxes, not letters, so this never says "will".
 fn overlap_text(overlaps: &[TextOverlap]) -> Option<String> {
     let (overlap, others) = overlaps.split_first()?;
     let others = match others.len() {

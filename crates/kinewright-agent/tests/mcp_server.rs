@@ -13629,7 +13629,7 @@ async fn graphic_copy_bounds_the_overlapping_pairs_it_lists() {
 /// frame where they meet the new name, with the same limit on the list.
 #[tokio::test(flavor = "multi_thread")]
 async fn graphic_copy_warns_of_text_that_overlaps_only_while_it_moves() {
-    let (core, server, client, args) = name_beside_scores(5, Some([(0, 0), (5, -40)])).await;
+    let (core, server, client, args) = name_beside_scores(5, Some([(2, 0), (5, -40)])).await;
     let original = query_document(&core);
     let mut short = args.clone();
     short["fields"][0]["text"] = json!("Bo");
