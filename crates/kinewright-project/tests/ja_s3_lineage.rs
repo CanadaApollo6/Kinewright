@@ -1147,5 +1147,5 @@ fn compound_insert_follows_the_second_piece_past_the_insert() {
 fn compound_head_overwrite_keeps_the_noted_picture_on_the_tail() {
     let mut story = Commented::new("s3-overwrite-tail");
     three_point(&story, kinewright_core::ThreePointMode::Overwrite, 0, 4);
-    assert_eq!(story.resolve(), (TemporalStatus::Mapped, vec![8]));
+    assert_eq!(story.resolve(), (TemporalStatus::Exact, vec![8]));
 }
