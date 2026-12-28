@@ -330,3 +330,52 @@ fn dq_tools_item12_unmeasured_sync_growth_is_refused() {
             > 0
     );
 }
+
+#[test]
+fn dq_tools_separating_a_fractional_recording_keeps_the_sync_track_prefix() {
+    let tone = Item12Tone::new();
+    let project = Rational::new(24_000, 1001).unwrap();
+    let mut doc = item12_sync_document(&tone, project, Rational::new(30_000, 1001).unwrap(), 120);
+    doc.duration = TimeCode(95);
+    doc.media_pool[0].duration = doc.duration;
+    doc.tracks[0].clips[0].source_range.end = doc.duration;
+    let sync = &mut doc.tracks[1].clips[0];
+    sync.timeline_start = TimeCode(5);
+    sync.source_range = TimeCode(11)..TimeCode(51);
+    Operation::SplitClip {
+        clip: ClipId(2),
+        at: TimeCode(9),
+    }
+    .apply(&mut doc)
+    .unwrap();
+    doc.validate().unwrap();
+    let left = doc.tracks[1].clips[0].clone();
+    assert_eq!(left.source_range.end, TimeCode(16));
+    let prefix = |doc: &Document| {
+        dq::spans(doc)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.clip == left.id)
+            .unwrap()
+            .source
+    };
+    let before = prefix(&doc);
+    let value = value(
+        vec![Word {
+            text: "remove".into(),
+            start_micros: 1_100_000,
+            end_micros: 1_400_000,
+        }],
+        4_000_000,
+        |_| level(true),
+    );
+    let mut removal = words(&value, 0);
+    removal["overrule"] = json!([375_375, 1_584_917]);
+    let service = item12_service(doc, value, false);
+    let result = cut(&service, args(vec![removal]), true);
+    ok(&result);
+    assert_eq!(content(&result)["removals"][0]["cut"], json!([9, 38]));
+    let after = service.snapshot().unwrap().1;
+    assert_eq!(prefix(&after), before);
+    assert_eq!(after.tracks[1].clips, vec![left]);
+}

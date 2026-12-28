@@ -2206,7 +2206,7 @@ fn a_frame_split_keeps_review_and_dialogue_on_the_same_recording_sample() {
 }
 
 #[test]
-fn fractional_frame_edges_share_the_same_sample_in_review_and_dialogue() {
+fn fractional_splits_preserve_the_review_samples_and_exact_dialogue_times() {
     let mut sound = asset(1, MediaKind::Audio);
     sound.fps = Rational::new(30_000, 1001).unwrap();
     let mut audio = track(1, vec![clip(1, 1, 5, 11, 51)]);
@@ -2214,6 +2214,8 @@ fn fractional_frame_edges_share_the_same_sample_in_review_and_dialogue() {
     let mut document = doc(vec![sound], vec![audio]);
     document.fps = Rational::new(24_000, 1001).unwrap();
     document.duration = TimeCode(37);
+    let whole = crate::dialogue_tools::spans(&document).unwrap().remove(0);
+    let uncut = derive(&document, &manifest(&document), &[], &annotations()).unwrap();
     for (clip, at) in [(1, 9), (2, 10)] {
         kinewright_core::Operation::SplitClip {
             clip: ClipId(clip),
@@ -2227,6 +2229,15 @@ fn fractional_frame_edges_share_the_same_sample_in_review_and_dialogue() {
     let spans = crate::dialogue_tools::spans(&document).unwrap();
     assert_eq!(spans.len(), 3);
     assert_eq!(record.segments.len(), 3);
+    assert!(spans.iter().all(|s| s.proven));
+    assert_eq!(spans[0].source.start, whole.source.start);
+    assert_eq!(spans[2].source.end, whole.source.end);
+    assert_eq!(spans[2].source.padding, whole.source.padding);
+    assert_eq!(
+        record.segments[0].source.start,
+        uncut.segments[0].source.start
+    );
+    assert_eq!(record.segments[2].source.end, uncut.segments[0].source.end);
     for (i, n) in [25_625, 27_627].into_iter().enumerate() {
         let seam = ExactMicros::new(n * 1_000_000, 48_000).unwrap();
         assert_eq!(
@@ -2236,9 +2247,11 @@ fn fractional_frame_edges_share_the_same_sample_in_review_and_dialogue() {
             ),
             (seam, seam)
         );
+        // Frame 11 of the recording starts three fifths of a sample into the mix grid.
+        let exact = ExactMicros::new((5 * n + 3) * 1_000_000, 5 * 48_000).unwrap();
         assert_eq!(
             (spans[i].source.end, spans[i + 1].source.start),
-            (seam, seam)
+            (exact, exact)
         );
     }
 }

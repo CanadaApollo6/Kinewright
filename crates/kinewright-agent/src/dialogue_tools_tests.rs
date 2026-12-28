@@ -206,6 +206,48 @@ mod dialogue_tool_tests {
     }
 
     #[test]
+    fn dq_tools_an_earlier_split_keeps_the_same_fractional_rate_word_cut() {
+        let project = Rational::new(30_000, 1001).unwrap();
+        for (fps, frames, split, word, fixed) in [
+            (60_000, 238, 16, 2, false),
+            (30_000, 119, 1, 1, true),
+            (30_000, 119, 5, 1, false),
+        ] {
+            let base = document(Rational::new(fps, 1001).unwrap(), project, 0, frames);
+            let remove = |doc, clip| {
+                let v = ordinary();
+                let mut removal = words(&v, word);
+                removal["first"]["clip"] = json!(clip);
+                removal["last"]["clip"] = json!(clip);
+                if fixed {
+                    removal["overrule"] = json!([1_001_000, 1_501_500]);
+                }
+                let s = service(doc, v);
+                let result = cut(&s, args(vec![removal]), true);
+                ok(&result);
+                assert!(content(&result)["extent_changes"]["measured"].is_null());
+                content(&result)["removals"][0]["cut"].clone()
+            };
+            let expected = remove(base.clone(), 1);
+            if fixed {
+                assert_eq!(expected, json!([30, 45]));
+            }
+            let mut divided = base;
+            Operation::SplitClip {
+                clip: ClipId(1),
+                at: TimeCode(split),
+            }
+            .apply(&mut divided)
+            .unwrap();
+            assert_eq!(
+                remove(divided, 2),
+                expected,
+                "split at {split} on {fps}/1001"
+            );
+        }
+    }
+
+    #[test]
     fn dq_tools_remove_the_first_word_after_a_mixed_rate_split() {
         let mut doc = document(
             Rational::new(30, 1).unwrap(),
