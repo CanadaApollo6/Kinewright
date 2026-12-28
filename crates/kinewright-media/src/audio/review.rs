@@ -428,6 +428,13 @@ mod tests {
                 span(&[22], 26_000..39_600, 28_000..41_600),
             ]
         );
+
+        doc.tracks[0].clips[2].enabled_curve = Some(Box::new(enabled(&[(0, 1), (2, 0), (4, 1)])));
+        doc.validate().unwrap();
+        assert_eq!(
+            review_audio_spans(&doc, frames(15, 20)).unwrap(),
+            vec![span(&[22], 34_000..40_000, 35_200..41_200)]
+        );
     }
 
     #[test]
