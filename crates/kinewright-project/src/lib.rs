@@ -57,6 +57,7 @@ mod editorial_store;
 pub mod review_job;
 pub mod studio_records;
 pub mod studio_store;
+pub mod take_choice;
 // JA-1 S3 C5 fix 2
 pub mod voice_ingress;
 pub mod voice_store;

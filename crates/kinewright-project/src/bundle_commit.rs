@@ -47,6 +47,10 @@ pub struct BundleCommit;
 #[derive(Clone, Copy)]
 pub(crate) enum PublicationView<'a> {
     Capture(&'a crate::operation_actor::CapturedHistory),
+    Fork(
+        &'a crate::operation_actor::CapturedHistory,
+        &'a BranchCheckpoint,
+    ),
     Continuity(
         &'a crate::operation_actor::CapturedHistory,
         crate::operation_history::SnapshotIdentity,
@@ -64,13 +68,15 @@ pub(crate) enum PublicationView<'a> {
     Frozen(
         &'a crate::ProjectAttachment,
         &'a crate::operation_actor::AcceptedCut,
-        &'a BTreeSet<ObjectRef>,
+        &'a crate::bundle_records::BranchId,
     ),
 }
 impl PublicationView<'_> {
     fn revision(self) -> kinewright_core::TimelineRevision {
         match self {
-            Self::Capture(capture) | Self::Continuity(capture, _) => capture.change.revision,
+            Self::Capture(capture) | Self::Fork(capture, _) | Self::Continuity(capture, _) => {
+                capture.change.revision
+            }
             Self::Snapshot(_, revision) => revision,
             Self::Prepared(update) | Self::Reinstall(update, _) => update.revision(),
             Self::Selection(selection) => selection.restore.cut.change().revision,
@@ -87,7 +93,8 @@ impl PublicationView<'_> {
         if let Some(prior) = prior {
             sources.insert(prior.owner_ref.clone());
         }
-        if let Self::Capture(capture) | Self::Continuity(capture, _) = self {
+        if let Self::Capture(capture) | Self::Fork(capture, _) | Self::Continuity(capture, _) = self
+        {
             sources.extend(
                 capture
                     .snapshot
@@ -110,8 +117,8 @@ impl PublicationView<'_> {
         if let Self::Selection(selection) = self {
             sources.insert(selection.restore.checkpoint.owner_ref.clone());
         }
-        if let Self::Frozen(_, _, references) = self {
-            sources.extend(references.iter().cloned());
+        if let Self::Frozen(_, _, source) = self {
+            sources.insert(bundle.checkpoint(source)?.owner_ref.clone());
         }
         let bindings = crate::operation_publication::bindings(&bundle.store, &sources, inputs)?;
         match self {
@@ -119,12 +126,14 @@ impl PublicationView<'_> {
                 .seal_selection(cut, &bundle.store, bindings)
                 .map_err(crate::bundle::operation_error),
 
-            Self::Capture(capture) | Self::Continuity(capture, _) => capture
-                .snapshot
-                .persist_checkpoint(&mut bundle.store, |resource| {
-                    Ok(bindings.get(resource).cloned())
-                })
-                .map_err(BundleError::from),
+            Self::Capture(capture) | Self::Fork(capture, _) | Self::Continuity(capture, _) => {
+                capture
+                    .snapshot
+                    .persist_checkpoint(&mut bundle.store, |resource| {
+                        Ok(bindings.get(resource).cloned())
+                    })
+                    .map_err(BundleError::from)
+            }
             Self::Snapshot(snapshot, _) => snapshot
                 .persist_checkpoint(&mut bundle.store, |resource| {
                     Ok(bindings.get(resource).cloned())
@@ -684,10 +693,22 @@ impl BundleCommit {
     pub(crate) fn publish_branch(
         bundle: &mut ProjectBundle,
         capture: &crate::operation_actor::CapturedHistory,
-        inputs: &ObjectRef,
+        base: &BranchCheckpoint,
         branch: &crate::bundle_records::BranchId,
     ) -> Result<BundleSaveReport, BundleError> {
-        Self::publish_capture(bundle, capture, inputs, branch)
+        Self::publish_branch_impl(
+            bundle,
+            Some(PublicationView::Fork(capture, base)),
+            &base.input_manifest_ref,
+            branch,
+            None,
+            false,
+            &[],
+            None,
+            None,
+            None,
+        )?
+        .published()
     }
     pub(crate) fn publish_selection(
         bundle: &mut ProjectBundle,
@@ -739,13 +760,13 @@ impl BundleCommit {
         bundle: &mut ProjectBundle,
         attachment: &crate::ProjectAttachment,
         cut: &crate::operation_actor::AcceptedCut,
-        sources: &BTreeSet<ObjectRef>,
+        source: &crate::bundle_records::BranchId,
         inputs: &ObjectRef,
         branch: &crate::bundle_records::BranchId,
     ) -> Result<BundleSaveReport, BundleError> {
         Self::publish_branch_impl(
             bundle,
-            Some(PublicationView::Frozen(attachment, cut, sources)),
+            Some(PublicationView::Frozen(attachment, cut, source)),
             inputs,
             branch,
             None,
@@ -859,9 +880,13 @@ impl BundleCommit {
         preparation: Option<&crate::store::PublicationFence>,
     ) -> Result<BranchPublication, BundleError> {
         #[cfg(any(test, feature = "test-util"))]
-        if matches!(view, Some(PublicationView::Capture(_))) {
+        if matches!(
+            view,
+            Some(PublicationView::Capture(_) | PublicationView::Fork(..))
+        ) {
             crate::test_hook("history_selected");
         }
+        let source_branch = branch_id;
         let copy_branch = bundle.prepare_plain_copy(branch_id)?;
         let branch_id = copy_branch.as_ref().unwrap_or(branch_id);
         let manual_branch_id = selection.map_or_else(
@@ -936,14 +961,28 @@ impl BundleCommit {
             let mut checkpoint = prior
                 .clone()
                 .ok_or_else(|| BundleError::Corrupt("metadata checkpoint missing".into()))?;
-            if stream
+            let reading = bundle
+                .pending_metadata
                 .as_ref()
-                .is_some_and(|next| checkpoint.stream.as_ref() != Some(next))
+                .and_then(|m| m.take_map.as_ref());
+            if let Some(map) = reading {
+                if checkpoint.take_map_revision_ref.is_some()
+                    || branch_id != &bundle.manual_branch_id
+                {
+                    return Err(BundleError::HistoryChanged);
+                }
+                checkpoint.take_map_revision_ref = Some(map.clone());
+            }
+            if reading.is_some()
+                || stream
+                    .as_ref()
+                    .is_some_and(|next| checkpoint.stream.as_ref() != Some(next))
                 || checkpoint.input_manifest_ref != *inputs
             {
                 // Binding or renewing an empty stream accepts no edit. Keep the
                 // person's submitted-note head while publishing the new stream.
-                if checkpoint.input_manifest_ref != *inputs
+                if reading.is_some()
+                    || checkpoint.input_manifest_ref != *inputs
                     || stream.as_ref().is_some_and(|next| next.sequence() != 0)
                 {
                     checkpoint.head_id = HeadId::fresh()?;
@@ -963,6 +1002,15 @@ impl BundleCommit {
         } else {
             let view = view.ok_or(BundleError::HistoryBarrierInvariant)?;
             let owner = view.seal(bundle, inputs, prior.as_ref())?;
+            let take_map = match view {
+                PublicationView::Fork(_, base) => Some(base),
+                PublicationView::Selection(selection) => Some(&selection.restore.checkpoint),
+                PublicationView::Frozen(_, _, source) => Some(bundle.checkpoint(source)?),
+                // Save As keeps the task checkpoint and redirects its manual cut.
+                _ if copy_branch.is_some() => Some(bundle.checkpoint(source_branch)?),
+                _ => prior.as_ref(),
+            }
+            .and_then(|checkpoint| checkpoint.take_map_revision_ref.clone());
             let continuity = match view {
                 PublicationView::Continuity(_, source) => {
                     prior.as_ref().is_some_and(|p| p.identity == source)
@@ -972,6 +1020,7 @@ impl BundleCommit {
             let head = if continuity
                 || prior.as_ref().is_some_and(|p| {
                     p.identity == owner.identity
+                        && p.take_map_revision_ref == take_map
                         && p.input_manifest_ref == *inputs
                         && p.stream == stream
                 }) {
@@ -994,7 +1043,7 @@ impl BundleCommit {
                         .or_else(|| manual_batch.last().map(|e| e.id.clone()))
                         .or_else(|| bundle.pending_command.as_ref().map(|e| e.id.clone()))
                         .or_else(|| prior.as_ref().and_then(|p| p.command_cut.clone())),
-                    take_map: None,
+                    take_map,
                     stream,
                 },
                 &owner,

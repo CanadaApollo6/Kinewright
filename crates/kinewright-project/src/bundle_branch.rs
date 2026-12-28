@@ -82,10 +82,8 @@ impl ProjectBundle {
         let cut = attachment
             .freeze()
             .map_err(crate::bundle::operation_error)?;
-        let sources =
-            std::collections::BTreeSet::from([self.checkpoint(source)?.owner_ref.clone()]);
         let publication =
-            BundleCommit::publish_frozen_branch(self, &attachment, &cut, &sources, &inputs, &id);
+            BundleCommit::publish_frozen_branch(self, &attachment, &cut, source, &inputs, &id);
         // Publication failure cannot have accepted child work: the fork has not
         // been returned. Release synchronously before either answer is visible.
         attachment

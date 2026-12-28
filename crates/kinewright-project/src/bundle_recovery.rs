@@ -19,6 +19,7 @@ use std::{
 
 mod checkpoint;
 mod publication;
+mod readings;
 pub(crate) use publication::{OwnerProof, ProjectionRef};
 mod restore;
 pub use checkpoint::{UndoHistoryUnavailable, VerifiedCheckpointRecovery};
@@ -175,6 +176,7 @@ pub(crate) fn base_apis() -> BTreeMap<String, u32> {
 pub(crate) fn supported_apis() -> BTreeMap<String, u32> {
     let mut apis = base_apis();
     apis.insert("studio".into(), 1);
+    apis.insert("take-choice".into(), 1);
     apis.insert("orchestration".into(), 1);
     apis.insert("manual-switch".into(), 1);
     apis.insert("host-switch".into(), 1);
@@ -314,18 +316,26 @@ fn decode_for_read<T: DeserializeOwned>(
     drop(shadow);
     Ok(value.hold(typed))
 }
-fn validate_switch_receipts(
+fn validate_receipt_bindings(
     namespace: &ProjectNamespace,
     ledger: &crate::receipts::ReceiptLedger,
     manifest: &StoreManifest,
     usage: &Arc<Mutex<StorageUsage>>,
     fields: &mut BTreeSet<String>,
     limits: &StorageLimits,
+    memo: &mut VerifiedIdentityMemo,
 ) -> Result<(), BundleError> {
     if ledger.has_switch() && manifest.required_apis.get("host-switch") != Some(&1) {
         return Err(BundleError::Unsupported("host-switch declaration".into()));
     }
     for receipt in ledger.detailed.iter().chain(&ledger.retired) {
+        if let crate::receipts::ReceiptResult::Metadata {
+            result: crate::studio_records::MetadataResult::Reading(reference),
+        } = &receipt.result
+        {
+            let binding = readings::proof(namespace, reference, usage, limits, memo)?;
+            binding.map.verify_receipt(receipt, binding.generation)?;
+        }
         if let crate::receipts::ReceiptResult::Switch { result } = &receipt.result {
             for branch in [&result.old, &result.new] {
                 let checkpoint = read_record::<BranchCheckpoint>(
@@ -658,6 +668,7 @@ fn account_graph_storage(
         limits,
         memo,
     )?;
+    crate::take_choice::validate_inventory(&accounted.objects)?;
     let inventory_bytes = namespace
         .read(&inventory_path()?, limits.control_bytes)?
         .map_or(0, |b| b.len() as u64);
@@ -959,6 +970,12 @@ pub(crate) fn read_graph<N: Borrow<ProjectNamespace>>(
             }};
         }
         match reference.record_kind {
+            RecordKind::TakeMap => {
+                admit!(crate::take_choice::TakeMap);
+            }
+            RecordKind::TakeEvidence => {
+                admit!(crate::take_choice::TakeEvidence);
+            }
             RecordKind::VersionIndex => {
                 admit!(crate::studio_records::VersionIndex);
             }
@@ -1078,7 +1095,15 @@ pub(crate) fn read_graph<N: Borrow<ProjectNamespace>>(
             }
             RecordKind::ReceiptIndex => {
                 let value = admit!(crate::receipts::ReceiptLedger);
-                validate_switch_receipts(namespace, &value, &manifest, usage, &mut fields, limits)?;
+                validate_receipt_bindings(
+                    namespace,
+                    &value,
+                    &manifest,
+                    usage,
+                    &mut fields,
+                    limits,
+                    &mut memo,
+                )?;
             }
             RecordKind::IssuerState => {
                 let _value =
@@ -1125,6 +1150,7 @@ pub(crate) fn read_graph<N: Borrow<ProjectNamespace>>(
             }
         }
     }
+    readings::validate_retained(namespace, root, &manifest, usage, limits, &mut memo)?;
     validate_studio_records(namespace, root, usage, limits)?;
     if fields != manifest.required_fields {
         return Err(BundleError::Unsupported(

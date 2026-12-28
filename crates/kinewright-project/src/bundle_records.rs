@@ -133,6 +133,8 @@ impl RecordKind {
                 | Self::StoreManifest
                 | Self::InputManifest
                 | Self::InputChunkTable
+                | Self::TakeEvidence
+                | Self::TakeMap
                 | Self::ReceiptIndex
                 | Self::IssuerState
                 | Self::VersionIndex

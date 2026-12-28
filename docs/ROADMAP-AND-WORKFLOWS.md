@@ -360,8 +360,9 @@ A specific need on the next video can bring a later priority forward.
 
 Job A is the furthest along. Studio (JA-1) is built on Linux through stage S6, with the S7
 practice video still to do. An agent can match a script to every complete
-take in transcribed recordings (JA-4). Saved take choices and person separation (JA-2) are
-designed but not started.
+take in transcribed recordings (JA-4). The local Project API can [remember one reading](JA4-TAKE-CHOICE.md#remember-one-reading-in-a-saved-cut)
+and check whether an edit cuts into its words. Studio controls for those choices and person separation
+(JA-2) are still pending.
 
 PF1-H item H-T (talk-playback holds) belongs to job A. CC8 HDR and the rest of PF1-H stay
 in the background lane.

@@ -359,12 +359,7 @@ impl Ja1EditingSession {
         let capture = core
             .capture_state()
             .map_err(crate::bundle::operation_error)?;
-        crate::bundle_commit::BundleCommit::publish_branch(
-            bundle,
-            &capture,
-            &checkpoint.input_manifest_ref,
-            &branch,
-        )?;
+        crate::bundle_commit::BundleCommit::publish_branch(bundle, &capture, &checkpoint, &branch)?;
         drop(capture);
         bundle.attach_core(&core)?;
         let guard = DurableBranchSessionGuard {

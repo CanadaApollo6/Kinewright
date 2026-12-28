@@ -508,6 +508,7 @@ pub(crate) enum PendingReviewUpdate {
 
 #[derive(Default)]
 pub(crate) struct ValidatedMetadataUpdate {
+    pub(crate) take_map: Option<ObjectRef>,
     pub(crate) versions: Option<ObjectRef>,
     pub(crate) feedback: Option<ObjectRef>,
     pub(crate) approved_rulebook: Option<ObjectRef>,
@@ -578,10 +579,22 @@ pub struct PinnedSubmittedBatch {
     _charges: Vec<StorageReservation>,
 }
 
+#[derive(Clone, Copy)]
+enum MetadataPayload<'a> {
+    Studio(&'a MetadataUpdate),
+    Reading(&'a crate::take_choice::RememberReading),
+}
+
 impl MetadataEnvelope {
     pub fn receipt_envelope(
         &self,
         update: &MetadataUpdate,
+    ) -> Result<CommandEnvelope, BundleError> {
+        self.payload_envelope(update)
+    }
+    pub(crate) fn payload_envelope(
+        &self,
+        update: &impl serde::Serialize,
     ) -> Result<CommandEnvelope, BundleError> {
         bounded(update, StorageLimits::default().command_bytes)?;
         let bytes = serde_json::to_vec(update).map_err(|e| BundleError::Corrupt(e.to_string()))?;
@@ -940,10 +953,6 @@ impl ProjectBundle {
             MetadataPublicationOutcome::Committed(_) => Err(BundleError::HistoryChanged),
         }
     }
-    #[allow(
-        clippy::too_many_lines,
-        reason = "one metadata cut validates, stages and rolls back its issuer and inputs"
-    )]
     fn metadata_publication(
         &mut self,
         envelope: &MetadataEnvelope,
@@ -975,8 +984,50 @@ impl ProjectBundle {
         if !allowed || envelope.project_id != self.project_id {
             return Err(BundleError::Identity("metadata scope/project".into()));
         }
-        bounded(update, self.store.limits().command_bytes)?;
-        let command = envelope.receipt_envelope(update)?;
+        self.publish_payload(envelope, MetadataPayload::Studio(update), admitted, mode)
+    }
+    pub(crate) fn publish_reading(
+        &mut self,
+        envelope: &MetadataEnvelope,
+        reading: &crate::take_choice::RememberReading,
+    ) -> Result<ReceiptLookup, BundleError> {
+        self.with_person_publication(|bundle| {
+            bundle
+                .publish_payload(
+                    envelope,
+                    MetadataPayload::Reading(reading),
+                    None,
+                    MetadataPublicationMode::Commit,
+                )?
+                .committed()
+        })
+    }
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one metadata cut owns admission and rollback"
+    )]
+    fn publish_payload(
+        &mut self,
+        envelope: &MetadataEnvelope,
+        payload: MetadataPayload<'_>,
+        admitted: Option<(ValidatedMetadataUpdate, MetadataResult)>,
+        mode: MetadataPublicationMode<'_>,
+    ) -> Result<MetadataPublicationOutcome, BundleError> {
+        let (command, generation, change) = match payload {
+            MetadataPayload::Studio(update) => {
+                bounded(update, self.store.limits().command_bytes)?;
+                (
+                    envelope.receipt_envelope(update)?,
+                    update.expected_root_generation,
+                    Some(&update.change),
+                )
+            }
+            MetadataPayload::Reading(reading) => (
+                reading.command(envelope, &self.store)?,
+                reading.expected_root_generation,
+                None,
+            ),
+        };
         let lookup = if !self.issuers.contains_key(&envelope.id.issuer)
             && self
                 .prepared_metadata_authorities
@@ -992,7 +1043,7 @@ impl ProjectBundle {
         if self.unsettled || self.pending_command.is_some() || self.pending_metadata.is_some() {
             return Err(BundleError::Unsettled);
         }
-        if update.expected_root_generation != self.generation
+        if generation != self.generation
             || envelope.target_branch != self.manual_branch_id
             || envelope.expected_head.as_ref() != self.manual_head()
             || envelope.owner_epoch != self.store.owner_epoch()
@@ -1010,15 +1061,15 @@ impl ProjectBundle {
             .filter(|i| !i.retired && i.next_sequence == envelope.id.sequence)
             .cloned()
             .ok_or_else(|| BundleError::Identity("metadata issuer sequence".into()))?;
-        let admission = match &update.change {
-            MetadataChange::OrchestrationUpdate { transition, .. } => {
+        let admission = match change {
+            Some(MetadataChange::OrchestrationUpdate { transition, .. }) => {
                 self.validate_run_publication_binding(envelope, transition)?;
                 self.run_admission(transition, true)?
             }
             _ => None,
         };
         if let Some(admission) = &admission
-            && !matches!(&update.change, MetadataChange::OrchestrationUpdate { transition, .. } if admission.matches_update(transition))
+            && !matches!(change, Some(MetadataChange::OrchestrationUpdate { transition, .. }) if admission.matches_update(transition))
         {
             return Err(BundleError::HistoryBarrierInvariant);
         }
@@ -1049,7 +1100,7 @@ impl ProjectBundle {
                 .prepared_metadata_authorities
                 .remove_entry(&envelope.id.issuer);
             let grant = (|| {
-                if let MetadataChange::OrchestrationUpdate { transition, .. } = &update.change
+                if let Some(MetadataChange::OrchestrationUpdate { transition, .. }) = change
                     && let Some((_, prepared)) = &authority
                 {
                     if transition.envelope().authority.grant_ref != prepared.reference {
@@ -1070,7 +1121,7 @@ impl ProjectBundle {
                 bundle.prepared_metadata_authorities.insert(id, authority);
             }
             let result = grant.and_then(|()| {
-                bundle.finish_metadata_publication(envelope, update, &command, admitted, mode)
+                bundle.finish_metadata_publication(envelope, payload, &command, admitted, mode)
             });
             let preparing = mode.preparing();
             if !preparing && result.is_ok() {
@@ -1113,7 +1164,7 @@ impl ProjectBundle {
     fn finish_metadata_publication(
         &mut self,
         envelope: &MetadataEnvelope,
-        update: &MetadataUpdate,
+        payload: MetadataPayload<'_>,
         command: &CommandEnvelope,
         admitted: Option<(ValidatedMetadataUpdate, MetadataResult)>,
         mode: MetadataPublicationMode<'_>,
@@ -1126,9 +1177,14 @@ impl ProjectBundle {
             return Err(BundleError::Capacity("metadata receipts/pending"));
         }
         let reservation = self.store.reserve(0, command.encoded_bytes()?, false)?;
-        let (validated, result) = match admitted {
-            Some(admitted) => admitted,
-            None => self.validate_metadata(envelope, update)?,
+        let (validated, result) = match payload {
+            MetadataPayload::Studio(update) => match admitted {
+                Some(admitted) => admitted,
+                None => self.validate_metadata(envelope, update)?,
+            },
+            MetadataPayload::Reading(reading) => {
+                self.stage_reading(envelope, reading, command.digest()?)?
+            }
         };
         if mode.preparing() && !validated.task_checkpoints.is_empty() {
             return Err(BundleError::HistoryBarrierInvariant);
@@ -1428,6 +1484,9 @@ pub(crate) fn add_required_apis(
     kinds: impl Iterator<Item = RecordKind>,
 ) {
     for kind in kinds {
+        if matches!(kind, RecordKind::TakeMap | RecordKind::TakeEvidence) {
+            apis.insert("take-choice".into(), 1);
+        }
         if matches!(
             kind,
             RecordKind::VersionIndex
