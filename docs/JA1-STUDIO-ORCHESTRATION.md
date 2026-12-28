@@ -878,9 +878,16 @@ Saving requires two free version slots. If the save fails, use **Retry saving A/
 The writer checks which versions reached disk before it writes again. Repeating a save
 after a lost reply or restart returns the same two version numbers.
 
-Saving leaves the current edit, selection and note status unchanged. Open **Versions**
-to inspect either cut. Use **Current edit** to return to the manual cut or **Edit a copy**
-to start a new working edit from the selected version.
+In **Run details**, choose **Play A/B** below the two version numbers. Playback starts
+near the note’s frame on the submitted cut. Press **A** for Before or **B** for After.
+**Esc** returns to the same edit or selected version, paused at the original playhead.
+Both comparison stills stay in place. Finish any recording, including a spoken note,
+before starting A/B playback. If either version fails to open, choose **Play A/B** again
+to retry.
+
+Saving and comparing leave the manual edit and the note’s review status unchanged.
+To work from the proposal, open **Versions**, select the After version and choose
+**Edit a copy**. **Current edit** returns to the manual cut.
 
 ## 8. Agent surface, scoped tasks and run behavior
 

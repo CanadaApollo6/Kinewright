@@ -914,6 +914,7 @@ impl HostAttachment {
             | Action::StudioRulebook { .. }
             | Action::StudioManualPlayback(_)
             | Action::StudioSelect(_)
+            | Action::StudioCompare(_)
             | Action::StudioNotificationSelect(_)
             | Action::StudioEditCopy(_) => {
                 return Err(BundleError::HistoryChanged);

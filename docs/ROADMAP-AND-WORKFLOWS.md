@@ -77,7 +77,7 @@ should be able to pick up any proposed edit, inspect it, change it and undo it.
 
 ### Where each area stands
 
-As of 2026-12-27, in the same order. Each row still needs a real edit by Riel.
+As of 2026-12-28, in the same order. Each row still needs a real edit by Riel.
 
 | Area | In the editor now | Next |
 | --- | --- | --- |
@@ -89,7 +89,14 @@ As of 2026-12-27, in the same order. Each row still needs a real edit by Riel.
 | Colour finishing | Compare and match SDR shots, track colour windows, [grade HDR and export HLG or SDR](HDR-EDITING.md) | Verify YouTube HDR recognition and finish the precision and hardware checks |
 | Audio post | Mixing, loudness, [sample editing](AU7-SAMPLE-EDITING.md), [spectral repair](AU8-SPECTRAL-REPAIR.md) and [offline voice isolation](AU9-VOICE-ISOLATION.md) | Compare dialogue on a wider range of location recordings |
 | 3D and visual effects | [Particle clips](MO9-PARTICLES.md), [GLB models](BL1-3D-LAYERS.md#slice-1-a-model-on-footage), [playing screens and floor shadows](BL1-3D-LAYERS.md#slice-2-a-phone-with-a-playing-screen), [camera matching and motion blur](BL1-3D-LAYERS.md#slice-3-match-a-real-shot), [Blender renders](BL1-3D-LAYERS.md#render-from-blender) | — |
-| Agent intelligence | Agents find [complete takes](JA4-TAKE-CHOICE.md#what-is-built), [compare a reading with the cut](JA4-TAKE-CHOICE.md#compare-a-take-with-the-cut) and [check continuity across a cut](AGENT-EDITING-REVIEW.md#check-continuity-at-a-cut). Local chats receive [story goals, style and rejected choices](PROJECT-DECISIONS.md) from the editor. | Apply selected notes |
+| Agent intelligence | Agents find [complete takes](JA4-TAKE-CHOICE.md#what-is-built), [compare a reading with the cut](JA4-TAKE-CHOICE.md#compare-a-take-with-the-cut) and [check continuity across a cut](AGENT-EDITING-REVIEW.md#check-continuity-at-a-cut). Local chats receive [story goals, style and rejected choices](PROJECT-DECISIONS.md) from the editor. Studio can [compare an exposure proposal for one selected note](JA1-STUDIO-ORCHESTRATION.md#one-exposure-proposal-on-a-marked-shot). | Verify note interpretation on a real edit |
+
+The Studio check used a scripted Director and Colour task. The editor marked the
+second use of a recording, then shortened the opening. **Play A/B** in **Notes**
+compares the submitted cut with the exposure change at the remapped frame. This
+requires one selected note on an ungraded, unlayered main video clip at normal
+speed with the same source range. A live model’s interpretation of the request
+and the editor’s approval of the result remain untested.
 
 ### Motion graphics checkpoint
 

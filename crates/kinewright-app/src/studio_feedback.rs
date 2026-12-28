@@ -1388,8 +1388,8 @@ impl crate::studio::Studio {
 }
 
 impl VersionSave {
-    fn show(&self, ui: &mut egui::Ui) -> bool {
-        match self {
+    fn show(&self, ui: &mut egui::Ui, run: &RunId) -> Option<NoteAction> {
+        let save = match self {
             Self::Offered => ui.small_button("Save A/B versions").clicked(),
             Self::Retry => ui.small_button("Retry saving A/B versions").clicked(),
             Self::Unavailable => {
@@ -1405,9 +1405,13 @@ impl VersionSave {
                     ui.label(format!("{side} · {version}"))
                         .on_hover_text(key.version.as_str());
                 }
-                false
+                return ui
+                    .small_button("Play A/B")
+                    .clicked()
+                    .then(|| NoteAction::PlayExposureVersions(saved.clone()));
             }
-        }
+        };
+        save.then(|| NoteAction::SaveExposureVersions(run.clone()))
     }
 }
 
@@ -1440,9 +1444,7 @@ impl ExposureCheck {
             }
             Self::Verified(readout, save) => {
                 ui.label(readout);
-                return save
-                    .show(ui)
-                    .then(|| NoteAction::SaveExposureVersions(run.clone()));
+                return save.show(ui, run);
             }
         };
         ui.small_button(check)
@@ -2807,6 +2809,7 @@ enum NoteAction {
     Reopen(FeedbackBatchId),
     CheckExposure(RunId),
     SaveExposureVersions(RunId),
+    PlayExposureVersions(Box<ExposureVersions>),
     StartRun(FeedbackBatchId),
     Stop(RunId),
     Continue(RunId),
@@ -3748,6 +3751,10 @@ impl KinewrightApp {
                     self.focused_mut().studio.feedback.message = Some(why.into());
                 }
             }
+            Some(NoteAction::PlayExposureVersions(pair)) => match self.feedback_boundary() {
+                Ok(()) => self.play_exposure_versions(*pair),
+                Err(why) => self.focused_mut().studio.feedback.message = Some(why.into()),
+            },
             Some(NoteAction::SaveExposureVersions(run)) => {
                 match self.with_feedback(|_, port| port.save_exposure_versions(&run)) {
                     Ok(reply) => self.focused_mut().studio.exposure_saved(&run, reply),

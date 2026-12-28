@@ -11,13 +11,15 @@ use crate::{
 };
 use crossbeam_channel::{Receiver, TryRecvError};
 use eframe::egui::{self, Key, RichText};
-use kinewright_agent::BranchComparison;
-use kinewright_core::{AgentCancel, CompositeId, Document, Rational, TimeCode, TimelineRevision};
+use kinewright_agent::{BranchComparison, writer_host::ExposureVersions};
+use kinewright_core::{
+    AgentCancel, CompositeId, Document, FrameStamp, Rational, TimeCode, TimelineRevision,
+};
 use kinewright_media::{
     ComparisonPlayer, ComparisonSide as Side, PreparedComparison, SessionMedia,
     owned_io::{LifetimeGuard, PlaybackInputs},
 };
-use kinewright_project::studio_store::FrozenContext;
+use kinewright_project::{bundle::BundleError, studio_store::FrozenContext};
 use neighbors::{Direction, Neighbors};
 use std::{
     sync::{
@@ -52,11 +54,41 @@ enum Cuts {
     },
 }
 
+impl Cuts {
+    fn studio(contexts: [Arc<PresentationContext>; 2], owners: [Arc<FrozenContext>; 2]) -> Self {
+        Self::Studio {
+            contexts: contexts.map(Identity),
+            owners: owners.map(Identity),
+        }
+    }
+}
+
 #[derive(PartialEq)]
-struct LoopKey {
+struct Programme {
     project: u64,
     revision: TimelineRevision,
     timeline: CompositeId,
+}
+
+impl Programme {
+    fn of(session: &crate::project::ProjectSession) -> Self {
+        Self {
+            project: session.id,
+            revision: session.revision,
+            timeline: session.open_timeline(),
+        }
+    }
+
+    fn current(&self, app: &KinewrightApp) -> bool {
+        app.projects
+            .get(app.focused_project)
+            .is_some_and(|session| *self == Self::of(session))
+    }
+}
+
+#[derive(PartialEq)]
+struct LoopKey {
+    programme: Programme,
     centre: TimeCode,
     cuts: Cuts,
 }
@@ -69,14 +101,7 @@ struct Origin {
 
 impl Origin {
     fn current(&self, app: &KinewrightApp) -> bool {
-        app.projects
-            .get(app.focused_project)
-            .is_some_and(|project| {
-                self.key.project == project.id
-                    && project.revision == self.key.revision
-                    && project.open_timeline() == self.key.timeline
-                    && app.playback.stamp().epoch == self.epoch
-            })
+        self.key.programme.current(app) && self.epoch == app.playback.stamp().epoch
     }
     // Query the branch once when accepting a render, outside the repaint loop.
     fn matches_branch(&self, app: &KinewrightApp) -> bool {
@@ -259,12 +284,103 @@ impl Sources {
     }
 }
 
+/// Read both snapshots on the attachment worker. Neither one becomes the
+/// programme selection, even briefly, and the editor's stills stay independent.
+pub(crate) struct SavedRequest {
+    pair: ExposureVersions,
+    programme: Programme,
+    stamp: FrameStamp,
+    position: TimeCode,
+}
+
+pub(crate) struct SavedPlayback {
+    request: SavedRequest,
+    cuts: Result<Cuts, BundleError>,
+}
+
+impl SavedRequest {
+    pub(crate) fn load(self, attachment: &crate::ja1_attachment::Ja1Attachment) -> SavedPlayback {
+        let cuts = self.read_cuts(attachment);
+        SavedPlayback {
+            request: self,
+            cuts,
+        }
+    }
+
+    fn read_cuts(
+        &self,
+        attachment: &crate::ja1_attachment::Ja1Attachment,
+    ) -> Result<Cuts, BundleError> {
+        let read = |key| {
+            let owner = Arc::new(attachment.studio_context(key)?);
+            let context = Arc::new(PresentationContext {
+                snapshot: owner.snapshot.descriptor.key.clone(),
+                inputs: owner.playback_inputs()?,
+            });
+            Ok::<_, BundleError>((context, owner))
+        };
+        let (a, before) = read(&self.pair.before)?;
+        let (b, after) = read(&self.pair.after)?;
+        Ok(Cuts::studio([a, b], [before, after]))
+    }
+}
+
+impl SavedPlayback {
+    pub(crate) fn start(self, app: &mut KinewrightApp, ctx: &egui::Context) {
+        let request = self.request;
+        if !request.programme.current(app)
+            || request.stamp != app.playback.stamp()
+            || !app.comparison_allowed()
+        {
+            return;
+        }
+        // A final position can arrive after Pause. A seek or scrub would
+        // have changed the stamp, so keep the frame shown at the click.
+        match self.cuts {
+            Ok(cuts) => {
+                let key = app.loop_key(TimeCode(request.pair.frame), cuts);
+                if let Some(sources) = app.loop_sources(&key) {
+                    app.set_program_position(request.position);
+                    app.open_paused_comparison(ctx, key, sources);
+                }
+            }
+            Err(error) => {
+                if app.program_position() != request.position {
+                    app.seek_to(request.position);
+                }
+                let why = match error {
+                    BundleError::MediaProbeTimedOut { .. } => "Opening the comparison timed out.",
+                    BundleError::Capacity(_) => "Not enough room to open both versions.",
+                    _ => "Could not open both versions.",
+                };
+                app.focused_mut().studio.feedback.message = Some(why.into());
+            }
+        }
+    }
+}
+
 impl KinewrightApp {
+    pub(crate) fn play_exposure_versions(&mut self, pair: ExposureVersions) {
+        if !self.comparison_allowed() {
+            return;
+        }
+        // Play can already be queued before the UI sees the Playing event.
+        self.pause_for_comparison();
+        self.focused_mut().studio.feedback.message = None;
+        let request = SavedRequest {
+            pair,
+            programme: Programme::of(self.focused()),
+            stamp: self.playback.stamp(),
+            position: self.program_position(),
+        };
+        self.start_ja1(crate::ja1_attachment::Action::StudioCompare(Box::new(
+            request,
+        )));
+    }
+
     fn loop_key(&self, centre: TimeCode, cuts: Cuts) -> LoopKey {
         LoopKey {
-            project: self.focused().id,
-            revision: self.focused().revision,
-            timeline: self.focused().open_timeline(),
+            programme: Programme::of(self.focused()),
             centre,
             cuts,
         }
@@ -310,7 +426,7 @@ impl KinewrightApp {
                     media: [media(live)?, media(candidate)?],
                     previews: [live, candidate].map(|cut| Preview::resolve(&cut.0)),
                     labels: [
-                        format!("Live edit · r{}", key.revision),
+                        format!("Live edit · r{}", key.programme.revision),
                         format!("Agent branch · r{revision}"),
                     ],
                     owners: None,
@@ -368,13 +484,7 @@ impl KinewrightApp {
         owners: [Arc<FrozenContext>; 2],
         at: TimeCode,
     ) {
-        let key = self.loop_key(
-            at,
-            Cuts::Studio {
-                contexts: contexts.map(Identity),
-                owners: owners.map(Identity),
-            },
-        );
+        let key = self.loop_key(at, Cuts::studio(contexts, owners));
         if ui
             .button("Play A/B")
             .on_hover_text("Compare both versions from near the frame kept for B")
@@ -466,18 +576,40 @@ impl KinewrightApp {
         Phase::Rendering(rx)
     }
 
-    fn start_comparison(&mut self, ctx: &egui::Context, key: LoopKey) {
-        if self.comparison.is_some() {
-            return;
+    fn comparison_allowed(&mut self) -> bool {
+        if !matches!(self.recording, crate::recording::Recorder::Idle)
+            || self.focused().studio.voice.is_recording()
+        {
+            let why = "Finish recording before starting A/B playback.";
+            self.status = why.into();
+            if self.focused().studio.tab == crate::studio::Tab::Notes {
+                self.focused_mut().studio.feedback.message = Some(why.into());
+            }
+            return false;
         }
-        if !matches!(self.recording, crate::recording::Recorder::Idle) {
-            self.status = "Finish recording before starting A/B playback.".into();
+        self.comparison.is_none()
+    }
+
+    fn pause_for_comparison(&mut self) {
+        self.edit_loop = None;
+        self.pending_resume = None;
+        self.resume_after_scrub = false;
+        self.playback.pause();
+        self.playing = false;
+    }
+
+    fn start_comparison(&mut self, ctx: &egui::Context, key: LoopKey) {
+        if !self.comparison_allowed() {
             return;
         }
         let Some(sources) = self.loop_sources(&key) else {
             return;
         };
-        self.edit_loop = None;
+        self.pause_for_comparison();
+        self.open_paused_comparison(ctx, key, sources);
+    }
+
+    fn open_paused_comparison(&mut self, ctx: &egui::Context, key: LoopKey, sources: Sources) {
         let centre = key.centre;
         let Slot {
             key,
@@ -491,10 +623,6 @@ impl KinewrightApp {
             progress: Arc::default(),
         });
         let position = self.program_position();
-        self.pending_resume = None;
-        self.resume_after_scrub = false;
-        self.playback.pause();
-        self.playing = false;
         self.branch_review_generation += 1;
         let origin = Origin {
             key,

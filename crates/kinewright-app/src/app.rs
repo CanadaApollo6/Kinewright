@@ -1289,6 +1289,7 @@ impl KinewrightApp {
         }
         let focused = self.focused_project;
         let mut changed = false;
+        let mut comparison = None;
         for (index, session) in self.projects.iter_mut().enumerate() {
             if session
                 .ja1
@@ -1322,9 +1323,16 @@ impl KinewrightApp {
                 session.ja1_job_notice = None;
                 match job.join() {
                     Ok(mut attachment) => {
+                        let ready = attachment.studio_comparison_ready.take();
                         if index == focused {
-                            self.status.clone_from(&attachment.message);
-                            changed = true;
+                            // Reading the comparison leaves the attachment unchanged.
+                            // Its prior message may predate a playback error.
+                            if let Some(ready) = ready {
+                                comparison = Some(ready);
+                            } else {
+                                self.status.clone_from(&attachment.message);
+                                changed = true;
+                            }
                         }
                         if let Some(asset) = attachment.imported_media.take() {
                             session.pending_timeline_adds.push(asset);
@@ -1397,6 +1405,9 @@ impl KinewrightApp {
                 self.playback.request_frame(self.focused().position);
             }
         }
+        if let Some(ready) = comparison {
+            ready.start(self, ctx);
+        }
     }
     fn show_ja1(&mut self, ctx: &egui::Context) {
         if self.focused().checkpoint_recovery.is_some() {
@@ -1418,7 +1429,7 @@ impl KinewrightApp {
         if self.focused().ja1_job.is_some() {
             let notice = self.focused().ja1_job_notice.as_deref();
             egui::Modal::new(egui::Id::new("ja1-busy")).show(ctx, |ui| {
-                ui.label("Editing is read-only while your current work is saved and the selection or rescue is checked.");
+                ui.label("Editing is read-only.");
                 if let Some(notice) = notice {
                     ui.label(notice);
                 }
