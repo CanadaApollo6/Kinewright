@@ -276,6 +276,111 @@ fn check_manual_cut() {
     check_other_history();
 }
 
+#[test]
+fn current_edit_note_follows_the_chosen_use_after_publication() {
+    let temp = TempDirectory::new_in(&workspace_target_dir(), "feedback-repeated-shot");
+    let [red, _] = kinewright_project::c0_fixtures::build_c2_fixture_pair(temp.root()).unwrap();
+    let mut loaded = LoadedBundle::read(
+        &red.path,
+        &kinewright_project::operation_history::HistoryPool::new(
+            kinewright_project::operation_history::PoolLimits::default(),
+        ),
+    )
+    .unwrap();
+    let core = loaded.open_manual().unwrap();
+    let mut bundle = loaded.into_writer().unwrap();
+    let inputs = &red.media.manifest_ref;
+    let doc = &red.history.history().document;
+    let video = doc
+        .tracks
+        .iter()
+        .find(|t| t.kind == TrackKind::Video)
+        .unwrap();
+    let first = &video.clips[0];
+    let start = doc.clip_duration(first).unwrap();
+    assert!(matches!(
+        core.request(Command::Do(Operation::AddClip {
+            track: video.id,
+            asset: first.asset,
+            at: start,
+            source: first.source_range.clone(),
+        }))
+        .unwrap(),
+        Event::DocumentChanged { .. }
+    ));
+    let mut feedback = kept_by(&temp, &bundle);
+    let at = start.0 + 3;
+    let mut chosen = capture_cut(&core, bundle.manual_branch_id(), 1, at);
+    let mut unchosen = capture_cut(&core, bundle.manual_branch_id(), 1, at);
+    let Origin::Captured {
+        layers,
+        layer,
+        proof,
+        ..
+    } = &mut chosen.origin
+    else {
+        unreachable!()
+    };
+    assert_eq!(layers.len(), 1);
+    let second = layers[0].clip;
+    assert_ne!(second, first.id);
+    assert_eq!(*layer, None);
+    *layer = Some(0);
+    let original = serde_json::to_vec(proof).unwrap();
+    chosen.text = "Lift the second shot".into();
+    unchosen.text = "Check the pacing".into();
+    let chosen_id = chosen.comment.clone();
+    let unchosen_id = unchosen.comment.clone();
+    feedback.drafts.extend([chosen, unchosen]);
+    bundle.save(&core, inputs).unwrap();
+    let version = publish(&mut bundle);
+    let expected = bundle
+        .branch_lineage(bundle.manual_branch_id())
+        .unwrap()
+        .lineage()
+        .occurrences[&second]
+        .clone();
+    feedback.refresh(&bundle).unwrap();
+
+    let mut lossy = Lossy::new(&mut bundle);
+    lossy.after = 1;
+    assert!(matches!(
+        feedback.save(&mut lossy, &chosen_id),
+        Outcome::Unknown(_)
+    ));
+    drop(feedback);
+    assert!(matches!(
+        core.request(Command::Do(Operation::RippleInsertGap {
+            track: video.id,
+            at: start,
+            duration: TimeCode(5),
+        }))
+        .unwrap(),
+        Event::DocumentChanged { .. }
+    ));
+    bundle.save(&core, inputs).unwrap();
+    publish(&mut bundle);
+    let mut feedback = kept_by(&temp, &bundle);
+    feedback.resume(&mut bundle);
+    let general = saved_ref(feedback.save(&mut bundle, &unchosen_id), "unchosen");
+    assert!(bundle.revision(&general).unwrap().anchor.target.is_none());
+    let index = bundle.feedback_index().unwrap();
+    let [reference] = index.revisions[&chosen_id].as_slice() else {
+        panic!("retry must leave one revision")
+    };
+    let revision = bundle.revision(reference).unwrap();
+    assert_eq!(revision.anchor.snapshot, version);
+    assert_eq!(
+        bundle.evidence(&revision.frame_proof_ref).unwrap(),
+        original
+    );
+    let target = revision.anchor.target.unwrap();
+    assert_eq!(target.local_clip_id, second);
+    assert_eq!(target.occurrence_id, Some(expected));
+    let mapped = bundle.resolve(reference, &MapTarget::CurrentEdit).unwrap();
+    assert_eq!(mapped.candidates, [(second, at + 5)]);
+}
+
 /// Fix 1: two histories with the same document and journal length, and a forked
 /// branch. Only the published version's own branch and history acknowledge a draft.
 fn check_other_history() {
