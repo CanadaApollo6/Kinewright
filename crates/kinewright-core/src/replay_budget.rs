@@ -270,26 +270,24 @@ fn transport_clip_payload(clip: &Clip) -> Result<u64, BudgetError> {
     }
     Ok(bytes)
 }
-fn identity_owned_bytes(
-    created: &Vec<crate::ClipId>,
-    deleted: &Vec<crate::ClipId>,
-    deleted_tracks: &Vec<crate::TrackId>,
-    contents: &Vec<(crate::ClipId, ClipContent)>,
-    parent: Option<&Clip>,
-    results: &Vec<Clip>,
-) -> Result<u64, BudgetError> {
+fn identity_owned_bytes(effect: &crate::OperationIdentityEffect) -> Result<u64, BudgetError> {
     let mut bytes = sum([
-        transport_vector_bytes(created)?,
-        transport_vector_bytes(deleted)?,
-        transport_vector_bytes(deleted_tracks)?,
-        transport_vector_bytes(contents)?,
-        transport_vector_bytes(results)?,
-        parent.map_or(Ok(0), transport_clip_payload)?,
+        transport_vector_bytes(&effect.created)?,
+        transport_vector_bytes(&effect.deleted)?,
+        transport_vector_bytes(&effect.deleted_tracks)?,
+        transport_vector_bytes(&effect.clip_contents)?,
+        transport_vector_bytes(&effect.split_results)?,
+        transport_vector_bytes(&effect.compound_splits)?,
     ])?;
-    for (_, content) in contents {
+    for (_, content) in &effect.clip_contents {
         bytes = sum([bytes, content_payload(content)?])?;
     }
-    for clip in results {
+    for clip in effect
+        .split_parent
+        .iter()
+        .chain(&effect.split_results)
+        .chain(effect.compound_splits.iter().map(|(_, piece)| piece))
+    {
         bytes = sum([bytes, transport_clip_payload(clip)?])?;
     }
     Ok(bytes)
@@ -378,17 +376,7 @@ impl ReplayBudget {
         // Charge actual observations, even if the untrusted journal lied about
         // the identity payload. Later operations in the same batch cannot hide
         // a large observation by deleting its source clip.
-        self.identities = sum([
-            self.identities,
-            identity_owned_bytes(
-                &identity.created,
-                &identity.deleted,
-                &identity.deleted_tracks,
-                &identity.clip_contents,
-                identity.split_parent.as_ref(),
-                &identity.split_results,
-            )?,
-        ])?;
+        self.identities = sum([self.identities, identity_owned_bytes(identity)?])?;
         self.check(0)
     }
     pub(crate) fn set_document_charge(&mut self, bytes: u64) -> Result<(), BudgetError> {
@@ -566,14 +554,13 @@ fn a_split_charges_the_entrance_on_the_original_and_the_left_piece() {
             TimeCode(10)..TimeCode(30),
             TimeCode(10),
         );
-        identity_owned_bytes(
-            &vec![ClipId(2)],
-            &Vec::new(),
-            &Vec::new(),
-            &vec![(ClipId(2), ClipContent::Media)],
-            Some(clip),
-            &vec![left, right],
-        )
+        identity_owned_bytes(&crate::OperationIdentityEffect {
+            created: vec![ClipId(2)],
+            clip_contents: vec![(ClipId(2), ClipContent::Media)],
+            split_parent: Some(clip.clone()),
+            split_results: vec![left, right],
+            ..Default::default()
+        })
         .unwrap()
     };
     let plain = observations(&original);
@@ -604,14 +591,13 @@ fn split_observations_retain_the_parent_link_on_all_three_clips() {
         right.id = ClipId(2);
         right.source_range.start = TimeCode(10);
         right.timeline_start = TimeCode(10);
-        identity_owned_bytes(
-            &vec![right.id],
-            &Vec::new(),
-            &Vec::new(),
-            &vec![(right.id, ClipContent::Media)],
-            Some(clip),
-            &vec![left, right],
-        )
+        identity_owned_bytes(&crate::OperationIdentityEffect {
+            created: vec![right.id],
+            clip_contents: vec![(right.id, ClipContent::Media)],
+            split_parent: Some(clip.clone()),
+            split_results: vec![left, right],
+            ..Default::default()
+        })
         .unwrap()
     };
     let plain = observations(&original);

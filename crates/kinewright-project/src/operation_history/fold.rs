@@ -470,39 +470,33 @@ impl SeedPatch {
         effects: &[OperationIdentityEffect],
         limit: u64,
     ) -> Result<(), Error> {
-        let mut ordinal = 0;
+        let mut ids = super::lineage::ResultIds::new(origin, effects);
         for effect in effects {
             let heap = (origin.branch.allocated_capacity() + origin.batch.allocated_capacity())
                 as u64
                 + 32;
-            self.charge(effect.created.len() as u64 * 2 * heap)?;
-            let parent_heap = effect
+            let pieces = effect.split_results.len() + effect.compound_splits.len();
+            let slots = (effect.created.len() + pieces) as u64;
+            self.charge(slots * (size_of::<super::lineage::ClipResult>() as u64 + 2 * heap))?;
+            for parent in effect
                 .split_parent
-                .as_ref()
-                .and_then(|c| self.current(seeds, c.id))
-                .map_or(0, id_bytes);
-            if parent_heap != 0 {
-                self.charge(node::<OccurrenceId, ()>() + 4 * parent_heap)?;
+                .iter()
+                .map(|c| c.id)
+                .chain(effect.compound_splits.iter().map(|(id, _)| *id))
+            {
+                let bytes = self.current(seeds, parent).map_or(0, id_bytes);
+                self.charge(node::<OccurrenceId, ()>() + 4 * bytes)?;
             }
-            let parent = effect
-                .split_parent
-                .as_ref()
-                .and_then(|c| self.current(seeds, c.id))
-                .cloned();
+            let results = ids.assign(effect, |id| self.current(seeds, id))?;
             for id in &effect.deleted {
                 self.set(state, seeds, *id, None)?;
             }
-            let split: BTreeSet<_> = effect.split_results.iter().map(|c| c.id).collect();
-            for id in &effect.created {
-                if !split.contains(id) {
-                    self.set(state, seeds, *id, Some(occurrence(origin, ordinal)))?;
-                    ordinal += 1;
-                }
-            }
-            for clip in &effect.split_results {
-                let child = occurrence(origin, ordinal);
-                ordinal += 1;
-                let parent = parent.as_ref().ok_or(Error::InvalidSeeds)?;
+            for result in results {
+                let child = result.id;
+                let Some((ref parent, clip)) = result.split else {
+                    self.set(state, seeds, result.clip, Some(child))?;
+                    continue;
+                };
                 if child == *parent
                     || state.reverse(&child).is_some()
                     || state.edges.contains_key(&child)
@@ -753,13 +747,6 @@ impl SeedPatch {
         state.edge_bytes = self.edge_bytes;
         state.array_slots = self.array_slots;
         state.next_order = self.next_order;
-    }
-}
-fn occurrence(origin: &CreationOrigin, ordinal: u64) -> OccurrenceId {
-    OccurrenceId {
-        branch_origin: origin.branch.clone(),
-        creation_batch_id: origin.batch.clone(),
-        result_ordinal: ordinal,
     }
 }
 fn reverse_cost(
