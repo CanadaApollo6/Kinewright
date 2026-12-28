@@ -4458,7 +4458,7 @@ impl ServerHandler for KinewrightMcp {
                 .with_server_info(Implementation::new("kinewright", env!("CARGO_PKG_VERSION")))
                 .with_instructions(format!(
                     "{}\nCurrent live reply metadata: {}",
-                    crate::writer_host::codex_instructions::CODEX_INSTRUCTIONS,
+                    control.route.instructions(),
                     control.reply(serde_json::json!({"initialized":true}), None)
                 ));
         }

@@ -94,15 +94,22 @@ enum Recut {
     Insert,
     Overwrite,
     Scripted,
+    Exposure,
 }
 fn recut_notes() -> RecutNotes {
     recut_notes_for(Recut::Close)
+}
+fn recut_notes_for(case: Recut) -> RecutNotes {
+    recut_notes_before_revise(case, |_, _| {})
 }
 #[allow(
     clippy::too_many_lines,
     reason = "One saved project goes from the published version to the Director's prompt"
 )]
-fn recut_notes_for(case: Recut) -> RecutNotes {
+fn recut_notes_before_revise(
+    case: Recut,
+    before: impl FnOnce(&Fixture, &ReviseRequest),
+) -> RecutNotes {
     use kinewright_core::{Operation, TimeCode, Track, TrackId, TrackKind};
     use kinewright_project::studio_records::{
         CommentId, FeedbackAnchor, FeedbackRevision, FeedbackTarget, FrameRate, Orientation,
@@ -156,6 +163,15 @@ fn recut_notes_for(case: Recut) -> RecutNotes {
         panic!("RECUT_TWO_USES")
     };
     let (opening, close) = (opening.id, close.id);
+    if matches!(case, Recut::Exposure) {
+        recut_save(
+            &f,
+            vec![Operation::AddEffect {
+                clip: opening,
+                effect: recut_exposure(-100),
+            }],
+        );
+    }
     let version = s5_review_version(&f.host);
     let occurrences = recut_session(&f, |owner| {
         let bundle = owner.review_bundle().unwrap();
@@ -269,7 +285,7 @@ fn recut_notes_for(case: Recut) -> RecutNotes {
     if matches!(case, Recut::Both) {
         revision_refs.push(shorten.0.clone());
     }
-    if matches!(case, Recut::Scripted) {
+    if matches!(case, Recut::Scripted | Recut::Exposure) {
         configure_director(&f);
     } else {
         // As in c5_tests, select a real Director without launching it.
@@ -307,6 +323,7 @@ fn recut_notes_for(case: Recut) -> RecutNotes {
             .unwrap(),
         "RECUT_NOTE_SUBMITTED",
     );
+    before(&f, &request);
     let accepted = revise_result(revise(&f, &f.editor, &request), "RECUT_ACCEPTED");
     let ReviseResult::Accepted { run_id, .. } = &accepted else {
         panic!("RECUT_ACCEPTED: {accepted:?}")
@@ -314,22 +331,10 @@ fn recut_notes_for(case: Recut) -> RecutNotes {
     let state = f.projection(&run_of(run_id));
     assert!(state.attempts.is_empty(), "RECUT_NEVER_LAUNCHES");
     let task = state.tasks[0].clone();
-    let producer = f.producer(&state.run);
-    let host = f.host.owner.upgrade().unwrap();
-    let mut host = host.lock().unwrap();
-    let (admitted, _, _) = host
-        .reserve_native_effect(&producer, &state.run)
-        .unwrap()
-        .unwrap();
+    let admitted = recut_prepare_director(&f, &state);
     let identity = admitted.identity();
-    host.prepare_task_endpoint(
-        &producer,
-        &state.run,
-        &task.id,
-        &identity.attempt,
-        Duration::from_secs(300),
-    )
-    .unwrap();
+    let host = f.host.owner.upgrade().unwrap();
+    let host = host.lock().unwrap();
     let store = host.owner().unwrap().store().unwrap();
     let assignment = store.read_evidence(&task.brief.assignment).unwrap();
     let prompt = host
@@ -348,6 +353,29 @@ fn recut_notes_for(case: Recut) -> RecutNotes {
         identity: identity.clone(),
         task,
     }
+}
+
+fn recut_prepare_director(
+    f: &Fixture,
+    state: &RunProjection,
+) -> crate::orchestration::AdmittedAttempt {
+    let producer = f.producer(&state.run);
+    let host = f.host.owner.upgrade().unwrap();
+    let mut host = host.lock().unwrap();
+    let (admitted, effect, _) = host
+        .reserve_native_effect(&producer, &state.run)
+        .unwrap()
+        .unwrap();
+    assert_eq!(effect, state.effects[0].id);
+    host.prepare_task_endpoint(
+        &producer,
+        &state.run,
+        &state.tasks[0].id,
+        &admitted.identity().attempt,
+        Duration::from_secs(300),
+    )
+    .unwrap();
+    admitted
 }
 
 /// The new location must leave the submitted revision and its original evidence intact.
@@ -498,6 +526,7 @@ fn recut_note_distinguishes_the_marked_frame_from_the_whole_shot() {
             "same_use_changed_range"
         };
         assert_eq!(target["placement"], placement);
+        assert!(target.get("exposure_scope").is_none());
     }
 }
 
@@ -551,10 +580,29 @@ fn recut_note_locations_fit_or_drop_as_a_group() {
         )
         .unwrap()
     };
+    // Without a pinned Colour offer, the original notes remain usable.
+    let busy = host
+        .owner()
+        .unwrap()
+        .core()
+        .history_pool()
+        .workspace(kinewright_project::operation_history::Role::Ordinary)
+        .unwrap();
+    let fallback: serde_json::Value = serde_json::from_slice(&render(0)).unwrap();
+    drop(busy);
+    let unresolved = serde_json::json!({"status":"unresolved"});
+    assert_eq!(fallback["data"]["notes"][0]["target"], unresolved);
+    assert_eq!(fallback["data"]["notes"][1]["target"], unresolved);
+
     let full = render(0);
     let mut original: serde_json::Value = serde_json::from_slice(&full).unwrap();
     let notes = original["data"]["notes"].as_array_mut().unwrap();
     assert_eq!(notes.len(), 2);
+    assert!(
+        notes
+            .iter()
+            .all(|n| n["target"].get("exposure_scope").is_none())
+    );
     assert_eq!(notes[0]["target"]["status"], "mapped");
     assert_eq!(notes[1]["target"]["status"], "exact");
     assert_eq!(notes[0]["target"]["placement"], "same_use_and_range");
@@ -635,15 +683,154 @@ fn recut_note_requires_a_live_attempt() {
     withheld(&r.identity);
 }
 
+fn recut_blocked_prompt(
+    r: &RecutNotes,
+    pump: &mut crate::effect_pump::EffectPump<Fix3Launcher>,
+) -> kinewright_project::operation_history::Workspace {
+    let admitted = native_admitted(&r.f, &r.identity);
+    let (profile, _, scratch) = native_profile(&r.f, &admitted);
+    let run = &r.identity.run;
+    let before = r.f.projection(run);
+    let host = r.f.host.owner.upgrade().unwrap();
+    let producer = r.f.producer(run);
+    let now = native_now(&r.f, run);
+    let pool = recut_session(&r.f, |owner| owner.core().history_pool().clone());
+    let busy = pool
+        .workspace(kinewright_project::operation_history::Role::Ordinary)
+        .unwrap();
+    let blocked = host.lock().unwrap().charge_native_invocation(
+        &producer,
+        &admitted,
+        profile,
+        &before.effects[0].id,
+        crate::orchestration::adapters::SendKind::OpeningAssignment,
+        now,
+    );
+    let error = blocked
+        .err()
+        .expect("charged the prompt without its pinned offer");
+    assert!(
+        matches!(&error, HostError::Refused(detail) if detail.code == "history_backpressure"),
+        "{error:?}"
+    );
+    assert_eq!(r.f.projection(run), before);
+
+    std::fs::remove_dir_all(scratch).unwrap();
+    // The same reader can still be busy when the host checkpoints the
+    // unsent attempt. Only cleanup may run until the workspace is free.
+    pump.reconcile_failure(
+        &host,
+        &r.identity,
+        &before.effects[0].id,
+        std::io::Error::other(error),
+        Instant::now(),
+    )
+    .unwrap();
+    busy
+}
+
+#[test]
+fn recut_note_keeps_the_editors_pause_or_stop_during_cleanup() {
+    for action in [RunAction::Pause, RunAction::Stop] {
+        let r = recut_notes_for(Recut::Scripted);
+        let run = &r.identity.run;
+        let (mut pump, sent) = fix3_pump(&r.f, run, None);
+        let busy = recut_blocked_prompt(&r, &mut pump);
+        ok(
+            r.f.editor
+                .request(HostCommand::DispatchOrchestration {
+                    request: Box::new(r.f.control(&r.f.editor, run, action.clone())),
+                })
+                .unwrap(),
+            "RECUT_CONTROL",
+        );
+        drop(busy);
+        pump.tick().unwrap();
+        let state = r.f.projection(run);
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(state.wait, RunWait::None);
+        assert_eq!(state.cleanup, RunCleanup::Settled);
+        if action == RunAction::Pause {
+            assert_eq!(state.phase, RunPhase::Paused);
+            assert_eq!(state.effects[0].state, EffectState::Pending);
+            assert!(crate::orchestration::machine::eligible(
+                &state,
+                &RunAction::Continue
+            ));
+        } else {
+            assert_eq!(state.phase, RunPhase::Finished);
+            assert_eq!(state.effects[0].state, EffectState::Disposed);
+        }
+    }
+}
+
 #[test]
 fn recut_note_reaches_the_charged_assignment() {
     let r = recut_notes_for(Recut::Scripted);
-    let admitted = native_admitted(&r.f, &r.identity);
-    let (profile, _, scratch) = native_profile(&r.f, &admitted);
-    let invocation = native_charge(&r.f, &admitted, profile);
+    let run = &r.identity.run;
+    let host = r.f.host.owner.upgrade().unwrap();
+    let before = r.f.projection(run);
+    let (mut pump, sent) = fix3_pump(&r.f, run, None);
+    let busy = recut_blocked_prompt(&r, &mut pump);
+    host.lock().unwrap().native_readiness_checks = Some(Arc::new(Te15Readiness {
+        host: r.f.host.owner.clone(),
+        ..Te15Readiness::default()
+    }));
+    let mut retry_after_cleanup = |busy| {
+        pump.tick().unwrap();
+        let blocked = r.f.projection(run);
+        assert_eq!(blocked.effects, before.effects);
+        assert_eq!(
+            blocked.attempts.last().unwrap().state,
+            AttemptState::Reserved
+        );
+        assert_eq!(b201_page(&r.f, run).wait_reason, None);
+        drop(busy);
+        pump.tick().unwrap();
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let recovered = r.f.projection(run);
+        assert_eq!(recovered.effects, before.effects);
+        assert_eq!(recovered.cleanup, RunCleanup::Settled);
+        assert_eq!(
+            b201_page(&r.f, run).wait_reason.as_deref(),
+            Some(super::super::task_preparation::HOST_RETRY)
+        );
+        fix3_continue(&r.f, run);
+    };
+    retry_after_cleanup(busy);
+    // On Continue the Director already has saved history. Preparing it
+    // and retiring the new attempt can hit the same busy workspace.
+    let pool = recut_session(&r.f, |owner| owner.core().history_pool().clone());
+    retry_after_cleanup(
+        pool.workspace(kinewright_project::operation_history::Role::Ordinary)
+            .unwrap(),
+    );
+    let retry = recut_prepare_director(&r.f, &before);
+    let (profile, _, scratch) = native_profile(&r.f, &retry);
+    let invocation = native_charge(&r.f, &retry, profile);
+    let after = r.f.projection(run);
+    let accounting = host
+        .lock()
+        .unwrap()
+        .native_accounting(&after)
+        .unwrap()
+        .unwrap();
+    let sends = &accounting.tasks[0].sends;
+    assert_eq!(sends.len(), 1);
+    assert_eq!(sends[0].attempt, retry.identity().attempt.0);
     let input: serde_json::Value = serde_json::from_slice(invocation.invocation().bytes()).unwrap();
     let notes = &input["data"]["notes"];
     assert_eq!(notes, &r.prompt["data"]["notes"]);
+    assert_eq!(
+        notes[0]["target"]["exposure_scope"]["operations"],
+        serde_json::json!(["note_exposure"])
+    );
+    assert!(
+        input["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("target.exposure_scope")
+    );
     assert_eq!(notes[0]["target"]["clip_id"], r.close.0);
     assert_eq!(notes[0]["target"]["frame"], 30);
     std::fs::remove_dir_all(scratch).unwrap();
@@ -738,9 +925,24 @@ fn recut_note_needs_the_same_head_and_an_in_scope_clip_track_and_asset() {
     let asset = doc.clip(r.close).unwrap().asset;
     let host = r.f.host.owner.upgrade().unwrap();
     let host = host.lock().unwrap();
+    // Contention can start after the task snapshot succeeded, while opening
+    // the note's two immutable checkpoints.
+    let mut notes = host.prompt_notes(&r.task).unwrap();
+    let busy = host
+        .owner()
+        .unwrap()
+        .core()
+        .history_pool()
+        .workspace(kinewright_project::operation_history::Role::Ordinary)
+        .unwrap();
+    assert!(
+        matches!(host.locate_prompt_notes(&r.task, Some(&doc), &mut notes, true),
+        Err(HostError::Refused(detail)) if detail.code == "history_backpressure")
+    );
+    drop(busy);
     let locate = |task: &TaskRecord| {
         let mut notes = host.prompt_notes(task).unwrap();
-        host.locate_prompt_notes(task, Some(&doc), &mut notes)
+        host.locate_prompt_notes(task, Some(&doc), &mut notes, true)
             .unwrap();
         notes[0]["target"].take()
     };

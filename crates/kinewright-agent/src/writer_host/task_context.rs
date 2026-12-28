@@ -96,15 +96,22 @@ fn capacity() -> HostError {
     .into()
 }
 
-#[cfg(any(target_os = "linux", test, feature = "te1-eval"))]
+#[cfg(any(test, feature = "te1-eval"))]
 pub(crate) fn application_prefix(
     role: crate::orchestration::orchestration_records::Role,
+) -> Result<Vec<u8>, HostError> {
+    instruction_prefix(role, super::codex_instructions::CODEX_INSTRUCTIONS)
+}
+
+pub(super) fn instruction_prefix(
+    role: crate::orchestration::orchestration_records::Role,
+    instructions: &str,
 ) -> Result<Vec<u8>, HostError> {
     let manifest =
         crate::server::task_manifest_identity(role).map_err(|_| refused("manifest unavailable"))?;
     Ok(format!(
         "{{\"instructions\":{},\"task_role\":{},\"manifest_sha256\":{},\"data\":",
-        serde_json::to_string(super::codex_instructions::CODEX_INSTRUCTIONS)?,
+        serde_json::to_string(instructions)?,
         serde_json::to_string(&role)?,
         serde_json::to_string(&manifest)?
     )
@@ -832,6 +839,7 @@ impl HostCommandOwner {
         task: &TaskRecord,
         document: Option<&Document>,
         notes: &mut [Value],
+        exposure_director: bool,
     ) -> Result<(), HostError> {
         use kinewright_project::studio_records::{ResolveFeedback, TemporalStatus};
 
@@ -846,8 +854,13 @@ impl HostCommandOwner {
         let scope = &task.brief.scope;
         let base = &scope.base;
         let owner = self.owner()?;
+        let current = match owner.candidate_binding(&base.branch) {
+            Ok(binding) => binding,
+            Err(error) if exposure_director => return Err(error.into()),
+            Err(_) => return Ok(()),
+        };
         if document.timeline_id() != kinewright_core::MAIN_TIMELINE
-            || owner.candidate_binding(&base.branch).as_ref().ok() != Some(base)
+            || &current != base
             || kinewright_media::sha256_bytes(&serde_json::to_vec(document)?) != base.document_hash
         {
             return Ok(());
@@ -858,8 +871,12 @@ impl HostCommandOwner {
                 candidate_checkpoint_ref: base.checkpoint.clone(),
                 beat_map_ref: None,
             };
-            let Ok(mapped) = owner.resolve_feedback(&request, None) else {
-                continue;
+            // Ordinary notes can fall back to their saved anchors. A failed
+            // read here would silently remove the Director's pinned offer.
+            let mapped = match super::revise::resolve_submitted_note(owner, &request) {
+                Ok(Some(mapped)) => mapped,
+                Err(error) if exposure_director => return Err(error),
+                _ => continue,
             };
             let status = &mapped.resolution.temporal;
             if !matches!(status, TemporalStatus::Exact | TemporalStatus::Mapped) {

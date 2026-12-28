@@ -106,7 +106,9 @@ impl HostCommandOwner {
             .owner()?
             .orchestration_projection(run)?
             .ok_or_else(|| HostRefusal::new("provider_wait", "The run is unavailable."))?;
-        if crate::orchestration::machine::has_unknown_send(&state) {
+        if crate::orchestration::machine::has_unknown_send(&state)
+            || (state.phase == RunPhase::Paused && reason == super::task_preparation::HOST_RETRY)
+        {
             if let Some(runtime) = self.hooks.runs.get_mut(run) {
                 runtime.pending_provider_wait = None;
             }
@@ -349,6 +351,20 @@ pub(crate) fn check_run(
     plan.map_err(std::io::Error::other)
 }
 
+pub(crate) fn host_refusal_code(error: &std::io::Error) -> Option<&str> {
+    // Preparation classifies the failure for recovery but retains its host cause.
+    let cause: &(dyn std::error::Error + 'static) = error.get_ref()?;
+    let cause = if cause.is::<super::task_preparation::PreparationRefusal>() {
+        cause.source()?
+    } else {
+        cause
+    };
+    match cause.downcast_ref::<HostError>() {
+        Some(HostError::Refused(detail)) => Some(detail.code.as_str()),
+        _ => None,
+    }
+}
+
 pub(crate) fn wait_on_launch_error(
     host: &Arc<Mutex<HostCommandOwner>>,
     run: &RunId,
@@ -358,9 +374,8 @@ pub(crate) fn wait_on_launch_error(
     let mut owner = host
         .lock()
         .map_err(|_| std::io::Error::other("host owner poisoned"))?;
-    if resumable
-        && matches!(error.get_ref().and_then(|cause| cause.downcast_ref::<HostError>()), Some(HostError::Refused(detail)) if detail.code == "feedback_too_long")
-    {
+    let refusal = host_refusal_code(error);
+    if resumable && refusal == Some("feedback_too_long") {
         let producer = owner.run_producer(run).map_err(std::io::Error::other)?;
         owner
             .record_runtime_wait(
@@ -389,6 +404,10 @@ pub(crate) fn wait_on_launch_error(
                 false,
                 RunWait::Provider,
             )
+            .map_err(std::io::Error::other)?;
+    } else if resumable && refusal == Some("history_backpressure") {
+        owner
+            .wait_for_provider(run, super::task_preparation::HOST_RETRY)
             .map_err(std::io::Error::other)?;
     } else if resumable {
         wait_for_failure(&mut owner, run, error).map_err(std::io::Error::other)?;

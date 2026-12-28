@@ -24,7 +24,22 @@ use kinewright_project::{
 };
 use serde::{Deserialize, Serialize};
 
+mod exposure;
+
 const RUN_SLOTS: usize = 64;
+
+/// A result beyond the mapping limit cannot prove a unique shot. Preserve
+/// reader failures so a pinned offer can be retried before sending a prompt.
+pub(super) fn resolve_submitted_note(
+    owner: &kinewright_project::editing_session::Ja1EditingSession,
+    request: &studio_records::ResolveFeedback,
+) -> Result<Option<kinewright_project::feedback_mapping::MappedFeedback>, HostError> {
+    match owner.resolve_feedback(request, None) {
+        Ok(mapped) => Ok(Some(mapped)),
+        Err(BundleError::Capacity("feedback mapping candidates")) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
 
 /// The Director's assignment names the exact request, command id included.
 fn assignment_bytes(request: &ReviseRequest) -> Result<Vec<u8>, HostError> {
@@ -136,7 +151,7 @@ impl HostCommandOwner {
                 "Your notes are saved. An editor of this project starts the revised cut.",
             ));
         }
-        let (_, manual) = self.owner()?.manual_checkpoint()?;
+        let (checkpoint, manual) = self.owner()?.manual_checkpoint()?;
         if manual.head_id != request.expected_candidate_head {
             return Ok(ReviseResult::Conflict);
         }
@@ -154,7 +169,7 @@ impl HostCommandOwner {
                 "Every run slot is in use. Your notes are saved. Revise cut again when a run finishes.",
             ));
         }
-        let brief = self.revise_brief(request, &submitted.batch_ref, provider)?;
+        let brief = self.revise_brief(request, &submitted.batch_ref, &checkpoint, provider)?;
         let subject = request.command_id.issuer.clone();
         let issued = if self.require_metadata_issuer(index, &subject).is_ok() {
             self.issue_metadata(index, Some(&subject))?
@@ -221,9 +236,13 @@ impl HostCommandOwner {
         &mut self,
         request: &ReviseRequest,
         batch_ref: &ObjectRef,
+        checkpoint: &ObjectRef,
         provider: ProviderSelectionRecord,
     ) -> Result<TaskBrief, HostError> {
         let owner = self.owner_mut()?;
+        // Resolve against the saved fork point before registering a candidate.
+        // A busy history reader must leave the batch available for retry.
+        let shot = exposure::selected_shot(owner, batch_ref, checkpoint)?;
         let name = format!("revise-{}", request.batch_id.as_str());
         let mut candidate = match owner.fork_durable_branch(
             &name,
@@ -251,11 +270,12 @@ impl HostCommandOwner {
             .read_record::<BranchCheckpoint>(&base.checkpoint)?
             .input_manifest_ref
             .clone();
-        let plan = owner.admit_host_grant(&serde_json::to_vec(&serde_json::json!({
-            "kind": "revise_cut_plan",
-            "batch_id": request.batch_id,
-            "batch_ref": batch_ref,
-        }))?)?;
+        let exposure = shot.and_then(|clip| policy::exposure_scope(&document, &base, clip));
+        let plan = owner.admit_host_grant(&exposure::plan_bytes(
+            request,
+            batch_ref,
+            exposure.as_ref(),
+        )?)?;
         let assignment = owner.admit_host_grant(&assignment_bytes(request)?)?;
         let scope = policy::director_scope(&document, base)
             .map_err(|why| HostRefusal::new("scope_refused", &why))?;

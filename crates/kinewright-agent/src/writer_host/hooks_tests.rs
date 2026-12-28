@@ -83,6 +83,7 @@ mod tests {
     include!("hooks_grant_tests.rs");
     include!("revise_tests.rs");
     include!("revise_notes_tests.rs");
+    include!("revise_exposure_tests.rs");
     include!("native_invocation_tests.rs");
     include!("te1_wake_tests.rs");
     include!("native_owner_tests.rs");
