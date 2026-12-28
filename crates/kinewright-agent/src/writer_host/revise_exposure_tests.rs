@@ -18,13 +18,17 @@ fn recut_colour_brief(r: &RecutNotes) -> TaskBrief {
     child
 }
 fn recut_proposal(f: &Fixture, run: &RunId) -> Option<ExposureProposal> {
-    ok(
-        f.editor
-            .request(HostCommand::ReadExposureProposal { run: run.clone() })
-            .unwrap(),
-        "RECUT_PROPOSAL",
-    )
-    .exposure_proposal
+    let generation = || recut_session(f, |owner| owner.metadata_generation().unwrap());
+    let before = generation();
+    let reader = f.editor.with_roots(SessionRoots {
+        read: f.host.roots.read.clone(),
+        write: vec![],
+    });
+    let reply = reader
+        .request(HostCommand::ReadExposureProposal { run: run.clone() })
+        .unwrap();
+    assert_eq!(generation(), before);
+    ok(reply, "RECUT_PROPOSAL").exposure_proposal
 }
 
 #[test]
@@ -144,6 +148,28 @@ fn recut_note_only_the_selected_use_can_receive_a_static_exposure_adjustment() {
         );
         lease
     });
+    let busy =
+        r.f.editor
+            .request(HostCommand::ReadExposureProposal { run: run.clone() })
+            .unwrap();
+    assert_eq!(busy.error.unwrap().code, "history_backpressure");
+    assert!(busy.exposure_proposal.is_none());
+    let poll = ok(
+        r.f.editor
+            .request(HostCommand::ObserveRun {
+                run: run.clone(),
+                after_sequence: 0,
+            })
+            .unwrap(),
+        "RECUT_POLL",
+    );
+    assert!(poll.run_view.is_some());
+    assert!(
+        serde_json::to_value(poll)
+            .unwrap()
+            .get("exposure_proposal")
+            .is_none()
+    );
     let mut changed = assign.clone();
     let mut revised = child.clone();
     revised.assignment = revised.plan.clone();
@@ -157,6 +183,7 @@ fn recut_note_only_the_selected_use_can_receive_a_static_exposure_adjustment() {
     assert_eq!(denied.is_error, Some(true), "{denied:?}");
     assert_eq!(r.f.projection(run).tasks.len(), 2);
     assert_eq!(recut_document(&r.f), baseline);
+    assert_eq!(recut_proposal(&r.f, run).as_ref(), Some(&proposal));
     let (before, after) = recut_merged_documents(&r, &proposal);
     assert_eq!(before, baseline);
     let mut expected = baseline.clone();
@@ -406,4 +433,119 @@ fn recut_note_exposure_retries_after_history_contention() {
             .kind,
         PreparationKind::Retry,
     );
+}
+
+fn recut_merge_trim(r: &RecutNotes, director: &C4Mcp) {
+    let run = &r.identity.run;
+    let task = b20_assign(&r.f, run, &r.identity, director, Role::Editor);
+    let (attempt, core, editor) = b20_start(&r.f, run, &task);
+    b20_edit(
+        &editor,
+        &core,
+        &serde_json::json!([{"op":"trim_clip","clip":r.close,"new_source":{"start":0,"end":12}}]),
+    );
+    let (reference, result) = b20_publish(&r.f, run, &task, &editor);
+    b20_retire(&r.f, run, &attempt);
+    let merged = b20_merge(director, &task, &reference, &result);
+    assert_eq!(merged.is_error, Some(false), "{merged:?}");
+}
+
+#[test]
+fn recut_note_ordinary_merge_has_no_exposure_proposal() {
+    let mut r = recut_notes_for(Recut::Exposure);
+    r.f.brief = r.task.brief.clone();
+    let run = &r.identity.run;
+    let director = C4Mcp::new(&r.f, run, &r.task.id);
+    recut_merge_trim(&r, &director);
+    assert_eq!(recut_proposal(&r.f, run), None);
+}
+
+#[test]
+fn recut_note_darkening_survives_later_trim_and_writer_restart() {
+    let mut r = recut_notes_for(Recut::Exposure);
+    r.f.brief = r.task.brief.clone();
+    let run = &r.identity.run;
+    let manual = recut_document(&r.f);
+    let director = C4Mcp::new(&r.f, run, &r.task.id);
+    director.accepted(
+        "assign_task",
+        OrchestrationCommand::AssignTask(Box::new(AssignTask {
+            run: run.clone(),
+            parent: r.task.id.clone(),
+            brief: recut_colour_brief(&r),
+        })),
+    );
+    let task = r.f.projection(run).tasks[1].id.clone();
+    let (attempt, core, colour) = b20_start(&r.f, run, &task);
+    b20_edit(
+        &colour,
+        &core,
+        &serde_json::json!([{"op":"add_effect","clip":r.close,"effect":recut_exposure(-375)}]),
+    );
+    let (reference, result) = b20_publish(&r.f, run, &task, &colour);
+    b20_retire(&r.f, run, &attempt);
+    let merged = b20_merge(&director, &task, &reference, &result);
+    assert_eq!(merged.is_error, Some(false), "{merged:?}");
+    drop((core, colour));
+    let base = &r.task.brief.scope.base;
+    let current =
+        |f: &Fixture| recut_session(f, |owner| owner.candidate_binding(&base.branch).unwrap());
+    let expected = ExposureProposal {
+        baseline: base.clone(),
+        result: current(&r.f),
+        clip: r.close,
+        frame: 30,
+        exposure_milli_stops: -375,
+    };
+    for client in [
+        r.f.actor(AttachmentRole::Viewer, "reviewer"),
+        r.f.actor(AttachmentRole::Producer, "publisher"),
+        r.f.producer_client(run),
+    ] {
+        let denied = client
+            .request(HostCommand::ReadExposureProposal { run: run.clone() })
+            .unwrap();
+        assert_eq!(denied.error.unwrap().code, "role_refused");
+        assert!(denied.exposure_proposal.is_none());
+    }
+    assert_eq!(recut_proposal(&r.f, run).as_ref(), Some(&expected));
+    recut_merge_trim(&r, &director);
+    drop(director);
+    assert_ne!(current(&r.f), expected.result);
+    assert_eq!(recut_proposal(&r.f, run).as_ref(), Some(&expected));
+    assert_eq!(recut_document(&r.f), manual);
+    let claim = r.f.temp.path("fixture-machine");
+    let reopened = c4_restart(r.f, &claim);
+    assert_eq!(recut_proposal(&reopened, run).as_ref(), Some(&expected));
+    retire_recut_merge(&reopened, run, &task);
+    assert_eq!(recut_proposal(&reopened, run), Some(expected));
+    assert_eq!(recut_document(&reopened), manual);
+}
+
+fn retire_recut_merge(f: &Fixture, run: &RunId, task: &TaskId) {
+    let state = f.projection(run);
+    let host = f.host.owner.upgrade().unwrap();
+    let mut host = host.lock().unwrap();
+    let envelope = host
+        .saved_task_history(&state, task)
+        .unwrap()
+        .unwrap()
+        .merge_envelope
+        .unwrap();
+    let issuer = &envelope.id.issuer;
+    let owner = host.owner_mut().unwrap();
+    let core = owner.core().clone();
+    let inputs = owner.current_inputs_ref().clone();
+    let bundle = owner
+        .review_source_bundle_mut(&envelope.project_id)
+        .unwrap();
+    let through = bundle.metadata_issuer_sequence(issuer).unwrap() - 1;
+    bundle
+        .acknowledge_issuer(issuer, through, &core, &inputs)
+        .unwrap();
+    bundle.retire_issuer(issuer, false, &core, &inputs).unwrap();
+    assert!(matches!(
+        owner.command_receipt(&envelope).unwrap(),
+        kinewright_project::receipts::ReceiptLookup::Retired(_)
+    ));
 }
