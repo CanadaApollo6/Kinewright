@@ -761,7 +761,10 @@ impl HostCommandOwner {
                         && (self.prepared_child_scope(&state, &scope.scope, &child.brief.scope)
                             // This child was admitted against the original cut. Its
                             // controls and receipts remain available after merge.
-                            || (child.brief.scope.operations.contains(NOTE_EXPOSURE)
+                            || (task.parent.is_none()
+                                && child.brief.role == Role::Colour
+                                && child.brief.scope.operations.len() == 1
+                                && child.brief.scope.operations.contains(NOTE_EXPOSURE)
                                 && child.brief.scope.base == scope.scope.base))
                 })
         };

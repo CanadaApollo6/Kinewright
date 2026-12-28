@@ -828,8 +828,9 @@ and checks the original packet against the same limit.
 When the editor submits one note with a chosen layer, **Revise cut** can offer the Director a
 Colour task in `target.exposure_scope`. For example, the Director can ask Colour to brighten
 the second use of a recording while preserving a correction on the opening. The Director
-decides whether the note calls for exposure alone. Studio derives the allowed shot from the
-submitted revision and the candidate checkpoint, independently of the wording.
+decides whether the note calls for exposure alone. Studio locates the shot in the saved cut
+before creating the candidate. If the history reader is busy, the submitted batch stays
+available for retry.
 
 The mark must have an exact spatial match and `same_use_and_range`. The clip must be enabled,
 play at normal speed on the main video timeline and have no effects, parent, transition,
@@ -839,7 +840,8 @@ rules it out. If the scope exceeds the prompt budget, Studio keeps the location 
 The run plan records a digest of the allowed scope. The Director copies the scope and evidence
 references into the Colour assignment. The host checks the consumed batch, saved plan and
 original candidate before assigning and preparing the task. A new assignment cannot follow
-a changed candidate. Retrying an accepted command returns its original receipt.
+a changed candidate. A busy history reader also allows a retry during assignment or task
+preparation. Retrying an accepted command returns its original receipt.
 
 The `note_exposure` scope permits one enabled `primary_correction` on that clip with effect ID 1
 and a single nonzero integer `exposure_milli_stops` between −5000 and 5000. It allows no animation

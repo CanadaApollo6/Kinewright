@@ -1,11 +1,11 @@
 //! Authority for one proposed change on a Revise cut candidate.
 use super::super::codex_instructions::TaskRoute;
 use super::{
-    HostCommandOwner, HostError, ObjectRef, Role, RunId, TaskBrief, assignment_bytes, evidence_ref,
-    policy, same_identity,
+    BundleError, HostCommandOwner, HostError, ObjectRef, Role, RunId, TaskBrief, assignment_bytes,
+    evidence_ref, policy, same_identity,
 };
-use crate::orchestration::orchestration_records::{BranchBinding, TaskScope};
-use kinewright_core::Document;
+use crate::orchestration::orchestration_records::TaskScope;
+use kinewright_core::{ClipId, Document};
 use kinewright_project::{
     bundle_records::BranchCheckpoint,
     editing_session::Ja1EditingSession,
@@ -32,35 +32,37 @@ fn scope_digest(scope: &TaskScope) -> Result<String, HostError> {
     Ok(kinewright_media::sha256_bytes(&serde_json::to_vec(scope)?))
 }
 
-pub(super) fn proposal(
+pub(super) fn selected_shot(
     owner: &Ja1EditingSession,
     batch: &ObjectRef,
-    document: &Document,
-    base: &BranchBinding,
-) -> Option<TaskScope> {
-    let batch = owner
-        .store()
-        .ok()?
-        .read_record::<FeedbackBatch>(batch)
-        .ok()?;
+    checkpoint: &ObjectRef,
+) -> Result<Option<ClipId>, HostError> {
+    let batch = owner.store()?.read_record::<FeedbackBatch>(batch)?;
     let [revision] = batch.revision_refs.as_slice() else {
-        return None;
+        return Ok(None);
     };
-    let mapped = owner
-        .resolve_feedback(
-            &ResolveFeedback {
-                comment_revision_ref: revision.clone(),
-                candidate_checkpoint_ref: base.checkpoint.clone(),
-                beat_map_ref: None,
-            },
-            None,
-        )
-        .ok()?;
-    if mapped.resolution.spatial != SpatialStatus::Exact {
-        return None;
+    let target = owner.read_feedback(revision)?.revision.anchor.target;
+    if target.is_none_or(|layer| layer.occurrence_id.is_none()) {
+        return Ok(None);
     }
-    let shot = mapped.same_placement().filter(|p| p.same_source_range)?;
-    policy::exposure_scope(document, base, shot.clip)
+    let mapped = match owner.resolve_feedback(
+        &ResolveFeedback {
+            comment_revision_ref: revision.clone(),
+            candidate_checkpoint_ref: checkpoint.clone(),
+            beat_map_ref: None,
+        },
+        None,
+    ) {
+        Ok(mapped) => mapped,
+        // Too many matches already rules out a unique placement. Other
+        // failures, including a busy history reader, must reach the caller.
+        Err(BundleError::Capacity("feedback mapping candidates")) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(mapped
+        .same_placement()
+        .filter(|p| p.same_source_range && mapped.resolution.spatial == SpatialStatus::Exact)
+        .map(|p| p.clip))
 }
 
 impl HostCommandOwner {
@@ -99,7 +101,7 @@ impl HostCommandOwner {
         &self,
         brief: &TaskBrief,
         doc: &Document,
-        clip: kinewright_core::ClipId,
+        clip: ClipId,
     ) -> Result<Option<TaskScope>, HostError> {
         let Some(offer) = policy::exposure_scope(doc, &brief.scope.base, clip) else {
             return Ok(None);
@@ -147,6 +149,8 @@ impl HostCommandOwner {
         let store = owner.store()?;
         let checkpoint = store.read_record::<BranchCheckpoint>(&base.checkpoint)?;
         let document = store.read_record::<Document>(&checkpoint.document_ref)?;
-        Ok(proposal(owner, batch, &document, base).as_ref() == Some(&child.scope))
+        let offer = selected_shot(owner, batch, &base.checkpoint)?
+            .and_then(|clip| policy::exposure_scope(&document, base, clip));
+        Ok(offer.as_ref() == Some(&child.scope))
     }
 }

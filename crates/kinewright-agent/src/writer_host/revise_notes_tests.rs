@@ -99,11 +99,17 @@ enum Recut {
 fn recut_notes() -> RecutNotes {
     recut_notes_for(Recut::Close)
 }
+fn recut_notes_for(case: Recut) -> RecutNotes {
+    recut_notes_before_revise(case, |_, _| {})
+}
 #[allow(
     clippy::too_many_lines,
     reason = "One saved project goes from the published version to the Director's prompt"
 )]
-fn recut_notes_for(case: Recut) -> RecutNotes {
+fn recut_notes_before_revise(
+    case: Recut,
+    before: impl FnOnce(&Fixture, &ReviseRequest),
+) -> RecutNotes {
     use kinewright_core::{Operation, TimeCode, Track, TrackId, TrackKind};
     use kinewright_project::studio_records::{
         CommentId, FeedbackAnchor, FeedbackRevision, FeedbackTarget, FrameRate, Orientation,
@@ -317,6 +323,7 @@ fn recut_notes_for(case: Recut) -> RecutNotes {
             .unwrap(),
         "RECUT_NOTE_SUBMITTED",
     );
+    before(&f, &request);
     let accepted = revise_result(revise(&f, &f.editor, &request), "RECUT_ACCEPTED");
     let ReviseResult::Accepted { run_id, .. } = &accepted else {
         panic!("RECUT_ACCEPTED: {accepted:?}")

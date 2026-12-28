@@ -422,6 +422,25 @@ fn c4_reserve_task_with_ttl(
     Core,
 ) {
     let producer = f.producer_client(run);
+    let execution = c4_stage_attempt(f, run, task, &producer);
+    let host = f.host.owner.upgrade().unwrap();
+    let (auth, endpoint) = host
+        .lock()
+        .unwrap()
+        .prepare_task_endpoint(&producer.bootstrap.auth, run, task, &execution.attempt, ttl)
+        .unwrap_or_else(|error| panic!("C4_MCP_ATTEMPT_HISTORY: {error}"));
+    let client = HostClient::connect(f.host.endpoint.clone(), auth, f.host.roots.clone()).unwrap();
+    let core = host.lock().unwrap().hooks.runs[run].tasks[task]
+        .core()
+        .clone();
+    (execution, client, endpoint, core)
+}
+fn c4_stage_attempt(
+    f: &Fixture,
+    run: &RunId,
+    task: &TaskId,
+    producer: &HostClient,
+) -> ExecutionIdentity {
     let host = f.host.owner.upgrade().unwrap();
     let mut state = f.projection(run);
     let epoch = {
@@ -438,8 +457,6 @@ fn c4_reserve_task_with_ttl(
         nonce: identity(),
         owner_instance: identity(),
     };
-    let mut execution = execution;
-    execution.project = host.lock().unwrap().owner().unwrap().project_id().unwrap();
     state.attempts.push(AttemptReservation {
         identity: execution.clone(),
         owner_epoch: epoch,
@@ -450,17 +467,8 @@ fn c4_reserve_task_with_ttl(
     record.state = TaskState::Preparing;
     record.progress.capacity = DependencyReservation::Backed(execution.attempt.clone());
     crate::orchestration::tasks::refresh_cleanup(&mut state);
-    publish_projection(f, &producer, run, state, Some(&execution));
-    let (auth, endpoint) = host
-        .lock()
-        .unwrap()
-        .prepare_task_endpoint(&producer.bootstrap.auth, run, task, &execution.attempt, ttl)
-        .unwrap_or_else(|error| panic!("C4_MCP_ATTEMPT_HISTORY: {error}"));
-    let client = HostClient::connect(f.host.endpoint.clone(), auth, f.host.roots.clone()).unwrap();
-    let core = host.lock().unwrap().hooks.runs[run].tasks[task]
-        .core()
-        .clone();
-    (execution, client, endpoint, core)
+    publish_projection(f, producer, run, state, Some(&execution));
+    execution
 }
 fn c4_restart(f: Fixture, claim_root: &std::path::Path) -> Fixture {
     c4_restart_with(f, claim_root, |_| {})

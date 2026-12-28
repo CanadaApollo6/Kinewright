@@ -9,6 +9,14 @@ fn recut_exposure(value: i64) -> kinewright_core::Effect {
         enabled_curve: None,
     }
 }
+fn recut_colour_brief(r: &RecutNotes) -> TaskBrief {
+    let mut child = r.task.brief.clone();
+    child.role = Role::Colour;
+    child.scope =
+        serde_json::from_value(r.prompt["data"]["notes"][0]["target"]["exposure_scope"].clone())
+            .unwrap();
+    child
+}
 #[test]
 fn recut_note_only_the_selected_use_can_receive_a_static_exposure_adjustment() {
     let mut r = recut_notes_for(Recut::Exposure);
@@ -31,11 +39,7 @@ fn recut_note_only_the_selected_use_can_receive_a_static_exposure_adjustment() {
     let baseline = recut_document(&r.f);
     assert_eq!(baseline.clip(r.opening).unwrap().effects.len(), 1);
     assert!(baseline.clip(r.close).unwrap().effects.is_empty());
-    let mut child = r.task.brief.clone();
-    child.role = Role::Colour;
-    child.scope =
-        serde_json::from_value(r.prompt["data"]["notes"][0]["target"]["exposure_scope"].clone())
-            .unwrap();
+    let child = recut_colour_brief(&r);
     let assignment = |brief| {
         OrchestrationCommand::AssignTask(Box::new(AssignTask {
             run: run.clone(),
@@ -310,4 +314,81 @@ fn recut_note_drops_the_offer_before_dropping_the_location() {
     assert!(smaller.len() < INPUT_BYTES);
     let prompt: serde_json::Value = serde_json::from_slice(&smaller).unwrap();
     assert_eq!(prompt["data"]["notes"][0]["target"], offer);
+}
+
+#[test]
+fn recut_note_exposure_retries_after_history_contention() {
+    use super::super::task_preparation::{
+        PreparationKind, PreparationRefusal, preparation_refusal,
+    };
+    use kinewright_project::operation_history::Role::Ordinary;
+    let r = recut_notes_before_revise(Recut::Exposure, |f, request| {
+        let sessions = || recut_session(f, |owner| owner.durable_sessions().len());
+        let count = sessions();
+        let busy = recut_session(f, |owner| {
+            owner.core().history_pool().workspace(Ordinary).unwrap()
+        });
+        let first = revise(f, &f.editor, request);
+        drop(busy);
+        assert_eq!(first.error.unwrap().code, "history_backpressure");
+        assert_eq!(sessions(), count);
+        assert!(consumed(f, &request.batch_id).is_none());
+        assert_eq!(run_count(f), 0);
+    });
+    let run = &r.identity.run;
+    let director = C4Mcp::new(&r.f, run, &r.task.id);
+    let assign = OrchestrationCommand::AssignTask(Box::new(AssignTask {
+        run: run.clone(),
+        parent: r.task.id.clone(),
+        brief: recut_colour_brief(&r),
+    }));
+    let pool = recut_session(&r.f, |owner| owner.core().history_pool().clone());
+    let busy = pool.workspace(Ordinary).unwrap();
+    let denied = director.invoke("assign_task", director.control(assign.clone()));
+    drop(busy);
+    assert_eq!(denied.is_error, Some(true));
+    assert!(
+        denied.content[0]
+            .as_text()
+            .unwrap()
+            .text
+            .starts_with("history_backpressure:"),
+        "{denied:?}"
+    );
+    assert_eq!(r.f.projection(run).tasks.len(), 1);
+    let retry = director.invoke("assign_task", director.control(assign));
+    assert_eq!(retry.is_error, Some(false), "{retry:?}");
+    let task = r.f.projection(run).tasks[1].id.clone();
+
+    let producer = r.f.producer_client(run);
+    let id = c4_stage_attempt(&r.f, run, &task, &producer);
+    let host = r.f.host.owner.upgrade().unwrap();
+    let mut host = host.lock().unwrap();
+    let mut prepare = || {
+        host.prepare_task_endpoint(
+            &producer.bootstrap.auth,
+            run,
+            &task,
+            &id.attempt,
+            Duration::from_secs(300),
+        )
+    };
+    let busy = pool.workspace(Ordinary).unwrap();
+    let error = prepare().err().expect("blocked history read");
+    drop(busy);
+    assert!(
+        matches!(&error, HostError::Refused(reason) if reason.code == "history_backpressure"),
+        "{error:?}"
+    );
+    let refusal = preparation_refusal(error);
+    prepare().unwrap();
+    assert_eq!(
+        refusal
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<PreparationRefusal>()
+            .unwrap()
+            .kind,
+        PreparationKind::Retry,
+    );
 }
