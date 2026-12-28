@@ -669,8 +669,10 @@ The decision data is at most 7,168 B and the whole structured reply at most
 project data. The recording channel does not establish who wrote them.
 
 The [take comparison](JA4-TAKE-CHOICE.md#compare-a-take-with-the-cut) guide appears only when a caller
-opens `get_script_takes`. Its revised description adds 90 B. The 198 capabilities now occupy 627,635 B,
-including 434,151 B of input schemas and 160,851 B of descriptions. The seven served tools still occupy 5,660 B.
+opens `get_script_takes`. Its revised description adds 90 B. The shorter description of
+[cut sheets](M40-GENERALIZATION-GAUNTLET.md#reading-a-cut-sheet) saves 105 B and explains incomplete
+coverage. The 198 capabilities now occupy 627,530 B, including 434,151 B of input schemas and
+160,746 B of descriptions. The seven served tools still occupy 5,660 B.
 
 ## Token telemetry
 

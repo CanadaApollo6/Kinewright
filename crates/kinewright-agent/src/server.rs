@@ -18630,7 +18630,7 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (627_635, 5_660),
+            (627_530, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
@@ -18638,7 +18638,7 @@ mod tests {
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 160_851,
+            registry_metrics.description_bytes, 160_746,
             "registry={registry_metrics:?}"
         );
         assert_eq!(
@@ -19098,6 +19098,128 @@ mod tests {
         assert!(cells[1..4].iter().all(|cell| cell["side"] == "incoming"));
         assert!(cells[5..8].iter().all(|cell| cell["side"] == "incoming"));
         assert_eq!(&*service.document().unwrap(), &*before);
+    }
+
+    fn two_cut_sheet(
+        second_cut: i64,
+        before: u8,
+        after: u8,
+        analysis: NoopMedia,
+    ) -> CallToolResult {
+        let (core, playback, _) = fixture();
+        for (id, at) in [(1, 20), (2, second_cut)] {
+            core.request(Command::Do(Operation::SplitClip {
+                clip: ClipId(id),
+                at: TimeCode(at),
+            }))
+            .unwrap();
+        }
+        let service = KinewrightMcp::new(
+            core,
+            playback,
+            Arc::new(analysis),
+            ConfirmationBroker::default(),
+        );
+        service
+            .cut_neighborhoods(&CutNeighborhoodsArgs {
+                track_id: TrackId(1),
+                frames_before: Some(before),
+                frames_after: Some(after),
+                cut_offset: None,
+                cut_count: None,
+                maximum_secondary_change_basis_points: None,
+                max_width: None,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn cut_neighborhoods_require_an_incoming_pair_and_the_requested_frames() {
+        for (before, after) in [(1, 1), (1, 3), (3, 2)] {
+            let result = two_cut_sheet(22, before, after, NoopMedia::default());
+            let body = result.structured_content.unwrap();
+            assert_eq!(body["clean"], false, "{before} before, {after} after");
+            assert_eq!(body["issue_count"], 0);
+            assert_eq!(body["complete"], false);
+            assert!(
+                result.content[0]
+                    .as_text()
+                    .unwrap()
+                    .text
+                    .starts_with("CUT EDGE REVIEW INCOMPLETE")
+            );
+        }
+        let result = two_cut_sheet(22, 2, 2, NoopMedia::default());
+        let body = result.structured_content.unwrap();
+        assert_eq!(body["clean"], true);
+        assert_eq!(body["complete"], true);
+        assert!(
+            result.content[0]
+                .as_text()
+                .unwrap()
+                .text
+                .starts_with("CUT EDGE REVIEW PASSED")
+        );
+    }
+
+    #[test]
+    fn cut_neighborhoods_keep_real_warnings_on_a_partially_covered_sheet() {
+        let white = RgbaImage {
+            width: 2,
+            height: 2,
+            pixels: [255, 255, 255, 255].repeat(4),
+        };
+        let analysis = NoopMedia {
+            thumbnail_frames: BTreeMap::from([(TimeCode(23), white)]),
+            ..NoopMedia::default()
+        };
+        let result = two_cut_sheet(21, 1, 3, analysis);
+        let body = result.structured_content.unwrap();
+        assert_eq!(body["cells"].as_array().unwrap().len(), 6);
+        let cuts = &body["cuts"];
+        assert_eq!(cuts[0]["last_cell"], 2);
+        assert_eq!(cuts[1]["first_cell"], 3);
+        assert_eq!(cuts[1]["last_cell"], 6);
+        assert_eq!(cuts[0]["incoming_frames"], 1);
+        assert_eq!(cuts[1]["incoming_frames"], 3);
+        assert_eq!(body["complete"], false);
+        assert_eq!(body["clean"], false);
+        assert_eq!(body["issue_count"], 1);
+        assert_eq!(body["issues"][0]["cut_index"], 1);
+        assert_eq!(body["issues"][0]["to_offset"], 2);
+        assert!(
+            result.content[0]
+                .as_text()
+                .unwrap()
+                .text
+                .starts_with("CUT EDGE REVIEW FAILED")
+        );
+    }
+
+    #[test]
+    fn cut_neighborhoods_cannot_measure_a_jump_from_incompatible_images() {
+        let pixel = RgbaImage {
+            width: 1,
+            height: 1,
+            pixels: vec![0; 4],
+        };
+        let result = two_cut_sheet(
+            22,
+            1,
+            2,
+            NoopMedia {
+                thumbnail_frames: BTreeMap::from([(TimeCode(21), pixel)]),
+                ..NoopMedia::default()
+            },
+        );
+        assert_eq!(result.is_error, Some(true));
+        assert!(
+            result.content[0]
+                .as_text()
+                .unwrap()
+                .text
+                .contains("compare frames 20 and 21")
+        );
     }
 
     #[test]

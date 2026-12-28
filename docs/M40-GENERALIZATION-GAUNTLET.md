@@ -304,6 +304,30 @@ reviewed activation sequence. `source_ranges_chronological` still rejects any
 edit that moves backward through the narrative source. Human review owns story,
 rhythm, visual finish, audio finish, and delivery readiness; captions are N/A.
 
+### Reading a cut sheet
+
+`get_cut_neighborhoods` renders the program at cuts on the selected track.
+Each side stops at its clip boundary. For a one-frame shot at frame 20,
+the default sheet for the cut at 20 contains frames 19 and 20. Check frame
+21 at the next cut. Each cut reports its actual `outgoing_frames` and
+`incoming_frames`. The page reports the requested `frames_before` and
+`frames_after`.
+
+- **FAILED** means at least one adjacent pair within an incoming shot exceeded
+  the threshold. The change across the cut itself never triggers this warning.
+- **INCOMPLETE** means no pair triggered a warning, but a shot supplied fewer
+  frames than requested or the request allowed only one incoming frame.
+  A single frame gives no pair to compare.
+- **PASSED** means every requested frame on the page was checked, each incoming
+  shot supplied at least two frames, and no pair triggered a warning.
+
+Only PASSED sets `clean` to true. A warning takes priority over missing
+coverage, so a failed sheet can also have `complete: false`. Look at the
+pictures before changing the edit. An overlay can cause or hide a change,
+and a repeated action can pass the pixel check.
+
+### Earlier results
+
 The first machine-passing `g3` preflight is recorded in
 [`benchmarks/auto-edit/v5/music-montage-baseline.json`](../benchmarks/auto-edit/v5/music-montage-baseline.json).
 It passed 22/22 assertions in one turn with 11 tool calls, 12 operations, and
