@@ -78,9 +78,7 @@ pub(crate) fn spans(doc: &Document) -> Result<Vec<PlayedSpan>, Refusal> {
         .filter(|s| doc.track_audible(s.track))
         .map(|s| {
             let asset = doc.asset(s.asset).ok_or(Refusal::Identity)?;
-            if let Some(exact) = s.exact_samples {
-                // A dialogue frame grid cannot prove a subframe cut. Keep the
-                // actual source interval for retention checks.
+            let source = if let Some(exact) = s.exact_samples {
                 let time = |sample: u64| {
                     ExactMicros::new(
                         u128::from(sample) * 1_000_000,
@@ -88,26 +86,25 @@ pub(crate) fn spans(doc: &Document) -> Result<Vec<PlayedSpan>, Refusal> {
                     )
                     .map_err(|e| request(e.to_string()))
                 };
-                return Ok(PlayedSpan {
-                    clip: s.clip,
-                    track: s.track,
-                    asset: s.asset,
-                    project: s.project,
-                    source: AudibleSpan {
-                        start: time(exact.source_start)?,
-                        end: time(exact.source_end)?,
-                        padding: ExactMicros::ZERO,
-                    },
-                    proven: false,
-                });
-            }
-            let source = audible_span(
-                s.source,
-                asset.fps,
-                TimeCode(s.project.end.0 - s.project.start.0),
-                doc.fps,
-            )
-            .map_err(|e| request(e.to_string()))?;
+                let duration = exact.project_end - exact.project_start;
+                let played = duration.min(exact.source_end - exact.source_start);
+                AudibleSpan {
+                    start: time(exact.source_start)?,
+                    end: time(exact.source_start + played)?,
+                    padding: time(duration - played)?,
+                }
+            } else {
+                audible_span(
+                    s.source,
+                    asset.fps,
+                    TimeCode(s.project.end.0 - s.project.start.0),
+                    doc.fps,
+                )
+                .map_err(|e| request(e.to_string()))?
+            };
+            // An ordinary split still starts on the project frame grid, even
+            // when that frame lands between source frames. Sample edits need
+            // their own grid and remain available only for retention checks.
             let proven = doc
                 .tracks
                 .iter()
@@ -118,7 +115,11 @@ pub(crate) fn spans(doc: &Document) -> Result<Vec<PlayedSpan>, Refusal> {
                         .partition_point(|c| c.timeline_start <= s.project.start);
                     index.checked_sub(1).and_then(|i| t.clips.get(i))
                 })
-                .is_some_and(|c| c.id == s.clip && c.timeline_start == s.project.start);
+                .is_some_and(|c| {
+                    c.id == s.clip
+                        && c.timeline_start == s.project.start
+                        && c.sample_audio().is_none()
+                });
             Ok(PlayedSpan {
                 clip: s.clip,
                 track: s.track,

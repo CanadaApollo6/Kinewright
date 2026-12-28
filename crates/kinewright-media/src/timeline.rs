@@ -634,8 +634,8 @@ pub(crate) struct SoundSegment<'a> {
 impl SoundSegment<'_> {
     fn continues_recording(&self, next: &Self) -> bool {
         self.track.id == next.track.id
-            && self.clip.content.is_media()
-            && next.clip.content.is_media()
+            && self.clip.sample_audio().is_none()
+            && next.clip.sample_audio().is_none()
             && self.source == next.source
             && (self.clip.id == next.clip.id
                 || (self.project.end == next.project.start

@@ -1469,14 +1469,14 @@ fn open_segment(
             })
         }
         SoundSource::Shot(composite) => {
-            let sample = |at| frame_to_samples(at, AUDIO_RATE, segment.source_fps);
+            let samples = segment.samples(timeline.fps, AUDIO_RATE);
             let cancel = checks.settings.cancellation.shared_signal();
             let audio_mix = timeline.audio_mix;
             let mut shot = AudioMixer::for_shot(
                 timeline,
                 segment,
                 composite,
-                sample(segment.source_range.start)..sample(segment.source_range.end),
+                samples.source_start..samples.source_end,
                 MixerSetup {
                     output_rate: AUDIO_RATE,
                     output_channels: AUDIO_CHANNELS,
