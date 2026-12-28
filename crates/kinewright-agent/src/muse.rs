@@ -947,6 +947,35 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn muse_turn_refused_by_a_closed_pipe_emits_no_completion() {
+        // Close the read end before announcing readiness, keeping stdout
+        // open until the failed turn/start write causes the host to be reaped.
+        let mut session = fake_muse_session(
+            r#"
+            read -r init
+            echo '{"jsonrpc":"2.0","id":1,"result":{"grantedCapabilities":["sessionMcp"]}}'
+            read -r initialized
+            read -r start
+            exec 0<&-
+            echo '{"jsonrpc":"2.0","id":2,"result":{"session":{"sessionId":"s1"}}}'
+            exec sleep 30
+            "#,
+        );
+        assert_eq!(
+            session.send_user_message("try to start".into()),
+            Err(AgentError::Protocol("ingress: write_closed".into()))
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !session.events_tx.failed() {
+            assert!(Instant::now() < deadline, "host fault was never processed");
+            thread::yield_now();
+        }
+        assert_eq!(session.turns, 0);
+        assert_eq!(session.events().try_iter().collect::<Vec<_>>(), vec![]);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn muse_turn_can_retry_after_an_encoded_request_is_refused() {
         let mut session = fake_muse_session(CHATTY_MSP_HOST);
         session.requested.max_turns = Some(1);
@@ -956,7 +985,22 @@ mod tests {
             session.send_user_message(escaped),
             Err(AgentError::Protocol("ingress: encoding_capacity".into()))
         );
+        assert!(session.done.load(Ordering::Acquire));
         session.send_user_message("try again".to_owned()).unwrap();
+        let events = session.events();
+        let mut saw_reply = false;
+        loop {
+            match events.recv_timeout(Duration::from_secs(5)).unwrap() {
+                AgentEvent::Text(text) => saw_reply |= text == "Tightened.",
+                AgentEvent::Done => break,
+                _ => {}
+            }
+        }
+        assert!(saw_reply);
+        assert!(matches!(
+            session.send_user_message("one more".into()),
+            Err(AgentError::Harness(reason)) if reason.contains("Turn cap reached (1)")
+        ));
     }
 
     #[test]
