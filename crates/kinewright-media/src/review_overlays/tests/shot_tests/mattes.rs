@@ -634,24 +634,7 @@ fn timing_uses_an_open_frame_of_a_matte_wipe() {
         vec![],
         14,
     );
-    cut.validate().unwrap();
-    let mut early = cut.clone();
-    let mut extra = name_title(24, "Jane Doe");
-    extra.timeline_start = TimeCode(1);
-    extra.source_range.end = TimeCode(1);
-    early.tracks[1].clips.insert(0, extra);
-    let report = check(&cut, &cut);
-    assert_eq!(
-        report.row_result,
-        ReviewRowResult::Pass,
-        "{:?}",
-        report.ranges
-    );
-    let bad = check(&cut, &early);
-    assert_eq!(
-        seen(&bad.ranges[0]),
-        (path(&[22]), ReviewRowResult::Failed, [1, 2])
-    );
+    check_early_name(&cut);
 }
 
 #[test]
@@ -666,13 +649,27 @@ fn timing_uses_an_open_frame_after_a_gap_in_the_matte() {
         vec![],
         14,
     );
+    check_early_name(&cut);
+}
+
+fn check_early_name(cut: &Document) {
     cut.validate().unwrap();
-    let report = check(&cut, &cut);
+    let mut early = cut.clone();
+    let mut extra = name_title(24, "Jane Doe");
+    extra.timeline_start = TimeCode(1);
+    extra.source_range.end = TimeCode(1);
+    early.tracks[1].clips.insert(0, extra);
+    let report = check(cut, cut);
     assert_eq!(
         report.row_result,
         ReviewRowResult::Pass,
         "{:?}",
         report.ranges
+    );
+    let bad = check(cut, &early);
+    assert_eq!(
+        seen(&bad.ranges[0]),
+        (path(&[22]), ReviewRowResult::Failed, [1, 2])
     );
 }
 
@@ -839,11 +836,7 @@ fn a_moving_title_has_a_position_before_its_matte_opens() {
     );
 }
 
-#[test]
-fn moving_letters_cannot_arrive_before_their_matte_opens() {
-    let cut = gap_on_slide(true);
-    let clean = check(&cut, &cut);
-
+fn with_early_letters(cut: &Document) -> Document {
     let mut wrong = cut.clone();
     let mut extra = name_title(24, "HI");
     extra.timeline_start = TimeCode(1);
@@ -852,6 +845,15 @@ fn moving_letters_cannot_arrive_before_their_matte_opens() {
         .effects
         .push(effect(2, "transform", &[("x_percent", 30)]));
     wrong.tracks[1].clips.insert(0, extra);
+    wrong
+}
+
+#[test]
+fn moving_letters_cannot_arrive_before_their_matte_opens() {
+    let cut = gap_on_slide(true);
+    let clean = check(&cut, &cut);
+
+    let wrong = with_early_letters(&cut);
     let report = check(&cut, &wrong);
     assert_eq!(
         report.row_result,
@@ -875,9 +877,19 @@ fn a_moving_title_and_its_matte_cannot_linger_after_the_cue() {
     let mut name = name_title(22, "Jane Doe");
     name.timeline_start = TimeCode(2);
     name.track_matte = Some(shaped_by(3));
-    name.effects.push(slide_x(1, [(0, -15), (9, 15)]));
+    // The last fully opaque frame is on the left. The final frame
+    // moves right, beyond the matte's reach at the earlier position.
+    name.effects.push(slide_x(1, [(0, -32), (8, -32), (9, 32)]));
+    name.effects.push(animated_effect(
+        3,
+        "opacity",
+        "percent",
+        [(0, 100), (8, 100), (9, 75)],
+    ));
     let mut shape = solid_clip(23, 14, PLATE);
-    shape.effects.push(slide_x(2, [(2, -15), (11, 15)]));
+    shape
+        .effects
+        .push(slide_x(2, [(2, -32), (10, -32), (11, 32)]));
     let cut = document_with(
         tracks(1, vec![solid_clip(1, 14, PLATE), name, shape]),
         vec![],
@@ -885,7 +897,20 @@ fn a_moving_title_and_its_matte_cannot_linger_after_the_cue() {
     );
     let mut late = cut.clone();
     late.tracks[1].clips[0].source_range.end = TimeCode(11);
-    check_shaped(&cut, &late, &[22], [12, 13], None);
+    let clean = check(&cut, &cut);
+    assert_eq!(
+        clean.row_result,
+        ReviewRowResult::Pass,
+        "{:?}",
+        clean.findings
+    );
+    // One before the cue, then the last clear and final positions after it.
+    assert_eq!(clean.overlays[0].boundary_checked_frames, 3);
+    let wrong = check(&cut, &late);
+    assert_eq!(
+        seen(&wrong.ranges[0]),
+        (path(&[22]), ReviewRowResult::Failed, [12, 13])
+    );
 }
 
 #[test]
@@ -966,4 +991,60 @@ fn an_empty_matte_does_not_turn_a_letter_move_into_a_stop() {
         clean.findings
     );
     assert_eq!(clean.overlays[0].unmeasurable_frames, 1);
+
+    let early = with_early_letters(&cut);
+    let leaked = check(&cut, &early);
+    assert_eq!(
+        seen(&leaked.ranges[0]),
+        (path(&[22]), ReviewRowResult::Failed, [1, 2])
+    );
+}
+
+#[test]
+fn a_gap_in_the_matte_cannot_excuse_displaced_letters_before_or_after_the_cue() {
+    let (mut cut, mut leaked) = super::super::letter_moves::edge_cuts(false, 600);
+    // Both titles run from frame 5 to 17. The matte hides the first and
+    // last frames, where the letters are well clear of their settled box.
+    leaked.tracks[1].clips.pop();
+    leaked.tracks[2].clips.remove(0);
+    let ClipContent::Title(late) = &mut leaked.tracks[2].clips[1].content else {
+        unreachable!()
+    };
+    let exit = late.lettering.as_mut().unwrap();
+    exit.hidden_before = TimeCode(11);
+    exit.hidden_after = TimeCode(0);
+    for doc in [&mut cut, &mut leaked] {
+        for track in &mut doc.tracks[1..] {
+            let cue = track
+                .clips
+                .iter_mut()
+                .find(|clip| clip.timeline_start == TimeCode(5))
+                .unwrap();
+            cue.track_matte = Some(shaped_by(4));
+        }
+        let mut shape = solid_clip(8, 10, PLATE);
+        shape.timeline_start = TimeCode(6);
+        doc.tracks.extend(tracks(4, vec![shape]));
+        doc.validate().unwrap();
+    }
+    let clean = check(&cut, &cut);
+    assert_eq!(
+        clean.row_result,
+        ReviewRowResult::Pass,
+        "{:?}",
+        clean.findings
+    );
+    let wrong = check(&cut, &leaked);
+    assert_eq!(
+        wrong.ranges.iter().map(seen).collect::<Vec<_>>(),
+        [
+            (path(&[2]), ReviewRowResult::Unknown, [4, 5]),
+            (path(&[3]), ReviewRowResult::Unknown, [17, 18]),
+        ],
+        "{:?}",
+        wrong.findings
+    );
+    for range in wrong.ranges {
+        assert_eq!(range.reason, super::super::super::UNCERTAIN_TIMING);
+    }
 }

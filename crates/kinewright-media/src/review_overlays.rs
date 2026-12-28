@@ -1161,7 +1161,10 @@ fn compare_overlays(
                     )
                 };
                 let injected = match staged_probe {
-                    Ok(Some(layer)) => layer,
+                    Ok(Some(layer)) => Some(layer),
+                    // An empty matte leaves no layer to inject. Still compare
+                    // the displaced letters' box with the unmodified picture.
+                    Ok(None) if probe.faint_edge => None,
                     Ok(None) => {
                         let state = &mut states[probe.schedule_index];
                         state.boundary_unmeasured_frames =
@@ -1209,9 +1212,13 @@ fn compare_overlays(
                         continue;
                     }
                 };
-                let probe_render =
-                    renderer.render_staged_delivery_with_injected(target, &mut staged, &injected);
-                let (with_injected, backdrop) = match probe_render {
+                let probe_render = injected
+                    .as_ref()
+                    .map(|layer| {
+                        renderer.render_staged_delivery_with_injected(target, &mut staged, layer)
+                    })
+                    .transpose();
+                let probe_frames = match probe_render {
                     Ok(frame) => frame,
                     Err(MediaError::Cancelled) => return Err(MediaError::Cancelled),
                     Err(error) => {
@@ -1239,19 +1246,23 @@ fn compare_overlays(
                 };
                 drop(injected);
 
+                let (with_injected, backdrop) = match &probe_frames {
+                    Some((frame, behind)) => (frame, behind.as_ref()),
+                    None => (&base_delivery, None),
+                };
                 let outcome = compare_outside_cue_frame(
                     decoded_slice,
                     TimingReference {
                         original: &base_delivery.rgba64le,
                         injected: &with_injected.rgba64le,
-                        backdrop: backdrop.as_ref().map(|frame| frame.rgba64le.as_slice()),
+                        backdrop: backdrop.map(|frame| frame.rgba64le.as_slice()),
                     },
                     expectations.raster,
                     probe.bounds,
                     frame_noise,
                     config,
                 );
-                drop((with_injected, backdrop));
+                drop(probe_frames);
 
                 let state = &mut states[probe.schedule_index];
                 match outcome {
@@ -1885,7 +1896,9 @@ fn shown_on_output(
         && let ClipContent::Title(title) = &clip.content
         && title.lettering.is_some()
     {
-        shown.moving = overlay_shown(document, clip, project_at, raster)?.moving;
+        let letters = overlay_shown(document, clip, project_at, raster)?;
+        shown.moving = letters.moving;
+        shown.ink_behind_gap = letters.moving && letters.score > 0.0;
     }
     Ok(shown)
 }
@@ -1898,11 +1911,7 @@ fn overlay_shown(
 ) -> Result<Shown, String> {
     let mut transition = transition_render_params(clip, project_at);
     let local = TimeCode(project_at.0.saturating_sub(clip.timeline_start.0));
-    let mut shown = Shown {
-        score: 1.0,
-        moving: false,
-        mask_area: 1.0,
-    };
+    let mut shown = Shown::FULL;
     if let ClipContent::Title(title) = &clip.content {
         transition.alpha *= title_alpha(document.timeline(), clip, title, project_at)
             .map_err(|error| format!("overlay title alpha evaluation failed: {error}"))?;
@@ -2060,7 +2069,7 @@ fn compute_boundary_probes(
             } else {
                 // A fixed scrim can enclose different letters at both positions.
                 if at_edge.moving
-                    && at_edge.score > 0.0
+                    && (at_edge.score > 0.0 || at_edge.ink_behind_gap)
                     && best.0 != edge.0
                     && bounds_area(edge.1) >= min_support_pixels
                 {

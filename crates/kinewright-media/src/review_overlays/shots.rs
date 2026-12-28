@@ -47,11 +47,7 @@ pub(super) fn shown(
         .map_err(|error| format!("overlay visibility evaluation failed: {error}"))?;
     let mut siblings = layers.as_slice();
     let (mut authored, mut drawn) = (document.resolution, raster);
-    let mut whole = Shown {
-        score: 1.0,
-        moving: false,
-        mask_area: 1.0,
-    };
+    let mut whole = Shown::FULL;
     for clip in through.iter().chain([&element]) {
         let Some(layer) = siblings.iter().find(|layer| layer.clip() == *clip) else {
             whole.score = 0.0;
