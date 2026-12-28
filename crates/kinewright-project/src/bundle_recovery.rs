@@ -19,6 +19,7 @@ use std::{
 
 mod checkpoint;
 mod publication;
+mod readings;
 pub(crate) use publication::{OwnerProof, ProjectionRef};
 mod restore;
 pub use checkpoint::{UndoHistoryUnavailable, VerifiedCheckpointRecovery};
@@ -322,6 +323,7 @@ fn validate_receipt_bindings(
     usage: &Arc<Mutex<StorageUsage>>,
     fields: &mut BTreeSet<String>,
     limits: &StorageLimits,
+    memo: &mut VerifiedIdentityMemo,
 ) -> Result<(), BundleError> {
     if ledger.has_switch() && manifest.required_apis.get("host-switch") != Some(&1) {
         return Err(BundleError::Unsupported("host-switch declaration".into()));
@@ -331,32 +333,8 @@ fn validate_receipt_bindings(
             result: crate::studio_records::MetadataResult::Reading(reference),
         } = &receipt.result
         {
-            let map = read_record::<crate::take_choice::TakeMap>(
-                namespace, reference, usage, fields, limits,
-            )?;
-            let evidence = read_record::<crate::take_choice::TakeEvidence>(
-                namespace,
-                &map.evidence,
-                usage,
-                fields,
-                limits,
-            )?;
-            let original = read_record::<BranchCheckpoint>(
-                namespace,
-                &evidence.choice.expected_checkpoint,
-                usage,
-                fields,
-                limits,
-            )?;
-            let _scratch = StorageReservation::reserve(
-                usage,
-                limits,
-                0,
-                crate::take_choice::PAGE_BYTES * 2,
-                false,
-                u64::MAX,
-            )?;
-            map.verify_receipt(receipt, &evidence.choice, &original)?;
+            let binding = readings::proof(namespace, reference, usage, limits, memo)?;
+            binding.map.verify_receipt(receipt, binding.generation)?;
         }
         if let crate::receipts::ReceiptResult::Switch { result } = &receipt.result {
             for branch in [&result.old, &result.new] {
@@ -1124,6 +1102,7 @@ pub(crate) fn read_graph<N: Borrow<ProjectNamespace>>(
                     usage,
                     &mut fields,
                     limits,
+                    &mut memo,
                 )?;
             }
             RecordKind::IssuerState => {
@@ -1171,6 +1150,7 @@ pub(crate) fn read_graph<N: Borrow<ProjectNamespace>>(
             }
         }
     }
+    readings::validate_retained(namespace, root, &manifest, usage, limits, &mut memo)?;
     validate_studio_records(namespace, root, usage, limits)?;
     if fields != manifest.required_fields {
         return Err(BundleError::Unsupported(

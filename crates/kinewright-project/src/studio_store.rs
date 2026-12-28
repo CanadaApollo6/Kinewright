@@ -991,13 +991,16 @@ impl ProjectBundle {
         envelope: &MetadataEnvelope,
         reading: &crate::take_choice::RememberReading,
     ) -> Result<ReceiptLookup, BundleError> {
-        self.publish_payload(
-            envelope,
-            MetadataPayload::Reading(reading),
-            None,
-            MetadataPublicationMode::Commit,
-        )?
-        .committed()
+        self.with_person_publication(|bundle| {
+            bundle
+                .publish_payload(
+                    envelope,
+                    MetadataPayload::Reading(reading),
+                    None,
+                    MetadataPublicationMode::Commit,
+                )?
+                .committed()
+        })
     }
     #[allow(
         clippy::too_many_lines,

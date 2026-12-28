@@ -55,11 +55,11 @@ pub struct ReadingCheck {
     pub coverage: ReadingCoverage,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TakeMap {
     version: u32,
-    envelope: MetadataEnvelope,
+    pub(crate) envelope: MetadataEnvelope,
     command_digest: CommandDigest,
     pub(crate) evidence: ObjectRef,
 }
@@ -72,23 +72,39 @@ pub(crate) struct TakeEvidence {
 }
 
 impl TakeMap {
+    pub(crate) fn verify_choice(
+        &self,
+        choice: &RememberReading,
+        original: &BranchCheckpoint,
+    ) -> Result<u64, BundleError> {
+        choice.verify_checkpoint(&self.envelope, original)?;
+        if choice
+            .receipt_envelope(&self.envelope, PAGE_BYTES)?
+            .digest()?
+            != self.command_digest
+        {
+            return Err(BundleError::Corrupt("reading command digest".into()));
+        }
+        choice
+            .expected_root_generation
+            .checked_add(1)
+            .ok_or_else(|| BundleError::Corrupt("reading generation".into()))
+    }
+
     pub(crate) fn verify_receipt(
         &self,
         receipt: &CommandReceipt,
-        choice: &RememberReading,
-        original: &BranchCheckpoint,
+        generation: u64,
     ) -> Result<(), BundleError> {
         let envelope = &self.envelope;
-        choice.verify_checkpoint(envelope, original)?;
         if receipt.id != envelope.id
             || receipt.project_id != envelope.project_id
             || receipt.expected_head != envelope.expected_head
             || receipt.target_branch != envelope.target_branch
             || receipt.original_epoch != envelope.owner_epoch
             || Some(&receipt.head_id) == envelope.expected_head.as_ref()
-            || Some(receipt.generation) != choice.expected_root_generation.checked_add(1)
+            || receipt.generation != generation
             || receipt.digest != self.command_digest
-            || receipt.digest != choice.receipt_envelope(envelope, PAGE_BYTES)?.digest()?
         {
             return Err(BundleError::Corrupt("reading command binding".into()));
         }
@@ -102,6 +118,10 @@ record!(
     |map: &TakeMap| vec![map.evidence.clone()],
     |map: &TakeMap, _: &StorageLimits| {
         schema(map.version)?;
+        map.envelope.id.issuer.validate()?;
+        if map.envelope.id.sequence == 0 {
+            return Err(BundleError::Corrupt("reading command sequence".into()));
+        }
         kind(&map.evidence, RecordKind::TakeEvidence)?;
         bounded(map, PAGE_BYTES)
     }
@@ -200,16 +220,20 @@ impl RememberReading {
         {
             return Err(BundleError::Identity("transcript source".into()));
         }
-        let mut previous = TimeCode::ZERO;
-        for word in &transcript.words {
-            if word.text.trim().is_empty()
-                || word.source_start < previous
+        // The recognizer floors starts and ceils ends. As in TakeSearch,
+        // adjacent words can meet inside the same source frame.
+        if transcript.words.iter().any(|word| {
+            word.text.trim().is_empty()
+                || word.source_start < TimeCode::ZERO
                 || word.source_start >= word.source_end
                 || word.source_end > asset.duration
-            {
-                return Err(BundleError::Unsupported("transcript word timing".into()));
-            }
-            previous = word.source_end;
+        }) || transcript.words.windows(2).any(|pair| {
+            let (left, right) = (&pair[0], &pair[1]);
+            left.source_start > right.source_start
+                || left.source_end > right.source_end
+                || left.source_end.0 > right.source_start.0.saturating_add(1)
+        }) {
+            return Err(BundleError::Unsupported("transcript word timing".into()));
         }
         let script = parse_script(&self.script, ScriptFormat::PlainText, &[])
             .map_err(|e| BundleError::Unsupported(e.to_string()))?;
@@ -372,6 +396,7 @@ impl ProjectBundle {
     }
 
     pub(crate) fn saved_reading(&self) -> Result<Option<ReadingCheck>, BundleError> {
+        let _reading = crate::run_admission::reading(&self.store);
         if self.unsettled || self.pending_command.is_some() {
             return Err(BundleError::Unsettled);
         }
@@ -445,8 +470,12 @@ impl ProjectBundle {
         let inputs = self
             .store
             .read_input_manifest(&checkpoint.input_manifest_ref)?;
-        if source_entry(&inputs, asset)?.entry_id != original.entry {
-            return Ok(ReadingCoverage::SourceChanged);
+        match source_entry(&inputs, asset) {
+            Ok(source) if source.entry_id == original.entry => {}
+            Ok(_) | Err(BundleError::Identity(_) | BundleError::Unsupported(_)) => {
+                return Ok(ReadingCoverage::SourceChanged);
+            }
+            Err(error) => return Err(error),
         }
         Ok(placement(clip, &original.frames))
     }

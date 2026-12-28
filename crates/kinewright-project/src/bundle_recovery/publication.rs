@@ -22,6 +22,7 @@ use std::{
 pub(crate) struct VerifiedIdentityMemo {
     profile: Option<StorageLimits>,
     owners: BTreeMap<ObjectRef, OwnerProof>,
+    pub(super) readings: BTreeMap<ObjectRef, super::readings::Proof>,
     records: BTreeMap<ObjectRef, RecordCost>,
 }
 #[derive(Debug, Clone, Copy)]
@@ -161,6 +162,7 @@ impl VerifiedIdentityMemo {
     }
     pub(crate) fn clear(&mut self) {
         self.records.clear();
+        self.readings.clear();
         // Semantic owner proofs depend on immutable content, not the raw-read
         // memo or a storage profile. Keep these fixed-size facts until GC.
         self.profile = None;
@@ -183,8 +185,11 @@ impl VerifiedIdentityMemo {
     pub(crate) fn forget(&mut self, reference: &ObjectRef) {
         self.records.remove(reference);
         self.owners.remove(reference);
+        self.readings.remove(reference);
     }
     pub(crate) fn retain(&mut self, references: &BTreeSet<ObjectRef>) {
+        self.readings
+            .retain(|reference, _| references.contains(reference));
         self.records
             .retain(|reference, _| references.contains(reference));
         self.owners
@@ -316,7 +321,7 @@ impl VerifiedIdentityMemo {
 
 /// Reproduce the reader's encoded, hash-working, preflight, raw/typed and retained charges.
 /// No decoded payload is retained in the memo or in these operation-local model reservations.
-fn model_record_read(
+pub(super) fn model_record_read(
     reference: &ObjectRef,
     decoded: u64,
     usage: &Arc<Mutex<StorageUsage>>,
@@ -634,6 +639,7 @@ pub(super) fn validate(
                     usage,
                     &mut fields,
                     limits,
+                    memo,
                 )?;
             }
             RecordKind::IssuerState => {
@@ -703,6 +709,7 @@ pub(super) fn validate(
             }
         }
     }
+    super::readings::validate_retained(namespace, root, &manifest, usage, limits, memo)?;
     super::validate_studio_records(namespace, root, usage, limits)?;
     if fields != manifest.required_fields {
         return Err(BundleError::Unsupported(

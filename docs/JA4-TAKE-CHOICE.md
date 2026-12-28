@@ -260,10 +260,18 @@ word numbers starting at zero, and a reason. Project requires a complete search,
 certain timing and an audio source it can verify against the owned recording. The selected word frames
 must fit in a single enabled clip playing at normal speed. A second choice on that branch is refused.
 
+Issue the metadata issuer for `local-editor` before reading the checkpoint and generation for the
+request. Issuing it advances the generation and can change the checkpoint. Word starts and ends
+must stay in order. Two adjacent words can share one frame when recognition rounds their times.
+
 The project saves the choice, the original checkpoint reference and the receipt together. This keeps
 the original media and history in the project, even after a later cut removes the clip. Reuse the same
 request and command envelope after a lost reply. Reconcile an uncertain publication first. Projects
 that retain this evidence require the `take-choice` API. Older readers must refuse them.
+
+Recording the choice advances the branch head. Recheck any submitted Revise cut request that still
+names the previous head. A new run candidate and a task fork inherit the choice from the checkpoint
+they start from. A copy retains that evidence even after the original issuer and receipt are gone.
 
 `check_reading` checks the saved checkpoint. Compare the returned checkpoint with the cut on screen
 before using the result. `Covered` means that the same occurrence still contains the selected source
@@ -271,8 +279,9 @@ frames. `WordsCut` means that a trim lost at least one frame. A split or a repla
 clip ID can leave the original occurrence missing. A changed source or unsupported playback also
 prevents a coverage claim. Undo and Redo affect the edit. They leave the choice in place.
 
-The transcript and word times come from the caller. This check cannot verify what was said or
-whether the words can be heard in the mix.
+The transcript and word times come from the caller. The version 1 check repeats the original
+script match on the stored words. Changes to matching must preserve this interpretation for
+existing choices. This check cannot verify what was said or whether the words are audible.
 
 ### How this differs from the design
 

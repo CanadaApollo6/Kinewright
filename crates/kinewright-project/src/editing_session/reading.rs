@@ -23,12 +23,15 @@ impl Ja1EditingSession {
         {
             return Err(BundleError::Identity("reading issuer or project".into()));
         }
+        let _reading = crate::run_admission::reading(&bundle.store);
         let lookup = {
             let _scratch =
                 bundle
                     .store
                     .reserve_copy_read(0, PAGE_BYTES * 2, false, bundle.unsettled)?;
-            bundle.receipt_lookup(&choice.receipt_envelope(envelope, PAGE_BYTES)?)?
+            bundle.receipt_lookup(
+                &choice.receipt_envelope(envelope, bundle.store.limits().command_bytes)?,
+            )?
         };
         if lookup != ReceiptLookup::Absent {
             return Ok(lookup);

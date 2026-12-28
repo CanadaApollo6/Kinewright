@@ -113,7 +113,11 @@ fn request(
 fn chosen_words_survive_save_trim_reopen_and_lost_reply() {
     let temp = TempDirectory::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")), "remember-reading");
     let (mut owner, asset) = fixture(&temp);
-    let (envelope, choice) = request(&mut owner, &asset);
+    let (envelope, mut choice) = request(&mut owner, &asset);
+    // Recognition rounds starts down and ends up. A boundary between
+    // frames appears in both words, including in the unselected take.
+    choice.transcript.words[0].source_end = TimeCode(6);
+    choice.transcript.words[3].source_end = TimeCode(24);
     assert!(owner.check_reading().unwrap().is_none());
     let before = owner.core().export_history().unwrap();
     let result = owner.remember_reading(&envelope, &choice).unwrap();
@@ -253,6 +257,9 @@ fn invalid_evidence_stale_state_and_unbound_issuers_do_not_consume_the_command()
         |request| request.script = "The crowd did not leave.".into(),
         |request| request.script.push_str("\nAnother line."),
         |request| request.transcript.words[4].source_start = TimeCode(18),
+        |request| request.transcript.words[3].source_end = TimeCode(25),
+        |request| request.transcript.words[0].source_end = TimeCode(7),
+        |request| request.transcript.words[0].source_start = TimeCode(-1),
         |request| request.transcript.words[4].text = "cloud".into(),
         |request| request.transcript.content_sha256 = "a".repeat(64),
         |request| request.transcript.source_fps = kinewright_core::Rational::new(1, 1).unwrap(),
@@ -323,6 +330,15 @@ fn publication_failure_and_uncertainty_obey_the_metadata_receipt_barrier() {
             .remember_reading(&envelope, &choice))
         .is_err()
     );
+    assert_eq!(owner.manual_checkpoint_ref().unwrap(), initial);
+    assert!(owner.check_reading().unwrap().is_none());
+    assert!(
+        fail_once("root_rename_io", || owner
+            .remember_reading(&envelope, &choice))
+        .is_err()
+    );
+    assert!(owner.has_unresolved_publication());
+    owner.reconcile_metadata().unwrap();
     assert_eq!(owner.manual_checkpoint_ref().unwrap(), initial);
     assert!(owner.check_reading().unwrap().is_none());
     assert!(
@@ -506,6 +522,63 @@ fn acknowledged_receipt_compaction_keeps_the_reading_without_reviving_the_issuer
     let check = owner.check_reading().unwrap().unwrap();
     assert_eq!(*check.choice, choice);
     assert_eq!(check.coverage, ReadingCoverage::Covered);
+    drop(check);
+
+    // The receipt is gone. The choice itself must retain its evidence
+    // when the directory is moved away and the cut rescued elsewhere.
+    let other = TempDirectory::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")), "reading-rescue");
+    let copy = other.path("rescued.kinewright");
+    apply(
+        &owner,
+        Operation::TrimClip {
+            clip: choice.clip,
+            new_source: TimeCode(17)..TimeCode(40),
+        },
+    );
+    assert!(
+        kinewright_project::io_observer::fail_once("root_parent_sync", || owner.save_active())
+            .is_err()
+    );
+    std::fs::rename(temp.root(), other.path("removed-drive")).unwrap();
+    let offer = owner.probe_active().unwrap().unwrap();
+    let capture = owner.prepare_rescue(&offer).unwrap().unwrap();
+    let selection = owner
+        .preview_rescue(
+            capture,
+            kinewright_project::storage_budget::StorageLimits::default(),
+        )
+        .unwrap();
+    let consent = selection.consent();
+    let destination = owner.inspect_rescue_destination(&copy).unwrap();
+    assert!(
+        owner
+            .rescue(selection, &consent, &destination)
+            .unwrap()
+            .activated
+    );
+    drop(owner);
+    let recovered = open(&copy);
+    let check = recovered.check_reading().unwrap().unwrap();
+    assert_eq!(*check.choice, choice);
+    assert_eq!(check.coverage, ReadingCoverage::Covered);
+    drop((check, recovered));
+
+    // No ledger row remains. A valid standalone map must still belong to
+    // this project or to one of the source projects carried by the copy.
+    let mut file: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&copy).unwrap()).unwrap();
+    assert!(
+        !file["studio"]["origin_project_ids"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    file["studio"]["origin_project_ids"] = serde_json::json!([]);
+    std::fs::write(&copy, serde_json::to_vec(&file).unwrap()).unwrap();
+    assert!(matches!(
+        kinewright_project::bundle::LoadedBundle::read(&copy, &HistoryPool::new(PoolLimits::default())),
+        Err(kinewright_project::bundle::BundleError::Corrupt(message)) if message == "reading project"
+    ));
 }
 
 #[test]
@@ -525,4 +598,109 @@ fn verification_refuses_changed_owned_bytes_after_an_initial_success() {
     *data.last_mut().unwrap() ^= 1;
     std::fs::write(path, data).unwrap();
     assert!(owner.check_reading().is_err());
+}
+
+#[test]
+fn the_same_words_in_a_retimed_split_or_replaced_clip_do_not_prove_coverage() {
+    let temp = TempDirectory::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")), "reading-placement");
+    let (mut owner, asset) = fixture(&temp);
+    let replacement = temp.path("alternative.wav");
+    std::fs::write(&replacement, wav_f32(&vec![0.2; 144_000], 48_000, 1)).unwrap();
+    let (other, _) = owner.import_owned_media(&replacement).unwrap();
+    owner.save_active().unwrap();
+    let (envelope, choice) = request(&mut owner, &asset);
+    owner.remember_reading(&envelope, &choice).unwrap();
+    let clip = choice.clip;
+    for (edit, coverage) in [
+        (
+            Operation::SetClipSpeed {
+                clip,
+                speed_percent: 50,
+            },
+            ReadingCoverage::UnsupportedPlacement,
+        ),
+        (
+            Operation::SplitClip {
+                clip,
+                at: TimeCode(14),
+            },
+            ReadingCoverage::OccurrenceMissing,
+        ),
+        (
+            Operation::ReplaceClip {
+                clip,
+                asset: other.id,
+                source: TimeCode(16)..TimeCode(40),
+            },
+            ReadingCoverage::SourceChanged,
+        ),
+    ] {
+        apply(&owner, edit);
+        owner.save_active().unwrap();
+        let checked = owner.check_reading().unwrap().unwrap();
+        assert_eq!(checked.coverage, coverage);
+        assert_eq!(*checked.choice, choice);
+        drop(checked);
+        assert!(matches!(
+            owner.core().request(Command::Undo).unwrap(),
+            Event::DocumentChanged { .. }
+        ));
+        owner.save_active().unwrap();
+        assert_eq!(
+            owner.check_reading().unwrap().unwrap().coverage,
+            ReadingCoverage::Covered
+        );
+    }
+}
+
+#[test]
+fn a_local_editor_cannot_choose_a_reading_after_host_handover() {
+    let temp = TempDirectory::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")), "reading-handover");
+    let (mut owner, asset) = fixture(&temp);
+    let (envelope, choice) = request(&mut owner, &asset);
+    drop(owner);
+    let mut owner = open(&temp.path("edit.kinewright"));
+    let _handover = owner.prepare_host_attachment().unwrap();
+    assert!(matches!(
+        owner.remember_reading(&envelope, &choice),
+        Err(kinewright_project::bundle::BundleError::Identity(message)) if message.contains("retention")
+    ));
+}
+
+#[test]
+fn both_the_run_candidate_and_its_task_inherit_the_selected_reading() {
+    use kinewright_project::{
+        bundle_recovery::RecoverySelection, bundle_switch::ProjectSelectionResult,
+        editing_session::DurableBranchRole,
+    };
+    let temp = TempDirectory::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")), "reading-fork");
+    let (mut owner, asset) = fixture(&temp);
+    let (envelope, choice) = request(&mut owner, &asset);
+    owner.remember_reading(&envelope, &choice).unwrap();
+    let original = owner.check_reading().unwrap().unwrap().take_map;
+    let candidate = owner
+        .fork_durable_branch("candidate", DurableBranchRole::RunCandidate)
+        .unwrap();
+    let binding = owner.candidate_binding(candidate.branch_id()).unwrap();
+    let task = owner
+        .fork_registered_from_candidate(&binding, "reader")
+        .unwrap();
+    let branches = [candidate.branch_id().clone(), task.branch_id().clone()];
+    drop((candidate, task, owner));
+    let mut owner = open(&temp.path("edit.kinewright"));
+    for branch in branches {
+        owner
+            .prepare_recovery(RecoverySelection::WorkingBranch(branch))
+            .unwrap();
+        assert!(matches!(
+            owner.select_local(),
+            ProjectSelectionResult::Activated(_)
+        ));
+        let check = owner
+            .check_reading()
+            .unwrap()
+            .expect("branch lost the reading");
+        assert_eq!(check.take_map, original);
+        assert_eq!(check.coverage, ReadingCoverage::Covered);
+    }
 }
