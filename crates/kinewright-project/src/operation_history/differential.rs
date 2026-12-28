@@ -9,6 +9,8 @@ use kinewright_core::{
 use std::collections::{BTreeMap, BTreeSet};
 #[path = "../../../kinewright-core/tests/support/history_commands.rs"]
 mod commands;
+#[path = "../../../kinewright-core/tests/support/history_cuts.rs"]
+mod cuts;
 #[path = "../../../kinewright-core/tests/support/history_model.rs"]
 mod model;
 #[path = "../../../kinewright-core/tests/support/history_oracle.rs"]
@@ -828,6 +830,71 @@ fn seed(document: &Document) -> OracleLineage {
         split_ancestry: vec![],
     }
 }
+fn reference_command(
+    document: &mut Document,
+    lineage: &mut OracleLineage,
+    origin: &CreationOrigin,
+    operations: &[Operation],
+) {
+    // First replay just the documents to enumerate the IDs the old model
+    // already numbered. Unchanged numeric IDs in compound cuts come last.
+    let mut steps = Vec::new();
+    let mut extra = 0;
+    for operation in operations {
+        let before = document.clone();
+        let old: BTreeSet<_> = before.every_clip().map(|c| c.id).collect();
+        operation.apply(document).unwrap();
+        let live: BTreeSet<_> = document.every_clip().map(|c| c.id).collect();
+        let mut cuts = cuts::observe(&before, document, operation);
+        let mut ids: Vec<_> = live.difference(&old).copied().collect();
+        if let Operation::SplitClip { clip, .. }
+        | Operation::EditSampleAudio {
+            clip,
+            edit: kinewright_core::AudioEdit::Split { .. },
+        } = operation.edit()
+        {
+            cuts.pieces = document
+                .every_clip()
+                .filter(|c| c.id == *clip || !old.contains(&c.id))
+                .map(|piece| (*clip, piece.clone()))
+                .collect();
+            ids = cuts.pieces.iter().map(|(_, piece)| piece.id).collect();
+        }
+        extra += ids.len() as u64;
+        steps.push((live, ids, cuts));
+    }
+    let mut ordinal = 0;
+    let occurrence = |result_ordinal| OccurrenceId {
+        branch_origin: origin.branch.clone(),
+        creation_batch_id: origin.batch.clone(),
+        result_ordinal,
+    };
+    for (live, ids, cuts) in steps {
+        let before = lineage.current.clone();
+        lineage.current.retain(|id, _| live.contains(id));
+        for id in &ids {
+            lineage.current.insert(*id, occurrence(ordinal));
+            ordinal += 1;
+        }
+        for id in &cuts.reused {
+            lineage.current.insert(*id, occurrence(extra));
+            extra += 1;
+        }
+        let mut pieces = cuts.pieces;
+        pieces.sort_by_key(|(_, c)| ids.iter().position(|id| *id == c.id).unwrap_or(usize::MAX));
+        for (parent, piece) in pieces {
+            if !ids.contains(&piece.id) && !cuts.reused.contains(&piece.id) {
+                lineage.current.insert(piece.id, occurrence(extra));
+                extra += 1;
+            }
+            lineage.split_ancestry.push((
+                lineage.current[&piece.id].clone(),
+                before[&parent].clone(),
+                piece,
+            ));
+        }
+    }
+}
 fn reference(
     baseline: &Document,
     steps: &[&model::Step],
@@ -841,66 +908,7 @@ fn reference(
     for step in steps.iter().take(depth) {
         for command in &step.commands {
             let origin = &facts[&key(command.id)].creation;
-            let mut ordinal = 0;
-            for operation in &command.operations {
-                let before = document.every_clip().map(|c| c.id).collect::<BTreeSet<_>>();
-                let parent = if let Operation::SplitClip { clip, .. }
-                | Operation::EditSampleAudio {
-                    clip,
-                    edit: kinewright_core::AudioEdit::Split { .. },
-                } = operation.edit()
-                {
-                    Some((*clip, lineage.current[clip].clone()))
-                } else {
-                    None
-                };
-                operation.apply(&mut document).unwrap();
-                lineage
-                    .current
-                    .retain(|id, _| document.every_clip().any(|clip| clip.id == *id));
-                let children = document
-                    .every_clip()
-                    .filter(|c| {
-                        parent.as_ref().is_some_and(|(id, _)| c.id == *id)
-                            || !before.contains(&c.id)
-                    })
-                    .collect::<Vec<_>>();
-                // Ordinary created IDs have sorted kernel order; split children
-                // have timeline traversal order, including the reused parent ID.
-                let mut ordinary = children
-                    .iter()
-                    .filter(|c| parent.is_none() && !before.contains(&c.id))
-                    .map(|c| c.id)
-                    .collect::<Vec<_>>();
-                ordinary.sort_unstable();
-                for id in ordinary {
-                    lineage.current.insert(
-                        id,
-                        OccurrenceId {
-                            branch_origin: origin.branch.clone(),
-                            creation_batch_id: origin.batch.clone(),
-                            result_ordinal: ordinal,
-                        },
-                    );
-                    ordinal += 1;
-                }
-                if let Some((_, parent)) = &parent {
-                    for child in children {
-                        let occurrence = OccurrenceId {
-                            branch_origin: origin.branch.clone(),
-                            creation_batch_id: origin.batch.clone(),
-                            result_ordinal: ordinal,
-                        };
-                        ordinal += 1;
-                        lineage.split_ancestry.push((
-                            occurrence.clone(),
-                            parent.clone(),
-                            child.clone(),
-                        ));
-                        lineage.current.insert(child.id, occurrence);
-                    }
-                }
-            }
+            reference_command(&mut document, &mut lineage, origin, &command.operations);
         }
     }
     let mut live = lineage.current.values().cloned().collect::<BTreeSet<_>>();

@@ -1463,6 +1463,7 @@ mod tests {
         let mut identity = OperationIdentityEffect {
             split_parent: Some(clip(13)),
             split_results: vec![clip(5), clip(5)],
+            compound_splits: vec![(ClipId(1), clip(11))],
             ..OperationIdentityEffect::default()
         };
         let charge = |identity: &OperationIdentityEffect| {
@@ -1486,10 +1487,12 @@ mod tests {
             .split_parent
             .iter_mut()
             .chain(&mut identity.split_results)
+            .chain(identity.compound_splits.iter_mut().map(|(_, piece)| piece))
         {
             clip.time_remap.as_mut().unwrap().fractions = None;
         }
-        let tables = 3 * (size_of::<TimeRemapFractions>() + 32) + (13 + 8 + 8) * size_of::<u64>();
+        let tables =
+            4 * (size_of::<TimeRemapFractions>() + 32) + (13 + 8 + 8 + 11) * size_of::<u64>();
         assert_eq!(before - charge(&identity), tables as u64);
     }
 }

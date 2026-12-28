@@ -1,5 +1,7 @@
 #[path = "support/history_commands.rs"]
 mod commands;
+#[path = "support/history_cuts.rs"]
+mod cuts;
 #[path = "support/history_model.rs"]
 mod model;
 #[path = "support/history_oracle.rs"]
@@ -125,7 +127,9 @@ fn identities(document: &mut Document, operations: &[Operation]) -> Vec<Operatio
             None
         };
         let mut tracks: Vec<_> = document.every_track().map(|track| track.id).collect();
+        let previous = document.clone();
         operation.apply(document).unwrap();
+        let cuts = cuts::observe(&previous, document, operation);
         tracks.retain(|id| document.every_track().all(|track| track.id != *id));
         let new: BTreeSet<_> = document.every_clip().map(|clip| clip.id).collect();
         let children = parent
@@ -138,18 +142,29 @@ fn identities(document: &mut Document, operations: &[Operation]) -> Vec<Operatio
             })
             .collect();
         result.push(OperationIdentityEffect {
-            created: new.difference(&old).copied().collect(),
-            deleted: old.difference(&new).copied().collect(),
+            created: new
+                .iter()
+                .filter(|id| !old.contains(id) || cuts.reused.contains(id))
+                .copied()
+                .collect(),
+            deleted: old
+                .iter()
+                .filter(|id| !new.contains(id) || cuts.reused.contains(id))
+                .copied()
+                .collect(),
             deleted_tracks: tracks,
             clip_contents: document
                 .every_clip()
                 .filter(|clip| {
-                    old_contents.get(&clip.id) != Some(&std::mem::discriminant(&clip.content))
+                    cuts.reused.contains(&clip.id)
+                        || old_contents.get(&clip.id)
+                            != Some(&std::mem::discriminant(&clip.content))
                 })
                 .map(|clip| (clip.id, clip.content.clone()))
                 .collect(),
             split_parent: parent,
             split_results: children,
+            compound_splits: cuts.pieces,
         });
     }
     result

@@ -959,7 +959,7 @@ pub(crate) fn apply_validated_step(
             | Operation::MoveMarker { .. }
             | Operation::SetMarkerParam { .. }
     ) {
-        apply_unchecked(operation, candidate)?;
+        apply_unchecked(operation, candidate, &mut CompoundCuts::default())?;
         return Ok(capture_identities.then(crate::OperationIdentityEffect::default));
     }
     let before = capture_identities.then(|| {
@@ -987,19 +987,23 @@ pub(crate) fn apply_validated_step(
     } else {
         None
     };
-    apply_and_validate(operation, candidate)?;
+    let mut cuts = CompoundCuts {
+        observe: capture_identities,
+        ..Default::default()
+    };
+    apply_and_validate(operation, candidate, &mut cuts)?;
     Ok(before.map(|(clips, mut tracks)| {
         let kept: std::collections::BTreeSet<_> =
             candidate.every_track().map(|track| track.id).collect();
         tracks.retain(|track| !kept.contains(track));
-        identity_effect(&clips, tracks, candidate, split_parent)
+        identity_effect(&clips, tracks, candidate, split_parent, &cuts)
     }))
 }
 
 type ClipIdentities = std::collections::BTreeMap<ClipId, std::mem::Discriminant<ClipContent>>;
 fn clip_identities(
     doc: &Document,
-    before: Option<&ClipIdentities>,
+    before: Option<(&ClipIdentities, &HashSet<ClipId>)>,
 ) -> (ClipIdentities, Vec<(ClipId, ClipContent)>) {
     #[cfg(feature = "history-metrics")]
     crate::undo::metrics::identity();
@@ -1008,7 +1012,9 @@ fn clip_identities(
         .every_clip()
         .map(|clip| {
             let kind = std::mem::discriminant(&clip.content);
-            if before.is_some_and(|old| old.get(&clip.id) != Some(&kind)) {
+            if before.is_some_and(|(old, removed)| {
+                removed.contains(&clip.id) || old.get(&clip.id) != Some(&kind)
+            }) {
                 contents.push((clip.id, clip.content.clone()));
             }
             (clip.id, kind)
@@ -1017,11 +1023,39 @@ fn clip_identities(
     (identities, contents)
 }
 
+/// A prefix can keep the original ID, and an insertion can reuse an ID
+/// vacated earlier in the same edit. Record the cuts as they happen.
+#[derive(Default)]
+struct CompoundCuts {
+    observe: bool,
+    parents: BTreeMap<ClipId, ClipId>,
+    removed: HashSet<ClipId>,
+}
+
+impl CompoundCuts {
+    fn split(&mut self, left: ClipId, right: ClipId) {
+        if self.observe {
+            let parent = *self.parents.entry(left).or_insert(left);
+            self.parents.insert(right, parent);
+        }
+    }
+
+    fn remove(&mut self, ids: &HashSet<ClipId>) {
+        if self.observe {
+            for id in ids {
+                self.parents.remove(id);
+                self.removed.insert(*id);
+            }
+        }
+    }
+}
+
 fn identity_effect(
     before: &ClipIdentities,
     deleted_tracks: Vec<TrackId>,
     after: &Document,
     split_parent: Option<Clip>,
+    cuts: &CompoundCuts,
 ) -> crate::OperationIdentityEffect {
     let split_results = split_parent.as_ref().map_or_else(Vec::new, |parent| {
         after
@@ -1030,27 +1064,40 @@ fn identity_effect(
             .cloned()
             .collect()
     });
-    let (after, clip_contents) = clip_identities(after, Some(before));
+    let mut compound_splits = Vec::with_capacity(cuts.parents.len());
+    if !cuts.parents.is_empty() {
+        for clip in after.every_clip() {
+            if let Some(parent) = cuts.parents.get(&clip.id) {
+                compound_splits.push((*parent, clip.clone()));
+            }
+        }
+    }
+    let (after, clip_contents) = clip_identities(after, Some((before, &cuts.removed)));
     crate::OperationIdentityEffect {
         created: after
             .keys()
-            .filter(|id| !before.contains_key(*id))
+            .filter(|id| !before.contains_key(*id) || cuts.removed.contains(*id))
             .copied()
             .collect(),
         deleted: before
             .keys()
-            .filter(|id| !after.contains_key(*id))
+            .filter(|id| !after.contains_key(*id) || cuts.removed.contains(*id))
             .copied()
             .collect(),
         deleted_tracks,
         clip_contents,
         split_parent,
         split_results,
+        compound_splits,
     }
 }
 
-fn apply_and_validate(operation: &Operation, candidate: &mut Document) -> Result<(), OpError> {
-    apply_unchecked(operation, candidate)?;
+fn apply_and_validate(
+    operation: &Operation,
+    candidate: &mut Document,
+    cuts: &mut CompoundCuts,
+) -> Result<(), OpError> {
+    apply_unchecked(operation, candidate, cuts)?;
     candidate.recompute_duration()?;
     validate_document(candidate).map_err(|mut error| {
         // A context change leaves every clip and effect in place on rollback.
@@ -1075,7 +1122,7 @@ impl ApplyOp for Operation {
     fn apply(&self, doc: &mut Document) -> Result<(), OpError> {
         validate_document(doc)?;
         let mut candidate = doc.clone();
-        apply_and_validate(self, &mut candidate)?;
+        apply_and_validate(self, &mut candidate, &mut CompoundCuts::default())?;
         *doc = candidate;
         Ok(())
     }
@@ -1912,15 +1959,27 @@ fn preserves_qualifier(edit: &Operation, target_clip: ClipId, target_effect: Eff
     }
 }
 
-fn apply_unchecked(operation: &Operation, doc: &mut Document) -> Result<(), OpError> {
-    apply_edit(operation, doc)?;
+fn apply_unchecked(
+    operation: &Operation,
+    doc: &mut Document,
+    cuts: &mut CompoundCuts,
+) -> Result<(), OpError> {
+    apply_edit_with_cuts(operation, doc, cuts)?;
     crate::motion_track::drop_dangling_links(doc);
     crate::composite::drop_missing_template_fields(doc);
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
 pub(crate) fn apply_edit(operation: &Operation, doc: &mut Document) -> Result<(), OpError> {
+    apply_edit_with_cuts(operation, doc, &mut CompoundCuts::default())
+}
+
+#[allow(clippy::too_many_lines)]
+fn apply_edit_with_cuts(
+    operation: &Operation,
+    doc: &mut Document,
+    cuts: &mut CompoundCuts,
+) -> Result<(), OpError> {
     match operation {
         Operation::SetMotionTrack { name, track } => {
             crate::motion_track::set(doc, name, track.as_deref())
@@ -2003,9 +2062,11 @@ pub(crate) fn apply_edit(operation: &Operation, doc: &mut Document) -> Result<()
             asset,
             source_frame,
         } => add_freeze_frame(doc, *track, *at, *duration, *asset, *source_frame),
-        Operation::SplitClip { clip, at } => split_clip(doc, *clip, *at, TitleEnds::Cut),
+        Operation::SplitClip { clip, at } => {
+            split_clip(doc, *clip, *at, TitleEnds::Cut).map(|_| ())
+        }
         Operation::TrimClip { clip, new_source } => trim_clip(doc, *clip, new_source.clone()),
-        Operation::OverwriteMove { moves } => overwrite::apply(doc, moves),
+        Operation::OverwriteMove { moves } => overwrite::apply(doc, moves, cuts),
         Operation::MoveClip { clip, to_track, to } => move_clip(doc, *clip, *to_track, *to),
         Operation::ThreePointEdit {
             track,
@@ -2017,6 +2078,7 @@ pub(crate) fn apply_edit(operation: &Operation, doc: &mut Document) -> Result<()
             mode,
         } => three_point_edit(
             doc,
+            cuts,
             *track,
             *asset,
             *source_in,
@@ -2036,6 +2098,7 @@ pub(crate) fn apply_edit(operation: &Operation, doc: &mut Document) -> Result<()
             audio_track,
         } => patched_three_point_edit(
             doc,
+            cuts,
             *asset,
             *source_in,
             *source_out,
@@ -2248,7 +2311,7 @@ pub(crate) fn apply_edit(operation: &Operation, doc: &mut Document) -> Result<()
                 return Err(OpError::MissingComposite(*composite));
             }
             let previous = doc.enter(*composite)?;
-            apply_unchecked(operation, doc)?;
+            apply_unchecked(operation, doc, cuts)?;
             doc.recompute_duration()?;
             doc.enter(previous)?;
             Ok(())
@@ -2257,7 +2320,7 @@ pub(crate) fn apply_edit(operation: &Operation, doc: &mut Document) -> Result<()
             mode,
             clips,
             remove,
-        } => paste::apply(doc, *mode, clips, remove),
+        } => paste::apply(doc, *mode, clips, remove, cuts),
         Operation::SetProjectFormat {
             resolution,
             fps,
@@ -3238,7 +3301,7 @@ fn split_clip(
     clip_id: ClipId,
     at: TimeCode,
     ends: TitleEnds,
-) -> Result<(), OpError> {
+) -> Result<ClipId, OpError> {
     split_clip_beside(doc, clip_id, at, &HashSet::new(), ends)
 }
 
@@ -3249,7 +3312,7 @@ fn split_clip_beside(
     at: TimeCode,
     pasted: &HashSet<ClipId>,
     ends: TitleEnds,
-) -> Result<(), OpError> {
+) -> Result<ClipId, OpError> {
     let (track_index, clip_index) = find_clip(doc, clip_id)?;
     let original = doc.tracks[track_index].clips[clip_index].clone();
     let end = doc.clip_end(&original)?;
@@ -3337,7 +3400,7 @@ fn split_clip_beside(
     let (track_index, right_index) = find_clip(doc, new_id)?;
     remap::refresh_source(doc, track_index, right_index)?;
     crate::parenting::after_split(doc, clip_id, new_id, at, pasted);
-    Ok(())
+    Ok(new_id)
 }
 
 fn trim_clip(
@@ -3496,6 +3559,7 @@ fn move_clip(
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn three_point_edit(
     doc: &mut Document,
+    cuts: &mut CompoundCuts,
     track_id: TrackId,
     asset_id: AssetId,
     source_in: Option<TimeCode>,
@@ -3541,12 +3605,15 @@ fn three_point_edit(
                 })
                 .collect::<Vec<_>>();
             for clip in straddling {
-                split_clip(doc, clip, timeline.start, TitleEnds::Restart)?;
+                cuts.split(
+                    clip,
+                    split_clip(doc, clip, timeline.start, TitleEnds::Restart)?,
+                );
             }
             ripple_insert_gap(doc, track_id, timeline.start, duration)?;
         }
         ThreePointMode::Overwrite => {
-            clear_track_range(doc, track_id, timeline.clone(), TitleEnds::Restart)?;
+            clear_track_range_with_cuts(doc, cuts, track_id, timeline.clone(), TitleEnds::Restart)?;
             // The new clip may take the id of one that is gone.
             crate::parenting::validate(doc.timeline())?;
         }
@@ -3660,6 +3727,7 @@ fn timeline_duration(range: &std::ops::Range<TimeCode>) -> Result<TimeCode, OpEr
 #[allow(clippy::too_many_arguments)]
 fn patched_three_point_edit(
     doc: &mut Document,
+    cuts: &mut CompoundCuts,
     asset_id: AssetId,
     source_in: Option<TimeCode>,
     source_out: Option<TimeCode>,
@@ -3701,13 +3769,22 @@ fn patched_three_point_edit(
                 })
                 .collect::<Vec<_>>();
             for clip in straddling {
-                split_clip(doc, clip, timeline.start, TitleEnds::Restart)?;
+                cuts.split(
+                    clip,
+                    split_clip(doc, clip, timeline.start, TitleEnds::Restart)?,
+                );
             }
             ripple_insert_gap_for_tracks(doc, &target_tracks, timeline.start, duration)?;
         }
         ThreePointMode::Overwrite => {
             for track_id in &target_tracks {
-                clear_track_range(doc, *track_id, timeline.clone(), TitleEnds::Restart)?;
+                clear_track_range_with_cuts(
+                    doc,
+                    cuts,
+                    *track_id,
+                    timeline.clone(),
+                    TitleEnds::Restart,
+                )?;
             }
             // A new clip may take the id of one that is gone.
             crate::parenting::validate(doc.timeline())?;
@@ -3789,6 +3866,16 @@ pub(crate) fn clear_track_range(
     range: std::ops::Range<TimeCode>,
     ends: TitleEnds,
 ) -> Result<(), OpError> {
+    clear_track_range_with_cuts(doc, &mut CompoundCuts::default(), track_id, range, ends)
+}
+
+fn clear_track_range_with_cuts(
+    doc: &mut Document,
+    cuts: &mut CompoundCuts,
+    track_id: TrackId,
+    range: std::ops::Range<TimeCode>,
+    ends: TitleEnds,
+) -> Result<(), OpError> {
     for boundary in [range.end, range.start] {
         let candidate = doc
             .tracks
@@ -3802,7 +3889,7 @@ pub(crate) fn clear_track_range(
                 (clip.timeline_start < boundary && boundary < end).then_some(clip.id)
             });
         if let Some(clip) = candidate {
-            split_clip(doc, clip, boundary, ends)?;
+            cuts.split(clip, split_clip(doc, clip, boundary, ends)?);
         }
     }
 
@@ -3818,6 +3905,7 @@ pub(crate) fn clear_track_range(
             (clip.timeline_start >= range.start && end <= range.end).then_some(clip.id)
         })
         .collect::<HashSet<_>>();
+    cuts.remove(&remove);
     delete_clips(doc, &remove, &HashSet::new());
     crate::motion_track::drop_dangling_links(doc);
     crate::composite::drop_missing_template_fields(doc);

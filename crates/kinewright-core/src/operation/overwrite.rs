@@ -94,9 +94,13 @@ pub(crate) fn covered_by(
 // A whole audio clip therefore never acquires two separate picture partners.
 type Survivors = BTreeMap<(LinkId, Option<TimeCode>, Option<TimeCode>), Vec<ClipId>>;
 
-pub(super) fn apply(doc: &mut Document, moves: &[ClipMove]) -> Result<(), OpError> {
+pub(super) fn apply(
+    doc: &mut Document,
+    moves: &[ClipMove],
+    cuts: &mut super::CompoundCuts,
+) -> Result<(), OpError> {
     let covered = coverage(doc.timeline(), moves)?;
-    clear(doc, covered, &[], &HashSet::new())?;
+    clear(doc, covered, &[], &HashSet::new(), cuts)?;
     for movement in moves {
         move_clip(doc, movement.clip, movement.to_track, movement.to)?;
     }
@@ -111,6 +115,7 @@ pub(super) fn clear(
     covered: Covered,
     whole: &[ClipId],
     pasted: &HashSet<ClipId>,
+    cuts: &mut super::CompoundCuts,
 ) -> Result<(), OpError> {
     let mut survivors = Survivors::new();
     let mut removed: HashSet<_> = whole.iter().copied().collect();
@@ -133,16 +138,17 @@ pub(super) fn clear(
         // every split so a fresh piece never reuses a removed clip's id.
         for range in ranges.iter().rev() {
             if range.end < end {
-                let right = doc.next_clip_id()?;
-                split_clip_beside(doc, id, range.end, pasted, TitleEnds::Restart)?;
+                let right = split_clip_beside(doc, id, range.end, pasted, TitleEnds::Restart)?;
+                cuts.split(id, right);
                 keep(right, Some(range.end), next);
             }
             if range.start <= start {
                 removed.insert(id);
                 break;
             }
-            removed.insert(doc.next_clip_id()?);
-            split_clip_beside(doc, id, range.start, pasted, TitleEnds::Restart)?;
+            let discarded = split_clip_beside(doc, id, range.start, pasted, TitleEnds::Restart)?;
+            cuts.split(id, discarded);
+            removed.insert(discarded);
             end = range.start;
             next = Some(end);
         }
@@ -156,6 +162,7 @@ pub(super) fn clear(
             }
         }
     }
+    cuts.remove(&removed);
     delete_clips(doc, &removed, pasted);
     for group in survivors.values() {
         let link = if group.len() > 1 {

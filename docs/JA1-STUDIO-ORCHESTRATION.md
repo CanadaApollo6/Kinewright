@@ -765,12 +765,19 @@ auto-accept ASR text.
 
 ### 7.3 Occurrence identity and two independent mappings
 
-Core IDs are snapshot-local: `crates/kinewright-core/src/operation.rs:4425–4434` allocates max-current-plus-one and split uses it at 2326. Add a project record
-of **occurrence lineage**, without rewriting Core IDs globally. An occurrence ID contains branch-origin identity, creation batch ID and result ordinal.
+Core assigns local clip IDs from the IDs still in use. Studio tracks each use of a clip separately across snapshots.
+An occurrence ID contains branch-origin identity, creation batch ID and result ordinal.
 Head-scoped maps bind local IDs to occurrences. Split descendants carry parent occurrence plus exact range ancestry; moves/trims retain identity with changed
 mappings; delete/recreate always creates a new occurrence even for the same source/ID. Sibling branches cannot collide. Merges import only accepted lineage;
 fresh adoption derives from version ancestry. Undo/redo selects the corresponding recorded head map, so an undone split cannot remain an active descendant.
 Abandoned branch maps never enter the candidate. Commit head, history and lineage together under B1–B5. Unknown operation lineage refuses automatic mapping.
+
+Inserts, overwrites, moves that overwrite other clips and pastes can split several placements in one operation.
+Each surviving piece descends from its own original placement, including a left piece that keeps the old clip ID.
+A replacement gets a new occurrence even when its clip ID, recording and frames match the deleted shot.
+Replay keeps the creation ordinals earlier writers assigned to newly allocated IDs across the batch. It assigns
+additional ordinals to retained prefixes and reused IDs after those results. A saved history that already folded
+a cut into its baseline can only supply the ancestry that writer recorded.
 
 `CommentResolution` names original packet and exact candidate HeadId and returns separate **temporal** and **spatial** results with evidence. Temporal statuses:
 exact, mapped, ambiguous, removed, unresolved. Use verified occurrence ancestry, source-frame mappings and then unique script beat; repeated ranges/takes
