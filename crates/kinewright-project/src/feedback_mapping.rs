@@ -44,7 +44,19 @@ pub struct MappedFeedback {
     pub original_frame_proof: ObjectRef,
     /// A proposal only. The saved strokes and frame proof remain untouched.
     pub proposed_points: Option<Vec<[f64; 2]>>,
+    same_placement: Option<ClipId>,
     _pin: crate::store::StorePin,
+}
+
+impl MappedFeedback {
+    /// The clip in the candidate that is the very use the comment was put on,
+    /// when both cuts have it directly on the main timeline and it shows the
+    /// marked frame once. A piece of a later split is not that use, whatever
+    /// its clip ID. Evidence only: it does not allow an edit.
+    #[must_use]
+    pub fn same_placement(&self) -> Option<ClipId> {
+        self.same_placement
+    }
 }
 
 impl ProjectBundle {
@@ -151,6 +163,7 @@ impl ProjectBundle {
             original_frame: revision.anchor.frame,
             original_frame_proof: revision.frame_proof_ref.clone(),
             proposed_points: None,
+            same_placement: None,
             _pin: pin,
         };
         let Some(target) = &revision.anchor.target else {
@@ -306,6 +319,14 @@ impl ProjectBundle {
             [_] => TemporalStatus::Mapped,
             _ => TemporalStatus::Ambiguous,
         };
+        if source_mapping
+            && let [one] = result.candidates.as_slice()
+            && new_lineage.occurrences.get(&one.clip) == Some(occurrence)
+            && on_main_video(&origin, target.local_clip_id)
+            && on_main_video(&candidate, one.clip)
+        {
+            result.same_placement = Some(one.clip);
+        }
         if result.resolution.temporal == TemporalStatus::Removed {
             result.resolution.spatial = SpatialStatus::Removed;
         } else if source_mapping && let [one] = result.candidates.as_slice() {
@@ -347,6 +368,17 @@ impl ProjectBundle {
         }
         Ok(result)
     }
+}
+
+/// Whether a clip is itself on a video track of the main timeline, not only
+/// inside a composite shot.
+fn on_main_video(document: &Document, clip: ClipId) -> bool {
+    document
+        .timelines()
+        .filter(|timeline| timeline.id == MAIN_TIMELINE)
+        .flat_map(|timeline| timeline.tracks)
+        .filter(|track| track.kind == TrackKind::Video)
+        .any(|track| track.clips.iter().any(|each| each.id == clip))
 }
 
 /// The footage in the picture at a main-timeline frame, bottom to top, with
