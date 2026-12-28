@@ -392,9 +392,10 @@ fn begin_muse_turn<T>(
     done: &AtomicBool,
     write: impl FnOnce() -> Result<T, AgentError>,
 ) -> Result<T, AgentError> {
-    let pending = write()?;
+    // The reader can deliver turn/completed while the sender is still
+    // waiting for the pipe write. Let that completion stand on success.
     done.store(false, Ordering::Release);
-    Ok(pending)
+    write().inspect_err(|_| done.store(true, Ordering::Release))
 }
 
 impl AgentSession for MuseSession {
