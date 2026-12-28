@@ -14,8 +14,8 @@ use std::{
     path::{Path, PathBuf},
     process::Command as ProcessCommand,
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
     },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -32,7 +32,7 @@ use kinewright_core::{
 use serde_json::{Value, json};
 
 use crate::{
-    acp::{AcpClient, AcpIncoming, send_done},
+    acp::{AcpClient, AcpIncoming},
     child_process::create_scratch_directory,
     drivers::{KINEWRIGHT_SYSTEM_PROMPT, find_on_path},
     models::{ModelChoice, ServiceTier},
@@ -282,7 +282,7 @@ struct MuseSession {
     scratch_directory: PathBuf,
     events_rx: Receiver<AgentEvent>,
     events_tx: Sender,
-    done: Arc<AtomicBool>,
+    turn: Arc<MuseTurn>,
     turns: u32,
 }
 
@@ -330,13 +330,13 @@ impl MuseSession {
             }
         };
         let (events_tx, events_rx) = event_channel();
-        let done = Arc::new(AtomicBool::new(true));
+        let turn = Arc::new(MuseTurn::default());
         spawn_muse_incoming(
             client.clone(),
             client.incoming(),
             session_id.clone(),
             events_tx.clone(),
-            Arc::clone(&done),
+            Arc::clone(&turn),
         )?;
 
         Ok(Self {
@@ -346,7 +346,7 @@ impl MuseSession {
             scratch_directory,
             events_rx,
             events_tx,
-            done,
+            turn,
             turns: 0,
         })
     }
@@ -388,14 +388,35 @@ fn start_muse_session(
         })
 }
 
-fn begin_muse_turn<T>(
-    done: &AtomicBool,
-    write: impl FnOnce() -> Result<T, AgentError>,
-) -> Result<T, AgentError> {
-    // The reader can deliver turn/completed while the sender is still
-    // waiting for the pipe write. Let that completion stand on success.
-    done.store(false, Ordering::Release);
-    write().inspect_err(|_| done.store(true, Ordering::Release))
+#[derive(Default)]
+struct MuseTurn {
+    running: Mutex<bool>,
+}
+
+impl MuseTurn {
+    fn is_running(&self) -> bool {
+        *self.running.lock().unwrap()
+    }
+
+    fn begin<T>(&self, write: impl FnOnce() -> Result<T, AgentError>) -> Result<T, AgentError> {
+        // The host may complete the turn or close its pipe before the writer
+        // returns. Let the reader see the result of the write in either case.
+        // The ACP writer runs independently. Never wait for the ack here.
+        let mut running = self.running.lock().unwrap();
+        let pending = write()?;
+        *running = true;
+        Ok(pending)
+    }
+
+    fn finish(&self) -> bool {
+        std::mem::take(&mut *self.running.lock().unwrap())
+    }
+
+    fn send_done(&self, events: &Sender) {
+        if self.finish() {
+            let _ = events.send(AgentEvent::Done);
+        }
+    }
 }
 
 impl AgentSession for MuseSession {
@@ -409,7 +430,7 @@ impl AgentSession for MuseSession {
         if text.trim().is_empty() {
             return Err(AgentError::Protocol("user message is empty".to_owned()));
         }
-        if !self.done.load(Ordering::Acquire) {
+        if self.turn.is_running() {
             return Err(AgentError::Harness(
                 "Muse is still processing the previous turn".to_owned(),
             ));
@@ -440,19 +461,19 @@ impl AgentSession for MuseSession {
         // thread, so a slow host cannot block the caller's frame, and the
         // 30 s budget stays a deadline on that one request. A successful
         // ack deliberately does not end the turn.
-        let pending = begin_muse_turn(&self.done, || {
-            self.client.begin_request("turn/start", &params)
-        })?;
+        let pending = self
+            .turn
+            .begin(|| self.client.begin_request("turn/start", &params))?;
         self.turns += 1;
 
         spawn_muse_acknowledgement(
             pending,
             self.events_tx.clone(),
-            Arc::clone(&self.done),
+            Arc::clone(&self.turn),
             self.client.clone(),
         )
         .inspect_err(|_| {
-            self.done.store(true, Ordering::Release);
+            self.turn.finish();
         })?;
         Ok(())
     }
@@ -469,7 +490,7 @@ impl AgentSession for MuseSession {
         if self.client.ingress_failed() {
             return;
         }
-        let was_running = !self.done.load(Ordering::Acquire);
+        let was_running = self.turn.is_running();
         if was_running {
             let _ = self.client.begin_request(
                 "turn/cancel",
@@ -480,7 +501,7 @@ impl AgentSession for MuseSession {
             );
             let _ = self.events_tx.send(AgentEvent::Text("Stopped.".to_owned()));
         }
-        send_done(&self.events_tx, &self.done);
+        self.turn.send_done(&self.events_tx);
     }
 }
 
@@ -494,7 +515,7 @@ impl Drop for MuseSession {
 fn spawn_muse_acknowledgement(
     pending: crate::acp::AcpPendingRequest,
     events: Sender,
-    done: Arc<AtomicBool>,
+    turn: Arc<MuseTurn>,
     client: AcpClient,
 ) -> Result<thread::JoinHandle<()>, AgentError> {
     thread::Builder::new()
@@ -505,7 +526,7 @@ fn spawn_muse_acknowledgement(
                     return;
                 }
                 let _ = events.send(AgentEvent::Error(error.to_string()));
-                send_done(&events, &done);
+                turn.send_done(&events);
             }
         })
         .map_err(|error| AgentError::Harness(error.to_string()))
@@ -516,7 +537,7 @@ fn spawn_muse_incoming(
     incoming: Receiver<AcpIncoming>,
     session_id: String,
     events: Sender,
-    done: Arc<AtomicBool>,
+    turn: Arc<MuseTurn>,
 ) -> Result<(), AgentError> {
     thread::Builder::new()
         .name("kinewright-muse-events".to_owned())
@@ -552,7 +573,7 @@ fn spawn_muse_incoming(
                             &method,
                             &params,
                             &events,
-                            &done,
+                            &turn,
                             &mut tool_names,
                             &mut turn_saw_usage,
                         );
@@ -569,10 +590,10 @@ fn spawn_muse_incoming(
                     }
                     AcpIncoming::Fault(message) => {
                         client.kill();
-                        if done.swap(true, Ordering::AcqRel) {
-                            events.close_admission();
-                        } else {
+                        if turn.finish() {
                             events.interrupt(&message);
+                        } else {
+                            events.close_admission();
                         }
                         break;
                     }
@@ -693,7 +714,7 @@ fn translate_muse_notification(
     method: &str,
     params: &Value,
     events: &Sender,
-    done: &AtomicBool,
+    turn: &MuseTurn,
     tool_names: &mut HashMap<String, String>,
     turn_saw_usage: &mut bool,
 ) {
@@ -715,7 +736,7 @@ fn translate_muse_notification(
         // `turn/started`/`turn/completed`, so this is the only signal the
         // turn is over. Without it the session stays "running" for good.
         "turn/unqueued" => {
-            send_done(events, done);
+            turn.send_done(events);
         }
         "session/tokenUsage" => {
             events.send(muse_cost(params)).ok();
@@ -740,9 +761,9 @@ fn translate_muse_notification(
                     .unwrap_or_else(|| "Muse turn failed".to_owned());
                 events.send(AgentEvent::Error(detail)).ok();
             }
-            send_done(events, done);
+            turn.send_done(events);
         }
-        "session/modelRouteUnserved" if !done.load(Ordering::Acquire) => {
+        "session/modelRouteUnserved" if turn.is_running() => {
             events
                 .send(AgentEvent::Error(
                     "Muse cannot serve the selected model on this account".to_owned(),
@@ -905,31 +926,45 @@ mod tests {
 
     use super::*;
 
+    fn running_turn() -> MuseTurn {
+        let turn = MuseTurn::default();
+        turn.begin(|| Ok(())).unwrap();
+        turn
+    }
+
     #[test]
     fn muse_turn_finishes_once_on_either_side_of_the_write_return() {
-        let done = AtomicBool::new(true);
+        let turn = MuseTurn::default();
         let (events, received) = event_channel();
         for method in ["turn/completed", "turn/unqueued"] {
+            let finish = || {
+                translate_muse_notification(
+                    method,
+                    &json!({"terminal":"completed"}),
+                    &events,
+                    &turn,
+                    &mut HashMap::new(),
+                    &mut false,
+                );
+            };
             for early in [false, true] {
-                let finish = || {
-                    translate_muse_notification(
-                        method,
-                        &json!({"terminal":"completed"}),
-                        &events,
-                        &done,
-                        &mut HashMap::new(),
-                        &mut false,
-                    );
-                };
-                begin_muse_turn(&done, || {
-                    if early {
-                        finish();
-                    }
-                    Ok(())
-                })
-                .unwrap();
+                thread::scope(|scope| {
+                    turn.begin(|| {
+                        if early {
+                            let (ready, reader) = crossbeam_channel::bounded(0);
+                            let turn = &turn;
+                            scope.spawn(move || {
+                                ready.send(turn.running.try_lock().is_err()).unwrap();
+                                finish();
+                            });
+                            assert!(reader.recv().unwrap(), "reader saw state during the write");
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                });
                 if !early {
-                    assert!(!done.load(Ordering::Acquire));
+                    assert!(turn.is_running());
                     assert!(received.is_empty());
                     finish();
                 }
@@ -938,7 +973,7 @@ mod tests {
                     Ok(AgentEvent::Done),
                     "{method} early={early}"
                 );
-                assert!(done.load(Ordering::Acquire));
+                assert!(!turn.is_running());
                 finish();
                 assert!(received.is_empty());
             }
@@ -985,7 +1020,7 @@ mod tests {
             session.send_user_message(escaped),
             Err(AgentError::Protocol("ingress: encoding_capacity".into()))
         );
-        assert!(session.done.load(Ordering::Acquire));
+        assert!(!session.turn.is_running());
         session.send_user_message("try again".to_owned()).unwrap();
         let events = session.events();
         let mut saw_reply = false;
@@ -1035,7 +1070,7 @@ mod tests {
         let client = AcpClient::spawn(command, "full response pipe").unwrap();
         let _reap = ReapClient(client.clone());
         let (events, received) = event_channel();
-        let done = Arc::new(AtomicBool::new(false));
+        let turn = Arc::new(running_turn());
         let pending = client.begin_request("turn/start", &json!({})).unwrap();
         let mut session = MuseSession {
             client: client.clone(),
@@ -1052,7 +1087,7 @@ mod tests {
             scratch_directory: root.path("session-scratch"),
             events_rx: received.clone(),
             events_tx: events.clone(),
-            done: Arc::clone(&done),
+            turn: Arc::clone(&turn),
             turns: 1,
         };
         spawn_muse_incoming(
@@ -1060,7 +1095,7 @@ mod tests {
             client.incoming(),
             "blocked".into(),
             events,
-            Arc::clone(&done),
+            Arc::clone(&turn),
         )
         .unwrap();
         pending.wait(Duration::from_secs(5)).unwrap();
@@ -1108,7 +1143,7 @@ mod tests {
             received.recv_timeout(Duration::from_secs(5)).unwrap(),
             AgentEvent::Done
         );
-        assert!(done.load(Ordering::Acquire));
+        assert!(!turn.is_running());
         assert!(
             session
                 .send_user_message("cannot spend after fault".into())
@@ -1135,7 +1170,7 @@ mod tests {
         let raw = client.incoming();
         let (events, received) = event_channel();
         let failure = events.clone();
-        let done = Arc::new(AtomicBool::new(false));
+        let turn = Arc::new(running_turn());
         let pending = client
             .begin_request("turn/start", &json!({"sessionId":"unrelated-session"}))
             .unwrap();
@@ -1144,7 +1179,7 @@ mod tests {
         // line can lose the same race, which is why its result is not read.
         let _ = client.notify("fixture/flood", &json!({}));
         let acknowledgement =
-            spawn_muse_acknowledgement(pending, events.clone(), Arc::clone(&done), client.clone())
+            spawn_muse_acknowledgement(pending, events.clone(), Arc::clone(&turn), client.clone())
                 .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while !client.ingress_failed() {
@@ -1156,7 +1191,7 @@ mod tests {
             received.try_recv().is_err(),
             "ack failure cannot publish terminal events ahead of fault cleanup"
         );
-        assert!(!done.load(Ordering::Acquire));
+        assert!(turn.is_running());
         assert!(
             !client.child_reaped(),
             "the retained raw fault precedes consumer cleanup"
@@ -1179,7 +1214,7 @@ mod tests {
             routed_input,
             "unrelated-session".into(),
             events,
-            Arc::clone(&done),
+            Arc::clone(&turn),
         )
         .unwrap();
         assert!(
@@ -1194,7 +1229,7 @@ mod tests {
             AgentEvent::Done
         );
         assert!(failure.failed());
-        assert!(done.load(Ordering::Acquire));
+        assert!(!turn.is_running());
         assert!(client.begin_request("turn/start", &json!({})).is_err());
         assert!(received.try_recv().is_err());
     }
@@ -1309,7 +1344,7 @@ mod tests {
     #[test]
     fn transcript_items_translate_to_existing_agent_events() {
         let (tx, rx) = unbounded();
-        let done = AtomicBool::new(false);
+        let turn = running_turn();
         let mut names = HashMap::new();
         let mut turn_saw_usage = false;
         translate_muse_notification(
@@ -1320,7 +1355,7 @@ mod tests {
                 "args": r#"{"name":"get_timeline_state","arguments":{}}"#,
             }}),
             &tx,
-            &done,
+            &turn,
             &mut names,
             &mut turn_saw_usage,
         );
@@ -1339,7 +1374,7 @@ mod tests {
                 "visibleOutput": "project fps=30/1",
             }}),
             &tx,
-            &done,
+            &turn,
             &mut names,
             &mut turn_saw_usage,
         );
@@ -1356,7 +1391,7 @@ mod tests {
                 "kind": "agentMessage", "itemId": "m1", "text": "Done.",
             }}),
             &tx,
-            &done,
+            &turn,
             &mut names,
             &mut turn_saw_usage,
         );
@@ -1366,7 +1401,7 @@ mod tests {
     #[test]
     fn turn_completion_reports_usage_failure_and_done() {
         let (tx, rx) = unbounded();
-        let done = AtomicBool::new(false);
+        let turn = running_turn();
         let mut names = HashMap::new();
         let mut turn_saw_usage = false;
         translate_muse_notification(
@@ -1376,7 +1411,7 @@ mod tests {
                 "outputTokens": 30, "reasoningTokens": 5,
             }}),
             &tx,
-            &done,
+            &turn,
             &mut names,
             &mut turn_saw_usage,
         );
@@ -1393,13 +1428,13 @@ mod tests {
         );
         assert_eq!(rx.recv().unwrap(), AgentEvent::Done);
 
-        let done = AtomicBool::new(false);
+        let turn = running_turn();
         translate_muse_notification(
             "turn/completed",
             &json!({"sessionId": "s1", "terminal": "failed",
                 "error": {"kind": "modelError", "message": "overloaded", "retryable": true}}),
             &tx,
-            &done,
+            &turn,
             &mut names,
             &mut turn_saw_usage,
         );
@@ -1413,14 +1448,14 @@ mod tests {
     #[test]
     fn per_call_usage_reports_once_and_suppresses_the_turn_aggregate() {
         let (tx, rx) = unbounded();
-        let done = AtomicBool::new(false);
+        let turn = running_turn();
         let mut names = HashMap::new();
         let mut turn_saw_usage = false;
         translate_muse_notification(
             "turn/started",
             &json!({"sessionId": "s1"}),
             &tx,
-            &done,
+            &turn,
             &mut names,
             &mut turn_saw_usage,
         );
@@ -1442,7 +1477,7 @@ mod tests {
                 },
             }),
             &tx,
-            &done,
+            &turn,
             &mut names,
             &mut turn_saw_usage,
         );
@@ -1465,7 +1500,7 @@ mod tests {
                 "inputTokens": 50, "outputTokens": 10,
             }}),
             &tx,
-            &done,
+            &turn,
             &mut names,
             &mut turn_saw_usage,
         );
@@ -1541,7 +1576,7 @@ mod tests {
             "send_user_message blocked the frame for {elapsed:?} waiting for \
              an ack this host holds back for three seconds"
         );
-        assert!(!session.done.load(Ordering::Acquire), "the turn is running");
+        assert!(session.turn.is_running(), "the turn is running");
 
         // The ack lands about a second later. It must not report an error
         // and must not end the turn: only `turn/completed` does that.
@@ -1552,7 +1587,7 @@ mod tests {
             ),
             "the admission ack must be silent"
         );
-        assert!(!session.done.load(Ordering::Acquire));
+        assert!(session.turn.is_running());
     }
 
     /// A fake MSP host that greets on stdout before speaking JSON-RPC, prints
