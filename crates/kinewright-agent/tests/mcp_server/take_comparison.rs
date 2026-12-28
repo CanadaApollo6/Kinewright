@@ -180,6 +180,8 @@ async fn continuity_search_finds_the_motion_review_and_its_guide() {
         "step_back_frames",
         "compare_motion",
         "audio.inputs",
+        "project_samples",
+        "source_samples",
     ] {
         assert!(guide.contains(word), "{guide}");
     }
@@ -199,7 +201,7 @@ async fn the_script_search_opens_with_a_short_guide_to_reviewing_the_cut() {
         panic!("three capabilities: {opened:?}");
     };
     assert_eq!(search["capability"]["name"], "get_script_takes");
-    assert!(review["guide"].as_str().unwrap().contains("picture_joins"));
+    assert_eq!(review["capability"]["name"], "get_review_range");
     assert_eq!(assembly["guide"], Value::Null);
     let guide = search["guide"]
         .as_str()

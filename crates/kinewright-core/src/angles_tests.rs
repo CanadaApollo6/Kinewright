@@ -132,7 +132,7 @@ fn assert_in_sync(document: &Document, origin: i64, slack: i64) {
 }
 
 #[test]
-fn picture_timing_keeps_a_slip_even_when_the_sound_is_uncut() {
+fn picture_timing_measures_a_slip_against_one_shared_camera_clock() {
     let fps = rate(24, 1);
     let mut doc = synced(fps, [(fps, 900, 0), (fps, 900, 40), (fps, 900, -5)]);
     let shot = |asset, start, at| Clip {
@@ -168,6 +168,34 @@ fn picture_timing_keeps_a_slip_even_when_the_sound_is_uncut() {
     assert_eq!(
         picture_timing(&doc, &wide, &guest),
         PictureTiming::NoSharedGroup
+    );
+}
+
+#[test]
+fn picture_timing_reports_rounded_sync_offsets_in_an_open_shot() {
+    let fps = rate(30, 1);
+    let mut doc = synced(rate(24, 1), [(fps, 900, 0), (fps, 900, 1), (fps, 900, -5)]);
+    let shot = crate::CompositeId(1);
+    Operation::AddComposite {
+        composite: shot,
+        name: "Interview".into(),
+    }
+    .apply(&mut doc)
+    .unwrap();
+    doc.composites[0].fps = fps;
+    let mut opened = placed(doc.opened_at(shot).unwrap(), RECORDER);
+    switch(&mut opened, 120, 2, AngleChange::CutHere);
+    let shots = pictures(&opened);
+    // The cameras and the shot all run at 30 fps. Only the saved offset
+    // uses the main timeline's 24 fps, so 1.25 frames rounds to one.
+    assert_eq!(shots[1].source_range.start, TimeCode(119));
+    assert_eq!(
+        picture_timing(&opened, &shots[0], &shots[1]),
+        PictureTiming::Measured {
+            step_back_frames: 0,
+            sync_group: Some(GROUP),
+            rate_conversion: true,
+        }
     );
 }
 

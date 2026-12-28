@@ -11,11 +11,11 @@ const WIDE: (u64, u8) = (42, 40);
 const CLOSE: (u64, u8) = (57, 110);
 const COMMENTARY: u64 = 91;
 
-/// Four seconds of one camera. A white bar moves four pixels per event frame,
+/// Four seconds of one camera. A white bar moves two pixels per event frame,
 /// and the camera starts recording at event frame `offset`.
 fn camera(background: u8, offset: i64) -> GeneratedMedia {
     let video = format!(
-        "color=black:s=160x90:r=24:d=4,format=yuv420p,geq=lum='if(between(X-4*(N+{offset}-20),0,7)*between(Y,30,59),235,{background})':cb=128:cr=128"
+        "color=black:s=160x90:r=24:d=4,format=yuv420p,geq=lum='if(between(X-2*(N+{offset}-20),0,7)*between(Y,30,59),235,{background})':cb=128:cr=128"
     );
     let mut args = vec!["-f", "lavfi", "-i", &video];
     args.extend(MANAGED_BT709_ENCODE_ARGUMENTS);
@@ -40,7 +40,7 @@ fn seen(block: &rmcp::model::ContentBlock) -> (u64, usize) {
         CLOSE.0
     };
     let left = usize::try_from(bar[0]).unwrap();
-    (asset, (left + 2) / 4 + 20)
+    (asset, left.div_ceil(2) + 20)
 }
 
 struct Take {
@@ -131,6 +131,8 @@ fn assert_commentary(take: &Take) {
         inputs[0]["project_samples"],
         json!({"start":48_000,"end":96_000})
     );
+    assert_eq!(inputs[0]["source_samples"], json!(48_000..96_000));
+    assert_eq!(take.manifest["cached_words"]["truncated"], false);
     let words = take.manifest["cached_words"]["words"].as_array().unwrap();
     assert_eq!(words.len(), 1, "{words:?}");
     assert_eq!(words[0]["text"], "through");
@@ -217,10 +219,18 @@ async fn check_tail(client: &RunningService<RoleClient, ()>, mut tail: serde_jso
     assert_eq!(reply.is_error, Some(false));
     let details = &reply.content.last().unwrap().as_text().unwrap().text;
     let tail: serde_json::Value = serde_json::from_str(details).unwrap();
-    for (take, last) in [("A", 63), ("B", 73)] {
+    let frames = reply
+        .content
+        .iter()
+        .filter(|b| b.as_image().is_some())
+        .map(seen)
+        .collect::<Vec<_>>();
+    assert_eq!(frames.len(), 8);
+    for (take, last, picture) in [("A", 63, frames[3]), ("B", 73, frames[7])] {
         let frame = &tail["takes"][take]["landmarks"][3]["layers"][0];
         assert_eq!(frame["clip_id"], 12);
         assert_eq!(frame["source_frame"], last);
+        assert_eq!(picture, (CLOSE.0, last + 10));
     }
 }
 
@@ -243,6 +253,29 @@ async fn check_controls(client: &RunningService<RoleClient, ()>, revision: u64) 
     assert_eq!(muted.wav.len(), 44 + WINDOW.len() * SAMPLES_PER_FRAME * 4);
     assert!(muted.wav[44..].iter().all(|&byte| byte == 0));
     assert_eq!(muted.manifest["picture_joins"], expected_joins(16));
+
+    // Butt the two sides of "through" together at the camera change. The
+    // clip edges meet, but the entire word is missing, with no partial word.
+    let missing = proposed(json!([
+        {"op":"trim_clip","clip":13,"new_source":{"start":0,"end":40}},
+        {"op":"move_clip","clip":13,"to_track":9,"to":4},
+        {"op":"add_clip","track":9,"asset":COMMENTARY,"at":36,"source":{"start":50,"end":100}}
+    ]))
+    .await;
+    let inputs = missing.manifest["audio"]["inputs"].as_array().unwrap();
+    assert_eq!(inputs.len(), 2);
+    for span in inputs {
+        assert_eq!(span["asset_id"], COMMENTARY);
+        assert_eq!(span["track_id"], 9);
+        assert_eq!(span["transcript"], "ready");
+    }
+    assert_eq!(inputs[0]["project_samples"], json!(48_000..72_000));
+    assert_eq!(inputs[1]["project_samples"], json!(72_000..96_000));
+    assert_eq!(inputs[0]["source_samples"], json!(40_000..64_000));
+    assert_eq!(inputs[1]["source_samples"], json!(80_000..104_000));
+    assert_eq!(missing.manifest["cached_words"]["words"], json!([]));
+    assert_eq!(missing.manifest["cached_words"]["truncated"], false);
+    assert_eq!(missing.manifest["picture_joins"], expected_joins(16));
 
     let rolled = proposed(json!([{"op":"roll_edit","left_clip":11,"right_clip":12,"to":48}])).await;
     assert!(rolled.seen.iter().all(|&(asset, _)| asset == WIDE.0));

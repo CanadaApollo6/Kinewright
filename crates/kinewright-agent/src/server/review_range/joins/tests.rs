@@ -129,6 +129,22 @@ fn a_layer_change_is_not_a_replacement_shot() {
 }
 
 #[test]
+fn a_finished_fade_from_white_does_not_hide_a_later_cut() {
+    let mut doc = cut(24, 24, 20, 18);
+    let fade = Transition {
+        name: "fade_from_white".into(),
+        duration: TimeCode(4),
+    };
+    doc.tracks[0].clips[0].transition_in = Some(fade.clone());
+    let (_, result) = review(&doc, 16, 25);
+    assert_eq!(result["joins"][0]["step_back_frames"], 2, "{result}");
+    assert_eq!(result["joins"][0]["shared_source_frames"], json!([18, 19]));
+    doc.tracks[0].clips[1].transition_in = Some(fade);
+    let (_, active) = review(&doc, 16, 25);
+    assert_eq!(active["joins"][0]["limitation"], "transition");
+}
+
+#[test]
 fn transitions_retiming_and_disabled_clips_do_not_get_a_clock() {
     let mut doc = cut(24, 24, 20, 10);
     doc.tracks[0].clips[1].transition_in = Some(Transition {
