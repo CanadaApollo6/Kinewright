@@ -647,6 +647,10 @@ fn a_grade_over_the_whole_cut_does_not_stop_the_check() {
 /// An image card in a shot is compared with the pinned picture.
 #[test]
 fn an_image_card_in_a_shot_is_checked() {
+    check_image_card(false);
+}
+
+fn check_image_card(with_matte: bool) {
     let dir = TempDirectory::new("review-shots-card");
     let picture = |name: &str, light: u8| {
         let pixels: Vec<u8> = (0..160 * 90)
@@ -668,6 +672,10 @@ fn an_image_card_in_a_shot_is_checked() {
     card.asset = AssetId(7);
     card.effects
         .push(effect(9, "transform", &[("scale_percent", 50)]));
+    let plain = document.clone();
+    if with_matte {
+        mattes::show_left_half(&mut document);
+    }
     document.validate().expect("a valid card fixture");
     let expectations = expected(&document, &BTreeMap::from([(AssetId(7), (sha256, length))]));
     let run = |name: &str, encoded: &Document, encoded_source: &CertifiedSource| {
@@ -687,6 +695,12 @@ fn an_image_card_in_a_shot_is_checked() {
     let right = run("right.mp4", &document, &source);
     assert_eq!(right.row_result, ReviewRowResult::Pass, "{right:#?}");
     assert_eq!(right.ranges[0].clips, path(&[10, 22]));
+    if with_matte {
+        let wrong = run("unshaped.mp4", &plain, &source);
+        assert_eq!(wrong.row_result, ReviewRowResult::Failed, "{wrong:#?}");
+        assert_eq!(wrong.ranges[0].clips, path(&[10, 22]));
+        return;
+    }
     let (other, other_source, ..) = picture("other.png", 60);
     let mut swapped = document.clone();
     swapped.media_pool[0] = other;

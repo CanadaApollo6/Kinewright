@@ -457,7 +457,7 @@ impl<'a> Plan<'a> {
                         if clip.effects.iter().any(|effect| {
                             live(effect) && !kinewright_core::is_audio_effect(&effect.name)
                         }) || clip.blend_mode != BlendMode::Normal
-                            || with_mattes.contains(&clip.id) =>
+                            || with_mattes.contains(clip.id) =>
                     {
                         Some(ExclusionReason::Effect)
                     }

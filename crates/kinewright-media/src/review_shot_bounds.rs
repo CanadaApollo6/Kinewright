@@ -52,8 +52,8 @@ impl<'a> ShotOverlayPlacer<'a> {
     }
 
     /// Place the graphic at the end of `path` in the frame `layers` resolves.
-    /// `None` when it is no graphic, or none of it can be seen. No clip on the
-    /// path may have a track matte or shape another: see [`Self::is_graphic`].
+    /// The box covers the whole graphic before the matte is applied.
+    /// The export comparison measures which pixels remain visible.
     pub(crate) fn place(
         &mut self,
         layers: &[TimelineVisualLayer],
@@ -67,7 +67,7 @@ impl<'a> ShotOverlayPlacer<'a> {
         let mut steps = Vec::with_capacity(path.len());
         for (depth, id) in path.iter().enumerate() {
             let index = siblings.iter().position(|layer| layer.clip() == *id)?;
-            let (layer, above) = (&siblings[index], &siblings[index + 1..]);
+            let (layer, above) = (siblings[index].unmatted(), &siblings[index + 1..]);
             let params = drawn_params(layer);
             if params.opacity <= 0.0 {
                 return None;

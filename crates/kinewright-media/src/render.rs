@@ -1637,31 +1637,6 @@ impl FrameRenderer {
         }))
     }
 
-    /// Render a staged frame with one additional clip injected at its exact document track
-    /// z-order (used for L14 outside-cue early/lingering overlay checks).
-    pub(crate) fn render_staged_delivery_with_injected(
-        &mut self,
-        target: FrameTarget<'_>,
-        staged: &StagedDeliveryLayers,
-        injected: &StagedClipLayer,
-    ) -> Result<DeliveryFrame, MediaError> {
-        let mut combined: Vec<&DecodedLayer> = Vec::with_capacity(staged.layers.len() + 1);
-        let mut inserted = false;
-        for (order, layer) in &staged.layers {
-            if !inserted && *order > injected.track_order {
-                combined.push(&injected.layer);
-                inserted = true;
-            }
-            if layer.clip != injected.layer.clip {
-                combined.push(layer);
-            }
-        }
-        if !inserted {
-            combined.push(&injected.layer);
-        }
-        self.render_refs(target, &combined)
-    }
-
     /// Composite one project frame for the document's delivery target.
     ///
     /// CC1 5 permits only the final target, raster, and codec quantization to

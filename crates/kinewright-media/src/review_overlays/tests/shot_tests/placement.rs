@@ -386,7 +386,7 @@ fn a_graphic_put_back_beside_its_time_brings_no_fade_colour() {
         let document = words_that_fade(from, 0);
         let mut renderer = renderer(&document);
         let at = TimeCode(12);
-        let staged = renderer
+        let mut staged = renderer
             .stage_delivery_layers(
                 &document,
                 at,
@@ -408,8 +408,8 @@ fn a_graphic_put_back_beside_its_time_brings_no_fade_colour() {
             )
             .unwrap()
             .unwrap();
-        let with = renderer
-            .render_with_shot_layer_injected(target, &staged, &injected)
+        let (with, _) = renderer
+            .render_staged_delivery_with_injected(target, &mut staged, &injected)
             .unwrap();
         assert_eq!(changed(&with, &without, raster), Some(words), "{from}");
     }

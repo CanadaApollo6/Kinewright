@@ -35,8 +35,7 @@ pub(super) fn clip_on_path<'a>(document: &'a Document, path: &[ClipId]) -> Optio
 }
 
 /// How much of itself the graphic shows on one project frame, through every
-/// clip around it. Nothing when it is not on screen. A track matte anywhere on
-/// the way stops the check before this is asked.
+/// clip around it. The timing probe keeps the matte from the chosen frame.
 pub(super) fn shown(
     document: &Document,
     through: &[ClipId],
@@ -63,6 +62,23 @@ pub(super) fn shown(
         let params = drawn_params(layer);
         whole.score *= shown * super::params_visibility(&params);
         whole.mask_area *= params.mask_area_for_timing(layer.effects(), None);
+        // Prefer an open frame of a matte wipe. This is a ranking hint,
+        // never evidence of visible ink. Inversion reverses the opening,
+        // so stop at that point and let the rendered comparison decide.
+        let mut shaped = layer;
+        while let TimelineVisualLayer::Matted(wrapper) = shaped {
+            if wrapper.matte.invert {
+                break;
+            }
+            let Some(source) = wrapper.matte.source.as_deref() else {
+                whole.mask_area = 0.0;
+                break;
+            };
+            let shape = drawn_params(source);
+            whole.mask_area *= shape.mask_area_for_timing(source.effects(), None)
+                * super::params_visibility(&shape);
+            shaped = source;
+        }
         siblings = match layer.unmatted() {
             TimelineVisualLayer::Composite(shot) => {
                 drawn = shot_raster(shot.resolution, authored, drawn);

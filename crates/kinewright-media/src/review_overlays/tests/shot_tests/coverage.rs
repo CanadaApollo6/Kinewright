@@ -113,7 +113,7 @@ fn a_mask_hiding_all_the_letters_never_verifies_the_name() {
     }
 }
 
-fn animated_mask(parameter: &str, keys: [(i64, i64); 3]) -> kinewright_core::Effect {
+pub(super) fn animated_mask(parameter: &str, keys: [(i64, i64); 3]) -> kinewright_core::Effect {
     let mut mask = effect(1, "mask", &[]);
     mask.keyframes.insert(
         parameter.into(),
