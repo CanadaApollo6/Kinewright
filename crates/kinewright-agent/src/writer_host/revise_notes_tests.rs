@@ -251,14 +251,27 @@ fn recut_notes() -> RecutNotes {
     let state = f.projection(&run_of(run_id));
     assert!(state.attempts.is_empty(), "RECUT_NEVER_LAUNCHES");
     let task = state.tasks[0].clone();
-    let prompt = {
-        let host = f.host.owner.upgrade().unwrap();
-        let host = host.lock().unwrap();
-        let store = host.owner().unwrap().store().unwrap();
-        let assignment = store.read_evidence(&task.brief.assignment).unwrap();
-        host.codex_prompt(&task, &assignment, &te12_fixed_context())
-            .unwrap()
-    };
+    let producer = f.producer(&state.run);
+    let host = f.host.owner.upgrade().unwrap();
+    let mut host = host.lock().unwrap();
+    let (admitted, _, _) = host
+        .reserve_native_effect(&producer, &state.run)
+        .unwrap()
+        .unwrap();
+    let identity = admitted.identity();
+    host.prepare_task_endpoint(
+        &producer,
+        &state.run,
+        &task.id,
+        &identity.attempt,
+        Duration::from_secs(300),
+    )
+    .unwrap();
+    let store = host.owner().unwrap().store().unwrap();
+    let assignment = store.read_evidence(&task.brief.assignment).unwrap();
+    let prompt = host
+        .codex_prompt(&task, &assignment, &te12_fixed_context())
+        .unwrap();
     RecutNotes {
         prompt: serde_json::from_slice(&prompt).unwrap(),
         f,
@@ -380,16 +393,49 @@ fn recut_note_reaches_the_director_untouched_and_alone() {
 #[test]
 fn recut_note_names_its_place_in_the_cut_the_director_edits() {
     let r = recut_notes();
+    assert_eq!(
+        r.prompt["data"]["overview"]["duration"],
+        serde_json::json!(recut_document(&r.f).duration)
+    );
     let note = &r.prompt["data"]["notes"][0];
     assert_eq!(note["text"], LIFT, "RECUT_SELECTED_NOTE");
     let target = &note["target"];
+    assert_eq!(target["status"], "mapped", "RECUT_NOTE_TARGET");
+    assert_eq!(target["clip_id"], r.close.0);
+    assert_eq!(target["frame"], 30);
+    assert_eq!(target["track_id"], 1);
     assert_eq!(
-        serde_json::json!({
-            "status": target["status"],
-            "clip_id": target["clip_id"],
-            "frame": target["frame"],
-        }),
-        serde_json::json!({"status": "mapped", "clip_id": r.close, "frame": 30}),
-        "RECUT_NOTE_TARGET"
+        target["asset_id"],
+        recut_document(&r.f).clip(r.close).unwrap().asset.0
     );
+}
+
+#[test]
+fn recut_note_withholds_the_old_location_if_the_task_cut_changes() {
+    let r = recut_notes();
+    let ReviseResult::Accepted { run_id, .. } = &r.accepted else {
+        unreachable!()
+    };
+    let core = te13_core(&r.f, &run_of(run_id), &r.task.id);
+    // Model a changed task document between sends, without advancing the candidate.
+    core.request(kinewright_core::Command::Do(
+        kinewright_core::Operation::DeleteClip { clip: r.close },
+    ))
+    .unwrap();
+    let host = r.f.host.owner.upgrade().unwrap();
+    let host = host.lock().unwrap();
+    let prompt: serde_json::Value = serde_json::from_slice(
+        &host
+            .codex_prompt(&r.task, b"follow up", &te12_fixed_context())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_ne!(
+        prompt["data"]["overview"]["revision"],
+        r.prompt["data"]["overview"]["revision"]
+    );
+    let note = &prompt["data"]["notes"][0];
+    assert_eq!(note["text"], LIFT);
+    assert_eq!(note["anchor"]["frame"], 38);
+    assert_eq!(note["target"], serde_json::json!({"status":"unresolved"}));
 }
