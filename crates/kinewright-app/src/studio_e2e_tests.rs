@@ -1041,6 +1041,111 @@ fn s3_c11_fu1_newer_scope_lifts_a_stale_acquisition() {
 }
 
 #[test]
+fn current_edit_note_matches_the_version_locally() {
+    compare_current_edit_note(false);
+}
+
+#[test]
+fn current_edit_note_matches_the_version_on_the_host() {
+    compare_current_edit_note(true);
+}
+
+fn compare_current_edit_note(hosted: bool) {
+    use crate::studio_feedback::{FeedbackPort, HostFeedback, Reply};
+    use kinewright_agent::writer_host::{AttachmentRole, ProtocolFixture, ProtocolFixtureMode};
+    use kinewright_project::studio_records::{
+        MetadataChange, MetadataResult, MetadataUpdate, PublishSnapshot, VersionId,
+    };
+
+    let mut retire = Retire::default();
+    let (fixture, owner, _a, b) = two_versions();
+    let mut attachment = Ja1Attachment::new(owner).unwrap();
+    let host = hosted.then(|| {
+        attachment
+            .launch_protocol_fixture(
+                roots(&fixture),
+                fixture.root.path("scheduler"),
+                &ProtocolFixture::new(fixture.root.root(), ProtocolFixtureMode::Dormant),
+            )
+            .unwrap()
+    });
+    let (mut app, engine) = in1_harness(Document::default());
+    retire.arm(&engine);
+    app.frames = engine.controls().frames();
+    app.media_events = engine.controls().events();
+    install(&mut app, &fixture, attachment);
+    let ctx = egui::Context::default();
+    crate::theme::install(&ctx);
+    app.sync_studio_selection();
+    current_frame(&mut app, &ctx, TimeCode::ZERO, "current edit");
+    app.feedback_frame();
+    let mark = |app: &mut KinewrightApp, id: &CommentId| {
+        app.with_feedback(|feedback, port| {
+            feedback.refresh(port).unwrap();
+            let draft = feedback.draft_mut(id).unwrap();
+            draft.text = "Check this shot".into();
+            let Origin::Captured { layer, .. } = &mut draft.origin else {
+                unreachable!()
+            };
+            assert_eq!(*layer, None);
+            *layer = Some(0);
+            let Outcome::Saved(reference) = feedback.save(port, id) else {
+                panic!("note did not save: {:?}", feedback.message);
+            };
+            port.revision(&reference).unwrap().anchor
+        })
+        .unwrap()
+    };
+    let id = app.capture_feedback().unwrap();
+    // Host handover starts a new history epoch. Only its own publication can
+    // acknowledge the mark, even though version B shows the same picture.
+    let key = if let Some(host) = &host {
+        let reader = app.focused().ja1.as_ref().unwrap();
+        let client = host
+            .attach(
+                "publisher".into(),
+                AttachmentRole::Producer,
+                roots(&fixture),
+            )
+            .unwrap();
+        let mut publisher = HostFeedback {
+            client: &client,
+            reader,
+        };
+        let (envelope, expected_root_generation) = publisher.envelope(&mut None).unwrap();
+        let update = MetadataUpdate {
+            expected_root_generation,
+            change: MetadataChange::PublishSnapshot(PublishSnapshot {
+                version: VersionId::fresh().unwrap(),
+                expected_head: envelope.expected_head.clone().unwrap(),
+                checkpoint_ref: reader.studio_map_checkpoint().unwrap(),
+                parent_version: None,
+                run_provenance: None,
+                revision_refs: vec![],
+            }),
+        };
+        let Reply::Durable(MetadataResult::Snapshot(key)) = publisher.metadata(&envelope, &update)
+        else {
+            panic!("publish the host's manual cut");
+        };
+        key
+    } else {
+        b
+    };
+    let current = mark(&mut app, &id);
+    show(&mut app, &ctx, &key, TimeCode::ZERO);
+    let id = app.capture_feedback().unwrap();
+    let version = mark(&mut app, &id);
+    drop(host);
+    in1_shutdown(&mut app);
+    drop(app);
+    drop(engine);
+    retire.wait();
+    assert!(version.target.as_ref().unwrap().occurrence_id.is_some());
+    assert_eq!(current, version, "hosted={hosted}");
+}
+
+#[test]
 fn s3_c11_current_edit_plays_host_attached() {
     let mut retire = Retire::default();
     let (fixture, owner, _a, _b) = two_versions();

@@ -1291,21 +1291,12 @@ impl Ja1Attachment {
         &self,
         key: &kinewright_project::studio_records::SnapshotKey,
     ) -> Result<kinewright_project::operation_history::OwnerBoundary, BundleError> {
-        let history = if self.host.is_some() {
-            self.studio_snapshot_reader(key)?
-                .owner_history(self.owner.core().history_pool())?
-        } else {
-            let snapshot = self.owner.read_snapshot(key)?;
-            let checkpoint = self
-                .owner
-                .store()?
-                .read_record::<kinewright_project::bundle_records::BranchCheckpoint>(
-                &snapshot.descriptor.checkpoint_ref,
-            )?;
-            checkpoint
-                .open(self.owner.store()?, self.owner.core().history_pool())?
-                .into_reader()?
-        };
+        if self.host.is_none() {
+            return crate::studio_feedback::FeedbackPort::lineage(&self.owner, key);
+        }
+        let history = self
+            .studio_snapshot_reader(key)?
+            .owner_history(self.owner.core().history_pool())?;
         let depth = history.history().undo().len();
         history.into_boundary(depth).map_err(BundleError::from)
     }

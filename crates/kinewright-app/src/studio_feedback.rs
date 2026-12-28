@@ -15,6 +15,7 @@ use kinewright_project::{
     bundle::{BundleError, ProjectBundle},
     bundle_records::{BranchCheckpoint, BranchId, ObjectRef, ProjectId},
     editing_session::Ja1EditingSession,
+    operation_history::{HistoryPool, OwnerBoundary},
     orchestration_records::{RunOutcome, RunPhase, RunProjection, RunWait},
     receipts::{CommandId, IssuerId, ReceiptLookup, ReceiptResult},
     storage_budget::StorageLimits,
@@ -26,6 +27,7 @@ use kinewright_project::{
         ResolveFeedback, ReviseRequest, ReviseResult, RunId, SnapshotDescriptor, SnapshotKey,
         VoiceRef,
     },
+    studio_store::PinnedSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -234,6 +236,15 @@ pub(crate) struct Layer {
     /// can be mapped onto later edits (§7.3). Absent maps as unresolved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) occurrence: Option<kinewright_project::bundle_records::OccurrenceId>,
+}
+/// Bind every offered layer so the person can still choose after publication.
+/// Without the version's lineage the target must stay unresolved.
+fn bind_layers(layers: &mut [Layer], boundary: Option<&OwnerBoundary>) {
+    for layer in layers {
+        layer.occurrence = boundary
+            .and_then(|b| b.lineage().occurrences.get(&layer.clip))
+            .cloned();
+    }
 }
 /// Video clips at `frame`, top layer first.
 pub(crate) fn layers_at(document: &Document, frame: TimeCode) -> Vec<Layer> {
@@ -501,6 +512,7 @@ pub(crate) trait FeedbackPort {
     fn batch(&self, batch: &FeedbackBatchId) -> Result<FeedbackBatch, String>;
     /// Published versions and the exact cut each one acknowledges.
     fn published(&self) -> Result<Vec<(SnapshotKey, AcceptedCut)>, String>;
+    fn lineage(&self, key: &SnapshotKey) -> Result<OwnerBoundary, BundleError>;
     /// Ask S4 to start the Director run for one submitted batch. Only the
     /// writer host schedules runs; an in-process owner answers Waiting.
     fn revise(&mut self, _request: &ReviseRequest) -> RunStart {
@@ -596,6 +608,16 @@ fn published_cuts(
         })
         .collect()
 }
+fn snapshot_lineage(
+    store: &ProjectStore,
+    pool: &HistoryPool,
+    snapshot: &PinnedSnapshot,
+) -> Result<OwnerBoundary, BundleError> {
+    let checkpoint = store.read_record::<BranchCheckpoint>(&snapshot.descriptor.checkpoint_ref)?;
+    let history = checkpoint.open(store, pool)?.into_reader()?;
+    let depth = history.history().undo().len();
+    Ok(history.into_boundary(depth)?)
+}
 impl FeedbackPort for ProjectBundle {
     fn admit(
         &mut self,
@@ -650,6 +672,9 @@ impl FeedbackPort for ProjectBundle {
     fn published(&self) -> Result<Vec<(SnapshotKey, AcceptedCut)>, String> {
         let index = self.version_index().map_err(text)?;
         published_cuts(self.store(), index.snapshots.values().cloned())
+    }
+    fn lineage(&self, key: &SnapshotKey) -> Result<OwnerBoundary, BundleError> {
+        snapshot_lineage(self.store(), self.history_pool(), &self.read_snapshot(key)?)
     }
     fn resolve(&self, revision: &ObjectRef, onto: &MapTarget) -> Result<FeedbackMapping, String> {
         let candidate = match onto {
@@ -730,6 +755,13 @@ impl FeedbackPort for Ja1EditingSession {
             .map(|key| Ok(self.read_snapshot(key).map_err(text)?.descriptor))
             .collect::<Result<Vec<_>, String>>()?;
         published_cuts(self.store().map_err(text)?, descriptors)
+    }
+    fn lineage(&self, key: &SnapshotKey) -> Result<OwnerBoundary, BundleError> {
+        snapshot_lineage(
+            self.store()?,
+            self.core().history_pool(),
+            &self.read_snapshot(key)?,
+        )
     }
     fn resolve(&self, revision: &ObjectRef, onto: &MapTarget) -> Result<FeedbackMapping, String> {
         let candidate = match onto {
@@ -906,6 +938,9 @@ impl FeedbackPort for HostFeedback<'_> {
                 Ok((key, AcceptedCut::checkpoint(&checkpoint)))
             })
             .collect()
+    }
+    fn lineage(&self, key: &SnapshotKey) -> Result<OwnerBoundary, BundleError> {
+        self.reader.studio_lineage(key)
     }
     /// The host holds the bundle, so saved notes are read through it.
     fn note(&self, reference: &ObjectRef) -> Result<(FeedbackRevision, Vec<u8>, Vec<u8>), String> {
@@ -1941,25 +1976,32 @@ impl Feedback {
         self.changed = true;
     }
     /// Name each current-edit mark's snapshot once its own cut is published.
-    pub(crate) fn promote(&mut self, published: &[(SnapshotKey, AcceptedCut)]) {
-        for draft in &mut self.drafts {
-            if let Origin::Captured {
-                proof:
-                    FrameProof {
-                        shown: Shown::Cut { cut },
-                        ..
-                    },
-                snapshot: snapshot @ None,
-                ..
-            } = &mut draft.origin
-                && let Some((key, _)) = published
-                    .iter()
-                    .find(|(_, published)| cut.acknowledged_by(published))
-            {
-                *snapshot = Some(key.clone());
-                self.changed = true;
+    fn promote(&mut self, port: &dyn FeedbackPort) -> Result<(), String> {
+        for (key, published) in port.published()? {
+            // Open history only once for a matching version with layers.
+            let lineage = std::cell::LazyCell::new(|| port.lineage(&key).ok());
+            for draft in &mut self.drafts {
+                if let Origin::Captured {
+                    proof:
+                        FrameProof {
+                            shown: Shown::Cut { cut },
+                            ..
+                        },
+                    snapshot: snapshot @ None,
+                    layers,
+                    ..
+                } = &mut draft.origin
+                    && cut.acknowledged_by(&published)
+                {
+                    if !layers.is_empty() {
+                        bind_layers(layers, lineage.as_ref());
+                    }
+                    *snapshot = Some(key.clone());
+                    self.changed = true;
+                }
             }
         }
+        Ok(())
     }
     /// Reload the private saved list. Saved-but-unsubmitted notes never leave this port.
     pub(crate) fn refresh(&mut self, port: &dyn FeedbackPort) -> Result<(), String> {
@@ -2006,7 +2048,7 @@ impl Feedback {
         self.rows = rows;
         self.observed_at = Some(std::time::Instant::now());
         if self.drafts.iter().any(|draft| draft.waiting().is_some()) {
-            self.promote(&port.published()?);
+            self.promote(port)?;
         }
         self.loaded = true;
         Ok(())
@@ -2821,7 +2863,6 @@ impl KinewrightApp {
         let cell = self.presenter.bound().ok_or("Nothing is shown yet.")?;
         let session = self.focused();
         let studio = &session.studio;
-        let history;
         let manual = match (&cell.context, &studio.manual_inputs, &session.ja1) {
             (None, Some(inputs), Some(attachment))
                 if !cell.stale
@@ -2830,13 +2871,19 @@ impl KinewrightApp {
                         .context_epoch()
                         .is_some_and(|epoch| cell.stamp.epoch >= epoch) =>
             {
-                let branch = attachment.owner.manual_branch_id().map_err(text)?;
-                history = session.core.export_history().map_err(text)?;
-                // Every change before the export has its event queued by now. An
+                let history = session.core.capture_state().map_err(text)?;
+                // The host owns the bundle after handover. Its manual Core
+                // supplies the branch and history in the same capture.
+                let branch = if attachment.host_attached() {
+                    history.branch
+                } else {
+                    attachment.owner.manual_branch_id().map_err(text)?
+                };
+                // Every change before the capture has its event queued by now. An
                 // unprocessed one means the picture may not show this history yet.
                 (session.core_events.is_empty()
-                    && *history.history().document == *inputs.document())
-                .then(|| AcceptedCut::of(&branch, &history))
+                    && *history.snapshot.history().document == *inputs.document())
+                .then(|| AcceptedCut::of(&branch, &history.snapshot))
                 .transpose()?
                 .map(|cut| (cut, inputs.document()))
             }
@@ -2850,7 +2897,7 @@ impl KinewrightApp {
             )]
             [size.x as u32, size.y as u32]
         });
-        let draft = capture(&View {
+        let mut draft = capture(&View {
             cell: &cell,
             pixels: studio
                 .cpu_frame
@@ -2865,25 +2912,18 @@ impl KinewrightApp {
             manual,
             texture,
         })?;
-        let mut draft = draft;
-        // The displayed version's lineage names each offered clip's occurrence.
-        // An unreadable lineage leaves them absent: the note then maps as
-        // unresolved, never onto a guessed clip.
         if let Origin::Captured {
             snapshot: Some(key),
             layers,
             ..
         } = &mut draft.origin
             && !layers.is_empty()
-            && let Some(lineage) = self
-                .focused()
+        {
+            let lineage = session
                 .ja1
                 .as_ref()
-                .and_then(|attachment| attachment.studio_lineage(key).ok())
-        {
-            for layer in layers.iter_mut() {
-                layer.occurrence = lineage.lineage().occurrences.get(&layer.clip).cloned();
-            }
+                .and_then(|attachment| attachment.studio_lineage(key).ok());
+            bind_layers(layers, lineage.as_ref());
         }
         let comment = draft.comment.clone();
         let feedback = &mut self.focused_mut().studio.feedback;
