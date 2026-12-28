@@ -219,6 +219,9 @@ impl HostCommandOwner {
         index: usize,
         run: &RunId,
     ) -> Result<Option<ExposureVersions>, HostError> {
+        if self.hooks.pending.is_none() {
+            self.owner_mut()?.reconcile_comparison(run)?;
+        }
         let Some((proposal, task)) = self.verified_exposure(run, true)? else {
             return Ok(None);
         };
@@ -231,7 +234,7 @@ impl HostCommandOwner {
         let [(before, before_number), (after, after_number)] = if let Some(pair) = lookup(self)? {
             pair
         } else {
-            let issuer = self.prepare_edit_metadata(index)?;
+            let issuer = self.prepare_snapshot_metadata(index)?;
             let update = MetadataUpdate {
                 expected_root_generation: issuer.root_generation,
                 change: MetadataChange::PublishComparison {

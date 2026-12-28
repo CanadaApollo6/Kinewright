@@ -870,7 +870,12 @@ unchanged.
 After a verified check, **Save A/B versions** adds two Unreviewed entries to **Versions**.
 **Before** is the cut the editor submitted. **After** is the result of the Colour merge,
 with **Before** as its parent. The writer verifies the finished run again and saves both
-entries together. If the save fails, use **Retry saving A/B versions**. Repeating a save
+entries together. The open Versions list and its shortcuts update on success. Use the
+numbers shown beside **Before** and **After**. The A/B/C buttons still select the first
+three versions in the project.
+
+Saving requires two free version slots. If the save fails, use **Retry saving A/B versions**.
+The writer checks which versions reached disk before it writes again. Repeating a save
 after a lost reply or restart returns the same two version numbers.
 
 Saving leaves the current edit, selection and note status unchanged. Open **Versions**

@@ -15,6 +15,39 @@ fn version_ids(run: &runs::RunId) -> [VersionId; 2] {
     ["before", "after"].map(|side| VersionId(SessionId::comparison_side(&run.0, side)))
 }
 
+impl crate::editing_session::Ja1EditingSession {
+    /// Only settle an interrupted save of this run's pair. The normal save
+    /// path then verifies the run and looks up both versions in the settled root.
+    pub fn reconcile_comparison(&mut self, run: &runs::RunId) -> Result<(), BundleError> {
+        let bundle = self.active_bundle_mut()?;
+        if let Some(ReceiptResult::Metadata {
+            result: MetadataResult::Snapshot(key),
+        }) = &bundle.pending_result
+            && key.version == version_ids(run)[1]
+        {
+            bundle.with_person_publication(ProjectBundle::reconcile_metadata)?;
+        }
+        Ok(())
+    }
+
+    /// Prepare the editor's grant without publishing an issuer separately.
+    /// Snapshot writes use project limits even if another run is full.
+    pub fn prepare_snapshot_authority(
+        &mut self,
+        subject: &str,
+        grant: Vec<u8>,
+    ) -> Result<(crate::receipts::IssuerId, crate::bundle_records::ObjectRef), BundleError> {
+        let limit = usize::try_from(self.store()?.limits().command_bytes)
+            .map_err(|_| BundleError::Capacity("snapshot metadata authority"))?;
+        self.prepare_metadata_authority_bounded(
+            subject,
+            None,
+            std::borrow::Cow::Owned(grant),
+            limit,
+        )
+    }
+}
+
 impl ProjectBundle {
     pub(super) fn stage_comparison(
         &mut self,

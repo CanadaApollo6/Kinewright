@@ -181,7 +181,7 @@ pub(crate) struct Studio {
     pub(crate) manual_inputs: Option<Arc<kinewright_media::owned_io::PlaybackInputs>>,
     manual_scope: Option<(u64, kinewright_project::bundle_records::ObjectRef)>,
     pub(crate) manual_failure: Option<ManualFailure>,
-    versions: Vec<SnapshotKey>,
+    pub(crate) versions: Vec<SnapshotKey>,
     pub(crate) versions_open: bool,
     /// JA-1 S6 C4: "Ready: v3, Delivered — Show", until the person selects a
     /// version or dismisses it, for this session only.

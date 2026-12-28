@@ -475,6 +475,8 @@ fn local_reply(result: Result<ReceiptLookup, BundleError>) -> Reply {
     }
 }
 
+type SavedVersions = (ExposureVersions, Vec<SnapshotKey>);
+
 /// The owner a feedback write reaches: the in-process writer or the private host.
 pub(crate) trait FeedbackPort {
     fn host_client(&self) -> Option<&HostClient> {
@@ -531,7 +533,7 @@ pub(crate) trait FeedbackPort {
     }
     /// Publish the cut before and after the run's verified exposure change.
     /// The writer checks the change again; `None` means it has no such pair.
-    fn save_exposure_versions(&mut self, _run: &RunId) -> Result<Option<ExposureVersions>, String> {
+    fn save_exposure_versions(&mut self, _run: &RunId) -> Result<Option<SavedVersions>, String> {
         Err(NO_SCHEDULER.into())
     }
     fn run_view(&self, run: &RunId) -> Result<RunViewPage, String> {
@@ -1014,14 +1016,13 @@ impl FeedbackPort for HostFeedback<'_> {
             )?
             .exposure_proposal)
     }
-    fn save_exposure_versions(&mut self, run: &RunId) -> Result<Option<ExposureVersions>, String> {
-        Ok(self
-            .request(
-                kinewright_agent::writer_host::HostCommand::SaveExposureVersions {
-                    run: same_identity(run)?,
-                },
-            )?
-            .exposure_versions)
+    fn save_exposure_versions(&mut self, run: &RunId) -> Result<Option<SavedVersions>, String> {
+        let reply = self.request(
+            kinewright_agent::writer_host::HostCommand::SaveExposureVersions {
+                run: same_identity(run)?,
+            },
+        )?;
+        Ok(reply.exposure_versions.map(|pair| (pair, reply.versions)))
     }
     fn run_view(&self, run: &RunId) -> Result<RunViewPage, String> {
         self.request(kinewright_agent::writer_host::HostCommand::ObserveRun {
@@ -1370,15 +1371,23 @@ enum VersionSave {
     Saved(Box<ExposureVersions>),
 }
 
-impl VersionSave {
-    fn from_reply(reply: Result<Option<ExposureVersions>, String>) -> Self {
-        match reply {
-            Ok(Some(versions)) => Self::Saved(Box::new(versions)),
-            Ok(None) => Self::Unavailable,
-            Err(_) => Self::Retry,
-        }
+impl crate::studio::Studio {
+    fn exposure_saved(&mut self, run: &RunId, reply: Result<Option<SavedVersions>, String>) {
+        let Some(ExposureCheck::Verified(_, save)) = self.feedback.exposure_mut(run) else {
+            return;
+        };
+        *save = match reply {
+            Ok(Some((pair, versions))) => {
+                self.versions = versions;
+                VersionSave::Saved(Box::new(pair))
+            }
+            Ok(None) => VersionSave::Unavailable,
+            Err(_) => VersionSave::Retry,
+        };
     }
+}
 
+impl VersionSave {
     fn show(&self, ui: &mut egui::Ui) -> bool {
         match self {
             Self::Offered => ui.small_button("Save A/B versions").clicked(),
@@ -2159,7 +2168,7 @@ impl Feedback {
         self.batches = index.batches.keys().cloned().collect();
         let mut rows = Vec::new();
         for (batch, submitted) in &index.batches {
-            rows.push(BatchRow {
+            let mut row = BatchRow {
                 batch: batch.clone(),
                 request: submitted.request.clone(),
                 revisions: port.batch(batch)?.revision_refs,
@@ -2168,7 +2177,23 @@ impl Feedback {
                     .consumed_by
                     .as_ref()
                     .map(|run| port.run_view(run).map(|page| RunState::of(&page))),
-            });
+            };
+            // Both lists follow the batch index's key order. Keep the published
+            // pair only for the same finished run on an unchanged revision.
+            if let Some(Ok(state)) = &mut row.state
+                && state.exposure == ExposureCheck::Available
+                && let Ok(i) = self.rows.binary_search_by(|old| old.batch.cmp(batch))
+                && self.rows[i].run == row.run
+                && let Some(Ok(previous)) = &self.rows[i].state
+                && previous.control_revision == state.control_revision
+                && matches!(
+                    previous.exposure,
+                    ExposureCheck::Verified(_, VersionSave::Saved(_))
+                )
+            {
+                state.exposure.clone_from(&previous.exposure);
+            }
+            rows.push(row);
         }
         self.rows = rows;
         self.observed_at = Some(std::time::Instant::now());
@@ -3724,13 +3749,9 @@ impl KinewrightApp {
                 }
             }
             Some(NoteAction::SaveExposureVersions(run)) => {
-                let saved = self.with_feedback(|feedback, port| {
-                    if let Some(ExposureCheck::Verified(_, save)) = feedback.exposure_mut(&run) {
-                        *save = VersionSave::from_reply(port.save_exposure_versions(&run));
-                    }
-                });
-                if let Err(why) = saved {
-                    self.focused_mut().studio.feedback.message = Some(why.into());
+                match self.with_feedback(|_, port| port.save_exposure_versions(&run)) {
+                    Ok(reply) => self.focused_mut().studio.exposure_saved(&run, reply),
+                    Err(why) => self.focused_mut().studio.feedback.message = Some(why.into()),
                 }
             }
             Some(NoteAction::Reopen(batch)) => {

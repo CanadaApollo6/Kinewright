@@ -835,13 +835,6 @@ fn studio_exposure_versions_retry_then_show_both_labels() {
     const READOUT: &str = "Exposure proposal · -0.075 stops · frame 30";
     let has = |shown: &[(String, Rect)], label: &str| shown.iter().any(|(text, _)| text == label);
     let (_project, mut app, ctx, run) = exposure_notes(|proposal| Ok(Some(proposal)));
-    let set = |app: &mut KinewrightApp, reply| {
-        let feedback = &mut app.focused_mut().studio.feedback;
-        let Some(ExposureCheck::Verified(_, save)) = feedback.exposure_mut(&run) else {
-            panic!("EXPOSURE_VERSIONS_READOUT_KEPT");
-        };
-        *save = VersionSave::from_reply(reply);
-    };
     let port_client = app.focused().ja1.as_ref().unwrap().host_client().unwrap();
     let versions = || {
         port_client
@@ -850,6 +843,7 @@ fn studio_exposure_versions_retry_then_show_both_labels() {
             .versions
     };
     let before = versions();
+    app.focused_mut().studio.versions.clone_from(&before);
     let selection = app.focused().studio.feedback.selection.clone();
     let sequence = |app: &KinewrightApp| {
         with_host(app.focused().ja1.as_ref().unwrap(), |port| {
@@ -860,7 +854,9 @@ fn studio_exposure_versions_retry_then_show_both_labels() {
 
     // A failed save keeps the readout and offers a retry without showing host errors.
     let why = "host busy in this test";
-    set(&mut app, Err(why.into()));
+    app.focused_mut()
+        .studio
+        .exposure_saved(&run, Err(why.into()));
     let shown = notes_text(&ctx, &mut app);
     let retry = "Retry saving A/B versions";
     assert!(has(&shown, READOUT) && has(&shown, retry) && !has(&shown, why));
@@ -869,7 +865,10 @@ fn studio_exposure_versions_retry_then_show_both_labels() {
     click_notes(&ctx, &mut app, 340.0, retry);
     let shown = notes_text(&ctx, &mut app);
     assert!(
-        has(&shown, READOUT) && has(&shown, "A/B versions unavailable") && !has(&shown, retry),
+        has(&shown, READOUT)
+            && has(&shown, "A/B versions unavailable")
+            && !has(&shown, retry)
+            && !has(&shown, SAVE),
         "{shown:?}"
     );
     assert!(!shown.iter().any(|(text, _)| text.starts_with("Before · ")));
@@ -878,21 +877,25 @@ fn studio_exposure_versions_retry_then_show_both_labels() {
     assert_eq!(app.focused().studio.feedback.selection, selection);
     assert!(app.focused().studio.selection.is_none());
 
-    set(&mut app, Ok(None));
-    let shown = notes_text(&ctx, &mut app);
-    assert!(has(&shown, READOUT) && !has(&shown, SAVE));
-
-    let key = before.first().expect("the noted version").clone();
-    set(
-        &mut app,
-        Ok(Some(ExposureVersions {
-            before: key.clone(),
-            after: key,
-            before_number: 2,
-            after_number: 3,
-            frame: 30,
-        })),
-    );
+    assert_eq!(app.focused().studio.versions, before);
+    let mut key = before.first().expect("the noted version").clone();
+    let mut fresh = || {
+        key.version = kinewright_project::studio_records::VersionId::fresh().unwrap();
+        key.clone()
+    };
+    let pair = ExposureVersions {
+        before: fresh(),
+        after: fresh(),
+        before_number: 2,
+        after_number: 3,
+        frame: 30,
+    };
+    let listed = [before, vec![pair.before.clone(), pair.after.clone()]].concat();
+    app.focused_mut()
+        .studio
+        .exposure_saved(&run, Ok(Some((pair, listed.clone()))));
+    assert_eq!(app.focused().studio.versions, listed);
+    assert!(app.focused().studio.selection.is_none());
     let shown = notes_text(&ctx, &mut app);
     for label in [READOUT, "Before · v2", "After · v3"] {
         let (_, rect) = shown.iter().find(|(text, _)| text == label).unwrap();

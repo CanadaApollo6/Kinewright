@@ -463,7 +463,7 @@ fn recut_note_ordinary_merge_has_no_exposure_proposal() {
 #[test]
 fn recut_note_darkening_survives_later_trim_and_writer_restart() {
     let mut r = recut_notes_for(Recut::Exposure);
-    r.f.brief = r.task.brief.clone();
+    let other = std::mem::replace(&mut r.f.brief, r.task.brief.clone());
     let run = &r.identity.run;
     let manual = recut_document(&r.f);
     let director = C4Mcp::new(&r.f, run, &r.task.id);
@@ -529,7 +529,7 @@ fn recut_note_darkening_survives_later_trim_and_writer_restart() {
     }
     assert_eq!(recut_proposal(&r.f, run).as_ref(), Some(&expected));
     let pending = ok(recut_save_versions(&r.f.editor, run), "RECUT_PENDING");
-    assert!(pending.exposure_versions.is_none());
+    assert!(pending.exposure_versions.is_none() && pending.versions.is_empty());
     recut_merge_trim(&r, &director);
     recut_finish(&r, director);
     assert_ne!(current(&r.f), expected.result);
@@ -541,11 +541,18 @@ fn recut_note_darkening_survives_later_trim_and_writer_restart() {
     retire_recut_merge(&reopened, run, &task);
     assert_eq!(recut_proposal(&reopened, run).as_ref(), Some(&expected));
     recut_require_both_slots(&reopened, run, &expected);
-    let reopened = c4_restart(reopened, &claim);
+    let mut reopened = c4_restart(reopened, &claim);
+    // A separate run on the fixture's original candidate has spent its budget.
+    reopened.brief = other;
+    reopened.start();
+    recut_session(&reopened, |owner| {
+        owner.store().unwrap().exhaust_run_budget_probe();
+    });
     let later = current(&reopened);
     let saved = recut_check_versions(&reopened, run, &expected);
     assert_eq!(current(&reopened), later);
     // A later publication must not change which pair a lost reply returns.
+    let reopened = c4_restart(reopened, &claim);
     let other = s5_review_version(&reopened.host);
     assert_ne!(other, saved.after);
     let reopened = c4_restart(reopened, &claim);
@@ -555,6 +562,7 @@ fn recut_note_darkening_survives_later_trim_and_writer_restart() {
         "RECUT_LOST_REPLY",
     );
     assert_eq!(replay.exposure_versions, Some(saved));
+    assert_eq!(replay.versions.last(), Some(&other));
     assert_eq!(
         recut_session(&reopened, |owner| owner.metadata_generation().unwrap()),
         generation
@@ -654,18 +662,30 @@ fn recut_check_versions(f: &Fixture, run: &RunId, proposal: &ExposureProposal) -
     }
     assert_eq!(versions(), first);
     let start = generation();
-    let failed = io_observer::fail_nth("root_before_publish", 1, || {
-        call(
-            f,
-            &f.editor,
-            HostCommand::SaveExposureVersions { run: run.clone() },
-            0,
-        )
-    });
+    let fault = |point| {
+        io_observer::fail_nth(point, 1, || {
+            call(
+                f,
+                &f.editor,
+                HostCommand::SaveExposureVersions { run: run.clone() },
+                0,
+            )
+        })
+    };
+    let failed = fault("root_before_publish");
     assert!(failed.error.unwrap().message.contains("injected"));
     assert_eq!(generation(), start);
     assert_eq!(versions(), first);
-    let saved = ok(recut_save_versions(&f.editor, run), "RECUT_SAVE_PAIR")
+    // An uncertain rename leaves the old root. The next try replaces it but
+    // loses confirmation at directory sync. Neither retry restarts the writer.
+    for point in ["root_rename_io", "root_parent_sync"] {
+        let failed = fault(point);
+        assert_eq!(failed.error.unwrap().code, "durability_unknown", "{point}");
+        assert!(failed.exposure_versions.is_none() && failed.versions.is_empty());
+    }
+    let reply = ok(recut_save_versions(&f.editor, run), "RECUT_SAVE_PAIR");
+    assert_eq!(reply.versions, versions());
+    let saved = reply
         .exposure_versions
         .expect("verified pair on a finished run");
     assert_eq!(generation(), start + 1);
