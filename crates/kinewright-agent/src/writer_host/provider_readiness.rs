@@ -349,6 +349,16 @@ pub(crate) fn check_run(
     plan.map_err(std::io::Error::other)
 }
 
+pub(crate) fn host_refusal_code(error: &std::io::Error) -> Option<&str> {
+    match error
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<HostError>())
+    {
+        Some(HostError::Refused(detail)) => Some(detail.code.as_str()),
+        _ => None,
+    }
+}
+
 pub(crate) fn wait_on_launch_error(
     host: &Arc<Mutex<HostCommandOwner>>,
     run: &RunId,
@@ -358,9 +368,8 @@ pub(crate) fn wait_on_launch_error(
     let mut owner = host
         .lock()
         .map_err(|_| std::io::Error::other("host owner poisoned"))?;
-    if resumable
-        && matches!(error.get_ref().and_then(|cause| cause.downcast_ref::<HostError>()), Some(HostError::Refused(detail)) if detail.code == "feedback_too_long")
-    {
+    let refusal = host_refusal_code(error);
+    if resumable && refusal == Some("feedback_too_long") {
         let producer = owner.run_producer(run).map_err(std::io::Error::other)?;
         owner
             .record_runtime_wait(
@@ -389,6 +398,10 @@ pub(crate) fn wait_on_launch_error(
                 false,
                 RunWait::Provider,
             )
+            .map_err(std::io::Error::other)?;
+    } else if resumable && refusal == Some("history_backpressure") {
+        owner
+            .wait_for_provider(run, super::task_preparation::HOST_RETRY)
             .map_err(std::io::Error::other)?;
     } else if resumable {
         wait_for_failure(&mut owner, run, error).map_err(std::io::Error::other)?;

@@ -6,7 +6,7 @@
 use crate::orchestration::{
     AdmittedAttempt,
     adapters::{CertifiedConnectorProfile, GuardianLauncher},
-    orchestration_records::{ExecutionIdentity, RunId, RunOutcome},
+    orchestration_records::{EffectId, ExecutionIdentity, RunId, RunOutcome},
 };
 use crate::{
     execution_claim::MachineClaim,
@@ -35,6 +35,13 @@ pub(crate) trait ProfileFactory: Send + Sync {
     }
 }
 
+struct HistoryCleanup {
+    identity: ExecutionIdentity,
+    effect: EffectId,
+    error: io::Error,
+    since: Instant,
+}
+
 /// Driven by the existing `session::pump_session` through nonblocking Studio
 /// polling. It adds no event wait loop or serialized-host process launch.
 pub(crate) struct EffectPump<L: GuardianLauncher = NativeGuardianLauncher> {
@@ -48,6 +55,7 @@ pub(crate) struct EffectPump<L: GuardianLauncher = NativeGuardianLauncher> {
     active: BTreeMap<crate::orchestration::orchestration_records::AttemptId, Box<dyn AgentSession>>,
     sender: crate::protocol::limits::EventSender,
     events: crossbeam_channel::Receiver<AgentEvent>,
+    history_cleanup: Option<HistoryCleanup>,
     observed: Instant,
     opened: bool,
     #[cfg(any(test, feature = "test-util"))]
@@ -101,6 +109,7 @@ impl<L: GuardianLauncher> EffectPump<L> {
             active: BTreeMap::new(),
             sender,
             events,
+            history_cleanup: None,
             observed: Instant::now(),
             opened: false,
             #[cfg(any(test, feature = "test-util"))]
@@ -177,7 +186,7 @@ impl<L: GuardianLauncher> EffectPump<L> {
         &self,
         owner: &Arc<Mutex<HostCommandOwner>>,
         attempt: AdmittedAttempt,
-        effect: &crate::orchestration::orchestration_records::EffectId,
+        effect: &EffectId,
         kind: crate::orchestration::adapters::SendKind,
         now: u64,
         plan: &crate::writer_host::provider_readiness::ReadinessPlan,
@@ -238,18 +247,36 @@ impl<L: GuardianLauncher> EffectPump<L> {
             .map_err(|e| e.0)
             .map(crate::orchestration::adapters::ContainedSession::into_session)
     }
-    fn reconcile_failure(
-        &self,
+    pub(crate) fn reconcile_failure(
+        &mut self,
         owner: &Arc<Mutex<HostCommandOwner>>,
         identity: &ExecutionIdentity,
-        effect: &crate::orchestration::orchestration_records::EffectId,
+        effect: &EffectId,
         error: io::Error,
+        since: Instant,
     ) -> io::Result<()> {
         let mut claim = self
             .claim
             .lock()
             .map_err(|_| io::Error::other("machine claim poisoned"))?;
         if let Err(cleanup) = reconcile_attempt(owner, &mut claim, &self.producer, identity) {
+            // A prompt read and the checkpoint for the unsent attempt share
+            // one workspace. Retry only retirement, with the original proof
+            // checks, before reserving any more work on this pump. Leave a
+            // persistent blockage to the existing recovery path after 5 s.
+            use crate::writer_host::provider_readiness::host_refusal_code;
+            if host_refusal_code(&error) == Some("history_backpressure")
+                && host_refusal_code(&cleanup) == Some("history_backpressure")
+                && since.elapsed() < std::time::Duration::from_secs(5)
+            {
+                self.history_cleanup = Some(HistoryCleanup {
+                    identity: identity.clone(),
+                    effect: effect.clone(),
+                    error,
+                    since,
+                });
+                return Ok(());
+            }
             return Err(io::Error::other(format!(
                 "{error}; cleanup_blocked: {cleanup}"
             )));
@@ -326,6 +353,16 @@ impl<L: GuardianLauncher> EffectPump<L> {
         let now = self.observe_clock(&mut host, &state, &identity, ready)?;
         host.clear_due_native_waits(&self.producer, &self.run, now)
             .map_err(io::Error::other)?;
+        if let Some(pending) = self.history_cleanup.take() {
+            drop(host);
+            return self.reconcile_failure(
+                &owner,
+                &pending.identity,
+                &pending.effect,
+                pending.error,
+                pending.since,
+            );
+        }
         if state.outcome != RunOutcome::Pending && self.active.is_empty() {
             let _ = self.sender.send(AgentEvent::Done);
             return Ok(());
@@ -343,7 +380,10 @@ impl<L: GuardianLauncher> EffectPump<L> {
             return Ok(());
         }
         drop(host);
-        let plan = match crate::writer_host::provider_readiness::check_run(&owner, &self.run) {
+        self.launch_next(&owner, now)
+    }
+    fn launch_next(&mut self, owner: &Arc<Mutex<HostCommandOwner>>, now: u64) -> io::Result<()> {
+        let plan = match crate::writer_host::provider_readiness::check_run(owner, &self.run) {
             Ok(plan) => plan,
             Err(error) => {
                 let mut host = owner
@@ -372,10 +412,12 @@ impl<L: GuardianLauncher> EffectPump<L> {
         };
         let identity = attempt.identity().clone();
         drop(host);
-        let launched = self.launch_reserved(&owner, attempt, &effect, kind, now, &plan);
+        let launched = self.launch_reserved(owner, attempt, &effect, kind, now, &plan);
         let session = match launched {
             Ok(session) => session,
-            Err(error) => return self.reconcile_failure(&owner, &identity, &effect, error),
+            Err(error) => {
+                return self.reconcile_failure(owner, &identity, &effect, error, Instant::now());
+            }
         };
         #[cfg(any(test, feature = "test-util"))]
         if let Some(observer) = &self.native_event_observer {

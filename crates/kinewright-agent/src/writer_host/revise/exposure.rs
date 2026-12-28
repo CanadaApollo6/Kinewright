@@ -1,8 +1,8 @@
 //! Authority for one proposed change on a Revise cut candidate.
 use super::super::codex_instructions::TaskRoute;
 use super::{
-    BundleError, HostCommandOwner, HostError, ObjectRef, Role, RunId, TaskBrief, assignment_bytes,
-    evidence_ref, policy, same_identity,
+    HostCommandOwner, HostError, ObjectRef, Role, RunId, TaskBrief, assignment_bytes, evidence_ref,
+    policy, same_identity,
 };
 use crate::orchestration::orchestration_records::TaskScope;
 use kinewright_core::{ClipId, Document};
@@ -45,19 +45,16 @@ pub(super) fn selected_shot(
     if target.is_none_or(|layer| layer.occurrence_id.is_none()) {
         return Ok(None);
     }
-    let mapped = match owner.resolve_feedback(
+    let Some(mapped) = super::resolve_submitted_note(
+        owner,
         &ResolveFeedback {
             comment_revision_ref: revision.clone(),
             candidate_checkpoint_ref: checkpoint.clone(),
             beat_map_ref: None,
         },
-        None,
-    ) {
-        Ok(mapped) => mapped,
-        // Too many matches already rules out a unique placement. Other
-        // failures, including a busy history reader, must reach the caller.
-        Err(BundleError::Capacity("feedback mapping candidates")) => return Ok(None),
-        Err(error) => return Err(error.into()),
+    )?
+    else {
+        return Ok(None);
     };
     Ok(mapped
         .same_placement()

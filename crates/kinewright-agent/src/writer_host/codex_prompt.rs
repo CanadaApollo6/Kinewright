@@ -7,6 +7,13 @@ impl HostCommandOwner {
         payload: &[u8],
         live: &serde_json::Value,
     ) -> Result<Vec<u8>, HostError> {
+        use super::codex_instructions::TaskRoute;
+        use crate::orchestration::orchestration_records::Role;
+
+        let route = self.task_route(&task.brief)?;
+        let exposure_director = task.parent.is_none()
+            && task.brief.role == Role::Director
+            && matches!(route, TaskRoute::Exposure);
         let notes = self.prompt_notes(task)?;
         let rulebook = self.task_rulebook(task)?;
         let editorial_versions = self.task_editorial_versions(task)?;
@@ -27,18 +34,24 @@ impl HostCommandOwner {
         let (overview, current) = if let Some((run, editor)) = active {
             // Recreating a clip can preserve every document field, including its ID.
             // Task history never folds. Only its unedited base proves the occurrence.
-            let (revision, document, at_base) =
-                if targeted && let Ok(capture) = editor.core().capture_state() {
+            let capture = targeted.then(|| editor.core().capture_state());
+            let (revision, document, at_base) = match capture {
+                Some(Ok(capture)) => {
                     let history = capture.snapshot.history();
                     (
                         capture.change.revision,
                         Arc::clone(&history.document),
                         history.undo.is_empty(),
                     )
-                } else {
+                }
+                Some(Err(error)) if exposure_director => {
+                    return Err(kinewright_project::bundle::BundleError::Operation(error).into());
+                }
+                _ => {
                     let (revision, document) = self.context_snapshot(run, &task.id)?;
                     (revision, document, false)
-                };
+                }
+            };
             let overview = self.context_overview(run, task, revision, &document)?;
             (overview, at_base.then_some(document))
         } else {
@@ -52,10 +65,8 @@ impl HostCommandOwner {
             "rulebook":rulebook, "editorial_versions":editorial_versions, "overview":overview,
             "payload":std::str::from_utf8(payload).map_err(refused)?,
         });
-        let prefix = super::task_context::instruction_prefix(
-            task.brief.role,
-            self.task_route(&task.brief)?.instructions(),
-        )?;
+        let prefix =
+            super::task_context::instruction_prefix(task.brief.role, route.instructions())?;
         let render = |data: &serde_json::Value| -> Result<Vec<u8>, HostError> {
             let mut bytes = prefix.clone();
             serde_json::to_writer(&mut bytes, data)?;
@@ -70,14 +81,14 @@ impl HostCommandOwner {
             && original.len() < limit
             && let Some(notes) = data["notes"].as_array_mut()
         {
-            self.locate_prompt_notes(task, current.as_deref(), notes)?;
+            self.locate_prompt_notes(task, current.as_deref(), notes, exposure_director)?;
             let located = render(&data)?;
             if located.len() > limit {
                 return Ok(original);
             }
             // Drop only the optional assignment if the location still fits.
             let target = &data["notes"][0]["target"];
-            if task.parent.is_none()
+            if exposure_director
                 && data["notes"]
                     .as_array()
                     .is_some_and(|notes| notes.len() == 1)

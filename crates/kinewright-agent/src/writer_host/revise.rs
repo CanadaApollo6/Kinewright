@@ -28,6 +28,19 @@ mod exposure;
 
 const RUN_SLOTS: usize = 64;
 
+/// A result beyond the mapping limit cannot prove a unique shot. Preserve
+/// reader failures so a pinned offer can be retried before sending a prompt.
+pub(super) fn resolve_submitted_note(
+    owner: &kinewright_project::editing_session::Ja1EditingSession,
+    request: &studio_records::ResolveFeedback,
+) -> Result<Option<kinewright_project::feedback_mapping::MappedFeedback>, HostError> {
+    match owner.resolve_feedback(request, None) {
+        Ok(mapped) => Ok(Some(mapped)),
+        Err(BundleError::Capacity("feedback mapping candidates")) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// The Director's assignment names the exact request, command id included.
 fn assignment_bytes(request: &ReviseRequest) -> Result<Vec<u8>, HostError> {
     Ok(serde_json::to_vec(&serde_json::json!({

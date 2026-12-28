@@ -331,22 +331,10 @@ fn recut_notes_before_revise(
     let state = f.projection(&run_of(run_id));
     assert!(state.attempts.is_empty(), "RECUT_NEVER_LAUNCHES");
     let task = state.tasks[0].clone();
-    let producer = f.producer(&state.run);
-    let host = f.host.owner.upgrade().unwrap();
-    let mut host = host.lock().unwrap();
-    let (admitted, _, _) = host
-        .reserve_native_effect(&producer, &state.run)
-        .unwrap()
-        .unwrap();
+    let admitted = recut_prepare_director(&f, &state);
     let identity = admitted.identity();
-    host.prepare_task_endpoint(
-        &producer,
-        &state.run,
-        &task.id,
-        &identity.attempt,
-        Duration::from_secs(300),
-    )
-    .unwrap();
+    let host = f.host.owner.upgrade().unwrap();
+    let host = host.lock().unwrap();
     let store = host.owner().unwrap().store().unwrap();
     let assignment = store.read_evidence(&task.brief.assignment).unwrap();
     let prompt = host
@@ -365,6 +353,29 @@ fn recut_notes_before_revise(
         identity: identity.clone(),
         task,
     }
+}
+
+fn recut_prepare_director(
+    f: &Fixture,
+    state: &RunProjection,
+) -> crate::orchestration::AdmittedAttempt {
+    let producer = f.producer(&state.run);
+    let host = f.host.owner.upgrade().unwrap();
+    let mut host = host.lock().unwrap();
+    let (admitted, effect, _) = host
+        .reserve_native_effect(&producer, &state.run)
+        .unwrap()
+        .unwrap();
+    assert_eq!(effect, state.effects[0].id);
+    host.prepare_task_endpoint(
+        &producer,
+        &state.run,
+        &state.tasks[0].id,
+        &admitted.identity().attempt,
+        Duration::from_secs(300),
+    )
+    .unwrap();
+    admitted
 }
 
 /// The new location must leave the submitted revision and its original evidence intact.
@@ -569,6 +580,20 @@ fn recut_note_locations_fit_or_drop_as_a_group() {
         )
         .unwrap()
     };
+    // Without a pinned Colour offer, the original notes remain usable.
+    let busy = host
+        .owner()
+        .unwrap()
+        .core()
+        .history_pool()
+        .workspace(kinewright_project::operation_history::Role::Ordinary)
+        .unwrap();
+    let fallback: serde_json::Value = serde_json::from_slice(&render(0)).unwrap();
+    drop(busy);
+    let unresolved = serde_json::json!({"status":"unresolved"});
+    assert_eq!(fallback["data"]["notes"][0]["target"], unresolved);
+    assert_eq!(fallback["data"]["notes"][1]["target"], unresolved);
+
     let full = render(0);
     let mut original: serde_json::Value = serde_json::from_slice(&full).unwrap();
     let notes = original["data"]["notes"].as_array_mut().unwrap();
@@ -663,7 +688,71 @@ fn recut_note_reaches_the_charged_assignment() {
     let r = recut_notes_for(Recut::Scripted);
     let admitted = native_admitted(&r.f, &r.identity);
     let (profile, _, scratch) = native_profile(&r.f, &admitted);
-    let invocation = native_charge(&r.f, &admitted, profile);
+    let run = &r.identity.run;
+    let before = r.f.projection(run);
+    let host = r.f.host.owner.upgrade().unwrap();
+    let producer = r.f.producer(run);
+    let now = native_now(&r.f, run);
+    let busy = recut_session(&r.f, |owner| {
+        owner
+            .core()
+            .history_pool()
+            .workspace(kinewright_project::operation_history::Role::Ordinary)
+            .unwrap()
+    });
+    let blocked = host.lock().unwrap().charge_native_invocation(
+        &producer,
+        &admitted,
+        profile,
+        &before.effects[0].id,
+        crate::orchestration::adapters::SendKind::OpeningAssignment,
+        now,
+    );
+    let error = blocked
+        .err()
+        .expect("charged the prompt without its pinned offer");
+    assert!(
+        matches!(&error, HostError::Refused(detail) if detail.code == "history_backpressure"),
+        "{error:?}"
+    );
+    assert_eq!(r.f.projection(run), before);
+
+    std::fs::remove_dir_all(scratch).unwrap();
+    // The same reader can still be busy when the host checkpoints the
+    // unsent attempt. Only cleanup may run until the workspace is free.
+    let (mut pump, sent) = fix3_pump(&r.f, run, None);
+    pump.reconcile_failure(
+        &host,
+        &r.identity,
+        &before.effects[0].id,
+        std::io::Error::other(error),
+        Instant::now(),
+    )
+    .unwrap();
+    pump.tick().unwrap();
+    assert_eq!(r.f.projection(run).effects, before.effects);
+    drop(busy);
+    pump.tick().unwrap();
+    assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(r.f.projection(run).effects[0].state, EffectState::Pending);
+    assert_eq!(
+        b201_page(&r.f, run).wait_reason.as_deref(),
+        Some(super::super::task_preparation::HOST_RETRY)
+    );
+    fix3_continue(&r.f, run);
+    let retry = recut_prepare_director(&r.f, &before);
+    let (profile, _, scratch) = native_profile(&r.f, &retry);
+    let invocation = native_charge(&r.f, &retry, profile);
+    let after = r.f.projection(run);
+    let accounting = host
+        .lock()
+        .unwrap()
+        .native_accounting(&after)
+        .unwrap()
+        .unwrap();
+    let sends = &accounting.tasks[0].sends;
+    assert_eq!(sends.len(), 1);
+    assert_eq!(sends[0].attempt, retry.identity().attempt.0);
     let input: serde_json::Value = serde_json::from_slice(invocation.invocation().bytes()).unwrap();
     let notes = &input["data"]["notes"];
     assert_eq!(notes, &r.prompt["data"]["notes"]);
@@ -771,9 +860,24 @@ fn recut_note_needs_the_same_head_and_an_in_scope_clip_track_and_asset() {
     let asset = doc.clip(r.close).unwrap().asset;
     let host = r.f.host.owner.upgrade().unwrap();
     let host = host.lock().unwrap();
+    // Contention can start after the task snapshot succeeded, while opening
+    // the note's two immutable checkpoints.
+    let mut notes = host.prompt_notes(&r.task).unwrap();
+    let busy = host
+        .owner()
+        .unwrap()
+        .core()
+        .history_pool()
+        .workspace(kinewright_project::operation_history::Role::Ordinary)
+        .unwrap();
+    assert!(
+        matches!(host.locate_prompt_notes(&r.task, Some(&doc), &mut notes, true),
+        Err(HostError::Refused(detail)) if detail.code == "history_backpressure")
+    );
+    drop(busy);
     let locate = |task: &TaskRecord| {
         let mut notes = host.prompt_notes(task).unwrap();
-        host.locate_prompt_notes(task, Some(&doc), &mut notes)
+        host.locate_prompt_notes(task, Some(&doc), &mut notes, true)
             .unwrap();
         notes[0]["target"].take()
     };
