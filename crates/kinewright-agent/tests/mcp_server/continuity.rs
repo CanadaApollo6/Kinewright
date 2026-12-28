@@ -234,7 +234,7 @@ async fn check_tail(client: &RunningService<RoleClient, ()>, mut tail: serde_jso
     }
 }
 
-async fn check_controls(client: &RunningService<RoleClient, ()>, revision: u64) {
+async fn check_controls(client: &RunningService<RoleClient, ()>, revision: u64, original: &[u8]) {
     let proposed = |ops| async move {
         let plan = prepare_plan(client, revision, ops).await;
         assert_eq!(plan.is_error, Some(false), "{plan:?}");
@@ -253,6 +253,23 @@ async fn check_controls(client: &RunningService<RoleClient, ()>, revision: u64) 
     assert_eq!(muted.wav.len(), 44 + WINDOW.len() * SAMPLES_PER_FRAME * 4);
     assert!(muted.wav[44..].iter().all(|&byte| byte == 0));
     assert_eq!(muted.manifest["picture_joins"], expected_joins(16));
+
+    // Neither boundary falls on a whole 30 fps source frame. Rounding down
+    // used to leave a hole at 37 and rounding up skipped samples at 38.
+    for at in [37, 38] {
+        let split = proposed(json!([{"op":"split_clip","clip":13,"at":at}])).await;
+        let spans = split.manifest["audio"]["inputs"].as_array().unwrap();
+        assert_eq!(spans.len(), 2);
+        let seam = at * SAMPLES_PER_FRAME;
+        for clock in ["project_samples", "source_samples"] {
+            assert_eq!(spans[0][clock], json!(48_000..seam));
+            assert_eq!(spans[1][clock], json!(seam..96_000));
+        }
+        assert!(
+            split.wav == original,
+            "split at {at} changed the commentary"
+        );
+    }
 
     // Butt the two sides of "through" together at the camera change. The
     // clip edges meet, but the entire word is missing, with no partial word.
@@ -275,6 +292,10 @@ async fn check_controls(client: &RunningService<RoleClient, ()>, revision: u64) 
     assert_eq!(inputs[1]["source_samples"], json!(80_000..104_000));
     assert_eq!(missing.manifest["cached_words"]["words"], json!([]));
     assert_eq!(missing.manifest["cached_words"]["truncated"], false);
+    assert!(
+        missing.wav == muted.wav,
+        "the removed word is still audible"
+    );
     assert_eq!(missing.manifest["picture_joins"], expected_joins(16));
 
     let rolled = proposed(json!([{"op":"roll_edit","left_clip":11,"right_clip":12,"to":48}])).await;
@@ -382,7 +403,7 @@ async fn a_camera_change_that_replays_the_pass_carries_its_clock_evidence_in_eve
             "{name}"
         );
     }
-    check_controls(&client, cc7_revision(&client).await).await;
+    check_controls(&client, cc7_revision(&client).await, &program.wav).await;
     assert_eq!(query_document(&core), doc);
     client.cancel().await.unwrap();
     server.shutdown();
