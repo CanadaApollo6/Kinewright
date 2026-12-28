@@ -1389,12 +1389,23 @@ fn studio_exposure_playback_requires_both_versions_and_the_original_playhead() {
     assert!(app.comparison.is_none());
     assert_eq!(app.program_position(), TimeCode(3));
 
+    // Dragging the playhead requests a frame before the seek on mouse release.
+    app.play_exposure_versions(pair.clone());
+    app.set_program_position(TimeCode(4));
+    app.playback.request_frame(TimeCode(4));
+    finish_read(&mut app);
+    assert!(app.comparison.is_none());
+    assert_eq!(app.program_position(), TimeCode(4));
+
     app.play_exposure_versions(pair);
+    // The final position queued by playback before Pause can arrive after the click.
+    app.set_program_position(TimeCode(5));
     finish_read(&mut app);
     assert!(app.comparison.is_some(), "{}", app.status);
+    assert_eq!(app.program_position(), TimeCode(4));
     assert!(app.focused().studio.feedback.message.is_none());
     app.close_comparison();
-    assert_eq!(app.program_position(), TimeCode(3));
+    assert_eq!(app.program_position(), TimeCode(4));
     assert_eq!(app.studio_selected_key(), Some(a));
     in1_shutdown(&mut app);
 }

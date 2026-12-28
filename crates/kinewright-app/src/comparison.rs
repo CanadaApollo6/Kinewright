@@ -12,7 +12,9 @@ use crate::{
 use crossbeam_channel::{Receiver, TryRecvError};
 use eframe::egui::{self, Key, RichText};
 use kinewright_agent::{BranchComparison, writer_host::ExposureVersions};
-use kinewright_core::{AgentCancel, CompositeId, Document, Rational, TimeCode, TimelineRevision};
+use kinewright_core::{
+    AgentCancel, CompositeId, Document, FrameStamp, Rational, TimeCode, TimelineRevision,
+};
 use kinewright_media::{
     ComparisonPlayer, ComparisonSide as Side, PreparedComparison, SessionMedia,
     owned_io::{LifetimeGuard, PlaybackInputs},
@@ -77,12 +79,10 @@ impl Programme {
         }
     }
 
-    fn current(&self, app: &KinewrightApp, epoch: u64) -> bool {
-        epoch == app.playback.stamp().epoch
-            && app
-                .projects
-                .get(app.focused_project)
-                .is_some_and(|session| *self == Self::of(session))
+    fn current(&self, app: &KinewrightApp) -> bool {
+        app.projects
+            .get(app.focused_project)
+            .is_some_and(|session| *self == Self::of(session))
     }
 }
 
@@ -101,7 +101,7 @@ struct Origin {
 
 impl Origin {
     fn current(&self, app: &KinewrightApp) -> bool {
-        self.key.programme.current(app, self.epoch)
+        self.key.programme.current(app) && self.epoch == app.playback.stamp().epoch
     }
     // Query the branch once when accepting a render, outside the repaint loop.
     fn matches_branch(&self, app: &KinewrightApp) -> bool {
@@ -289,7 +289,7 @@ impl Sources {
 pub(crate) struct SavedRequest {
     pair: ExposureVersions,
     programme: Programme,
-    epoch: u64,
+    stamp: FrameStamp,
     position: TimeCode,
 }
 
@@ -328,10 +328,13 @@ impl SavedRequest {
 impl SavedPlayback {
     pub(crate) fn start(self, app: &mut KinewrightApp, ctx: &egui::Context) {
         let request = self.request;
-        if !request.programme.current(app, request.epoch)
-            || app.program_position() != request.position
-        {
+        if !request.programme.current(app) || request.stamp != app.playback.stamp() {
             return;
+        }
+        // A final playback update can arrive after Pause. A seek or scrub
+        // would have changed the stamp, so the click still owns this frame.
+        if app.program_position() != request.position {
+            app.seek_to(request.position);
         }
         let Ok(cuts) = self.cuts else {
             app.focused_mut().studio.feedback.message =
@@ -358,7 +361,7 @@ impl KinewrightApp {
         let request = SavedRequest {
             pair,
             programme: Programme::of(self.focused()),
-            epoch: self.playback.stamp().epoch,
+            stamp: self.playback.stamp(),
             position: self.program_position(),
         };
         self.start_ja1(crate::ja1_attachment::Action::StudioCompare(Box::new(
