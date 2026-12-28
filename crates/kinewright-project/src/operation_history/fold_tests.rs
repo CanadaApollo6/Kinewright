@@ -1051,3 +1051,113 @@ fn owner_history_charges_camera_and_shutter_against_live_document_limit() {
         .unwrap();
     assert_eq!(exact.history().document().as_ref(), &bound_doc);
 }
+
+#[test]
+fn compound_cuts_preserve_later_creation_ordinals_when_the_batch_folds() {
+    use kinewright_core::{ClipId, ThreePointMode};
+    let (doc, _) = split_case();
+    let track = doc.tracks[0].id;
+    let asset = doc.tracks[0].clips[0].asset;
+    let mut owner = make(
+        doc,
+        RoleBounds {
+            step_cap: 1,
+            ..Role::Ordinary.bounds()
+        },
+    );
+    let place = |mode, at, length| Operation::ThreePointEdit {
+        track,
+        asset,
+        source_in: Some(TimeCode(0)),
+        source_out: Some(TimeCode(length)),
+        timeline_in: Some(TimeCode(at)),
+        timeline_out: None,
+        mode,
+    };
+    let batch = Command::DoBatch(vec![
+        place(ThreePointMode::Overwrite, 0, 60),
+        place(ThreePointMode::Insert, 20, 10),
+        Operation::AddClip {
+            track,
+            asset,
+            at: TimeCode(100),
+            source: TimeCode(0)..TimeCode(10),
+        },
+    ]);
+    owner.execute(batch, origin(2), vec![], None).unwrap();
+    let before = owner.boundary(1).unwrap().lineage().clone();
+    // The original writer already numbered the tail, insert and later clip.
+    for (id, ordinal) in [(2, 0), (3, 1), (4, 2), (1, 4)] {
+        let result = &before.occurrences[&ClipId(id)];
+        assert_eq!(result.creation_batch_id, origin(2).batch);
+        assert_eq!(result.result_ordinal, ordinal);
+    }
+    assert_eq!(before.split_ancestry.len(), 2);
+    for (child, parent, piece) in &before.split_ancestry {
+        assert_eq!(child, &before.occurrences[&piece.id]);
+        assert_eq!(parent.creation_batch_id, origin(2).batch);
+        assert_eq!(
+            parent.result_ordinal, 3,
+            "both children descend from the replacement"
+        );
+    }
+    owner
+        .execute(edit(track, 0), origin(3), vec![], None)
+        .unwrap();
+    assert_eq!(owner.seeds, before);
+    check(&owner);
+}
+
+#[test]
+fn overwrite_gives_a_reused_video_id_the_surviving_audio_pieces_parent() {
+    use kinewright_core::{ClipId, ThreePointMode};
+    let mut cases: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../kinewright-core/tests/support/history_operation_cases.json"
+    ))
+    .unwrap();
+    let mut doc: Document =
+        serde_json::from_value(cases["PatchedThreePointEdit"]["document"].take()).unwrap();
+    doc.tracks.truncate(2);
+    doc.tracks[0].clips[0].id = ClipId(2);
+    doc.tracks[0].clips[0].timeline_start = TimeCode(10);
+    doc.tracks[0].clips[0].source_range.end = TimeCode(10);
+    doc.tracks[1].clips[0].id = ClipId(1);
+    doc.duration = TimeCode(100);
+    let overwrite = Operation::PatchedThreePointEdit {
+        asset: doc.tracks[0].clips[0].asset,
+        video_track: Some(doc.tracks[0].id),
+        audio_track: Some(doc.tracks[1].id),
+        source_in: Some(TimeCode(200)),
+        source_out: Some(TimeCode(210)),
+        timeline_in: Some(TimeCode(10)),
+        timeline_out: None,
+        mode: ThreePointMode::Overwrite,
+    };
+    let expected = super::differential::first_edit(doc.clone(), &overwrite);
+    let mut owner = make(
+        doc,
+        RoleBounds {
+            step_cap: 1,
+            ..Role::Ordinary.bounds()
+        },
+    );
+    let audio = owner.seeds.occurrences[&ClipId(1)].clone();
+    let video = owner.seeds.occurrences[&ClipId(2)].clone();
+    owner
+        .execute(Command::Do(overwrite), origin(2), vec![], None)
+        .unwrap();
+    let after = owner.boundary(1).unwrap().lineage().clone();
+    assert!(!after.occurrences.values().any(|id| *id == video));
+    assert_eq!(after.split_ancestry.len(), 2);
+    let (child, parent, piece) = &after.split_ancestry[0];
+    assert_eq!(piece.id, ClipId(2));
+    assert_eq!(piece.source_range, TimeCode(20)..TimeCode(100));
+    assert_eq!(child, &after.occurrences[&piece.id]);
+    assert_eq!(parent, &audio);
+    assert_eq!(after.split_ancestry[1].2.id, ClipId(1));
+    assert_eq!(after.split_ancestry[1].1, audio);
+    assert_eq!(after, expected);
+    owner.execute(marker(1), origin(3), vec![], None).unwrap();
+    assert_eq!(owner.seeds, after);
+    check(&owner);
+}

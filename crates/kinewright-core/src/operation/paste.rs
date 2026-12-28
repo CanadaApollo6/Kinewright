@@ -64,6 +64,7 @@ pub(super) fn apply(
     mode: ThreePointMode,
     pasted: &[PastedClip],
     remove: &[ClipId],
+    cuts: &mut super::CompoundCuts,
 ) -> Result<(), OpError> {
     if pasted.is_empty() {
         return Err(OpError::TooFewLinkedClips { minimum: 1 });
@@ -83,7 +84,7 @@ pub(super) fn apply(
     match mode {
         ThreePointMode::Overwrite => {
             let covered = coverage(doc.timeline(), pasted, remove)?;
-            clear(doc, covered, remove, &new)
+            clear(doc, covered, remove, &new, cuts)
         }
         ThreePointMode::Insert => {
             let (at, duration) = extent(doc.timeline(), pasted)?;
@@ -92,7 +93,7 @@ pub(super) fn apply(
             let mut tracks: Vec<_> = pasted.iter().map(|pasted| pasted.track).collect();
             tracks.sort_unstable();
             tracks.dedup();
-            cut_at(doc, &tracks, &spared, &new, at)?;
+            cut_at(doc, &tracks, &spared, &new, at, cuts)?;
             let heirs = Heirs::of(doc, &gone, &new);
             for track in &mut doc.tracks {
                 track.clips.retain(|clip| !spared.contains(&clip.id));
@@ -144,6 +145,7 @@ fn cut_at(
     spared: &HashSet<ClipId>,
     pasted: &HashSet<ClipId>,
     at: TimeCode,
+    cuts: &mut super::CompoundCuts,
 ) -> Result<(), OpError> {
     let mut straddling = Vec::new();
     for track in &doc.tracks {
@@ -158,8 +160,8 @@ fn cut_at(
     }
     let mut pieces = BTreeMap::<LinkId, Vec<ClipId>>::new();
     for (clip, link) in straddling {
-        let piece = doc.next_clip_id()?;
-        split_clip_beside(doc, clip, at, pasted, TitleEnds::Restart)?;
+        let piece = split_clip_beside(doc, clip, at, pasted, TitleEnds::Restart)?;
+        cuts.split(clip, piece);
         if let Some(link) = link {
             pieces.entry(link).or_default().push(piece);
         }

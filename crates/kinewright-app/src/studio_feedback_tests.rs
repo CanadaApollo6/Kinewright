@@ -276,6 +276,159 @@ fn check_manual_cut() {
     check_other_history();
 }
 
+#[test]
+fn current_edit_note_follows_the_chosen_use_after_publication() {
+    let temp = TempDirectory::new_in(&workspace_target_dir(), "feedback-repeated-shot");
+    let [red, _] = kinewright_project::c0_fixtures::build_c2_fixture_pair(temp.root()).unwrap();
+    let mut loaded = LoadedBundle::read(
+        &red.path,
+        &kinewright_project::operation_history::HistoryPool::new(
+            kinewright_project::operation_history::PoolLimits::default(),
+        ),
+    )
+    .unwrap();
+    let core = loaded.open_manual().unwrap();
+    let mut bundle = loaded.into_writer().unwrap();
+    let inputs = &red.media.manifest_ref;
+    let doc = &red.history.history().document;
+    let video = doc
+        .tracks
+        .iter()
+        .find(|t| t.kind == TrackKind::Video)
+        .unwrap();
+    let first = &video.clips[0];
+    let start = doc.clip_duration(first).unwrap();
+    assert!(matches!(
+        core.request(Command::Do(Operation::AddClip {
+            track: video.id,
+            asset: first.asset,
+            at: start,
+            source: first.source_range.clone(),
+        }))
+        .unwrap(),
+        Event::DocumentChanged { .. }
+    ));
+    let mut feedback = kept_by(&temp, &bundle);
+    let at = start.0 + 3;
+    let mut chosen = capture_cut(&core, bundle.manual_branch_id(), 1, at);
+    let mut unchosen = capture_cut(&core, bundle.manual_branch_id(), 1, at);
+    let Origin::Captured {
+        layers,
+        layer,
+        proof,
+        ..
+    } = &mut chosen.origin
+    else {
+        unreachable!()
+    };
+    assert_eq!(layers.len(), 1);
+    let second = layers[0].clip;
+    assert_ne!(second, first.id);
+    assert_eq!(*layer, None);
+    *layer = Some(0);
+    let original = serde_json::to_vec(proof).unwrap();
+    chosen.text = "Lift the second shot".into();
+    unchosen.text = "Check the pacing".into();
+    let chosen_id = chosen.comment.clone();
+    let unchosen_id = unchosen.comment.clone();
+    feedback.drafts.extend([chosen, unchosen]);
+    bundle.save(&core, inputs).unwrap();
+    let version = publish(&mut bundle);
+    let expected = bundle
+        .branch_lineage(bundle.manual_branch_id())
+        .unwrap()
+        .lineage()
+        .occurrences[&second]
+        .clone();
+    let mut lossy = Lossy::new(&mut bundle);
+    feedback.refresh(&lossy).unwrap();
+    feedback.refresh(&lossy).unwrap();
+    assert_eq!(lossy.lineage_reads.get(), 1);
+    lossy.after = 1;
+    assert!(matches!(
+        feedback.save(&mut lossy, &chosen_id),
+        Outcome::Unknown(_)
+    ));
+    drop(feedback);
+    assert!(matches!(
+        core.request(Command::Do(Operation::RippleInsertGap {
+            track: video.id,
+            at: start,
+            duration: TimeCode(5),
+        }))
+        .unwrap(),
+        Event::DocumentChanged { .. }
+    ));
+    bundle.save(&core, inputs).unwrap();
+    publish(&mut bundle);
+    let mut feedback = kept_by(&temp, &bundle);
+    feedback.resume(&mut bundle);
+    let general = saved_ref(feedback.save(&mut bundle, &unchosen_id), "unchosen");
+    assert!(bundle.revision(&general).unwrap().anchor.target.is_none());
+    let index = bundle.feedback_index().unwrap();
+    let [reference] = index.revisions[&chosen_id].as_slice() else {
+        panic!("retry must leave one revision")
+    };
+    let revision = bundle.revision(reference).unwrap();
+    assert_eq!(revision.anchor.snapshot, version);
+    assert_eq!(
+        bundle.evidence(&revision.frame_proof_ref).unwrap(),
+        original
+    );
+    let target = revision.anchor.target.unwrap();
+    assert_eq!(target.local_clip_id, second);
+    assert_eq!(target.occurrence_id, Some(expected));
+    let mapped = bundle.resolve(reference, &MapTarget::CurrentEdit).unwrap();
+    assert_eq!(mapped.candidates, [(second, at + 5)]);
+}
+
+#[test]
+fn current_edit_note_keeps_its_evidence_when_lineage_is_unreadable() {
+    let mut fixture = fixtures();
+    let owner = &mut fixture.owners[0];
+    let key = &fixture.contexts[0].snapshot.descriptor.key;
+    let mut draft = capture_cut(owner.core(), &owner.manual_branch_id().unwrap(), 1, 0);
+    let Origin::Captured {
+        layer,
+        layers,
+        proof,
+        ..
+    } = &mut draft.origin
+    else {
+        unreachable!()
+    };
+    let clip = layers[0].clip;
+    *layer = Some(0);
+    let original = serde_json::to_vec(proof).unwrap();
+    draft.text = "Keep this shot".into();
+    let id = draft.comment.clone();
+    let reopen = || {
+        let mut feedback = Feedback::default();
+        feedback
+            .open(Ok(key.project.clone()), Ok(fixture.root.path("notes")))
+            .unwrap();
+        feedback
+    };
+    let mut feedback = reopen();
+    feedback.drafts.push(draft);
+    let mut lossy = Lossy::new(owner);
+    lossy.unreadable_lineage = true;
+    feedback.refresh(&lossy).unwrap();
+    assert_eq!(lossy.lineage_reads.get(), 1);
+    feedback.persist().unwrap();
+    drop(feedback);
+
+    let mut feedback = reopen();
+    feedback.refresh(owner).unwrap();
+    let reference = saved_ref(feedback.save(owner, &id), "unresolved");
+    let revision = owner.revision(&reference).unwrap();
+    assert_eq!(&revision.anchor.snapshot, key);
+    assert_eq!(owner.evidence(&revision.frame_proof_ref).unwrap(), original);
+    let target = revision.anchor.target.unwrap();
+    assert_eq!(target.local_clip_id, clip);
+    assert_eq!(target.occurrence_id, None);
+}
+
 /// Fix 1: two histories with the same document and journal length, and a forked
 /// branch. Only the published version's own branch and history acknowledge a draft.
 fn check_other_history() {
@@ -734,6 +887,8 @@ struct Lossy<'a> {
     full: Option<usize>,
     /// Report an index without its batches.
     forget_batches: bool,
+    unreadable_lineage: bool,
+    lineage_reads: std::cell::Cell<usize>,
     /// The kept drafts file, read at each dispatch: what a crash then would leave.
     crash_at_dispatch: Option<std::path::PathBuf>,
     seen: Vec<Option<Vec<u8>>>,
@@ -751,6 +906,8 @@ impl<'a> Lossy<'a> {
             after: 0,
             full: None,
             forget_batches: false,
+            unreadable_lineage: false,
+            lineage_reads: std::cell::Cell::new(0),
             crash_at_dispatch: None,
             seen: Vec::new(),
             calls: 0,
@@ -820,6 +977,13 @@ impl FeedbackPort for Lossy<'_> {
     }
     fn published(&self) -> Result<Vec<(SnapshotKey, AcceptedCut)>, String> {
         self.inner.published()
+    }
+    fn lineage(&self, key: &SnapshotKey) -> Result<OwnerBoundary, BundleError> {
+        self.lineage_reads.set(self.lineage_reads.get() + 1);
+        if self.unreadable_lineage {
+            return Err(BundleError::Unsettled);
+        }
+        self.inner.lineage(key)
     }
     fn note(&self, reference: &ObjectRef) -> Result<(FeedbackRevision, Vec<u8>, Vec<u8>), String> {
         self.inner.note(reference)

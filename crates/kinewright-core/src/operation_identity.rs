@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct OperationIdentityEffect {
+    /// Reuse in a single operation puts the ID in both created and deleted.
     pub created: Vec<ClipId>,
     pub deleted: Vec<ClipId>,
     /// Tracks removed, a removed composite shot's included.
@@ -16,4 +17,8 @@ pub struct OperationIdentityEffect {
     pub split_parent: Option<Clip>,
     /// The actual children produced by that operation, before later batch edits.
     pub split_results: Vec<Clip>,
+    /// For cuts inside inserts and overwrites, each surviving piece and its
+    /// pre-operation parent. One edit can cut several clips on several tracks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compound_splits: Vec<(ClipId, Clip)>,
 }

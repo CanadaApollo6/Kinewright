@@ -72,34 +72,18 @@ impl Lineage {
         effects: &[OperationIdentityEffect],
         ancestry: bool,
     ) -> Result<(), Error> {
-        let mut ordinal = 0;
+        let mut ids = ResultIds::new(origin, effects);
         for effect in effects {
-            // Capture the parent before deleting/replacing its reusable clip ID.
-            let parent = effect
-                .split_parent
-                .as_ref()
-                .and_then(|clip| self.occurrences.get(&clip.id))
-                .cloned();
+            let results = ids.assign(effect, |id| self.occurrences.get(&id))?;
             for id in &effect.deleted {
                 self.occurrences.remove(id);
             }
-            for id in &effect.created {
-                if !effect.split_results.iter().any(|clip| clip.id == *id) {
-                    self.occurrences.insert(*id, occurrence(origin, ordinal));
-                    ordinal += 1;
-                }
-            }
-            for clip in &effect.split_results {
-                let child = occurrence(origin, ordinal);
-                ordinal += 1;
-                let parent = parent.as_ref().ok_or(Error::InvalidSeeds)?;
-                // The baseline/query owns its exact ancestry independently of
-                // the executor's short-lived identity observation.
-                if ancestry {
+            for result in results {
+                if ancestry && let Some((parent, clip)) = result.split {
                     self.split_ancestry
-                        .push((child.clone(), parent.clone(), clip.clone()));
+                        .push((result.id.clone(), parent, clip.clone()));
                 }
-                self.occurrences.insert(clip.id, child);
+                self.occurrences.insert(result.clip, result.id);
             }
         }
         Ok(())
@@ -161,6 +145,100 @@ impl Lineage {
         Ok(())
     }
 }
+pub(super) struct ClipResult<'a> {
+    pub clip: ClipId,
+    pub id: OccurrenceId,
+    pub split: Option<(OccurrenceId, &'a Clip)>,
+}
+
+/// Replay must keep the ordinals that older writers assigned to new IDs,
+/// including clips created by later operations in this batch. Number the
+/// newly observed prefixes and replacements after those original results.
+pub(super) struct ResultIds<'a> {
+    origin: &'a CreationOrigin,
+    next: u64,
+    extra: u64,
+}
+
+impl<'a> ResultIds<'a> {
+    pub fn new(origin: &'a CreationOrigin, effects: &[OperationIdentityEffect]) -> Self {
+        let extra = effects
+            .iter()
+            .map(|effect| {
+                if effect.split_parent.is_some() {
+                    effect.split_results.len() as u64
+                } else {
+                    effect
+                        .created
+                        .iter()
+                        .filter(|id| effect.deleted.binary_search(id).is_err())
+                        .count() as u64
+                }
+            })
+            .sum();
+        Self {
+            origin,
+            next: 0,
+            extra,
+        }
+    }
+
+    fn take(&mut self, extra: bool) -> OccurrenceId {
+        let index = if extra {
+            &mut self.extra
+        } else {
+            &mut self.next
+        };
+        let id = occurrence(self.origin, *index);
+        *index += 1;
+        id
+    }
+
+    // Look up every parent on the pre-edit state. A track cleared early in
+    // an overwrite can free its clip ID for a later track's surviving piece.
+    pub fn assign<'b, 'c>(
+        &mut self,
+        effect: &'b OperationIdentityEffect,
+        current: impl Fn(ClipId) -> Option<&'c OccurrenceId>,
+    ) -> Result<Vec<ClipResult<'b>>, Error> {
+        let parent = |id| current(id).cloned().ok_or(Error::InvalidSeeds);
+        if let Some(before) = &effect.split_parent {
+            return effect
+                .split_results
+                .iter()
+                .map(|piece| {
+                    Ok(ClipResult {
+                        clip: piece.id,
+                        id: self.take(false),
+                        split: Some((parent(before.id)?, piece)),
+                    })
+                })
+                .collect();
+        }
+        let mut results = Vec::with_capacity(effect.created.len() + effect.compound_splits.len());
+        for &clip in &effect.created {
+            results.push(ClipResult {
+                clip,
+                id: self.take(effect.deleted.binary_search(&clip).is_ok()),
+                split: None,
+            });
+        }
+        for (before, piece) in &effect.compound_splits {
+            let split = Some((parent(*before)?, piece));
+            if let Ok(index) = effect.created.binary_search(&piece.id) {
+                results[index].split = split;
+            } else {
+                results.push(ClipResult {
+                    clip: piece.id,
+                    id: self.take(true),
+                    split,
+                });
+            }
+        }
+        Ok(results)
+    }
+}
+
 fn occurrence(origin: &CreationOrigin, result_ordinal: u64) -> OccurrenceId {
     OccurrenceId {
         branch_origin: origin.branch.clone(),
@@ -223,8 +301,13 @@ impl Lineage {
             // BTree entries are already charged a complete node each; adding
             // an entry does not double the entire existing occurrence map.
             growth = growth.saturating_add(effect.created.len() as u64 * (2048 + ids));
-            added_ancestry = added_ancestry.saturating_add(effect.split_results.len());
-            for clip in &effect.split_results {
+            added_ancestry = added_ancestry
+                .saturating_add(effect.split_results.len() + effect.compound_splits.len());
+            for clip in effect
+                .split_results
+                .iter()
+                .chain(effect.compound_splits.iter().map(|(_, piece)| piece))
+            {
                 growth = growth.saturating_add(
                     kinewright_core::undo::clip_capacity_bytes(clip)?
                         - std::mem::size_of::<Clip>() as u64
