@@ -692,8 +692,9 @@ The check compares text boxes on the first frame of the pause and while
 the graphic moves. It flags overlap that your edits introduce or increase.
 The warning gives the frame of the copy to look at. Letters can still have
 space between them inside overlapping boxes. Check the graphic in motion
-after placing it. The check does not follow letters that arrive one by one,
-and it can miss a brief overlap in a long or crowded animation.
+after placing it. The check skips a title during its own text animation,
+including entrances and exits. Crops, masks and mattes can hide parts it
+cannot check. It can miss a brief overlap in a long or crowded animation.
 
 Double-click the new clip to edit its layers. Each copy has its own text,
 colours, effects and keyframes. One Undo removes the placement and the
@@ -793,8 +794,9 @@ same moment. A crossing already in the design counts only when it gets larger.
 
 Check the copy in motion even when `text_overlaps` is absent. The planner
 compares text boxes and draws no pixels. On moving frames it leaves out a
-title while its words or letters arrive one by one, while its letter spacing
-is below its widest, and when it has or is a track matte. It cannot follow
+title while its own letters, words or lines animate in or out, before all
+the words appear, while its letter spacing is below its widest, and when
+it has or is a track matte. It cannot follow
 crops, masks or an adjustment layer that moves the picture. A long or
 crowded animation is checked at even steps, which can miss a brief overlap.
 

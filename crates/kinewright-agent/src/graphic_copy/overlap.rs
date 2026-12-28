@@ -4,7 +4,7 @@
 //! where something moves. It draws no pixels, so two boxes can overlap where no
 //! letters touch. Each text is laid out once, however many frames there are.
 
-use std::{borrow::Cow, ops::Range};
+use std::{borrow::Cow, collections::BTreeSet, ops::Range};
 
 use kinewright_core::{
     Clip, ClipContent, ClipId, CompositeShot, Document, Parents, TITLE_MAX_WORDS, TemplateFields,
@@ -51,6 +51,7 @@ struct Words<'a> {
     /// The layer frames where every letter of both texts is in its place, or
     /// `None` when there are none.
     rest: Option<Range<i64>>,
+    widest_spacing: Option<i64>,
 }
 
 /// Where the words are on one frame. A box is empty when it cannot be seen.
@@ -143,6 +144,11 @@ impl<'a> Words<'a> {
         let original = clip.content.title()?;
         let edited = timing::titled(clip, changes.get(&Part::own(clip.id)).copied())?;
         let length = TimeCode(clip.source_range.end.0 - clip.source_range.start.0);
+        // Only captions wrap. For an ordinary title the text alone tells
+        // us whether the new letters ever settle into a box we can use.
+        if edited.caption_preset.is_none() && edited.lines_at_rest(length, None).is_none() {
+            return None;
+        }
         let (before, first) = laid_out(original, length, size)?;
         let (after, second) = match &edited {
             Cow::Borrowed(_) => (before, first.clone()),
@@ -160,6 +166,11 @@ impl<'a> Words<'a> {
             before,
             after,
             rest,
+            widest_spacing: original
+                .lettering
+                .as_ref()
+                .and_then(|lettering| lettering.spacing_curve.as_ref())
+                .and_then(|curve| curve.keyframes.iter().map(|key| key.value).max()),
         })
     }
 
@@ -171,13 +182,11 @@ impl<'a> Words<'a> {
     /// Whether both texts fill their boxes at a frame of the layer: every word
     /// shows, and the letters take all the room that is kept for them.
     fn fills_box(&self, local: TimeCode) -> bool {
-        [self.original, &*self.edited].into_iter().all(|title| {
-            let spacing = (title.lettering.as_deref())
-                .and_then(|lettering| lettering.spacing_curve.as_ref())
-                .and_then(|curve| curve.keyframes.iter().map(|key| key.value).max());
-            title.words_shown_at(local) == TITLE_MAX_WORDS
-                && spacing.is_none_or(|widest| i64::from(title.letter_spacing_at(local)) >= widest)
-        })
+        self.original.words_shown_at(local) == TITLE_MAX_WORDS
+            && self.edited.words_shown_at(local) == TITLE_MAX_WORDS
+            && self
+                .widest_spacing
+                .is_none_or(|widest| i64::from(self.original.letter_spacing_at(local)) >= widest)
     }
 }
 
@@ -264,7 +273,11 @@ impl<'a> Layers<'a> {
             .chain((self.reshaping.iter()).map(|(_, clip)| (*clip, 0..i64::MAX)))
             .collect();
         let parents = || (drawn.iter()).flat_map(|(clip, _)| self.parents.above(clip));
-        let frames = timing::changing_frames(self.copy, drawn.iter().cloned(), parents());
+        // A shared parent contributes its motion spans once. Projecting the
+        // children still evaluates that transform for each child below.
+        let mut visited = BTreeSet::new();
+        let carriers = parents().filter(|clip| visited.insert(clip.id));
+        let frames = timing::changing_frames(self.copy, drawn.iter().cloned(), carriers);
         let Ok(frames) = frames else {
             return Vec::new();
         };
@@ -274,8 +287,16 @@ impl<'a> Layers<'a> {
             .sum();
         let limit = (MOVING_WORK_MAX / cost.max(1)).max(MOVING_FRAMES_MIN);
         // A stretch without changes lasts, so those frames go first.
-        let still = evenly(&frames.still, limit / 2);
-        let moving = evenly(&frames.moving, limit - limit.min(still.len()));
+        let in_motion: i64 = frames
+            .moving
+            .iter()
+            .map(|piece| piece.end - piece.start)
+            .sum();
+        let reserved = usize::try_from(in_motion)
+            .unwrap_or(usize::MAX)
+            .min(limit.div_ceil(2));
+        let still = evenly(&frames.still, limit - reserved);
+        let moving = evenly(&frames.moving, limit - still.len());
         for at in still.into_iter().chain(moving).map(TimeCode) {
             let seen = self.seen_at(at, titles, |index| {
                 let words = &titles[index];

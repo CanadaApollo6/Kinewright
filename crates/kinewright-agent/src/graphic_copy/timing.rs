@@ -297,9 +297,11 @@ pub(super) fn changing_frames<'a>(
     for (clip, rest) in drawn {
         let layer = Layer::new(clip, shot.resolution)?;
         spans.append(&mut layer.moves_as_one(clip.content.title()));
+        // Individual letter motion makes this box unavailable. Only its
+        // arrival and departure change which pairs we can compare.
         spans.extend([
-            layer.span(0, rest.start),
-            layer.span(rest.end, layer.length),
+            layer.span(rest.start, rest.start),
+            layer.span(rest.end, rest.end),
         ]);
     }
     for clip in parents {

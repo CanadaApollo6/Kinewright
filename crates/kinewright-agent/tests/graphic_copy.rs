@@ -670,7 +670,16 @@ fn a_results_card_warns_when_the_longer_name_covers_the_score_as_it_arrives() {
                 panic!("one pair clashes: {:?}", copy.text_overlaps);
             };
             assert_eq!((warning.first, warning.second), (SCORE, NAME));
+            assert_eq!(warning.first_label, "Winner sets");
+            assert_eq!(warning.second_label, "Winner surname");
             assert!(warning.at < hold.start, "{warning:?}");
+            let original_core = Core::for_test(Arc::clone(&before)).unwrap();
+            let (original, unchanged) = place(&original_core, &before, "Original", STARTS[1], &[]);
+            let at = STARTS[1] + warning.at.0;
+            assert_eq!(
+                shared_pixels(&media, &before, &unchanged, original.composite, at),
+                0
+            );
             assert!(shared(warning.at) > 0, "{warning:?}");
         } else {
             assert_eq!(copy.text_overlaps, []);

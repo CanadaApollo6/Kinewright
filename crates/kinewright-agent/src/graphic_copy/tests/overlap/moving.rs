@@ -331,3 +331,20 @@ fn an_hour_of_crowded_movement_gets_the_same_answer_twice() {
     assert!(first.iter().all(|pair| pair.at.0 < length));
     assert_eq!(found(&document, &long), first);
 }
+
+#[test]
+fn a_titles_own_letter_moves_leave_samples_for_the_other_pairs() {
+    let document = result();
+    let shot = document.composite(CARD).unwrap();
+    let round = layers(shot).find(|clip| clip.id == ROUND).unwrap();
+    // Individual letters move until frame 23 and again from frame 37.
+    // This box joins and leaves the comparison only at those two times.
+    let frames = crate::graphic_copy::timing::changing_frames(
+        shot,
+        std::iter::once((round, 23..37)),
+        std::iter::empty(),
+    )
+    .unwrap();
+    assert_eq!(frames.still, [0..1, 23..24, 37..38]);
+    assert!(frames.moving.is_empty());
+}
