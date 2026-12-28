@@ -823,6 +823,29 @@ An ambiguous, removed or unresolved mark carries only its status. General notes 
 When the added locations would exceed the 256 KiB input limit, Studio omits them as a group
 and checks the original packet against the same limit.
 
+### One exposure proposal on a marked shot
+
+When the editor submits one note with a chosen layer, **Revise cut** can offer the Director a
+Colour task in `target.exposure_scope`. For example, the Director can ask Colour to brighten
+the second use of a recording while preserving a correction on the opening. The Director
+decides whether the note calls for exposure alone. Studio derives the allowed shot from the
+submitted revision and the candidate checkpoint, independently of the wording.
+
+The mark must have an exact spatial match and `same_use_and_range`. The clip must be enabled,
+play at normal speed on the main video timeline and have no effects, parent, transition,
+matte, enable curve or special blend mode. Another video clip overlapping any part of the shot
+rules it out. If the scope exceeds the prompt budget, Studio keeps the location when it fits.
+
+The run plan records a digest of the allowed scope. The Director copies the scope and evidence
+references into the Colour assignment. The host checks the consumed batch, saved plan and
+original candidate before assigning and preparing the task. A new assignment cannot follow
+a changed candidate. Retrying an accepted command returns its original receipt.
+
+The `note_exposure` scope permits one enabled `primary_correction` on that clip with effect ID 1
+and a single nonzero integer `exposure_milli_stops` between −5000 and 5000. It allows no animation
+or other operations. The host checks the edit again at commit and merge. The result stays on
+the run candidate. The editor's manual cut and the note's review status stay unchanged.
+
 ## 8. Agent surface, scoped tasks and run behavior
 
 ### 8.1 Models, connectors and roles

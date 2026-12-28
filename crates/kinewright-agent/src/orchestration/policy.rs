@@ -15,6 +15,9 @@
 //! field. Generated clip/effect identities must be explicitly admitted; a run's
 //! top scope admits a few new clips, tracks and shots (`director_scope`).
 
+mod note_exposure;
+pub(crate) use note_exposure::{NOTE_EXPOSURE, exposure_scope};
+
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -159,6 +162,11 @@ impl TaskPolicy {
         if self.role == Role::Reviewer {
             return Err(Refused("reviewer is mutation-free".into()));
         }
+        let exposure = self.scope.operations.contains(NOTE_EXPOSURE);
+        if exposure {
+            self.validate_note_exposure(document, operations)
+                .map_err(Refused)?;
+        }
         let mut private = document.clone();
         for (index, operation) in operations.iter().enumerate() {
             let number = index + 1;
@@ -168,7 +176,7 @@ impl TaskPolicy {
             // An edit inside a shot needs the grant for that edit, so
             // `in_composite` alone allows nothing.
             let edit = operation_name(operation.edit());
-            if !self.scope.operations.contains(edit) {
+            if !(self.scope.operations.contains(edit) || (exposure && edit == "add_effect")) {
                 return Err(refused(format!("operation outside scope: {edit}")));
             }
             let mut tracks = BTreeSet::new();
@@ -217,7 +225,10 @@ impl TaskPolicy {
     }
     fn validate_scope(&self) -> Result<(), String> {
         for operation in &self.scope.operations {
-            if !OPERATION_NAMES.contains(&operation.as_str()) {
+            let restricted_colour = operation == NOTE_EXPOSURE
+                && self.role == Role::Colour
+                && self.scope.operations.len() == 1;
+            if !restricted_colour && !OPERATION_NAMES.contains(&operation.as_str()) {
                 return Err(format!("unknown operation scope: {operation}"));
             }
         }
@@ -2350,6 +2361,110 @@ mod tests {
             enabled: true,
             enabled_curve: None,
         }
+    }
+
+    #[test]
+    fn exposure_scope_requires_one_visible_ungraded_shot_for_its_whole_duration() {
+        let mut document = fixture();
+        let id = ClipId(1);
+        let offer = |d: &Document| exposure_scope(d, &base(), id);
+        assert!(offer(&document).is_some());
+        assert!(
+            !director_scope(&document, base())
+                .unwrap()
+                .operations
+                .contains(NOTE_EXPOSURE)
+        );
+        assert!(exposure_scope(&document, &base(), ClipId(2)).is_none());
+        for change in [
+            |c: &mut Clip| c.enabled = false,
+            |c: &mut Clip| c.speed_percent = 200,
+            |c: &mut Clip| c.effects.push(effect("primary_correction", 1)),
+            |c: &mut Clip| {
+                c.transition_in = Some(kinewright_core::Transition {
+                    name: "fade_from_white".into(),
+                    duration: TimeCode(2),
+                });
+            },
+        ] {
+            let mut changed = document.clone();
+            change(&mut changed.tracks[0].clips[0]);
+            assert!(offer(&changed).is_none());
+        }
+        // The other use starts on the last frame, away from the note.
+        let shot = &document.tracks[0].clips[0];
+        let end = shot
+            .timeline_start
+            .checked_add(document.clip_duration(shot).unwrap())
+            .unwrap();
+        document.tracks[2].kind = TrackKind::Video;
+        document.tracks[2].clips[0].timeline_start = end;
+        assert!(offer(&document).is_some());
+        document.tracks[2].clips[0].timeline_start = TimeCode(end.0 - 1);
+        assert!(offer(&document).is_none());
+    }
+
+    #[test]
+    fn exposure_scope_only_allows_a_single_static_nonzero_correction() {
+        let document = fixture();
+        let clip = ClipId(1);
+        let policy = TaskPolicy {
+            role: Role::Colour,
+            scope: exposure_scope(&document, &base(), clip).unwrap(),
+        };
+        let correction = |value| {
+            let mut grade = effect("primary_correction", 1);
+            grade
+                .parameters
+                .insert("exposure_milli_stops".into(), ParamValue::Integer(value));
+            grade
+        };
+        let add = |effect| Operation::AddEffect { clip, effect };
+        let accepts = |ops: &[Operation]| policy.validate_batch(&document, ops).is_ok();
+        let op = add(correction(-250));
+        assert!(accepts(std::slice::from_ref(&op)));
+        assert!(!accepts(&[op.clone(), op.clone()]));
+        assert!(!accepts(&[Operation::InComposite {
+            composite: MAIN_TIMELINE,
+            operation: Box::new(op)
+        }]));
+        let mut extra = correction(250);
+        extra
+            .parameters
+            .insert("temperature_percent".into(), ParamValue::Integer(1));
+        let mut disabled = correction(250);
+        disabled.enabled = false;
+        let mut animated = correction(250);
+        animated.keyframes.insert(
+            "exposure_milli_stops".into(),
+            kinewright_core::AutomationCurve {
+                motion: None,
+                keyframes: vec![kinewright_core::Keyframe {
+                    at: TimeCode(0),
+                    value: 250,
+                    interpolation: kinewright_core::KeyframeInterpolation::Linear,
+                    tangent_in: 0,
+                    tangent_out: 0,
+                }],
+            },
+        );
+        for denied in [
+            extra,
+            disabled,
+            animated,
+            correction(0),
+            correction(5001),
+            effect("color_wheels", 1),
+        ] {
+            assert!(!accepts(&[add(denied)]));
+        }
+        let mut after = document.clone();
+        apply_batch(&mut after, &[add(correction(250))]).unwrap();
+        assert!(
+            policy
+                .validate_batch(&after, &[add(correction(-250))])
+                .is_err()
+        );
     }
 
     fn bus(id: u64, tracks: &[u64], sidechains: &[u64]) -> AudioBus {

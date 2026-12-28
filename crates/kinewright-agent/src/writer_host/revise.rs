@@ -24,6 +24,8 @@ use kinewright_project::{
 };
 use serde::{Deserialize, Serialize};
 
+mod exposure;
+
 const RUN_SLOTS: usize = 64;
 
 /// The Director's assignment names the exact request, command id included.
@@ -251,11 +253,12 @@ impl HostCommandOwner {
             .read_record::<BranchCheckpoint>(&base.checkpoint)?
             .input_manifest_ref
             .clone();
-        let plan = owner.admit_host_grant(&serde_json::to_vec(&serde_json::json!({
-            "kind": "revise_cut_plan",
-            "batch_id": request.batch_id,
-            "batch_ref": batch_ref,
-        }))?)?;
+        let exposure = exposure::proposal(owner, batch_ref, &document, &base);
+        let plan = owner.admit_host_grant(&exposure::plan_bytes(
+            request,
+            batch_ref,
+            exposure.as_ref(),
+        )?)?;
         let assignment = owner.admit_host_grant(&assignment_bytes(request)?)?;
         let scope = policy::director_scope(&document, base)
             .map_err(|why| HostRefusal::new("scope_refused", &why))?;

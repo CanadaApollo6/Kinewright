@@ -96,15 +96,22 @@ fn capacity() -> HostError {
     .into()
 }
 
-#[cfg(any(target_os = "linux", test, feature = "te1-eval"))]
+#[cfg(any(test, feature = "te1-eval"))]
 pub(crate) fn application_prefix(
     role: crate::orchestration::orchestration_records::Role,
+) -> Result<Vec<u8>, HostError> {
+    instruction_prefix(role, super::codex_instructions::CODEX_INSTRUCTIONS)
+}
+
+pub(super) fn instruction_prefix(
+    role: crate::orchestration::orchestration_records::Role,
+    instructions: &str,
 ) -> Result<Vec<u8>, HostError> {
     let manifest =
         crate::server::task_manifest_identity(role).map_err(|_| refused("manifest unavailable"))?;
     Ok(format!(
         "{{\"instructions\":{},\"task_role\":{},\"manifest_sha256\":{},\"data\":",
-        serde_json::to_string(super::codex_instructions::CODEX_INSTRUCTIONS)?,
+        serde_json::to_string(instructions)?,
         serde_json::to_string(&role)?,
         serde_json::to_string(&manifest)?
     )

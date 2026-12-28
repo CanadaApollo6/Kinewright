@@ -12,6 +12,7 @@ use crate::orchestration::{
         OrchestrationEnvelope, Refusal, Role, RunAction, RunActionKind, RunCleanup, RunId,
         RunOutcome, RunPhase, RunProjection, RuntimeRequest, TaskId, TaskScope, TaskState,
     },
+    policy::NOTE_EXPOSURE,
     tasks::{EditorTask, RuntimeTaskAuthority, TaskEndpoint},
 };
 use kinewright_project::{
@@ -757,7 +758,11 @@ impl HostCommandOwner {
                 && state.tasks.iter().any(|child| {
                     &child.id == id
                         && child.parent.as_ref() == Some(&task.id)
-                        && self.prepared_child_scope(&state, &scope.scope, &child.brief.scope)
+                        && (self.prepared_child_scope(&state, &scope.scope, &child.brief.scope)
+                            // This child was admitted against the original cut. Its
+                            // controls and receipts remain available after merge.
+                            || (child.brief.scope.operations.contains(NOTE_EXPOSURE)
+                                && child.brief.scope.base == scope.scope.base))
                 })
         };
         let allowed = match &request.envelope.command {
@@ -766,7 +771,18 @@ impl HostCommandOwner {
                 assignment.run == scope.run
                     && own_task(&assignment.parent)
                     && task.brief.role == Role::Director
-                    && scope_contains(&scope.scope, &assignment.brief.scope)
+                    && if assignment.brief.scope.operations.contains(NOTE_EXPOSURE) {
+                        task.parent.is_none()
+                            && (self.replay_assignment(&scope.run, request)?.is_some()
+                                || (self.preparation_base(&state)? == scope.scope.base
+                                    && self.exposure_assignment(
+                                        &scope.run,
+                                        &task.brief,
+                                        &assignment.brief,
+                                    )?))
+                    } else {
+                        scope_contains(&scope.scope, &assignment.brief.scope)
+                    }
             }
             OrchestrationCommand::BeginTurn(turn)
             | OrchestrationCommand::EndTurn(turn)
@@ -896,29 +912,7 @@ impl HostCommandOwner {
         let Some(state) = self.owner()?.orchestration_projection(run)? else {
             return Err(refused("assignment run is unavailable"));
         };
-        let bind = |selection| -> Result<ScopedOrchestrationRequest, HostError> {
-            let mut bound = request.clone();
-            let OrchestrationCommand::AssignTask(command) = &mut bound.envelope.command else {
-                return Err(refused("assignment changed"));
-            };
-            command.brief.provider = selection;
-            bound.envelope.digest = bound
-                .envelope
-                .computed_digest()
-                .map_err(|_| refused("invalid assignment"))?;
-            Ok(bound)
-        };
-        if let Some(receipt) = self
-            .owner()?
-            .orchestration_receipt(run, &request.envelope.id)?
-        {
-            let OrchestrationCommand::AssignTask(original) = &receipt.envelope.command else {
-                return Err(refused("original assignment changed"));
-            };
-            let bound = bind(original.brief.provider.clone())?;
-            if bound.envelope != receipt.envelope {
-                return Err(refused("original assignment changed"));
-            }
+        if let Some(bound) = self.replay_assignment(run, request)? {
             return Ok(bound);
         }
         let parent = state
@@ -944,8 +938,48 @@ impl HostCommandOwner {
                 return Err(HostRefusal::new("provider_wait", &why).into());
             }
         };
-        bind(selection)
+        Self::bind_assignment(request, selection)
     }
+
+    // An exact retry needs only the durable receipt. Reopening the two
+    // histories could fail while the shared replay workspace is occupied.
+    fn replay_assignment(
+        &self,
+        run: &RunId,
+        request: &ScopedOrchestrationRequest,
+    ) -> Result<Option<ScopedOrchestrationRequest>, HostError> {
+        let Some(receipt) = self
+            .owner()?
+            .orchestration_receipt(run, &request.envelope.id)?
+        else {
+            return Ok(None);
+        };
+        let OrchestrationCommand::AssignTask(original) = &receipt.envelope.command else {
+            return Err(refused("original assignment changed"));
+        };
+        let bound = Self::bind_assignment(request, original.brief.provider.clone())?;
+        if bound.envelope != receipt.envelope {
+            return Err(refused("original assignment changed"));
+        }
+        Ok(Some(bound))
+    }
+
+    fn bind_assignment(
+        request: &ScopedOrchestrationRequest,
+        selection: crate::orchestration::orchestration_records::ProviderSelectionRecord,
+    ) -> Result<ScopedOrchestrationRequest, HostError> {
+        let mut bound = request.clone();
+        let OrchestrationCommand::AssignTask(command) = &mut bound.envelope.command else {
+            return Err(refused("assignment changed"));
+        };
+        command.brief.provider = selection;
+        bound.envelope.digest = bound
+            .envelope
+            .computed_digest()
+            .map_err(|_| refused("invalid assignment"))?;
+        Ok(bound)
+    }
+
     pub(super) fn dispatch_orchestration(
         &mut self,
         index: usize,
@@ -1718,7 +1752,14 @@ impl HostCommandOwner {
                 .iter()
                 .find(|t| Some(&t.id) == task_record.parent.as_ref())
                 .ok_or_else(|| refused("parent missing"))?;
-            if !scope_contains(&parent.brief.scope, &task_record.brief.scope) {
+            let allowed = if task_record.brief.scope.operations.contains(NOTE_EXPOSURE) {
+                parent.parent.is_none()
+                    && base == parent.brief.scope.base
+                    && self.exposure_assignment(run, &parent.brief, &task_record.brief)?
+            } else {
+                scope_contains(&parent.brief.scope, &task_record.brief.scope)
+            };
+            if !allowed {
                 return Err(HostRefusal::new(
                     "task_preparation_scope",
                     "unprepared task scope changed",
@@ -2007,33 +2048,35 @@ impl HostCommandOwner {
             Arc::clone(&self.hooks.runs[run].inputs.inputs),
             &manifest,
         )?;
+        let mut control = super::task_mcp::TaskMcp::new(
+            self.runtime_owner.clone(),
+            self.attachments
+                .iter()
+                .find(|attachment| {
+                    attachment.producer_scope.as_ref().is_some_and(|scope| {
+                        scope.endpoint.as_ref() == Some(&endpoint.authority().endpoint)
+                    })
+                })
+                .ok_or_else(|| refused("task attachment missing"))?
+                .auth
+                .clone(),
+            endpoint.clone(),
+            #[cfg(all(feature = "te1-eval", target_os = "linux"))]
+            self.evaluation_observer.clone(),
+            #[cfg(target_os = "linux")]
+            measurements,
+            #[cfg(all(target_os = "linux", any(test, feature = "test-util")))]
+            self.qualification_stop.clone(),
+        );
+        control.route = self.task_route(brief)?;
         let server = crate::McpServer::start_task_isolated(
             core,
             media.clone(),
             media,
             &self.config.project,
             self.attachments[index].roots.clone(),
-            endpoint.clone(),
-            Some(super::task_mcp::TaskMcp::new(
-                self.runtime_owner.clone(),
-                self.attachments
-                    .iter()
-                    .find(|attachment| {
-                        attachment.producer_scope.as_ref().is_some_and(|scope| {
-                            scope.endpoint.as_ref() == Some(&endpoint.authority().endpoint)
-                        })
-                    })
-                    .ok_or_else(|| refused("task attachment missing"))?
-                    .auth
-                    .clone(),
-                endpoint,
-                #[cfg(all(feature = "te1-eval", target_os = "linux"))]
-                self.evaluation_observer.clone(),
-                #[cfg(target_os = "linux")]
-                measurements,
-                #[cfg(all(target_os = "linux", any(test, feature = "test-util")))]
-                self.qualification_stop.clone(),
-            )),
+            endpoint,
+            Some(control),
         )?;
         server
             .install_dialogue_measurements(Arc::new(dialogue))

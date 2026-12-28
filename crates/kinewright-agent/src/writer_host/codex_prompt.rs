@@ -52,7 +52,10 @@ impl HostCommandOwner {
             "rulebook":rulebook, "editorial_versions":editorial_versions, "overview":overview,
             "payload":std::str::from_utf8(payload).map_err(refused)?,
         });
-        let prefix = super::task_context::application_prefix(task.brief.role)?;
+        let prefix = super::task_context::instruction_prefix(
+            task.brief.role,
+            self.task_route(&task.brief)?.instructions(),
+        )?;
         let render = |data: &serde_json::Value| -> Result<Vec<u8>, HostError> {
             let mut bytes = prefix.clone();
             serde_json::to_writer(&mut bytes, data)?;
@@ -69,9 +72,31 @@ impl HostCommandOwner {
         {
             self.locate_prompt_notes(task, current.as_deref(), notes)?;
             let located = render(&data)?;
-            if located.len() <= limit {
-                return Ok(located);
+            if located.len() > limit {
+                return Ok(original);
             }
+            // Drop only the optional assignment if the location still fits.
+            let target = &data["notes"][0]["target"];
+            if task.parent.is_none()
+                && data["notes"]
+                    .as_array()
+                    .is_some_and(|notes| notes.len() == 1)
+                && target["placement"] == "same_use_and_range"
+                && target["spatial"] == "exact"
+                && let Some(document) = current.as_deref()
+                && let Some(scope) = self.exposure_offer(
+                    &task.brief,
+                    document,
+                    serde_json::from_value(target["clip_id"].clone())?,
+                )?
+            {
+                data["notes"][0]["target"]["exposure_scope"] = serde_json::to_value(scope)?;
+                let offered = render(&data)?;
+                if offered.len() <= limit {
+                    return Ok(offered);
+                }
+            }
+            return Ok(located);
         }
         Ok(original)
     }

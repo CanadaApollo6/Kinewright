@@ -109,6 +109,7 @@ pub(crate) enum TaskMcpReply {
 
 #[derive(Clone)]
 pub(crate) struct TaskMcp {
+    pub(crate) route: super::codex_instructions::TaskRoute,
     host: Weak<Mutex<HostCommandOwner>>,
     confirmations: Option<crate::ConfirmationBroker>,
     auth: HostAuth,
@@ -374,6 +375,7 @@ impl TaskMcp {
     ) -> Self {
         Self {
             host,
+            route: super::codex_instructions::TaskRoute::Ordinary,
             confirmations: None,
             auth,
             endpoint,

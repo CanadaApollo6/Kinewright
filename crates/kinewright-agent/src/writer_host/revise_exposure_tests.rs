@@ -4,20 +4,30 @@ fn recut_exposure(value: i64) -> kinewright_core::Effect {
         id: EffectId(1),
         name: "primary_correction".into(),
         parameters: [("exposure_milli_stops".into(), ParamValue::Integer(value))].into(),
-        keyframes: Default::default(),
+        keyframes: std::collections::BTreeMap::new(),
         enabled: true,
         enabled_curve: None,
     }
 }
 #[test]
 fn recut_note_only_the_selected_use_can_receive_a_static_exposure_adjustment() {
-    use kinewright_core::Effect;
-    use serde_json::json;
     let mut r = recut_notes_for(Recut::Exposure);
     // history_turn uses the fixture's default head. ReviseCut forked a new candidate.
     r.f.brief = r.task.brief.clone();
     let run = &r.identity.run;
     let director = C4Mcp::new(&r.f, run, &r.task.id);
+    let instructions = r.prompt["instructions"].as_str().unwrap();
+    assert!(instructions.contains("target.exposure_scope"));
+    assert!(
+        director
+            .client
+            .peer_info()
+            .unwrap()
+            .instructions
+            .as_ref()
+            .unwrap()
+            .starts_with(instructions)
+    );
     let baseline = recut_document(&r.f);
     assert_eq!(baseline.clip(r.opening).unwrap().effects.len(), 1);
     assert!(baseline.clip(r.close).unwrap().effects.is_empty());
@@ -45,36 +55,32 @@ fn recut_note_only_the_selected_use_can_receive_a_static_exposure_adjustment() {
     editor.role = Role::Editor;
     let mut wider = child.clone();
     wider.scope.operations.insert("add_effect".into());
-    for rejected in [wrong, editor, wider] {
+    let mut unrelated = child.clone();
+    unrelated.assignment = child.plan.clone();
+    for rejected in [wrong, editor, wider, unrelated] {
         let denied = director.invoke("assign_task", director.control(assignment(rejected)));
         assert_eq!(denied.is_error, Some(true), "{denied:?}");
         assert_eq!(r.f.projection(run).tasks.len(), 1);
     }
-    director.accepted("assign_task", assignment(child));
+    let assign = director.control(assignment(child.clone()));
+    let accepted = director.invoke("assign_task", assign.clone());
+    assert_eq!(accepted.is_error, Some(false), "{accepted:?}");
     let task = r.f.projection(run).tasks[1].id.clone();
     let (first, actor, endpoint, core) = c4_reserve_task(&r.f, run, &task);
     history_turn(&r.f, &first, &actor, &endpoint, 1, true);
     let specialist = C4Mcp::new(&r.f, run, &task);
+    assert!(
+        specialist
+            .client
+            .peer_info()
+            .unwrap()
+            .instructions
+            .as_ref()
+            .unwrap()
+            .starts_with(instructions)
+    );
     let effect = recut_exposure(250);
-    let revision = grant_test_revision(&core);
-    let prepare = |clip, effect: &Effect| {
-        specialist.raw("prepare_edit_plan", json!({
-        "expected_revision": revision, "operations":[{"op":"add_effect", "clip":clip, "effect":effect}]
-    }))
-    };
-    let mut wheels = effect.clone();
-    wheels.name = "color_wheels".into();
-    wheels.parameters.clear();
-    for refused in [prepare(r.opening, &effect), prepare(r.close, &wheels)] {
-        assert_eq!(refused.is_error, Some(true), "{refused:?}");
-        assert_eq!(grant_test_revision(&core), revision);
-    }
-    let prepared = prepare(r.close, &effect);
-    assert_eq!(prepared.is_error, Some(false), "{prepared:?}");
-    let committed = specialist.raw("commit_edit_plan", json!({
-        "expected_revision": revision, "plan_id": prepared.structured_content.unwrap()["plan_id"]
-    }));
-    assert_eq!(committed.is_error, Some(false), "{committed:?}");
+    edit_recut_exposure(&r, &specialist, &core, &baseline, &effect);
     let result = c5_fix10_freeze(&specialist, &task);
     specialist.accepted(
         "publish_result",
@@ -94,7 +100,103 @@ fn recut_note_only_the_selected_use_can_receive_a_static_exposure_adjustment() {
     let again = director.invoke("merge_task", merge);
     assert_eq!(again.is_error, Some(false), "{again:?}");
     assert_eq!(merged.structured_content, again.structured_content);
+    // A lost assignment reply still reconciles, but a fresh assignment cannot
+    // carry the same offer to the new candidate head.
+    let occupied = recut_session(&r.f, |owner| {
+        use kinewright_project::operation_history::Role::Ordinary;
+        let lease = owner.core().history_pool().workspace(Ordinary).unwrap();
+        assert!(
+            owner
+                .resolve_feedback(
+                    &kinewright_project::studio_records::ResolveFeedback {
+                        comment_revision_ref: r.lift.0.clone(),
+                        candidate_checkpoint_ref: r.task.brief.scope.base.checkpoint.clone(),
+                        beat_map_ref: None,
+                    },
+                    None,
+                )
+                .is_err()
+        );
+        lease
+    });
+    let mut changed = assign.clone();
+    let mut revised = child.clone();
+    revised.assignment = revised.plan.clone();
+    changed["command"] = serde_json::to_value(assignment(revised)).unwrap();
+    assert_eq!(director.invoke("assign_task", changed).is_error, Some(true));
+    let retry = director.invoke("assign_task", assign);
+    drop(occupied);
+    assert_eq!(retry.is_error, Some(false), "{retry:?}");
+    assert_eq!(retry.structured_content, accepted.structured_content);
+    let denied = director.invoke("assign_task", director.control(assignment(child)));
+    assert_eq!(denied.is_error, Some(true), "{denied:?}");
+    assert_eq!(r.f.projection(run).tasks.len(), 2);
     assert_eq!(recut_document(&r.f), baseline);
+    let (before, after) = recut_merged_documents(&r);
+    assert_eq!(before, baseline);
+    let mut expected = baseline.clone();
+    let close = expected.tracks[0]
+        .clips
+        .iter_mut()
+        .find(|c| c.id == r.close)
+        .unwrap();
+    close.effects.push(effect);
+    assert_eq!(after, expected);
+    check_recut_render(&r, before, after);
+}
+
+fn edit_recut_exposure(
+    r: &RecutNotes,
+    specialist: &C4Mcp,
+    core: &Core,
+    baseline: &Document,
+    effect: &kinewright_core::Effect,
+) {
+    use kinewright_core::Effect;
+    use serde_json::json;
+    let revision = grant_test_revision(core);
+    let prepare = |clip, effect: &Effect| {
+        specialist.raw(
+            "prepare_edit_plan",
+            json!({
+                "expected_revision": revision,
+                "operations": [{"op":"add_effect", "clip":clip, "effect":effect}]
+            }),
+        )
+    };
+    let mut wheels = effect.clone();
+    wheels.name = "color_wheels".into();
+    wheels.parameters.clear();
+    for refused in [prepare(r.opening, effect), prepare(r.close, &wheels)] {
+        assert_eq!(refused.is_error, Some(true), "{refused:?}");
+        assert_eq!(grant_test_revision(core), revision);
+    }
+    let prepared = prepare(r.close, effect);
+    assert_eq!(prepared.is_error, Some(false), "{prepared:?}");
+    let committed = specialist.raw(
+        "commit_edit_plan",
+        json!({
+            "expected_revision": revision, "plan_id": prepared.structured_content.unwrap()["plan_id"]
+        }),
+    );
+    assert_eq!(committed.is_error, Some(false), "{committed:?}");
+    let edited = core.export_history().unwrap();
+    for (tool, expected) in [
+        ("undo_task_edit", baseline),
+        ("redo_task_edit", edited.history().document.as_ref()),
+    ] {
+        let result =
+            specialist.invoke(tool, json!({"expected_revision":grant_test_revision(core)}));
+        assert_eq!(result.is_error, Some(false), "{result:?}");
+        assert_eq!(
+            core.export_history().unwrap().history().document.as_ref(),
+            expected
+        );
+    }
+}
+
+fn recut_merged_documents(r: &RecutNotes) -> (Document, Document) {
+    let run = &r.identity.run;
     let state = r.f.projection(run);
     let host = r.f.host.owner.upgrade().unwrap();
     let host = host.lock().unwrap();
@@ -119,20 +221,9 @@ fn recut_note_only_the_selected_use_can_receive_a_static_exposure_adjustment() {
             .unwrap())
         .clone()
     };
-    let before = read(start);
-    let after = read(end);
-    drop(host);
-    assert_eq!(before, baseline);
-    let mut expected = baseline.clone();
-    let close = expected.tracks[0]
-        .clips
-        .iter_mut()
-        .find(|c| c.id == r.close)
-        .unwrap();
-    close.effects.push(effect);
-    assert_eq!(after, expected);
-    check_recut_render(&r, before, after);
+    (read(start), read(end))
 }
+
 fn check_recut_render(r: &RecutNotes, before: Document, after: Document) {
     use kinewright_core::{Analysis, ReviewFormat, TimeCode};
     use std::sync::Arc;
@@ -168,7 +259,9 @@ fn check_recut_render(r: &RecutNotes, before: Document, after: Document) {
         assert_eq!(audio.bytes.len(), 44 + 80_000 * 4);
         assert!(
             audio.bytes[44..]
-                .chunks_exact(8_000)
+                .as_chunks::<8_000>()
+                .0
+                .iter()
                 .all(|f| f.iter().any(|&x| x != 0))
         );
         (opening, close, audio.bytes)
@@ -179,7 +272,42 @@ fn check_recut_render(r: &RecutNotes, before: Document, after: Document) {
         let at = ((pic.width * (pic.height / 2) + pic.width / 2) * 4) as usize;
         [pic.pixels[at], pic.pixels[at + 1], pic.pixels[at + 2]]
     };
-    assert!(opening_a == opening_b);
+    assert_eq!(opening_a, opening_b);
     assert!(rgb(&close_a).iter().zip(rgb(&close_b)).all(|(&a, b)| a < b));
-    assert!(wav_a == wav_b);
+    assert_eq!(wav_a, wav_b);
+}
+
+#[test]
+fn recut_note_drops_the_offer_before_dropping_the_location() {
+    use crate::job_guardian::protocol::INPUT_BYTES;
+    let r = recut_notes();
+    let host = r.f.host.owner.upgrade().unwrap();
+    let host = host.lock().unwrap();
+    let render = |size| {
+        host.codex_prompt(
+            Some(&r.identity),
+            &r.task,
+            &vec![b'x'; size],
+            &te12_fixed_context(),
+        )
+        .unwrap()
+    };
+    let mut offer = r.prompt["data"]["notes"][0]["target"].clone();
+    let expected = offer
+        .as_object_mut()
+        .unwrap()
+        .remove("exposure_scope")
+        .unwrap();
+    let room = INPUT_BYTES - render(0).len();
+    let exact = render(room);
+    assert_eq!(exact.len(), INPUT_BYTES);
+    let prompt: serde_json::Value = serde_json::from_slice(&exact).unwrap();
+    assert_eq!(
+        prompt["data"]["notes"][0]["target"]["exposure_scope"],
+        expected
+    );
+    let smaller = render(room + 1);
+    assert!(smaller.len() < INPUT_BYTES);
+    let prompt: serde_json::Value = serde_json::from_slice(&smaller).unwrap();
+    assert_eq!(prompt["data"]["notes"][0]["target"], offer);
 }

@@ -847,9 +847,11 @@ impl HostCommandOwner {
             .as_str()
             .ok_or_else(|| refused("task role"))?
             .to_owned();
-        let prefix_identity = kinewright_media::sha256_bytes(
-            &super::task_context::application_prefix(task.brief.role)?,
-        );
+        let prefix_identity =
+            kinewright_media::sha256_bytes(&super::task_context::instruction_prefix(
+                task.brief.role,
+                self.task_route(&task.brief)?.instructions(),
+            )?);
         measured
             .measurements
             .get_or_insert_with(Default::default)

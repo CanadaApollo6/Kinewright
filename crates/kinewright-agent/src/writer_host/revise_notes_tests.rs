@@ -508,6 +508,7 @@ fn recut_note_distinguishes_the_marked_frame_from_the_whole_shot() {
             "same_use_changed_range"
         };
         assert_eq!(target["placement"], placement);
+        assert!(target.get("exposure_scope").is_none());
     }
 }
 
@@ -565,6 +566,11 @@ fn recut_note_locations_fit_or_drop_as_a_group() {
     let mut original: serde_json::Value = serde_json::from_slice(&full).unwrap();
     let notes = original["data"]["notes"].as_array_mut().unwrap();
     assert_eq!(notes.len(), 2);
+    assert!(
+        notes
+            .iter()
+            .all(|n| n["target"].get("exposure_scope").is_none())
+    );
     assert_eq!(notes[0]["target"]["status"], "mapped");
     assert_eq!(notes[1]["target"]["status"], "exact");
     assert_eq!(notes[0]["target"]["placement"], "same_use_and_range");
@@ -654,6 +660,16 @@ fn recut_note_reaches_the_charged_assignment() {
     let input: serde_json::Value = serde_json::from_slice(invocation.invocation().bytes()).unwrap();
     let notes = &input["data"]["notes"];
     assert_eq!(notes, &r.prompt["data"]["notes"]);
+    assert_eq!(
+        notes[0]["target"]["exposure_scope"]["operations"],
+        serde_json::json!(["note_exposure"])
+    );
+    assert!(
+        input["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("target.exposure_scope")
+    );
     assert_eq!(notes[0]["target"]["clip_id"], r.close.0);
     assert_eq!(notes[0]["target"]["frame"], 30);
     std::fs::remove_dir_all(scratch).unwrap();
