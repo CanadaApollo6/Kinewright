@@ -252,6 +252,22 @@ fn dq_tools_item12_unproven_sync_origin_refuses_changed_extents() {
             })
             .collect(),
     }));
+    for at in [1, 24] {
+        let mut split = doc.clone();
+        Operation::SplitClip {
+            clip: ClipId(2),
+            at: TimeCode(at),
+        }
+        .apply(&mut split)
+        .unwrap();
+        let all = dq::spans(&split).unwrap();
+        let sync = all
+            .iter()
+            .filter(|p| p.track == TrackId(2))
+            .collect::<Vec<_>>();
+        assert_eq!(sync.len(), if at == 1 { 1 } else { 2 });
+        assert!(sync.iter().all(|p| !p.proven), "{sync:?}");
+    }
     let v = tail_value(false, true);
     let s = item12_service(doc, Arc::clone(&v), true);
     let before = s.snapshot().unwrap();

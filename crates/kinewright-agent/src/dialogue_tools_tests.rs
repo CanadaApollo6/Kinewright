@@ -206,6 +206,35 @@ mod dialogue_tool_tests {
     }
 
     #[test]
+    fn dq_tools_remove_the_first_word_after_a_mixed_rate_split() {
+        let mut doc = document(
+            Rational::new(30, 1).unwrap(),
+            Rational::new(24, 1).unwrap(),
+            0,
+            105,
+        );
+        Operation::SplitClip {
+            clip: ClipId(1),
+            at: TimeCode(38),
+        }
+        .apply(&mut doc)
+        .unwrap();
+        assert_eq!(doc.tracks[0].clips[1].source_range.start, TimeCode(48));
+        let v = ordinary();
+        let mut removal = words(&v, 2);
+        removal["first"]["clip"] = json!(2);
+        removal["last"]["clip"] = json!(2);
+        let s = service(doc, v);
+        let result = cut(&s, args(vec![removal]), true);
+        ok(&result);
+        assert_eq!(content(&result)["removals"][0]["cut"][0], 38);
+        assert_eq!(
+            s.snapshot().unwrap().1.tracks[0].clips[1].timeline_start,
+            TimeCode(38)
+        );
+    }
+
+    #[test]
     fn dq_tools_word_cut_atomic_undo_and_fresh_readback() {
         let (s, v) = fixture();
         let (_, before) = s.snapshot().unwrap();

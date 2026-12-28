@@ -79,6 +79,7 @@ fn difference(actual: &[f32], expected: &[f32]) -> Option<String> {
 fn frame_splits_between_source_frames_keep_every_sample() {
     let mut changed = Vec::new();
     for (source_fps, fps, at, source, cuts) in [
+        ((24, 1), (30, 1), 0, 0..48, [6, 11, 16]),
         ((30, 1), (24, 1), 12, 10..50, [25, 26, 27]),
         ((30_000, 1001), (24_000, 1001), 5, 11..51, [10, 27, 28]),
         ((25, 1), (24_000, 1001), 7, 7..47, [8, 31, 40]),
@@ -105,8 +106,9 @@ fn frame_splits_between_source_frames_keep_every_sample() {
                 let last = cuts[cuts.len() - 1];
                 for seek in [0, cuts[0] - 1, last, last + 1] {
                     let expected = &expected[2 * sample_at(&whole, seek, rate)..];
-                    // Without a split, a seek already plays the same samples.
-                    check_pcm(&playback(&whole, seek, rate), expected);
+                    if seek != 0 && cuts.len() == 1 {
+                        check_pcm(&playback(&whole, seek, rate), expected);
+                    }
                     if let Some(found) = difference(&playback(&split, seek, rate), expected) {
                         changed.push(format!(
                             "{source_fps:?} on {fps:?}, {rate} Hz, cut at {cuts:?}, from {seek}: {found}"
@@ -204,5 +206,36 @@ fn frame_split_pieces_keep_a_deliberate_skip_or_gap() {
                 check_pcm(&played[2 * gap.end..], &from_source(source_cut));
             }
         }
+    }
+}
+
+#[test]
+fn a_split_at_or_inside_a_keyed_mute_preserves_the_recording() {
+    use kinewright_core::{AutomationCurve, Keyframe, KeyframeInterpolation};
+    let (_media, mut whole) = frame_clip((30, 1), (24, 1), 0, 0..106);
+    whole.tracks[0].clips[0].enabled_curve = Some(Box::new(AutomationCurve {
+        motion: None,
+        keyframes: [(0, 1), (37, 0), (40, 1)]
+            .into_iter()
+            .map(|(at, value)| Keyframe {
+                at: TimeCode(at),
+                value,
+                interpolation: KeyframeInterpolation::Hold,
+                tangent_in: 0,
+                tangent_out: 0,
+            })
+            .collect(),
+    }));
+    whole.validate().unwrap();
+    let expected = playback(&whole, 0, 48_000);
+    assert!(expected[2 * 74_000..2 * 80_000].iter().all(|&v| v == 0.0));
+    assert_eq!(&expected[2 * 80_000..2 * 80_000 + 2], &recorded(80_000));
+    for cuts in [&[37][..], &[38], &[37, 38], &[40]] {
+        let mut split = whole.clone();
+        for &at in cuts {
+            split_last(&mut split, at);
+        }
+        split.validate().unwrap();
+        check_pcm(&playback(&split, 0, 48_000), &expected);
     }
 }

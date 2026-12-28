@@ -2204,3 +2204,41 @@ fn a_frame_split_keeps_review_and_dialogue_on_the_same_recording_sample() {
     assert_eq!(right.output.end, sample(169_600));
     assert_eq!(spans[1].source.end, right.source.end);
 }
+
+#[test]
+fn fractional_frame_edges_share_the_same_sample_in_review_and_dialogue() {
+    let mut sound = asset(1, MediaKind::Audio);
+    sound.fps = Rational::new(30_000, 1001).unwrap();
+    let mut audio = track(1, vec![clip(1, 1, 5, 11, 51)]);
+    audio.kind = TrackKind::Audio;
+    let mut document = doc(vec![sound], vec![audio]);
+    document.fps = Rational::new(24_000, 1001).unwrap();
+    document.duration = TimeCode(37);
+    for (clip, at) in [(1, 9), (2, 10)] {
+        kinewright_core::Operation::SplitClip {
+            clip: ClipId(clip),
+            at: TimeCode(at),
+        }
+        .apply(&mut document)
+        .unwrap();
+    }
+    document.validate().unwrap();
+    let record = derive(&document, &manifest(&document), &[], &annotations()).unwrap();
+    let spans = crate::dialogue_tools::spans(&document).unwrap();
+    assert_eq!(spans.len(), 3);
+    assert_eq!(record.segments.len(), 3);
+    for (i, n) in [25_625, 27_627].into_iter().enumerate() {
+        let seam = ExactMicros::new(n * 1_000_000, 48_000).unwrap();
+        assert_eq!(
+            (
+                record.segments[i].source.end,
+                record.segments[i + 1].source.start
+            ),
+            (seam, seam)
+        );
+        assert_eq!(
+            (spans[i].source.end, spans[i + 1].source.start),
+            (seam, seam)
+        );
+    }
+}

@@ -450,13 +450,23 @@ mod tests {
             vec![span(&[20], 48_000..52_000, 69_200..73_200)]
         );
 
+        for at in [23, 24] {
+            let mut split = doc.clone();
+            kinewright_core::Operation::SplitClip {
+                clip: ClipId(20),
+                at: TimeCode(at),
+            }
+            .apply(&mut split)
+            .unwrap();
+            split.validate().unwrap();
+            assert_eq!(
+                review_audio_spans(&split, frames(24, 26)).unwrap(),
+                vec![span(&[21], 48_000..52_000, 69_200..73_200)]
+            );
+        }
+
         doc.tracks[0].clips[0].source_range.end = TimeCode(37);
         doc.tracks[0].clips.push(media(21, 37..62, 24));
-        doc.validate().unwrap();
-        assert_eq!(
-            review_audio_spans(&doc, frames(24, 26)).unwrap(),
-            vec![span(&[21], 48_000..52_000, 69_200..73_200)]
-        );
 
         doc.tracks[0].clips[0].enabled_curve = Some(Box::new(enabled(&[(0, 0)])));
         assert_eq!(
