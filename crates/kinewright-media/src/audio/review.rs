@@ -409,6 +409,28 @@ mod tests {
     }
 
     #[test]
+    fn seeking_across_video_cuts_keeps_the_recording_clock_and_its_actual_end() {
+        let clips = vec![
+            media(20, 5..11, 3),
+            media(21, 11..18, 8),
+            media(22, 18..26, 13),
+        ];
+        let mut doc = document(vec![track(3, TrackKind::Video, clips)], 20);
+        doc.fps = Rational::new(24, 1).unwrap();
+        doc.validate().unwrap();
+
+        let prefix = crate::timeline_audio_segments(&doc, frames(3, 8)).unwrap();
+        assert_eq!(prefix[0].exact_samples.map(|s| s.source_end), Some(18_000));
+        assert_eq!(
+            review_audio_spans(&doc, frames(10, 20)).unwrap(),
+            vec![
+                span(&[21], 20_000..26_000, 22_000..28_000),
+                span(&[22], 26_000..39_600, 28_000..41_600),
+            ]
+        );
+    }
+
+    #[test]
     fn mixed_rate_seek_preserves_the_full_enabled_run_clock() {
         let mut leaf = media(20, 12..62, 0);
         leaf.enabled_curve = Some(Box::new(enabled(&[(0, 0), (23, 1)])));
@@ -419,6 +441,20 @@ mod tests {
         assert_eq!(
             review_audio_spans(&doc, frames(24, 26)).unwrap(),
             vec![span(&[20], 48_000..52_000, 69_200..73_200)]
+        );
+
+        doc.tracks[0].clips[0].source_range.end = TimeCode(37);
+        doc.tracks[0].clips.push(media(21, 37..62, 24));
+        doc.validate().unwrap();
+        assert_eq!(
+            review_audio_spans(&doc, frames(24, 26)).unwrap(),
+            vec![span(&[21], 48_000..52_000, 69_200..73_200)]
+        );
+
+        doc.tracks[0].clips[0].enabled_curve = Some(Box::new(enabled(&[(0, 0)])));
+        assert_eq!(
+            review_audio_spans(&doc, frames(24, 26)).unwrap(),
+            vec![span(&[21], 48_000..52_000, 71_040..75_040)]
         );
     }
 
