@@ -76,11 +76,12 @@ would change.
 - `duration_ms` covers the first word through the last. `gap` names the words on each side of the first
   longest positive transcript gap. Its `start` and `end` are source frames, and `left_index` counts from
   zero in the whole transcript. `gap.ms` and `duration_ms` use the recording rate, rounded to the nearest
-  millisecond. `longest_pause` and `duration` still count source frames.
+  millisecond. `longest_pause`, `duration`, `before.gap` and `after.gap` count source frames.
 - A take with no positive gap has `gap: null`. With a `word_times` warning, both new measurements are null.
   For a different pause or a shortened label (`clipped`), pass `word_range` as `source_range` to `get_transcripts`.
-- Find the clip and track with `get_timeline_state`. Check mute and routing. Review the proposed edit with
-  `get_review_range`, `frames_and_audio` and the returned `plan_id`. Omit `plan_id` for the current timeline.
+- Use `get_review_range` with `frames_and_audio`. For the current cut, locate the clip and track with
+  `get_timeline_state` and omit `plan_id`. For a proposed edit, pass the returned `plan_id` and identify
+  the routed clip by `track_id` and `clip_path` in `audio.inputs`.
   Use windows of up to six seconds and 360 frames. Check that `cached_words` covers the same source words
   in order. If `cached_words.truncated` is true, narrow the window. Check partial words at both edges. Rounding
   can include one frame of a neighbouring word. Listen to the cut to check whether any speech came through.
