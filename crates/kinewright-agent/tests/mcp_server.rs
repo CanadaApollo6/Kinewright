@@ -14072,6 +14072,8 @@ mod tracked_graphics;
 
 #[path = "mcp_server/angle_cuts.rs"]
 mod angle_cuts;
+#[path = "mcp_server/cut_neighborhoods.rs"]
+mod cut_neighborhoods;
 #[path = "mcp_server/paste_clips.rs"]
 mod paste_clips;
 #[path = "mcp_server/project_decisions.rs"]
