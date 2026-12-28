@@ -981,8 +981,10 @@ fn compare_overlays(
                             frames.end = frame_idx + 1;
                             state.worst_tile_rms = state.worst_tile_rms.max(error);
                         }
-                        // Only differences between the two compositor references can
-                        // establish that a layer hides the graphic.
+                        // NotMeasurable depends only on support and reference
+                        // contrast. Outside calibration the ordinary contrast
+                        // floor applies before and after removing a layer.
+                        // A mismatch with the export cannot establish a cover.
                         if !schedule.through.is_empty()
                             && matches!(outcome, InRangeOutcome::NotMeasurable { .. })
                         {
@@ -1416,6 +1418,12 @@ fn compare_overlays(
             OverlayElementStatus::Failed
         } else if !sufficient_measurability || state.unmeasured_mismatch.is_some() {
             any_unknown_element = true;
+            if !sufficient_measurability && !state.uncertain_edges.is_empty() {
+                // Keep the whole unverified cue and include the stray edge too.
+                let cue = schedule.frames();
+                state.problem_frames = cue.start.min(state.uncertain_edges.start)
+                    ..cue.end.max(state.uncertain_edges.end);
+            }
             let mismatch = state.unmeasured_mismatch.take().map(|(frames, pts)| {
                 let first = frames.start;
                 if sufficient_measurability {
@@ -2451,16 +2459,23 @@ fn compare_in_range_frame(
     }
     let min_ref_sep = effective_min_reference_separation(config, noise);
     let ref_rms = (sum_ref_sq / support as f64).sqrt() as f32;
+    // Faint strokes can change a lot without moving the tile average.
+    // Their error can block a pass even if the references are too close
+    // to tell whether the graphic is present.
+    let with_rms = (sum_with_sq / support as f64).sqrt() as f32;
+    let global_ceiling = effective_global_ceiling(config, noise, ref_rms);
+    let uncertain_strokes = noise.beyond_calibration()
+        && with_rms > effective_global_ceiling(config, FrameNoiseFloor::default(), ref_rms);
     if ref_rms < min_ref_sep {
         if noise.obscures_contrast(config, ref_rms) {
             return InRangeOutcome::Uncertain(worst_tile_rms);
         }
+        let stroke_error = with_rms > global_ceiling || uncertain_strokes;
         return InRangeOutcome::NotMeasurable {
-            mismatch: unexplained,
+            mismatch: unexplained.or(stroke_error.then_some(worst_tile_rms)),
         };
     }
 
-    let with_rms = (sum_with_sq / support as f64).sqrt() as f32;
     let without_rms = (sum_without_sq / support as f64).sqrt() as f32;
 
     let metrics = FrameMetrics {
@@ -2470,15 +2485,11 @@ fn compare_in_range_frame(
         worst_tile_rms,
     };
 
-    let global_ceiling = effective_global_ceiling(config, noise, ref_rms);
     let matches_with = with_rms <= global_ceiling
         && with_rms <= without_rms * config.max_with_to_without_ratio
         && (without_rms - with_rms) >= config.min_advantage_margin
         && mismatch.is_none();
 
-    // A sparse stroke can change a lot without moving its tile average.
-    let uncertain_strokes = noise.beyond_calibration()
-        && with_rms > effective_global_ceiling(config, FrameNoiseFloor::default(), ref_rms);
     if matches_with && (outside_calibration || uncertain_strokes) {
         InRangeOutcome::Uncertain(worst_tile_rms)
     } else if matches_with {

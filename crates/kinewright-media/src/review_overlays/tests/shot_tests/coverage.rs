@@ -522,3 +522,31 @@ fn a_faint_start_does_not_hide_stray_letters_after_the_cue() {
         assert_eq!(seen(range).2, [late, late + 1]);
     }
 }
+
+#[test]
+fn an_unmeasurable_cue_still_reports_letters_before_it() {
+    let mut name = name_title(22, "Jane Doe");
+    name.timeline_start = TimeCode(2);
+    name.effects.push(effect(1, "mask", &[("invert", 1)]));
+    let cut = document_with(
+        tracks(1, vec![solid_clip(1, 14, PLATE), name]),
+        Vec::new(),
+        14,
+    );
+    let mut early = cut.clone();
+    let mut extra = name_title(23, "Jane Doe");
+    extra.timeline_start = TimeCode(1);
+    extra.source_range.end = TimeCode(1);
+    early.tracks[1].clips.insert(0, extra);
+    let report = check(&cut, &early);
+    let range = &report.ranges[0];
+    assert_eq!(range.result, ReviewRowResult::Unknown);
+    assert_eq!(
+        range.reason,
+        super::super::super::UNCERTAIN_TIMING,
+        "{:?} {:?}",
+        report.findings,
+        range
+    );
+    assert_eq!(seen(range).2, [1, 12]);
+}

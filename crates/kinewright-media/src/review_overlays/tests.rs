@@ -3354,6 +3354,10 @@ fn excessive_background_error_cannot_prove_a_layer_hid_thin_strokes() {
         thin_strokes(40, 40, 20.0),
         InRangeOutcome::Uncertain(_)
     ));
+    assert!(matches!(
+        thin_strokes(40, 100, 20.0),
+        InRangeOutcome::Uncertain(_)
+    ));
 }
 
 #[test]
@@ -3400,7 +3404,16 @@ fn an_empty_or_faint_timing_reference_does_not_excuse_a_changed_tile() {
     let mut stray = base;
     strokes[..16 * 8].fill(10);
     stray[..16 * 8].fill(40);
-    for (reference, extra) in [(base, leak), ([10; 8 * 8 * 8], leak), (strokes, stray)] {
+    // A 24-level leak exceeds the ordinary limit. Excess background
+    // error cannot excuse it.
+    let mut slight = base;
+    slight[..16 * 8].fill(24);
+    for (reference, extra, noise) in [
+        (base, leak, 0.0),
+        ([10; 8 * 8 * 8], leak, 0.0),
+        (strokes, stray, 0.0),
+        (strokes, slight, 20.0),
+    ] {
         let check = |bytes: &[u8]| {
             compare_outside_cue_frame(
                 DecodedRgba64 {
@@ -3419,7 +3432,8 @@ fn an_empty_or_faint_timing_reference_does_not_excuse_a_changed_tile() {
                 },
                 FrameNoiseFloor {
                     sampled: true,
-                    ..Default::default()
+                    tile_noise_p99: noise,
+                    global_noise_rms: noise,
                 },
                 &OverlayVerificationConfig::default(),
             )
@@ -3429,5 +3443,25 @@ fn an_empty_or_faint_timing_reference_does_not_excuse_a_changed_tile() {
             OutsideCueOutcome::NotMeasurable { .. }
         ));
         assert!(matches!(check(&extra), OutsideCueOutcome::Uncertain));
+    }
+}
+
+#[test]
+fn faint_strokes_still_count_when_the_export_draws_them_brightly() {
+    // The reference is too faint to prove the letters are present.
+    // A bright replacement can still be detected on their strokes,
+    // even when it changes too little of the surrounding tile.
+    for (reference, bright, background) in [(10, 50, 0.0), (30, 110, 10.0), (10, 50, 20.0)] {
+        assert!(matches!(
+            thin_strokes(reference, reference, background),
+            InRangeOutcome::NotMeasurable { mismatch: None }
+        ));
+        assert!(
+            matches!(
+                thin_strokes(reference, bright, background),
+                InRangeOutcome::NotMeasurable { mismatch: Some(_) }
+            ),
+            "missed {reference} -> {bright} at noise {background}"
+        );
     }
 }

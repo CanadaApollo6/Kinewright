@@ -160,8 +160,10 @@ Just before and after the cue, Studio checks the visible letters against the
 background and looks for stray pixels across the whole graphic area. It keeps
 the mask and key on the timing reference. A name hidden throughout the cue,
 or indistinguishable from the background at an edge, stays unverified.
-If only a frame beside the cue differs too much to verify, Studio points
-to that frame.
+When only one frame beside the cue differs too much to verify, Studio
+points to that frame. If both edges differ, the range spans both. If the
+cue itself is too faint to measure, the range includes the cue and the
+affected edge.
 For a rectangular wipe, Studio favours frames where more of the mask is
 open. The rendered letters still have to stand out against the background.
 If the background differs too much to estimate compression noise reliably,

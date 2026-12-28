@@ -167,7 +167,7 @@ fn unmeasured(finding: &OverlayFinding) -> Option<(u8, &'static str)> {
             (0, "the picture differs too much to verify it")
         }
         OverlayFindingKind::UnmeasurableOverlay { .. } => {
-            (0, "it is too faint, too small or too covered to compare")
+            (2, "it is too faint, too small or too covered to compare")
         }
         OverlayFindingKind::UnmeasurableBoundaryProbe { reason }
             if reason == super::UNCERTAIN_TIMING =>
@@ -175,9 +175,9 @@ fn unmeasured(finding: &OverlayFinding) -> Option<(u8, &'static str)> {
             (1, super::UNCERTAIN_TIMING)
         }
         OverlayFindingKind::UnmeasurableBoundaryProbe { .. } => {
-            (2, "it stands out too little just before or after its time")
+            (3, "it stands out too little just before or after its time")
         }
-        OverlayFindingKind::StreamUnreadable { .. } => (2, "the export could not be read there"),
+        OverlayFindingKind::StreamUnreadable { .. } => (3, "the export could not be read there"),
         _ => return None,
     })
 }

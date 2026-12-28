@@ -449,10 +449,13 @@ fn repeated_held_keys_do_not_consume_overlap_samples() {
 }
 
 #[test]
-fn an_export_mask_is_not_proof_of_two_text_boxes_colliding() {
-    let mut document = rising_score();
-    assert_eq!(found(&document, &too_long()).len(), 1);
-    let mask = effect(6, "mask", "width_percent", &[(0, 10), (20, 100)]);
-    edit(&mut document, [add_effect(SCORE, mask)]);
-    assert!(found(&document, &too_long()).is_empty());
+fn export_masks_and_keys_do_not_prove_two_text_boxes_collide() {
+    let original = rising_score();
+    assert_eq!(found(&original, &too_long()).len(), 1);
+    for (name, parameter) in [("mask", "width_percent"), ("chroma_key", "key_red")] {
+        let mut document = original.clone();
+        let effect = effect(6, name, parameter, &[(0, 10), (20, 100)]);
+        edit(&mut document, [add_effect(SCORE, effect)]);
+        assert!(found(&document, &too_long()).is_empty(), "{name}");
+    }
 }
