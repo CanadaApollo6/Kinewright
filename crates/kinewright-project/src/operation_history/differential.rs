@@ -830,6 +830,20 @@ fn seed(document: &Document) -> OracleLineage {
         split_ancestry: vec![],
     }
 }
+pub(super) fn first_edit(mut document: Document, edit: &Operation) -> Lineage {
+    let mut lineage = seed(&document);
+    reference_command(
+        &mut document,
+        &mut lineage,
+        &origin(2),
+        std::slice::from_ref(edit),
+    );
+    Lineage {
+        occurrences: lineage.current,
+        split_ancestry: lineage.split_ancestry,
+    }
+}
+
 fn reference_command(
     document: &mut Document,
     lineage: &mut OracleLineage,
@@ -869,7 +883,7 @@ fn reference_command(
         creation_batch_id: origin.batch.clone(),
         result_ordinal,
     };
-    for (live, ids, cuts) in steps {
+    for (live, mut ids, cuts) in steps {
         let before = lineage.current.clone();
         lineage.current.retain(|id, _| live.contains(id));
         for id in &ids {
@@ -880,10 +894,16 @@ fn reference_command(
             lineage.current.insert(*id, occurrence(extra));
             extra += 1;
         }
+        // An ID reused on another track belongs to the new pieces in
+        // numeric order, even though its creation ordinal comes later.
+        if !cuts.reused.is_empty() {
+            ids.extend(cuts.reused);
+            ids.sort_unstable();
+        }
         let mut pieces = cuts.pieces;
         pieces.sort_by_key(|(_, c)| ids.iter().position(|id| *id == c.id).unwrap_or(usize::MAX));
         for (parent, piece) in pieces {
-            if !ids.contains(&piece.id) && !cuts.reused.contains(&piece.id) {
+            if !ids.contains(&piece.id) {
                 lineage.current.insert(piece.id, occurrence(extra));
                 extra += 1;
             }

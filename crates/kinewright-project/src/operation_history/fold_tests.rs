@@ -1119,6 +1119,7 @@ fn overwrite_gives_a_reused_video_id_the_surviving_audio_pieces_parent() {
         serde_json::from_value(cases["PatchedThreePointEdit"]["document"].take()).unwrap();
     doc.tracks.truncate(2);
     doc.tracks[0].clips[0].id = ClipId(2);
+    doc.tracks[0].clips[0].timeline_start = TimeCode(10);
     doc.tracks[0].clips[0].source_range.end = TimeCode(10);
     doc.tracks[1].clips[0].id = ClipId(1);
     doc.duration = TimeCode(100);
@@ -1128,10 +1129,11 @@ fn overwrite_gives_a_reused_video_id_the_surviving_audio_pieces_parent() {
         audio_track: Some(doc.tracks[1].id),
         source_in: Some(TimeCode(200)),
         source_out: Some(TimeCode(210)),
-        timeline_in: Some(TimeCode(0)),
+        timeline_in: Some(TimeCode(10)),
         timeline_out: None,
         mode: ThreePointMode::Overwrite,
     };
+    let expected = super::differential::first_edit(doc.clone(), &overwrite);
     let mut owner = make(
         doc,
         RoleBounds {
@@ -1146,12 +1148,15 @@ fn overwrite_gives_a_reused_video_id_the_surviving_audio_pieces_parent() {
         .unwrap();
     let after = owner.boundary(1).unwrap().lineage().clone();
     assert!(!after.occurrences.values().any(|id| *id == video));
-    assert_eq!(after.split_ancestry.len(), 1);
+    assert_eq!(after.split_ancestry.len(), 2);
     let (child, parent, piece) = &after.split_ancestry[0];
     assert_eq!(piece.id, ClipId(2));
-    assert_eq!(piece.source_range, TimeCode(10)..TimeCode(100));
+    assert_eq!(piece.source_range, TimeCode(20)..TimeCode(100));
     assert_eq!(child, &after.occurrences[&piece.id]);
     assert_eq!(parent, &audio);
+    assert_eq!(after.split_ancestry[1].2.id, ClipId(1));
+    assert_eq!(after.split_ancestry[1].1, audio);
+    assert_eq!(after, expected);
     owner.execute(marker(1), origin(3), vec![], None).unwrap();
     assert_eq!(owner.seeds, after);
     check(&owner);

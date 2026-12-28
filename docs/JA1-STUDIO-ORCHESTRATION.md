@@ -777,7 +777,8 @@ Each surviving piece descends from its own original placement, including a left 
 A replacement gets a new occurrence even when its clip ID, recording and frames match the deleted shot.
 Replay keeps the creation ordinals earlier writers assigned to newly allocated IDs across the batch. It assigns
 additional ordinals to retained prefixes and reused IDs after those results. A saved history that already folded
-a cut into its baseline can only supply the ancestry that writer recorded.
+a cut into its baseline can only supply the ancestry that writer recorded. If replay assigns a fresh occurrence
+to a piece that an older writer marked with its parent's ID, Studio keeps the note and reports `unresolved`.
 
 `CommentResolution` names original packet and exact candidate HeadId and returns separate **temporal** and **spatial** results with evidence. Temporal statuses:
 exact, mapped, ambiguous, removed, unresolved. Use verified occurrence ancestry, source-frame mappings and then unique script beat; repeated ranges/takes

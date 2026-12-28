@@ -1134,18 +1134,73 @@ fn compound_overwrite_reusing_the_last_clip_id_does_not_inherit_a_note() {
     assert_eq!(story.resolve(), (TemporalStatus::Removed, vec![]));
     core_undo(&story.core);
     assert_eq!(story.resolve(), (TemporalStatus::Exact, vec![8]));
+    story.core.request(Command::Redo).unwrap();
+    assert_eq!(story.resolve(), (TemporalStatus::Removed, vec![]));
 }
 
 #[test]
 fn compound_insert_follows_the_second_piece_past_the_insert() {
+    use kinewright_core::{ClipId, PastedClip, ThreePointMode};
     let mut story = Commented::new("s3-insert-right");
-    three_point(&story, kinewright_core::ThreePointMode::Insert, 5, 4);
-    assert_eq!(story.resolve(), (TemporalStatus::Mapped, vec![13]));
+    let occurrence = |story: &Commented| {
+        story
+            .bundle
+            .branch_lineage(&story.branch)
+            .unwrap()
+            .lineage()
+            .occurrences[&story.clip]
+            .clone()
+    };
+    let original = occurrence(&story);
+    for paste in [false, true] {
+        if paste {
+            let mut clip = story.main_clip();
+            clip.id = ClipId(100);
+            clip.link = None;
+            clip.timeline_start = TimeCode(5);
+            clip.source_range.end = TimeCode(4);
+            apply(
+                &story.core,
+                Operation::PasteClips {
+                    mode: ThreePointMode::Insert,
+                    clips: vec![PastedClip {
+                        track: TrackId(1),
+                        clip,
+                    }],
+                    remove: vec![],
+                },
+            );
+        } else {
+            three_point(&story, ThreePointMode::Insert, 5, 4);
+        }
+        assert_eq!(story.resolve(), (TemporalStatus::Mapped, vec![13]));
+        let saved = story.bundle.branch_lineage(&story.branch).unwrap();
+        let lineage = saved.lineage();
+        let children: Vec<_> = lineage
+            .split_ancestry
+            .iter()
+            .filter(|(_, parent, _)| parent == &original)
+            .map(|(child, _, piece)| {
+                assert_eq!(child, &lineage.occurrences[&piece.id]);
+                assert_ne!(child, &original);
+                child
+            })
+            .collect();
+        assert_eq!(children.len(), 2);
+        assert_ne!(children[0], children[1]);
+        drop(saved);
+        core_undo(&story.core);
+        assert_eq!(story.resolve(), (TemporalStatus::Exact, vec![8]));
+        assert_eq!(occurrence(&story), original);
+    }
 }
 
 #[test]
 fn compound_head_overwrite_keeps_the_noted_picture_on_the_tail() {
     let mut story = Commented::new("s3-overwrite-tail");
     three_point(&story, kinewright_core::ThreePointMode::Overwrite, 0, 4);
+    assert_eq!(story.resolve(), (TemporalStatus::Exact, vec![8]));
+    core_undo(&story.core);
+    assert_eq!(story.main_clip().id, story.clip);
     assert_eq!(story.resolve(), (TemporalStatus::Exact, vec![8]));
 }
