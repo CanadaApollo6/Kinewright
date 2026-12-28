@@ -638,3 +638,25 @@ fn sample_edits_move_linked_sound_one_sample_without_doubling_or_moving_picture(
         assert!(live <= NULL, "linked playback differs by {live}");
     }
 }
+
+#[test]
+fn a_split_through_a_mixed_rate_shot_keeps_the_recording_in_place() {
+    let mut fixture = fixture();
+    let doc = &mut fixture.document;
+    doc.tracks.retain(|track| track.id == TrackId(2));
+    doc.tracks[0].clips = vec![sound(2, 2, 0..105, 0)];
+    doc.duration = TimeCode(105);
+    let mut shot = grouped(doc, 1, &[2]);
+    shot.fps = fps(24, 1);
+    shot.duration = TimeCode(84);
+    shot.validate().unwrap();
+    let clip = shown(&shot, 1)[0];
+    let split = applied(
+        &shot,
+        &[Operation::SplitClip {
+            clip,
+            at: TimeCode(37),
+        }],
+    );
+    assert_null("split shot", &split, &shot, &[0, 36, 37, 43], NULL);
+}

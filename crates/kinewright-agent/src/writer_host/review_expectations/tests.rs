@@ -2167,3 +2167,35 @@ fn check_converted_speech(timeline: kinewright_core::CompositeId) {
     assert!(!refused.kept_words.is_determined());
     assert_eq!(refused.uncovered_speech_segments.len(), 2);
 }
+
+#[test]
+fn a_frame_split_keeps_review_and_dialogue_on_the_same_recording_sample() {
+    let mut sound = asset(1, MediaKind::Audio);
+    sound.fps = Rational::new(30, 1).unwrap();
+    let mut audio = track(1, vec![clip(1, 1, 0, 0, 105)]);
+    audio.kind = TrackKind::Audio;
+    let mut document = doc(vec![sound], vec![audio]);
+    document.fps = Rational::new(24, 1).unwrap();
+    document.duration = TimeCode(84);
+    kinewright_core::Operation::SplitClip {
+        clip: ClipId(1),
+        at: TimeCode(37),
+    }
+    .apply(&mut document)
+    .unwrap();
+    let record = derive(&document, &manifest(&document), &[], &annotations()).unwrap();
+    let spans = crate::dialogue_tools::spans(&document).unwrap();
+    let seam = ExactMicros::new(74_000 * 1_000_000, 48_000).unwrap();
+    let [left, right] = record.segments.as_slice() else {
+        panic!("one review interval per half");
+    };
+    assert_eq!((left.output.end, right.output.start), (seam, seam));
+    assert_eq!((left.source.end, right.source.start), (seam, seam));
+    assert_eq!(spans.len(), 2);
+    assert!(
+        spans
+            .iter()
+            .all(|s| s.proven && s.source.padding == ExactMicros::ZERO)
+    );
+    assert_eq!((spans[0].source.end, spans[1].source.start), (seam, seam));
+}
