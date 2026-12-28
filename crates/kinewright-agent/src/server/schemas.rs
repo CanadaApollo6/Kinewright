@@ -255,6 +255,8 @@ pub(super) fn open_capabilities(tools: &[Tool], args: CapabilityArgs) -> CallToo
                 opened["guide"] = crate::dialogue_tools::GUIDE.into();
             } else if tool.name == "get_script_takes" {
                 opened["guide"] = super::script_takes::GUIDE.into();
+            } else if tool.name == "get_review_range" {
+                opened["guide"] = super::review_range::GUIDE.into();
             }
             opened
         })
@@ -2112,7 +2114,7 @@ pub(super) fn inspector_tools() -> Vec<Tool> {
         .with_annotations(read_only()),
         Tool::new(
             "get_review_range",
-            "Review source, program or prepared edits with sound. Use motion for every frame plus stereo WAV (up to 48 frames, one for detail). Use compare_motion with plan_id for A/B at the same revision (24 frames per cut). Use frames_and_audio for an overview. An mp4 request returns that overview on Codex and embedded video elsewhere. All limits include handles, at most 6 seconds and 360 frames. Trace cached words with audio.inputs and clip_path before gain and effects. Only claim media you receive. No timeline or playback changes.",
+            "Review cut continuity, picture and sound in the program, a prepared edit or a source. Use motion for every frame plus stereo WAV (up to 48 frames, one for detail). Use compare_motion with plan_id for A/B at the same revision (24 frames per cut). Use frames_and_audio for an overview. An mp4 request returns that overview on Codex and embedded video elsewhere. All limits include handles, at most 6 seconds and 360 frames. Trace cached words with audio.inputs and clip_path before gain and effects. Only claim media you receive. No timeline or playback changes.",
             schema_object::<ReviewRangeArgs>(),
         )
         .with_annotations(read_only()),

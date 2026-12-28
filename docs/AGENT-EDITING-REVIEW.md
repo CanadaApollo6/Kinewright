@@ -1008,6 +1008,62 @@ the start of its take's WAV. Divide the offset by 48,000 for elapsed seconds.
 At 30000/1001 fps a review starting on frame 1 labels frame 2 with sample
 1,602. The two boundaries fall at samples 1,601 and 3,203.
 
+### Check continuity at a cut
+
+Suppose the pass seems to play twice when Wide cuts to Close at frame 36.
+Request `motion` over frames 24–47. In the final text block, find the
+cut in `picture_joins.joins`. Check the track, clip, asset and source frame
+on both sides. A shot can appear more than once.
+
+At 24 fps, Wide ends on source frame 35. Close starts at source frame 16
+and its saved sync offset is +10. That places the first Close picture at
+event frame 26. The clock steps back ten project frames (about 0.42 s).
+Compare Wide at 26–35 with Close at 36–45. Do the players repeat the pass?
+Check the sync and any decision to show a replay. If the ball is too small
+to follow, ask the editor to step through those frames in Program.
+
+Check the commentary separately. The cut falls at sample 24,000 of this
+review WAV. Follow the clip through `audio.inputs` and [trace the word](#trace-a-word-to-its-source)
+across the cut. For unbroken commentary from the same recording, check
+that both `project_samples` and `source_samples` run continuously. Two
+clips can meet exactly on the timeline yet skip a whole word in the
+recording. That word won't appear in `cached_words`, even as a partial
+word. A continuous input can be quiet in the final mix. Listen to the
+WAV if available and say which checks you could complete.
+
+To preview a correction, prepare a `slip_clip` on Close from source
+frame 16 to 26, leaving the independent commentary alone. In
+`compare_motion`, check `takes.A.picture_joins` and `takes.B.picture_joins`
+separately. Expect a ten-frame step in A and zero in B. Check the pictures,
+the mix and the extra ten frames at the end of Close. In local chat a
+commit changes the branch. Use **Play A/B** before **Merge all**. Review
+the new revision after merging or using Undo.
+
+#### Read the timing evidence
+
+- `examined` gives the interval of possible cut frames, end excluded.
+  Each take reports up to 16 top-level picture changes. If `truncated`,
+  the first omitted change is at `examined.end`. Start the next review
+  a few frames earlier to include the outgoing pictures. When
+  `outgoing_reviewed` is false, the previous frame supplied placement
+  information only.
+  A roll can move the cut outside the window. An empty list cannot clear it.
+- `step_back_frames` is positive for a step back and negative for a skip.
+  A step requires adjacent, normal-speed clips on one track with the
+  same asset or a single shared sync group. `compare` pairs only frames
+  covered on both sides.
+  It is null when no pair fits.
+- For one asset, `shared_source_frames` lists source frames mapped in both
+  reviewed runs. Check `rate_conversion` before judging a hold or skip.
+  Converting a recording or a saved sync offset to the open timeline’s
+  frame rate can round the timing. At 60 fps
+  on a 24 fps timeline a shot trimmed to [0, 5) can show only frames 0 and
+  2. A following shot starting at 3 shares no displayed frame.
+- If `limitation` is present, inspect the pictures and layer landmarks.
+  Gaps, composites, transitions, retiming and missing or ambiguous sync
+  can prevent a comparison. A nonzero `blend_next` gives the contribution
+  of the next source frame in thousandths.
+
 ### Let the next line start under the previous picture
 
 Suppose the picture and sound both cut at frame 24. At 24 fps, a six-frame

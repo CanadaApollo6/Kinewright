@@ -132,6 +132,100 @@ fn assert_in_sync(document: &Document, origin: i64, slack: i64) {
 }
 
 #[test]
+fn picture_timing_measures_a_slip_against_one_shared_camera_clock() {
+    let fps = rate(24, 1);
+    let mut doc = synced(fps, [(fps, 900, 0), (fps, 900, 40), (fps, 900, -5)]);
+    let shot = |asset, start, at| Clip {
+        asset,
+        ..Clip::showing(
+            ClipId(asset.0),
+            crate::ClipContent::Media,
+            TimeCode(start)..TimeCode(start + 120),
+            TimeCode(at),
+        )
+    };
+    let wide = shot(WIDE, 300, 0);
+    for (source, step) in [(370, 10), (380, 0), (381, -1)] {
+        let close = shot(CLOSE, source, 120);
+        assert_eq!(
+            picture_timing(&doc, &wide, &close),
+            PictureTiming::Measured {
+                step_back_frames: step,
+                sync_group: Some(GROUP),
+                rate_conversion: false,
+            }
+        );
+    }
+    let guest = shot(GUEST, 425, 120);
+    let mut other = doc.catalog.sync_groups[0].clone();
+    other.id = SyncGroupId(2);
+    doc.catalog.sync_groups.push(other);
+    assert_eq!(
+        picture_timing(&doc, &wide, &guest),
+        PictureTiming::MultipleGroups
+    );
+    doc.catalog.sync_groups.clear();
+    assert_eq!(
+        picture_timing(&doc, &wide, &guest),
+        PictureTiming::NoSharedGroup
+    );
+}
+
+#[test]
+fn picture_timing_reports_rounded_sync_offsets_in_an_open_shot() {
+    let fps = rate(30, 1);
+    let mut doc = synced(rate(24, 1), [(fps, 900, 0), (fps, 900, 1), (fps, 900, -5)]);
+    let shot = crate::CompositeId(1);
+    Operation::AddComposite {
+        composite: shot,
+        name: "Interview".into(),
+    }
+    .apply(&mut doc)
+    .unwrap();
+    doc.composites[0].fps = fps;
+    let mut opened = placed(doc.opened_at(shot).unwrap(), RECORDER);
+    switch(&mut opened, 120, 2, AngleChange::CutHere);
+    let shots = pictures(&opened);
+    // The cameras and the shot all run at 30 fps. Only the saved offset
+    // uses the main timeline's 24 fps, so 1.25 frames rounds to one.
+    assert_eq!(shots[1].source_range.start, TimeCode(119));
+    assert_eq!(
+        picture_timing(&opened, &shots[0], &shots[1]),
+        PictureTiming::Measured {
+            step_back_frames: 0,
+            sync_group: Some(GROUP),
+            rate_conversion: true,
+        }
+    );
+}
+
+#[test]
+fn picture_timing_converts_each_in_point_in_its_own_clock() {
+    let fps = rate(24, 1);
+    let mut doc = same_rate();
+    doc.fps = fps;
+    let mut left = pictures(&doc)[0].clone();
+    left.source_range = TimeCode(100)..TimeCode(250);
+    let mut right = left.clone();
+    right.timeline_start = TimeCode(120);
+    right.source_range = TimeCode(245)..TimeCode(400);
+    // 30 fps, five frames back = four in the 24 fps project.
+    assert_eq!(
+        picture_timing(&doc, &left, &right),
+        PictureTiming::Measured {
+            step_back_frames: 4,
+            sync_group: None,
+            rate_conversion: true,
+        }
+    );
+    right.speed_percent = 200;
+    assert_eq!(
+        picture_timing(&doc, &left, &right),
+        PictureTiming::Unavailable
+    );
+}
+
+#[test]
 fn a_placed_set_has_one_picture_and_one_whole_sound() {
     let document = same_rate();
     let picture = &pictures(&document)[0];

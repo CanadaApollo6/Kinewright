@@ -90,8 +90,8 @@ pub use agent::{
     RuntimeResponseControl, SessionConfig,
 };
 pub use angles::{
-    Angle, AngleChange, AngleCut, AngleCutPlan, AngleError, AngleSwitch, AnglesAt, angles_at,
-    place_synced_set, plan_angle_cuts, plan_angle_switch,
+    Angle, AngleChange, AngleCut, AngleCutPlan, AngleError, AngleSwitch, AnglesAt, PictureTiming,
+    angles_at, picture_timing, place_synced_set, plan_angle_cuts, plan_angle_switch,
 };
 #[cfg(any(test, feature = "test-util"))]
 pub use au6_scenarios::{

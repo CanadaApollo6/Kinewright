@@ -89,7 +89,7 @@ As of 2026-12-27, in the same order. Each row still needs a real edit by Riel.
 | Colour finishing | Compare and match SDR shots, track colour windows, [grade HDR and export HLG or SDR](HDR-EDITING.md) | Verify YouTube HDR recognition and finish the precision and hardware checks |
 | Audio post | Mixing, loudness, [sample editing](AU7-SAMPLE-EDITING.md), [spectral repair](AU8-SPECTRAL-REPAIR.md) and [offline voice isolation](AU9-VOICE-ISOLATION.md) | Compare dialogue on a wider range of location recordings |
 | 3D and visual effects | [Particle clips](MO9-PARTICLES.md), [GLB models](BL1-3D-LAYERS.md#slice-1-a-model-on-footage), [playing screens and floor shadows](BL1-3D-LAYERS.md#slice-2-a-phone-with-a-playing-screen), [camera matching and motion blur](BL1-3D-LAYERS.md#slice-3-match-a-real-shot), [Blender renders](BL1-3D-LAYERS.md#render-from-blender) | — |
-| Agent intelligence | Agents find [complete takes](JA4-TAKE-CHOICE.md#what-is-built) in transcribed recordings and [compare a reading with the cut](JA4-TAKE-CHOICE.md#compare-a-take-with-the-cut). Local chats receive [story goals, style and rejected choices](PROJECT-DECISIONS.md) from the editor. | Check continuity and apply selected notes |
+| Agent intelligence | Agents find [complete takes](JA4-TAKE-CHOICE.md#what-is-built), [compare a reading with the cut](JA4-TAKE-CHOICE.md#compare-a-take-with-the-cut) and [check continuity across a cut](AGENT-EDITING-REVIEW.md#check-continuity-at-a-cut). Local chats receive [story goals, style and rejected choices](PROJECT-DECISIONS.md) from the editor. | Apply selected notes |
 
 ### Motion graphics checkpoint
 

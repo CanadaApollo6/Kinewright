@@ -492,19 +492,21 @@ fn member(group: &SyncGroup, asset: AssetId) -> Option<&SyncGroupMember> {
     group.members.iter().find(|member| member.asset == asset)
 }
 
+/// Sync offsets use the main timeline's frames even inside an open shot.
+fn sync_rate(document: &Document) -> Option<Rational> {
+    document
+        .timelines()
+        .find(|timeline| timeline.id == MAIN_TIMELINE)
+        .map(|main| main.fps)
+}
+
 /// Where a recording starts in the group, in frames of the open timeline.
-/// Offsets are stored in the project's own frames, and an open composite shot
-/// can run at another rate.
 fn offset(document: &Document, member: &SyncGroupMember) -> Option<i64> {
     if document.timeline_id() == MAIN_TIMELINE {
         return Some(member.offset.0);
     }
-    let main = document
-        .composites
-        .iter()
-        .find(|held| held.id == MAIN_TIMELINE)?;
     let length = TimeCode(member.offset.0.checked_abs()?);
-    let mapped = map_frames(length, main.fps, document.fps).ok()?;
+    let mapped = map_frames(length, sync_rate(document)?, document.fps).ok()?;
     Some(mapped.0 * member.offset.0.signum())
 }
 
@@ -514,19 +516,82 @@ fn camera(document: &Document, asset: AssetId) -> Option<&MediaAsset> {
         .filter(|asset| matches!(asset.kind, MediaKind::Video | MediaKind::AudioVideo))
 }
 
+/// Evidence from the picture clocks alone, independent of the audio edit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PictureTiming {
+    /// A positive step goes back in recording time, a negative one skips ahead.
+    /// Both the step and the group's offsets are in open timeline frames.
+    Measured {
+        step_back_frames: i64,
+        /// None for two shots of the same recording.
+        sync_group: Option<SyncGroupId>,
+        rate_conversion: bool,
+    },
+    NoSharedGroup,
+    MultipleGroups,
+    Unavailable,
+}
+
+/// Compare the recording times implied by two placements. Different rates
+/// can round the in points. This does not establish which images were shown.
+#[must_use]
+pub fn picture_timing(document: &Document, left: &Clip, right: &Clip) -> PictureTiming {
+    let (Some(a), Some(b)) = (camera(document, left.asset), camera(document, right.asset)) else {
+        return PictureTiming::Unavailable;
+    };
+    if !has_recording_clock(left) || !has_recording_clock(right) {
+        return PictureTiming::Unavailable;
+    }
+    let group = if a.id == b.id {
+        None
+    } else {
+        let mut common = document
+            .catalog
+            .sync_groups
+            .iter()
+            .filter(|group| member(group, a.id).is_some() && member(group, b.id).is_some());
+        let Some(first) = common.next() else {
+            return PictureTiming::NoSharedGroup;
+        };
+        if common.next().is_some() {
+            return PictureTiming::MultipleGroups;
+        }
+        Some(first)
+    };
+    let at = |clip: &Clip| match group {
+        Some(group) => origin(document, group, clip),
+        None => recording_origin(document, clip),
+    };
+    match at(right).zip(at(left)).and_then(|(r, l)| r.checked_sub(l)) {
+        Some(step_back_frames) => PictureTiming::Measured {
+            step_back_frames,
+            sync_group: group.map(|group| group.id),
+            rate_conversion: a.fps != document.fps
+                || b.fps != document.fps
+                || (group.is_some() && sync_rate(document) != Some(document.fps)),
+        },
+        None => PictureTiming::Unavailable,
+    }
+}
+
 /// Where the group's frame 0 falls on the timeline, going by one of its clips.
 /// A clip at another speed keeps no steady place in the group.
 fn origin(document: &Document, group: &SyncGroup, clip: &Clip) -> Option<i64> {
-    if !clip.content.is_media() || !clip.plays_in_real_time() {
+    let offset = offset(document, member(group, clip.asset)?)?;
+    recording_origin(document, clip)?.checked_sub(offset)
+}
+
+fn has_recording_clock(clip: &Clip) -> bool {
+    clip.content.is_media() && clip.plays_in_real_time()
+}
+
+fn recording_origin(document: &Document, clip: &Clip) -> Option<i64> {
+    if !has_recording_clock(clip) {
         return None;
     }
-    let offset = offset(document, member(group, clip.asset)?)?;
     let asset = document.asset(clip.asset)?;
     let into = map_frames(clip.source_range.start, asset.fps, document.fps).ok()?;
-    clip.timeline_start
-        .0
-        .checked_sub(into.0)?
-        .checked_sub(offset)
+    clip.timeline_start.0.checked_sub(into.0)
 }
 
 /// The origin by the sound playing under `shown`, when the two agree to within
