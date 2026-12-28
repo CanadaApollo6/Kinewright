@@ -84,6 +84,7 @@ fn recut_note(
     };
     (reference, revision)
 }
+#[derive(Clone, Copy)]
 enum Recut {
     Close,
     Both,
