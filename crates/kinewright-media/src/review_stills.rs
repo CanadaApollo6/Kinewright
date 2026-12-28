@@ -195,13 +195,12 @@ impl OmittedReferenceOverlay {
                 }
             _ => "a graphic".into(),
         };
-        if self.reason == MASK_OR_KEY_REASON {
-            format!(
-                "The visual review could not check {name} at frame {frame} because of a mask or key."
-            )
-        } else {
-            format!("The visual review could not check {name} at frame {frame}.")
-        }
+        let cause = match self.reason.as_str() {
+            MASK_OR_KEY_REASON => " because of a mask or key",
+            TRACK_MATTE_REASON => " because of a track matte",
+            _ => "",
+        };
+        format!("The visual review could not check {name} at frame {frame}{cause}.")
     }
 }
 

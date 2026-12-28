@@ -201,7 +201,8 @@ fn a_lower_third_with_a_full_matte_passes_export_review_but_needs_visual_review(
         );
     }
     assert!(!findings.iter().any(|finding| finding.row == Some(overlay)));
-    let reason = "The visual review could not check “Jane Doe” at frame 30.";
+    let reason =
+        "The visual review could not check “Jane Doe” at frame 30 because of a track matte.";
     assert_eq!(checks.rows[&visual].result, ReviewRowResult::Unknown);
     assert_eq!(checks.rows[&visual].reason.as_deref(), Some(reason));
     assert!(
@@ -216,8 +217,11 @@ fn a_lower_third_with_a_full_matte_passes_export_review_but_needs_visual_review(
 /// review pauses with one finding, about that use.
 #[cfg(target_os = "linux")]
 fn second_use_stops_the_seal(reason: &str, make: impl FnOnce(&mut Document)) {
-    use kinewright_core::{ClipId, output_review::RequiredReviewRow};
-    use kinewright_project::review_job::SealResult;
+    use kinewright_core::{
+        ClipId,
+        output_review::{RequiredReviewRow, ReviewRowResult},
+    };
+    use kinewright_project::review_job::{ReviewCheckpoint, SealResult};
     let result = shot_seal(|doc| {
         shot_lower_thirds(doc);
         make(doc);
@@ -225,11 +229,25 @@ fn second_use_stops_the_seal(reason: &str, make: impl FnOnce(&mut Document)) {
     let SealResult::Paused(status) = result else {
         panic!("the version does not seal: {result:#?}");
     };
-    let ReviewPhase::Paused { findings, .. } = &status.phase else {
+    let ReviewPhase::Paused {
+        checkpoint: ReviewCheckpoint::Checking(checks),
+        findings,
+        ..
+    } = &status.phase
+    else {
         panic!("paused: {:?}", status.phase);
     };
-    let row = Some(RequiredReviewRow::OverlayVerification);
-    let mut about = findings.iter().filter(|finding| finding.row == row);
+    let row = RequiredReviewRow::OverlayVerification;
+    let checked = &checks.rows[&row];
+    assert!(
+        checked
+            .ranges
+            .iter()
+            .any(|range| range.clips == [ClipId(11), ClipId(22)]
+                && range.result == ReviewRowResult::Pass),
+        "{checked:#?}"
+    );
+    let mut about = findings.iter().filter(|finding| finding.row == Some(row));
     let (Some(finding), None) = (about.next(), about.next()) else {
         panic!("one finding about the graphics: {findings:#?}");
     };

@@ -173,7 +173,7 @@ If the background differs too much to estimate compression noise reliably,
 Studio cannot use that estimate to excuse a colour change or to conclude
 that an adjustment layer hid the letters.
 
-The standalone reference still leaves out graphics with these treatments and says why.
+The standalone reference still omits masked, keyed and matted graphics.
 The decoded still shows the actual export. If a sampled reference omits a
 graphic, the separate visual judgment stays unknown and the version cannot
 be sealed, even if the export comparison passes. The visual review names

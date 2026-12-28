@@ -224,7 +224,7 @@ fn finding(version: &VersionId, row: Option<RequiredReviewRow>, note: &str) -> R
         version: version.clone(),
         row,
         output: None,
-        note: note.chars().take(MAX_REVIEW_FINDING_NOTE / 4).collect(),
+        note: note[..note.floor_char_boundary(MAX_REVIEW_FINDING_NOTE)].to_owned(),
         clips: Vec::new(),
     }
 }

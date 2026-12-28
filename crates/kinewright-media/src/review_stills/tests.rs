@@ -594,6 +594,11 @@ fn an_omission_names_a_graphic_only_when_its_text_is_unambiguous() {
         first,
         rest: vec![],
     };
+    omission.reason = TRACK_MATTE_REASON.into();
+    assert_eq!(
+        omission.description(&cut, 11),
+        "The visual review could not check a graphic at frame 11 because of a track matte."
+    );
     omission.reason = "Effect unavailable".into();
     assert_eq!(
         omission.description(&cut, 11),
