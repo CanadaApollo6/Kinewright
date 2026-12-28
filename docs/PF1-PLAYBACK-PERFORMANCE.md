@@ -82,6 +82,34 @@ rule stay untouched and gating. `PF1_PINS` records workload, path, protocol,
 machine (CPU, GPU, driver), build (commit, rustc, FFmpeg build) and metrics; a
 paced pin never replaces an unpaced render baseline.
 
+### Locate a long hold on Linux
+
+Set `PF1_HOLD_TRACE=1` for a diagnostic P-play or native-display run with
+`--nocapture`. Each run prints one `PF1_HOLDS` JSON line before its summary.
+The consumer and engine arrays list holds over 100 ms. A null frame marks the
+wait for the first image. The engine uses paint times and worker samples.
+A sample endpoint records the last observed age of a hold, which can outlast
+a paint if the acknowledgement arrives late. Check `engine_truncated` before
+assuming the list is complete.
+
+Add `start_ms / 1000` or `end_ms / 1000` to `start_utc_s` to compare a hold
+with the Linux sampler's `utc`. The offsets use the monotonic playback clock.
+`anchor_span_ms` bounds the gap between the initial clock reads. The mapping
+assumes no wall clock steps. The poll count and first and last positions show
+whether the consumer kept polling and the playback clock advanced. A nearby
+sample alone cannot establish a cause or the duration of an input rehash.
+
+Run a 24 s generated talk on software Vulkan with simulated audio to exercise
+both paths. P-play suppresses publication for one second at 20 s. The preview
+target can advance during suppression, so the visible gap can last longer.
+The native run delays one preview decode. Other readers can still make
+progress. The probe leaves the frozen records and gate decisions unchanged.
+G14 remains pending.
+
+```sh
+PF1_HOLD_TRACE=1 cargo test --locked -p kinewright-media --lib pf1_harness::pf1_hold_probe -- --exact --ignored --nocapture --test-threads=1
+```
+
 ## 3 Workloads
 
 **W-0 [S0] Fixtures.** `mo2_perf_fixtures`' builders move to a shared

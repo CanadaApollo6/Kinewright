@@ -143,10 +143,9 @@ fn s3b_native_run(document: &Document, ready: Option<Session>) -> (PlayMetrics, 
     let nominal = duration as f64 * frame;
     let upper = 1.02 * nominal + 500.0;
     let work_before = pf1_clock::snapshot();
-    let start = Instant::now();
+    let (start, mut trace) = Trace::start(&session);
     session.phase(document, 0);
     session.engine.play(TimeCode::ZERO);
-    let mut trace = Trace::default();
     let mut acknowledged = BTreeSet::new();
     let mut received_acks = BTreeSet::new();
     let mut expired_acks = BTreeSet::new();
@@ -205,6 +204,7 @@ fn s3b_native_run(document: &Document, ready: Option<Session>) -> (PlayMetrics, 
         counters[pf1_clock::DECODED],
         engine_fields(&stats)
     );
+    trace.report_holds("native-display", &session, start, &metrics);
     native.terminal();
     let finished = session.engine.finished();
     let gpu = session.gpu.clone();
@@ -484,6 +484,7 @@ fn s3b_native_expired_paint_is_late_even_inside_timing_tolerance() {
         samples: vec![(0.0, 0), (5.0, 1)],
         arrivals: vec![(5.0, 0, 1)],
         end: Some(5.0),
+        ..Trace::default()
     };
     let expired = BTreeSet::from([0]);
     let plain = trace.metrics(1, 33.0);
