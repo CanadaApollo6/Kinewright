@@ -881,8 +881,9 @@ after a lost reply or restart returns the same two version numbers.
 In **Run details**, choose **Play A/B** below the two version numbers. Playback starts
 near the note’s frame on the submitted cut. Press **A** for Before or **B** for After.
 **Esc** returns to the same edit or selected version, paused at the original playhead.
-Both comparison stills stay in place. If either version fails to open, choose **Play A/B**
-again to retry.
+Both comparison stills stay in place. Finish any recording, including a spoken note,
+before starting A/B playback. If either version fails to open, choose **Play A/B** again
+to retry.
 
 Saving and comparing leave the manual edit and the note’s review status unchanged.
 To work from the proposal, open **Versions**, select the After version and choose

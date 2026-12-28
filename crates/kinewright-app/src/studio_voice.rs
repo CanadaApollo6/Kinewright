@@ -134,6 +134,9 @@ impl Voice {
             }
         })
     }
+    pub(crate) fn is_recording(&self) -> bool {
+        matches!(self.state, State::Recording(_))
+    }
     pub(crate) fn stop_recording(&self) {
         if let State::Recording(capture) = &self.state {
             capture.stop();
@@ -299,8 +302,7 @@ impl KinewrightApp {
     }
     /// Record starts a note, or stops the one recording.
     pub(crate) fn can_record(&self) -> bool {
-        matches!(self.focused().studio.voice.state, State::Recording(_))
-            || self.feedback_handoff().is_none()
+        self.focused().studio.voice.is_recording() || self.feedback_handoff().is_none()
     }
     fn bind_voice_capture(
         &mut self,
@@ -2104,6 +2106,31 @@ mod tests {
             .descriptor
             .key
             .clone()
+    }
+    #[test]
+    fn studio_exposure_playback_keeps_stop_available_for_a_spoken_note() {
+        hosted_case(|app, fixture, _engine| {
+            app.focused_mut().studio.tab = crate::studio::Tab::Notes;
+            let key = displayed_key(app);
+            let mut held = held_recording(app, fixture);
+            let stamp = app.playback.stamp();
+            app.play_exposure_versions(kinewright_agent::writer_host::ExposureVersions {
+                before: key.clone(),
+                after: key.clone(),
+                before_number: 1,
+                after_number: 2,
+                frame: 0,
+            });
+            assert!(app.focused().ja1_job.is_none());
+            assert_eq!(app.playback.stamp(), stamp);
+            assert!(live(app));
+            assert_eq!(
+                app.focused().studio.feedback.message.as_deref(),
+                Some("Finish recording before starting A/B playback.")
+            );
+            held.release();
+            drop(finished(app));
+        });
     }
     #[test]
     fn m1_save_as_while_recording_is_refused_and_the_note_finishes_under_a() {

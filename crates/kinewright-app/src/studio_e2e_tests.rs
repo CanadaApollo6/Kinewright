@@ -1345,7 +1345,16 @@ fn studio_exposure_playback_requires_both_versions_and_the_original_playhead() {
     let mut retire = Retire::default();
     let (fixture, owner, a, b) = two_versions();
     let attachment = launch(&fixture, owner, "saved-pair");
-    let (mut app, engine) = in1_harness(attachment.studio_context(&a).unwrap().document.clone());
+    let gpu = kinewright_media::FfmpegMediaEngine::test_gpu_context().unwrap();
+    let engine = kinewright_media::FfmpegMediaEngine::new_with_paced_test_audio(
+        gpu,
+        fixture.root.root().into(),
+    )
+    .unwrap();
+    let (mut app, engine) = crate::app::in1_tests::in1_harness_with_engine(
+        attachment.studio_context(&a).unwrap().document.clone(),
+        Arc::new(engine),
+    );
     retire.arm(&engine);
     app.frames = engine.controls().frames();
     app.media_events = engine.controls().events();
@@ -1358,7 +1367,7 @@ fn studio_exposure_playback_requires_both_versions_and_the_original_playhead() {
         after: b,
         before_number: 1,
         after_number: 2,
-        frame: 4,
+        frame: 1,
     };
     let finish_read = |app: &mut KinewrightApp| {
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -1373,10 +1382,19 @@ fn studio_exposure_playback_requires_both_versions_and_the_original_playhead() {
 
     let mut missing = pair.clone();
     missing.after.version = kinewright_project::studio_records::VersionId::fresh().unwrap();
+    // Play has been issued, but the UI has not processed the Playing event yet.
+    app.toggle_playback();
+    assert!(!app.playing);
+    let play = app.playback.stamp();
     app.play_exposure_versions(missing);
+    assert!(
+        app.playback.stamp().epoch > play.epoch,
+        "Pause must follow Play before the read"
+    );
     finish_read(&mut app);
     assert!(app.comparison.is_none());
     assert_eq!(app.program_position(), TimeCode(2));
+    assert!(!app.playing);
     assert_eq!(
         app.focused().studio.feedback.message.as_deref(),
         Some("Could not open both versions.")
@@ -1385,7 +1403,9 @@ fn studio_exposure_playback_requires_both_versions_and_the_original_playhead() {
     // Seek before the worker's reply can be installed, even if it already finished.
     app.play_exposure_versions(pair.clone());
     app.seek_to(TimeCode(3));
+    app.status = "Newer playback error".into();
     finish_read(&mut app);
+    assert_eq!(app.status, "Newer playback error");
     assert!(app.comparison.is_none());
     assert_eq!(app.program_position(), TimeCode(3));
 

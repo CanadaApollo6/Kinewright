@@ -1325,9 +1325,14 @@ impl KinewrightApp {
                     Ok(mut attachment) => {
                         let ready = attachment.studio_comparison_ready.take();
                         if index == focused {
-                            comparison = ready;
-                            self.status.clone_from(&attachment.message);
-                            changed = true;
+                            // Reading the comparison leaves the attachment unchanged.
+                            // Its prior message may predate a playback error.
+                            if let Some(ready) = ready {
+                                comparison = Some(ready);
+                            } else {
+                                self.status.clone_from(&attachment.message);
+                                changed = true;
+                            }
                         }
                         if let Some(asset) = attachment.imported_media.take() {
                             session.pending_timeline_adds.push(asset);

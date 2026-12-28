@@ -328,20 +328,34 @@ impl SavedRequest {
 impl SavedPlayback {
     pub(crate) fn start(self, app: &mut KinewrightApp, ctx: &egui::Context) {
         let request = self.request;
-        if !request.programme.current(app) || request.stamp != app.playback.stamp() {
+        if !request.programme.current(app)
+            || request.stamp != app.playback.stamp()
+            || !app.comparison_allowed()
+        {
             return;
         }
-        // A final playback update can arrive after Pause. A seek or scrub
-        // would have changed the stamp, so the click still owns this frame.
-        if app.program_position() != request.position {
-            app.seek_to(request.position);
+        // A final position can arrive after Pause. A seek or scrub would
+        // have changed the stamp, so keep the frame shown at the click.
+        match self.cuts {
+            Ok(cuts) => {
+                let key = app.loop_key(TimeCode(request.pair.frame), cuts);
+                if let Some(sources) = app.loop_sources(&key) {
+                    app.set_program_position(request.position);
+                    app.open_paused_comparison(ctx, key, sources);
+                }
+            }
+            Err(error) => {
+                if app.program_position() != request.position {
+                    app.seek_to(request.position);
+                }
+                let why = match error {
+                    BundleError::MediaProbeTimedOut { .. } => "Opening the comparison timed out.",
+                    BundleError::Capacity(_) => "Not enough room to open both versions.",
+                    _ => "Could not open both versions.",
+                };
+                app.focused_mut().studio.feedback.message = Some(why.into());
+            }
         }
-        let Ok(cuts) = self.cuts else {
-            app.focused_mut().studio.feedback.message =
-                Some("Could not open both versions.".into());
-            return;
-        };
-        app.start_comparison(ctx, app.loop_key(TimeCode(request.pair.frame), cuts));
     }
 }
 
@@ -350,13 +364,8 @@ impl KinewrightApp {
         if !self.comparison_allowed() {
             return;
         }
-        if self.playing
-            || self.pending_resume.is_some()
-            || self.resume_after_scrub
-            || self.edit_loop.is_some()
-        {
-            self.pause_for_comparison();
-        }
+        // Play can already be queued before the UI sees the Playing event.
+        self.pause_for_comparison();
         self.focused_mut().studio.feedback.message = None;
         let request = SavedRequest {
             pair,
@@ -568,8 +577,14 @@ impl KinewrightApp {
     }
 
     fn comparison_allowed(&mut self) -> bool {
-        if !matches!(self.recording, crate::recording::Recorder::Idle) {
-            self.status = "Finish recording before starting A/B playback.".into();
+        if !matches!(self.recording, crate::recording::Recorder::Idle)
+            || self.focused().studio.voice.is_recording()
+        {
+            let why = "Finish recording before starting A/B playback.";
+            self.status = why.into();
+            if self.focused().studio.tab == crate::studio::Tab::Notes {
+                self.focused_mut().studio.feedback.message = Some(why.into());
+            }
             return false;
         }
         self.comparison.is_none()
@@ -590,6 +605,11 @@ impl KinewrightApp {
         let Some(sources) = self.loop_sources(&key) else {
             return;
         };
+        self.pause_for_comparison();
+        self.open_paused_comparison(ctx, key, sources);
+    }
+
+    fn open_paused_comparison(&mut self, ctx: &egui::Context, key: LoopKey, sources: Sources) {
         let centre = key.centre;
         let Slot {
             key,
@@ -603,7 +623,6 @@ impl KinewrightApp {
             progress: Arc::default(),
         });
         let position = self.program_position();
-        self.pause_for_comparison();
         self.branch_review_generation += 1;
         let origin = Origin {
             key,
