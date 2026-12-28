@@ -1,6 +1,6 @@
 # JA-2: person separation and a face-aware look
 
-Status: **design accepted 2026-10-20** (revision 3). Implementation has not started. Every model,
+Status: **design accepted 2026-10-20** (revision 3). Only the offline scorer in §13.1 exists. Every model,
 fixture, runtime and performance gate is NOT RUN. Numerical limits are proposed targets until the
 Stage A measurements replace them.
 
@@ -737,6 +737,47 @@ and temporal residual mean at most 0.01. Stage A's reference reviewer freezes th
 reference uncertainty before candidate scores. If reference error prevents discrimination, replace
 or improve the reference, not the score. Each planted fault must exceed its intended frozen threshold.
 Do not claim temporal quality from a frozen moving matte that happens to have low raw frame difference.
+
+#### Score alpha planes offline
+
+With the Linux build dependencies in place, run the generated controls from the repository root.
+
+```sh
+cargo test --locked -p kinewright-media --test ja2_matte -- --test-threads=2 --nocapture
+```
+
+The tests exercise the fixed-coordinate calculation on a fractional rectangle that moves two pixels
+per frame. A hand-tabulated reference checks a separate area calculation. The tests erode the
+rectangle by three pixels, add 0.1 to alternate frames with clipping, or hold the first matte.
+They use 0.01 for static flicker and 0.08 for moving-edge MAE as provisional checks.
+These tests cover the scorer only. G2 still needs cleared F2/F3 footage, reviewed uncertainty,
+frozen thresholds and real model outputs at both precisions.
+
+The file test always checks a generated two-frame sample. To also score your own aligned planes,
+set an absolute path to one test input file.
+
+```sh
+KINEWRIGHT_JA2_MATTE="$PWD/target/paired.raw" cargo test --locked -p kinewright-media \
+  --test ja2_matte -- --exact score_fixture --nocapture --test-threads=2
+```
+
+Write three little-endian `u32` values for width, height and frame count. Use 1 to 2,073,600 pixels
+per frame and 1 to 108,000 consecutive frames of the same shape. Each pixel in frame and row order
+has two little-endian `f32` values (candidate, reference) and one reference status byte
+(`0` excluded, `1` valid, `2` uncertain). Both values must be finite linear coverage in [0,1],
+even for skipped pixels. Mark missing references excluded and use zero as a placeholder.
+Keep the status mask independent of the candidate. Include no padding or trailing bytes.
+Normalize Gray8 by 255 or Gray16 by 65,535 before writing.
+
+Each JSON line gives one zero-based frame, scores and sample counts. Discard the run if the test
+fails. The scorer uses `f64` for errors and holds only adjacent frames. Only valid references count.
+The five-pixel band includes a valid pixel if its image-clipped 11×11 square contains a valid
+reference on the opposite side of the 0.5 threshold. Foreground starts at 0.5.
+Temporal pairs need valid support in both frames at the same coordinate.
+Flicker measures absolute alpha change where reference coverage stays exactly equal.
+Moving-edge MAE measures current spatial error where coverage changes inside either frame's band.
+An empty sample set gives `null`, including IoU for an empty union. The scorer does no warping,
+model inference or precision selection.
 
 ### 13.2 Gates
 
