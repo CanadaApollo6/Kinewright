@@ -648,6 +648,21 @@ impl Title {
         duration: TimeCode,
         resolution: (u32, u32),
     ) -> Option<RangeInclusive<i64>> {
+        let moves = self.lettering.as_deref().is_some_and(Lettering::moves);
+        let layout = (moves && !self.text.trim().is_empty())
+            .then(|| title_layout(self, resolution))
+            .flatten();
+        self.lines_at_rest(duration, layout.as_ref().map(|layout| &*layout.lines))
+    }
+
+    /// [`Title::text_at_rest`] for text that is already laid out on `lines`.
+    /// Without them, the moves take the longest they can in any picture.
+    #[must_use]
+    pub fn lines_at_rest(
+        &self,
+        duration: TimeCode,
+        lines: Option<&[String]>,
+    ) -> Option<RangeInclusive<i64>> {
         let last = duration.0.saturating_sub(1);
         let Some(moves) = self
             .lettering
@@ -656,11 +671,8 @@ impl Title {
         else {
             return Some(0..=last);
         };
-        let layout = title_layout(self, resolution);
-        let spans = moves.spans(|text_move| match &layout {
-            Some(layout) => {
-                ranked_pieces(&self.text, &layout.lines, text_move.unit, text_move.order).1
-            }
+        let spans = moves.spans(|text_move| match lines {
+            Some(lines) => ranked_pieces(&self.text, lines, text_move.unit, text_move.order).1,
             None => self.rank_bound(text_move),
         });
         match moves.pace(duration, spans) {

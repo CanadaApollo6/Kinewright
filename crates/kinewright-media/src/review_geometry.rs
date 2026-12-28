@@ -79,11 +79,16 @@ pub fn review_overlay_geometry(
     bounds: TitlePixelBounds,
     raster: (u32, u32),
 ) -> Result<OverlayGeometry, MediaError> {
-    overlay_geometry(parents, clip, at, bounds, raster, Extent::Review)
+    let Some(params) = overlay_params(parents, clip, at)? else {
+        return Ok(OverlayGeometry::Unresolved);
+    };
+    let local = TimeCode(at.0 - clip.timeline_start.0);
+    let shape = shown_size(parents.timeline().project, clip).unwrap_or(raster);
+    let spread = Spread::of(&clip.effects, Some(local), (raster, shape), &params);
+    Ok(project(bounds, raster, params, spread, Extent::Review))
 }
 
-/// Project the title's text box onto the pixel grid of its timeline. Adjacent
-/// boxes share an edge even when the compositor filters the pixels there.
+/// Project one title's text box onto the pixel grid of its timeline.
 ///
 /// # Errors
 /// Returns an error if the clip's project duration cannot be represented.
@@ -93,8 +98,30 @@ pub fn project_text_box(
     at: TimeCode,
     bounds: TitlePixelBounds,
 ) -> Result<OverlayGeometry, MediaError> {
+    let (_, [area]) = project_text_boxes(parents, clip, at, [bounds])?;
+    Ok(area)
+}
+
+/// Project text boxes laid out for a title onto the pixel grid of its timeline,
+/// and tell how opaque the title is, from 0 to 1. Adjacent boxes share an edge
+/// even when the compositor filters the pixels there.
+///
+/// # Errors
+/// Returns an error if the clip's project duration cannot be represented.
+pub fn project_text_boxes<const N: usize>(
+    parents: &Parents<'_>,
+    clip: &Clip,
+    at: TimeCode,
+    boxes: [TitlePixelBounds; N],
+) -> Result<(f32, [OverlayGeometry; N]), MediaError> {
+    let Some(params) = overlay_params(parents, clip, at)? else {
+        return Ok((0.0, [OverlayGeometry::Unresolved; N]));
+    };
     let raster = parents.timeline().resolution;
-    overlay_geometry(parents, clip, at, bounds, raster, Extent::Layout)
+    // The words stay where they are, whatever is around them.
+    let spread = Spread::default();
+    let projected = boxes.map(|bounds| project(bounds, raster, params, spread, Extent::Layout));
+    Ok((params.opacity, projected))
 }
 
 #[derive(Clone, Copy)]
@@ -103,14 +130,13 @@ pub(crate) enum Extent {
     Layout,
 }
 
-fn overlay_geometry(
+/// How the compositor places an overlay at an active project frame, or `None`
+/// when a transformed rectangle does not describe what it shows.
+fn overlay_params(
     parents: &Parents<'_>,
     clip: &Clip,
     at: TimeCode,
-    bounds: TitlePixelBounds,
-    raster: (u32, u32),
-    extent: Extent,
-) -> Result<OverlayGeometry, MediaError> {
+) -> Result<Option<LayerParams>, MediaError> {
     let mut transition = placed_render_params(parents, clip, at);
     if let ClipContent::Title(title) = &clip.content {
         transition.alpha *= title_alpha(parents.timeline(), clip, title, at)?;
@@ -119,18 +145,9 @@ fn overlay_geometry(
     if clip.effects.iter().any(|effect| {
         effect.is_enabled_at(local) && effect_parameters_reshape(effect, Some(local), false)
     }) {
-        return Ok(OverlayGeometry::Unresolved);
+        return Ok(None);
     }
-    let params = params_for_at(&clip.effects, transition, Some(local));
-    let spread = match extent {
-        Extent::Review => {
-            let shape = shown_size(parents.timeline().project, clip).unwrap_or(raster);
-            Spread::of(&clip.effects, Some(local), (raster, shape), &params)
-        }
-        // The words stay where they are, whatever is around them.
-        Extent::Layout => Spread::default(),
-    };
-    Ok(project(bounds, raster, params, spread, extent))
+    Ok(Some(params_for_at(&clip.effects, transition, Some(local))))
 }
 
 /// The size of a clip's own picture where that is not the frame's.

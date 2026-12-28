@@ -688,10 +688,13 @@ If a longer name runs into a score, the dialog can warn you and identify
 both layers. Shorten the name or keep it as typed. Choose **Place copy**
 when you're ready, even if the warning is still there.
 
-The check compares text boxes on the first frame of the pause. It flags
-overlap that your edits introduce or increase. Letters can still have
+The check compares text boxes on the first frame of the pause and while
+the graphic moves. It flags overlap that your edits introduce or increase.
+The warning gives the frame of the copy to look at. Letters can still have
 space between them inside overlapping boxes. Check the graphic in motion
-after placing it, especially if there's no pause or an effect hides a title.
+after placing it. The check skips a title during its own text animation,
+including entrances and exits. Crops, masks and mattes can hide parts it
+cannot check. It can miss a brief overlap in a long or crowded animation.
 
 Double-click the new clip to edit its layers. Each copy has its own text,
 colours, effects and keyframes. One Undo removes the placement and the
@@ -783,9 +786,19 @@ pair's `at` frame to `placement.at` to check that moment on the main
 timeline. If more than four pairs overlap, the plan lists the first four
 and gives the full count in `text_overlaps_total`.
 
+Pairs that overlap while the copy holds still come first, all at its first
+still frame. The rest are clear by then and overlap only as something moves
+or fades. For these pairs, `at` marks the clearest overlap the planner found.
+The planner compares each sampled frame with the original words at the
+same moment. A crossing already in the design counts only when it gets larger.
+
 Check the copy in motion even when `text_overlaps` is absent. The planner
-compares text boxes on one still frame and skips the check entirely when
-`source_hold` is null.
+compares text boxes and draws no pixels. On moving frames it leaves out a
+title while its own letters, words or lines animate in or out, before all
+the words appear, while its letter spacing is below its widest, and when
+it has or is a track matte. It cannot follow
+crops, masks or an adjustment layer that moves the picture. A long or
+crowded animation is checked at even steps, which can miss a brief overlap.
 
 The copy goes on the top video track if it fits, or on a new track above
 it. A track that shapes another clip at that moment does not count, because

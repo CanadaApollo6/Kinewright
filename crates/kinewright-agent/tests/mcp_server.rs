@@ -13460,9 +13460,11 @@ async fn a_built_in_graphic_is_listed_and_placed_filled_in_as_one_undo() {
 
 /// Shot 1 at revision 1, made of a solid as clip 1, a short name on the left as
 /// clip 2 and scores on the right of the same row from clip 3 up. The name is
-/// the only editable field and its label needs escaping.
+/// the only editable field and its label needs escaping. Scores with `rise` keys
+/// for their height in percent leave the row, or enter it.
 async fn name_beside_scores(
     scores: u64,
+    rise: Option<[(i64, i64); 2]>,
 ) -> (
     Core,
     McpServer,
@@ -13488,6 +13490,14 @@ async fn name_beside_scores(
         (3..3 + scores)
             .map(|id| mo2_solo_clip(id, title("Score 88 to 84", TitleAlignment::Right), 12)),
     );
+    if let Some(keys) = rise {
+        let keys = keys.map(|(at, value)| json!({"at":at,"value":value,"interpolation":"linear"}));
+        let effect = json!({"id":1,"name":"transform","parameters":{},
+            "keyframes":{"y_percent":{"keyframes":keys}}});
+        for clip in &mut clips[2..] {
+            clip.effects = vec![serde_json::from_value(effect.clone()).unwrap()];
+        }
+    }
     let ids: Vec<_> = clips.iter().map(|clip| clip.id).collect();
     let document = mo2_solo_stack(
         Document {
@@ -13530,7 +13540,7 @@ const LONG_NAME: &str =
 async fn graphic_copy_warns_of_overlapping_text_before_it_is_committed() {
     use kinewright_core::{ClipContent, CompositeId};
 
-    let (core, server, client, args) = name_beside_scores(1).await;
+    let (core, server, client, args) = name_beside_scores(1, None).await;
     let original = query_document(&core);
 
     let mut short = args.clone();
@@ -13596,7 +13606,7 @@ async fn graphic_copy_warns_of_overlapping_text_before_it_is_committed() {
 /// MO6: a crowded shot lists the first four pairs and says how many there are.
 #[tokio::test(flavor = "multi_thread")]
 async fn graphic_copy_bounds_the_overlapping_pairs_it_lists() {
-    let (core, server, client, args) = name_beside_scores(10).await;
+    let (core, server, client, args) = name_beside_scores(10, None).await;
     let original = query_document(&core);
     let warned = invoke_capability(&client, "plan_graphic_copy", args).await;
     assert_eq!(warned.is_error, Some(false), "{warned:?}");
@@ -13611,6 +13621,47 @@ async fn graphic_copy_bounds_the_overlapping_pairs_it_lists() {
     assert!(pairs.iter().all(|pair| pair["first"] == 2), "{pairs:?}");
     assert_eq!(query_document(&core), original);
 
+    client.cancel().await.unwrap();
+    server.shutdown();
+}
+
+/// MO6: scores that leave the row before the copy holds still are reported at the
+/// frame where they meet the new name, with the same limit on the list.
+#[tokio::test(flavor = "multi_thread")]
+async fn graphic_copy_warns_of_text_that_overlaps_only_while_it_moves() {
+    let (core, server, client, args) = name_beside_scores(5, Some([(2, 0), (5, -40)])).await;
+    let original = query_document(&core);
+    let mut short = args.clone();
+    short["fields"][0]["text"] = json!("Bo");
+    let clean = invoke_capability(&client, "plan_graphic_copy", short).await;
+    let body = clean.structured_content.unwrap();
+    assert!(body.get("text_overlaps").is_none(), "{body}");
+
+    let warned = invoke_capability(&client, "plan_graphic_copy", args).await;
+    assert_eq!(warned.is_error, Some(false), "{warned:?}");
+    let body = warned.structured_content.unwrap();
+    assert_eq!(body["source_hold"]["start"], 5, "{body}");
+    assert_eq!(body["text_overlaps_total"], 5, "{body}");
+    let pairs = body["text_overlaps"].as_array().unwrap();
+    assert_eq!(pairs.len(), 4);
+    for (pair, second) in pairs.iter().zip(3..) {
+        assert_eq!(
+            (&pair["first"], &pair["second"]),
+            (&json!(2), &json!(second))
+        );
+        assert!((1..5).contains(&pair["at"].as_i64().unwrap()), "{pair}");
+    }
+    let text = &warned.content[0].as_text().unwrap().text;
+    let at = &pairs[0]["at"];
+    assert!(
+        text.contains(&format!("At frame {at} of the copy")),
+        "{text}"
+    );
+    assert!(text.contains("Listed the first 4 of 5 pairs."), "{text}");
+
+    au5_commit_prepared(&client, &body).await;
+    core.request(Command::Undo).unwrap();
+    assert_eq!(query_document(&core), original);
     client.cancel().await.unwrap();
     server.shutdown();
 }

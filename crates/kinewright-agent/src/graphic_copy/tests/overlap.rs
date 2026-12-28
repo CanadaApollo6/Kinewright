@@ -4,6 +4,8 @@ use kinewright_core::{TitlePosition, title_layout};
 
 use super::*;
 
+mod moving;
+
 const NAME: ClipId = ClipId(1);
 const SCORE: ClipId = ClipId(2);
 const ROUND: ClipId = ClipId(3);
@@ -228,14 +230,6 @@ fn titles_that_cannot_be_seen_or_followed_are_not_reported() {
         // A crop can hide any part of the name.
         (
             add_effect(NAME, still(5, "crop", &[("left_percent", 10)])),
-            0,
-        ),
-        // The name never holds still.
-        (
-            add_effect(
-                NAME,
-                effect(5, "transform", "y_percent", &[(0, 0), (59, 1)]),
-            ),
             0,
         ),
         // An adjustment layer moves only what is under it.

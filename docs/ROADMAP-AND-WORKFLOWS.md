@@ -43,8 +43,11 @@ At 1280×720, Vandenberg-Castellanos left 72 pixels before the score.
 Featherstonehaugh-Adeyemi ran into it. **Use as template** and
 `plan_graphic_copy` now flag the surname and score at frame 29 of that
 copy, while the editor can still change the name or place it in full.
-The warning compares text boxes on one still frame. It can miss a clash
-while the letters move.
+In a second version the score rises past the surname and stops clear of
+both names. The warning catches the longer surname during the entrance.
+It compares text boxes at the same point in the original and revised
+animation. It can miss a brief clash between samples. It skips a title
+while its letters, words or lines move in or out.
 
 The [interview edit](#practice-edits) now runs 65.68 seconds. Hill's name
 appears as she lifts her head. [Top captions](M19-CAPTIONS.md#burn-in-titles)

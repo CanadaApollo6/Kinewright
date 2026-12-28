@@ -250,11 +250,7 @@ pub(super) fn still_part(
         if layer.end() > duration {
             return Err(format!("Layer {} ends after the shot.", clip.id));
         }
-        // A parent also carries its layers while it is not on the timeline.
-        let inside = |curve: &AutomationCurve| {
-            (curve.keyframes.iter()).all(|key| (0..layer.length).contains(&key.at.0))
-        };
-        if followed.contains(&clip.id) && !curves(clip).all(inside) {
+        if followed.contains(&clip.id) && !layer.has_all_keys_inside() {
             return Err(format!(
                 "Layer {} moves the layers that follow it before it starts or after it ends. Keep {duration} frames.",
                 clip.id
@@ -281,6 +277,58 @@ pub(super) fn still_part(
     })
 }
 
+/// The frames that between them show every place a graphic's layers take.
+pub(super) struct Frames {
+    /// The first frame of each stretch where nothing changes.
+    pub still: Vec<Range<i64>>,
+    /// Every frame where something does.
+    pub moving: Vec<Range<i64>>,
+}
+
+/// Find the frames that differ for the `drawn` layers, each with the layer
+/// frames where its letters are at rest, and for the `parents` that carry them.
+pub(super) fn changing_frames<'a>(
+    shot: &CompositeShot,
+    drawn: impl Iterator<Item = (&'a Clip, Range<i64>)>,
+    parents: impl Iterator<Item = &'a Clip>,
+) -> Result<Frames, String> {
+    let end = shot.duration.0;
+    let mut spans = Vec::new();
+    for (clip, rest) in drawn {
+        let layer = Layer::new(clip, shot.resolution)?;
+        spans.append(&mut layer.moves_as_one(clip.content.title(), Purpose::Overlap));
+        // Individual letter motion makes this box unavailable. Only its
+        // arrival and departure change which pairs we can compare.
+        spans.extend([
+            layer.span(rest.start, rest.start),
+            layer.span(rest.end, rest.end),
+        ]);
+    }
+    for clip in parents {
+        let layer = Layer::new(clip, shot.resolution)?;
+        if layer.has_all_keys_inside() {
+            spans.append(&mut layer.moves_as_one(None, Purpose::Overlap));
+        } else {
+            spans.push(0..end);
+        }
+    }
+    spans.sort_unstable_by_key(|span| span.start);
+    let (mut still, mut moving) = (Vec::new(), Vec::new());
+    let mut free = 0;
+    for span in spans.iter().chain([&(end..end)]) {
+        let (from, to) = (span.start.min(end), span.end.min(end));
+        if free < from {
+            still.push(free..free + 1);
+            free = from;
+        }
+        if free < to {
+            moving.push(free..to);
+            free = to;
+        }
+    }
+    Ok(Frames { still, moving })
+}
+
 /// The longest run of frames from 0 to `end` that no span covers, or the later
 /// of two equal ones. An empty span covers nothing but still splits a run.
 fn longest_gap(spans: &mut [Range<i64>], end: i64) -> Option<Range<i64>> {
@@ -299,6 +347,14 @@ fn longest_gap(spans: &mut [Range<i64>], end: i64) -> Option<Range<i64>> {
         free = free.max(span.end);
     }
     longest
+}
+
+/// Retiming must preserve even a flat key. Overlap checks only need
+/// another sample when a layer changes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Retime,
+    Overlap,
 }
 
 /// A layer's place in the shot. Its own frames count from its start.
@@ -330,6 +386,13 @@ impl<'a> Layer<'a> {
         self.start + self.length
     }
 
+    /// Whether nothing is keyed before the layer starts or after it ends. A
+    /// parent also carries its layers while it is not on the timeline.
+    fn has_all_keys_inside(&self) -> bool {
+        (curves(self.clip).flat_map(|curve| &curve.keyframes))
+            .all(|key| (0..self.length).contains(&key.at.0))
+    }
+
     /// The frames of the shot that show the layer's frames `from..to`.
     fn span(&self, from: i64, to: i64) -> Range<i64> {
         self.start + from.clamp(0, self.length)..self.start + to.clamp(0, self.length)
@@ -345,6 +408,22 @@ impl<'a> Layer<'a> {
     /// Where the layer changes. Its start, its end and each key split a still
     /// part, so whatever moves with the ending is never inside one.
     fn moves(&self, title: Option<&Title>) -> Vec<Range<i64>> {
+        let mut spans = self.moves_as_one(title, Purpose::Retime);
+        if let Some(title) = title {
+            // More letters take longer to arrive and to leave.
+            match title.text_at_rest(TimeCode(self.length), self.resolution) {
+                Some(rest) => {
+                    spans.push(self.span(0, *rest.start()));
+                    spans.push(self.span(rest.end() + 1, self.length));
+                }
+                None => spans.push(self.span(0, self.length)),
+            }
+        }
+        spans
+    }
+
+    /// The same, but for letters that move on their own.
+    fn moves_as_one(&self, title: Option<&Title>, purpose: Purpose) -> Vec<Range<i64>> {
         if matches!(
             self.clip.content,
             ClipContent::Model(_) | ClipContent::Particles(_)
@@ -368,20 +447,20 @@ impl<'a> Layer<'a> {
                     self.length,
                 ));
             }
-            // More letters take longer to arrive and to leave.
-            match title.text_at_rest(TimeCode(self.length), self.resolution) {
-                Some(rest) => {
-                    spans.push(self.span(0, *rest.start()));
-                    spans.push(self.span(rest.end() + 1, self.length));
-                }
-                None => spans.push(self.span(0, self.length)),
-            }
         }
         for curve in curves(self.clip) {
-            spans.extend(pieces(curve).map(|piece| match piece.value {
-                Some(_) => self.span(piece.from, piece.from),
-                None => self.moving(piece.from, piece.to),
-            }));
+            let mut held = None;
+            for piece in pieces(curve) {
+                match piece.value {
+                    Some(value) if purpose == Purpose::Overlap && held == Some(value) => continue,
+                    Some(_) => spans.push(self.span(piece.from, piece.from)),
+                    None => spans.push(self.moving(piece.from, piece.to)),
+                }
+                held = piece.value;
+            }
+            if purpose == Purpose::Overlap {
+                continue;
+            }
             // Keep every key of a protected entrance and exit in place, even
             // where the curve is flat between two of them.
             if let Some(protected) = fitted_bounds(curve) {
@@ -435,7 +514,7 @@ impl<'a> Layer<'a> {
 /// The title of a layer with the copy's words in place. A pause that showed the
 /// full original name may show only the first word of its replacement, so this
 /// uses the same refit as the edit.
-fn titled<'a>(clip: &'a Clip, change: Option<&Field>) -> Option<Cow<'a, Title>> {
+pub(super) fn titled<'a>(clip: &'a Clip, change: Option<&Field>) -> Option<Cow<'a, Title>> {
     let title = clip.content.title()?;
     match change {
         Some(Field::Text { value, .. }) if value.as_str() != title.text.as_ref() => {
@@ -488,7 +567,7 @@ fn pieces(curve: &AutomationCurve) -> impl Iterator<Item = Piece> {
 }
 
 /// Every curve that a copied layer keeps, on or off.
-fn curves(clip: &Clip) -> impl Iterator<Item = &AutomationCurve> {
+pub(super) fn curves(clip: &Clip) -> impl Iterator<Item = &AutomationCurve> {
     let title = clip.content.title();
     let words = title.and_then(|title| title.words_revealed_curve.as_deref());
     let spacing = title.and_then(|title| title.lettering.as_ref()?.spacing_curve.as_ref());

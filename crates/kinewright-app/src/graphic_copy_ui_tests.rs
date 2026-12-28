@@ -1038,6 +1038,44 @@ fn a_name_over_a_score_warns_until_it_is_shortened() {
 }
 
 #[test]
+fn a_name_that_meets_a_score_only_as_it_arrives_warns_with_that_frame() {
+    let mut moving = card();
+    let sets = &mut moving.composites[0].tracks[3].clips[0];
+    let mut rise = sets.effects[0].clone();
+    rise.id = EffectId(2);
+    rise.parameters.clear();
+    let keys = [(0, 0), (20, -40)].map(|(at, value)| kinewright_core::Keyframe {
+        at: TimeCode(at),
+        value,
+        interpolation: kinewright_core::KeyframeInterpolation::Linear,
+        tangent_in: 0,
+        tangent_out: 0,
+    });
+    let curve = kinewright_core::AutomationCurve {
+        motion: None,
+        keyframes: keys.into(),
+    };
+    rise.keyframes.insert("y_percent".to_owned(), curve);
+    sets.effects.push(rise);
+    moving.validate().expect("the fixture is a legal project");
+
+    let mut bench = Bench::open_on(moving);
+    bench.fill(WINNER, FITS);
+    assert_eq!(bench.notice(), None);
+    bench.fill(WINNER, TOO_WIDE);
+    let hold = bench.dialog().hold.clone().expect("it holds still");
+    let plan = bench.dialog().planned.as_ref().unwrap().plan.as_ref();
+    let at = plan.unwrap().text_overlaps[0].at;
+    assert!(TimeCode::ZERO < at && at < hold.start, "{at} {hold:?}");
+    let expected =
+        format!("“Winner surname” and “Winner sets” may overlap at frame {at} of the copy.");
+    let notice = bench.notice().expect("it reaches the score");
+    assert!(notice.starts_with(&expected), "{notice}");
+    bench.fill(WINNER, FITS);
+    assert_eq!(bench.notice(), None);
+}
+
+#[test]
 fn a_copy_with_a_warning_is_placed_as_typed_and_one_undo_takes_it_back() {
     let mut bench = Bench::open_on(card());
     let before = bench.document();
