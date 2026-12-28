@@ -28,6 +28,12 @@ impl Ja1EditingSession {
                 .filter(|(id, _)| **id != bundle.manual_branch_id)
                 .map(|(_, r)| r.clone()),
         );
+        roots.extend(
+            bundle
+                .checkpoint(bundle.manual_branch_id())?
+                .take_map_revision_ref
+                .clone(),
+        );
         for reference in &bundle.acknowledged_evidence()? {
             if reference.record_kind == RecordKind::OwnedEvidence
                 && let Ok(bytes) = bundle.store.read_copy_evidence(reference, true)

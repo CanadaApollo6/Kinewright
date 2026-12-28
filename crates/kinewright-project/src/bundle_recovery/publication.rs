@@ -466,6 +466,12 @@ pub(super) fn validate(
             }};
         }
         match reference.record_kind {
+            RecordKind::TakeMap => {
+                payload!(crate::take_choice::TakeMap);
+            }
+            RecordKind::TakeEvidence => {
+                payload!(crate::take_choice::TakeEvidence);
+            }
             RecordKind::VersionIndex => {
                 control!(crate::studio_records::VersionIndex);
             }
@@ -621,7 +627,7 @@ pub(super) fn validate(
             }
             RecordKind::ReceiptIndex => {
                 let value = control!(crate::receipts::ReceiptLedger);
-                super::validate_switch_receipts(
+                super::validate_receipt_bindings(
                     namespace,
                     &value,
                     &manifest,

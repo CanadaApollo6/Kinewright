@@ -859,6 +859,7 @@ pub enum MetadataChange {
 pub enum MetadataResult {
     Snapshot(SnapshotKey),
     Editorial,
+    Reading(ObjectRef),
     Feedback(ObjectRef),
     Voice(NoteId),
     Batch(FeedbackBatchId),
@@ -869,7 +870,7 @@ impl MetadataResult {
     pub fn references(&self) -> Vec<ObjectRef> {
         match self {
             Self::Snapshot(key) => vec![key.input_manifest_ref.clone()],
-            Self::Feedback(r) => vec![r.clone()],
+            Self::Feedback(r) | Self::Reading(r) => vec![r.clone()],
             _ => vec![],
         }
     }

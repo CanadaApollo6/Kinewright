@@ -321,6 +321,9 @@ impl ReceiptLedger {
                         return Err(BundleError::Corrupt("switch result identity/kind".into()));
                     }
                 }
+                ReceiptResult::Metadata {
+                    result: crate::studio_records::MetadataResult::Reading(reference),
+                } => crate::studio_records::kind(reference, RecordKind::TakeMap)?,
                 ReceiptResult::Edit { checkpoint_ref, .. }
                     if checkpoint_ref.record_kind != RecordKind::BranchCheckpoint =>
                 {

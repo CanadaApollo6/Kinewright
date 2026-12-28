@@ -175,6 +175,7 @@ pub(crate) fn base_apis() -> BTreeMap<String, u32> {
 pub(crate) fn supported_apis() -> BTreeMap<String, u32> {
     let mut apis = base_apis();
     apis.insert("studio".into(), 1);
+    apis.insert("take-choice".into(), 1);
     apis.insert("orchestration".into(), 1);
     apis.insert("manual-switch".into(), 1);
     apis.insert("host-switch".into(), 1);
@@ -314,7 +315,7 @@ fn decode_for_read<T: DeserializeOwned>(
     drop(shadow);
     Ok(value.hold(typed))
 }
-fn validate_switch_receipts(
+fn validate_receipt_bindings(
     namespace: &ProjectNamespace,
     ledger: &crate::receipts::ReceiptLedger,
     manifest: &StoreManifest,
@@ -326,6 +327,37 @@ fn validate_switch_receipts(
         return Err(BundleError::Unsupported("host-switch declaration".into()));
     }
     for receipt in ledger.detailed.iter().chain(&ledger.retired) {
+        if let crate::receipts::ReceiptResult::Metadata {
+            result: crate::studio_records::MetadataResult::Reading(reference),
+        } = &receipt.result
+        {
+            let map = read_record::<crate::take_choice::TakeMap>(
+                namespace, reference, usage, fields, limits,
+            )?;
+            let evidence = read_record::<crate::take_choice::TakeEvidence>(
+                namespace,
+                &map.evidence,
+                usage,
+                fields,
+                limits,
+            )?;
+            let original = read_record::<BranchCheckpoint>(
+                namespace,
+                &evidence.choice.expected_checkpoint,
+                usage,
+                fields,
+                limits,
+            )?;
+            let _scratch = StorageReservation::reserve(
+                usage,
+                limits,
+                0,
+                crate::take_choice::PAGE_BYTES * 2,
+                false,
+                u64::MAX,
+            )?;
+            map.verify_receipt(receipt, &evidence.choice, &original)?;
+        }
         if let crate::receipts::ReceiptResult::Switch { result } = &receipt.result {
             for branch in [&result.old, &result.new] {
                 let checkpoint = read_record::<BranchCheckpoint>(
@@ -658,6 +690,7 @@ fn account_graph_storage(
         limits,
         memo,
     )?;
+    crate::take_choice::validate_inventory(&accounted.objects)?;
     let inventory_bytes = namespace
         .read(&inventory_path()?, limits.control_bytes)?
         .map_or(0, |b| b.len() as u64);
@@ -959,6 +992,12 @@ pub(crate) fn read_graph<N: Borrow<ProjectNamespace>>(
             }};
         }
         match reference.record_kind {
+            RecordKind::TakeMap => {
+                admit!(crate::take_choice::TakeMap);
+            }
+            RecordKind::TakeEvidence => {
+                admit!(crate::take_choice::TakeEvidence);
+            }
             RecordKind::VersionIndex => {
                 admit!(crate::studio_records::VersionIndex);
             }
@@ -1078,7 +1117,14 @@ pub(crate) fn read_graph<N: Borrow<ProjectNamespace>>(
             }
             RecordKind::ReceiptIndex => {
                 let value = admit!(crate::receipts::ReceiptLedger);
-                validate_switch_receipts(namespace, &value, &manifest, usage, &mut fields, limits)?;
+                validate_receipt_bindings(
+                    namespace,
+                    &value,
+                    &manifest,
+                    usage,
+                    &mut fields,
+                    limits,
+                )?;
             }
             RecordKind::IssuerState => {
                 let _value =

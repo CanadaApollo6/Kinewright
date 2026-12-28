@@ -64,7 +64,7 @@ pub(crate) enum PublicationView<'a> {
     Frozen(
         &'a crate::ProjectAttachment,
         &'a crate::operation_actor::AcceptedCut,
-        &'a BTreeSet<ObjectRef>,
+        &'a crate::bundle_records::BranchId,
     ),
 }
 impl PublicationView<'_> {
@@ -110,8 +110,8 @@ impl PublicationView<'_> {
         if let Self::Selection(selection) = self {
             sources.insert(selection.restore.checkpoint.owner_ref.clone());
         }
-        if let Self::Frozen(_, _, references) = self {
-            sources.extend(references.iter().cloned());
+        if let Self::Frozen(_, _, source) = self {
+            sources.insert(bundle.checkpoint(source)?.owner_ref.clone());
         }
         let bindings = crate::operation_publication::bindings(&bundle.store, &sources, inputs)?;
         match self {
@@ -739,13 +739,13 @@ impl BundleCommit {
         bundle: &mut ProjectBundle,
         attachment: &crate::ProjectAttachment,
         cut: &crate::operation_actor::AcceptedCut,
-        sources: &BTreeSet<ObjectRef>,
+        source: &crate::bundle_records::BranchId,
         inputs: &ObjectRef,
         branch: &crate::bundle_records::BranchId,
     ) -> Result<BundleSaveReport, BundleError> {
         Self::publish_branch_impl(
             bundle,
-            Some(PublicationView::Frozen(attachment, cut, sources)),
+            Some(PublicationView::Frozen(attachment, cut, source)),
             inputs,
             branch,
             None,
@@ -936,14 +936,28 @@ impl BundleCommit {
             let mut checkpoint = prior
                 .clone()
                 .ok_or_else(|| BundleError::Corrupt("metadata checkpoint missing".into()))?;
-            if stream
+            let reading = bundle
+                .pending_metadata
                 .as_ref()
-                .is_some_and(|next| checkpoint.stream.as_ref() != Some(next))
+                .and_then(|m| m.take_map.as_ref());
+            if let Some(map) = reading {
+                if checkpoint.take_map_revision_ref.is_some()
+                    || branch_id != &bundle.manual_branch_id
+                {
+                    return Err(BundleError::HistoryChanged);
+                }
+                checkpoint.take_map_revision_ref = Some(map.clone());
+            }
+            if reading.is_some()
+                || stream
+                    .as_ref()
+                    .is_some_and(|next| checkpoint.stream.as_ref() != Some(next))
                 || checkpoint.input_manifest_ref != *inputs
             {
                 // Binding or renewing an empty stream accepts no edit. Keep the
                 // person's submitted-note head while publishing the new stream.
-                if checkpoint.input_manifest_ref != *inputs
+                if reading.is_some()
+                    || checkpoint.input_manifest_ref != *inputs
                     || stream.as_ref().is_some_and(|next| next.sequence() != 0)
                 {
                     checkpoint.head_id = HeadId::fresh()?;
@@ -963,6 +977,12 @@ impl BundleCommit {
         } else {
             let view = view.ok_or(BundleError::HistoryBarrierInvariant)?;
             let owner = view.seal(bundle, inputs, prior.as_ref())?;
+            let take_map = match view {
+                PublicationView::Selection(selection) => Some(&selection.restore.checkpoint),
+                PublicationView::Frozen(_, _, source) => Some(bundle.checkpoint(source)?),
+                _ => prior.as_ref(),
+            }
+            .and_then(|checkpoint| checkpoint.take_map_revision_ref.clone());
             let continuity = match view {
                 PublicationView::Continuity(_, source) => {
                     prior.as_ref().is_some_and(|p| p.identity == source)
@@ -972,6 +992,7 @@ impl BundleCommit {
             let head = if continuity
                 || prior.as_ref().is_some_and(|p| {
                     p.identity == owner.identity
+                        && p.take_map_revision_ref == take_map
                         && p.input_manifest_ref == *inputs
                         && p.stream == stream
                 }) {
@@ -994,7 +1015,7 @@ impl BundleCommit {
                         .or_else(|| manual_batch.last().map(|e| e.id.clone()))
                         .or_else(|| bundle.pending_command.as_ref().map(|e| e.id.clone()))
                         .or_else(|| prior.as_ref().and_then(|p| p.command_cut.clone())),
-                    take_map: None,
+                    take_map,
                     stream,
                 },
                 &owner,
