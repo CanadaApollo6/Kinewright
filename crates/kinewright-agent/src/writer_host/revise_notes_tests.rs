@@ -94,6 +94,7 @@ enum Recut {
     Insert,
     Overwrite,
     Scripted,
+    Exposure,
 }
 fn recut_notes() -> RecutNotes {
     recut_notes_for(Recut::Close)
@@ -156,6 +157,15 @@ fn recut_notes_for(case: Recut) -> RecutNotes {
         panic!("RECUT_TWO_USES")
     };
     let (opening, close) = (opening.id, close.id);
+    if matches!(case, Recut::Exposure) {
+        recut_save(
+            &f,
+            vec![Operation::AddEffect {
+                clip: opening,
+                effect: recut_exposure(-100),
+            }],
+        );
+    }
     let version = s5_review_version(&f.host);
     let occurrences = recut_session(&f, |owner| {
         let bundle = owner.review_bundle().unwrap();
@@ -269,7 +279,7 @@ fn recut_notes_for(case: Recut) -> RecutNotes {
     if matches!(case, Recut::Both) {
         revision_refs.push(shorten.0.clone());
     }
-    if matches!(case, Recut::Scripted) {
+    if matches!(case, Recut::Scripted | Recut::Exposure) {
         configure_director(&f);
     } else {
         // As in c5_tests, select a real Director without launching it.
