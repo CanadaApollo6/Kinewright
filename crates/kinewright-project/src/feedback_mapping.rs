@@ -51,8 +51,9 @@ pub struct MappedFeedback {
 impl MappedFeedback {
     /// The clip in the candidate that is the very use the comment was put on,
     /// when both cuts have it directly on the main timeline and it shows the
-    /// marked frame once. A piece of a later split is not that use, whatever
-    /// its clip ID. Evidence only: it does not allow an edit.
+    /// marked frame once. A piece of a recorded split is not that use, whatever
+    /// its clip ID. An overwrite records no split, so the first piece it leaves
+    /// still counts. Evidence only: it does not allow an edit.
     #[must_use]
     pub fn same_placement(&self) -> Option<ClipId> {
         self.same_placement
