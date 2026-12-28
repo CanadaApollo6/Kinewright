@@ -37,6 +37,17 @@ pub struct MappedFrame {
     pub frame: i64,
 }
 
+/// The marked source frame maps once in the candidate. Both cuts place
+/// that use of the recording directly on a main timeline video track.
+/// A split gives each piece a new identity. Speed curves can skip frames
+/// between identical source bounds, so neither cut may use one here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetainedPlacement {
+    pub clip: ClipId,
+    /// Compares source in and out points only. Speed, effects and visibility can differ.
+    pub same_source_range: bool,
+}
+
 pub struct MappedFeedback {
     pub resolution: CommentResolution,
     pub candidates: Vec<MappedFrame>,
@@ -44,7 +55,16 @@ pub struct MappedFeedback {
     pub original_frame_proof: ObjectRef,
     /// A proposal only. The saved strokes and frame proof remain untouched.
     pub proposed_points: Option<Vec<[f64; 2]>>,
+    same_placement: Option<RetainedPlacement>,
     _pin: crate::store::StorePin,
+}
+
+impl MappedFeedback {
+    /// Evidence about the selected use of the recording. Grants no edit rights.
+    #[must_use]
+    pub fn same_placement(&self) -> Option<RetainedPlacement> {
+        self.same_placement
+    }
 }
 
 impl ProjectBundle {
@@ -151,6 +171,7 @@ impl ProjectBundle {
             original_frame: revision.anchor.frame,
             original_frame_proof: revision.frame_proof_ref.clone(),
             proposed_points: None,
+            same_placement: None,
             _pin: pin,
         };
         let Some(target) = &revision.anchor.target else {
@@ -306,6 +327,19 @@ impl ProjectBundle {
             [_] => TemporalStatus::Mapped,
             _ => TemporalStatus::Ambiguous,
         };
+        if source_mapping
+            && let [one] = result.candidates.as_slice()
+            && new_lineage.occurrences.get(&one.clip) == Some(occurrence)
+            && let Some(before) = main_video_clip(&origin, target.local_clip_id)
+            && let Some(after) = main_video_clip(&candidate, one.clip)
+            && before.time_remap.is_none()
+            && after.time_remap.is_none()
+        {
+            result.same_placement = Some(RetainedPlacement {
+                clip: one.clip,
+                same_source_range: before.source_range == after.source_range,
+            });
+        }
         if result.resolution.temporal == TemporalStatus::Removed {
             result.resolution.spatial = SpatialStatus::Removed;
         } else if source_mapping && let [one] = result.candidates.as_slice() {
@@ -347,6 +381,17 @@ impl ProjectBundle {
         }
         Ok(result)
     }
+}
+
+fn main_video_clip(document: &Document, clip: ClipId) -> Option<&Clip> {
+    document
+        .timelines()
+        .find(|timeline| timeline.id == MAIN_TIMELINE)?
+        .tracks
+        .iter()
+        .filter(|track| track.kind == TrackKind::Video)
+        .flat_map(|track| &track.clips)
+        .find(|each| each.id == clip)
 }
 
 /// The footage in the picture at a main-timeline frame, bottom to top, with

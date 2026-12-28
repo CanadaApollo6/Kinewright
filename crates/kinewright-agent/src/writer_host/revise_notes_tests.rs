@@ -89,6 +89,10 @@ enum Recut {
     Close,
     Both,
     Nested,
+    Trim,
+    Split,
+    Insert,
+    Overwrite,
     Scripted,
 }
 fn recut_notes() -> RecutNotes {
@@ -230,6 +234,36 @@ fn recut_notes_for(case: Recut) -> RecutNotes {
                 clips: vec![close],
             }],
         );
+    }
+    if matches!(case, Recut::Trim) {
+        recut_save(
+            &f,
+            vec![Operation::TrimClip {
+                clip: close,
+                new_source: TimeCode::ZERO..TimeCode(18),
+            }],
+        );
+    }
+    if matches!(case, Recut::Split | Recut::Insert | Recut::Overwrite) {
+        let at = TimeCode(34);
+        let edit = if matches!(case, Recut::Split) {
+            Operation::SplitClip { clip: close, at }
+        } else {
+            Operation::ThreePointEdit {
+                track: TrackId(1),
+                asset: recording.id,
+                source_in: Some(TimeCode::ZERO),
+                source_out: Some(TimeCode(2)),
+                timeline_in: Some(at),
+                timeline_out: None,
+                mode: if matches!(case, Recut::Insert) {
+                    kinewright_core::ThreePointMode::Insert
+                } else {
+                    kinewright_core::ThreePointMode::Overwrite
+                },
+            }
+        };
+        recut_save(&f, vec![edit]);
     }
     let mut revision_refs = vec![lift.0.clone()];
     if matches!(case, Recut::Both) {
@@ -426,6 +460,7 @@ fn recut_note_reaches_the_director_untouched_and_alone() {
     let target = &note["target"];
     assert_eq!(target["status"], "mapped", "RECUT_NOTE_TARGET");
     assert_eq!(target["spatial"], "exact");
+    assert_eq!(target["placement"], "same_use_and_range");
     assert_eq!(target["clip_id"], r.close.0);
     assert_eq!(target["frame"], 30);
     assert_eq!(target["track_id"], 1);
@@ -433,6 +468,37 @@ fn recut_note_reaches_the_director_untouched_and_alone() {
         target["asset_id"],
         recut_document(&r.f).clip(r.close).unwrap().asset.0
     );
+}
+
+#[test]
+fn recut_note_distinguishes_the_marked_frame_from_the_whole_shot() {
+    for (case, tail_start) in [
+        (Recut::Trim, None),
+        (Recut::Split, Some(18)),
+        (Recut::Insert, Some(18)),
+        (Recut::Overwrite, Some(20)),
+    ] {
+        let r = recut_notes_for(case);
+        let doc = recut_document(&r.f);
+        let piece = doc.clip(r.close).unwrap();
+        assert_eq!(piece.source_range.end.0, 18);
+        let tail = doc.tracks[0].clips.iter().find(|clip| {
+            clip.id != piece.id && clip.asset == piece.asset && clip.source_range.end.0 == 24
+        });
+        assert_eq!(tail.map(|clip| clip.source_range.start.0), tail_start);
+        let note = &r.prompt["data"]["notes"][0];
+        assert_eq!(note["anchor"]["frame"], 38);
+        let target = &note["target"];
+        assert_eq!(target["status"], "mapped");
+        assert_eq!(target["frame"], 30);
+        assert_eq!(target["clip_id"], r.close.0);
+        let placement = if tail_start.is_some() {
+            "frame_only"
+        } else {
+            "same_use_changed_range"
+        };
+        assert_eq!(target["placement"], placement);
+    }
 }
 
 #[test]
@@ -491,6 +557,8 @@ fn recut_note_locations_fit_or_drop_as_a_group() {
     assert_eq!(notes.len(), 2);
     assert_eq!(notes[0]["target"]["status"], "mapped");
     assert_eq!(notes[1]["target"]["status"], "exact");
+    assert_eq!(notes[0]["target"]["placement"], "same_use_and_range");
+    assert_eq!(notes[1]["target"]["placement"], "same_use_changed_range");
     for note in notes {
         note.as_object_mut().unwrap().remove("target");
     }

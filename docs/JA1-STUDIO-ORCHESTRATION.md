@@ -774,7 +774,7 @@ Abandoned branch maps never enter the candidate. Commit head, history and lineag
 
 Inserts, overwrites, moves that overwrite other clips and pastes can split several placements in one operation.
 Each surviving piece descends from its own original placement, including a left piece that keeps the old clip ID.
-A replacement gets a new occurrence even when its clip ID, recording and frames match the deleted shot.
+An overwrite that deletes a shot creates a new occurrence even when the inserted shot has the same ID, recording and frames.
 Replay keeps the creation ordinals earlier writers assigned to newly allocated IDs across the batch. It assigns
 additional ordinals to retained prefixes and reused IDs after those results. A saved history that already folded
 a cut into its baseline can only supply the ancestry that writer recorded. If replay assigns a fresh occurrence
@@ -799,11 +799,25 @@ When the editor selected a layer, `target` describes that mark on the task's can
 Only a unique, in-scope match gives a main timeline frame, track, clip and asset. For example,
 trimming eight frames from the opening can move a note on the second use of a recording from
 frame 38 to frame 30. The anchor still says 38. Check `target.spatial` separately for a drawing.
-A frame match gives no authority to edit a shot.
+For a unique location, `target.placement` tells the Director how much of the match Studio can verify.
+
+| Placement | What the host verified |
+| --- | --- |
+| `same_use_and_range` | The same use of the recording still has both original source endpoints. It may have moved. |
+| `same_use_changed_range` | The same use remains and at least one source endpoint changed, as with a trim. |
+| `frame_only` | Studio located the marked frame. The shot may have split, even if the piece kept the old clip ID. |
+
+For example, an insert can split the marked shot. Extending the first piece back to its original
+length leaves it a separate piece. A speed curve in either version also limits the match to
+`frame_only` because it can skip or repeat frames between the same endpoints.
+
+`ReplaceClip` and `FitToFill` edit an existing placement in place. If both versions show the marked
+frame from the same recording, Studio compares the two source ranges. Matching endpoints tell
+you nothing about changes to constant speed, effects, mattes or visibility. A match grants no edit rights.
 
 Studio withholds coordinates for a mark inside a nested shot. The shot's track and the main
 timeline frame belong to different timelines. Studio also withholds coordinates if the candidate
-has advanced, the task has edits in its history or the live attempt no longer matches.
+has advanced, the task has applied edits or the live attempt no longer matches.
 Recreating a clip with the same ID and timing cannot restore the original mark.
 An ambiguous, removed or unresolved mark carries only its status. General notes have no target.
 When the added locations would exceed the 256 KiB input limit, Studio omits them as a group

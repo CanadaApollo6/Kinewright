@@ -6,12 +6,19 @@ use kinewright_project::{
     bundle::{LoadedBundle, ProjectBundle},
     bundle_records::{BranchId, ObjectRef, RecordKind},
     c0_fixtures::build_c0_fixture_pair,
-    feedback_mapping::{FeedbackBeatOwner, MappedFrame},
+    feedback_mapping::{FeedbackBeatOwner, MappedFeedback, MappedFrame, RetainedPlacement},
     receipts::{CommandId, ReceiptLookup, ReceiptResult},
     store::SealedObject,
     studio_records::*,
 };
 use std::path::Path;
+
+fn same_range(clip: kinewright_core::ClipId) -> RetainedPlacement {
+    RetainedPlacement {
+        clip,
+        same_source_range: true,
+    }
+}
 
 fn metadata(b: &mut ProjectBundle, scope: MetadataScope, change: MetadataChange) -> MetadataResult {
     let id = CommandId {
@@ -202,6 +209,11 @@ fn s3_old_feedback_reverse_split_ancestry() {
             frame: 8
         }]
     );
+    assert_eq!(
+        restored.same_placement(),
+        None,
+        "S3_REJOINED_PARENT_IS_NOT_THE_MARKED_PIECE"
+    );
     core.request(Command::Redo).unwrap();
     owner.save_branch(&branch, &core).unwrap();
     let redone = owner
@@ -215,6 +227,7 @@ fn s3_old_feedback_reverse_split_ancestry() {
             frame: 8
         }]
     );
+    assert_eq!(redone.same_placement(), Some(same_range(child)));
     // The surviving left half predates this note on the right half.
     apply(&core, Operation::DeleteClip { clip: child });
     owner.save_branch(&branch, &core).unwrap();
@@ -262,9 +275,25 @@ fn s3_old_feedback_mapping() {
         .unwrap();
     drop(baseline);
     let core = open_branch(&b, &branch);
+    let mut general = original_revision.clone();
+    general.comment_id = CommentId::fresh().unwrap();
+    general.anchor.target = None;
+    let MetadataResult::Feedback(general) = metadata(
+        &mut b,
+        MetadataScope::Feedback,
+        MetadataChange::SaveFeedback(general),
+    ) else {
+        panic!("general note")
+    };
+    let unchosen = b
+        .resolve_feedback(&request(&b, &general, &branch), None)
+        .unwrap();
+    assert!(unchosen.candidates.is_empty());
+    assert_eq!(unchosen.same_placement(), None);
     let exact = b
         .resolve_feedback(&request(&b, &original, &branch), None)
         .unwrap();
+    assert_eq!(exact.same_placement(), Some(same_range(clip)));
     assert_eq!(
         (exact.resolution.temporal, exact.resolution.spatial),
         (TemporalStatus::Exact, SpatialStatus::Exact)
@@ -282,6 +311,7 @@ fn s3_old_feedback_mapping() {
         .resolve_feedback(&request(&b, &original, &branch), None)
         .unwrap();
     assert_eq!(moved.candidates[0].frame, 38);
+    assert_eq!(moved.same_placement(), Some(same_range(clip)));
     assert_eq!(
         (moved.resolution.temporal, moved.resolution.spatial),
         (TemporalStatus::Mapped, SpatialStatus::Exact)
@@ -290,7 +320,7 @@ fn s3_old_feedback_mapping() {
         &core,
         Operation::TrimClip {
             clip,
-            new_source: TimeCode(2)..TimeCode(10),
+            new_source: TimeCode(2)..TimeCode(12),
         },
     );
     b.save_branch(&branch, &core).unwrap();
@@ -299,6 +329,13 @@ fn s3_old_feedback_mapping() {
         .unwrap();
     assert_eq!(trimmed.candidates[0].frame, 38);
     assert_eq!(trimmed.resolution.temporal, TemporalStatus::Mapped);
+    assert_eq!(
+        trimmed.same_placement(),
+        Some(RetainedPlacement {
+            clip,
+            same_source_range: false
+        })
+    );
     apply(
         &core,
         Operation::SplitClip {
@@ -312,6 +349,7 @@ fn s3_old_feedback_mapping() {
         .unwrap();
     assert_eq!(split.candidates[0].frame, 38);
     assert_eq!(split.resolution.temporal, TemporalStatus::Mapped);
+    assert_eq!(split.same_placement(), None);
     core.request(Command::Undo).unwrap();
     b.save_branch(&branch, &core).unwrap();
     assert_eq!(
@@ -485,6 +523,11 @@ fn s3_old_feedback_mapping() {
             Some(&Beats(vec![MappedFrame { clip, frame: 6 }])),
         )
         .unwrap();
+    assert_eq!(
+        replacement.same_placement(),
+        None,
+        "S3_BEAT_ON_A_REUSED_CLIP_ID_IS_NOT_THE_PLACEMENT"
+    );
     assert_eq!(
         (
             replacement.resolution.temporal,
@@ -669,10 +712,13 @@ impl Commented {
         let history = self.core.export_history().unwrap();
         history.history().document.tracks[0].clips[0].clone()
     }
-    fn resolve(&mut self) -> (TemporalStatus, Vec<i64>) {
+    fn mapped(&mut self) -> MappedFeedback {
         self.bundle.save_branch(&self.branch, &self.core).unwrap();
         let request = request(&self.bundle, &self.comment, &self.branch);
-        let mapped = self.bundle.resolve_feedback(&request, None).unwrap();
+        self.bundle.resolve_feedback(&request, None).unwrap()
+    }
+    fn resolve(&mut self) -> (TemporalStatus, Vec<i64>) {
+        let mapped = self.mapped();
         let frames = mapped.candidates.iter().map(|place| place.frame).collect();
         (mapped.resolution.temporal, frames)
     }
@@ -686,6 +732,130 @@ impl Commented {
             },
         );
     }
+}
+
+/// One frame still showing does not mean the marked placement is still whole.
+#[test]
+fn a_split_keeps_the_marked_frame_but_not_the_marked_placement() {
+    let mut story = Commented::new("s3-split-placement");
+    let clip = story.clip;
+    let at = TimeCode(10);
+    apply(&story.core, Operation::SplitClip { clip, at });
+    let split = story.mapped();
+    assert_eq!(split.resolution.temporal, TemporalStatus::Exact);
+    assert_eq!(split.candidates, [MappedFrame { clip, frame: 8 }]);
+    assert_eq!(
+        split.same_placement(),
+        None,
+        "S3_ONE_FRAME_AFTER_A_SPLIT_IS_NOT_THE_PLACEMENT"
+    );
+    drop(split);
+    core_undo(&story.core);
+    assert_eq!(story.mapped().same_placement(), Some(same_range(clip)));
+}
+
+#[test]
+fn a_marked_placement_is_only_known_directly_on_the_main_timeline() {
+    let mut story = Commented::new("s3-nested-placement");
+    let clip = story.clip;
+    let check = |mapped: MappedFeedback| {
+        assert_eq!(mapped.resolution.temporal, TemporalStatus::Exact);
+        assert_eq!(mapped.candidates, [MappedFrame { clip, frame: 8 }]);
+        assert_eq!(mapped.same_placement(), None);
+    };
+    story.make_shot(clip);
+    check(story.mapped());
+    // Marked inside the shot, then back on the main timeline as the same use.
+    let key = publish(&mut story.bundle, &story.branch);
+    story.comment = feedback(&mut story.bundle, key, clip);
+    core_undo(&story.core);
+    check(story.mapped());
+}
+
+#[test]
+fn a_speed_curve_in_either_cut_can_hide_changes_between_the_same_endpoints() {
+    let mut story = Commented::new("s3-remap-extremes");
+    let before = story.main_clip();
+    let clip = story.clip;
+    // Only three source frames survive. Frame 6 still appears at timeline frame 8.
+    let remap = serde_json::from_value(serde_json::json!({
+        "curve": { "keyframes": [
+            { "at": 0, "value": 0, "interpolation": "hold" },
+            { "at": 8, "value": 6_000, "interpolation": "hold" },
+            { "at": 9, "value": 11_000, "interpolation": "hold" }
+        ] },
+        "duration": 10
+    }))
+    .unwrap();
+    apply(&story.core, Operation::SetClipTimeRemap { clip, remap });
+    assert_eq!(story.main_clip().source_range, before.source_range);
+    let check = |mapped: MappedFeedback| {
+        assert_eq!(mapped.resolution.temporal, TemporalStatus::Exact);
+        assert_eq!(mapped.candidates, [MappedFrame { clip, frame: 8 }]);
+        assert_eq!(mapped.same_placement(), None);
+    };
+    check(story.mapped());
+    let key = publish(&mut story.bundle, &story.branch);
+    story.comment = feedback(&mut story.bundle, key, clip);
+    core_undo(&story.core);
+    check(story.mapped());
+}
+
+#[test]
+fn replacing_footage_in_place_preserves_the_use_of_the_recording() {
+    let mut story = Commented::new("s3-in-place");
+    let original = story.main_clip();
+    let clip = original.id;
+    let asset = original.asset;
+    apply(
+        &story.core,
+        Operation::FitToFill {
+            clip,
+            asset,
+            source: TimeCode(2)..TimeCode(10),
+        },
+    );
+    let fitted = story.mapped();
+    assert_eq!(fitted.candidates.len(), 1);
+    assert_eq!(
+        fitted.same_placement(),
+        Some(RetainedPlacement {
+            clip,
+            same_source_range: false,
+        })
+    );
+    drop(fitted);
+    apply(
+        &story.core,
+        Operation::ReplaceClip {
+            clip,
+            asset,
+            source: original.source_range,
+        },
+    );
+    let restored = story.mapped();
+    assert_eq!(restored.candidates, [MappedFrame { clip, frame: 8 }]);
+    assert_eq!(restored.same_placement(), Some(same_range(clip)));
+}
+
+#[test]
+fn a_placement_that_shows_the_marked_frame_twice_is_ambiguous() {
+    let mut story = Commented::new("s3-repeated-placement");
+    let remap = serde_json::from_value(serde_json::json!({
+        "curve": { "keyframes": [
+            { "at": 0, "value": 0, "interpolation": "linear" },
+            { "at": 10, "value": 10_000, "interpolation": "linear" },
+            { "at": 20, "value": 0, "interpolation": "linear" }
+        ] },
+        "duration": 20
+    }))
+    .unwrap();
+    let clip = story.clip;
+    apply(&story.core, Operation::SetClipTimeRemap { clip, remap });
+    let mapped = story.mapped();
+    assert_eq!(mapped.resolution.temporal, TemporalStatus::Ambiguous);
+    assert!(mapped.candidates.iter().all(|place| place.clip == clip));
+    assert_eq!(mapped.same_placement(), None);
 }
 
 /// Breaking a shot apart leaves copies of its clips in the film, so a comment
@@ -734,11 +904,26 @@ fn feedback_distinguishes_trimming_the_noted_frame_from_deleting_the_clip() {
             new_source: old.source_range.start..TimeCode(6),
         },
     );
-    assert_eq!(story.resolve(), (TemporalStatus::Unresolved, vec![]));
+    let trimmed = story.mapped();
+    assert_eq!(trimmed.resolution.temporal, TemporalStatus::Unresolved);
+    assert!(trimmed.candidates.is_empty());
+    assert_eq!(trimmed.same_placement(), None);
     core_undo(&story.core);
-    assert_eq!(story.resolve(), (TemporalStatus::Exact, vec![8]));
+    let restored = story.mapped();
+    assert_eq!(restored.resolution.temporal, TemporalStatus::Exact);
+    assert_eq!(
+        restored.candidates,
+        [MappedFrame {
+            clip: old.id,
+            frame: 8
+        }]
+    );
+    assert_eq!(restored.same_placement(), Some(same_range(old.id)));
     apply(&story.core, Operation::DeleteClip { clip: old.id });
-    assert_eq!(story.resolve(), (TemporalStatus::Removed, vec![]));
+    let deleted = story.mapped();
+    assert_eq!(deleted.resolution.temporal, TemporalStatus::Removed);
+    assert!(deleted.candidates.is_empty());
+    assert_eq!(deleted.same_placement(), None);
 }
 
 #[test]
@@ -968,6 +1153,11 @@ fn s3_old_feedback_mapping_take_replacement_and_removal() {
     let meaning = b
         .resolve_feedback(&target, Some(&Beats(vec![MappedFrame { clip, frame: 8 }])))
         .unwrap();
+    assert_eq!(
+        meaning.same_placement(),
+        None,
+        "S3_BEAT_ON_A_REPLACED_TAKE_IS_NOT_THE_PLACEMENT"
+    );
     assert_eq!(
         (meaning.resolution.temporal, meaning.resolution.spatial),
         (TemporalStatus::Mapped, SpatialStatus::Unresolved)
@@ -1203,4 +1393,47 @@ fn compound_head_overwrite_keeps_the_noted_picture_on_the_tail() {
     core_undo(&story.core);
     assert_eq!(story.main_clip().id, story.clip);
     assert_eq!(story.resolve(), (TemporalStatus::Exact, vec![8]));
+}
+
+#[test]
+fn extending_a_split_piece_back_to_both_source_endpoints_keeps_its_new_identity() {
+    let mut story = Commented::new("s3-restored-prefix");
+    let original = story.main_clip();
+    three_point(&story, kinewright_core::ThreePointMode::Insert, 10, 4);
+    let (insert, tail) = {
+        let history = story.core.export_history().unwrap();
+        let [left, insert, right] = history.history().document.tracks[0].clips.as_slice() else {
+            panic!("expected both pieces and the insert");
+        };
+        assert_eq!(left.id, original.id);
+        assert_eq!(left.source_range.end, right.source_range.start);
+        assert_eq!(right.timeline_start, TimeCode(15));
+        (insert.id, right.id)
+    };
+    apply(&story.core, Operation::DeleteClip { clip: insert });
+    apply(
+        &story.core,
+        Operation::TrimClip {
+            clip: original.id,
+            new_source: original.source_range.clone(),
+        },
+    );
+    {
+        let history = story.core.export_history().unwrap();
+        let doc = &history.history().document;
+        assert_eq!(
+            doc.clip(original.id).unwrap().source_range,
+            original.source_range
+        );
+        assert!(doc.clip(tail).is_some());
+    }
+    let mapped = story.mapped();
+    assert_eq!(
+        mapped.candidates,
+        [MappedFrame {
+            clip: original.id,
+            frame: 8
+        }]
+    );
+    assert_eq!(mapped.same_placement(), None);
 }
