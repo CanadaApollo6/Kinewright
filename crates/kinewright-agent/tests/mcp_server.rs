@@ -14074,6 +14074,8 @@ mod tracked_graphics;
 mod angle_cuts;
 #[path = "mcp_server/cut_neighborhoods.rs"]
 mod cut_neighborhoods;
+#[path = "mcp_server/continuity.rs"]
+mod continuity;
 #[path = "mcp_server/paste_clips.rs"]
 mod paste_clips;
 #[path = "mcp_server/project_decisions.rs"]
