@@ -39,12 +39,12 @@ pub struct MappedFrame {
 
 /// The marked source frame maps once in the candidate. Both cuts place
 /// that use of the recording directly on a main timeline video track.
-/// A recorded split gives each piece a new identity. An insert or overwrite
-/// can leave a shorter prefix with the original identity.
+/// A split gives each piece a new identity. Speed curves can skip frames
+/// between identical source bounds, so neither cut may use one here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetainedPlacement {
     pub clip: ClipId,
-    /// Compares source in and out points only. Timing and effects can differ.
+    /// Compares source in and out points only. Speed, effects and visibility can differ.
     pub same_source_range: bool,
 }
 
@@ -332,6 +332,8 @@ impl ProjectBundle {
             && new_lineage.occurrences.get(&one.clip) == Some(occurrence)
             && let Some(before) = main_video_clip(&origin, target.local_clip_id)
             && let Some(after) = main_video_clip(&candidate, one.clip)
+            && before.time_remap.is_none()
+            && after.time_remap.is_none()
         {
             result.same_placement = Some(RetainedPlacement {
                 clip: one.clip,
