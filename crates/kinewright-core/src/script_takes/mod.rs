@@ -66,12 +66,11 @@ pub struct TakeFacts {
     /// The same range with up to 100 ms of room on each side. It stops at the
     /// neighbouring words and at the ends of the recording.
     pub cut: Range<TimeCode>,
-    /// The longest silence between two words, and the word before it.
+    /// The first longest positive word gap and the preceding transcript index.
     pub longest_pause: Option<(TimeCode, usize)>,
     /// "Um" and "uh" that the script does not have.
     pub added_fillers: usize,
-    /// Word times are out of order, empty, outside the recording, or overlap a
-    /// word next to the take.
+    /// Word times run backwards, overlap beyond rounding, are empty or fall outside the recording.
     pub uncertain_timing: bool,
     /// The rest of the sentence on the sides where the take is cut from it.
     pub left_out_before: Option<LeftOut>,
@@ -200,7 +199,15 @@ impl<'a> TakeSearch<'a> {
         let ceiling = after.map_or(recording.duration, |word| word.source_start);
         let start = floor.max(TimeCode(words.start.0.saturating_sub(margin.0)));
         let end = ceiling.min(TimeCode(words.end.0.saturating_add(margin.0)));
-        let in_order = |pair: &[TranscriptWord]| pair[0].source_start <= pair[1].source_start;
+        // Recognition floors starts and ceils ends. Even at the edges of a
+        // take, two words meeting between frames can share one frame.
+        let nearby = &all[take.words.start.saturating_sub(1)..(take.words.end + 1).min(all.len())];
+        let in_order = |pair: &[TranscriptWord]| {
+            let (left, right) = (&pair[0], &pair[1]);
+            left.source_start <= right.source_start
+                && left.source_end <= right.source_end
+                && left.source_end.0 <= right.source_start.0.saturating_add(1)
+        };
         let fillers = |tokens: &[words::Token]| tokens.iter().filter(|t| t.is_filler()).count();
         let heard = &self.index.recordings[take.recording];
         let tokens = heard.span(&take.words);
@@ -220,14 +227,11 @@ impl<'a> TakeSearch<'a> {
             left_out_after: (take.cut_after).then(|| heard.left_out_after(tokens.end)),
             added_fillers: fillers(&heard.tokens[tokens])
                 .saturating_sub(fillers(&self.index.lines[line].tokens)),
-            uncertain_timing: said.iter().any(|word| word.source_start >= word.source_end)
-                || !said.windows(2).all(in_order)
-                || words.start < floor
-                || words.end > ceiling
-                || (before.into_iter().chain(said).chain(after)).any(|word| {
-                    word.source_start != inside(word.source_start)
-                        || word.source_end != inside(word.source_end)
-                }),
+            uncertain_timing: nearby.iter().any(|word| {
+                word.source_start >= word.source_end
+                    || word.source_start < TimeCode::ZERO
+                    || word.source_end > recording.duration
+            }) || !nearby.windows(2).all(in_order),
             words,
         }
     }

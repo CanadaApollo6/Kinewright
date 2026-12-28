@@ -145,6 +145,145 @@ fn a_wrong_number_is_explained_and_never_listed_as_a_take() {
 }
 
 #[test]
+fn the_first_longest_gap_names_its_words_on_the_recording_clock() {
+    let mut recording = asset(1);
+    recording.fps = Rational::new(24_000, 1_001).unwrap();
+    let TranscriptStatus::Ready(mut transcript) = heard(1, "Start here. We wait here.") else {
+        unreachable!()
+    };
+    Arc::make_mut(&mut transcript).source_fps = recording.fps;
+    let read = |data| {
+        let sources = [Source::new(&recording, TranscriptStatus::Ready(data))];
+        let (_, body) = reply(&request("We wait here."), TimelineRevision(0), &sources).unwrap();
+        body["lines"][0]["takes"][0].clone()
+    };
+    let take = read(transcript.clone());
+    assert_eq!(take["duration"], 28);
+    assert_eq!(take["duration_ms"], 1168);
+    assert_eq!(take["longest_pause"], 2);
+    assert_eq!(
+        take["gap"],
+        json!({
+            "left_index": 2, "left": "We", "right": "wait", "start": 28, "end": 30, "ms": 83
+        })
+    );
+
+    // Touching words can share a frame. The later gap still measures two frames.
+    Arc::make_mut(&mut transcript).words[2].source_end = TimeCode(31);
+    let rounded = read(transcript.clone());
+    assert_eq!(rounded["duration_ms"], 1168);
+    assert_eq!(rounded["gap"]["left_index"], 3);
+    assert_eq!(rounded["gap"]["ms"], 83);
+
+    // Sharing two frames cannot be explained by boundary rounding.
+    Arc::make_mut(&mut transcript).words[2].source_end = TimeCode(32);
+    let overlap = read(transcript.clone());
+    assert_eq!(overlap["check"], json!(["word_times"]));
+    assert_eq!(overlap.get("duration_ms"), Some(&Value::Null));
+    assert_eq!(overlap.get("gap"), Some(&Value::Null));
+
+    let words = &mut Arc::make_mut(&mut transcript).words;
+    words[2].source_end = TimeCode(30);
+    words[3].source_end = TimeCode(40);
+    let touching = read(transcript);
+    assert_eq!(touching["duration_ms"], 1168);
+    assert_eq!(touching.get("gap"), Some(&Value::Null));
+}
+
+#[test]
+fn the_two_edges_of_a_take_distinguish_rounding_from_overlap() {
+    let read = |starts: [i64; 5]| {
+        let TranscriptStatus::Ready(mut transcript) = heard(1, "So. Wait for it. Now.") else {
+            unreachable!()
+        };
+        for (word, start) in Arc::make_mut(&mut transcript).words.iter_mut().zip(starts) {
+            word.source_start = TimeCode(start);
+            word.source_end = TimeCode(start + 8);
+        }
+        let (_, body) = ask(
+            &request("Wait for it."),
+            &[TranscriptStatus::Ready(transcript)],
+        )
+        .unwrap();
+        body["lines"][0]["takes"][0].clone()
+    };
+    let rounded = read([10, 17, 24, 40, 47]);
+    assert!(rounded.get("check").is_none());
+    assert_eq!(rounded["gap"]["ms"], 267);
+    assert_eq!(
+        (&rounded["before"]["gap"], &rounded["after"]["gap"]),
+        (&json!(0), &json!(0))
+    );
+
+    let overlap = read([11, 17, 24, 40, 46]);
+    assert_eq!(overlap["check"], json!(["word_times"]));
+    assert_eq!(overlap["before"]["gap"], -2);
+    assert_eq!(overlap["after"]["gap"], -2);
+}
+
+#[test]
+fn a_clipped_gap_label_keeps_the_original_word_index_and_boundaries() {
+    let word = "a".repeat(80);
+    let line = format!("{word} now.");
+    let (_, body) = ask(&request(&line), &[heard(1, &line)]).unwrap();
+    let gap = &body["lines"][0]["takes"][0]["gap"];
+    assert_eq!(gap["clipped"], true);
+    assert_eq!(gap["left"], format!("{}…", "a".repeat(32)));
+    assert_eq!(gap["left_index"], 0);
+    assert_eq!(gap["start"], 8);
+    assert_eq!(gap["end"], 10);
+}
+
+#[test]
+fn a_changed_recording_cannot_supply_an_alternative_or_continue_a_page() {
+    let mut recording = asset(1);
+    let mut query = request(&"Wait here.\n".repeat(20));
+    // Keep searchability and transcript status fixed across the metadata changes.
+    let run = |query: &Request, asset: &MediaAsset| {
+        let source = Source::new(asset, TranscriptStatus::NoSpeech);
+        reply(query, TimelineRevision(0), &[source])
+    };
+    let (_, body) = run(&query, &recording).unwrap();
+    query.cursor = Some(body["next_cursor"].as_str().unwrap().to_string());
+    assert!(run(&query, &recording).is_ok());
+    recording.duration = TimeCode(17);
+    assert!(run(&query, &recording).is_err());
+
+    let mut replaced = asset(1);
+    replaced.source_fingerprint.content_sha256 = Some("replaced".into());
+    let mut retimed = asset(1);
+    retimed.fps = Rational::new(24, 1).unwrap();
+    for other in [replaced, retimed] {
+        assert!(run(&query, &other).is_err());
+        let source = Source::new(&other, heard(1, "Wait here."));
+        let (_, page) = reply(&request("Wait here."), TimelineRevision(0), &[source]).unwrap();
+        assert_eq!(page["recordings"][0]["searched"], false);
+        assert_eq!(page["lines"][0]["state"], "search_incomplete");
+        assert_eq!(page["lines"][0]["takes_total"], 0);
+    }
+}
+
+#[test]
+fn recording_statuses_and_the_whole_script_summary_leave_room_for_gap_evidence() {
+    let script = format!("Wait here.\n{}", "Other.\n".repeat(1999));
+    let mut statuses = vec![heard(1, &"Wait here. ".repeat(200))];
+    statuses.resize(32, TranscriptStatus::Failed("🛑".repeat(160)));
+    let mut query = request(&script);
+    let (text, body) = ask(&query, &statuses).unwrap();
+    let line = &body["lines"][0];
+    assert_eq!(line["clean_total"], 200);
+    assert_eq!(line["more_takes_possible"], true);
+    assert_eq!(line["takes"][0]["gap"]["ms"], 67);
+    let count = line["takes"].as_array().unwrap().len();
+    query.cursor = Some(body["next_cursor"].as_str().unwrap().to_owned());
+    let bytes = crate::runtime::serialized_size(&success_structured(text, body)).unwrap();
+    assert!(bytes < 64 * 1024, "{bytes}");
+    let (text, next) = ask(&query, &statuses).unwrap();
+    assert_eq!(next["lines"][0]["takes"][0]["take"], count + 1);
+    assert!(crate::runtime::serialized_size(&success_structured(text, next)).unwrap() < 64 * 1024);
+}
+
+#[test]
 fn a_cut_take_is_kept_apart_with_the_words_it_leaves_out() {
     let request = request("50 cents was left.\nThe crowd went home.");
     let statuses = [heard(
