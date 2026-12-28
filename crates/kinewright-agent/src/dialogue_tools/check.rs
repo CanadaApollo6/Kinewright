@@ -1,6 +1,7 @@
 use super::{BoundDialogue, DialogueMeasurements, Refusal, cached, clip_end, request};
 use kinewright_core::{
-    AudibleSpan, ClipId, Document, ExactMicros, TimeCode, TrackId, audible_span,
+    AudibleClockError, AudibleSpan, ClipId, Document, ExactMicros, Rational, TimeCode, TrackId,
+    audible_span,
     dialogue::audit::{self, AuditSettings, Detail as AuditDetail, KeptRange, RecordingId, Report},
 };
 use schemars::JsonSchema;
@@ -68,6 +69,31 @@ pub(crate) struct PlayedSpan {
     pub proven: bool,
 }
 
+// Project both ends from the same frame in-point. Rounding either to a
+// mix sample can move an exact frame cut or invent a loss on an untouched clip.
+fn frame_span(
+    run: &kinewright_media::FrameAudioRun,
+    project: &std::ops::Range<TimeCode>,
+    source_rate: Rational,
+    project_rate: Rational,
+) -> Result<AudibleSpan, AudibleClockError> {
+    let through = |at: TimeCode| {
+        audible_span(
+            run.source.clone(),
+            source_rate,
+            TimeCode(at.0 - run.project_start.0),
+            project_rate,
+        )
+    };
+    let mut span = through(project.end)?;
+    if project.start > run.project_start {
+        let previous = through(project.start)?;
+        span.start = previous.end;
+        span.padding = span.padding.checked_sub(previous.padding)?;
+    }
+    Ok(span)
+}
+
 pub(crate) fn spans(doc: &Document) -> Result<Vec<PlayedSpan>, Refusal> {
     if doc.duration.0 == 0 {
         return Ok(Vec::new());
@@ -75,9 +101,13 @@ pub(crate) fn spans(doc: &Document) -> Result<Vec<PlayedSpan>, Refusal> {
     kinewright_media::timeline_audio_segments_with_origins(doc, TimeCode::ZERO..doc.duration)
         .map_err(|e| request(e.to_string()))?
         .filter(|(s, _)| doc.track_audible(s.track))
-        .map(|(s, origin)| {
+        .map(|(s, run)| {
             let asset = doc.asset(s.asset).ok_or(Refusal::Identity)?;
-            let source = if let Some(exact) = s.exact_samples {
+            let source = if let Some(run) = &run {
+                frame_span(run, &s.project, asset.fps, doc.fps)
+                    .map_err(|e| request(e.to_string()))?
+            } else {
+                let exact = s.exact_samples.ok_or(Refusal::Identity)?;
                 let time = |sample: u64| {
                     ExactMicros::new(
                         u128::from(sample) * 1_000_000,
@@ -92,14 +122,6 @@ pub(crate) fn spans(doc: &Document) -> Result<Vec<PlayedSpan>, Refusal> {
                     end: time(exact.source_start + played)?,
                     padding: time(duration - played)?,
                 }
-            } else {
-                audible_span(
-                    s.source,
-                    asset.fps,
-                    TimeCode(s.project.end.0 - s.project.start.0),
-                    doc.fps,
-                )
-                .map_err(|e| request(e.to_string()))?
             };
             Ok(PlayedSpan {
                 clip: s.clip,
@@ -107,7 +129,7 @@ pub(crate) fn spans(doc: &Document) -> Result<Vec<PlayedSpan>, Refusal> {
                 asset: s.asset,
                 project: s.project,
                 source,
-                proven: origin.is_some(),
+                proven: run.is_some_and(|r| r.origin.is_some()),
             })
         })
         .collect()

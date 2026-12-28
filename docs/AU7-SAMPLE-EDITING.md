@@ -16,7 +16,7 @@ You can split a clip on the timeline even when the recording and project use dif
 
 This works for sound in a movie, an audio clip or a composite shot. The pieces must play at normal speed, touch on the same track and use consecutive frames of the same source. Each keeps its own gain and fades. Splitting during a mute set by keyframes preserves the timing of the sound on either side.
 
-Moving a piece away, changing its source range or removing the preceding piece can change where playback starts. For control over individual samples after separating the pieces, convert the recording before splitting it.
+Moving, removing or disabling a piece can change which samples you hear at the cut. Changing its source range can have the same effect. To keep control over individual samples after separating the pieces, convert the recording before splitting it.
 
 ## Find and edit a cut
 

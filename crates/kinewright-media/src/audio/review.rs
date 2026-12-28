@@ -469,6 +469,12 @@ mod tests {
         doc.tracks[0].clips.push(media(21, 37..62, 24));
 
         doc.tracks[0].clips[0].enabled_curve = Some(Box::new(enabled(&[(0, 0)])));
+        doc.validate().unwrap();
+        let (_, run) = crate::timeline_audio_segments_with_origins(&doc, frames(25, 26))
+            .unwrap()
+            .next()
+            .unwrap();
+        assert_eq!(run.unwrap().origin, None);
         assert_eq!(
             review_audio_spans(&doc, frames(24, 26)).unwrap(),
             vec![span(&[21], 48_000..52_000, 71_040..75_040)]

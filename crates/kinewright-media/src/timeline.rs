@@ -578,9 +578,18 @@ pub fn timeline_audio_segments(
         .collect())
 }
 
-/// As [`timeline_audio_segments`], with the clip whose frame in-point
-/// anchored each uninterrupted run. Sample edits and runs started by an
-/// enable key inside a recording have no such origin, even after a split.
+/// Frame clock of one uninterrupted run, before rounding to mix samples.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameAudioRun {
+    pub project_start: TimeCode,
+    pub source: Range<TimeCode>,
+    /// The clip whose in-point starts this run. A keyed re-enable or a
+    /// request that starts partway into an isolated clip has no such anchor.
+    pub origin: Option<ClipId>,
+}
+
+/// As [`timeline_audio_segments`], with the frame clock for each portion.
+/// Only explicit sample edits have no frame clock.
 ///
 /// # Errors
 ///
@@ -588,16 +597,24 @@ pub fn timeline_audio_segments(
 pub fn timeline_audio_segments_with_origins(
     document: &Document,
     project: Range<TimeCode>,
-) -> Result<impl Iterator<Item = (TimelineAudioSegment, Option<ClipId>)>, MediaError> {
+) -> Result<impl Iterator<Item = (TimelineAudioSegment, Option<FrameAudioRun>)>, MediaError> {
     Ok(sound_segments(document.timeline(), project)?
         .into_iter()
         .filter_map(|segment| {
             let SoundSource::Media(asset) = segment.source else {
                 return None;
             };
-            let exact_samples = (segment.clip.sample_audio().is_some()
-                || segment.recording_start.is_some())
-            .then(|| segment.samples(document.fps, kinewright_core::AUDIO_EDIT_RATE));
+            let run = segment
+                .clip
+                .sample_audio()
+                .is_none()
+                .then(|| FrameAudioRun {
+                    project_start: segment.recording_start.unwrap_or(segment.project.start),
+                    source: segment.source_range.clone(),
+                    origin: segment.frame_origin,
+                });
+            let exact_samples = (run.is_none() || segment.recording_start.is_some())
+                .then(|| segment.samples(document.fps, kinewright_core::AUDIO_EDIT_RATE));
             let source = exact_samples.map_or(segment.source_range, |span| {
                 kinewright_core::frames_covering_samples(
                     &(span.source_start..span.source_end),
@@ -614,7 +631,7 @@ pub fn timeline_audio_segments_with_origins(
                     project: segment.project,
                     source,
                 },
-                segment.frame_origin,
+                run,
             ))
         }))
 }
@@ -807,6 +824,9 @@ pub(crate) fn sound_segments(
 
     segments.retain(|s| s.project.start < requested_end && s.project.end > project.start);
     for segment in &mut segments {
+        if segment.recording_start.is_none() && segment.project.start < project.start {
+            segment.frame_origin = None;
+        }
         segment.project.start = segment.project.start.max(project.start);
         segment.project.end = segment.project.end.min(requested_end);
         if segment.recording_start.is_none() && segment.clip.sample_audio().is_none() {
