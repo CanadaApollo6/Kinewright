@@ -1094,3 +1094,58 @@ fn open_branch(b: &ProjectBundle, branch: &BranchId) -> Core {
     )
     .unwrap()
 }
+
+fn three_point(story: &Commented, mode: kinewright_core::ThreePointMode, at: i64, frames: i64) {
+    apply(
+        &story.core,
+        Operation::ThreePointEdit {
+            track: TrackId(1),
+            asset: story.main_clip().asset,
+            source_in: Some(TimeCode(0)),
+            source_out: Some(TimeCode(frames)),
+            timeline_in: Some(TimeCode(at)),
+            timeline_out: None,
+            mode,
+        },
+    );
+}
+
+#[test]
+fn compound_overwrite_reusing_the_last_clip_id_does_not_inherit_a_note() {
+    let mut story = Commented::new("s3-overwrite-reuse");
+    let audio = story
+        .core
+        .export_history()
+        .unwrap()
+        .history()
+        .document
+        .tracks[1]
+        .clips[0]
+        .id;
+    apply(&story.core, Operation::DeleteClip { clip: audio });
+    let old = story.main_clip();
+    three_point(
+        &story,
+        kinewright_core::ThreePointMode::Overwrite,
+        0,
+        old.source_range.end.0,
+    );
+    assert_eq!(story.main_clip().id, old.id);
+    assert_eq!(story.resolve(), (TemporalStatus::Removed, vec![]));
+    core_undo(&story.core);
+    assert_eq!(story.resolve(), (TemporalStatus::Exact, vec![8]));
+}
+
+#[test]
+fn compound_insert_follows_the_second_piece_past_the_insert() {
+    let mut story = Commented::new("s3-insert-right");
+    three_point(&story, kinewright_core::ThreePointMode::Insert, 5, 4);
+    assert_eq!(story.resolve(), (TemporalStatus::Mapped, vec![13]));
+}
+
+#[test]
+fn compound_head_overwrite_keeps_the_noted_picture_on_the_tail() {
+    let mut story = Commented::new("s3-overwrite-tail");
+    three_point(&story, kinewright_core::ThreePointMode::Overwrite, 0, 4);
+    assert_eq!(story.resolve(), (TemporalStatus::Mapped, vec![8]));
+}
