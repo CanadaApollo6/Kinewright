@@ -255,16 +255,16 @@ impl<L: GuardianLauncher> EffectPump<L> {
         error: io::Error,
         since: Instant,
     ) -> io::Result<()> {
+        use crate::writer_host::provider_readiness::host_refusal_code;
         let mut claim = self
             .claim
             .lock()
             .map_err(|_| io::Error::other("machine claim poisoned"))?;
         if let Err(cleanup) = reconcile_attempt(owner, &mut claim, &self.producer, identity) {
-            // A prompt read and the checkpoint for the unsent attempt share
-            // one workspace. Retry only retirement, with the original proof
+            // Task preparation, prompt reads and the checkpoint for an unsent
+            // attempt share one workspace. Retry retirement with the same proof
             // checks, before reserving any more work on this pump. Leave a
             // persistent blockage to the existing recovery path after 5 s.
-            use crate::writer_host::provider_readiness::host_refusal_code;
             if host_refusal_code(&error) == Some("history_backpressure")
                 && host_refusal_code(&cleanup) == Some("history_backpressure")
                 && since.elapsed() < std::time::Duration::from_secs(5)
@@ -281,20 +281,25 @@ impl<L: GuardianLauncher> EffectPump<L> {
                 "{error}; cleanup_blocked: {cleanup}"
             )));
         }
-        let resumable = owner
+        let state = owner
             .lock()
             .map_err(|_| io::Error::other("host owner poisoned"))?
             .spending_scope(&self.producer, &self.run)
-            .map_err(io::Error::other)?
-            .effects
-            .iter()
-            .any(|entry| {
-                entry.id == *effect
-                    && matches!(
-                        entry.state,
-                        crate::orchestration::orchestration_records::EffectState::Pending
-                    )
-            });
+            .map_err(io::Error::other)?;
+        // Stop can dispose of the request during cleanup. Keep draining the
+        // other sessions once this attempt has retired.
+        if state.outcome != RunOutcome::Pending
+            && host_refusal_code(&error) == Some("history_backpressure")
+        {
+            return Ok(());
+        }
+        let resumable = state.effects.iter().any(|entry| {
+            entry.id == *effect
+                && matches!(
+                    entry.state,
+                    crate::orchestration::orchestration_records::EffectState::Pending
+                )
+        });
         if let Some(failure) = error.get_ref().and_then(|e| {
             e.downcast_ref::<crate::writer_host::task_preparation::PreparationRefusal>()
         }) {

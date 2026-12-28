@@ -683,9 +683,10 @@ fn recut_note_requires_a_live_attempt() {
     withheld(&r.identity);
 }
 
-#[test]
-fn recut_note_reaches_the_charged_assignment() {
-    let r = recut_notes_for(Recut::Scripted);
+fn recut_blocked_prompt(
+    r: &RecutNotes,
+    pump: &mut crate::effect_pump::EffectPump<Fix3Launcher>,
+) -> kinewright_project::operation_history::Workspace {
     let admitted = native_admitted(&r.f, &r.identity);
     let (profile, _, scratch) = native_profile(&r.f, &admitted);
     let run = &r.identity.run;
@@ -693,13 +694,10 @@ fn recut_note_reaches_the_charged_assignment() {
     let host = r.f.host.owner.upgrade().unwrap();
     let producer = r.f.producer(run);
     let now = native_now(&r.f, run);
-    let busy = recut_session(&r.f, |owner| {
-        owner
-            .core()
-            .history_pool()
-            .workspace(kinewright_project::operation_history::Role::Ordinary)
-            .unwrap()
-    });
+    let pool = recut_session(&r.f, |owner| owner.core().history_pool().clone());
+    let busy = pool
+        .workspace(kinewright_project::operation_history::Role::Ordinary)
+        .unwrap();
     let blocked = host.lock().unwrap().charge_native_invocation(
         &producer,
         &admitted,
@@ -720,7 +718,6 @@ fn recut_note_reaches_the_charged_assignment() {
     std::fs::remove_dir_all(scratch).unwrap();
     // The same reader can still be busy when the host checkpoints the
     // unsent attempt. Only cleanup may run until the workspace is free.
-    let (mut pump, sent) = fix3_pump(&r.f, run, None);
     pump.reconcile_failure(
         &host,
         &r.identity,
@@ -729,17 +726,85 @@ fn recut_note_reaches_the_charged_assignment() {
         Instant::now(),
     )
     .unwrap();
-    pump.tick().unwrap();
-    assert_eq!(r.f.projection(run).effects, before.effects);
-    drop(busy);
-    pump.tick().unwrap();
-    assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 0);
-    assert_eq!(r.f.projection(run).effects[0].state, EffectState::Pending);
-    assert_eq!(
-        b201_page(&r.f, run).wait_reason.as_deref(),
-        Some(super::super::task_preparation::HOST_RETRY)
+    busy
+}
+
+#[test]
+fn recut_note_keeps_the_editors_pause_or_stop_during_cleanup() {
+    for action in [RunAction::Pause, RunAction::Stop] {
+        let r = recut_notes_for(Recut::Scripted);
+        let run = &r.identity.run;
+        let (mut pump, sent) = fix3_pump(&r.f, run, None);
+        let busy = recut_blocked_prompt(&r, &mut pump);
+        ok(
+            r.f.editor
+                .request(HostCommand::DispatchOrchestration {
+                    request: Box::new(r.f.control(&r.f.editor, run, action.clone())),
+                })
+                .unwrap(),
+            "RECUT_CONTROL",
+        );
+        drop(busy);
+        pump.tick().unwrap();
+        let state = r.f.projection(run);
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(state.wait, RunWait::None);
+        assert_eq!(state.cleanup, RunCleanup::Settled);
+        if action == RunAction::Pause {
+            assert_eq!(state.phase, RunPhase::Paused);
+            assert_eq!(state.effects[0].state, EffectState::Pending);
+            assert!(crate::orchestration::machine::eligible(
+                &state,
+                &RunAction::Continue
+            ));
+        } else {
+            assert_eq!(state.phase, RunPhase::Finished);
+            assert_eq!(state.effects[0].state, EffectState::Disposed);
+        }
+    }
+}
+
+#[test]
+fn recut_note_reaches_the_charged_assignment() {
+    let r = recut_notes_for(Recut::Scripted);
+    let run = &r.identity.run;
+    let host = r.f.host.owner.upgrade().unwrap();
+    let before = r.f.projection(run);
+    let (mut pump, sent) = fix3_pump(&r.f, run, None);
+    let busy = recut_blocked_prompt(&r, &mut pump);
+    host.lock().unwrap().native_readiness_checks = Some(Arc::new(Te15Readiness {
+        host: r.f.host.owner.clone(),
+        ..Te15Readiness::default()
+    }));
+    let mut retry_after_cleanup = |busy| {
+        pump.tick().unwrap();
+        let blocked = r.f.projection(run);
+        assert_eq!(blocked.effects, before.effects);
+        assert_eq!(
+            blocked.attempts.last().unwrap().state,
+            AttemptState::Reserved
+        );
+        assert_eq!(b201_page(&r.f, run).wait_reason, None);
+        drop(busy);
+        pump.tick().unwrap();
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let recovered = r.f.projection(run);
+        assert_eq!(recovered.effects, before.effects);
+        assert_eq!(recovered.cleanup, RunCleanup::Settled);
+        assert_eq!(
+            b201_page(&r.f, run).wait_reason.as_deref(),
+            Some(super::super::task_preparation::HOST_RETRY)
+        );
+        fix3_continue(&r.f, run);
+    };
+    retry_after_cleanup(busy);
+    // On Continue the Director already has saved history. Preparing it
+    // and retiring the new attempt can hit the same busy workspace.
+    let pool = recut_session(&r.f, |owner| owner.core().history_pool().clone());
+    retry_after_cleanup(
+        pool.workspace(kinewright_project::operation_history::Role::Ordinary)
+            .unwrap(),
     );
-    fix3_continue(&r.f, run);
     let retry = recut_prepare_director(&r.f, &before);
     let (profile, _, scratch) = native_profile(&r.f, &retry);
     let invocation = native_charge(&r.f, &retry, profile);

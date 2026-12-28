@@ -840,11 +840,14 @@ rules it out. If the scope exceeds the prompt budget, Studio keeps the location 
 The run plan records a digest of the allowed scope. The Director copies the scope and evidence
 references into the Colour assignment. The host checks the consumed batch, saved plan and
 original candidate before assigning and preparing the task. A new assignment cannot follow
-a changed candidate. If history is busy when Studio prepares the Director’s prompt, Studio
-stops before charging for the send. The host retries cleanup for up to five seconds if the
-same reader blocks the checkpoint. Once cleanup succeeds, **Continue** retries the same
-assignment. A busy reader also allows a retry when assigning or preparing Colour. Retrying
-an accepted command returns its original receipt.
+a changed candidate. Retrying an accepted command returns its original receipt.
+
+If history is busy when Studio prepares the Director’s task or prompt, Studio stops before
+charging for the send. If the same reader blocks the checkpoint, the host retries cleanup
+for up to five seconds. Once cleanup succeeds, **Continue** retries the same assignment.
+**Pause** and **Stop** still take effect during cleanup. If the checkpoint remains blocked
+after five seconds, use **Stop**. A busy reader also allows a retry when assigning or
+preparing Colour.
 
 The `note_exposure` scope permits one enabled `primary_correction` on that clip with effect ID 1
 and a single nonzero integer `exposure_milli_stops` between −5000 and 5000. It allows no animation

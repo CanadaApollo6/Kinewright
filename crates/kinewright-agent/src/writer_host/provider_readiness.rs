@@ -106,7 +106,9 @@ impl HostCommandOwner {
             .owner()?
             .orchestration_projection(run)?
             .ok_or_else(|| HostRefusal::new("provider_wait", "The run is unavailable."))?;
-        if crate::orchestration::machine::has_unknown_send(&state) {
+        if crate::orchestration::machine::has_unknown_send(&state)
+            || (state.phase == RunPhase::Paused && reason == super::task_preparation::HOST_RETRY)
+        {
             if let Some(runtime) = self.hooks.runs.get_mut(run) {
                 runtime.pending_provider_wait = None;
             }
@@ -350,10 +352,14 @@ pub(crate) fn check_run(
 }
 
 pub(crate) fn host_refusal_code(error: &std::io::Error) -> Option<&str> {
-    match error
-        .get_ref()
-        .and_then(|cause| cause.downcast_ref::<HostError>())
-    {
+    // Preparation classifies the failure for recovery but retains its host cause.
+    let cause: &(dyn std::error::Error + 'static) = error.get_ref()?;
+    let cause = if cause.is::<super::task_preparation::PreparationRefusal>() {
+        cause.source()?
+    } else {
+        cause
+    };
+    match cause.downcast_ref::<HostError>() {
         Some(HostError::Refused(detail)) => Some(detail.code.as_str()),
         _ => None,
     }
