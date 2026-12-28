@@ -822,9 +822,6 @@ impl HostCommandOwner {
         for note in &mut notes {
             let reference: ObjectRef = serde_json::from_value(note["text_ref"].clone())?;
             note["text"] = self.prompt_note_text(&reference)?;
-            if !note["anchor"]["target"].is_null() {
-                note["target"] = json!({"status":"unresolved"});
-            }
         }
         Ok(notes)
     }
@@ -833,14 +830,19 @@ impl HostCommandOwner {
     pub(super) fn locate_prompt_notes(
         &self,
         task: &TaskRecord,
-        document: &Document,
+        document: Option<&Document>,
         notes: &mut [Value],
     ) -> Result<(), HostError> {
         use kinewright_project::studio_records::{ResolveFeedback, TemporalStatus};
 
-        if !notes.iter().any(|note| note.get("target").is_some()) {
-            return Ok(());
+        for note in notes.iter_mut() {
+            if !note["anchor"]["target"].is_null() {
+                note["target"] = json!({"status":"unresolved"});
+            }
         }
+        let Some(document) = document else {
+            return Ok(());
+        };
         let scope = &task.brief.scope;
         let base = &scope.base;
         let owner = self.owner()?;

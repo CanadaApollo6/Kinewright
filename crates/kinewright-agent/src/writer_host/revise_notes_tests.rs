@@ -464,12 +464,20 @@ fn recut_note_keeps_the_original_packet_when_the_location_would_exceed_the_limit
 }
 
 #[test]
-fn recut_note_needs_the_clip_track_and_asset_in_the_task_scope() {
+fn recut_note_needs_the_same_head_and_an_in_scope_clip_track_and_asset() {
     let r = recut_notes();
     let doc = recut_document(&r.f);
     let asset = doc.clip(r.close).unwrap().asset;
     let host = r.f.host.owner.upgrade().unwrap();
     let host = host.lock().unwrap();
+    let locate = |task: &TaskRecord| {
+        let mut notes = host.prompt_notes(task).unwrap();
+        host.locate_prompt_notes(task, Some(&doc), &mut notes)
+            .unwrap();
+        notes[0]["target"].take()
+    };
+    assert_eq!(locate(&r.task)["clip_id"], r.close.0);
+    let unresolved = serde_json::json!({"status":"unresolved"});
     for key in [
         format!("clip:{}", r.close),
         "track:1".to_owned(),
@@ -477,12 +485,14 @@ fn recut_note_needs_the_clip_track_and_asset_in_the_task_scope() {
     ] {
         let mut task = r.task.clone();
         assert!(task.brief.scope.objects.remove(&key));
-        let mut notes = host.prompt_notes(&task).unwrap();
-        host.locate_prompt_notes(&task, &doc, &mut notes).unwrap();
-        assert_eq!(
-            notes[0]["target"],
-            serde_json::json!({"status":"unresolved"}),
-            "{key}"
-        );
+        assert_eq!(locate(&task), unresolved, "{key}");
     }
+    let mut off_track = r.task.clone();
+    assert!(off_track.brief.scope.tracks.remove("track:1"));
+    assert_eq!(locate(&off_track), unresolved);
+
+    // A matching document can belong to a different history.
+    let mut stale = r.task.clone();
+    stale.brief.scope.base.head = kinewright_project::bundle_records::HeadId::fresh().unwrap();
+    assert_eq!(locate(&stale), unresolved);
 }

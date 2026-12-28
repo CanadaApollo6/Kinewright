@@ -225,6 +225,7 @@ fn s4b_c5_opening_prompt_contains_bound_brief_and_notes() {
         serde_json::to_value(&f.brief.plan).unwrap(),
         "C5_PROMPT_ORIGINAL_NOTE_REFERENCE"
     );
+    assert!(prompt["data"]["notes"][0].get("target").is_none());
     assert!(prompt["instructions"].as_str().unwrap().contains("Editor"));
     assert!(
         state.attempts.is_empty(),
