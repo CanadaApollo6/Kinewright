@@ -145,7 +145,7 @@ impl KinewrightMcp {
                 )));
             };
             if outgoing_end == incoming.timeline_start {
-                cuts.push((incoming.timeline_start, outgoing.id, incoming.id));
+                cuts.push((outgoing, incoming));
             }
         }
 
@@ -187,16 +187,30 @@ impl KinewrightMcp {
         let mut cells = Vec::with_capacity(images.capacity());
         let mut cut_manifest = Vec::with_capacity(selected.len());
         let mut issues = Vec::new();
-        for &(cut_index, &(cut_frame, outgoing_clip, incoming_clip)) in &selected {
+        let mut complete = frames_after >= 2;
+        for &(cut_index, &(outgoing, incoming)) in &selected {
+            let cut_frame = incoming.timeline_start;
+            let Ok(duration) = document.clip_duration(incoming) else {
+                return Ok(error_text(format!(
+                    "could not map clip {} duration",
+                    incoming.id
+                )));
+            };
+            let before = i64::from(frames_before)
+                .min(cut_frame.0.saturating_sub(outgoing.timeline_start.0.max(0)));
+            let after = i64::from(frames_after)
+                .min(duration.0)
+                .min(document.duration.0.saturating_sub(cut_frame.0));
+            if before < 1 || after < 1 {
+                return Ok(error_text(format!(
+                    "cut at {cut_frame} falls outside the timeline"
+                )));
+            }
+            complete &= before == i64::from(frames_before) && after == i64::from(frames_after);
             let first_cell = cells.len() + 1;
             let first_image = images.len();
-            let mut offsets =
-                Vec::with_capacity(usize::from(frames_before) + usize::from(frames_after));
-            for offset in -i64::from(frames_before)..i64::from(frames_after) {
-                let project_frame = TimeCode(cut_frame.0.saturating_add(offset));
-                if project_frame < TimeCode::ZERO || project_frame >= document.duration {
-                    continue;
-                }
+            for offset in -before..after {
+                let project_frame = TimeCode(cut_frame.0 + offset);
                 match self.analysis.thumbnail_for_document(
                     Arc::clone(&document),
                     project_frame,
@@ -205,7 +219,6 @@ impl KinewrightMcp {
                     Ok(image) => images.push(image),
                     Err(error) => return Ok(error_text(error.to_string())),
                 }
-                offsets.push(offset);
                 cells.push(serde_json::json!({
                     "cell": cells.len() + 1,
                     "cut_index": cut_index,
@@ -215,39 +228,42 @@ impl KinewrightMcp {
                     "side": if offset < 0 { "outgoing" } else { "incoming" },
                 }));
             }
-            let changes = images[first_image..]
-                .windows(2)
-                .zip(offsets.windows(2))
-                .map(|(pair, offsets)| {
-                    let change_basis_points =
-                        rgba_mean_absolute_difference_basis_points(&pair[0], &pair[1])
-                            .unwrap_or(10_000);
-                    let secondary_change = offsets[0] >= 0
-                        && change_basis_points > maximum_secondary_change_basis_points;
-                    if secondary_change {
-                        issues.push(serde_json::json!({
-                            "cut_index": cut_index,
-                            "cut_frame": cut_frame.0,
-                            "kind": "suspected_internal_cut_after_in_point",
-                            "from_offset": offsets[0],
-                            "to_offset": offsets[1],
-                            "change_basis_points": change_basis_points,
-                            "maximum_basis_points": maximum_secondary_change_basis_points,
-                        }));
-                    }
-                    serde_json::json!({
-                        "from_offset": offsets[0],
-                        "to_offset": offsets[1],
-                        "change_basis_points": change_basis_points,
-                        "secondary_change": secondary_change,
-                    })
-                })
-                .collect::<Vec<_>>();
+            let mut changes = Vec::new();
+            for (offset, pair) in (-before..after).zip(images[first_image..].windows(2)) {
+                let Some(change) = rgba_mean_absolute_difference_basis_points(&pair[0], &pair[1])
+                else {
+                    let from = cut_frame.0 + offset;
+                    return Ok(error_text(format!(
+                        "could not compare frames {from} and {}",
+                        from + 1
+                    )));
+                };
+                let secondary = offset >= 0 && change > maximum_secondary_change_basis_points;
+                if secondary {
+                    issues.push(serde_json::json!({
+                        "cut_index": cut_index,
+                        "cut_frame": cut_frame.0,
+                        "kind": "suspected_internal_cut_after_in_point",
+                        "from_offset": offset,
+                        "to_offset": offset + 1,
+                        "change_basis_points": change,
+                        "maximum_basis_points": maximum_secondary_change_basis_points,
+                    }));
+                }
+                changes.push(serde_json::json!({
+                    "from_offset": offset,
+                    "to_offset": offset + 1,
+                    "change_basis_points": change,
+                    "secondary_change": secondary,
+                }));
+            }
             cut_manifest.push(serde_json::json!({
                 "cut_index": cut_index,
                 "project_frame": cut_frame.0,
-                    "outgoing_clip_id": outgoing_clip.0,
-                    "incoming_clip_id": incoming_clip.0,
+                "outgoing_clip_id": outgoing.id.0,
+                "incoming_clip_id": incoming.id.0,
+                "outgoing_frames": before,
+                "incoming_frames": after,
                 "first_cell": first_cell,
                 "last_cell": cells.len(),
                 "adjacent_changes": changes,
@@ -268,17 +284,18 @@ impl KinewrightMcp {
             "frames_before": frames_before,
             "frames_after": frames_after,
             "maximum_secondary_change_basis_points": maximum_secondary_change_basis_points,
-            "clean": issues.is_empty(),
+            "complete": complete,
+            "clean": complete && issues.is_empty(),
             "issue_count": issues.len(),
             "issues": issues,
             "cuts": cut_manifest,
             "cells": cells,
             "sheet": {"width": sheet.width, "height": sheet.height},
         });
-        let status = if manifest["clean"] == true {
-            "CUT EDGE REVIEW PASSED"
-        } else {
-            "CUT EDGE REVIEW FAILED"
+        let status = match (issues.is_empty(), complete) {
+            (false, _) => "CUT EDGE REVIEW FAILED",
+            (true, true) => "CUT EDGE REVIEW PASSED",
+            (true, false) => "CUT EDGE REVIEW INCOMPLETE",
         };
         let mut result = CallToolResult::success(vec![
             ContentBlock::text(format!("{status}: cut neighborhoods {manifest}")),
