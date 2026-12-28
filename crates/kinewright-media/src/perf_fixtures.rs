@@ -391,6 +391,10 @@ pub(crate) fn social((w, h): (u32, u32)) -> Workload {
 /// carrying an AAC tone; span *i* starts at Σ (2 s + jump), jumps cycling
 /// 0.5 / 2 / 5 s (same-GOP jumps included); one lower third.
 pub(crate) fn talk_recut() -> Workload {
+    talk_spans(HD, 18_000, 120)
+}
+
+pub(crate) fn talk_spans(size: (u32, u32), frames: i64, count: i64) -> Workload {
     // One second of 220 Hz at 48 kHz is exactly 220 periods, so it loops cleanly.
     let wav = wav_f32(&tone(220.0, 0.3, 48_000, 48_000), 48_000, 1);
     let tone = GeneratedMedia::from_bytes("pf1-talk-tone", "wav", &wav);
@@ -407,15 +411,15 @@ pub(crate) fn talk_recut() -> Workload {
         "-shortest",
     ];
     let media = vec![encode(
-        "pf1-talk", "testsrc2", HD, 18_000, 250, true, &audio, 1,
+        "pf1-talk", "testsrc2", size, frames, 250, true, &audio, 1,
     )];
     let (mut spans, mut source) = (Vec::new(), 0);
-    for i in 0..120_i64 {
+    for i in 0..count {
         spans.push(media_clip(1 + i as u64, &media[0].1, source, 60, i * 60));
         source += 60 + [15, 60, 150][i as usize % 3];
     }
     let lower_third = vec![title(200, "Speaker", TitlePosition::LowerThird, 300, 300)];
-    Workload(document(HD, &media, vec![spans, lower_third]), media)
+    Workload(document(size, &media, vec![spans, lower_third]), media)
 }
 
 /// Amendment R54's witnesses: one GOP-`gop` `testsrc2` source of `size`,

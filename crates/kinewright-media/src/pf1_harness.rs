@@ -44,6 +44,8 @@ use crate::{
     test_support::TempDirectory,
 };
 
+pub(crate) mod holds;
+
 const SAMPLE: Duration = Duration::from_millis(5);
 
 fn ms(since: Instant) -> f64 {
@@ -201,6 +203,7 @@ struct Trace {
     arrivals: Vec<(f64, i64, i64)>,
     /// When the clock reached the duration.
     end: Option<f64>,
+    anchor: Option<holds::Anchor>,
 }
 
 #[derive(Debug, Default)]
@@ -214,6 +217,7 @@ struct PlayMetrics {
     /// Intervals between presentations of newer frames: p50, p95, max.
     present: [f64; 3],
     held_max: f64,
+    holds: Vec<holds::ConsumerHold>,
     av_offset_max: f64,
     clock_stall_max: f64,
     /// Q-2 validity, set by the run; every gate requires it.
@@ -266,15 +270,26 @@ impl Trace {
         let mut intervals: Vec<f64> = shown.windows(2).map(|w| w[1].0 - w[0].0).collect();
         m.present = [0.5, 0.95, 1.0].map(|p| percentile(&mut intervals, p));
         // Completed holds count even when the consumer skipped a poll.
-        let mut since = 0.0;
-        for &(presented, _) in &shown {
-            m.held_max = m.held_max.max(presented - since);
-            since = presented;
-        }
         let boundary = self
             .end
             .unwrap_or_else(|| samples.last().map_or(0.0, |s| s.0));
-        m.held_max = m.held_max.max(boundary - since);
+        let (mut since, mut held_frame) = (0.0, None);
+        for (until, next) in shown
+            .into_iter()
+            .map(|(t, at)| (t, Some(at)))
+            .chain([(boundary, None)])
+        {
+            m.held_max = m.held_max.max(until - since);
+            if self.anchor.is_some() && until - since > holds::LIMIT_MS {
+                m.holds.push(holds::ConsumerHold {
+                    start: since,
+                    end: until,
+                    frame: held_frame,
+                    next,
+                });
+            }
+            (since, held_frame) = (until, next);
+        }
         let (mut value, mut changed) = (i64::MIN, 0.0);
         for &&(t, position) in &samples {
             m.clock_stall_max = m.clock_stall_max.max(t - changed);
@@ -298,7 +313,7 @@ impl PlayMetrics {
 
     /// G14's metric: max held age ≤ 100 ms.
     fn g14_metric(&self) -> bool {
-        self.held_max <= 100.0
+        self.held_max <= holds::LIMIT_MS
     }
 
     /// G16's metric: max clock stall ≤ 100 ms.
@@ -540,8 +555,7 @@ fn play_run(
             lane().0,
         )
     });
-    let faults = Arc::clone(&session.faults);
-    let audio = session.audio.clone();
+    let (faults, audio) = (Arc::clone(&session.faults), session.audio.clone());
     if std::env::var_os("PF1_RECORD").is_some() {
         s4_assert_duration(document, &std::env::var("PF1_ONLY").unwrap());
     }
@@ -559,8 +573,8 @@ fn play_run(
     let (duration, frame) = (document.duration.0, frame_ms(document));
     let nominal = duration as f64 * frame;
     let upper = 1.02 * nominal + 500.0;
-    let (mut trace, mut armed, mut rejected) = (Trace::default(), true, 0);
-    let start = Instant::now();
+    let (mut armed, mut rejected) = (true, 0);
+    let (start, mut trace) = Trace::start(&session);
     session.phase(document, 0);
     session.engine.play(TimeCode::ZERO);
     let mut next = start;
@@ -633,6 +647,7 @@ fn play_run(
         m.passes(),
         engine_fields(&stats),
     );
+    trace.report_holds("P-play", &session, start, &m);
     let cleanup = s4_finish_play(session, &m);
     let line = format!("{line} {} {cleanup}", run_counts(counted));
     (m, underrun, line)
@@ -1429,6 +1444,7 @@ fn pf1_held_age_accounts_for_consumer_gaps_and_window_boundaries() {
             samples,
             arrivals,
             end: Some(end),
+            ..Trace::default()
         };
         let metrics = trace.metrics(3, 50.0);
         assert!(
@@ -1797,6 +1813,38 @@ fn an_invalid_p_play_run_fails_the_lane() {
     assert_valid("valid=true elapsed_s=60.00");
     let invalid = std::panic::catch_unwind(|| assert_valid("valid=false elapsed_s=61.90"));
     assert!(invalid.is_err(), "valid=false passed");
+}
+
+#[test]
+#[ignore = "PF1-H diagnostic only: generated talk, simulated audio and software Vulkan"]
+fn pf1_hold_probe() {
+    assert!(!lane().0 && std::env::var_os("PF1_RECORD").is_none());
+    let Workload(document, _media) = perf_fixtures::talk_spans((320, 180), 1_620, 12);
+    let (consumer, _, line) = play_run(&document, Control::Freeze, false, None);
+    println!("PF1_PROBE freeze {line}");
+    assert!(
+        consumer.held_max >= 1_000.0,
+        "expected Q3 publication freeze"
+    );
+    let session = Session::new(Some(SimulatedAudio::paced()), Arc::default(), false);
+    let fourth_span = document.tracks[0].clips[3].source_range.start;
+    let hold = session.engine.test_hold_preview_decode(fourth_span);
+    let delay = thread::spawn(move || {
+        hold.wait();
+        let utc = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs_f64()
+        };
+        let from = utc();
+        thread::sleep(Duration::from_secs(1));
+        drop(hold);
+        (from, utc())
+    });
+    let (_, _, line) = s3b_native_run(&document, Some(session));
+    let (from, until) = delay.join().unwrap();
+    println!("PF1_PROBE native decode_start_utc_s={from} decode_end_utc_s={until} {line}");
 }
 
 include!("s3b_native_harness.rs");

@@ -115,6 +115,8 @@ struct AgentWindow {
 /// re-anchors them).
 pub(crate) struct Counters {
     pub(crate) stats: PlaybackStats,
+    #[cfg(test)]
+    pub(crate) holds: Option<crate::pf1_harness::holds::EngineHolds>,
     /// Diagnostics' (events, frames, post-end events, post-end frames) when
     /// the counters were cleared.
     pub(crate) underrun_base: [u64; 4],
@@ -144,6 +146,8 @@ impl Default for Counters {
     fn default() -> Self {
         Self {
             stats: PlaybackStats::default(),
+            #[cfg(test)]
+            holds: None,
             underrun_base: [0; 4],
             playing: false,
             frame_ms: 0.0,
@@ -167,6 +171,10 @@ impl Counters {
         self.due.clear();
         self.evicted.clear();
         self.acks.clear();
+        #[cfg(test)]
+        if let Some(holds) = &mut self.holds {
+            holds.clear();
+        }
         (self.playing, self.agent) = (false, None);
     }
 
@@ -210,6 +218,10 @@ impl Counters {
         if self.playing {
             let held = now.saturating_duration_since(self.shown.0).as_secs_f64() * 1e3;
             self.stats.max_held_ms = self.stats.max_held_ms.max(held);
+            #[cfg(test)]
+            if let Some(holds) = &mut self.holds {
+                holds.observe(self.shown, now, "sample");
+            }
         }
     }
 
@@ -313,6 +325,10 @@ impl Counters {
         if ack.epoch == self.epoch && ack.at > self.shown.1 {
             let held = ack.painted.saturating_duration_since(self.shown.0);
             self.stats.max_held_ms = self.stats.max_held_ms.max(held.as_secs_f64() * 1e3);
+            #[cfg(test)]
+            if let Some(holds) = &mut self.holds {
+                holds.observe(self.shown, ack.painted, "paint");
+            }
             self.shown = (ack.painted, ack.at);
         }
         true
