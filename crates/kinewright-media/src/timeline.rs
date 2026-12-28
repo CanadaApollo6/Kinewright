@@ -270,7 +270,7 @@ impl TimelineVisualLayer {
 /// requested sound and can overlap at a cut between source frames.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimelineAudioSegment {
-    /// Authoritative 48 kHz clocks for a sample edit or a cut between source frames.
+    /// Authoritative 48 kHz clocks for sample edits and pieces of a continuous recording.
     pub exact_samples: Option<kinewright_core::AudioSampleSpan>,
     pub track: TrackId,
     pub clip: ClipId,
@@ -573,15 +573,31 @@ pub fn timeline_audio_segments(
     document: &Document,
     project: Range<TimeCode>,
 ) -> Result<Vec<TimelineAudioSegment>, MediaError> {
+    Ok(timeline_audio_segments_with_origins(document, project)?
+        .map(|(segment, _)| segment)
+        .collect())
+}
+
+/// As [`timeline_audio_segments`], with the clip whose frame in-point
+/// anchored each uninterrupted run. Sample edits and runs started by an
+/// enable key inside a recording have no such origin, even after a split.
+///
+/// # Errors
+///
+/// Returns the same errors as [`timeline_audio_segments`].
+pub fn timeline_audio_segments_with_origins(
+    document: &Document,
+    project: Range<TimeCode>,
+) -> Result<impl Iterator<Item = (TimelineAudioSegment, Option<ClipId>)>, MediaError> {
     Ok(sound_segments(document.timeline(), project)?
         .into_iter()
         .filter_map(|segment| {
             let SoundSource::Media(asset) = segment.source else {
                 return None;
             };
-            let sample_edit = segment.clip.sample_audio().is_some();
-            let exact_samples = (sample_edit || segment.recording_start.is_some())
-                .then(|| segment.samples(document.fps, kinewright_core::AUDIO_EDIT_RATE));
+            let exact_samples = (segment.clip.sample_audio().is_some()
+                || segment.recording_start.is_some())
+            .then(|| segment.samples(document.fps, kinewright_core::AUDIO_EDIT_RATE));
             let source = exact_samples.map_or(segment.source_range, |span| {
                 kinewright_core::frames_covering_samples(
                     &(span.source_start..span.source_end),
@@ -589,23 +605,18 @@ pub fn timeline_audio_segments(
                     segment.source_fps,
                 )
             });
-            let sample =
-                |at| frame_to_samples(at, kinewright_core::AUDIO_EDIT_RATE, segment.source_fps);
-            let exact_samples = exact_samples.filter(|span| {
-                sample_edit
-                    || sample(source.start) != span.source_start
-                    || sample(source.end) != span.source_end
-            });
-            Some(TimelineAudioSegment {
-                exact_samples,
-                track: segment.track.id,
-                clip: segment.clip.id,
-                asset,
-                project: segment.project,
-                source,
-            })
-        })
-        .collect())
+            Some((
+                TimelineAudioSegment {
+                    exact_samples,
+                    track: segment.track.id,
+                    clip: segment.clip.id,
+                    asset,
+                    project: segment.project,
+                    source,
+                },
+                segment.frame_origin,
+            ))
+        }))
 }
 
 /// What a clip plays.
@@ -629,6 +640,7 @@ pub(crate) struct SoundSegment<'a> {
     pub(crate) source_range: Range<TimeCode>,
     /// Across a cut, `source_range` covers the continuous recording starting here.
     recording_start: Option<TimeCode>,
+    frame_origin: Option<ClipId>,
 }
 
 impl SoundSegment<'_> {
@@ -637,9 +649,8 @@ impl SoundSegment<'_> {
             && self.clip.sample_audio().is_none()
             && next.clip.sample_audio().is_none()
             && self.source == next.source
-            && (self.clip.id == next.clip.id
-                || (self.project.end == next.project.start
-                    && self.clip.source_range.end == next.clip.source_range.start))
+            && self.project.end == next.project.start
+            && self.clip.source_range.end == next.clip.source_range.start
     }
 
     fn source_at(
@@ -729,51 +740,66 @@ pub(crate) fn sound_segments(
     if project.start >= requested_end {
         return Ok(Vec::new());
     }
-    let mut segments = Vec::new();
+    // Group whole placements before applying the enable curve. A split can
+    // leave a piece entirely inside a mute, with its on-keys outside the piece.
+    let mut placements = Vec::new();
     for track in timeline.tracks {
         for clip in &track.clips {
             let Some((source, source_fps)) = clip_sound(timeline, clip)? else {
                 continue;
             };
+            if !clip.enabled_curve.as_ref().map_or(clip.enabled, |curve| {
+                curve.keyframes.iter().any(|key| key.value >= 1)
+            }) {
+                continue;
+            }
             let duration = timeline
                 .clip_duration(clip)
                 .map_err(|error| MediaError::Backend(error.to_string()))?;
-            let on_timeline = |local| {
-                clip.timeline_start
-                    .checked_add(local)
-                    .ok_or_else(|| MediaError::Backend("timeline audio position overflowed".into()))
-            };
-            for (start, end) in enabled_clip_runs(clip, TimeCode::ZERO, duration) {
-                segments.push(SoundSegment {
-                    track,
-                    clip,
-                    source,
-                    source_fps,
-                    project: on_timeline(start)?..on_timeline(end)?,
-                    source_range: clip.source_range.clone(),
-                    recording_start: None,
-                });
-            }
+            let end = clip
+                .timeline_start
+                .checked_add(duration)
+                .ok_or_else(|| MediaError::Backend("timeline audio position overflowed".into()))?;
+            placements.push(SoundSegment {
+                track,
+                clip,
+                source,
+                source_fps,
+                project: clip.timeline_start..end,
+                source_range: clip.source_range.clone(),
+                recording_start: None,
+                frame_origin: None,
+            });
         }
     }
 
-    // A project cut can fall between source frames. Resolve both sides before
-    // cropping, even when the requested range ends exactly at the cut.
-    for pieces in segments.chunk_by_mut(SoundSegment::continues_recording) {
-        let [first, .., last] = pieces else { continue };
-        if first.clip.id == last.clip.id {
-            continue;
+    let mut segments = Vec::new();
+    for pieces in placements.chunk_by(SoundSegment::continues_recording) {
+        let from = segments.len();
+        for piece in pieces {
+            let at = piece.project.start;
+            let duration = TimeCode(piece.project.end.0 - at.0);
+            for (start, end) in enabled_clip_runs(piece.clip, TimeCode::ZERO, duration) {
+                segments.push(SoundSegment {
+                    project: TimeCode(at.0 + start.0)..TimeCode(at.0 + end.0),
+                    frame_origin: (start == TimeCode::ZERO && piece.clip.sample_audio().is_none())
+                        .then_some(piece.clip.id),
+                    ..piece.clone()
+                });
+            }
         }
+        let [first, .., last] = pieces else { continue };
         let mut recording = first.clone();
         recording.source_range.end = last.clip.source_range.end;
 
         // Each re-enable starts on a whole frame of the uncut recording.
-        for run in pieces.chunk_by_mut(|a, b| a.project.end == b.project.start) {
+        for run in segments[from..].chunk_by_mut(|a, b| a.project.end == b.project.start) {
             let start = run[0].project.start;
             let source = recording.source_at(start, timeline.fps, FrameRounding::Floor)?
                 ..recording.source_range.end;
             for segment in run {
                 segment.recording_start = Some(start);
+                segment.frame_origin = (start == first.project.start).then_some(first.clip.id);
                 segment.source_range = source.clone();
             }
         }

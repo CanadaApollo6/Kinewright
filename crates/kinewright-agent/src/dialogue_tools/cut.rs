@@ -248,14 +248,11 @@ fn apply_cut(
 }
 fn project_at(
     doc: &Document,
-    clip: &kinewright_core::Clip,
+    played: &super::PlayedSpan,
     at: ExactMicros,
     side: AudibleSide,
 ) -> Result<TimeCode, Refusal> {
-    let asset = doc.asset(clip.asset).ok_or(Refusal::Identity)?;
-    let origin = ExactMicros::frames(clip.source_range.start, asset.fps)
-        .map_err(|e| request(e.to_string()))?;
-    let grid = kinewright_core::dialogue::FrameGrid::new(origin, doc.fps)
+    let grid = kinewright_core::dialogue::FrameGrid::new(played.source.start, doc.fps)
         .map_err(|e| request(e.to_string()))?;
     let rounding = match side {
         AudibleSide::Out => kinewright_core::FrameRounding::Ceil,
@@ -263,10 +260,11 @@ fn project_at(
     };
     let offset = grid
         .frame_at(at, rounding)
-        .map_err(|e| request(e.to_string()))?
-        .0;
-    clip.timeline_start
-        .checked_add(TimeCode(offset))
+        .map_err(|e| request(e.to_string()))?;
+    played
+        .project
+        .start
+        .checked_add(offset)
         .ok_or_else(|| request("timeline overflow"))
 }
 #[allow(
@@ -405,11 +403,11 @@ fn resolve(
         .dialogue
         .validate_cut(evidence_request, proposal)
         .map_err(Refusal::from)?;
-    let start = project_at(doc, clip, proposal[0], AudibleSide::Out)?;
+    let start = project_at(doc, &played, proposal[0], AudibleSide::Out)?;
     let end = if tail && overrule.is_none() {
         played.project.end
     } else {
-        project_at(doc, clip, proposal[1], AudibleSide::In)?
+        project_at(doc, &played, proposal[1], AudibleSide::In)?
     };
     let minimum = match removal {
         Removal::Words { .. } => value.dialogue.settings().minimum_word_cut_micros,

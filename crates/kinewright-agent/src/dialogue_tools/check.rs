@@ -72,11 +72,10 @@ pub(crate) fn spans(doc: &Document) -> Result<Vec<PlayedSpan>, Refusal> {
     if doc.duration.0 == 0 {
         return Ok(Vec::new());
     }
-    kinewright_media::timeline_audio_segments(doc, TimeCode::ZERO..doc.duration)
+    kinewright_media::timeline_audio_segments_with_origins(doc, TimeCode::ZERO..doc.duration)
         .map_err(|e| request(e.to_string()))?
-        .into_iter()
-        .filter(|s| doc.track_audible(s.track))
-        .map(|s| {
+        .filter(|(s, _)| doc.track_audible(s.track))
+        .map(|(s, origin)| {
             let asset = doc.asset(s.asset).ok_or(Refusal::Identity)?;
             let source = if let Some(exact) = s.exact_samples {
                 let time = |sample: u64| {
@@ -102,31 +101,13 @@ pub(crate) fn spans(doc: &Document) -> Result<Vec<PlayedSpan>, Refusal> {
                 )
                 .map_err(|e| request(e.to_string()))?
             };
-            // An ordinary split still starts on the project frame grid, even
-            // when that frame lands between source frames. Sample edits need
-            // their own grid and remain available only for retention checks.
-            let proven = doc
-                .tracks
-                .iter()
-                .find(|t| t.id == s.track)
-                .and_then(|t| {
-                    let index = t
-                        .clips
-                        .partition_point(|c| c.timeline_start <= s.project.start);
-                    index.checked_sub(1).and_then(|i| t.clips.get(i))
-                })
-                .is_some_and(|c| {
-                    c.id == s.clip
-                        && c.timeline_start == s.project.start
-                        && c.sample_audio().is_none()
-                });
             Ok(PlayedSpan {
                 clip: s.clip,
                 track: s.track,
                 asset: s.asset,
                 project: s.project,
                 source,
-                proven,
+                proven: origin.is_some(),
             })
         })
         .collect()

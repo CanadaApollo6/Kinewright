@@ -14,7 +14,9 @@ A first seek may need the recording index. If playback cannot confirm the positi
 
 You can split a clip on the timeline even when the recording and project use different frame rates. For example, frame 37 on a 24 fps timeline falls at sample 74,000 at 48 kHz. That point is 400 samples into frame 46 of a 30 fps recording that starts at zero. Playback and export continue at sample 74,000 across the cut.
 
-This works for sound in a movie, an audio clip or a composite shot. The pieces must play at normal speed, touch on the same track and use consecutive frames of the same source. Each keeps its own gain and fades. Moving a piece away, changing its source range or removing the preceding piece can change where playback starts. For control over individual samples after separating the pieces, convert the recording before splitting it.
+This works for sound in a movie, an audio clip or a composite shot. The pieces must play at normal speed, touch on the same track and use consecutive frames of the same source. Each keeps its own gain and fades. Splitting during a mute set by keyframes preserves the timing of the sound on either side.
+
+Moving a piece away, changing its source range or removing the preceding piece can change where playback starts. For control over individual samples after separating the pieces, convert the recording before splitting it.
 
 ## Find and edit a cut
 
