@@ -11,6 +11,7 @@ use crate::{
 };
 
 mod cost;
+mod coverage;
 mod hdr;
 mod mattes;
 mod placement;
@@ -549,7 +550,7 @@ fn a_name_hidden_in_the_version_itself_fails_and_names_the_cover() {
 #[test]
 fn what_cannot_be_checked_is_named_and_never_passes() {
     type Treatment = (&'static str, fn(&mut Document), &'static str);
-    let treatments: [Treatment; 7] = [
+    let treatments: [Treatment; 6] = [
         (
             "blend on the graphic",
             |it| in_shot(it, 0, 1).blend_mode = BlendMode::Screen,
@@ -582,18 +583,13 @@ fn what_cannot_be_checked_is_named_and_never_passes() {
             "it is under an adjustment layer",
         ),
         (
-            "mask on the shot",
+            "reframe on the shot",
             |it| {
-                let mask = effect(8, "mask", &[]);
-                it.tracks[1].clips[0].effects.push(mask);
-            },
-            "it is under a mask, key or reframe",
-        ),
-        (
-            "key on the graphic",
-            |it| {
-                let key = effect(8, "chroma_key", &[]);
-                in_shot(it, 0, 1).effects.push(key);
+                it.tracks[1].clips[0].effects.push(effect(
+                    8,
+                    "reframe",
+                    &[("target_aspect_basis_points", 10000)],
+                ));
             },
             "it is under a mask, key or reframe",
         ),

@@ -2649,3 +2649,73 @@ fn s5_c6_fix2_stills_read_uses_bound_config_not_host_wide() {
         .expect("S5_C6_FIX2_BOUND_JUDGMENT_PASSES");
     assert_eq!(validated.row_result, ReviewRowResult::Pass);
 }
+
+#[test]
+fn s5_c6_a_masked_title_explains_why_the_visual_check_cannot_pass() {
+    use super::super::review_overlays::C6CheckConfiguration;
+    use super::super::review_stills::{VisualJudgment, VisualVerdict};
+    use kinewright_core::output_review::{RequiredReviewRow, ReviewRowResult};
+    use kinewright_core::{Effect, EffectId};
+
+    let mut doc = s5_c6_make_step_doc("Step 1");
+    doc.tracks[1].clips[0].effects.push(Effect {
+        id: EffectId(1),
+        name: "mask".into(),
+        enabled: true,
+        enabled_curve: None,
+        parameters: std::collections::BTreeMap::new(),
+        keyframes: std::collections::BTreeMap::new(),
+    });
+    // Both names are omitted on frame zero. The earlier track has the
+    // higher clip id, so simply taking its first omission gives Step 2.
+    let mut other = doc.tracks[1].clone();
+    other.id = kinewright_core::TrackId(3);
+    other.clips[0].id = kinewright_core::ClipId(3);
+    other.clips[0].effects[0].id = EffectId(2);
+    other.clips[0].content = kinewright_core::ClipContent::Title(
+        kinewright_core::CaptionPreset::Clean.title("Step 2"),
+    );
+    doc.tracks.insert(1, other);
+    let mut f = Fixture::with_inputs(false, doc, "project.kinewright", s5_c6_admit_embedded_font);
+    let (_, parent, director) = c4_director(&f);
+    let (attempt, _, reviewer) = s5_child(&f, &director, &parent, Role::Reviewer);
+    holder(&mut f);
+    let key = s5_c6_publish_version(&f, None, vec![]);
+    let token = s5_c6_start_and_finish_encode(&f, &key);
+    let shared = f.host.owner.upgrade().unwrap();
+    let config = C6CheckConfiguration::default();
+    let binding = ReviewCheckBinding {
+        configuration_sha256: config.configuration_sha256(),
+        reviewer_attempt: attempt.attempt.0,
+    };
+    {
+        let mut owner = shared.lock().unwrap();
+        owner
+            .record_review_check(&token, UpdateReviewJob::BindChecks(binding.clone()))
+            .unwrap();
+        owner
+            .register_bound_c6_configuration(&token, &binding, &config)
+            .unwrap();
+    }
+    let (stills, _, _) = s5_c6_read_all_stills(&reviewer, 4);
+    let judgment = VisualJudgment {
+        verdict: VisualVerdict::Pass,
+        reviewed_still_ids: stills.into_iter().map(|s| s.still_id).collect(),
+        findings: vec![],
+    };
+    let (validated, status) = shared
+        .lock()
+        .unwrap()
+        .record_visual_review_judgment(&token, binding, &config, &judgment)
+        .unwrap();
+    assert!(validated.omitted_reference_overlays >= 2);
+    let ReviewPhase::Checking(checks) = status.phase else {
+        panic!("expected Checking")
+    };
+    let row = &checks.rows[&RequiredReviewRow::IndependentVisualReview];
+    assert_eq!(row.result, ReviewRowResult::Unknown);
+    assert_eq!(
+        row.reason.as_deref(),
+        Some("The visual review could not check “Step 1” at frame 0 because of a mask or key.")
+    );
+}

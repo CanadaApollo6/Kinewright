@@ -51,6 +51,7 @@ pub(super) fn shown(
     let mut whole = Shown {
         score: 1.0,
         moving: false,
+        mask_area: 1.0,
     };
     for clip in through.iter().chain([&element]) {
         let Some(layer) = siblings.iter().find(|layer| layer.clip() == *clip) else {
@@ -59,7 +60,9 @@ pub(super) fn shown(
         };
         // A fade from a colour hides what the layer shows behind that colour.
         let shown = 1.0 - layer.transition().fade_mix.clamp(0.0, 1.0);
-        whole.score *= shown * super::params_visibility(&drawn_params(layer));
+        let params = drawn_params(layer);
+        whole.score *= shown * super::params_visibility(&params);
+        whole.mask_area *= params.mask_area_for_timing(layer.effects(), None);
         siblings = match layer.unmatted() {
             TimelineVisualLayer::Composite(shot) => {
                 drawn = shot_raster(shot.resolution, authored, drawn);

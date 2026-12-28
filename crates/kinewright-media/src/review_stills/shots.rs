@@ -20,9 +20,8 @@ use crate::{
 };
 
 use super::{
-    DecodedCardCache, OmittedReferenceOverlay, PICTURE_EFFECT_REASON, PinnedImageLoader,
-    PlannedReviewStill, TRACK_MATTE_REASON, clips_with_mattes, decode_pinned_card,
-    has_picture_effect,
+    DecodedCardCache, OmittedReferenceOverlay, PinnedImageLoader, PlannedReviewStill,
+    TRACK_MATTE_REASON, clips_with_mattes, decode_pinned_card, omitted_effect,
 };
 
 type Picture = (u32, u32, Arc<Vec<u8>>);
@@ -79,12 +78,10 @@ impl Drawing<'_> {
             return Ok(Some(reason.words().into()));
         }
         let layers = visual_layers_at(self.document, self.at)?;
-        let Some((leaf, steps, changed)) = steps_to(&layers, &path, self.document, raster) else {
-            return Ok(Some("it is not on screen on this frame".into()));
+        let (leaf, steps) = match steps_to(&layers, &path, self.document, raster) {
+            Ok(placed) => placed,
+            Err(reason) => return Ok(Some(reason.into())),
         };
-        if changed {
-            return Ok(Some(PICTURE_EFFECT_REASON.into()));
-        }
         let Some((_, drawn)) = steps.last().copied() else {
             return Ok(Some("it is not on screen on this frame".into()));
         };
@@ -122,23 +119,29 @@ impl Drawing<'_> {
 type Step = (LayerParams, (u32, u32));
 
 /// The layer at the end of `path`, and how it and each clip around it is
-/// treated, outermost first, with the raster it is drawn on, and whether one of
-/// them has a blur, glow or shadow. None of them has a track matte: a graphic
-/// with one is not drawn.
+/// treated, outermost first, with the raster it is drawn on, or why the
+/// standalone drawing cannot show it. Track mattes are checked first.
 fn steps_to<'a>(
     layers: &'a [TimelineVisualLayer],
     path: &[ClipId],
     document: &Document,
     raster: (u32, u32),
-) -> Option<(&'a TimelineVisualLayer, Vec<Step>, bool)> {
+) -> Result<(&'a TimelineVisualLayer, Vec<Step>), &'static str> {
+    const ABSENT: &str = "it is not on screen on this frame";
     let (mut siblings, mut authored, mut drawn) = (layers, document.resolution, raster);
     let mut steps = Vec::with_capacity(path.len());
     let mut leaf = None;
-    let mut changed = false;
+    let mut omitted = None;
     for id in path {
-        let layer = (siblings.iter().find(|layer| layer.clip() == *id)?).unmatted();
+        let layer = (siblings
+            .iter()
+            .find(|layer| layer.clip() == *id)
+            .ok_or(ABSENT)?)
+        .unmatted();
         steps.push((drawn_params(layer), drawn));
-        changed |= has_picture_effect(layer.effects(), None);
+        // A missing clip on this frame takes precedence over an effect
+        // on an enclosing shot.
+        omitted = omitted.or_else(|| omitted_effect(layer.effects(), None));
         siblings = &[];
         if let TimelineVisualLayer::Composite(shot) = layer {
             drawn = shot_raster(shot.resolution, authored, drawn);
@@ -147,7 +150,10 @@ fn steps_to<'a>(
         }
         leaf = Some(layer);
     }
-    Some((leaf?, steps, changed))
+    if let Some(reason) = omitted {
+        return Err(reason);
+    }
+    Ok((leaf.ok_or(ABSENT)?, steps))
 }
 
 /// The picture after a clip's crop, placement, wipe and opacity, on a clear

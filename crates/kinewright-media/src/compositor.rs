@@ -4319,6 +4319,47 @@ impl LayerParams {
         })
     }
 
+    /// Approximate the opening of a rectangular wipe for choosing a timing
+    /// reference. Only a rendered comparison can tell whether any ink shows.
+    pub(crate) fn mask_area_for_timing(
+        &self,
+        effects: &[Effect],
+        local: Option<kinewright_core::TimeCode>,
+    ) -> f32 {
+        if self.mask_shape <= 0.5 || self.mask_shape > 1.5 {
+            return 1.0;
+        }
+        // Window masks replace the single rectangle at draw time. Its
+        // default dimensions say nothing about their combined coverage.
+        if let Some(mask) = effects
+            .iter()
+            .rfind(|fx| fx.name == "mask" && local.map_or(fx.enabled, |at| fx.is_enabled_at(at)))
+            && mask
+                .integer_parameter_at(
+                    kinewright_core::MASK_WINDOW_COUNT_PARAMETER,
+                    local.unwrap_or(kinewright_core::TimeCode(0)),
+                )
+                .unwrap_or_default()
+                > 0
+        {
+            return 1.0;
+        }
+        let inverted = self.mask_invert > 0.5;
+        let extent = |center: f32, size: f32| {
+            let half = size
+                * 0.5
+                * if inverted {
+                    1.0 - self.mask_feather * 0.5
+                } else {
+                    1.0
+                };
+            ((center + half).min(1.0) - (center - half).max(0.0)).max(0.0)
+        };
+        let area = extent(self.mask_center_x, self.mask_width)
+            * extent(self.mask_center_y, self.mask_height);
+        if inverted { 1.0 - area } else { area }
+    }
+
     /// The left, right, top and bottom crop, as fractions of the layer.
     pub(crate) const fn crop_insets(&self) -> [f32; 4] {
         [

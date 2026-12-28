@@ -969,8 +969,25 @@ fn compare_overlays(
 
                 let state = &mut states[sched_idx];
                 match outcome {
-                    InRangeOutcome::NotMeasurable => {
-                        if !schedule.through.is_empty() {
+                    InRangeOutcome::NotMeasurable { .. } | InRangeOutcome::Uncertain(_) => {
+                        if let InRangeOutcome::NotMeasurable {
+                            mismatch: Some(error),
+                        }
+                        | InRangeOutcome::Uncertain(error) = outcome
+                        {
+                            let (frames, _) = state
+                                .unmeasured_mismatch
+                                .get_or_insert((frame_idx..frame_idx, pts));
+                            frames.end = frame_idx + 1;
+                            state.worst_tile_rms = state.worst_tile_rms.max(error);
+                        }
+                        // NotMeasurable depends only on support and reference
+                        // contrast. Outside calibration the ordinary contrast
+                        // floor applies before and after removing a layer.
+                        // A mismatch with the export cannot establish a cover.
+                        if !schedule.through.is_empty()
+                            && matches!(outcome, InRangeOutcome::NotMeasurable { .. })
+                        {
                             let looked = state.cover.look(
                                 &mut renderer,
                                 target,
@@ -988,7 +1005,7 @@ fn compare_overlays(
                                             frame_noise,
                                             config,
                                         ),
-                                        InRangeOutcome::NotMeasurable
+                                        InRangeOutcome::NotMeasurable { .. }
                                     )
                                 },
                             );
@@ -1237,7 +1254,18 @@ fn compare_overlays(
                     OutsideCueOutcome::NotMeasurable { .. } if probe.faint_edge => {
                         state.faint_edges_skipped = state.faint_edges_skipped.saturating_add(1);
                     }
-                    OutsideCueOutcome::NotMeasurable { reason } => {
+                    OutsideCueOutcome::NotMeasurable { .. } | OutsideCueOutcome::Uncertain => {
+                        let reason = if let OutsideCueOutcome::NotMeasurable { reason } = outcome {
+                            reason
+                        } else {
+                            // One displaced title can have several probes at the
+                            // same edge. Keep their span separate from definite failures.
+                            if state.uncertain_edges.is_empty() {
+                                state.uncertain_edges.start = frame_idx;
+                            }
+                            state.uncertain_edges.end = frame_idx + 1;
+                            UNCERTAIN_TIMING.into()
+                        };
                         state.boundary_unmeasured_frames =
                             state.boundary_unmeasured_frames.saturating_add(1);
                         report.boundary_unmeasured_frames =
@@ -1343,7 +1371,7 @@ fn compare_overlays(
         );
     }
 
-    for (schedule, state) in schedules.iter().zip(states.iter()) {
+    for (schedule, state) in schedules.iter().zip(&mut states) {
         let expected_extremes = schedule.extreme_buckets.len() as u64;
         let measured_extremes = state.measured_extreme_buckets.len() as u64;
         let expected_boundary_probes =
@@ -1388,16 +1416,29 @@ fn compare_overlays(
                 },
             );
             OverlayElementStatus::Failed
-        } else if !sufficient_measurability {
+        } else if !sufficient_measurability || state.unmeasured_mismatch.is_some() {
             any_unknown_element = true;
+            if !sufficient_measurability && !state.uncertain_edges.is_empty() {
+                // Keep the whole unverified cue and include the stray edge too.
+                let cue = schedule.frames();
+                state.problem_frames = cue.start.min(state.uncertain_edges.start)
+                    ..cue.end.max(state.uncertain_edges.end);
+            }
+            let mismatch = state.unmeasured_mismatch.take().map(|(frames, pts)| {
+                let first = frames.start;
+                if sufficient_measurability {
+                    state.problem_frames = frames;
+                }
+                (first, pts)
+            });
             report.push_finding(
                 finding_cap,
                 OverlayFinding {
                     element: Some(schedule.element),
                     through: schedule.through.clone(),
                     overlay_kind: Some(schedule.kind),
-                    frame_index: None,
-                    pts: None,
+                    frame_index: mismatch.map(|(frame, _)| frame),
+                    pts: mismatch.map(|(_, pts)| pts),
                     detail: OverlayFindingKind::UnmeasurableOverlay {
                         expected_frames: schedule.expected_frames,
                         measurable_frames: state.measurable_frames,
@@ -1409,6 +1450,8 @@ fn compare_overlays(
             OverlayElementStatus::Unknown
         } else if !boundary_complete {
             any_unknown_element = true;
+            // The cue itself checked out. Show the unexpected pixels outside it.
+            state.problem_frames = state.uncertain_edges.clone();
             if state.boundary_unmeasured_frames == 0 {
                 report.push_finding(
                     finding_cap,
@@ -1573,12 +1616,16 @@ impl OverlaySchedule {
 }
 
 struct OverlayRunState {
-    /// The output frames from the first failure to past the last.
+    /// The span of failures, or of unexplained differences if the result is unknown.
     problem_frames: Range<u64>,
     /// What hides a graphic inside a composite shot.
     cover: shots::Cover,
     /// A frame that would show what hides this graphic could not be drawn.
     render_unknown: bool,
+    /// The export differs where the reference has too little visible ink
+    /// to attribute that difference to this graphic.
+    unmeasured_mismatch: Option<(Range<u64>, i64)>,
+    uncertain_edges: Range<u64>,
     measurable_frames: u64,
     unmeasurable_frames: u64,
     boundary_checked_frames: u64,
@@ -1599,6 +1646,8 @@ impl OverlayRunState {
             problem_frames: 0..0,
             cover: shots::Cover::default(),
             render_unknown: false,
+            unmeasured_mismatch: None,
+            uncertain_edges: 0..0,
             measurable_frames: 0,
             unmeasurable_frames: 0,
             boundary_checked_frames: 0,
@@ -1784,10 +1833,7 @@ fn build_overlay_schedule(
     let boundary_probes = compute_boundary_probes(
         (&runs, &visible_frame_set),
         |frame| match moving.get(&frame) {
-            Some(&score) => Ok(Shown {
-                score,
-                moving: true,
-            }),
+            Some(&view) => Ok(view),
             None => shown(frame),
         },
         |best, edge| moves::placed_at_edge(frozen_document, expectations, path, best, edge),
@@ -1838,6 +1884,7 @@ fn overlay_shown(
     let mut shown = Shown {
         score: 1.0,
         moving: false,
+        mask_area: 1.0,
     };
     if let ClipContent::Title(title) = &clip.content {
         transition.alpha *= title_alpha(document.timeline(), clip, title, project_at)
@@ -1846,7 +1893,9 @@ fn overlay_shown(
             .map_err(|error| format!("overlay title length evaluation failed: {error}"))?;
         shown = Shown::of(&title.evaluated_at(local, duration), raster);
     }
-    shown.score *= params_visibility(&params_for_at(&clip.effects, transition, Some(local)));
+    let params = params_for_at(&clip.effects, transition, Some(local));
+    shown.score *= params_visibility(&params);
+    shown.mask_area = params.mask_area_for_timing(&clip.effects, Some(local));
     Ok(shown)
 }
 
@@ -1976,14 +2025,20 @@ fn compute_boundary_probes(
     for (start, end, start_bounds, end_bounds) in spans {
         // Select the overlay's maximum-opacity (most visible) in-cue frame so fading or sliding
         // cues are still fully measurable at their boundaries.
-        let (best_start_vis, best_end_vis) = most_visible(start..end, &shown)?;
+        let (best_start_vis, best_end_vis) = most_visible(start..end, |at| {
+            let mut view = shown(at)?;
+            // Rank timing references by the opening. A small opening does
+            // not make a moving letter exempt from its own check.
+            view.score *= view.mask_area;
+            Ok::<_, Unscheduled>(view)
+        })?;
         let best_start_bounds = bounds_at(best_start_vis).unwrap_or(start_bounds);
         let best_end_bounds = bounds_at(best_end_vis).unwrap_or(end_bounds);
 
         let mut probe = |outside, best: (u64, _), edge: (u64, _)| {
             let at_edge = shown(edge.0)?;
             let moving = at_edge.moving || shown(best.0)?.moving;
-            if moving && at_edge.score >= moves::ENOUGH {
+            if moving && at_edge.mask_area > 0.0 && at_edge.score >= moves::ENOUGH {
                 moves::push_probes(&mut probes, outside, best, edge, min_support_pixels);
             } else {
                 // A fixed scrim can enclose different letters at both positions.
@@ -2055,6 +2110,21 @@ impl DecodedRgba64<'_> {
 struct FrameNoiseFloor {
     global_noise_rms: f32,
     tile_noise_p99: f32,
+    sampled: bool,
+}
+
+impl FrameNoiseFloor {
+    // A background outside the calibrated range cannot establish that
+    // a layer hides the graphic, or that a timing probe is too faint.
+    fn obscures_contrast(self, config: &OverlayVerificationConfig, contrast: f32) -> bool {
+        self.beyond_calibration()
+            && contrast >= effective_min_reference_separation(config, Self::default())
+    }
+
+    fn beyond_calibration(self) -> bool {
+        self.global_noise_rms > MAX_ADAPTIVE_GLOBAL_NOISE_RMS
+            || self.tile_noise_p99 > MAX_ADAPTIVE_TILE_NOISE_P99
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2067,12 +2137,19 @@ struct FrameMetrics {
 }
 
 enum InRangeOutcome {
-    NotMeasurable,
+    NotMeasurable {
+        mismatch: Option<f32>,
+    },
+    /// The references differ, but background error makes the comparison uncertain.
+    Uncertain(f32),
     Passed(FrameMetrics),
     Failed(FrameMetrics),
 }
 
+const UNCERTAIN_TIMING: &str = "the picture differs too much to verify the timing";
+
 enum OutsideCueOutcome {
+    Uncertain,
     NotMeasurable {
         reason: String,
     },
@@ -2213,6 +2290,7 @@ fn measure_frame_noise_floor(
     FrameNoiseFloor {
         global_noise_rms: (sum_all_sq / pixel_count as f64).sqrt() as f32,
         tile_noise_p99: tile_rms_values[p99_idx],
+        sampled: true,
     }
 }
 
@@ -2256,6 +2334,62 @@ fn effective_tile_ceiling(config: &OverlayVerificationConfig, noise: FrameNoiseF
     config.max_tile_error_rms + config.tile_noise_ceiling_multiplier * clamped_tile_noise(noise)
 }
 
+/// Check the entire padded box, including pixels where a mask or key
+/// removes the letters. A single wrong digit can hide in a frame average.
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+fn worst_tile_error(errors: &[f32], box_w: usize, box_h: usize) -> f32 {
+    let tile_w = TILE_SIZE.min(box_w);
+    let tile_h = TILE_SIZE.min(box_h);
+    let step_x = TILE_STEP.min(tile_w).max(1);
+    let step_y = TILE_STEP.min(tile_h).max(1);
+    let mut worst_tile_rms = 0.0_f32;
+
+    let mut ty = 0;
+    loop {
+        let y_end = (ty + tile_h).min(box_h);
+        let y_start = y_end.saturating_sub(tile_h);
+        let mut tx = 0;
+        loop {
+            let x_end = (tx + tile_w).min(box_w);
+            let x_start = x_end.saturating_sub(tile_w);
+
+            let mut tile_n = 0_usize;
+            let mut tile_sq = 0.0_f64;
+
+            for ly in y_start..y_end {
+                let row = ly * box_w;
+                for lx in x_start..x_end {
+                    tile_n += 1;
+                    tile_sq += f64::from(errors[row + lx]);
+                }
+            }
+
+            if tile_n > 0 {
+                let tile_rms = (tile_sq / tile_n as f64).sqrt() as f32;
+                worst_tile_rms = worst_tile_rms.max(tile_rms);
+            }
+
+            if x_end >= box_w {
+                break;
+            }
+            tx += step_x;
+        }
+        if y_end >= box_h {
+            break;
+        }
+        ty += step_y;
+    }
+
+    worst_tile_rms
+}
+
+// A lost key can change both the background behind the title and the
+// samples used to estimate codec noise. Outside the calibrated range,
+// that estimate cannot justify overlooking an otherwise excessive error.
+fn uncertain_tile(error: f32, config: &OverlayVerificationConfig, noise: FrameNoiseFloor) -> bool {
+    noise.beyond_calibration() && error > config.max_tile_error_rms
+}
+
 #[allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
@@ -2272,7 +2406,7 @@ fn compare_in_range_frame(
 ) -> InRangeOutcome {
     let (x0, y0, x1, y1) = padded_box(bounds, raster);
     if x1 <= x0 || y1 <= y0 {
-        return InRangeOutcome::NotMeasurable;
+        return InRangeOutcome::NotMeasurable { mismatch: None };
     }
     let width = raster.0 as usize;
     let box_w = x1 - x0;
@@ -2310,68 +2444,39 @@ fn compare_in_range_frame(
         }
     }
 
+    let worst_tile_rms = worst_tile_error(&with_sq, box_w, box_h);
+    let base_tile_ceiling = effective_tile_ceiling(config, noise);
+
+    // A mask can close for a single frame. With and without then look
+    // alike, but extra ink in the export must still block a pass.
+    let mismatch = (worst_tile_rms > base_tile_ceiling).then_some(worst_tile_rms);
+    let outside_calibration = uncertain_tile(worst_tile_rms, config, noise);
+    let unexplained = mismatch.or(outside_calibration.then_some(worst_tile_rms));
     if support < config.min_support_pixels {
-        return InRangeOutcome::NotMeasurable;
+        return InRangeOutcome::NotMeasurable {
+            mismatch: unexplained,
+        };
     }
     let min_ref_sep = effective_min_reference_separation(config, noise);
     let ref_rms = (sum_ref_sq / support as f64).sqrt() as f32;
-    if ref_rms < min_ref_sep {
-        return InRangeOutcome::NotMeasurable;
-    }
-
+    // Faint strokes can change a lot without moving the tile average.
+    // Their error can block a pass even if the references are too close
+    // to tell whether the graphic is present.
     let with_rms = (sum_with_sq / support as f64).sqrt() as f32;
-    let without_rms = (sum_without_sq / support as f64).sqrt() as f32;
-
-    // Localized overlapping 8x8 tile scan inside the overlay box with noise-adapted ceiling
-    // (`max_tile_error_rms + tile_noise_ceiling_multiplier * clamped_tile_noise_p99`) to catch
-    // single-digit/word substitutions ("1,250" -> "1,850") and localized extra ink without
-    // false-failing on delivery-bitrate grain or outline ringing.
-    let tile_w = TILE_SIZE.min(box_w);
-    let tile_h = TILE_SIZE.min(box_h);
-    let step_x = TILE_STEP.min(tile_w).max(1);
-    let step_y = TILE_STEP.min(tile_h).max(1);
-    let base_tile_ceiling = effective_tile_ceiling(config, noise);
-    let mut worst_tile_rms = 0.0_f32;
-    let mut tile_failed = false;
-
-    let mut ty = 0;
-    loop {
-        let y_end = (ty + tile_h).min(box_h);
-        let y_start = y_end.saturating_sub(tile_h);
-        let mut tx = 0;
-        loop {
-            let x_end = (tx + tile_w).min(box_w);
-            let x_start = x_end.saturating_sub(tile_w);
-
-            let mut tile_n = 0_usize;
-            let mut tile_all_with_sq = 0.0_f64;
-
-            for ly in y_start..y_end {
-                let row = ly * box_w;
-                for lx in x_start..x_end {
-                    tile_n += 1;
-                    tile_all_with_sq += f64::from(with_sq[row + lx]);
-                }
-            }
-
-            if tile_n > 0 {
-                let tile_rms = (tile_all_with_sq / tile_n as f64).sqrt() as f32;
-                worst_tile_rms = worst_tile_rms.max(tile_rms);
-                if tile_rms > base_tile_ceiling {
-                    tile_failed = true;
-                }
-            }
-
-            if x_end >= box_w {
-                break;
-            }
-            tx += step_x;
+    let global_ceiling = effective_global_ceiling(config, noise, ref_rms);
+    let uncertain_strokes = noise.beyond_calibration()
+        && with_rms > effective_global_ceiling(config, FrameNoiseFloor::default(), ref_rms);
+    if ref_rms < min_ref_sep {
+        if noise.obscures_contrast(config, ref_rms) {
+            return InRangeOutcome::Uncertain(worst_tile_rms);
         }
-        if y_end >= box_h {
-            break;
-        }
-        ty += step_y;
+        let stroke_error = with_rms > global_ceiling || uncertain_strokes;
+        return InRangeOutcome::NotMeasurable {
+            mismatch: unexplained.or(stroke_error.then_some(worst_tile_rms)),
+        };
     }
+
+    let without_rms = (sum_without_sq / support as f64).sqrt() as f32;
 
     let metrics = FrameMetrics {
         with_rms,
@@ -2380,13 +2485,14 @@ fn compare_in_range_frame(
         worst_tile_rms,
     };
 
-    let global_ceiling = effective_global_ceiling(config, noise, ref_rms);
     let matches_with = with_rms <= global_ceiling
         && with_rms <= without_rms * config.max_with_to_without_ratio
         && (without_rms - with_rms) >= config.min_advantage_margin
-        && !tile_failed;
+        && mismatch.is_none();
 
-    if matches_with {
+    if matches_with && (outside_calibration || uncertain_strokes) {
+        InRangeOutcome::Uncertain(worst_tile_rms)
+    } else if matches_with {
         InRangeOutcome::Passed(metrics)
     } else {
         InRangeOutcome::Failed(metrics)
@@ -2412,6 +2518,7 @@ fn compare_outside_cue_frame(
     let width = raster.0 as usize;
     let min_sig_sq = config.min_pixel_signal * config.min_pixel_signal;
 
+    let mut errors = Vec::with_capacity((x1 - x0) * (y1 - y0));
     let mut support = 0_usize;
     let mut sum_ref_sq = 0.0_f64;
     let mut sum_without_sq = 0.0_f64;
@@ -2426,13 +2533,15 @@ fn compare_outside_cue_frame(
             let b = decoded.reference(without_ref, px);
             let w = decoded.reference(with_injected_ref, px);
 
+            let error = ycbcr_dist_sq(d, b);
+            errors.push(error);
             let r2 = ycbcr_dist_sq(w, b);
             if r2 < min_sig_sq {
                 continue;
             }
             support += 1;
             sum_ref_sq += f64::from(r2);
-            sum_without_sq += f64::from(ycbcr_dist_sq(d, b));
+            sum_without_sq += f64::from(error);
             sum_with_sq += f64::from(ycbcr_dist_sq(d, w));
 
             // Weighted inner product <(D - B), (W - B)> identifies partial-opacity ghosts.
@@ -2443,7 +2552,15 @@ fn compare_outside_cue_frame(
         }
     }
 
+    // Even if the moving letters are masked away, their box can contain
+    // an early or late image. Only skip a faint probe on a matching plate.
+    let worst = worst_tile_error(&errors, x1 - x0, y1 - y0);
+    let changed =
+        worst > effective_tile_ceiling(config, noise) || uncertain_tile(worst, config, noise);
     if support < config.min_support_pixels {
+        if changed {
+            return OutsideCueOutcome::Uncertain;
+        }
         return OutsideCueOutcome::NotMeasurable {
             reason: format!(
                 "outside-cue probe support {support} is below minimum {}",
@@ -2451,9 +2568,18 @@ fn compare_outside_cue_frame(
             ),
         };
     }
+    // Sparse strokes can differ from the plate even when the surrounding
+    // tile looks clean. Check them before dismissing a faint reference.
+    let without_rms = (sum_without_sq / support as f64).sqrt() as f32;
+    let absence_ceiling = effective_timing_absence_ceiling(config, noise);
+    let strokes_match = without_rms <= absence_ceiling
+        && (!noise.beyond_calibration() || without_rms <= config.timing_max_without_rms);
     let min_ref_sep = effective_min_reference_separation(config, noise);
     let ref_rms = (sum_ref_sq / support as f64).sqrt() as f32;
     if ref_rms < min_ref_sep {
+        if changed || !strokes_match || noise.obscures_contrast(config, ref_rms) {
+            return OutsideCueOutcome::Uncertain;
+        }
         return OutsideCueOutcome::NotMeasurable {
             reason: format!(
                 "outside-cue probe separation {ref_rms:.1} is below noise-adjusted floor {min_ref_sep:.1}"
@@ -2461,7 +2587,6 @@ fn compare_outside_cue_frame(
         };
     }
 
-    let without_rms = (sum_without_sq / support as f64).sqrt() as f32;
     let with_injected_rms = (sum_with_sq / support as f64).sqrt() as f32;
     let projection_ratio = if sum_ref_sq > 0.0 {
         (dot_proj / sum_ref_sq) as f32
@@ -2471,9 +2596,18 @@ fn compare_outside_cue_frame(
 
     // L14: an outside-cue frame proves absence ONLY when the decoded support matches the
     // without-overlay reference within the frame's noise floor.
-    let absence_ceiling = effective_timing_absence_ceiling(config, noise);
     if without_rms <= absence_ceiling {
-        return OutsideCueOutcome::Absent { without_rms };
+        // A full-frame card can leave no background tiles to sample. In
+        // that case a local error alone cannot establish a timing defect.
+        if worst > config.max_tile_error_rms && !noise.sampled {
+            return OutsideCueOutcome::Uncertain;
+        }
+        if worst <= effective_tile_ceiling(config, noise) {
+            if uncertain_tile(worst, config, noise) || !strokes_match {
+                return OutsideCueOutcome::Uncertain;
+            }
+            return OutsideCueOutcome::Absent { without_rms };
+        }
     }
     if with_injected_rms <= without_rms || projection_ratio >= 0.15 {
         OutsideCueOutcome::UnexpectedOverlay {

@@ -447,3 +447,15 @@ fn repeated_held_keys_do_not_consume_overlap_samples() {
     assert_eq!(frames.still, [0..1, 30..31, 40..41]);
     assert!(frames.moving.is_empty());
 }
+
+#[test]
+fn export_masks_and_keys_do_not_prove_two_text_boxes_collide() {
+    let original = rising_score();
+    assert_eq!(found(&original, &too_long()).len(), 1);
+    for (name, parameter) in [("mask", "width_percent"), ("chroma_key", "key_red")] {
+        let mut document = original.clone();
+        let effect = effect(6, name, parameter, &[(0, 10), (20, 100)]);
+        edit(&mut document, [add_effect(SCORE, effect)]);
+        assert!(found(&document, &too_long()).is_empty(), "{name}");
+    }
+}

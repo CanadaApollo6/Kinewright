@@ -13,7 +13,7 @@ use kinewright_core::{
 use crate::compositor::{LayerParams, params_for};
 use crate::render::shot_raster;
 use crate::review_geometry::{
-    Extent, OverlayGeometry, Spread, effect_parameters_reshape, project,
+    Extent, OverlayGeometry, Spread, effect_parameters_reshape, masks_or_keys, project,
     review_layer_disturbs_below_at,
 };
 use crate::review_overlays::is_transformed;
@@ -248,7 +248,11 @@ fn own_unknown(layer: &TimelineVisualLayer, through_shot: bool) -> Option<Overla
         return Some(OverlayUnknown::BlendMode);
     }
     (layer.effects().iter())
-        .any(|effect| effect.name != "crop" && effect_parameters_reshape(effect, None, false))
+        .any(|effect| {
+            effect.name != "crop"
+                && !masks_or_keys(effect)
+                && effect_parameters_reshape(effect, None, false)
+        })
         .then_some(OverlayUnknown::MaskOrKey)
 }
 

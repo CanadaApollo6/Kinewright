@@ -422,32 +422,40 @@ fn s5_c6_decode_stills_page_emits_decoded_and_reference_stills_with_bound_pts() 
         assert_eq!(still.frame_index, planned.frame_index);
     }
 
-    // Opus m3: a reference still with an unsupported blend mode explicitly records omitted_overlays.
-    let mut multiply_doc = doc.clone();
-    multiply_doc.tracks[1].clips[0].blend_mode = BlendMode::Multiply;
-    let omitted_page = decode_review_stills_page(
-        File::open(&out).unwrap(),
-        &timing,
-        &expectations,
-        &multiply_doc,
-        &mut no_cards,
-        page,
-        &cfg,
-        &ExportCancellation::default(),
-    )
-    .unwrap();
-    let ref_still = omitted_page
-        .stills
-        .iter()
-        .find(|s| s.kind == ReviewStillKind::OverlayReference)
-        .expect("reference still emitted");
-    assert!(
+    let mut omitted = |changed: &Document| {
+        let omitted_page = decode_review_stills_page(
+            File::open(&out).unwrap(),
+            &timing,
+            &expectations,
+            changed,
+            &mut no_cards,
+            page,
+            &cfg,
+            &ExportCancellation::default(),
+        )
+        .unwrap();
+        let ref_still = omitted_page
+            .stills
+            .iter()
+            .find(|s| s.kind == ReviewStillKind::OverlayReference)
+            .expect("reference still emitted");
         ref_still
             .omitted_overlays
             .iter()
-            .any(|o| o.element == ClipId(2)),
-        "S5_C6_FIX1_OMITTED_REFERENCE_OVERLAY_REPORTED: {ref_still:?}"
-    );
+            .find(|overlay| overlay.element == ClipId(2))
+            .map(|overlay| overlay.reason.clone())
+    };
+    let mut changed = doc.clone();
+    changed.tracks[1].clips[0].blend_mode = BlendMode::Multiply;
+    assert!(omitted(&changed).is_some());
+
+    let mut changed = doc;
+    changed.tracks[1].clips[0]
+        .effects
+        .push(crate::mo2_fixtures::effect(7, "mask", &[]));
+    assert_eq!(omitted(&changed).as_deref(), Some(MASK_OR_KEY_REASON));
+    changed.tracks[1].clips[0].effects[0].enabled = false;
+    assert_eq!(omitted(&changed), None);
 }
 
 /// Opus M5 & GLM 6 witness: decoding a late page seeks to the preceding keyframe instead of
@@ -535,5 +543,60 @@ fn s5_c6_fix1_stills_page_seeks_instead_of_decoding_from_frame_zero() {
         "S5_C6_FIX1_STILLS_SEEK_AVOIDS_FRAME_ZERO_SCAN: decoded={} seeks={}",
         page.frames_decoded,
         page.seeks_performed
+    );
+}
+
+#[test]
+fn an_omission_names_a_graphic_only_when_its_text_is_unambiguous() {
+    use kinewright_core::output_review::OverlayUnknown;
+
+    let mut cut = sample_expectations(48, &[], Some((6, 12)));
+    let mut omission = OmittedReferenceOverlay {
+        element: ClipId(2),
+        reason: MASK_OR_KEY_REASON.into(),
+    };
+    let captions = &mut cut.overlays.captions;
+    let ReviewInventory::Present { first, rest } = captions else {
+        unreachable!()
+    };
+    let mut other = first.clone();
+    other.through = vec![ClipId(4)];
+    other.text = OverlayText::Expected("Another name".into());
+    rest.push(other);
+    assert!(
+        omission
+            .description(&cut, 6)
+            .contains("a graphic at frame 6")
+    );
+
+    let ReviewInventory::Present { mut first, .. } = cut.overlays.captions.clone() else {
+        unreachable!()
+    };
+    for text in ["", "   ", &"映".repeat(18)] {
+        first.text = OverlayText::Expected(text.into());
+        cut.overlays.captions = ReviewInventory::Present {
+            first: first.clone(),
+            rest: vec![],
+        };
+        let note = omission.description(&cut, u64::MAX);
+        assert!(note.len() <= 256);
+        if text.trim().is_empty() {
+            assert!(note.contains("a graphic"));
+        } else {
+            assert!(note.contains(&format!("“{}…”", "映".repeat(15))));
+        }
+    }
+
+    cut.overlays.captions = ReviewInventory::NoneProven(AbsenceProof::NoDocumentElementsOnOutput);
+    first.kind = OverlayKind::Card;
+    first.text = OverlayText::Unknown(OverlayUnknown::OpaqueCard);
+    cut.overlays.cards = ReviewInventory::Present {
+        first,
+        rest: vec![],
+    };
+    omission.reason = "Effect unavailable".into();
+    assert_eq!(
+        omission.description(&cut, 11),
+        "The visual review could not check a graphic at frame 11."
     );
 }

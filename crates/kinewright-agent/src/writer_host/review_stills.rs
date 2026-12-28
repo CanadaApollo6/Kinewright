@@ -1954,7 +1954,7 @@ impl HostCommandOwner {
         use kinewright_project::review_job::UpdateReviewJob;
 
         self.review_can_record(token)?;
-        let (plan, plan_sha256, artifact_ref, artifact_media_ref) = {
+        let (plan, plan_sha256, artifact_ref, artifact_media_ref, expectations) = {
             let bundle = self.owner()?.review_source_bundle(&token.project)?;
             let job = bundle
                 .review_job()?
@@ -1991,7 +1991,13 @@ impl HostCommandOwner {
             let plan = plan_review_stills(&expectations.0, &artifact.output, &plan_input, stills)
                 .map_err(|error| refused(&error.to_string()))?;
             let plan_sha256 = plan_digest(&plan)?;
-            (plan, plan_sha256, artifact_ref, artifact.media_ref.clone())
+            (
+                plan,
+                plan_sha256,
+                artifact_ref,
+                artifact.media_ref.clone(),
+                expectations,
+            )
         };
 
         let stills_config_sha256 = hex_digest(&stills.sha256());
@@ -2010,15 +2016,38 @@ impl HostCommandOwner {
         let validated = validate_visual_judgment(judgment, &context)
             .map_err(|error| HostRefusal::new("review_visual_judgment", &error.to_string()))?;
 
-        let status = self.record_review_check(
-            token,
+        let row = RequiredReviewRow::IndependentVisualReview;
+        let update = if validated.row_result == ReviewRowResult::Unknown
+            && validated.omitted_reference_overlays > 0
+        {
+            let reason = judgment
+                .reviewed_still_ids
+                .iter()
+                .filter_map(|id| context.served.get(id))
+                .filter(|still| still.kind == ReviewStillKind::OverlayReference)
+                .flat_map(|still| {
+                    still
+                        .omitted_overlays
+                        .iter()
+                        .map(move |omission| (still.frame_index, omission))
+                })
+                .min_by_key(|&(frame, omission)| (frame, omission.element))
+                .map(|(frame, omission)| omission.description(&expectations.0, frame))
+                .ok_or_else(|| refused("The omitted graphic could not be identified."))?;
+            UpdateReviewJob::RecordUnknown {
+                binding,
+                row,
+                reason,
+            }
+        } else {
             UpdateReviewJob::RecordCheck {
                 binding,
-                row: RequiredReviewRow::IndependentVisualReview,
+                row,
                 result: validated.row_result,
                 ranges: Vec::new(),
-            },
-        )?;
+            }
+        };
+        let status = self.record_review_check(token, update)?;
         Ok((validated, status))
     }
 

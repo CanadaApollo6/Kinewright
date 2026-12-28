@@ -3199,3 +3199,269 @@ fn s5_c6_fix2_delivery_bitrate_moving_grain_calibration() {
         );
     }
 }
+
+/// A wrong patch beside the injected letters leaves every letter pixel
+/// unchanged. Checking just those pixels would report a clean boundary.
+#[test]
+fn cue_edge_checks_include_tiles_beside_the_letters() {
+    let base = vec![0; 32 * 16 * 8];
+    let mut probe = base.clone();
+    let mut leak = base.clone();
+    for y in 0..16 {
+        for x in 0..16 {
+            let i = (32 * y + x) * 8;
+            probe[i..i + 6].fill(255);
+            if y < 8 && x < 8 {
+                let j = i + 24 * 8;
+                leak[j..j + 6].fill(255);
+            }
+        }
+    }
+    let check = |bytes: &[u8], noise| {
+        compare_outside_cue_frame(
+            DecodedRgba64 {
+                bytes,
+                full_u16_range: false,
+                lane: None,
+            },
+            &base,
+            &probe,
+            (32, 16),
+            TitlePixelBounds {
+                left: 0,
+                top: 0,
+                right: 32,
+                bottom: 16,
+            },
+            noise,
+            &OverlayVerificationConfig::default(),
+        )
+    };
+    let quiet = FrameNoiseFloor {
+        sampled: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        check(&base, quiet),
+        OutsideCueOutcome::Absent { .. }
+    ));
+    assert!(matches!(
+        check(&leak, FrameNoiseFloor::default()),
+        OutsideCueOutcome::Uncertain
+    ));
+    assert!(matches!(
+        check(&leak, quiet),
+        OutsideCueOutcome::OutsideCueMismatch { .. }
+    ));
+
+    // The background cannot raise the absence threshold if either
+    // measurement goes beyond the range we calibrated.
+    let mut faint = base.clone();
+    for y in 0..16 {
+        for x in 0..16 {
+            let i = (32 * y + x) * 8;
+            faint[i..i + 6].fill(12);
+        }
+    }
+    let limit = FrameNoiseFloor {
+        sampled: true,
+        global_noise_rms: MAX_ADAPTIVE_GLOBAL_NOISE_RMS,
+        tile_noise_p99: MAX_ADAPTIVE_TILE_NOISE_P99,
+    };
+    assert!(matches!(
+        check(&faint, limit),
+        OutsideCueOutcome::Absent { .. }
+    ));
+    for high in [
+        FrameNoiseFloor {
+            global_noise_rms: limit.global_noise_rms + 1.0,
+            ..limit
+        },
+        FrameNoiseFloor {
+            tile_noise_p99: limit.tile_noise_p99 + 1.0,
+            ..limit
+        },
+    ] {
+        assert!(matches!(check(&faint, high), OutsideCueOutcome::Uncertain));
+        assert!(matches!(
+            check(&base, high),
+            OutsideCueOutcome::Absent { .. }
+        ));
+    }
+}
+
+/// Two one-pixel strokes use a quarter of each tile. A 35-level error
+/// on the strokes measures only 17.5 across the tile.
+fn thin_strokes(signal: u8, actual: u8, background: f32) -> InRangeOutcome {
+    let strokes = |value: u8| {
+        let mut pixels = [0; 8 * 8 * 8];
+        for row in pixels.as_chunks_mut::<64>().0 {
+            for x in [1, 5] {
+                for channel in [1, 3, 5] {
+                    row[8 * x + channel] = value;
+                }
+            }
+        }
+        pixels
+    };
+    compare_in_range_frame(
+        DecodedRgba64 {
+            bytes: &strokes(actual),
+            full_u16_range: false,
+            lane: None,
+        },
+        &strokes(signal),
+        &strokes(0),
+        (8, 8),
+        TitlePixelBounds {
+            left: 0,
+            top: 0,
+            right: 8,
+            bottom: 8,
+        },
+        FrameNoiseFloor {
+            global_noise_rms: background,
+            tile_noise_p99: background,
+            sampled: true,
+        },
+        &OverlayVerificationConfig::default(),
+    )
+}
+
+#[test]
+fn excessive_background_error_cannot_excuse_different_thin_strokes() {
+    assert!(matches!(
+        thin_strokes(100, 135, 0.0),
+        InRangeOutcome::Failed(_)
+    ));
+    assert!(matches!(
+        thin_strokes(100, 100, 20.0),
+        InRangeOutcome::Passed(_)
+    ));
+    assert!(matches!(
+        thin_strokes(100, 135, 20.0),
+        InRangeOutcome::Uncertain(_)
+    ));
+}
+
+#[test]
+fn excessive_background_error_cannot_prove_a_layer_hid_thin_strokes() {
+    assert!(matches!(
+        thin_strokes(40, 40, 0.0),
+        InRangeOutcome::Passed(_)
+    ));
+    assert!(matches!(
+        thin_strokes(40, 40, 20.0),
+        InRangeOutcome::Uncertain(_)
+    ));
+    assert!(matches!(
+        thin_strokes(40, 100, 20.0),
+        InRangeOutcome::Uncertain(_)
+    ));
+}
+
+#[test]
+fn a_noisy_backdrop_does_not_make_a_timing_probe_optional() {
+    let base = [0; 8 * 8 * 8];
+    let mut letters = base;
+    for pixel in letters.as_chunks_mut::<8>().0 {
+        pixel[1] = 40;
+        pixel[3] = 40;
+        pixel[5] = 40;
+    }
+    let outcome = compare_outside_cue_frame(
+        DecodedRgba64 {
+            bytes: &letters,
+            full_u16_range: false,
+            lane: None,
+        },
+        &base,
+        &letters,
+        (8, 8),
+        TitlePixelBounds {
+            left: 0,
+            top: 0,
+            right: 8,
+            bottom: 8,
+        },
+        FrameNoiseFloor {
+            global_noise_rms: 20.0,
+            tile_noise_p99: 20.0,
+            sampled: true,
+        },
+        &OverlayVerificationConfig::default(),
+    );
+    assert!(matches!(outcome, OutsideCueOutcome::Uncertain));
+}
+
+#[test]
+fn an_empty_or_faint_timing_reference_does_not_excuse_a_changed_tile() {
+    let base = [0; 8 * 8 * 8];
+    let leak = [120; 8 * 8 * 8];
+    // Sixteen pixels give enough support to check the letters. A change
+    // of 40 there averages down to 20 across the tile, below its limit.
+    let mut strokes = base;
+    let mut stray = base;
+    strokes[..16 * 8].fill(10);
+    stray[..16 * 8].fill(40);
+    // A 24-level leak exceeds the ordinary limit. Excess background
+    // error cannot excuse it.
+    let mut slight = base;
+    slight[..16 * 8].fill(24);
+    for (reference, extra, noise) in [
+        (base, leak, 0.0),
+        ([10; 8 * 8 * 8], leak, 0.0),
+        (strokes, stray, 0.0),
+        (strokes, slight, 20.0),
+    ] {
+        let check = |bytes: &[u8]| {
+            compare_outside_cue_frame(
+                DecodedRgba64 {
+                    bytes,
+                    full_u16_range: false,
+                    lane: None,
+                },
+                &base,
+                &reference,
+                (8, 8),
+                TitlePixelBounds {
+                    left: 0,
+                    top: 0,
+                    right: 8,
+                    bottom: 8,
+                },
+                FrameNoiseFloor {
+                    sampled: true,
+                    tile_noise_p99: noise,
+                    global_noise_rms: noise,
+                },
+                &OverlayVerificationConfig::default(),
+            )
+        };
+        assert!(matches!(
+            check(&base),
+            OutsideCueOutcome::NotMeasurable { .. }
+        ));
+        assert!(matches!(check(&extra), OutsideCueOutcome::Uncertain));
+    }
+}
+
+#[test]
+fn faint_strokes_still_count_when_the_export_draws_them_brightly() {
+    // The reference is too faint to prove the letters are present.
+    // A bright replacement can still be detected on their strokes,
+    // even when it changes too little of the surrounding tile.
+    for (reference, bright, background) in [(10, 50, 0.0), (30, 110, 10.0), (10, 50, 20.0)] {
+        assert!(matches!(
+            thin_strokes(reference, reference, background),
+            InRangeOutcome::NotMeasurable { mismatch: None }
+        ));
+        assert!(
+            matches!(
+                thin_strokes(reference, bright, background),
+                InRangeOutcome::NotMeasurable { mismatch: Some(_) }
+            ),
+            "missed {reference} -> {bright} at noise {background}"
+        );
+    }
+}

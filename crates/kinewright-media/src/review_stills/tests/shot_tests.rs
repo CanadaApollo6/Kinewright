@@ -245,3 +245,57 @@ fn lit(rgba: &[u8]) -> TitlePixelBounds {
     }
     all.expect("bright pixels")
 }
+
+#[test]
+fn coverage_effects_do_not_leave_a_whole_name_on_the_reference_still() {
+    for name in ["mask", "chroma_key"] {
+        let mut cut = document();
+        let clip = if name == "mask" {
+            &mut cut.tracks[1].clips[0]
+        } else {
+            &mut cut.composites[0].tracks[0].clips[0]
+        };
+        clip.effects.push(crate::mo2_fixtures::effect(7, name, &[]));
+        let whole = TitlePixelBounds {
+            left: 0,
+            top: 0,
+            right: 320,
+            bottom: 180,
+        };
+        let images = stills(&cut, Ok(whole));
+        let reference = images
+            .iter()
+            .find(|still| still.kind == ReviewStillKind::OverlayReference)
+            .unwrap();
+        assert_eq!(reference.omitted_overlays.len(), 1, "{name}");
+        assert_eq!(reference.omitted_overlays[0].element, ClipId(2));
+        assert_eq!(reference.omitted_overlays[0].reason, MASK_OR_KEY_REASON);
+    }
+}
+
+#[test]
+fn a_masked_shot_does_not_explain_a_missing_title() {
+    let mut cut = document();
+    cut.tracks[1].clips[0]
+        .effects
+        .push(crate::mo2_fixtures::effect(7, "mask", &[]));
+    cut.composites[0].tracks[0].clips[0].enabled = false;
+    let images = stills(
+        &cut,
+        Ok(TitlePixelBounds {
+            left: 0,
+            top: 0,
+            right: 320,
+            bottom: 180,
+        }),
+    );
+    let reference = images
+        .iter()
+        .find(|still| still.kind == ReviewStillKind::OverlayReference)
+        .unwrap();
+    assert_eq!(reference.omitted_overlays.len(), 1);
+    assert_eq!(
+        reference.omitted_overlays[0].reason,
+        "it is not on screen on this frame"
+    );
+}

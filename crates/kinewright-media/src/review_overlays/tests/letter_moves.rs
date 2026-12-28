@@ -317,7 +317,7 @@ fn two_references_to_the_same_leaked_frame_count_as_one_failure() {
     check_edges(true, 0);
 }
 
-fn check_edges(scrim: bool, x_hundredths: i32) {
+pub(super) fn edge_cuts(scrim: bool, x_hundredths: i32) -> (Document, Document) {
     const LEN: i64 = 12;
     let mut reviewed = document(LEN, None);
     reviewed.tracks[0].clips[0].content = ClipContent::Solid(if scrim {
@@ -383,6 +383,12 @@ fn check_edges(scrim: bool, x_hundredths: i32) {
             shot_tests::place_lower_title_in_shot(document);
         }
     }
+    (reviewed, leaked)
+}
+
+fn check_edges(scrim: bool, x_hundredths: i32) {
+    let (reviewed, leaked) = edge_cuts(scrim, x_hundredths);
+    let end = reviewed.duration.0 - START;
     let clean = shot_tests::check(&reviewed, &reviewed);
     assert_clean("clean animated titles", &clean);
     let report = shot_tests::check(&reviewed, &leaked);
@@ -391,7 +397,7 @@ fn check_edges(scrim: bool, x_hundredths: i32) {
         assert_eq!(title.failed_frames, 2, "{title:#?}");
     }
     for element in [ClipId(2), ClipId(3)] {
-        for frame in [START - 1, START + LEN] {
+        for frame in [START - 1, end] {
             assert!(
                 report.findings.iter().any(|finding| {
                     finding.element == Some(element)
