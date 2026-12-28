@@ -262,16 +262,22 @@ fn a_box_that_is_not_where_the_letters_are_is_not_reported() {
     let lettering = title(&mut document, clip).lettering.as_mut().unwrap();
     lettering.entrance.as_mut().unwrap().length_frames = 3;
     assert_eq!(found(&document, &too_long())[0].at, TimeCode(3));
+}
 
-    // Letters closer together than the room kept for them.
+#[test]
+fn a_score_still_changing_its_spacing_has_no_fixed_box() {
+    let clip = SCORE;
     let mut document = rising_score();
     title(&mut document, clip).lettering = Some(Box::new(Lettering {
         spacing_curve: Some(curve(&[(0, 0), (20, 200)])),
         ..Lettering::default()
     }));
     assert!(found(&document, &too_long()).is_empty());
+}
 
-    // A score that shows only through a matte, and one that is a matte.
+#[test]
+fn a_matted_score_and_a_score_used_as_a_matte_are_both_skipped() {
+    let clip = SCORE;
     let matte = |clip, track| Operation::SetClipTrackMatte {
         clip,
         matte: Some(TrackMatte {
@@ -285,8 +291,10 @@ fn a_box_that_is_not_where_the_letters_are_is_not_reported() {
         edit(&mut document, [solid(UNDER, 0, 60, TEAL), step]);
         assert!(found(&document, &too_long()).is_empty());
     }
+}
 
-    // An adjustment that moves the picture, but only during the clash.
+#[test]
+fn a_shift_by_an_adjustment_during_the_clash_suppresses_the_warning() {
     let mut document = rising_score();
     let shift = percent(1, "x_percent", &[(18, 10), (19, 0)]);
     edit(&mut document, [adjustment(OVER, shift)]);
@@ -337,7 +345,7 @@ fn a_titles_own_letter_moves_leave_samples_for_the_other_pairs() {
     let document = result();
     let shot = document.composite(CARD).unwrap();
     let round = layers(shot).find(|clip| clip.id == ROUND).unwrap();
-    // Individual letters move until frame 23 and again from frame 37.
+    // Supply the interval when all the letters would be at rest.
     // This box joins and leaves the comparison only at those two times.
     let frames = crate::graphic_copy::timing::changing_frames(
         shot,
@@ -346,5 +354,96 @@ fn a_titles_own_letter_moves_leave_samples_for_the_other_pairs() {
     )
     .unwrap();
     assert_eq!(frames.still, [0..1, 23..24, 37..38]);
+    assert!(frames.moving.is_empty());
+}
+
+#[test]
+fn a_centred_entrance_counts_letters_on_each_line_separately() {
+    let mut document = result();
+    let name = title(&mut document, NAME);
+    name.lettering = Some(Box::new(Lettering {
+        entrance: Some(TextMove {
+            unit: TextUnit::Letter,
+            order: kinewright_core::TextOrder::FromCenter,
+            delay_hundredths: 300,
+            length_frames: 10,
+            offsets: TextOffsets {
+                x_hundredths: 500,
+                ..TextOffsets::REST
+            },
+            easing: KeyframeInterpolation::Linear,
+        }),
+        ..Lettering::default()
+    }));
+    let lines = format!("{TOO_LONG}\n{TOO_LONG}");
+    name.set_text(lines.clone());
+    let rest = name.text_at_rest(TimeCode(60), (1280, 720)).unwrap();
+    name.set_text("Surname".to_owned());
+    let plan = copy(&document, "Copy", &[title_text(NAME, &lines)]).unwrap();
+    let hold = hold_with_fields(
+        document.composite(CARD).unwrap(),
+        &[title_text(NAME, &lines)],
+    )
+    .unwrap();
+    assert!(rest.contains(&hold.start.0));
+    assert!(
+        plan.text_overlaps.iter().any(|warning| {
+            (warning.first, warning.second, warning.at) == (NAME, SCORE, hold.start)
+        }),
+        "{:?}",
+        plan.text_overlaps
+    );
+}
+
+#[test]
+fn brief_motion_leaves_room_to_check_more_stops() {
+    use crate::graphic_copy::{overlap::samples, timing::Frames};
+
+    let mut frames = Frames {
+        still: (0..5).map(|n| n * 10..n * 10 + 1).collect(),
+        moving: vec![2..3, 12..13],
+    };
+    assert_eq!(
+        samples(&frames, 7).collect::<Vec<_>>(),
+        [0, 10, 20, 30, 40, 2, 12]
+    );
+    frames.moving[1] = 12..17;
+    assert_eq!(samples(&frames, 5).collect::<Vec<_>>(), [0, 20, 2, 13, 15]);
+}
+
+#[test]
+fn repeated_held_keys_do_not_consume_overlap_samples() {
+    use kinewright_core::ProtectedFrames;
+
+    let mut document = result();
+    let round = layer(&mut document, ROUND);
+    let keys: Vec<_> = (0..50)
+        .map(|at| (at, if (30..40).contains(&at) { 10 } else { 0 }))
+        .collect();
+    let mut pan = percent(5, "x_percent", &keys);
+    let curve = pan.keyframes.get_mut("x_percent").unwrap();
+    for key in &mut curve.keyframes {
+        key.interpolation = KeyframeInterpolation::Hold;
+    }
+    curve
+        .fit_motion(
+            ProtectedFrames {
+                intro: 49,
+                outro: 0,
+            },
+            TimeCode(60),
+            TimeCode(60),
+        )
+        .unwrap();
+    round.effects.push(pan);
+    let shot = document.composite(CARD).unwrap();
+    let round = layers(shot).find(|clip| clip.id == ROUND).unwrap();
+    let frames = crate::graphic_copy::timing::changing_frames(
+        shot,
+        std::iter::once((round, 0..60)),
+        std::iter::empty(),
+    )
+    .unwrap();
+    assert_eq!(frames.still, [0..1, 30..31, 40..41]);
     assert!(frames.moving.is_empty());
 }

@@ -296,7 +296,7 @@ pub(super) fn changing_frames<'a>(
     let mut spans = Vec::new();
     for (clip, rest) in drawn {
         let layer = Layer::new(clip, shot.resolution)?;
-        spans.append(&mut layer.moves_as_one(clip.content.title()));
+        spans.append(&mut layer.moves_as_one(clip.content.title(), Purpose::Overlap));
         // Individual letter motion makes this box unavailable. Only its
         // arrival and departure change which pairs we can compare.
         spans.extend([
@@ -307,7 +307,7 @@ pub(super) fn changing_frames<'a>(
     for clip in parents {
         let layer = Layer::new(clip, shot.resolution)?;
         if layer.has_all_keys_inside() {
-            spans.append(&mut layer.moves_as_one(None));
+            spans.append(&mut layer.moves_as_one(None, Purpose::Overlap));
         } else {
             spans.push(0..end);
         }
@@ -347,6 +347,14 @@ fn longest_gap(spans: &mut [Range<i64>], end: i64) -> Option<Range<i64>> {
         free = free.max(span.end);
     }
     longest
+}
+
+/// Retiming must preserve even a flat key. Overlap checks only need
+/// another sample when a layer changes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Retime,
+    Overlap,
 }
 
 /// A layer's place in the shot. Its own frames count from its start.
@@ -400,7 +408,7 @@ impl<'a> Layer<'a> {
     /// Where the layer changes. Its start, its end and each key split a still
     /// part, so whatever moves with the ending is never inside one.
     fn moves(&self, title: Option<&Title>) -> Vec<Range<i64>> {
-        let mut spans = self.moves_as_one(title);
+        let mut spans = self.moves_as_one(title, Purpose::Retime);
         if let Some(title) = title {
             // More letters take longer to arrive and to leave.
             match title.text_at_rest(TimeCode(self.length), self.resolution) {
@@ -415,7 +423,7 @@ impl<'a> Layer<'a> {
     }
 
     /// The same, but for letters that move on their own.
-    fn moves_as_one(&self, title: Option<&Title>) -> Vec<Range<i64>> {
+    fn moves_as_one(&self, title: Option<&Title>, purpose: Purpose) -> Vec<Range<i64>> {
         if matches!(
             self.clip.content,
             ClipContent::Model(_) | ClipContent::Particles(_)
@@ -441,10 +449,18 @@ impl<'a> Layer<'a> {
             }
         }
         for curve in curves(self.clip) {
-            spans.extend(pieces(curve).map(|piece| match piece.value {
-                Some(_) => self.span(piece.from, piece.from),
-                None => self.moving(piece.from, piece.to),
-            }));
+            let mut held = None;
+            for piece in pieces(curve) {
+                match piece.value {
+                    Some(value) if purpose == Purpose::Overlap && held == Some(value) => continue,
+                    Some(_) => spans.push(self.span(piece.from, piece.from)),
+                    None => spans.push(self.moving(piece.from, piece.to)),
+                }
+                held = piece.value;
+            }
+            if purpose == Purpose::Overlap {
+                continue;
+            }
             // Keep every key of a protected entrance and exit in place, even
             // where the curve is flat between two of them.
             if let Some(protected) = fitted_bounds(curve) {

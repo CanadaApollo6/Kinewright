@@ -144,10 +144,11 @@ impl<'a> Words<'a> {
         let original = clip.content.title()?;
         let edited = timing::titled(clip, changes.get(&Part::own(clip.id)).copied())?;
         let length = TimeCode(clip.source_range.end.0 - clip.source_range.start.0);
-        // Only captions wrap. For an ordinary title the text alone tells
-        // us whether the new letters ever settle into a box we can use.
-        if edited.caption_preset.is_none() && edited.lines_at_rest(length, None).is_none() {
-            return None;
+        // A centre-out entrance starts afresh on each line. Only captions
+        // need font layout to tell us where those lines break.
+        if edited.caption_preset.is_none() && edited.lettering.is_some() {
+            let lines: Vec<_> = edited.text.split('\n').map(str::to_owned).collect();
+            edited.lines_at_rest(length, Some(&lines))?;
         }
         let (before, first) = laid_out(original, length, size)?;
         let (after, second) = match &edited {
@@ -286,18 +287,7 @@ impl<'a> Layers<'a> {
             .map(work)
             .sum();
         let limit = (MOVING_WORK_MAX / cost.max(1)).max(MOVING_FRAMES_MIN);
-        // A stretch without changes lasts, so those frames go first.
-        let in_motion: i64 = frames
-            .moving
-            .iter()
-            .map(|piece| piece.end - piece.start)
-            .sum();
-        let reserved = usize::try_from(in_motion)
-            .unwrap_or(usize::MAX)
-            .min(limit.div_ceil(2));
-        let still = evenly(&frames.still, limit - reserved);
-        let moving = evenly(&frames.moving, limit - still.len());
-        for at in still.into_iter().chain(moving).map(TimeCode) {
+        for at in samples(&frames, limit).map(TimeCode) {
             let seen = self.seen_at(at, titles, |index| {
                 let words = &titles[index];
                 let local = TimeCode(at.0 - words.clip.timeline_start.0);
@@ -338,6 +328,22 @@ fn work(clip: &Clip) -> usize {
         .map(|curve| curve.keyframes.len())
         .sum();
     1 + clip.effects.len() + keys / KEYS_PER_EFFECT
+}
+
+/// Keep room for motion, and use any spare samples for additional stops.
+pub(super) fn samples(frames: &timing::Frames, limit: usize) -> impl Iterator<Item = i64> {
+    // A stretch without changes lasts, so those frames go first.
+    let in_motion: i64 = frames
+        .moving
+        .iter()
+        .map(|piece| piece.end - piece.start)
+        .sum();
+    let reserved = usize::try_from(in_motion)
+        .unwrap_or(usize::MAX)
+        .min(limit.div_ceil(2));
+    let still = evenly(&frames.still, limit - reserved);
+    let moving = evenly(&frames.moving, limit - still.len());
+    still.into_iter().chain(moving)
 }
 
 /// Every frame in `ranges`, or `limit` of them at even steps.
