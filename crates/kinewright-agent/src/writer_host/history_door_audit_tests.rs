@@ -158,6 +158,7 @@ impl Door {
             | HostCommand::DispatchOrchestration { .. }
             | HostCommand::ObserveRun { .. }
             | HostCommand::ReadExposureProposal { .. }
+            | HostCommand::SaveExposureVersions { .. }
             | HostCommand::ResolveAttention { .. }
             | HostCommand::DetachForContinuation
             | HostCommand::ReviseCut { .. }

@@ -463,10 +463,29 @@ fn recut_note_ordinary_merge_has_no_exposure_proposal() {
 #[test]
 fn recut_note_darkening_survives_later_trim_and_writer_restart() {
     let mut r = recut_notes_for(Recut::Exposure);
-    r.f.brief = r.task.brief.clone();
+    let other = std::mem::replace(&mut r.f.brief, r.task.brief.clone());
     let run = &r.identity.run;
     let manual = recut_document(&r.f);
     let director = C4Mcp::new(&r.f, run, &r.task.id);
+    let producer = r.f.producer(run);
+    let (auth, parent_endpoint) =
+        r.f.host
+            .owner
+            .upgrade()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .prepare_task_endpoint(
+                &producer,
+                run,
+                &r.task.id,
+                &r.identity.attempt,
+                Duration::from_secs(300),
+            )
+            .unwrap();
+    let actor =
+        HostClient::connect(r.f.host.endpoint.clone(), auth, r.f.host.roots.clone()).unwrap();
+    history_turn(&r.f, &r.identity, &actor, &parent_endpoint, 1, true);
     director.accepted(
         "assign_task",
         OrchestrationCommand::AssignTask(Box::new(AssignTask {
@@ -509,8 +528,10 @@ fn recut_note_darkening_survives_later_trim_and_writer_restart() {
         assert!(denied.exposure_proposal.is_none());
     }
     assert_eq!(recut_proposal(&r.f, run).as_ref(), Some(&expected));
+    let pending = ok(recut_save_versions(&r.f.editor, run), "RECUT_PENDING");
+    assert!(pending.exposure_versions.is_none() && pending.versions.is_empty());
     recut_merge_trim(&r, &director);
-    drop(director);
+    recut_finish(&r, director);
     assert_ne!(current(&r.f), expected.result);
     assert_eq!(recut_proposal(&r.f, run).as_ref(), Some(&expected));
     assert_eq!(recut_document(&r.f), manual);
@@ -518,7 +539,35 @@ fn recut_note_darkening_survives_later_trim_and_writer_restart() {
     let reopened = c4_restart(r.f, &claim);
     assert_eq!(recut_proposal(&reopened, run).as_ref(), Some(&expected));
     retire_recut_merge(&reopened, run, &task);
-    assert_eq!(recut_proposal(&reopened, run), Some(expected));
+    assert_eq!(recut_proposal(&reopened, run).as_ref(), Some(&expected));
+    recut_require_both_slots(&reopened, run, &expected);
+    let mut reopened = c4_restart(reopened, &claim);
+    // A separate run on the fixture's original candidate has spent its budget.
+    reopened.brief = other;
+    reopened.start();
+    recut_session(&reopened, |owner| {
+        owner.store().unwrap().exhaust_run_budget_probe();
+    });
+    let later = current(&reopened);
+    let saved = recut_check_versions(&reopened, run, &expected);
+    assert_eq!(current(&reopened), later);
+    // A later publication must not change which pair a lost reply returns.
+    let reopened = c4_restart(reopened, &claim);
+    let other = s5_review_version(&reopened.host);
+    assert_ne!(other, saved.after);
+    let reopened = c4_restart(reopened, &claim);
+    let generation = recut_session(&reopened, |owner| owner.metadata_generation().unwrap());
+    let replay = ok(
+        recut_save_versions(&reopened.editor, run),
+        "RECUT_LOST_REPLY",
+    );
+    assert_eq!(replay.exposure_versions, Some(saved));
+    assert_eq!(replay.versions.last(), Some(&other));
+    assert_eq!(
+        recut_session(&reopened, |owner| owner.metadata_generation().unwrap()),
+        generation
+    );
+    assert_eq!(current(&reopened), later);
     assert_eq!(recut_document(&reopened), manual);
 }
 
@@ -548,4 +597,172 @@ fn retire_recut_merge(f: &Fixture, run: &RunId, task: &TaskId) {
         owner.command_receipt(&envelope).unwrap(),
         kinewright_project::receipts::ReceiptLookup::Retired(_)
     ));
+}
+
+fn recut_finish(r: &RecutNotes, director: C4Mcp) {
+    let run = &r.identity.run;
+    te13_owner_command(
+        &r.f,
+        run,
+        OrchestrationCommand::OfferDeliveries(r.task.id.clone(), r.identity.attempt.clone()),
+    );
+    for delivery in r.f.projection(run).deliveries {
+        director.accepted(
+            "observe_delivery",
+            OrchestrationCommand::ObserveDelivery(delivery.id),
+        );
+    }
+    let finished = director.wire(
+        "finish_task",
+        te13_control(&director, &r.task.id, &te13_core(&r.f, run, &r.task.id)),
+    );
+    assert_eq!(finished.is_error, Some(false), "{finished:?}");
+    drop(director);
+    s6c3_retire_attempts(&r.f, run, "RECUT_READY");
+    // Stand in for the provider closing the run after the Director finishes.
+    let mut completed = r.f.projection(run);
+    assert_eq!(completed.cleanup, RunCleanup::Settled);
+    assert!(matches!(completed.tasks[0].state, TaskState::Terminal(_)));
+    completed.outcome = RunOutcome::Ready;
+    completed.phase = RunPhase::Finished;
+    completed.wait = RunWait::None;
+    for effect in &mut completed.effects {
+        effect.state = EffectState::Settled;
+    }
+    assert!(completed.requests.is_empty());
+    publish_projection(&r.f, &r.f.producer_client(run), run, completed, None);
+}
+
+fn recut_save_versions(client: &HostClient, run: &RunId) -> HostReply {
+    client
+        .request(HostCommand::SaveExposureVersions { run: run.clone() })
+        .unwrap()
+}
+
+fn recut_check_versions(f: &Fixture, run: &RunId, proposal: &ExposureProposal) -> ExposureVersions {
+    let generation = || recut_session(f, |owner| owner.metadata_generation().unwrap());
+    let versions = || recut_session(f, |owner| owner.studio_versions().unwrap());
+    let first = versions();
+    let state = f.projection(run);
+    let read_only = f.editor.with_roots(SessionRoots {
+        read: f.host.roots.read.clone(),
+        write: vec![],
+    });
+    for (client, reason) in [
+        (f.actor(AttachmentRole::Viewer, "viewer"), "role_refused"),
+        (
+            f.actor(AttachmentRole::Producer, "publisher"),
+            "role_refused",
+        ),
+        (read_only, "root_refused"),
+    ] {
+        let refused = recut_save_versions(&client, run);
+        assert_eq!(refused.error.unwrap().code, reason);
+        assert!(refused.exposure_versions.is_none());
+    }
+    assert_eq!(versions(), first);
+    let start = generation();
+    let fault = |point| {
+        io_observer::fail_nth(point, 1, || {
+            call(
+                f,
+                &f.editor,
+                HostCommand::SaveExposureVersions { run: run.clone() },
+                0,
+            )
+        })
+    };
+    let failed = fault("root_before_publish");
+    assert!(failed.error.unwrap().message.contains("injected"));
+    assert_eq!(generation(), start);
+    assert_eq!(versions(), first);
+    // An uncertain rename leaves the old root. The next try replaces it but
+    // loses confirmation at directory sync. Neither retry restarts the writer.
+    for point in ["root_rename_io", "root_parent_sync"] {
+        let failed = fault(point);
+        assert_eq!(failed.error.unwrap().code, "durability_unknown", "{point}");
+        assert!(failed.exposure_versions.is_none() && failed.versions.is_empty());
+    }
+    let reply = ok(recut_save_versions(&f.editor, run), "RECUT_SAVE_PAIR");
+    assert_eq!(reply.versions, versions());
+    let saved = reply
+        .exposure_versions
+        .expect("verified pair on a finished run");
+    assert_eq!(generation(), start + 1);
+    assert_eq!(saved.frame, 30);
+    assert_eq!(saved.after_number, saved.before_number + 1);
+    assert_eq!(
+        versions(),
+        [first, vec![saved.before.clone(), saved.after.clone()]].concat()
+    );
+    recut_session(f, |owner| {
+        for (key, number, binding, parent) in [
+            (&saved.before, saved.before_number, &proposal.baseline, None),
+            (
+                &saved.after,
+                saved.after_number,
+                &proposal.result,
+                Some(saved.before.version.clone()),
+            ),
+        ] {
+            let version = owner.read_snapshot(key).unwrap().descriptor;
+            assert_eq!(version.number, number);
+            assert_eq!(version.checkpoint_ref, binding.checkpoint);
+            assert_eq!(version.key.head, binding.head);
+            assert_eq!(version.key.document_hash, binding.document_hash);
+            assert_eq!(version.parent_version, parent);
+            assert_eq!(
+                version.run_provenance.as_ref().unwrap().as_str(),
+                run.0.as_str()
+            );
+            assert!(version.audit_ref.is_none() && version.revision_refs.is_empty());
+        }
+    });
+    assert_eq!(state, f.projection(run));
+    saved
+}
+fn recut_require_both_slots(f: &Fixture, run: &RunId, proposal: &ExposureProposal) {
+    let first = recut_session(f, |owner| {
+        // An ordinary publisher cannot name this older head even with the run ID.
+        let issuer = owner.reuse_metadata_issuer_for("old-head").unwrap();
+        let envelope = owner
+            .metadata_envelope(CommandId {
+                sequence: owner.metadata_issuer_sequence(&issuer).unwrap(),
+                issuer,
+            })
+            .unwrap();
+        let update = MetadataUpdate {
+            expected_root_generation: owner.metadata_generation().unwrap(),
+            change: MetadataChange::PublishSnapshot(PublishSnapshot {
+                version: VersionId::fresh().unwrap(),
+                expected_head: proposal.result.head.clone(),
+                checkpoint_ref: proposal.result.checkpoint.clone(),
+                parent_version: None,
+                run_provenance: Some(serde_json::from_value(serde_json::json!(run)).unwrap()),
+                revision_refs: vec![],
+            }),
+        };
+        assert!(matches!(
+            owner.metadata_command(
+                &envelope,
+                kinewright_project::studio_records::MetadataScope::Snapshot,
+                &update
+            ),
+            Err(kinewright_project::bundle::BundleError::HistoryChanged)
+        ));
+        let versions = owner.studio_versions().unwrap();
+        let project = versions[0].project.clone();
+        let bundle = owner.review_source_bundle_mut(&project).unwrap();
+        let mut limits = bundle.store().limits().clone();
+        limits.versions = versions.len() as u64 + 1;
+        bundle.restrict_limits_probe(limits).unwrap();
+        versions
+    });
+    let failure = recut_save_versions(&f.editor, run).error.unwrap();
+    assert_eq!(failure.code, "storage_backpressure", "{failure:?}");
+    assert!(failure.message.contains("Studio versions"), "{failure:?}");
+    assert_eq!(
+        first,
+        recut_session(f, |owner| owner.studio_versions().unwrap())
+    );
 }

@@ -52,24 +52,15 @@ impl HostCommandOwner {
             .iter()
             .find(|t| t.id == *task)
             .ok_or_else(|| refused("task missing"))?;
-        for reference in task
-            .progress
-            .decisions
-            .iter()
-            .rev()
-            .filter(|r| r.record_kind == RecordKind::RunIndex)
-        {
-            let record = self.owner()?.store()?.read_run_record(reference)?;
-            if let OrchestrationPayload::TaskHistory(history) = record.payload {
-                if history.project != self.owner()?.project_id()?
-                    || history.run != state.run
-                    || history.task != task.id
-                    || history.base != task.brief.scope.base
-                {
-                    return Err(refused("history scope changed"));
-                }
-                return Ok(Some(*history));
+        if let Some(history) = self.owner()?.store()?.latest_task_history(task)? {
+            if history.project != self.owner()?.project_id()?
+                || history.run != state.run
+                || history.task != task.id
+                || history.base != task.brief.scope.base
+            {
+                return Err(refused("history scope changed"));
             }
+            return Ok(Some(history));
         }
         Ok(None)
     }

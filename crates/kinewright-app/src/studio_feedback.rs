@@ -5,7 +5,9 @@
 mod stop;
 use crate::{app::KinewrightApp, presenter::DisplayCell};
 use eframe::egui::{self, Pos2, Rect, Vec2};
-use kinewright_agent::writer_host::{ExposureProposal, FeedbackMapping, MapTarget};
+use kinewright_agent::writer_host::{
+    ExposureProposal, ExposureVersions, FeedbackMapping, MapTarget,
+};
 use kinewright_agent::writer_host::{
     HostClient, HostError, RecoveryReadiness, RunViewPage, ScopedOrchestrationRequest,
 };
@@ -473,6 +475,8 @@ fn local_reply(result: Result<ReceiptLookup, BundleError>) -> Reply {
     }
 }
 
+type SavedVersions = (ExposureVersions, Vec<SnapshotKey>);
+
 /// The owner a feedback write reaches: the in-process writer or the private host.
 pub(crate) trait FeedbackPort {
     fn host_client(&self) -> Option<&HostClient> {
@@ -525,6 +529,11 @@ pub(crate) trait FeedbackPort {
         Err(NO_SCHEDULER.into())
     }
     fn exposure_proposal(&self, _run: &RunId) -> Result<Option<ExposureProposal>, String> {
+        Err(NO_SCHEDULER.into())
+    }
+    /// Publish the cut before and after the run's verified exposure change.
+    /// The writer checks the change again; `None` means it has no such pair.
+    fn save_exposure_versions(&mut self, _run: &RunId) -> Result<Option<SavedVersions>, String> {
         Err(NO_SCHEDULER.into())
     }
     fn run_view(&self, run: &RunId) -> Result<RunViewPage, String> {
@@ -1007,6 +1016,14 @@ impl FeedbackPort for HostFeedback<'_> {
             )?
             .exposure_proposal)
     }
+    fn save_exposure_versions(&mut self, run: &RunId) -> Result<Option<SavedVersions>, String> {
+        let reply = self.request(
+            kinewright_agent::writer_host::HostCommand::SaveExposureVersions {
+                run: same_identity(run)?,
+            },
+        )?;
+        Ok(reply.exposure_versions.map(|pair| (pair, reply.versions)))
+    }
     fn run_view(&self, run: &RunId) -> Result<RunViewPage, String> {
         self.request(kinewright_agent::writer_host::HostCommand::ObserveRun {
             run: same_identity(run)?,
@@ -1341,7 +1358,57 @@ enum ExposureCheck {
     Hidden,
     Available,
     Retry,
-    Report(String),
+    Absent,
+    /// The signed readout, and where saving its two versions stands.
+    Verified(String, VersionSave),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum VersionSave {
+    Offered,
+    Retry,
+    Unavailable,
+    Saved(Box<ExposureVersions>),
+}
+
+impl crate::studio::Studio {
+    fn exposure_saved(&mut self, run: &RunId, reply: Result<Option<SavedVersions>, String>) {
+        let Some(ExposureCheck::Verified(_, save)) = self.feedback.exposure_mut(run) else {
+            return;
+        };
+        *save = match reply {
+            Ok(Some((pair, versions))) => {
+                self.versions = versions;
+                VersionSave::Saved(Box::new(pair))
+            }
+            Ok(None) => VersionSave::Unavailable,
+            Err(_) => VersionSave::Retry,
+        };
+    }
+}
+
+impl VersionSave {
+    fn show(&self, ui: &mut egui::Ui) -> bool {
+        match self {
+            Self::Offered => ui.small_button("Save A/B versions").clicked(),
+            Self::Retry => ui.small_button("Retry saving A/B versions").clicked(),
+            Self::Unavailable => {
+                ui.small("A/B versions unavailable");
+                false
+            }
+            Self::Saved(saved) => {
+                for (side, number, key) in [
+                    ("Before", saved.before_number, &saved.before),
+                    ("After", saved.after_number, &saved.after),
+                ] {
+                    let version = kinewright_project::studio_records::version_label(number);
+                    ui.label(format!("{side} · {version}"))
+                        .on_hover_text(key.version.as_str());
+                }
+                false
+            }
+        }
+    }
 }
 
 impl ExposureCheck {
@@ -1352,26 +1419,35 @@ impl ExposureCheck {
                     "exposure_milli_stops",
                     change.exposure_milli_stops,
                 );
-                Self::Report(format!(
-                    "Exposure proposal · {stops} · frame {}",
-                    change.frame
-                ))
+                Self::Verified(
+                    format!("Exposure proposal · {stops} · frame {}", change.frame),
+                    VersionSave::Offered,
+                )
             }
-            Ok(None) => Self::Report("No verified exposure proposal".into()),
+            Ok(None) => Self::Absent,
             Err(_) => Self::Retry,
         }
     }
 
-    fn show(&self, ui: &mut egui::Ui) -> bool {
-        match self {
-            Self::Hidden => false,
-            Self::Available => ui.small_button("Check exposure proposal").clicked(),
-            Self::Retry => ui.small_button("Retry exposure check").clicked(),
-            Self::Report(line) => {
-                ui.label(line);
-                false
+    fn show(&self, ui: &mut egui::Ui, run: &RunId) -> Option<NoteAction> {
+        let check = match self {
+            Self::Hidden => return None,
+            Self::Available => "Check exposure proposal",
+            Self::Retry => "Retry exposure check",
+            Self::Absent => {
+                ui.label("No verified exposure proposal");
+                return None;
             }
-        }
+            Self::Verified(readout, save) => {
+                ui.label(readout);
+                return save
+                    .show(ui)
+                    .then(|| NoteAction::SaveExposureVersions(run.clone()));
+            }
+        };
+        ui.small_button(check)
+            .clicked()
+            .then(|| NoteAction::CheckExposure(run.clone()))
     }
 }
 
@@ -2092,7 +2168,7 @@ impl Feedback {
         self.batches = index.batches.keys().cloned().collect();
         let mut rows = Vec::new();
         for (batch, submitted) in &index.batches {
-            rows.push(BatchRow {
+            let mut row = BatchRow {
                 batch: batch.clone(),
                 request: submitted.request.clone(),
                 revisions: port.batch(batch)?.revision_refs,
@@ -2101,7 +2177,23 @@ impl Feedback {
                     .consumed_by
                     .as_ref()
                     .map(|run| port.run_view(run).map(|page| RunState::of(&page))),
-            });
+            };
+            // Both lists follow the batch index's key order. Keep the published
+            // pair only for the same finished run on an unchanged revision.
+            if let Some(Ok(state)) = &mut row.state
+                && state.exposure == ExposureCheck::Available
+                && let Ok(i) = self.rows.binary_search_by(|old| old.batch.cmp(batch))
+                && self.rows[i].run == row.run
+                && let Some(Ok(previous)) = &self.rows[i].state
+                && previous.control_revision == state.control_revision
+                && matches!(
+                    previous.exposure,
+                    ExposureCheck::Verified(_, VersionSave::Saved(_))
+                )
+            {
+                state.exposure.clone_from(&previous.exposure);
+            }
+            rows.push(row);
         }
         self.rows = rows;
         self.observed_at = Some(std::time::Instant::now());
@@ -2436,6 +2528,16 @@ impl Feedback {
                 .iter()
                 .any(|row| row.run.is_some() && !row.settled())
     }
+    fn exposure_mut(&mut self, run: &RunId) -> Option<&mut ExposureCheck> {
+        let row = self
+            .rows
+            .iter_mut()
+            .find(|row| row.run.as_ref() == Some(run))?;
+        match &mut row.state {
+            Some(Ok(state)) => Some(&mut state.exposure),
+            _ => None,
+        }
+    }
     /// Re-read run links and unfinished runs. This touches only the run rows:
     /// the selection, drafts and manual work stay exactly as they are.
     pub(crate) fn observe_runs(&mut self, port: &dyn FeedbackPort) {
@@ -2704,6 +2806,7 @@ enum NoteAction {
     Revise(Box<SavedNote>),
     Reopen(FeedbackBatchId),
     CheckExposure(RunId),
+    SaveExposureVersions(RunId),
     StartRun(FeedbackBatchId),
     Stop(RunId),
     Continue(RunId),
@@ -3581,8 +3684,8 @@ impl KinewrightApp {
                     });
                     if let Some(Ok(state)) = &row.state {
                         egui::CollapsingHeader::new("Run details").id_salt((&row.batch, "run-view")).show(ui, |ui| {
-                            if let Some(run) = &row.run && state.exposure.show(ui) {
-                                action = Some(NoteAction::CheckExposure(run.clone()));
+                            if let Some(run) = &row.run && let Some(next) = state.exposure.show(ui, run) {
+                                action = Some(next);
                             }
                             for task in &state.view.tasks {
                                 ui.colored_label(po0::TEXT_2, format!("{} · {}", task.provider, task.model));
@@ -3637,17 +3740,18 @@ impl KinewrightApp {
             Some(NoteAction::Revise(note)) => self.focused_mut().studio.feedback.revise(&note),
             Some(NoteAction::CheckExposure(run)) => {
                 let read = self.with_feedback(|feedback, port| {
-                    if let Some(row) = feedback
-                        .rows
-                        .iter_mut()
-                        .find(|row| row.run.as_ref() == Some(&run))
-                        && let Some(Ok(state)) = &mut row.state
-                    {
-                        state.exposure = ExposureCheck::from_reply(port.exposure_proposal(&run));
+                    if let Some(exposure) = feedback.exposure_mut(&run) {
+                        *exposure = ExposureCheck::from_reply(port.exposure_proposal(&run));
                     }
                 });
                 if let Err(why) = read {
                     self.focused_mut().studio.feedback.message = Some(why.into());
+                }
+            }
+            Some(NoteAction::SaveExposureVersions(run)) => {
+                match self.with_feedback(|_, port| port.save_exposure_versions(&run)) {
+                    Ok(reply) => self.focused_mut().studio.exposure_saved(&run, reply),
+                    Err(why) => self.focused_mut().studio.feedback.message = Some(why.into()),
                 }
             }
             Some(NoteAction::Reopen(batch)) => {

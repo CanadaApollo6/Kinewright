@@ -1,20 +1,27 @@
 //! Authority for one proposed change on a Revise cut candidate.
-use super::super::{ExposureProposal, RunViewPage, codex_instructions::TaskRoute};
+use super::super::{
+    ExposureProposal, ExposureVersions, RunViewPage, codex_instructions::TaskRoute,
+};
 use super::{
     HostCommandOwner, HostError, ObjectRef, Role, RunId, TaskBrief, assignment_bytes, evidence_ref,
     policy, same_identity,
 };
 use crate::orchestration::orchestration_records::{
-    AttemptOutcome, MergeTask, OrchestrationCommand, OrchestrationPayload, RunOutcome,
-    RunProjection, TaskRecord, TaskScope, TaskState, task_command_digest,
+    AttemptOutcome, MergeTask, OrchestrationCommand, OrchestrationPayload, RunCleanup, RunOutcome,
+    RunPhase, RunProjection, TaskId, TaskRecord, TaskScope, TaskState, task_command_digest,
 };
 use kinewright_core::{ClipId, Document, JournalCommand, Operation, ParamValue, apply_batch};
 use kinewright_project::{
+    bundle::BundleError,
     bundle_records::BranchCheckpoint,
     editing_session::Ja1EditingSession,
     feedback_mapping::MappedFrame,
+    receipts::ReceiptLookup,
     storage_budget::StorageReservation,
-    studio_records::{FeedbackBatch, ResolveFeedback, ReviseRequest, SpatialStatus},
+    studio_records::{
+        FeedbackBatch, MetadataChange, MetadataScope, MetadataUpdate, ResolveFeedback,
+        ReviseRequest, SpatialStatus,
+    },
 };
 
 pub(super) fn plan_bytes(
@@ -202,11 +209,75 @@ impl HostCommandOwner {
         &self,
         run: &RunId,
     ) -> Result<Option<ExposureProposal>, HostError> {
+        Ok(self
+            .verified_exposure(run, false)?
+            .map(|(proposal, _)| proposal))
+    }
+
+    pub(in crate::writer_host) fn save_exposure_versions(
+        &mut self,
+        index: usize,
+        run: &RunId,
+    ) -> Result<Option<ExposureVersions>, HostError> {
+        if self.hooks.pending.is_none() {
+            self.owner_mut()?.reconcile_comparison(run)?;
+        }
+        let Some((proposal, task)) = self.verified_exposure(run, true)? else {
+            return Ok(None);
+        };
+        let lookup = |host: &Self| {
+            host.owner()?
+                .review_bundle()?
+                .saved_comparison(run, &proposal.baseline, &proposal.result)
+                .map_err(HostError::from)
+        };
+        let [(before, before_number), (after, after_number)] = if let Some(pair) = lookup(self)? {
+            pair
+        } else {
+            let issuer = self.prepare_snapshot_metadata(index)?;
+            let update = MetadataUpdate {
+                expected_root_generation: issuer.root_generation,
+                change: MetadataChange::PublishComparison {
+                    run: run.clone(),
+                    task,
+                },
+            };
+            let receipt = self.owner_mut()?.metadata_command(
+                &issuer.envelope,
+                MetadataScope::Snapshot,
+                &update,
+            )?;
+            if !matches!(
+                receipt,
+                ReceiptLookup::Committed(_) | ReceiptLookup::Retired(_)
+            ) {
+                return Err(BundleError::Unsettled.into());
+            }
+            lookup(self)?.ok_or(BundleError::Unsettled)?
+        };
+        Ok(Some(ExposureVersions {
+            before,
+            after,
+            before_number,
+            after_number,
+            frame: proposal.frame,
+        }))
+    }
+
+    fn verified_exposure(
+        &self,
+        run: &RunId,
+        require_finished: bool,
+    ) -> Result<Option<(ExposureProposal, TaskId)>, HostError> {
         let owner = self.owner()?;
         let Some(state) = owner.orchestration_projection(run)? else {
             return Ok(None);
         };
         if state.run != *run
+            || (require_finished
+                && (state.outcome != RunOutcome::Ready
+                    || state.phase != RunPhase::Finished
+                    || state.cleanup != RunCleanup::Settled))
             || !matches!(state.outcome, RunOutcome::Pending | RunOutcome::Ready)
             || state.tasks.iter().filter(|t| t.parent.is_none()).count() != 1
             || !has_exposure_task(&state)
@@ -269,13 +340,16 @@ impl HostCommandOwner {
         {
             return Ok(None);
         }
-        Ok(Some(ExposureProposal {
-            baseline: origin.binding.clone(),
-            result: merged.binding.clone(),
-            clip: *clip,
-            frame: assignment.target.frame,
-            exposure_milli_stops: *value,
-        }))
+        Ok(Some((
+            ExposureProposal {
+                baseline: origin.binding.clone(),
+                result: merged.binding.clone(),
+                clip: *clip,
+                frame: assignment.target.frame,
+                exposure_milli_stops: *value,
+            },
+            child.id.clone(),
+        )))
     }
 
     fn exposure_edits(

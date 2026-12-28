@@ -270,11 +270,19 @@ pub(super) fn is_hook(command: &HostCommand) -> bool {
             | HostCommand::DispatchOrchestration { .. }
             | HostCommand::ObserveRun { .. }
             | HostCommand::ReadExposureProposal { .. }
+            | HostCommand::SaveExposureVersions { .. }
             | HostCommand::ResolveAttention { .. }
             | HostCommand::DecideRulebook { .. }
             | HostCommand::DetachForContinuation
             | HostCommand::ReviseCut { .. }
     )
+}
+
+#[derive(Clone, Copy)]
+enum MetadataMode {
+    Issue,
+    PrepareEdit,
+    PrepareSnapshot,
 }
 
 impl HostCommandOwner {
@@ -426,19 +434,25 @@ impl HostCommandOwner {
         index: usize,
         issuer: Option<&IssuerId>,
     ) -> Result<MetadataIssuer, HostError> {
-        self.issue_metadata_mode(index, issuer, false)
+        self.issue_metadata_mode(index, issuer, MetadataMode::Issue)
     }
     pub(super) fn prepare_edit_metadata(
         &mut self,
         index: usize,
     ) -> Result<MetadataIssuer, HostError> {
-        self.issue_metadata_mode(index, None, true)
+        self.issue_metadata_mode(index, None, MetadataMode::PrepareEdit)
+    }
+    pub(super) fn prepare_snapshot_metadata(
+        &mut self,
+        index: usize,
+    ) -> Result<MetadataIssuer, HostError> {
+        self.issue_metadata_mode(index, None, MetadataMode::PrepareSnapshot)
     }
     fn issue_metadata_mode(
         &mut self,
         index: usize,
         issuer: Option<&IssuerId>,
-        preparing_edit: bool,
+        mode: MetadataMode,
     ) -> Result<MetadataIssuer, HostError> {
         let uncertain_edit = matches!(&self.hooks.pending,
             Some(PendingPublication::Owner(update)) if self.has_pending_edit_publication(update));
@@ -448,7 +462,7 @@ impl HostCommandOwner {
             .is_some_and(|scope| self.has_pending_edit_in_run(&scope.run));
         if uncertain_edit || same_run {
             self.retry_pending_edit_publications().map_err(|error| {
-                if preparing_edit {
+                if matches!(mode, MetadataMode::PrepareEdit) {
                     super::task_mcp::consent::pending_retry_error(error)
                 } else {
                     error
@@ -469,22 +483,22 @@ impl HostCommandOwner {
             &self.attachments[index].roots,
         ))?;
         let subject = self.metadata_subject(index);
-        // Ordinary admission publishes the issuer and grant at once, so a
-        // receipt query after a host restart can still prove absence. Only a
-        // closed ordinary admission leaves them as an unpublished description,
-        // which the first validated publication commits under its own admission.
+        // Issuing normally publishes the grant so a receipt query after a
+        // restart can prove absence. A prepared edit or snapshot commits its
+        // grant with the change, under that change's own limits.
         let owner = self.owner_mut()?;
-        let (issuer, grant_ref) = if preparing_edit {
-            owner.prepare_ordinary_metadata_authority(&subject, issuer, grant)?
-        } else {
-            let published = owner.issue_metadata_authority(&subject, issuer, &grant);
-            match published {
+        let (issuer, grant_ref) = match mode {
+            MetadataMode::PrepareSnapshot => owner.prepare_snapshot_authority(&subject, grant)?,
+            MetadataMode::PrepareEdit => {
+                owner.prepare_ordinary_metadata_authority(&subject, issuer, grant)?
+            }
+            MetadataMode::Issue => match owner.issue_metadata_authority(&subject, issuer, &grant) {
                 Ok(published) => published,
                 Err(BundleError::RunLimit) => {
                     owner.prepare_metadata_authority(&subject, issuer, &grant)?
                 }
                 Err(error) => return Err(error.into()),
-            }
+            },
         };
         let sequence = self.owner()?.metadata_issuer_sequence(&issuer)?;
         let envelope = self
@@ -565,6 +579,12 @@ impl HostCommandOwner {
                 }
                 HostCommand::DispatchOrchestration { request } => {
                     reply.orchestration = Some(self.dispatch_orchestration(index, &request)?);
+                }
+                HostCommand::SaveExposureVersions { run } => {
+                    if let Some(pair) = self.save_exposure_versions(index, &run)? {
+                        reply.versions = self.owner()?.studio_versions()?;
+                        reply.exposure_versions = Some(pair);
+                    }
                 }
                 HostCommand::ReadExposureProposal { run } => {
                     reply.exposure_proposal = self.read_exposure_proposal(&run)?;

@@ -166,7 +166,8 @@ that same attempt's already-selected ticket on the live, unsealed Core under A1 
 ### 4.3 Versions, adoption and inputs
 
 A delivered `VersionId` names immutable document/head, owned input manifest, script/data/style revisions, parent version, run provenance and exact
-review/coverage receipt. Renaming/pinning is a separate annotation. Unreviewed checkpoints stay in run details; they are not Delivered. M31 variants are
+review/coverage receipt. Renaming/pinning is a separate annotation. Unreviewed checkpoints stay in run details unless the editor
+saves a comparison (§7.3). Both saved versions remain Unreviewed. M31 variants are
 aspect/reframe plans, not version IDs. Undo never removes a delivered cut or retargets comments (`docs/M31-BRANCHES-VARIANTS-VERIFICATION.md`, “Branch data
 flow”, “Delivery variants”). **Use this version as my working edit** uses the fenced switch in §5.1: preserve the old branch/history and create a fresh working
 branch from the version. Returning to a retained working branch uses the same switch without creating another branch. This avoids promising a nonexistent
@@ -865,6 +866,21 @@ and reports the signed change in stops and the note's frame on that cut. Later e
 on the run branch stay outside the comparison. If the read fails, **Retry exposure check**
 repeats only the read. This check leaves the edit, published versions and review status
 unchanged.
+
+After a verified check, **Save A/B versions** adds two Unreviewed entries to **Versions**.
+**Before** is the cut the editor submitted. **After** is the result of the Colour merge,
+with **Before** as its parent. The writer verifies the finished run again and saves both
+entries together. The open Versions list and its shortcuts update on success. Use the
+numbers shown beside **Before** and **After**. The A/B/C buttons still select the first
+three versions in the project.
+
+Saving requires two free version slots. If the save fails, use **Retry saving A/B versions**.
+The writer checks which versions reached disk before it writes again. Repeating a save
+after a lost reply or restart returns the same two version numbers.
+
+Saving leaves the current edit, selection and note status unchanged. Open **Versions**
+to inspect either cut. Use **Current edit** to return to the manual cut or **Edit a copy**
+to start a new working edit from the selected version.
 
 ## 8. Agent surface, scoped tasks and run behavior
 

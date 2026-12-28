@@ -67,7 +67,7 @@ pub struct SnapshotDescriptor {
     pub parent_version: Option<VersionId>,
     pub run_provenance: Option<RunId>,
     /// JA-1 S6 C4: the version's place in publish order, from 1. Its label
-    /// is `v{number}`; a version id is random and says nothing of order.
+    /// is `v{number}`; a version id is opaque and says nothing of order.
     pub number: u32,
 }
 impl SnapshotDescriptor {
@@ -817,6 +817,11 @@ pub struct MetadataUpdate {
 )]
 pub enum MetadataChange {
     PublishSnapshot(PublishSnapshot),
+    #[serde(skip_deserializing)]
+    PublishComparison {
+        run: crate::orchestration_records::RunId,
+        task: crate::orchestration_records::TaskId,
+    },
     #[serde(skip_deserializing)]
     RetainEditorial {
         target: VersionId,

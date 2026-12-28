@@ -455,6 +455,9 @@ pub enum HostCommand {
         run: kinewright_project::orchestration_records::RunId,
         after_sequence: u64,
     },
+    SaveExposureVersions {
+        run: kinewright_project::orchestration_records::RunId,
+    },
     ReadExposureProposal {
         run: kinewright_project::orchestration_records::RunId,
     },
@@ -988,8 +991,19 @@ pub struct ExposureProposal {
     pub frame: i64,
     pub exposure_milli_stops: i64,
 }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExposureVersions {
+    pub before: kinewright_project::studio_records::SnapshotKey,
+    pub after: kinewright_project::studio_records::SnapshotKey,
+    pub before_number: u32,
+    pub after_number: u32,
+    pub frame: i64,
+}
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HostReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure_versions: Option<ExposureVersions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exposure_proposal: Option<ExposureProposal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

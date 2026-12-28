@@ -740,7 +740,167 @@ fn studio_exposure_details_keep_the_sign_and_remapped_frame() {
         };
         assert_eq!(
             ExposureCheck::from_reply(Ok(Some(proposal))),
-            ExposureCheck::Report(format!("Exposure proposal · {expected} stops · frame 30"))
+            ExposureCheck::Verified(
+                format!("Exposure proposal · {expected} stops · frame 30"),
+                VersionSave::Offered
+            )
         );
     }
+}
+
+/// Real Notes over the real writer host, showing one finished Colour run whose
+/// exposure check answered `reply`.
+fn exposure_notes(
+    reply: impl FnOnce(ExposureProposal) -> Result<Option<ExposureProposal>, String>,
+) -> (c7::Project, KinewrightApp, egui::Context, RunId) {
+    let (mut project, attachment, run) = wait_fixture();
+    let mut page = with_host(&attachment, |port| port.run_view(&run).unwrap());
+    let baseline = page.projection.tasks[0].brief.scope.base.clone();
+    let (mut app, _engine) = in1_harness(Document::default());
+    app.projects[0].recovery.stop_for_studio();
+    app.projects[0].ja1 = Some(attachment);
+    project.feedback.directory_override = Some(project.temp.path("state"));
+    app.focused_mut().studio.feedback = std::mem::take(&mut project.feedback);
+    app.feedback_frame();
+    let ctx = egui::Context::default();
+    ctx.global_style_mut(|style| style.animation_time = 0.0);
+    click_notes(&ctx, &mut app, 340.0, "Run details");
+    show_colour_task(&mut page);
+    page.projection.phase = RunPhase::Finished;
+    page.projection.outcome = RunOutcome::Ready;
+    page.projection.cleanup = RunCleanup::Settled;
+    let mut state = RunState::of(&page);
+    state.exposure = ExposureCheck::from_reply(reply(ExposureProposal {
+        baseline: baseline.clone(),
+        result: baseline,
+        clip: ClipId(3),
+        frame: 30,
+        exposure_milli_stops: -75,
+    }));
+    app.focused_mut().studio.feedback.rows[0].state = Some(Ok(state));
+    (project, app, ctx, run)
+}
+
+fn notes_text(ctx: &egui::Context, app: &mut KinewrightApp) -> Vec<(String, Rect)> {
+    let output = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(340.0, 1400.0))),
+            ..Default::default()
+        },
+        |ui| app.studio_notes(ui),
+    );
+    output
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) => Some((
+                text.galley.job.text.clone(),
+                text.galley.rect.translate(text.pos.to_vec2()),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn studio_exposure_versions_button_needs_a_verified_readout() {
+    const SAVE: &str = "Save A/B versions";
+    let (_project, mut app, ctx, _) = exposure_notes(|proposal| Ok(Some(proposal)));
+    let shown = notes_text(&ctx, &mut app);
+    for label in ["Exposure proposal · -0.075 stops · frame 30", SAVE] {
+        let (_, rect) = shown
+            .iter()
+            .find(|(text, _)| text == label)
+            .unwrap_or_else(|| panic!("EXPOSURE_VERSIONS_MISSING {label}"));
+        assert!(
+            rect.left() >= 0.0 && rect.right() <= 340.0,
+            "{label} {rect:?}"
+        );
+    }
+    in1_shutdown(&mut app);
+    for reply in [Ok(None), Err("busy".to_owned())] {
+        let (_project, mut app, ctx, _) = exposure_notes(|_| reply);
+        assert!(
+            notes_text(&ctx, &mut app)
+                .iter()
+                .all(|(text, _)| text != SAVE)
+        );
+        in1_shutdown(&mut app);
+    }
+}
+
+#[test]
+fn studio_exposure_versions_retry_then_show_both_labels() {
+    const SAVE: &str = "Save A/B versions";
+    const READOUT: &str = "Exposure proposal · -0.075 stops · frame 30";
+    let has = |shown: &[(String, Rect)], label: &str| shown.iter().any(|(text, _)| text == label);
+    let (_project, mut app, ctx, run) = exposure_notes(|proposal| Ok(Some(proposal)));
+    let port_client = app.focused().ja1.as_ref().unwrap().host_client().unwrap();
+    let versions = || {
+        port_client
+            .request(kinewright_agent::writer_host::HostCommand::ListVersions)
+            .unwrap()
+            .versions
+    };
+    let before = versions();
+    app.focused_mut().studio.versions.clone_from(&before);
+    let selection = app.focused().studio.feedback.selection.clone();
+    let sequence = |app: &KinewrightApp| {
+        with_host(app.focused().ja1.as_ref().unwrap(), |port| {
+            port.run_view(&run).unwrap().projection.sequence
+        })
+    };
+    let observed = sequence(&app);
+
+    // A failed save keeps the readout and offers a retry without showing host errors.
+    let why = "host busy in this test";
+    app.focused_mut()
+        .studio
+        .exposure_saved(&run, Err(why.into()));
+    let shown = notes_text(&ctx, &mut app);
+    let retry = "Retry saving A/B versions";
+    assert!(has(&shown, READOUT) && has(&shown, retry) && !has(&shown, why));
+    // The retry reaches the real writer. Its run made no exposure change, so
+    // the answer replaces the failure and no version appears.
+    click_notes(&ctx, &mut app, 340.0, retry);
+    let shown = notes_text(&ctx, &mut app);
+    assert!(
+        has(&shown, READOUT)
+            && has(&shown, "A/B versions unavailable")
+            && !has(&shown, retry)
+            && !has(&shown, SAVE),
+        "{shown:?}"
+    );
+    assert!(!shown.iter().any(|(text, _)| text.starts_with("Before · ")));
+    assert_eq!(versions(), before);
+    assert_eq!(sequence(&app), observed);
+    assert_eq!(app.focused().studio.feedback.selection, selection);
+    assert!(app.focused().studio.selection.is_none());
+
+    assert_eq!(app.focused().studio.versions, before);
+    let mut key = before.first().expect("the noted version").clone();
+    let mut fresh = || {
+        key.version = kinewright_project::studio_records::VersionId::fresh().unwrap();
+        key.clone()
+    };
+    let pair = ExposureVersions {
+        before: fresh(),
+        after: fresh(),
+        before_number: 2,
+        after_number: 3,
+        frame: 30,
+    };
+    let listed = [before, vec![pair.before.clone(), pair.after.clone()]].concat();
+    app.focused_mut()
+        .studio
+        .exposure_saved(&run, Ok(Some((pair, listed.clone()))));
+    assert_eq!(app.focused().studio.versions, listed);
+    assert!(app.focused().studio.selection.is_none());
+    let shown = notes_text(&ctx, &mut app);
+    for label in [READOUT, "Before · v2", "After · v3"] {
+        let (_, rect) = shown.iter().find(|(text, _)| text == label).unwrap();
+        assert!(rect.right() <= 340.0, "{label} {rect:?}");
+    }
+    assert!(!has(&shown, SAVE), "a saved pair offers no second save");
+    in1_shutdown(&mut app);
 }
