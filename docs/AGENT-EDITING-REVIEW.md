@@ -787,9 +787,9 @@ and gives the full count in `text_overlaps_total`.
 
 Pairs that overlap while the copy holds still come first, all at its first
 still frame. The rest are clear by then and overlap only as something moves
-or fades. Their `at` is the frame where the new overlap shows most. Every
-frame is compared with the original words at the same moment, so a crossing
-that was already in the design counts only when it gets larger.
+or fades. For these pairs, `at` marks the clearest overlap the planner found.
+The planner compares each sampled frame with the original words at the
+same moment. A crossing already in the design counts only when it gets larger.
 
 Check the copy in motion even when `text_overlaps` is absent. The planner
 compares text boxes and draws no pixels. On moving frames it leaves out a

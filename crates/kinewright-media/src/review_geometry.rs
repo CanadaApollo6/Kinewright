@@ -88,6 +88,20 @@ pub fn review_overlay_geometry(
     Ok(project(bounds, raster, params, spread, Extent::Review))
 }
 
+/// Project one title's text box onto the pixel grid of its timeline.
+///
+/// # Errors
+/// Returns an error if the clip's project duration cannot be represented.
+pub fn project_text_box(
+    parents: &Parents<'_>,
+    clip: &Clip,
+    at: TimeCode,
+    bounds: TitlePixelBounds,
+) -> Result<OverlayGeometry, MediaError> {
+    let (_, [area]) = project_text_boxes(parents, clip, at, [bounds])?;
+    Ok(area)
+}
+
 /// Project text boxes laid out for a title onto the pixel grid of its timeline,
 /// and tell how opaque the title is, from 0 to 1. Adjacent boxes share an edge
 /// even when the compositor filters the pixels there.
