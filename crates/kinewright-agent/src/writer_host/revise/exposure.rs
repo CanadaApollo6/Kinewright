@@ -1,14 +1,19 @@
 //! Authority for one proposed change on a Revise cut candidate.
-use super::super::codex_instructions::TaskRoute;
+use super::super::{ExposureProposal, RunViewPage, codex_instructions::TaskRoute};
 use super::{
     HostCommandOwner, HostError, ObjectRef, Role, RunId, TaskBrief, assignment_bytes, evidence_ref,
     policy, same_identity,
 };
-use crate::orchestration::orchestration_records::TaskScope;
-use kinewright_core::{ClipId, Document};
+use crate::orchestration::orchestration_records::{
+    AttemptOutcome, MergeTask, OrchestrationCommand, OrchestrationPayload, RunOutcome,
+    RunProjection, TaskRecord, TaskScope, TaskState, task_command_digest,
+};
+use kinewright_core::{ClipId, Document, JournalCommand, Operation, ParamValue, apply_batch};
 use kinewright_project::{
     bundle_records::BranchCheckpoint,
     editing_session::Ja1EditingSession,
+    feedback_mapping::MappedFrame,
+    storage_budget::StorageReservation,
     studio_records::{FeedbackBatch, ResolveFeedback, ReviseRequest, SpatialStatus},
 };
 
@@ -36,7 +41,7 @@ pub(super) fn selected_shot(
     owner: &Ja1EditingSession,
     batch: &ObjectRef,
     checkpoint: &ObjectRef,
-) -> Result<Option<ClipId>, HostError> {
+) -> Result<Option<MappedFrame>, HostError> {
     let batch = owner.store()?.read_record::<FeedbackBatch>(batch)?;
     let [revision] = batch.revision_refs.as_slice() else {
         return Ok(None);
@@ -56,10 +61,33 @@ pub(super) fn selected_shot(
     else {
         return Ok(None);
     };
+    let [target] = mapped.candidates.as_slice() else {
+        return Ok(None);
+    };
     Ok(mapped
         .same_placement()
         .filter(|p| p.same_source_range && mapped.resolution.spatial == SpatialStatus::Exact)
-        .map(|p| p.clip))
+        .map(|_| target.clone()))
+}
+
+struct ExposureAssignment {
+    target: MappedFrame,
+    document: StorageReservation<Document>,
+}
+
+fn has_exposure_task(state: &RunProjection) -> bool {
+    state.tasks.iter().any(|task| {
+        task.brief.role == Role::Colour
+            && task.brief.scope.operations.contains(policy::NOTE_EXPOSURE)
+    })
+}
+
+impl RunViewPage {
+    /// A reason to offer a check. Only the saved merge proves a change.
+    #[must_use]
+    pub fn has_exposure_task(&self) -> bool {
+        has_exposure_task(&self.projection)
+    }
 }
 
 impl HostCommandOwner {
@@ -114,6 +142,15 @@ impl HostCommandOwner {
         parent: &TaskBrief,
         child: &TaskBrief,
     ) -> Result<bool, HostError> {
+        Ok(self.exposure_target(run, parent, child)?.is_some())
+    }
+
+    fn exposure_target(
+        &self,
+        run: &RunId,
+        parent: &TaskBrief,
+        child: &TaskBrief,
+    ) -> Result<Option<ExposureAssignment>, HostError> {
         if parent.role != Role::Director
             || child.role != Role::Colour
             || child.scope.base != parent.scope.base
@@ -123,31 +160,166 @@ impl HostCommandOwner {
             || parent.script != parent.plan
             || child.plan != parent.plan
         {
-            return Ok(false);
+            return Ok(None);
         }
         let owner = self.owner()?;
         let index = owner.feedback_index()?;
         let consumer = same_identity(run)?;
-        let Some(submitted) = index
+        let mut batches = index
             .batches
             .values()
-            .find(|s| s.consumed_by.as_ref() == Some(&consumer))
-        else {
-            return Ok(false);
+            .filter(|s| s.consumed_by.as_ref() == Some(&consumer));
+        let (Some(submitted), None) = (batches.next(), batches.next()) else {
+            return Ok(None);
         };
         let request = &submitted.request;
         let batch = &submitted.batch_ref;
         if parent.assignment != evidence_ref(&assignment_bytes(request)?)
             || parent.plan != evidence_ref(&plan_bytes(request, batch, Some(&child.scope))?)
         {
-            return Ok(false);
+            return Ok(None);
         }
         let base = &parent.scope.base;
         let store = owner.store()?;
         let checkpoint = store.read_record::<BranchCheckpoint>(&base.checkpoint)?;
+        if checkpoint.branch_id != base.branch
+            || checkpoint.head_id != base.head
+            || checkpoint.document_ref.sha256 != base.document_hash
+            || checkpoint.input_manifest_ref != parent.inputs
+        {
+            return Ok(None);
+        }
+        let Some(target) = selected_shot(owner, batch, &base.checkpoint)? else {
+            return Ok(None);
+        };
         let document = store.read_record::<Document>(&checkpoint.document_ref)?;
-        let offer = selected_shot(owner, batch, &base.checkpoint)?
-            .and_then(|clip| policy::exposure_scope(&document, base, clip));
-        Ok(offer.as_ref() == Some(&child.scope))
+        let offer = policy::exposure_scope(&document, base, target.clip);
+        Ok((offer.as_ref() == Some(&child.scope))
+            .then_some(ExposureAssignment { target, document }))
+    }
+
+    pub(in crate::writer_host) fn read_exposure_proposal(
+        &self,
+        run: &RunId,
+    ) -> Result<Option<ExposureProposal>, HostError> {
+        let owner = self.owner()?;
+        let Some(state) = owner.orchestration_projection(run)? else {
+            return Ok(None);
+        };
+        if state.run != *run
+            || !matches!(state.outcome, RunOutcome::Pending | RunOutcome::Ready)
+            || state.tasks.iter().filter(|t| t.parent.is_none()).count() != 1
+            || !has_exposure_task(&state)
+        {
+            return Ok(None);
+        }
+        let chain = match self.run_candidate_chain(&state) {
+            Err(HostError::Refused(reason))
+                if matches!(reason.code.as_str(), "task_scope" | "task_history") =>
+            {
+                return Ok(None);
+            }
+            other => other?,
+        };
+        // The grant is for the original cut. Only its immediate successor can qualify.
+        let [origin, merged, ..] = chain.as_slice() else {
+            return Ok(None);
+        };
+        let (Some(parent), Some(child)) = (origin.task, merged.task) else {
+            return Ok(None);
+        };
+        if child.parent.as_ref() != Some(&parent.id)
+            || !child.brief.scope.operations.contains(policy::NOTE_EXPOSURE)
+        {
+            return Ok(None);
+        }
+        let Some(edits) = self.exposure_edits(&state, parent, child)? else {
+            return Ok(None);
+        };
+        let [Operation::AddEffect { clip, effect }] = edits.as_slice() else {
+            return Ok(None);
+        };
+        let Some(ParamValue::Integer(value)) = effect.parameters.get("exposure_milli_stops") else {
+            return Ok(None);
+        };
+        let Some(assignment) = self.exposure_target(run, &parent.brief, &child.brief)? else {
+            return Ok(None);
+        };
+        let policy = policy::TaskPolicy {
+            role: child.brief.role,
+            scope: child.brief.scope.clone(),
+        };
+        if *clip != assignment.target.clip
+            || policy.validate_batch(&assignment.document, &edits).is_err()
+        {
+            return Ok(None);
+        }
+        let store = owner.store()?;
+        let result = store.read_record::<BranchCheckpoint>(&merged.binding.checkpoint)?;
+        if result.input_manifest_ref != child.brief.inputs {
+            return Ok(None);
+        }
+        let manifest = store.read_input_manifest(&result.input_manifest_ref)?;
+        if (manifest.project_id.clone(), manifest.session_id.clone()) != store.input_owner() {
+            return Ok(None);
+        }
+        let mut replay = (*assignment.document).clone();
+        if apply_batch(&mut replay, &edits).is_err()
+            || replay != *store.read_record::<Document>(&result.document_ref)?
+        {
+            return Ok(None);
+        }
+        Ok(Some(ExposureProposal {
+            baseline: origin.binding.clone(),
+            result: merged.binding.clone(),
+            clip: *clip,
+            frame: assignment.target.frame,
+            exposure_milli_stops: *value,
+        }))
+    }
+
+    fn exposure_edits(
+        &self,
+        state: &RunProjection,
+        parent: &TaskRecord,
+        child: &TaskRecord,
+    ) -> Result<Option<Vec<Operation>>, HostError> {
+        let TaskState::Terminal(reference) = &child.state else {
+            return Ok(None);
+        };
+        let Some(history) = self.saved_task_history(state, &child.id)? else {
+            return Ok(None);
+        };
+        let (Some(authority), Some(envelope)) = (history.merge_authority, history.merge_envelope)
+        else {
+            return Ok(None);
+        };
+        let merge = OrchestrationCommand::MergeTask(MergeTask {
+            task: child.id.clone(),
+            target: history.base.clone(),
+            result: reference.clone(),
+        });
+        if authority.caller.task != parent.id
+            || authority.id != envelope.id
+            || task_command_digest(&merge) != Ok(authority.digest)
+            || !state.results.contains(reference)
+        {
+            return Ok(None);
+        }
+        let Some(JournalCommand::DoBatch(edits)) = envelope.command else {
+            return Ok(None);
+        };
+        let record = self.owner()?.store()?.read_run_record(reference)?;
+        let OrchestrationPayload::Result(result) = record.payload else {
+            return Ok(None);
+        };
+        if result.outcome != AttemptOutcome::Completed
+            || result.base.as_ref() != Some(&history.base)
+            || result.head.as_ref() != Some(&history.source)
+            || result.delta_ref != Some(evidence_ref(&serde_json::to_vec(&edits)?))
+        {
+            return Ok(None);
+        }
+        Ok(Some(edits))
     }
 }

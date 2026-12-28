@@ -34,6 +34,7 @@ pub(super) fn connector_command(command: &HostCommand) -> bool {
         HostCommand::IssueMetadataIssuer { .. }
             | HostCommand::DispatchOrchestration { .. }
             | HostCommand::ObserveRun { .. }
+            | HostCommand::ReadExposureProposal { .. }
             | HostCommand::ResolveAttention { .. }
             | HostCommand::DetachForContinuation
             | HostCommand::ReviseCut { .. }

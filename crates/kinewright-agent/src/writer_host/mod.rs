@@ -2460,6 +2460,7 @@ impl HostCommandOwner {
             | HostCommand::IssueMetadataIssuer { .. }
             | HostCommand::DispatchOrchestration { .. }
             | HostCommand::ObserveRun { .. }
+            | HostCommand::ReadExposureProposal { .. }
             | HostCommand::ResolveAttention { .. }
             | HostCommand::DecideRulebook { .. }
             | HostCommand::DetachForContinuation

@@ -269,6 +269,7 @@ pub(super) fn is_hook(command: &HostCommand) -> bool {
             | HostCommand::IssueMetadataIssuer { .. }
             | HostCommand::DispatchOrchestration { .. }
             | HostCommand::ObserveRun { .. }
+            | HostCommand::ReadExposureProposal { .. }
             | HostCommand::ResolveAttention { .. }
             | HostCommand::DecideRulebook { .. }
             | HostCommand::DetachForContinuation
@@ -518,6 +519,7 @@ impl HostCommandOwner {
         let read = matches!(
             command,
             HostCommand::ObserveRun { .. }
+                | HostCommand::ReadExposureProposal { .. }
                 | HostCommand::ReconcileTaskReceipt { .. }
                 | HostCommand::DetachForContinuation
         );
@@ -563,6 +565,9 @@ impl HostCommandOwner {
                 }
                 HostCommand::DispatchOrchestration { request } => {
                     reply.orchestration = Some(self.dispatch_orchestration(index, &request)?);
+                }
+                HostCommand::ReadExposureProposal { run } => {
+                    reply.exposure_proposal = self.read_exposure_proposal(&run)?;
                 }
                 HostCommand::ObserveRun {
                     run,

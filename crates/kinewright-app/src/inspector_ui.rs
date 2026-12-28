@@ -6222,7 +6222,7 @@ fn primary_parameter_label(name: &str) -> &str {
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn primary_parameter_readout(name: &str, value: i64) -> String {
+pub(crate) fn primary_parameter_readout(name: &str, value: i64) -> String {
     match name {
         "exposure_milli_stops" => format!("{:+.3} stops", value as f64 / 1_000.0),
         "contrast_pivot_basis_points" => format!("{:.4}", value as f64 / 10_000.0),

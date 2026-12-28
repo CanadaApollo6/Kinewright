@@ -1,6 +1,8 @@
 //! Preparation chooses an accepted run-owned base; assignment receipts stay immutable.
 use super::{HostCommandOwner, HostError, HostRefusal};
-use crate::orchestration::orchestration_records::{BranchBinding, Role, RunProjection, TaskScope};
+use crate::orchestration::orchestration_records::{
+    BranchBinding, Role, RunProjection, TaskRecord, TaskScope,
+};
 #[cfg(target_os = "linux")]
 use crate::orchestration::orchestration_records::{
     EffectId, EffectRecord, EffectSafety, EffectState, ExecutionIdentity, ITEM_LIMIT, RunOutcome,
@@ -10,6 +12,12 @@ use kinewright_project::{
     bundle_records::BranchCheckpoint,
     receipts::{ReceiptLookup, ReceiptResult},
 };
+pub(super) struct CandidateStep<'a> {
+    pub binding: BranchBinding,
+    // A shared destination can prove descent without identifying one author.
+    pub task: Option<&'a TaskRecord>,
+}
+
 fn refused() -> HostError {
     HostRefusal::new(
         "task_scope",
@@ -51,10 +59,10 @@ impl HostCommandOwner {
 
     /// Descent is proved by this run's acknowledged merge receipts, never by a
     /// model-supplied head or a same-project branch name alone.
-    pub(super) fn run_candidate_bases(
+    pub(super) fn run_candidate_chain<'a>(
         &self,
-        state: &RunProjection,
-    ) -> Result<Vec<BranchBinding>, HostError> {
+        state: &'a RunProjection,
+    ) -> Result<Vec<CandidateStep<'a>>, HostError> {
         let root = state
             .tasks
             .iter()
@@ -102,8 +110,14 @@ impl HostCommandOwner {
                 .store()?
                 .read_record::<BranchCheckpoint>(checkpoint_ref)?;
             validate_merge_checkpoint(origin, &history.base, &receipt, &checkpoint)?;
+            let attributed = receipt.id == envelope.id
+                && receipt.project_id == history.project
+                && receipt.expected_head == envelope.expected_head
+                && receipt.original_epoch == envelope.owner_epoch
+                && checkpoint.command_cut.as_ref() == Some(&receipt.id);
             edges.push((
-                history.base.clone(),
+                history.base,
+                attributed.then_some(task),
                 BranchBinding {
                     branch: checkpoint.branch_id.clone(),
                     head: checkpoint.head_id.clone(),
@@ -112,20 +126,30 @@ impl HostCommandOwner {
                 },
             ));
         }
-        let mut bases = vec![origin.clone()];
+        let mut bases = vec![CandidateStep {
+            binding: origin.clone(),
+            task: Some(root),
+        }];
         for _ in 0..edges.len() {
-            let next = edges
-                .iter()
-                .filter(|(base, _)| Some(base) == bases.last())
-                .map(|(_, next)| next)
-                .collect::<Vec<_>>();
-            if next.is_empty() {
+            let last = &bases.last().ok_or_else(refused)?.binding;
+            let mut next = edges.iter().filter(|(base, _, _)| base == last);
+            let Some((_, author, binding)) = next.next() else {
                 break;
+            };
+            let mut task = *author;
+            for (_, _, other) in next {
+                if other != binding {
+                    return Err(refused());
+                }
+                task = None;
             }
-            if next.iter().any(|base| *base != next[0]) || bases.contains(next[0]) {
+            if bases.iter().any(|step| &step.binding == binding) {
                 return Err(refused());
             }
-            bases.push(next[0].clone());
+            bases.push(CandidateStep {
+                binding: binding.clone(),
+                task,
+            });
         }
         Ok(bases)
     }
@@ -133,9 +157,9 @@ impl HostCommandOwner {
         &self,
         state: &RunProjection,
     ) -> Result<BranchBinding, HostError> {
-        let bases = self.run_candidate_bases(state)?;
-        let current = self.owner()?.candidate_binding(&bases[0].branch)?;
-        if bases.last() != Some(&current) {
+        let bases = self.run_candidate_chain(state)?;
+        let current = self.owner()?.candidate_binding(&bases[0].binding.branch)?;
+        if bases.last().map(|step| &step.binding) != Some(&current) {
             return Err(refused());
         }
         Ok(current)
@@ -153,8 +177,8 @@ impl HostCommandOwner {
         limits.base = parent.base.clone();
         super::orchestration::scope_contains(parent, &limits)
             && self
-                .run_candidate_bases(state)
-                .is_ok_and(|bases| bases.contains(&child.base))
+                .run_candidate_chain(state)
+                .is_ok_and(|bases| bases.iter().any(|step| step.binding == child.base))
     }
 }
 

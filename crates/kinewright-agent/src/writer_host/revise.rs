@@ -270,7 +270,8 @@ impl HostCommandOwner {
             .read_record::<BranchCheckpoint>(&base.checkpoint)?
             .input_manifest_ref
             .clone();
-        let exposure = shot.and_then(|clip| policy::exposure_scope(&document, &base, clip));
+        let exposure =
+            shot.and_then(|target| policy::exposure_scope(&document, &base, target.clip));
         let plan = owner.admit_host_grant(&exposure::plan_bytes(
             request,
             batch_ref,

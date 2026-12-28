@@ -380,6 +380,42 @@ fn te15_b1_fix4_full_notes_continue_reaches_host() {
         fix4_full_notes_at_width(width);
     }
 }
+fn click_notes(ctx: &egui::Context, app: &mut KinewrightApp, width: f32, label: &str) {
+    let draw = |app: &mut KinewrightApp, events| {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 1400.0))),
+                events,
+                ..Default::default()
+            },
+            |ui| app.studio_notes(ui),
+        )
+    };
+    draw(app, vec![]);
+    let output = draw(app, vec![]);
+    let pos = text_position(&output.shapes, label);
+    draw(
+        app,
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    draw(
+        app,
+        vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+}
 fn fix4_full_notes_at_width(width: f32) {
     let (mut project, attachment, run) = wait_fixture();
     let client = attachment.host_client().unwrap();
@@ -400,43 +436,7 @@ fn fix4_full_notes_at_width(width: f32) {
     feedback.directory_override = Some(project.temp.path("state"));
     app.focused_mut().studio.feedback = feedback;
     app.feedback_frame();
-    let ctx = egui::Context::default();
-    let draw = |ctx: &egui::Context, app: &mut crate::app::KinewrightApp, events| {
-        ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 1400.0))),
-                events,
-                ..Default::default()
-            },
-            |ui| app.studio_notes(ui),
-        )
-    };
-    draw(&ctx, &mut app, vec![]);
-    let output = draw(&ctx, &mut app, vec![]);
-    let pos = text_position(&output.shapes, "Continue");
-    draw(
-        &ctx,
-        &mut app,
-        vec![
-            egui::Event::PointerMoved(pos),
-            egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed: true,
-                modifiers: egui::Modifiers::NONE,
-            },
-        ],
-    );
-    draw(
-        &ctx,
-        &mut app,
-        vec![egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed: false,
-            modifiers: egui::Modifiers::NONE,
-        }],
-    );
+    click_notes(&egui::Context::default(), &mut app, width, "Continue");
     let after = client
         .request(kinewright_agent::writer_host::HostCommand::ObserveRun {
             run: same_identity(&run).unwrap(),
@@ -658,4 +658,89 @@ fn te15_b2b_feedback_capacity_label() {
         label.contains("Press Stop") && label.contains("start a new run"),
         "B2B_UPGRADE_STOP_WORDS"
     );
+}
+
+fn show_colour_task(page: &mut RunViewPage) {
+    use kinewright_project::orchestration_records::Role;
+    let mut colour = page.projection.tasks[0].clone();
+    colour.parent = Some(colour.id.clone());
+    colour.id.0 = kinewright_project::bundle_records::SessionId::fresh().unwrap();
+    colour.brief.role = Role::Colour;
+    colour.brief.scope.operations = ["note_exposure".to_owned()].into();
+    page.projection.tasks.push(colour);
+}
+
+#[test]
+fn studio_exposure_check_reads_the_selected_run_from_details() {
+    let (mut project, attachment, run) = wait_fixture();
+    let mut page = with_host(&attachment, |port| port.run_view(&run).unwrap());
+    let sequence = page.projection.sequence;
+    let client = attachment.host_client().unwrap();
+    let (mut app, _engine) = in1_harness(Document::default());
+    app.projects[0].recovery.stop_for_studio();
+    app.projects[0].ja1 = Some(attachment);
+    project.feedback.directory_override = Some(project.temp.path("state"));
+    app.focused_mut().studio.feedback = std::mem::take(&mut project.feedback);
+    app.feedback_frame();
+    let ctx = egui::Context::default();
+    ctx.global_style_mut(|style| style.animation_time = 0.0);
+    click_notes(&ctx, &mut app, 340.0, "Run details");
+    // Only the displayed task list advertises Colour. The real writer has
+    // no merge, so even this row must not claim that exposure changed.
+    show_colour_task(&mut page);
+    page.projection.phase = RunPhase::Finished;
+    page.projection.outcome = RunOutcome::Ready;
+    page.projection.cleanup = RunCleanup::Settled;
+    app.focused_mut().studio.feedback.rows[0].state = Some(Ok(RunState::of(&page)));
+    click_notes(&ctx, &mut app, 340.0, "Check exposure proposal");
+    let output = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(340.0, 1400.0))),
+            ..Default::default()
+        },
+        |ui| app.studio_notes(ui),
+    );
+    text_position(&output.shapes, "No verified exposure proposal");
+    let after = client
+        .request(kinewright_agent::writer_host::HostCommand::ObserveRun {
+            run: same_identity(&run).unwrap(),
+            after_sequence: 0,
+        })
+        .unwrap()
+        .run_view
+        .unwrap();
+    assert_eq!(after.projection.sequence, sequence);
+    in1_shutdown(&mut app);
+}
+
+#[test]
+fn studio_exposure_details_keep_the_sign_and_remapped_frame() {
+    let (_project, attachment, run) = wait_fixture();
+    let mut page = with_host(&attachment, |port| port.run_view(&run).unwrap());
+    let baseline = page.projection.tasks[0].brief.scope.base.clone();
+    show_colour_task(&mut page);
+    assert_eq!(RunState::of(&page).exposure, ExposureCheck::Hidden);
+    page.projection.phase = RunPhase::Finished;
+    page.projection.cleanup = RunCleanup::Settled;
+    page.projection.outcome = RunOutcome::Ready;
+    assert_eq!(RunState::of(&page).exposure, ExposureCheck::Available);
+    page.projection.tasks.pop();
+    assert_eq!(RunState::of(&page).exposure, ExposureCheck::Hidden);
+    assert_eq!(
+        ExposureCheck::from_reply(Err("busy".into())),
+        ExposureCheck::Retry
+    );
+    for (value, expected) in [(250, "+0.250"), (-75, "-0.075")] {
+        let proposal = ExposureProposal {
+            baseline: baseline.clone(),
+            result: baseline.clone(),
+            clip: ClipId(3),
+            frame: 30,
+            exposure_milli_stops: value,
+        };
+        assert_eq!(
+            ExposureCheck::from_reply(Ok(Some(proposal))),
+            ExposureCheck::Report(format!("Exposure proposal · {expected} stops · frame 30"))
+        );
+    }
 }

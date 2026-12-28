@@ -5,7 +5,7 @@
 mod stop;
 use crate::{app::KinewrightApp, presenter::DisplayCell};
 use eframe::egui::{self, Pos2, Rect, Vec2};
-use kinewright_agent::writer_host::{FeedbackMapping, MapTarget};
+use kinewright_agent::writer_host::{ExposureProposal, FeedbackMapping, MapTarget};
 use kinewright_agent::writer_host::{
     HostClient, HostError, RecoveryReadiness, RunViewPage, ScopedOrchestrationRequest,
 };
@@ -524,6 +524,9 @@ pub(crate) trait FeedbackPort {
     fn observe(&self, _run: &RunId) -> Result<RunProjection, String> {
         Err(NO_SCHEDULER.into())
     }
+    fn exposure_proposal(&self, _run: &RunId) -> Result<Option<ExposureProposal>, String> {
+        Err(NO_SCHEDULER.into())
+    }
     fn run_view(&self, run: &RunId) -> Result<RunViewPage, String> {
         Ok(RunViewPage {
             edit_approvals: vec![],
@@ -995,6 +998,15 @@ impl FeedbackPort for HostFeedback<'_> {
     fn observe(&self, run: &RunId) -> Result<RunProjection, String> {
         Ok(self.run_view(run)?.projection)
     }
+    fn exposure_proposal(&self, run: &RunId) -> Result<Option<ExposureProposal>, String> {
+        Ok(self
+            .request(
+                kinewright_agent::writer_host::HostCommand::ReadExposureProposal {
+                    run: same_identity(run)?,
+                },
+            )?
+            .exposure_proposal)
+    }
     fn run_view(&self, run: &RunId) -> Result<RunViewPage, String> {
         self.request(kinewright_agent::writer_host::HostCommand::ObserveRun {
             run: same_identity(run)?,
@@ -1321,11 +1333,52 @@ pub(crate) struct RunState {
     pub(crate) can_stop: bool,
     pub(crate) can_continue: bool,
     pub(crate) view: crate::studio_run_view::RunView,
+    exposure: ExposureCheck,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ExposureCheck {
+    Hidden,
+    Available,
+    Retry,
+    Report(String),
+}
+
+impl ExposureCheck {
+    fn from_reply(reply: Result<Option<ExposureProposal>, String>) -> Self {
+        match reply {
+            Ok(Some(change)) => {
+                let stops = crate::inspector_ui::primary_parameter_readout(
+                    "exposure_milli_stops",
+                    change.exposure_milli_stops,
+                );
+                Self::Report(format!(
+                    "Exposure proposal · {stops} · frame {}",
+                    change.frame
+                ))
+            }
+            Ok(None) => Self::Report("No verified exposure proposal".into()),
+            Err(_) => Self::Retry,
+        }
+    }
+
+    fn show(&self, ui: &mut egui::Ui) -> bool {
+        match self {
+            Self::Hidden => false,
+            Self::Available => ui.small_button("Check exposure proposal").clicked(),
+            Self::Retry => ui.small_button("Retry exposure check").clicked(),
+            Self::Report(line) => {
+                ui.label(line);
+                false
+            }
+        }
+    }
+}
+
 impl RunState {
     pub(crate) fn of(page: &RunViewPage) -> Self {
         let projection = &page.projection;
-        Self {
+        let mut state = Self {
             phase: projection.phase,
             outcome: projection.outcome.clone(),
             wait: projection.wait.clone(),
@@ -1334,7 +1387,12 @@ impl RunState {
             can_stop: page.allowed_actions.contains(&RunActionKind::Stop),
             can_continue: page.allowed_actions.contains(&RunActionKind::Continue),
             view: crate::studio_run_view::RunView::of(page),
+            exposure: ExposureCheck::Hidden,
+        };
+        if state.settled() && state.outcome == RunOutcome::Ready && page.has_exposure_task() {
+            state.exposure = ExposureCheck::Available;
         }
+        state
     }
     fn settled(&self) -> bool {
         self.phase == RunPhase::Finished && self.cleanup == RunCleanup::Settled
@@ -2645,6 +2703,7 @@ enum NoteAction {
     Replace(ObjectRef, ObjectRef),
     Revise(Box<SavedNote>),
     Reopen(FeedbackBatchId),
+    CheckExposure(RunId),
     StartRun(FeedbackBatchId),
     Stop(RunId),
     Continue(RunId),
@@ -3522,6 +3581,9 @@ impl KinewrightApp {
                     });
                     if let Some(Ok(state)) = &row.state {
                         egui::CollapsingHeader::new("Run details").id_salt((&row.batch, "run-view")).show(ui, |ui| {
+                            if let Some(run) = &row.run && state.exposure.show(ui) {
+                                action = Some(NoteAction::CheckExposure(run.clone()));
+                            }
                             for task in &state.view.tasks {
                                 ui.colored_label(po0::TEXT_2, format!("{} · {}", task.provider, task.model));
                                 ui.small(&task.usage);
@@ -3573,6 +3635,21 @@ impl KinewrightApp {
                 self.focused_mut().studio.feedback.replace(&older, &newer);
             }
             Some(NoteAction::Revise(note)) => self.focused_mut().studio.feedback.revise(&note),
+            Some(NoteAction::CheckExposure(run)) => {
+                let read = self.with_feedback(|feedback, port| {
+                    if let Some(row) = feedback
+                        .rows
+                        .iter_mut()
+                        .find(|row| row.run.as_ref() == Some(&run))
+                        && let Some(Ok(state)) = &mut row.state
+                    {
+                        state.exposure = ExposureCheck::from_reply(port.exposure_proposal(&run));
+                    }
+                });
+                if let Err(why) = read {
+                    self.focused_mut().studio.feedback.message = Some(why.into());
+                }
+            }
             Some(NoteAction::Reopen(batch)) => {
                 let result = self
                     .with_feedback(|feedback, port| feedback.reopen(&*port, &batch))

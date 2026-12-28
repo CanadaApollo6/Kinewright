@@ -455,6 +455,9 @@ pub enum HostCommand {
         run: kinewright_project::orchestration_records::RunId,
         after_sequence: u64,
     },
+    ReadExposureProposal {
+        run: kinewright_project::orchestration_records::RunId,
+    },
     ResolveAttention {
         response: super::LiveAttentionResponse,
     },
@@ -976,8 +979,19 @@ pub struct FeedbackMapping {
     pub candidates: Vec<(kinewright_core::ClipId, i64)>,
     pub original_frame: i64,
 }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExposureProposal {
+    pub baseline: kinewright_project::editing_session::BranchBinding,
+    pub result: kinewright_project::editing_session::BranchBinding,
+    pub clip: kinewright_core::ClipId,
+    pub frame: i64,
+    pub exposure_milli_stops: i64,
+}
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HostReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure_proposal: Option<ExposureProposal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_receipt: Option<super::receipt_reconciliation::ReceiptReply>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
