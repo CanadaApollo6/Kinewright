@@ -250,19 +250,19 @@ impl ProjectBundle {
                         .entries
                         .iter()
                         .any(|entry| entry == *old_entry && entry.matches_media_asset(asset))
-                    || !clip.source_range.contains(&old_layer.source.source_at)
                 {
                     continue;
                 }
+                // The shot survives even if a trim, a disabled layer or a
+                // composite hides the frame on which the note was made.
+                removal_proven = false;
                 let at = old_layer.source.source_at;
+                if !clip.source_range.contains(&at) {
+                    continue;
+                }
                 let wanted = at..TimeCode(at.0.saturating_add(1));
                 let shown = shown_frames(clip, &wanted, asset.fps, timeline.fps)?;
                 let frames = main_frames(&candidate, timeline, shown)?;
-                if frames.is_empty() {
-                    // The shot holding the clip is not in the film, or skips
-                    // this frame. The clip is still there, so nothing is gone.
-                    removal_proven = false;
-                }
                 for frame in frames {
                     let layers = shown_footage(&candidate, frame)?;
                     if layers.iter().any(|l| {
