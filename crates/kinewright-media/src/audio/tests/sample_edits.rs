@@ -1,6 +1,7 @@
 use super::*;
 use kinewright_core::{AudioEdit, Operation, SampleGain};
 
+mod frame_splits;
 mod history;
 mod spectral;
 

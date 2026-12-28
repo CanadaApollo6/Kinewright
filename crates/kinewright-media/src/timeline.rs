@@ -8,6 +8,7 @@ use kinewright_core::{
 };
 
 use crate::carrier::Carrier;
+use crate::clock::frame_to_samples;
 use crate::timeline_matte::shaped_layers;
 pub use crate::timeline_matte::{TimelineMatte, TimelineMattedLayer};
 
@@ -265,13 +266,11 @@ impl TimelineVisualLayer {
 
 /// One audio-bearing portion of a timeline clip within a requested project range.
 ///
-/// The project and source ranges are half-open. Source boundaries use floor at
-/// the start and ceil at the end so the integer source range covers the entire
-/// requested project segment without crossing the clip's trim boundaries.
+/// The project and source ranges are half-open. Source frames cover the
+/// requested sound and can overlap at a cut between source frames.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimelineAudioSegment {
-    /// Authoritative 48 kHz clocks for a sample edit. Its frame ranges
-    /// cover the requested audio and may overlap a neighbor's frame ranges.
+    /// Authoritative 48 kHz clocks for sample edits and pieces of a continuous recording.
     pub exact_samples: Option<kinewright_core::AudioSampleSpan>,
     pub track: TrackId,
     pub clip: ClipId,
@@ -574,16 +573,48 @@ pub fn timeline_audio_segments(
     document: &Document,
     project: Range<TimeCode>,
 ) -> Result<Vec<TimelineAudioSegment>, MediaError> {
+    Ok(timeline_audio_segments_with_origins(document, project)?
+        .map(|(segment, _)| segment)
+        .collect())
+}
+
+/// Frame clock of one uninterrupted run, before rounding to mix samples.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameAudioRun {
+    pub project_start: TimeCode,
+    pub source: Range<TimeCode>,
+    /// The clip whose in-point starts this run. A keyed re-enable or a
+    /// request that starts partway into an isolated clip has no such anchor.
+    pub origin: Option<ClipId>,
+}
+
+/// As [`timeline_audio_segments`], with the frame clock for each portion.
+/// Only explicit sample edits have no frame clock.
+///
+/// # Errors
+///
+/// Returns the same errors as [`timeline_audio_segments`].
+pub fn timeline_audio_segments_with_origins(
+    document: &Document,
+    project: Range<TimeCode>,
+) -> Result<impl Iterator<Item = (TimelineAudioSegment, Option<FrameAudioRun>)>, MediaError> {
     Ok(sound_segments(document.timeline(), project)?
         .into_iter()
         .filter_map(|segment| {
             let SoundSource::Media(asset) = segment.source else {
                 return None;
             };
-            let exact_samples = segment
+            let run = segment
                 .clip
                 .sample_audio()
-                .map(|_| segment.samples(document.fps, kinewright_core::AUDIO_EDIT_RATE));
+                .is_none()
+                .then(|| FrameAudioRun {
+                    project_start: segment.recording_start.unwrap_or(segment.project.start),
+                    source: segment.source_range.clone(),
+                    origin: segment.frame_origin,
+                });
+            let exact_samples = (run.is_none() || segment.recording_start.is_some())
+                .then(|| segment.samples(document.fps, kinewright_core::AUDIO_EDIT_RATE));
             let source = exact_samples.map_or(segment.source_range, |span| {
                 kinewright_core::frames_covering_samples(
                     &(span.source_start..span.source_end),
@@ -591,16 +622,18 @@ pub fn timeline_audio_segments(
                     segment.source_fps,
                 )
             });
-            Some(TimelineAudioSegment {
-                exact_samples,
-                track: segment.track.id,
-                clip: segment.clip.id,
-                asset,
-                project: segment.project,
-                source,
-            })
-        })
-        .collect())
+            Some((
+                TimelineAudioSegment {
+                    exact_samples,
+                    track: segment.track.id,
+                    clip: segment.clip.id,
+                    asset,
+                    project: segment.project,
+                    source,
+                },
+                run,
+            ))
+        }))
 }
 
 /// What a clip plays.
@@ -622,22 +655,64 @@ pub(crate) struct SoundSegment<'a> {
     pub(crate) source_fps: Rational,
     pub(crate) project: Range<TimeCode>,
     pub(crate) source_range: Range<TimeCode>,
+    /// Across a cut, `source_range` covers the continuous recording starting here.
+    recording_start: Option<TimeCode>,
+    frame_origin: Option<ClipId>,
 }
 
 impl SoundSegment<'_> {
+    fn continues_recording(&self, next: &Self) -> bool {
+        self.track.id == next.track.id
+            && self.clip.sample_audio().is_none()
+            && next.clip.sample_audio().is_none()
+            && self.source == next.source
+            && self.project.end == next.project.start
+            && self.clip.source_range.end == next.clip.source_range.start
+    }
+
+    fn source_at(
+        &self,
+        at: TimeCode,
+        project_rate: Rational,
+        rounding: FrameRounding,
+    ) -> Result<TimeCode, MediaError> {
+        let local = at
+            .checked_sub(self.clip.timeline_start)
+            .ok_or_else(|| MediaError::Backend("timeline position underflowed".to_owned()))?;
+        let offset = map_frames_with_rounding(local, project_rate, self.source_fps, rounding)
+            .map_err(|error| MediaError::Backend(error.to_string()))?;
+        let frame = self
+            .source_range
+            .start
+            .checked_add(offset)
+            .ok_or_else(|| MediaError::Backend("source position overflowed".to_owned()))?;
+        Ok(frame.min(self.source_range.end))
+    }
+
     pub(crate) fn samples(
         &self,
         project_rate: Rational,
         output_rate: u32,
     ) -> kinewright_core::AudioSampleSpan {
-        kinewright_core::AudioSampleSpan::for_run(
+        let mut span = kinewright_core::AudioSampleSpan::for_run(
             self.clip,
             &self.project,
             project_rate,
             &self.source_range,
             self.source_fps,
             output_rate,
-        )
+        );
+        if let Some(start) = self.recording_start {
+            let origin = frame_to_samples(start, output_rate, project_rate);
+            let source_at = |sample: u64| {
+                span.source_start
+                    .saturating_add(sample.saturating_sub(origin))
+                    .min(span.source_end)
+            };
+            (span.source_start, span.source_end) =
+                (source_at(span.project_start), source_at(span.project_end));
+        }
+        span
     }
 }
 
@@ -682,66 +757,82 @@ pub(crate) fn sound_segments(
     if project.start >= requested_end {
         return Ok(Vec::new());
     }
-    let overflowed = |what: &str| MediaError::Backend(format!("{what} position overflowed"));
-
-    let mut segments = Vec::new();
+    // Group whole placements before applying the enable curve. A split can
+    // leave a piece entirely inside a mute, with its on-keys outside the piece.
+    let mut placements = Vec::new();
     for track in timeline.tracks {
         for clip in &track.clips {
             let Some((source, source_fps)) = clip_sound(timeline, clip)? else {
                 continue;
             };
+            if !clip.enabled_curve.as_ref().map_or(clip.enabled, |curve| {
+                curve.keyframes.iter().any(|key| key.value >= 1)
+            }) {
+                continue;
+            }
             let duration = timeline
                 .clip_duration(clip)
                 .map_err(|error| MediaError::Backend(error.to_string()))?;
-            let clip_end = clip
+            let end = clip
                 .timeline_start
                 .checked_add(duration)
-                .ok_or_else(|| overflowed("timeline audio"))?;
-            let project_start = clip.timeline_start.max(project.start);
-            let project_end = clip_end.min(requested_end);
-            if project_end <= project_start {
-                continue;
-            }
+                .ok_or_else(|| MediaError::Backend("timeline audio position overflowed".into()))?;
+            placements.push(SoundSegment {
+                track,
+                clip,
+                source,
+                source_fps,
+                project: clip.timeline_start..end,
+                source_range: clip.source_range.clone(),
+                recording_start: None,
+                frame_origin: None,
+            });
+        }
+    }
 
-            let start_offset = project_start
-                .checked_sub(clip.timeline_start)
-                .ok_or_else(|| MediaError::Backend("timeline position underflowed".to_owned()))?;
-            let end_offset = project_end
-                .checked_sub(clip.timeline_start)
-                .ok_or_else(|| MediaError::Backend("timeline position underflowed".to_owned()))?;
-            // MO1 R5: a statically disabled clip contributes silence (no
-            // segment); a keyframed `enabled_curve` splits the intersection
-            // into maximal enabled runs, one segment each. Without a curve
-            // the single run below is exactly the pre-MO1 segment.
-            for (run_start, run_end) in enabled_clip_runs(clip, start_offset, end_offset) {
-                let on_timeline = |local| {
-                    clip.timeline_start
-                        .checked_add(local)
-                        .ok_or_else(|| overflowed("timeline"))
-                };
-                let in_source = |local, rounding| {
-                    let offset =
-                        map_frames_with_rounding(local, timeline.fps, source_fps, rounding)
-                            .map_err(|error| MediaError::Backend(error.to_string()))?;
-                    let at = (clip.source_range.start)
-                        .checked_add(offset)
-                        .ok_or_else(|| overflowed("source"))?;
-                    Ok::<_, MediaError>(at.min(clip.source_range.end))
-                };
+    let mut segments = Vec::new();
+    for pieces in placements.chunk_by(SoundSegment::continues_recording) {
+        let from = segments.len();
+        for piece in pieces {
+            let at = piece.project.start;
+            let duration = TimeCode(piece.project.end.0 - at.0);
+            for (start, end) in enabled_clip_runs(piece.clip, TimeCode::ZERO, duration) {
                 segments.push(SoundSegment {
-                    track,
-                    clip,
-                    source,
-                    source_fps,
-                    project: on_timeline(run_start)?..on_timeline(run_end)?,
-                    source_range: if clip.sample_audio().is_some() {
-                        clip.source_range.clone()
-                    } else {
-                        in_source(run_start, FrameRounding::Floor)?
-                            ..in_source(run_end, FrameRounding::Ceil)?
-                    },
+                    project: TimeCode(at.0 + start.0)..TimeCode(at.0 + end.0),
+                    frame_origin: (start == TimeCode::ZERO && piece.clip.sample_audio().is_none())
+                        .then_some(piece.clip.id),
+                    ..piece.clone()
                 });
             }
+        }
+        let [first, .., last] = pieces else { continue };
+        let mut recording = first.clone();
+        recording.source_range.end = last.clip.source_range.end;
+
+        // Each re-enable starts on a whole frame of the uncut recording.
+        for run in segments[from..].chunk_by_mut(|a, b| a.project.end == b.project.start) {
+            let start = run[0].project.start;
+            let source = recording.source_at(start, timeline.fps, FrameRounding::Floor)?
+                ..recording.source_range.end;
+            for segment in run {
+                segment.recording_start = Some(start);
+                segment.frame_origin = (start == first.project.start).then_some(first.clip.id);
+                segment.source_range = source.clone();
+            }
+        }
+    }
+
+    segments.retain(|s| s.project.start < requested_end && s.project.end > project.start);
+    for segment in &mut segments {
+        if segment.recording_start.is_none() && segment.project.start < project.start {
+            segment.frame_origin = None;
+        }
+        segment.project.start = segment.project.start.max(project.start);
+        segment.project.end = segment.project.end.min(requested_end);
+        if segment.recording_start.is_none() && segment.clip.sample_audio().is_none() {
+            segment.source_range =
+                segment.source_at(segment.project.start, timeline.fps, FrameRounding::Floor)?
+                    ..segment.source_at(segment.project.end, timeline.fps, FrameRounding::Ceil)?;
         }
     }
     Ok(segments)

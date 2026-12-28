@@ -331,11 +331,12 @@ pub use room_tone_store::{
 };
 pub use sha256::{sha256_bytes, sha256_file, sha256_reader, source_fingerprint};
 pub use timeline::{
-    TimelineAdjustmentLayer, TimelineAudioSegment, TimelineMatte, TimelineMattedLayer,
-    TimelineModelLayer, TimelineModelScreen, TimelineParticleLayer, TimelineShapeLayer,
-    TimelineSolidLayer, TimelineSource, TimelineTitleLayer, TimelineVideoLayer,
+    FrameAudioRun, TimelineAdjustmentLayer, TimelineAudioSegment, TimelineMatte,
+    TimelineMattedLayer, TimelineModelLayer, TimelineModelScreen, TimelineParticleLayer,
+    TimelineShapeLayer, TimelineSolidLayer, TimelineSource, TimelineTitleLayer, TimelineVideoLayer,
     TimelineVisualLayer, TransitionCoverage, TransitionRenderParams, enabled_clip_runs,
-    timeline_audio_segments, timeline_source_at, video_layers_at, visual_layers_at,
+    timeline_audio_segments, timeline_audio_segments_with_origins, timeline_source_at,
+    video_layers_at, visual_layers_at,
 };
 mod camera_match;
 pub use camera_match::{match_model_camera, model_camera_grid};

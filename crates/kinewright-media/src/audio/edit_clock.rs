@@ -588,7 +588,7 @@ impl MixRun<'_> {
             && left.track.id == right.track.id
             && left.source == right.source
             && left.project.end == right.project.start
-            && left.source_range.end == right.source_range.start
+            && left.clip.source_range.end == right.clip.source_range.start
             && self.child.origin == next.child.origin
             && self.child.frames.offset == next.child.frames.offset
             && self.child.samples.offset == next.child.samples.offset

@@ -10,6 +10,14 @@ The editor treats small jumps in audio timestamps as recorder jitter. The tolera
 
 A first seek may need the recording index. If playback cannot confirm the position, wait for indexing to finish and try again. Overlapping audio timestamps can leave two different sounds at the same position. The editor refuses a cut through an overlap it detects.
 
+## Split on a picture frame
+
+You can split a clip on the timeline even when the recording and project use different frame rates. For example, frame 37 on a 24 fps timeline falls at sample 74,000 at 48 kHz. That point is 400 samples into frame 46 of a 30 fps recording that starts at zero. Playback and export continue at sample 74,000 across the cut.
+
+This works for sound in a movie, an audio clip or a composite shot. The pieces must play at normal speed, touch on the same track and use consecutive frames of the same source. Each keeps its own gain and fades. Splitting during a mute set by keyframes preserves the timing of the sound on either side.
+
+Moving, removing or disabling a piece can change which samples you hear at the cut. Changing its source range can have the same effect. To keep control over individual samples after separating the pieces, convert the recording before splitting it.
+
 ## Find and edit a cut
 
 - Click or drag on the waveform to set **Cursor**, type a timeline sample, or step by one sample with **−1** and **+1**. Use **−** and **+** to zoom and **‹** and **›** to page. The cursor moves independently of the transport.
