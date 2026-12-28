@@ -1617,23 +1617,10 @@ impl FrameRenderer {
             .validate()
             .map_err(|error| MediaError::InvalidDocument(Box::new(error)))?;
         validate_managed_context(document)?;
-        let layer_specs = visual_layers_at(document, visibility_at)?;
-        let Some(mut spec) = layer_specs
-            .into_iter()
-            .find(|layer| layer.clip() == clip_id)
+        let Some(spec) = boundary_layer(document, &[clip_id], (visibility_at, placement_at))?
         else {
             return Ok(None);
         };
-        if placement_at != visibility_at {
-            let placement_specs = visual_layers_at(document, placement_at)?;
-            let Some(placement_spec) = placement_specs
-                .into_iter()
-                .find(|layer| layer.clip() == clip_id)
-            else {
-                return Ok(None);
-            };
-            merge_boundary_placement(&mut spec, &placement_spec);
-        }
         let layer = self.stage_one_layer(
             document,
             spec,

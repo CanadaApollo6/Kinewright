@@ -23,6 +23,8 @@ pub(super) const ENOUGH: f32 = 0.5;
 #[derive(Clone, Copy)]
 pub(super) struct Shown {
     pub score: f32,
+    /// Approximate opening, used only to choose a timing reference.
+    pub mask_area: f32,
     /// Whether letters are on their way.
     pub moving: bool,
 }
@@ -35,10 +37,12 @@ impl Shown {
             .flatten();
         drawing.map_or(
             Self {
+                mask_area: 1.0,
                 score: 1.0,
                 moving: false,
             },
             |drawing| Self {
+                mask_area: 1.0,
                 score: drawing.shown,
                 moving: drawing.moving,
             },
@@ -55,13 +59,13 @@ pub(super) fn moving_frames<E>(
     clip: &Clip,
     frames: &BTreeSet<u64>,
     shown: impl Fn(u64) -> Result<Shown, E>,
-) -> Result<BTreeMap<u64, f32>, E> {
+) -> Result<BTreeMap<u64, Shown>, E> {
     let mut moving = BTreeMap::new();
     if matches!(&clip.content, ClipContent::Title(title) if has_moves(title)) {
         for &frame in frames {
             let shown = shown(frame)?;
             if shown.moving {
-                moving.insert(frame, shown.score);
+                moving.insert(frame, shown);
             }
         }
     }
@@ -72,7 +76,7 @@ pub(super) fn moving_frames<E>(
 /// where the overlay stands, and every stretch with letters on their way.
 pub(super) fn extreme_buckets(
     runs: &[FrameBoundsRun],
-    moving: &BTreeMap<u64, f32>,
+    moving: &BTreeMap<u64, Shown>,
 ) -> Vec<BTreeSet<u64>> {
     if moving.is_empty() {
         return super::compute_extreme_buckets(runs);
@@ -90,12 +94,12 @@ pub(super) fn extreme_buckets(
     let mut buckets = super::compute_extreme_buckets(&still);
     let mut stretch = BTreeSet::new();
     let mut last = None;
-    for (&frame, &score) in moving {
+    for (&frame, view) in moving {
         if last.is_some_and(|last| last + 1 != frame) {
             buckets.push(std::mem::take(&mut stretch));
         }
         last = Some(frame);
-        if score >= ENOUGH {
+        if view.score >= ENOUGH {
             stretch.insert(frame);
         }
     }

@@ -66,8 +66,8 @@ fn from_clip_space([x, y]: [f64; 2]) -> [f64; 2] {
     [f64::midpoint(x, 1.0), (1.0 - y) / 2.0]
 }
 
-/// Project the title layout or the still's full quad at an active project frame.
-/// Pixel-dependent or unsupported geometry is marked unresolved. `parents` are
+/// Locate the area to compare in the export. A mask or key may leave less
+/// visible inside it, which the with/without renders measure. `parents` are
 /// those of the timeline the clip is on.
 ///
 /// # Errors
@@ -79,7 +79,7 @@ pub fn review_overlay_geometry(
     bounds: TitlePixelBounds,
     raster: (u32, u32),
 ) -> Result<OverlayGeometry, MediaError> {
-    let Some(params) = overlay_params(parents, clip, at)? else {
+    let Some(params) = overlay_params(parents, clip, at, Extent::Review)? else {
         return Ok(OverlayGeometry::Unresolved);
     };
     let local = TimeCode(at.0 - clip.timeline_start.0);
@@ -114,7 +114,7 @@ pub fn project_text_boxes<const N: usize>(
     at: TimeCode,
     boxes: [TitlePixelBounds; N],
 ) -> Result<(f32, [OverlayGeometry; N]), MediaError> {
-    let Some(params) = overlay_params(parents, clip, at)? else {
+    let Some(params) = overlay_params(parents, clip, at, Extent::Layout)? else {
         return Ok((0.0, [OverlayGeometry::Unresolved; N]));
     };
     let raster = parents.timeline().resolution;
@@ -130,12 +130,20 @@ pub(crate) enum Extent {
     Layout,
 }
 
+/// These effects remove coverage without moving pixels. The delivery
+/// renderer applies them, but a text layout or an isolated still cannot
+/// infer the visible ink from the rectangle alone.
+pub(crate) fn masks_or_keys(effect: &Effect) -> bool {
+    matches!(effect.name.as_str(), "mask" | "chroma_key")
+}
+
 /// How the compositor places an overlay at an active project frame, or `None`
 /// when a transformed rectangle does not describe what it shows.
 fn overlay_params(
     parents: &Parents<'_>,
     clip: &Clip,
     at: TimeCode,
+    extent: Extent,
 ) -> Result<Option<LayerParams>, MediaError> {
     let mut transition = placed_render_params(parents, clip, at);
     if let ClipContent::Title(title) = &clip.content {
@@ -143,7 +151,9 @@ fn overlay_params(
     }
     let local = TimeCode(at.0 - clip.timeline_start.0);
     if clip.effects.iter().any(|effect| {
-        effect.is_enabled_at(local) && effect_parameters_reshape(effect, Some(local), false)
+        effect.is_enabled_at(local)
+            && !(matches!(extent, Extent::Review) && masks_or_keys(effect))
+            && effect_parameters_reshape(effect, Some(local), false)
     }) {
         return Ok(None);
     }

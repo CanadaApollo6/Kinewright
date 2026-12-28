@@ -447,3 +447,12 @@ fn repeated_held_keys_do_not_consume_overlap_samples() {
     assert_eq!(frames.still, [0..1, 30..31, 40..41]);
     assert!(frames.moving.is_empty());
 }
+
+#[test]
+fn an_export_mask_is_not_proof_of_two_text_boxes_colliding() {
+    let mut document = rising_score();
+    assert_eq!(found(&document, &too_long()).len(), 1);
+    let mask = effect(6, "mask", "width_percent", &[(0, 10), (20, 100)]);
+    edit(&mut document, [add_effect(SCORE, mask)]);
+    assert!(found(&document, &too_long()).is_empty());
+}

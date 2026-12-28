@@ -175,6 +175,36 @@ pub struct OmittedReferenceOverlay {
     pub reason: String,
 }
 
+impl OmittedReferenceOverlay {
+    /// Name the first omission using the same frozen text as the review.
+    #[must_use]
+    pub fn description(&self, expectations: &ReviewExpectations, frame: u64) -> String {
+        let overlays = &expectations.overlays;
+        let mut matches = overlays
+            .captions
+            .known()
+            .chain(overlays.titles.known())
+            .chain(overlays.cards.known())
+            .filter(|entry| entry.element == self.element);
+        // An omission has no shot path. Avoid guessing if a clip ID
+        // identifies different text in different shots.
+        let name = match matches.next().map(|entry| &entry.text) {
+            Some(OverlayText::Expected(text)) if !text.trim().is_empty()
+                && matches.all(|entry| matches!(&entry.text, OverlayText::Expected(other) if other == text)) => {
+                    format!("“{}”", kinewright_core::output_review::reviewed_range_text(text, 48))
+                }
+            _ => "a graphic".into(),
+        };
+        if self.reason == MASK_OR_KEY_REASON {
+            format!(
+                "The visual review could not check {name} at frame {frame} because of a mask or key."
+            )
+        } else {
+            format!("The visual review could not check {name} at frame {frame}.")
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReviewStillPlanInput {
     /// Output-clock intervals repaired in this candidate.
@@ -923,9 +953,20 @@ pub(crate) const TRACK_MATTE_REASON: &str =
 const PICTURE_EFFECT_REASON: &str =
     "a blur, glow or shadow changes what this overlay looks like on the output";
 
-/// Whether a blur, glow or shadow changes a picture at a frame of its clip.
-fn has_picture_effect(effects: &[Effect], at: Option<TimeCode>) -> bool {
-    (effects.iter()).any(|effect| PictureEffect::of(effect, at).is_some())
+const MASK_OR_KEY_REASON: &str = "a mask or key changes what this overlay looks like on the output";
+
+/// Effects missing from the standalone drawing. Layers inside shots have
+/// already been evaluated at the frame, including their enable switches.
+fn omitted_effect(effects: &[Effect], at: Option<TimeCode>) -> Option<&'static str> {
+    effects.iter().find_map(|effect| {
+        if crate::review_geometry::masks_or_keys(effect)
+            && at.is_none_or(|t| effect.is_enabled_at(t))
+        {
+            Some(MASK_OR_KEY_REASON)
+        } else {
+            PictureEffect::of(effect, at).map(|_| PICTURE_EFFECT_REASON)
+        }
+    })
 }
 
 /// Why the output cannot show an overlay the way its clip alone looks.
@@ -939,7 +980,7 @@ fn not_shown_as_it_is(document: &Document, clip: &Clip, local: TimeCode) -> Opti
     if is_shaped_or_shapes(document, clip) {
         return Some(TRACK_MATTE_REASON.into());
     }
-    has_picture_effect(&clip.effects, Some(local)).then(|| PICTURE_EFFECT_REASON.into())
+    omitted_effect(&clip.effects, Some(local)).map(String::from)
 }
 
 /// Why a planned overlay is not on the main timeline.

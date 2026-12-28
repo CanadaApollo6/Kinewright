@@ -107,6 +107,20 @@ fn verdict(
         Some(OverlayElementStatus::Unknown) => {
             let reason = (matted.then(|| OverlayUnknown::TrackMatte.words()))
                 .or_else(|| unresolved(overlay))
+                // Prefer a specific problem inside the cue even when
+                // the boundary check reported uncertainty first.
+                .or_else(|| {
+                    about
+                        .iter()
+                        .find(|finding| {
+                            finding.frame_index.is_some()
+                                && matches!(
+                                    finding.detail,
+                                    OverlayFindingKind::UnmeasurableOverlay { .. }
+                                )
+                        })
+                        .and_then(|finding| unmeasured(finding))
+                })
                 .or_else(|| about.iter().find_map(|finding| unmeasured(finding)))
                 .unwrap_or("the export could not be compared with it");
             (ReviewRowResult::Unknown, reason.into())
@@ -155,8 +169,16 @@ fn unresolved(overlay: &ReviewOverlay) -> Option<&'static str> {
 
 fn unmeasured(finding: &OverlayFinding) -> Option<&'static str> {
     Some(match finding.detail {
+        OverlayFindingKind::UnmeasurableOverlay { .. } if finding.frame_index.is_some() => {
+            "the picture differs too much to verify it"
+        }
         OverlayFindingKind::UnmeasurableOverlay { .. } => {
             "it is too faint, too small or too covered to compare"
+        }
+        OverlayFindingKind::UnmeasurableBoundaryProbe { ref reason }
+            if reason == super::UNCERTAIN_TIMING =>
+        {
+            super::UNCERTAIN_TIMING
         }
         OverlayFindingKind::UnmeasurableBoundaryProbe { .. } => {
             "it stands out too little just before or after its time"
