@@ -549,6 +549,47 @@ fn shorter_and_longer_copies_of_a_lower_third_enter_and_leave_at_the_same_speed(
     assert!(unnamed == 0 && first_word > 0 && first_word < words);
 }
 
+/// How many pixels both lines of the results card `shot` change at main
+/// timeline frame `at`. Each line is drawn without the other, over the empty
+/// panel of `before`.
+fn shared_pixels(
+    media: &dyn Analysis,
+    before: &Arc<Document>,
+    after: &Document,
+    shot: CompositeId,
+    at: i64,
+) -> usize {
+    let layers = fields(after, shot).unwrap();
+    let [
+        Field::Text { clip: name, .. },
+        Field::Text { clip: score, .. },
+    ] = layers.as_slice()
+    else {
+        panic!("the copy offers other fields: {layers:?}");
+    };
+    let without = |clip| {
+        let mut document = Document::clone(after);
+        let hide = Operation::SetClipEnabled {
+            clip,
+            enabled: false,
+        };
+        apply_batch(&mut document, &[hide.inside(shot)]).unwrap();
+        frame(media, &Arc::new(document), at)
+    };
+    let panel = frame(media, before, at);
+    let drawn = |picture: Vec<u8>| -> Vec<bool> {
+        let pixels = picture.as_chunks::<4>().0.iter();
+        let panel = panel.as_chunks::<4>().0;
+        pixels.zip(panel).map(|(a, b)| a != b).collect()
+    };
+    let (name, score) = (drawn(without(*score)), drawn(without(*name)));
+    for line in [&name, &score] {
+        let pixels = line.iter().filter(|drawn| **drawn).count();
+        assert!(pixels > 200, "a line is missing at frame {at}");
+    }
+    name.iter().zip(&score).filter(|(a, b)| **a && **b).count()
+}
+
 #[test]
 fn a_results_card_warns_when_the_longer_name_covers_the_score() {
     let media = FfmpegMediaEngine::legacy_fixture().unwrap();
@@ -568,39 +609,9 @@ fn a_results_card_warns_when_the_longer_name_covers_the_score() {
         let core = Core::for_test(Arc::clone(&before)).unwrap();
         let (copy, after) = place(&core, &before, surname, STARTS[1], &changes);
         let layers = fields(&after, copy.composite).unwrap();
-        let [
-            Field::Text { clip: name, value },
-            Field::Text { clip: score, .. },
-        ] = layers.as_slice()
-        else {
-            panic!("the copy offers other fields: {layers:?}");
-        };
-        assert_eq!(value, surname);
-
-        // Draw each line without the other. A pixel that both of them change
-        // is one where the name covers the score.
+        assert!(matches!(&layers[0], Field::Text { value, .. } if value == surname));
         let at = STARTS[1] + hold.start.0;
-        let without = |clip| {
-            let mut document = Document::clone(&after);
-            let hide = Operation::SetClipEnabled {
-                clip,
-                enabled: false,
-            };
-            apply_batch(&mut document, &[hide.inside(copy.composite)]).unwrap();
-            frame(&media, &Arc::new(document), at)
-        };
-        let panel = frame(&media, &before, at);
-        let drawn = |picture: Vec<u8>| -> Vec<bool> {
-            let pixels = picture.as_chunks::<4>().0.iter();
-            let panel = panel.as_chunks::<4>().0;
-            pixels.zip(panel).map(|(a, b)| a != b).collect()
-        };
-        let (name, score) = (drawn(without(*score)), drawn(without(*name)));
-        for line in [&name, &score] {
-            let pixels = line.iter().filter(|drawn| **drawn).count();
-            assert!(pixels > 200, "{surname}: a line is missing");
-        }
-        let shared = name.iter().zip(&score).filter(|(a, b)| **a && **b).count();
+        let shared = shared_pixels(&media, &before, &after, copy.composite, at);
         assert_eq!(shared > 0, collides, "{surname} shares {shared} pixels");
 
         let warning = TextOverlap {
@@ -616,6 +627,57 @@ fn a_results_card_warns_when_the_longer_name_covers_the_score() {
             Vec::new()
         };
         assert_eq!(copy.text_overlaps, expected, "{surname}");
+    }
+}
+
+/// The score starts beside the name and is clear of it before the card holds
+/// still, so only the first frames can clash.
+#[test]
+fn a_results_card_warns_when_the_longer_name_covers_the_score_as_it_arrives() {
+    let media = FfmpegMediaEngine::legacy_fixture().unwrap();
+    let mut before = results_card();
+    let rise = json!({
+        "id": 2, "name": "transform", "parameters": {},
+        "keyframes": {"y_percent": {"keyframes": [
+            {"at": 0, "value": 0, "interpolation": "linear"},
+            {"at": 8, "value": -32, "interpolation": "linear"}
+        ]}}
+    });
+    let rise = Operation::AddEffect {
+        clip: SCORE,
+        effect: serde_json::from_value(rise).unwrap(),
+    };
+    apply_batch(&mut before, &[rise.inside(SHOT)]).unwrap();
+    let before = Arc::new(before);
+    for (surname, collides) in [
+        ("Vandenberg-Castellanos", false),
+        ("Featherstonehaugh-Adeyemi", true),
+    ] {
+        let changes = [Field::Text {
+            clip: NAME,
+            value: surname.into(),
+        }];
+        let hold = hold_with_fields(before.composite(SHOT).unwrap(), &changes).unwrap();
+        let core = Core::for_test(Arc::clone(&before)).unwrap();
+        let (copy, after) = place(&core, &before, surname, STARTS[1], &changes);
+        let shared = |at: TimeCode| {
+            let at = STARTS[1] + at.0;
+            shared_pixels(&media, &before, &after, copy.composite, at)
+        };
+        assert_eq!(shared(hold.start), 0, "{surname} is clear while it holds");
+        if collides {
+            let [warning] = copy.text_overlaps.as_slice() else {
+                panic!("one pair clashes: {:?}", copy.text_overlaps);
+            };
+            assert_eq!((warning.first, warning.second), (SCORE, NAME));
+            assert!(warning.at < hold.start, "{warning:?}");
+            assert!(shared(warning.at) > 0, "{warning:?}");
+        } else {
+            assert_eq!(copy.text_overlaps, []);
+            for at in 1..hold.start.0 {
+                assert_eq!(shared(TimeCode(at)), 0, "{surname} at {at}");
+            }
+        }
     }
 }
 
