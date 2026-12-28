@@ -388,6 +388,15 @@ fn start_muse_session(
         })
 }
 
+fn begin_muse_turn<T>(
+    done: &AtomicBool,
+    write: impl FnOnce() -> Result<T, AgentError>,
+) -> Result<T, AgentError> {
+    let pending = write()?;
+    done.store(false, Ordering::Release);
+    Ok(pending)
+}
+
 impl AgentSession for MuseSession {
     fn send_user_message(&mut self, text: String) -> Result<(), AgentError> {
         if self.events_tx.failed() || self.client.ingress_failed() {
@@ -430,8 +439,9 @@ impl AgentSession for MuseSession {
         // thread, so a slow host cannot block the caller's frame, and the
         // 30 s budget stays a deadline on that one request. A successful
         // ack deliberately does not end the turn.
-        let pending = self.client.begin_request("turn/start", &params)?;
-        self.done.store(false, Ordering::Release);
+        let pending = begin_muse_turn(&self.done, || {
+            self.client.begin_request("turn/start", &params)
+        })?;
         self.turns += 1;
 
         spawn_muse_acknowledgement(
@@ -893,6 +903,60 @@ mod tests {
     const FRAME_BOUND: Duration = Duration::from_secs(1);
 
     use super::*;
+
+    #[test]
+    fn muse_turn_finishes_once_on_either_side_of_the_write_return() {
+        let done = AtomicBool::new(true);
+        let (events, received) = event_channel();
+        for method in ["turn/completed", "turn/unqueued"] {
+            for early in [false, true] {
+                let finish = || {
+                    translate_muse_notification(
+                        method,
+                        &json!({"terminal":"completed"}),
+                        &events,
+                        &done,
+                        &mut HashMap::new(),
+                        &mut false,
+                    );
+                };
+                begin_muse_turn(&done, || {
+                    if early {
+                        finish();
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                if !early {
+                    assert!(!done.load(Ordering::Acquire));
+                    assert!(received.is_empty());
+                    finish();
+                }
+                assert_eq!(
+                    received.try_recv(),
+                    Ok(AgentEvent::Done),
+                    "{method} early={early}"
+                );
+                assert!(done.load(Ordering::Acquire));
+                finish();
+                assert!(received.is_empty());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn muse_turn_can_retry_after_an_encoded_request_is_refused() {
+        let mut session = fake_muse_session(CHATTY_MSP_HOST);
+        session.requested.max_turns = Some(1);
+        // Within the prompt limit, but each NUL takes six bytes in JSON.
+        let escaped = "\0".repeat(crate::protocol::limits::FRAME_BYTES / 4);
+        assert_eq!(
+            session.send_user_message(escaped),
+            Err(AgentError::Protocol("ingress: encoding_capacity".into()))
+        );
+        session.send_user_message("try again".to_owned()).unwrap();
+    }
 
     #[test]
     #[cfg(target_os = "linux")]
