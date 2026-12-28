@@ -2666,6 +2666,16 @@ fn s5_c6_a_masked_title_explains_why_the_visual_check_cannot_pass() {
         parameters: std::collections::BTreeMap::new(),
         keyframes: std::collections::BTreeMap::new(),
     });
+    // Both names are omitted on frame zero. The earlier track has the
+    // higher clip id, so simply taking its first omission gives Step 2.
+    let mut other = doc.tracks[1].clone();
+    other.id = kinewright_core::TrackId(3);
+    other.clips[0].id = kinewright_core::ClipId(3);
+    other.clips[0].effects[0].id = EffectId(2);
+    other.clips[0].content = kinewright_core::ClipContent::Title(
+        kinewright_core::CaptionPreset::Clean.title("Step 2"),
+    );
+    doc.tracks.insert(1, other);
     let mut f = Fixture::with_inputs(false, doc, "project.kinewright", s5_c6_admit_embedded_font);
     let (_, parent, director) = c4_director(&f);
     let (attempt, _, reviewer) = s5_child(&f, &director, &parent, Role::Reviewer);
@@ -2698,7 +2708,7 @@ fn s5_c6_a_masked_title_explains_why_the_visual_check_cannot_pass() {
         .unwrap()
         .record_visual_review_judgment(&token, binding, &config, &judgment)
         .unwrap();
-    assert!(validated.omitted_reference_overlays > 0);
+    assert!(validated.omitted_reference_overlays >= 2);
     let ReviewPhase::Checking(checks) = status.phase else {
         panic!("expected Checking")
     };

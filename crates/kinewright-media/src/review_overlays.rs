@@ -1256,6 +1256,12 @@ fn compare_overlays(
                         let reason = if let OutsideCueOutcome::NotMeasurable { reason } = outcome {
                             reason
                         } else {
+                            // One displaced title can have several probes at the
+                            // same edge. Keep their span separate from definite failures.
+                            if state.uncertain_edges.is_empty() {
+                                state.uncertain_edges.start = frame_idx;
+                            }
+                            state.uncertain_edges.end = frame_idx + 1;
                             UNCERTAIN_TIMING.into()
                         };
                         state.boundary_unmeasured_frames =
@@ -1436,6 +1442,8 @@ fn compare_overlays(
             OverlayElementStatus::Unknown
         } else if !boundary_complete {
             any_unknown_element = true;
+            // The cue itself checked out. Show the unexpected pixels outside it.
+            state.problem_frames = state.uncertain_edges.clone();
             if state.boundary_unmeasured_frames == 0 {
                 report.push_finding(
                     finding_cap,
@@ -1609,6 +1617,7 @@ struct OverlayRunState {
     /// The export differs where the reference has too little visible ink
     /// to attribute that difference to this graphic.
     unmeasured_mismatch: Option<(Range<u64>, i64)>,
+    uncertain_edges: Range<u64>,
     measurable_frames: u64,
     unmeasurable_frames: u64,
     boundary_checked_frames: u64,
@@ -1630,6 +1639,7 @@ impl OverlayRunState {
             cover: shots::Cover::default(),
             render_unknown: false,
             unmeasured_mismatch: None,
+            uncertain_edges: 0..0,
             measurable_frames: 0,
             unmeasurable_frames: 0,
             boundary_checked_frames: 0,
@@ -2547,10 +2557,16 @@ fn compare_outside_cue_frame(
             ),
         };
     }
+    // Sparse strokes can differ from the plate even when the surrounding
+    // tile looks clean. Check them before dismissing a faint reference.
+    let without_rms = (sum_without_sq / support as f64).sqrt() as f32;
+    let absence_ceiling = effective_timing_absence_ceiling(config, noise);
+    let strokes_match = without_rms <= absence_ceiling
+        && (!noise.beyond_calibration() || without_rms <= config.timing_max_without_rms);
     let min_ref_sep = effective_min_reference_separation(config, noise);
     let ref_rms = (sum_ref_sq / support as f64).sqrt() as f32;
     if ref_rms < min_ref_sep {
-        if changed || noise.obscures_contrast(config, ref_rms) {
+        if changed || !strokes_match || noise.obscures_contrast(config, ref_rms) {
             return OutsideCueOutcome::Uncertain;
         }
         return OutsideCueOutcome::NotMeasurable {
@@ -2560,7 +2576,6 @@ fn compare_outside_cue_frame(
         };
     }
 
-    let without_rms = (sum_without_sq / support as f64).sqrt() as f32;
     let with_injected_rms = (sum_with_sq / support as f64).sqrt() as f32;
     let projection_ratio = if sum_ref_sq > 0.0 {
         (dot_proj / sum_ref_sq) as f32
@@ -2570,7 +2585,6 @@ fn compare_outside_cue_frame(
 
     // L14: an outside-cue frame proves absence ONLY when the decoded support matches the
     // without-overlay reference within the frame's noise floor.
-    let absence_ceiling = effective_timing_absence_ceiling(config, noise);
     if without_rms <= absence_ceiling {
         // A full-frame card can leave no background tiles to sample. In
         // that case a local error alone cannot establish a timing defect.
@@ -2578,10 +2592,7 @@ fn compare_outside_cue_frame(
             return OutsideCueOutcome::Uncertain;
         }
         if worst <= effective_tile_ceiling(config, noise) {
-            if noise.beyond_calibration()
-                && (worst > config.max_tile_error_rms
-                    || without_rms > config.timing_max_without_rms)
-            {
+            if uncertain_tile(worst, config, noise) || !strokes_match {
                 return OutsideCueOutcome::Uncertain;
             }
             return OutsideCueOutcome::Absent { without_rms };

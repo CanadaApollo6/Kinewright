@@ -3394,7 +3394,13 @@ fn a_noisy_backdrop_does_not_make_a_timing_probe_optional() {
 fn an_empty_or_faint_timing_reference_does_not_excuse_a_changed_tile() {
     let base = [0; 8 * 8 * 8];
     let leak = [120; 8 * 8 * 8];
-    for reference in [base, [10; 8 * 8 * 8]] {
+    // Sixteen pixels give enough support to check the letters. A change
+    // of 40 there averages down to 20 across the tile, below its limit.
+    let mut strokes = base;
+    let mut stray = base;
+    strokes[..16 * 8].fill(10);
+    stray[..16 * 8].fill(40);
+    for (reference, extra) in [(base, leak), ([10; 8 * 8 * 8], leak), (strokes, stray)] {
         let check = |bytes: &[u8]| {
             compare_outside_cue_frame(
                 DecodedRgba64 {
@@ -3422,6 +3428,6 @@ fn an_empty_or_faint_timing_reference_does_not_excuse_a_changed_tile() {
             check(&base),
             OutsideCueOutcome::NotMeasurable { .. }
         ));
-        assert!(matches!(check(&leak), OutsideCueOutcome::Uncertain));
+        assert!(matches!(check(&extra), OutsideCueOutcome::Uncertain));
     }
 }

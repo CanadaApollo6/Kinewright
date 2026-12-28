@@ -477,4 +477,48 @@ fn a_closed_mask_cannot_excuse_displaced_letters_one_frame_early() {
         "{:?}",
         wrong.findings
     );
+    assert_eq!(wrong.ranges.len(), 2);
+    let early = u64::try_from(start - 1).unwrap();
+    for range in &wrong.ranges {
+        assert_eq!(range.result, ReviewRowResult::Unknown);
+        assert_eq!(seen(range).2, [early, early + 1]);
+    }
+}
+
+#[test]
+fn a_faint_start_does_not_hide_stray_letters_after_the_cue() {
+    let (mut cut, mut leaked) = super::super::letter_moves::edge_cuts(false, 600);
+    let [r, g, b, _] = kinewright_core::TITLE_COLORS[0].rgba;
+    let start = cut.tracks[1].clips[0].timeline_start.0;
+    let length = 12;
+    for track in &mut leaked.tracks[1..] {
+        track.clips.remove(0);
+        let ClipContent::Title(extra) = &mut track.clips[1].content else {
+            unreachable!()
+        };
+        let moves = extra.lettering.as_mut().unwrap();
+        moves.hidden_before = TimeCode(length - 1);
+        moves.hidden_after = TimeCode(0);
+    }
+    for doc in [&mut cut, &mut leaked] {
+        // White letters on white just before the cue give no timing signal.
+        let plate = &mut doc.tracks[0].clips;
+        plate[0].timeline_start = TimeCode(start);
+        plate[0].source_range.end.0 -= start;
+        plate.insert(0, solid_clip(8, start, SolidColor { r, g, b }));
+        for track in &mut doc.tracks[1..] {
+            track.clips[0].effects.push(animated_mask(
+                "invert",
+                [(0, 0), (length - 2, 0), (length - 1, 1)],
+            ));
+        }
+    }
+    let report = check(&cut, &leaked);
+    let late = u64::try_from(start + length).unwrap();
+    assert_eq!(report.ranges.len(), 2);
+    for range in &report.ranges {
+        assert_eq!(range.result, ReviewRowResult::Unknown);
+        assert_eq!(range.reason, super::super::super::UNCERTAIN_TIMING);
+        assert_eq!(seen(range).2, [late, late + 1]);
+    }
 }

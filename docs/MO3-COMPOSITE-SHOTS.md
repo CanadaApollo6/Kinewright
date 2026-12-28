@@ -160,6 +160,8 @@ Just before and after the cue, Studio checks the visible letters against the
 background and looks for stray pixels across the whole graphic area. It keeps
 the mask and key on the timing reference. A name hidden throughout the cue,
 or indistinguishable from the background at an edge, stays unverified.
+If only a frame beside the cue differs too much to verify, Studio points
+to that frame.
 For a rectangular wipe, Studio favours frames where more of the mask is
 open. The rendered letters still have to stand out against the background.
 If the background differs too much to estimate compression noise reliably,
@@ -170,7 +172,7 @@ The standalone reference still leaves out masked and keyed graphics and says why
 The decoded still shows the actual export. If a sampled reference omits a
 graphic, the separate visual judgment stays unknown and the version cannot
 be sealed, even if the export comparison passes. The visual review names
-the first affected frame and includes the text when it can identify it.
+the first sampled frame affected and includes the text when it can identify it.
 
 Some graphics cannot be compared fairly. The row is then unknown, the version cannot be
 sealed, and the report gives one of these reasons:
