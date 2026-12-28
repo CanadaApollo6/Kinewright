@@ -92,6 +92,7 @@ pub(crate) enum Action {
     },
     StudioManualPlayback(Arc<Document>),
     StudioSelect(kinewright_project::studio_records::SnapshotKey),
+    StudioCompare(Box<crate::comparison::SavedRequest>),
     /// JA-1 S6 C4: a desktop notification click; selects its version only
     /// when the click's digest is that version's sealed receipt.
     StudioNotificationSelect(kinewright_agent::writer_host::NotificationSelect),
@@ -149,6 +150,7 @@ impl Action {
             | Self::StudioReview(_)
             | Self::StudioRulebook { .. }
             | Self::StudioSelect(_)
+            | Self::StudioCompare(_)
             | Self::StudioNotificationSelect(_)
             | Self::Retry
             | Self::OpenRecovery
@@ -180,6 +182,7 @@ impl Action {
                 | Self::StudioRulebook { .. }
                 | Self::StudioManualPlayback(_)
                 | Self::StudioSelect(_)
+                | Self::StudioCompare(_)
                 | Self::StudioNotificationSelect(_)
                 | Self::ImportMedia(_)
                 | Self::ChangeMediaInterpretation(_)
@@ -241,6 +244,7 @@ pub(crate) struct Ja1Attachment {
     pub(crate) imported_media: Option<kinewright_core::AssetId>,
     pub owner: Ja1EditingSession,
     pub message: String,
+    pub(crate) studio_comparison_ready: Option<Box<crate::comparison::SavedPlayback>>,
     pub(crate) studio_ready: Option<Arc<kinewright_project::studio_store::FrozenContext>>,
     pub(crate) studio_versions_ready: Option<Vec<kinewright_project::studio_records::SnapshotKey>>,
     /// JA-1 S6 C4: the sealed versions read when the project opened, for the
@@ -330,6 +334,7 @@ impl Ja1Attachment {
         let sealed = owner.studio_sealed_versions().ok();
         let mut this = Self {
             imported_media: None,
+            studio_comparison_ready: None,
             studio_ready: None,
             studio_versions_ready: None,
             studio_sealed_ready: sealed,
@@ -514,6 +519,11 @@ impl Ja1Attachment {
         {
             self.message = error.to_string();
             return Err(error);
+        }
+        if let Action::StudioCompare(request) = action {
+            self.panel_open = false;
+            self.studio_comparison_ready = Some(Box::new(request.load(self)));
+            return Ok(());
         }
         self.end_manual_gestures();
         if let Action::StudioReview(review) = action {
@@ -1801,6 +1811,7 @@ impl Ja1Attachment {
             | Action::StudioRulebook { .. }
             | Action::StudioManualPlayback(_)
             | Action::StudioSelect(_)
+            | Action::StudioCompare(_)
             | Action::StudioNotificationSelect(_)
             | Action::StudioEditCopy(_) => {
                 return Err(BundleError::HistoryChanged);

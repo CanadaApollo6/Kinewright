@@ -1289,6 +1289,7 @@ impl KinewrightApp {
         }
         let focused = self.focused_project;
         let mut changed = false;
+        let mut comparison = None;
         for (index, session) in self.projects.iter_mut().enumerate() {
             if session
                 .ja1
@@ -1322,7 +1323,9 @@ impl KinewrightApp {
                 session.ja1_job_notice = None;
                 match job.join() {
                     Ok(mut attachment) => {
+                        let ready = attachment.studio_comparison_ready.take();
                         if index == focused {
+                            comparison = ready;
                             self.status.clone_from(&attachment.message);
                             changed = true;
                         }
@@ -1396,6 +1399,9 @@ impl KinewrightApp {
                 self.publish_focused_lut_library();
                 self.playback.request_frame(self.focused().position);
             }
+        }
+        if let Some(ready) = comparison {
+            ready.start(self, ctx);
         }
     }
     fn show_ja1(&mut self, ctx: &egui::Context) {

@@ -1339,3 +1339,62 @@ fn s4b_c5_fix12_save_as_waits_for_the_heartbeat_at_the_host() {
     drop(engine);
     retire.wait();
 }
+
+#[test]
+fn studio_exposure_playback_requires_both_versions_and_the_original_playhead() {
+    let mut retire = Retire::default();
+    let (fixture, owner, a, b) = two_versions();
+    let attachment = launch(&fixture, owner, "saved-pair");
+    let (mut app, engine) = in1_harness(attachment.studio_context(&a).unwrap().document.clone());
+    retire.arm(&engine);
+    app.frames = engine.controls().frames();
+    app.media_events = engine.controls().events();
+    install(&mut app, &fixture, attachment);
+    let ctx = egui::Context::default();
+    crate::theme::install(&ctx);
+    show(&mut app, &ctx, &a, TimeCode(2));
+    let pair = kinewright_agent::writer_host::ExposureVersions {
+        before: a.clone(),
+        after: b,
+        before_number: 1,
+        after_number: 2,
+        frame: 4,
+    };
+    let finish_read = |app: &mut KinewrightApp| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        assert!(app.focused().ja1_job.is_some());
+        while app.focused().ja1_job.is_some() {
+            app.poll_background(&ctx);
+            assert!(Instant::now() < deadline, "saved comparison read");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(app.studio_selected_key().as_ref(), Some(&a));
+    };
+
+    let mut missing = pair.clone();
+    missing.after.version = kinewright_project::studio_records::VersionId::fresh().unwrap();
+    app.play_exposure_versions(missing);
+    finish_read(&mut app);
+    assert!(app.comparison.is_none());
+    assert_eq!(app.program_position(), TimeCode(2));
+    assert_eq!(
+        app.focused().studio.feedback.message.as_deref(),
+        Some("Could not open both versions.")
+    );
+
+    // Seek before the worker's reply can be installed, even if it already finished.
+    app.play_exposure_versions(pair.clone());
+    app.seek_to(TimeCode(3));
+    finish_read(&mut app);
+    assert!(app.comparison.is_none());
+    assert_eq!(app.program_position(), TimeCode(3));
+
+    app.play_exposure_versions(pair);
+    finish_read(&mut app);
+    assert!(app.comparison.is_some(), "{}", app.status);
+    assert!(app.focused().studio.feedback.message.is_none());
+    app.close_comparison();
+    assert_eq!(app.program_position(), TimeCode(3));
+    assert_eq!(app.studio_selected_key(), Some(a));
+    in1_shutdown(&mut app);
+}
