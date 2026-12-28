@@ -1424,7 +1424,7 @@ impl KinewrightApp {
         if self.focused().ja1_job.is_some() {
             let notice = self.focused().ja1_job_notice.as_deref();
             egui::Modal::new(egui::Id::new("ja1-busy")).show(ctx, |ui| {
-                ui.label("Editing is read-only while your current work is saved and the selection or rescue is checked.");
+                ui.label("Editing is read-only.");
                 if let Some(notice) = notice {
                     ui.label(notice);
                 }
