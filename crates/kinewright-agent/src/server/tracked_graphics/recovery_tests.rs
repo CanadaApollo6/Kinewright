@@ -80,6 +80,44 @@ fn a_subject_returning_across_the_picture_is_found_without_a_click() {
 }
 
 #[test]
+fn a_nearby_fourth_match_confirms_the_first_three_distant_matches() {
+    let position = |i| [150 - 10 * (i - 8), 66];
+    let (doc, media, args) = film(12, |i| {
+        if i < 8 {
+            leaves_and_returns(i, 8)
+        } else {
+            vec![(position(i), 0.0, 1.0)]
+        }
+    });
+    let result = tracked(&doc, &media, &args);
+    assert_eq!(held(&result.samples), [4, 5, 6, 7]);
+    assert_eq!(recovered_frames(&result.samples), [TimeCode(FIRST + 8)]);
+    for (i, sample) in (8..).zip(&result.samples[8..]) {
+        assert!(within_half_a_pixel(
+            sample.center.map(i64::from),
+            point(position(i)).map(i64::from),
+        ));
+    }
+}
+
+#[test]
+fn a_nearby_return_after_a_loss_must_beat_a_distant_copy() {
+    for duplicate in [false, true] {
+        let (doc, media, args) = film(14, |i| {
+            let mut cards = leaves_and_returns(i, if duplicate { 8 } else { i32::MAX });
+            if i >= 8 {
+                cards.push(([100 + i, 70], 0.0, 1.0));
+            }
+            cards
+        });
+        let result = tracked(&doc, &media, &args);
+        let until = if duplicate { 14 } else { 8 };
+        assert_eq!(held(&result.samples), (4..until).collect::<Vec<_>>());
+        assert_eq!(recovered_frames(&result.samples), []);
+    }
+}
+
+#[test]
 fn a_missing_subject_stays_held() {
     let (doc, media, args) = film(14, |i| leaves_and_returns(i, i32::MAX));
     let result = tracked(&doc, &media, &args);

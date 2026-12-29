@@ -220,6 +220,24 @@ impl<'a> Recovery<'a> {
         Ok(())
     }
 
+    pub(super) fn confirming(&self) -> bool {
+        !self.trail.is_empty()
+    }
+
+    /// A nearby match still has to beat lookalikes seen before the loss or on this frame.
+    pub(super) fn uncontested(
+        &self,
+        image: &RgbaImage,
+        local: Place,
+        refine: impl Fn(&RgbaImage, Pose, u32) -> Place,
+    ) -> Result<bool, String> {
+        let required = local.error + MARGIN;
+        Ok(required <= self.rival
+            && self
+                .rank(image, local.pose, Some(local.pose), refine)?
+                .is_none_or(|(_, next)| required <= next))
+    }
+
     /// Search one more picture. Returns the last pose and the samples from the frame where the
     /// subject returned, once enough pictures in a row agree.
     pub(super) fn observe(

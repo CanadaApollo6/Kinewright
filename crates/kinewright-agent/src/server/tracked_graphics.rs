@@ -766,7 +766,18 @@ fn follow(
                 template.half,
                 Search::Graphic,
             );
-            let mut held = !template.accepts(&image, found);
+            let mut held = recovery.as_ref().is_some_and(Recovery::confirming)
+                || !template.accepts(&image, found);
+            let searching = held && was_held;
+            if !held && let Some(search) = &recovery {
+                let local = Place {
+                    pose: Template::pose(found.center),
+                    error: template.relative_error(&image, found.center),
+                };
+                held = !search.uncontested(&image, local, |image, rough, reach| {
+                    template.settle(image, rough, reach)
+                })?;
+            }
             if !held {
                 center = found.center;
                 fraction = template.subpixel(&image, center);
@@ -778,8 +789,7 @@ fn follow(
                 held,
             ));
             let start = || template.recovery(last_seen.as_ref(), center, progress);
-            if held
-                && was_held
+            if searching
                 && let Some(search) = running(&mut recovery, start)?
                 && let Some((found, path)) = template.search(search, &image, frame)?
             {
