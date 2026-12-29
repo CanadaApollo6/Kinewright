@@ -118,6 +118,77 @@ fn a_nearby_return_after_a_loss_must_beat_a_distant_copy() {
 }
 
 #[test]
+fn a_stray_distant_match_does_not_delay_or_mark_a_separate_nearby_return() {
+    for (strays, duration) in [(1, 1), (2, 4), (3, 2)] {
+        let back = 8 + strays;
+        let (doc, media, args) = film(back + duration, |i| {
+            if i < back {
+                leaves_and_returns(i, 8)
+            } else {
+                vec![([100 + i, 70], 0.0, 1.0)]
+            }
+        });
+        let result = tracked(&doc, &media, &args);
+        assert_eq!(
+            held(&result.samples),
+            (4..i64::from(back)).collect::<Vec<_>>()
+        );
+        assert_eq!(recovered_frames(&result.samples), []);
+        let first = &result.samples[usize::try_from(back).unwrap()];
+        assert!(within_half_a_pixel(
+            first.center.map(i64::from),
+            point([100 + back, 70]).map(i64::from),
+        ));
+    }
+}
+
+#[test]
+fn a_copy_in_the_first_or_last_trusted_picture_blocks_a_nearby_return() {
+    for seen in [0, 3] {
+        let (doc, media, args) = film(12, |i| {
+            let mut cards = leaves_and_returns(i, i32::MAX);
+            if i == seen {
+                cards.push(([250, 150], 0.0, 1.0));
+            }
+            if i >= 8 {
+                cards.push(([100 + i, 70], 0.0, 1.0));
+            }
+            cards
+        });
+        let result = tracked(&doc, &media, &args);
+        assert_eq!(held(&result.samples), (4..12).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn a_weaker_nearby_match_cannot_hide_a_clear_distant_return() {
+    for distant in [false, true] {
+        let (doc, media, args) = film(16, |i| {
+            let mut cards = leaves_and_returns(i, if distant { 8 } else { i32::MAX });
+            if i >= 8 {
+                let turn = if i == 11 { 0.0 } else { 10.0 };
+                cards.push(([100 + i, 70], turn, 1.0));
+            }
+            cards
+        });
+        let result = tracked(&doc, &media, &args);
+        if !distant {
+            assert_eq!(held(&result.samples), [4, 5, 6, 7]);
+            assert_eq!(recovered_frames(&result.samples), []);
+            continue;
+        }
+        assert_eq!(held(&result.samples), (4..12).collect::<Vec<_>>());
+        assert_eq!(recovered_frames(&result.samples), [TimeCode(FIRST + 12)]);
+        for (i, sample) in (12..).zip(&result.samples[12..]) {
+            assert!(within_half_a_pixel(
+                sample.center.map(i64::from),
+                point(leaves_and_returns(i, 8)[0].0).map(i64::from),
+            ));
+        }
+    }
+}
+
+#[test]
 fn a_missing_subject_stays_held() {
     let (doc, media, args) = film(14, |i| leaves_and_returns(i, i32::MAX));
     let result = tracked(&doc, &media, &args);

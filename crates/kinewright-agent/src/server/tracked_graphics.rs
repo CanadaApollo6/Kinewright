@@ -570,30 +570,41 @@ impl Template {
         recovery: &mut Recovery<'_>,
         image: &RgbaImage,
         frame: TimeCode,
+        local: Option<TrackingMatch>,
     ) -> Found<[u32; 2]> {
         let whole = |pose: Pose| {
             pose.center
                 .map(|v| u32::try_from(similarity::rounded(v)).unwrap_or_default())
         };
         let settle = |image: &RgbaImage, rough, reach| self.settle(image, rough, reach);
-        let returned = recovery.observe(image, Self::pose(self.origin), settle, |pose| {
+        let sample = |found: TrackingMatch| Sample {
+            frame,
+            center: self.center(found.center, self.subpixel(image, found.center)),
+            scale_basis_points: 10_000,
+            rotation_centidegrees: 0,
+            confidence: found.confidence_basis_points,
+            pose_carried: false,
+            held: false,
+            recovered: false,
+        };
+        let nearby = local.map(|found| {
+            let place = Place {
+                pose: Self::pose(found.center),
+                error: self.relative_error(image, found.center),
+            };
+            (place, sample(found))
+        });
+        let judge = |pose| {
             let center = whole(pose);
             let (sad, count) = region_sad(&self.image, image, self.origin, center, self.half, 1);
             let found = TrackingMatch {
                 center,
                 confidence_basis_points: match_confidence(sad, count),
             };
-            self.accepts(image, found).then(|| Sample {
-                frame,
-                center: self.center(center, self.subpixel(image, center)),
-                scale_basis_points: 10_000,
-                rotation_centidegrees: 0,
-                confidence: found.confidence_basis_points,
-                pose_carried: false,
-                held: false,
-                recovered: false,
-            })
-        })?;
+            self.accepts(image, found).then(|| sample(found))
+        };
+        let returned =
+            recovery.observe_with_local(image, Self::pose(self.origin), nearby, settle, judge)?;
         Ok(returned.map(|(pose, path)| (whole(pose), path)))
     }
 
@@ -766,18 +777,8 @@ fn follow(
                 template.half,
                 Search::Graphic,
             );
-            let mut held = recovery.as_ref().is_some_and(Recovery::confirming)
-                || !template.accepts(&image, found);
-            let searching = held && was_held;
-            if !held && let Some(search) = &recovery {
-                let local = Place {
-                    pose: Template::pose(found.center),
-                    error: template.relative_error(&image, found.center),
-                };
-                held = !search.uncontested(&image, local, |image, rough, reach| {
-                    template.settle(image, rough, reach)
-                })?;
-            }
+            let local = template.accepts(&image, found).then_some(found);
+            let mut held = local.is_none() || recovery.is_some();
             if !held {
                 center = found.center;
                 fraction = template.subpixel(&image, center);
@@ -789,9 +790,10 @@ fn follow(
                 held,
             ));
             let start = || template.recovery(last_seen.as_ref(), center, progress);
-            if searching
+            if held
+                && was_held
                 && let Some(search) = running(&mut recovery, start)?
-                && let Some((found, path)) = template.search(search, &image, frame)?
+                && let Some((found, path)) = template.search(search, &image, frame, local)?
             {
                 center = found;
                 fraction = template.subpixel(&image, center);

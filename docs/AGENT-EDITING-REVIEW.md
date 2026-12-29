@@ -456,23 +456,26 @@ The 120 samples include the first and last frames and up to 16 corrections.
 
 #### When the subject disappears
 
-If the subject goes behind something, the graphic holds its last trusted
-position. From the next sample on, the tracker searches the whole picture for
-the original patch. With **Scale** or **Rotation** on, it also tries other sizes
-and angles.
+If the subject disappears, the graphic holds its last trusted position. A
+nearby match can resume the track immediately. After two misses, the tracker
+also searches the whole picture for the original patch if the box is large
+enough. With **Scale** or **Rotation** on, it also tries other sizes and angles.
 
-It leaves the hold only when four samples in a row show the same clear match.
-The match must be close to the original patch and clearly better than any other
-place in the picture. It must also be clearly better than anything else that was
-visible while the subject was still in view. The graphic stays put across the
-gap and moves on the frame where the subject returns. The gap gets no invented
-motion.
+A match found by that search must resemble the original patch and clearly
+beat lookalikes in the current, first and last trusted pictures. It needs
+four consistent samples in a row. Once confirmed, the graphic moves on the
+first of those samples and stays still across the gap.
 
-Holding is safer than flying to the wrong thing, so the tracker keeps holding when:
+When you track position alone, the tracker also checks nearby matches for
+lookalikes once the search starts. A tie keeps the graphic still. Moving
+closer still counts toward the four samples. If the sequence breaks, a
+clear nearby match can resume the track without filling in the earlier samples.
+
+The search can miss a return when:
 
 - something that looks alike was in the picture with the subject
 - two places match about equally well, or the pattern repeats
-- the subject returns for fewer than four samples, for example near the end
+- the subject returns far away for fewer than four samples, for example near the end
 - the subject returns partly hidden, cut off by the edge or in different light
 - the box is less than about 8 pixels wide or tall on the 384-pixel preview, at the size the subject had when it was lost
 - too many places look alike to compare them all
@@ -485,10 +488,10 @@ another where the real subject returns. A correction always wins from its frame.
 Until the next one, the graphic follows whatever is under the box, so the first
 spot needs some detail and should not be something that moves.
 
-**Next recovery** visits only the places found by a search of the whole picture.
-A short hold that ends where the subject was is not a recovery.
+**Next recovery** visits the first sample of each confirmed return.
+It skips nearby matches that resumed the track immediately.
 
-These rules were tested on 1,344 generated clips with known answers, in 16:9 at
+An earlier version was tested on 1,344 generated clips with known answers, in 16:9 at
 steps of 1 and 3 frames and in 9:16 at a step of 1. The tracker never left the
 hold in the 384 clips where the subject stayed hidden or never returned. It left
 it for the wrong thing in 3 of the other clips. Each was a plain white disc on a

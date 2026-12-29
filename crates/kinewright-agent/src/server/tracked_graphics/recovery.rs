@@ -212,29 +212,16 @@ impl<'a> Recovery<'a> {
         subject: Pose,
         refine: impl Fn(&RgbaImage, Pose, u32) -> Place,
     ) -> Result<(), String> {
+        let known = Place {
+            pose: subject,
+            error: 0.0,
+        };
         if self.rival >= MARGIN
-            && let Some((_, other)) = self.rank(image, subject, Some(subject), refine)?
+            && let Some((_, other)) = self.rank(image, subject, Some(known), refine)?
         {
             self.rival = self.rival.min(other);
         }
         Ok(())
-    }
-
-    pub(super) fn confirming(&self) -> bool {
-        !self.trail.is_empty()
-    }
-
-    pub(super) fn uncontested(
-        &self,
-        image: &RgbaImage,
-        local: Place,
-        refine: impl Fn(&RgbaImage, Pose, u32) -> Place,
-    ) -> Result<bool, String> {
-        let required = local.error + MARGIN;
-        Ok(required <= self.rival
-            && self
-                .rank(image, local.pose, Some(local.pose), refine)?
-                .is_none_or(|(_, next)| required <= next))
     }
 
     /// Search one more picture. Returns the last pose and the samples from the frame where the
@@ -246,28 +233,49 @@ impl<'a> Recovery<'a> {
         refine: impl Fn(&RgbaImage, Pose, u32) -> Place,
         sample: impl FnOnce(Pose) -> Option<Sample>,
     ) -> Found<Pose> {
-        let Some(found) = self.winner(image, prior, refine)? else {
+        self.observe_with_local(image, prior, None, refine, sample)
+    }
+
+    pub(super) fn observe_with_local(
+        &mut self,
+        image: &RgbaImage,
+        prior: Pose,
+        local: Option<(Place, Sample)>,
+        refine: impl Fn(&RgbaImage, Pose, u32) -> Place,
+        sample: impl FnOnce(Pose) -> Option<Sample>,
+    ) -> Found<Pose> {
+        let nearby = local.as_ref().map(|(place, _)| *place);
+        let Some(best) = self.winner(image, prior, nearby, refine)? else {
             self.trail.clear();
             return Ok(None);
         };
+        if let Some((place, sample)) = local
+            && !self.distinct(place.pose, best.pose)
+            && place.error <= best.error
+            && (best.error > LIMIT || !self.continues(image, place.pose))
+        {
+            self.trail.clear();
+            return Ok(Some((place.pose, vec![sample])));
+        }
+        let found = best.pose;
+        if best.error > LIMIT || !detailed(self.half, found.scale, self.factor.cast_signed()) {
+            self.trail.clear();
+            return Ok(None);
+        }
         // Stay on the same turn, so a subject near half a revolution does not spin around.
         let near = |last: Pose| Pose {
             degrees: found.degrees - 360.0 * ((found.degrees - last.degrees) / 360.0).round(),
             ..found
         };
-        let reach = [image.width, image.height].map(|side| f64::from(side) * 0.1);
         let next = self
             .trail
             .last()
-            .map(|&(last, _)| (near(last), last))
-            .filter(|(pose, last)| pose.follows(*last, reach));
-        let pose = next.map_or_else(
-            || {
-                self.trail.clear();
-                near(prior)
-            },
-            |(pose, _)| pose,
-        );
+            .map(|&(last, _)| near(last))
+            .filter(|&pose| self.continues(image, pose));
+        let pose = next.unwrap_or_else(|| {
+            self.trail.clear();
+            near(prior)
+        });
         let Some(sample) = sample(pose) else {
             self.trail.clear();
             return Ok(None);
@@ -281,22 +289,26 @@ impl<'a> Recovery<'a> {
         Ok(Some((pose, path)))
     }
 
+    fn continues(&self, image: &RgbaImage, pose: Pose) -> bool {
+        let reach = [image.width, image.height].map(|side| f64::from(side) * 0.1);
+        self.trail
+            .last()
+            .is_some_and(|(last, _)| pose.follows(*last, reach))
+    }
+
     fn winner(
         &self,
         image: &RgbaImage,
         prior: Pose,
+        local: Option<Place>,
         refine: impl Fn(&RgbaImage, Pose, u32) -> Place,
-    ) -> Result<Option<Pose>, String> {
+    ) -> Result<Option<Place>, String> {
         if self.rival < MARGIN {
             return Ok(None);
         }
-        let ranked = self.rank(image, prior, None, refine)?;
-        Ok(ranked.and_then(|(best, next)| {
-            (best.error <= LIMIT
-                && best.error + MARGIN <= next.min(self.rival)
-                && detailed(self.half, best.pose.scale, self.factor.cast_signed()))
-            .then_some(best.pose)
-        }))
+        let ranked = self.rank(image, prior, local, refine)?;
+        Ok(ranked
+            .and_then(|(best, next)| (best.error + MARGIN <= next.min(self.rival)).then_some(best)))
     }
 
     fn distinct(&self, a: Pose, b: Pose) -> bool {
@@ -312,14 +324,15 @@ impl<'a> Recovery<'a> {
         &self,
         image: &RgbaImage,
         prior: Pose,
-        subject: Option<Pose>,
+        initial: Option<Place>,
         refine: impl Fn(&RgbaImage, Pose, u32) -> Place,
     ) -> Result<Option<(Place, f64)>, String> {
         let mut rough = self.scan(&Small::new(image, self.factor), prior)?;
         rough.sort_unstable_by_key(|&(sum, _)| sum);
         let mut tried: Vec<Pose> = Vec::new();
-        let mut places: Vec<Place> = Vec::new();
-        let mut ranked: Option<(Place, f64)> = None;
+        let mut places: Vec<Place> = initial.into_iter().collect();
+        let preferred = initial.filter(|p| !self.continues(image, p.pose));
+        let mut ranked = initial.map(|place| (place, f64::INFINITY));
         for (_, pose) in rough {
             if !tried.iter().all(|&other| self.distinct(pose, other)) {
                 continue;
@@ -327,7 +340,7 @@ impl<'a> Recovery<'a> {
             if tried.len() >= PLACES
                 && let Some((best, next)) = ranked
             {
-                if next.is_finite() || best.error > LIMIT {
+                if next.is_finite() || (initial.is_none() && best.error > LIMIT) {
                     break;
                 }
                 if tried.len() == MOST_PLACES {
@@ -337,17 +350,16 @@ impl<'a> Recovery<'a> {
             self.progress.check_cancelled()?;
             tried.push(pose);
             places.push(refine(image, pose, self.reach()));
-            ranked = self.compared(&places, subject);
+            ranked = self.compared(&places, preferred);
         }
         Ok(ranked)
     }
 
-    fn compared(&self, places: &[Place], subject: Option<Pose>) -> Option<(Place, f64)> {
-        let known = subject.map(|pose| Place { pose, error: 0.0 });
-        let best = known.or_else(|| {
-            let best = places.iter().min_by(|a, b| a.error.total_cmp(&b.error));
-            best.copied()
-        })?;
+    fn compared(&self, places: &[Place], preferred: Option<Place>) -> Option<(Place, f64)> {
+        let best = *places.iter().min_by(|a, b| a.error.total_cmp(&b.error))?;
+        let best = preferred
+            .filter(|first| !self.distinct(first.pose, best.pose))
+            .unwrap_or(best);
         let next = places
             .iter()
             .filter(|place| self.distinct(place.pose, best.pose))
