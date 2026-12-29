@@ -13,6 +13,7 @@ use super::{
 /// The longest script line, in tokens, that is explained.
 const MAX_LINE_TOKENS: usize = 512;
 const MAX_ATTEMPTS: usize = 3;
+const LONGEST_JOIN: usize = 3;
 /// The most candidates examined for one line, nearest first.
 const MAX_CANDIDATES: usize = 64;
 /// Cheaper than one missing word, so a wrong last word is shown as wrong.
@@ -169,8 +170,7 @@ pub(super) fn nearest(
 fn scores(line: &Stream, heard: &Stream) -> impl Iterator<Item = (usize, Cell)> {
     let mut rows = Vec::new();
     (0..=heard.ids.len()).map(move |at| {
-        // A join can reach three rows back. Reuse the fourth as the next row.
-        let spare = (rows.len() == 4).then(|| rows.remove(0));
+        let spare = (rows.len() > LONGEST_JOIN).then(|| rows.remove(0));
         let row = next_row(line, heard, at, &rows, spare);
         let cell = row.best(line.ids.len());
         rows.push(row);
@@ -178,16 +178,26 @@ fn scores(line: &Stream, heard: &Stream) -> impl Iterator<Item = (usize, Cell)> 
     })
 }
 
-/// Every script position after `at` heard tokens, with prior rows newest last.
-fn next_row(line: &Stream, heard: &Stream, at: usize, rows: &[Row], spare: Option<Row>) -> Row {
+fn next_row(
+    line: &Stream,
+    heard: &Stream,
+    at: usize,
+    oldest_first: &[Row],
+    spare: Option<Row>,
+) -> Row {
     let length = line.ids.len();
     let mut row = spare.unwrap_or_else(|| Row {
         paired: vec![UNREACHED; length + 1],
         missing: vec![UNREACHED; length + 1],
         added: vec![UNREACHED; length + 1],
     });
-    let back = |tokens: usize| rows.len().checked_sub(tokens).map(|index| &rows[index]);
-    let extra = rows.last().map(|before| {
+    let back = |tokens: usize| {
+        oldest_first
+            .len()
+            .checked_sub(tokens)
+            .map(|index| &oldest_first[index])
+    };
+    let extra = oldest_first.last().map(|before| {
         let word = if heard.tokens[at - 1].is_filler() {
             GAP_WORD
         } else {
@@ -238,9 +248,9 @@ fn pairings(
             script(1).map(|w| &line.ids[w]),
         ),
         (
-            3,
+            LONGEST_JOIN,
             1,
-            sound(3).map(|s| &heard.triples[s]),
+            sound(LONGEST_JOIN).map(|s| &heard.triples[s]),
             script(1).map(|w| &line.ids[w]),
         ),
         (
@@ -251,9 +261,9 @@ fn pairings(
         ),
         (
             1,
-            3,
+            LONGEST_JOIN,
             sound(1).map(|s| &heard.ids[s]),
-            script(3).map(|w| &line.triples[w]),
+            script(LONGEST_JOIN).map(|w| &line.triples[w]),
         ),
     ]
     .map(|(tokens, words, left, right)| same(left, right).then_some((tokens, words, 0)));
