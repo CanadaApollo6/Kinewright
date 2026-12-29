@@ -1401,9 +1401,9 @@ mod tests {
     }
 
     fn gain_band_center(bench: &Bench) -> egui::Pos2 {
-        crate::timeline_ui::envelope_band_rect(bench.clip_rect(2), MediaKind::AudioVideo)
-            .unwrap()
-            .center()
+        let clip = bench.clip_rect(2);
+        let waveform_top = clip.top() + crate::timeline_ui::MEDIA_LABEL_HEIGHT;
+        egui::pos2(clip.center().x, waveform_top.midpoint(clip.bottom()))
     }
 
     fn hovered_envelope() -> Bench {
