@@ -49,7 +49,7 @@ pub(crate) fn model_project() -> Document {
 pub(crate) fn bench() -> Bench {
     let mut bench = Bench::on(model_project());
     bench.app.focused_mut().position = TimeCode(30);
-    bench.app.focused_mut().selected_clip = Some(MODEL);
+    bench.app.focused_mut().select_clip(MODEL);
     bench.screen.y = 1_600.0;
     bench
 }
@@ -126,7 +126,7 @@ fn model_fields_take_precise_values_and_keys_once_each() {
         }
         assert_eq!(bench.document(), before);
     }
-    bench.app.focused_mut().selected_clip = Some(PLATE);
+    bench.app.focused_mut().select_clip(PLATE);
     bench.frame(Vec::new(), KinewrightApp::inspector);
     assert!(bench.rect("lens_mm").is_none());
     assert!(!bench.shows("+ Model") && !bench.shows("+ model"));
@@ -218,7 +218,7 @@ fn model_floor_is_optional_and_preserves_keys_when_switched_off() {
         );
     }
     assert_eq!(bench.document(), keyed);
-    bench.app.focused_mut().selected_clip = Some(PLATE);
+    bench.app.focused_mut().select_clip(PLATE);
     bench.frame(Vec::new(), KinewrightApp::inspector);
     assert!(!bench.shows("Floor"));
     assert!(bench.rect("tilt_tenths").is_none());

@@ -137,7 +137,8 @@ impl KinewrightApp {
             Err(error) => {
                 list.state = Discovery::Failed;
                 let subject = session
-                    .selected_clip
+                    .selection
+                    .main()
                     .map_or(IncidentSubject::Project, IncidentSubject::Clip);
                 self.note_label(LabelIncident::Media, subject, error.to_string());
             }
@@ -209,7 +210,7 @@ impl KinewrightApp {
         let session = self.focused_mut();
         if session.model_access().is_err()
             || session.history_pending()
-            || session.selected_clip != Some(clip.id)
+            || session.selection.main() != Some(clip.id)
         {
             return;
         }

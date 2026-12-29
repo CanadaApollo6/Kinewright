@@ -66,7 +66,7 @@ impl Inputs {
             model: model
                 .filter(|path| path.is_absolute())
                 .ok_or("Voice model unavailable.")?,
-            selection: project.selection(),
+            selection: project.selection.clips_only(),
             frames,
             mix,
         })

@@ -167,7 +167,8 @@ fn card_drag_places_selects_and_renders_the_layer_only_in_the_open_timeline() {
         bench.settle();
         let session = bench.app.focused();
         let selected = session
-            .selected_clip
+            .selection
+            .main()
             .unwrap_or_else(|| panic!("{}", bench.app.status));
         let view = session.view();
         let clip = view.clip(selected).unwrap();
@@ -447,7 +448,8 @@ fn dropping_onto_a_new_project_creates_its_first_track_at_the_drop_frame() {
     bench.settle();
     let session = bench.app.focused();
     let selected = session
-        .selected_clip
+        .selection
+        .main()
         .unwrap_or_else(|| panic!("{}", bench.app.status));
     assert_eq!(
         session.view().clip(selected).unwrap().timeline_start,
@@ -586,7 +588,7 @@ fn model_screen_update_names_a_missing_part_and_preserves_a_compatible_screen() 
     let (from, to) = endpoints(&mut bench);
     bench.drag(from, to, editor);
     bench.settle();
-    let clip = bench.app.focused().selected_clip.unwrap();
+    let clip = bench.app.focused().selection.main().unwrap();
     let part = bench.document().model_assets[0].parts.as_ref().unwrap()[0].clone();
     let before = bench.document();
     bench.app.send_operation(Operation::SetModelScreen {
@@ -654,7 +656,7 @@ fn model_camera_update_keeps_shutter_and_screen_and_names_a_missing_camera() {
     let (from, to) = endpoints(&mut bench);
     bench.drag(from, to, editor);
     bench.settle();
-    let clip = bench.app.focused().selected_clip.unwrap();
+    let clip = bench.app.focused().selection.main().unwrap();
     let part = bench.document().model_assets[0].parts.as_ref().unwrap()[0].clone();
     bench.app.send_operation(Operation::SetModelScreen {
         clip,

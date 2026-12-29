@@ -88,11 +88,11 @@ fn ripple_deleting_several_clips_lets_their_layers_go() {
         let mut project = Project::on(document.clone());
         let session = project.app.focused_mut();
         session.position = TimeCode(40);
-        session.set_selection(crate::selection::Selection::one(chosen[0]).clicked(
+        session.selection = crate::selection::Selection::one(chosen[0]).clicked(
             &document,
             chosen[1],
             crate::selection::Pick::Toggle,
-        ));
+        );
         project.app.delete_selected_clips(true);
         project.settle();
         let left = project.document();

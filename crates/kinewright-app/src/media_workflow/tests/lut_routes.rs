@@ -86,7 +86,7 @@ fn hdr_drop_waits_for_a_choice_before_starting_a_worker() {
 fn mixed_drop_preserves_spaces_and_order_with_one_undo() {
     let dir = TempDirectory::new("hdr-lut-mixed");
     let (mut app, ctx) = import_app(&dir, true);
-    app.focused_mut().selected_clip = Some(ClipId(10));
+    app.focused_mut().select_clip(ClipId(10));
     let before = Arc::clone(&app.focused().document);
     drop_files(
         &mut app,
@@ -162,10 +162,10 @@ fn a_stale_hdr_choice_cannot_import_into_a_new_context() {
     let (mut app, ctx) = import_app(&dir, true);
     let path = cube(&dir, "one.cube");
     for change in 0..3 {
-        app.focused_mut().selected_clip = Some(ClipId(10));
+        app.focused_mut().select_clip(ClipId(10));
         drop_files(&mut app, &ctx, std::slice::from_ref(&path));
         match change {
-            0 => app.focused_mut().selected_clip = None,
+            0 => app.focused_mut().selection = crate::selection::Selection::Empty,
             1 => app.focused_mut().id += 1,
             _ => {
                 let changed = app
@@ -195,11 +195,11 @@ fn changing_selection_or_revision_before_worker_results_refuses_the_edit() {
     let dir = TempDirectory::new("hdr-lut-stale");
     let (mut app, ctx) = import_app(&dir, true);
     for change_selection in [true, false] {
-        app.focused_mut().selected_clip = Some(ClipId(10));
+        app.focused_mut().select_clip(ClipId(10));
         drop_files(&mut app, &ctx, &[cube(&dir, "one.cube")]);
         choose(&mut app, &ctx, "one.cube", "Authored in Rec.2020");
         if change_selection {
-            app.focused_mut().selected_clip = None;
+            app.focused_mut().selection = crate::selection::Selection::Empty;
         } else {
             let changed = app
                 .focused()
@@ -230,7 +230,7 @@ fn look_menu_and_browser_import_the_declared_space() {
         let path = cube(&dir, "picked.cube");
         let pick = || Some(path.clone());
         if browser {
-            app.focused_mut().selected_clip = Some(ClipId(10));
+            app.focused_mut().select_clip(ClipId(10));
             app.open_look_browser(ClipId(10), None);
         }
         let mut draw = |ui: &mut egui::Ui| {
@@ -439,7 +439,7 @@ fn a_png_and_later_cube_keep_the_original_selected_media_clip() {
     document.media_pool[0].id = AssetId(77);
     document.tracks[0].clips[0].asset = AssetId(77);
     let (mut app, ctx) = app_with_store(&dir, document);
-    app.focused_mut().selected_clip = Some(ClipId(10));
+    app.focused_mut().select_clip(ClipId(10));
     let png = dir.path("sibling.png");
     image::RgbaImage::new(32, 32).save(&png).unwrap();
     drop_files(&mut app, &ctx, &[png, cube(&dir, "one.cube")]);
@@ -487,9 +487,9 @@ fn a_new_selection_cannot_receive_the_previous_clips_drop() {
     document.tracks[0].clips.push(second);
     document.duration = TimeCode(48);
     let (mut app, ctx) = app_with_store(&dir, document);
-    app.focused_mut().selected_clip = Some(ClipId(10));
+    app.focused_mut().select_clip(ClipId(10));
     drop_files(&mut app, &ctx, &[cube(&dir, "previous.cube")]);
-    app.focused_mut().selected_clip = Some(ClipId(11));
+    app.focused_mut().select_clip(ClipId(11));
     drop_files(&mut app, &ctx, &[cube(&dir, "next.cube")]);
     assert!(app.status.contains("cancelled"), "{}", app.status);
     choose(&mut app, &ctx, "next.cube", "Authored in Rec.2020");
@@ -506,7 +506,7 @@ fn a_finished_worker_requires_the_same_target_across_published_revisions() {
     for change_target in [false, true] {
         let dir = TempDirectory::new("hdr-lut-worker-target");
         let (mut app, ctx) = import_app(&dir, true);
-        app.focused_mut().selected_clip = Some(ClipId(10));
+        app.focused_mut().select_clip(ClipId(10));
         drop_files(&mut app, &ctx, &[cube(&dir, "one.cube")]);
         choose(&mut app, &ctx, "one.cube", "Authored in Rec.709");
         let operation = if change_target {
@@ -551,7 +551,7 @@ mod tests {
     fn locate_and_replace_keep_the_declared_space_without_prompting() {
         let dir = TempDirectory::new("hdr-lut-repair");
         let (mut app, ctx) = import_app(&dir, true);
-        app.focused_mut().selected_clip = Some(ClipId(10));
+        app.focused_mut().select_clip(ClipId(10));
         let path = cube(&dir, "wide.cube");
         drop_files(&mut app, &ctx, std::slice::from_ref(&path));
         choose(&mut app, &ctx, "wide.cube", "Authored in Rec.2020");
@@ -604,7 +604,7 @@ mod tests {
         document.media_pool[0].id = AssetId(77);
         document.tracks[0].clips[0].asset = AssetId(77);
         let (mut app, ctx) = app_with_store(&dir, document);
-        app.focused_mut().selected_clip = Some(ClipId(10));
+        app.focused_mut().select_clip(ClipId(10));
         let png = dir.path("sibling.png");
         image::RgbaImage::new(32, 32).save(&png).unwrap();
         drop_files(&mut app, &ctx, &[cube(&dir, "one.cube")]);

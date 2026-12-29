@@ -279,10 +279,9 @@ impl KinewrightApp {
         if session.open_timeline() != pasted.timeline {
             return;
         }
-        session.selected_marker = None;
         session.selected_asset = None;
         session.reconcile_source_state();
-        session.set_selection(Selection::of(pasted.clips));
+        session.selection = Selection::of(pasted.clips);
         if let Some((from, to)) = pasted.playhead
             && session.position == from
             && !self.playing
@@ -294,7 +293,7 @@ impl KinewrightApp {
 
     /// The clipboard entries of the Edit menu and of a clip's own menu.
     pub(crate) fn clipboard_menu(&mut self, ui: &mut egui::Ui) {
-        let selected = self.focused().selected_clip.is_some();
+        let selected = self.focused().selection.main().is_some();
         let held = self.clip_clipboard.held.is_some();
         for (action, name, label, enabled) in [
             (KeyAction::Cut, "menu_cut", "Cut", selected),

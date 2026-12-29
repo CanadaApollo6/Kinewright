@@ -176,7 +176,7 @@ fn late_storage_cannot_replace_a_different_or_unavailable_cut() {
             drop(std::mem::take(&mut ui.app.media_workers));
         }
         match change {
-            "selection" => ui.app.focused_mut().selected_clip = Some(AUDIO),
+            "selection" => ui.app.focused_mut().select_clip(AUDIO),
             "revision" => {
                 ui.app
                     .send_operations(vec![super::super::clip_audio_operation(AUDIO, -40, 0, 0)]);
@@ -300,7 +300,7 @@ fn shot_take_adds_the_asset_to_the_project_and_edits_only_the_open_shot() {
     let shot = ui.app.focused().document.composites[0].id;
     ui.app.open_shot(shot);
     ui.app.take_timeline_step(&ui.ctx);
-    ui.app.focused_mut().selected_clip = Some(PICTURE);
+    ui.app.focused_mut().select_clip(PICTURE);
     assert_eq!(ui.app.focused().open_timeline(), shot);
     let before = Arc::clone(&ui.app.focused().document);
     ui.finish_worker();

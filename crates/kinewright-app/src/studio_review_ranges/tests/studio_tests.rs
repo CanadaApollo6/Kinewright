@@ -278,10 +278,10 @@ fn show_from_a_sealed_version_ends_in_the_editor_on_the_layer() {
     assert_eq!(app.focused().studio.mode, Mode::Editor);
     assert!(app.focused().studio.selection.is_none(), "the working edit");
     assert!(!app.focused().studio.versions_open);
-    assert_eq!(app.focused().selected_clip, Some(shown));
+    assert_eq!(app.focused().selection.main(), Some(shown));
     app.take_timeline_step(&ctx);
     assert_eq!(app.focused().open_timeline(), CompositeId(1));
-    assert_eq!(app.focused().selected_clip, Some(name));
+    assert_eq!(app.focused().selection.main(), Some(name));
     assert_eq!(app.focused().position, TimeCode(1));
     assert!(app.show_material_strip, "the timeline is on screen");
     in1_shutdown(&mut app);

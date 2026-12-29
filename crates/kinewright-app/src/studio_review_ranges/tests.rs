@@ -192,7 +192,7 @@ fn showing_a_problem_opens_the_shot_and_selects_the_layer() {
     app.take_timeline_step(&ctx);
     // Frame 75 of the export is frame 15 of shot 2 and so of shot 1.
     assert_eq!(app.focused().open_timeline(), CompositeId(1));
-    assert_eq!(app.focused().selected_clip, Some(NAME));
+    assert_eq!(app.focused().selection.main(), Some(NAME));
     assert_eq!(app.focused().position, TimeCode(15));
     assert!(app.show_material_strip, "the timeline is on screen");
 
@@ -231,7 +231,7 @@ fn showing_a_problem_opens_the_shot_and_selects_the_layer() {
     app.show_review_place(&main).unwrap();
     app.take_timeline_step(&ctx);
     assert_eq!(app.focused().open_timeline(), MAIN_TIMELINE);
-    assert_eq!(app.focused().selected_clip, Some(MAIN));
+    assert_eq!(app.focused().selection.main(), Some(MAIN));
     assert_eq!(app.focused().position, TimeCode(75));
 
     // A layer that has gone since: stay, and say so.
@@ -245,7 +245,7 @@ fn showing_a_problem_opens_the_shot_and_selects_the_layer() {
         note,
         "The working edit no longer has that layer. It was at 0:02.5."
     );
-    assert_eq!(app.focused().selected_clip, Some(MAIN));
+    assert_eq!(app.focused().selection.main(), Some(MAIN));
     in1_shutdown(&mut app);
 }
 
@@ -283,7 +283,7 @@ fn review_follows_a_model_screen_at_its_trimmed_shot_frame() {
     app.take_timeline_step(&egui::Context::default());
     // Main frame 75 shows source frame 18. At 30 fps that is shot frame 22.
     assert_eq!(app.focused().open_timeline(), CompositeId(1));
-    assert_eq!(app.focused().selected_clip, Some(NAME));
+    assert_eq!(app.focused().selection.main(), Some(NAME));
     assert_eq!(app.focused().position, TimeCode(22));
     in1_shutdown(&mut app);
 }

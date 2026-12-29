@@ -1909,7 +1909,7 @@ impl KinewrightApp {
             session_id: session.id,
             timeline: session.open_timeline(),
             revision: session.revision,
-            selection: session.selection(),
+            selection: session.selection.clips_only(),
             view: Arc::clone(session.view()),
         }
     }

@@ -1,5 +1,3 @@
-//! Which clips are selected on the timeline, and edits to all of them.
-//!
 //! One clip is the main one: the inspector shows it, and tools that work on a
 //! single clip use it. A clip is selected together with the clips linked to
 //! it, so a shot's picture and sound are never edited apart by accident.
@@ -7,23 +5,13 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-use kinewright_core::{Clip, ClipId, Document, Operation, TimeCode, TrackId};
+use kinewright_core::{Clip, ClipId, Document, MarkerId, Operation, TimeCode, TrackId};
 
 use crate::project::ProjectSession;
 use crate::{
     parent_ui::letting_go,
-    timeline_ui::{linked_delete_operations, linked_members},
+    timeline_ui::{is_internal_marker, linked_delete_operations, linked_members},
 };
-
-/// The clips selected along with the main one.
-///
-/// They count only while the clip they were chosen with is still the main one,
-/// so code that just sets `selected_clip` selects that clip alone.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct AlsoSelected {
-    main: Option<ClipId>,
-    clips: BTreeSet<ClipId>,
-}
 
 /// How a click or a drawn box joins what is already selected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,32 +36,60 @@ impl Pick {
     }
 }
 
-/// The selection, main clip first.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Selection {
-    pub(crate) main: Option<ClipId>,
-    pub(crate) others: BTreeSet<ClipId>,
+pub(crate) enum Selection {
+    #[default]
+    Empty,
+    Marker(MarkerId),
+    Clips {
+        main: ClipId,
+        others: BTreeSet<ClipId>,
+    },
 }
 
 impl Selection {
     pub(crate) fn one(clip: ClipId) -> Self {
-        Self {
-            main: Some(clip),
-            others: BTreeSet::new(),
-        }
+        Self::of([clip])
     }
 
     pub(crate) fn of(clips: impl IntoIterator<Item = ClipId>) -> Self {
         let mut clips = clips.into_iter();
-        let main = clips.next();
-        Self {
+        let Some(main) = clips.next() else {
+            return Self::Empty;
+        };
+        Self::Clips {
             main,
-            others: clips.filter(|clip| Some(*clip) != main).collect(),
+            others: clips.filter(|clip| *clip != main).collect(),
+        }
+    }
+
+    pub(crate) fn main(&self) -> Option<ClipId> {
+        match self {
+            Self::Clips { main, .. } => Some(*main),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn has_others(&self) -> bool {
+        matches!(self, Self::Clips { others, .. } if !others.is_empty())
+    }
+
+    pub(crate) fn clips_only(&self) -> Self {
+        match self {
+            Self::Marker(_) => Self::Empty,
+            _ => self.clone(),
         }
     }
 
     fn iter(&self) -> impl Iterator<Item = ClipId> + '_ {
-        self.main.into_iter().chain(self.others.iter().copied())
+        match self {
+            Self::Clips { main, others } => {
+                Some(std::iter::once(*main).chain(others.iter().copied()))
+            }
+            _ => None,
+        }
+        .into_iter()
+        .flatten()
     }
 
     /// Every selected clip with the clips linked to it.
@@ -120,7 +136,7 @@ impl Selection {
         };
         // From the main clip when it is on this track, else from the nearest
         // selected clip that is.
-        let from = self.main.and_then(place).or_else(|| {
+        let from = self.main().and_then(place).or_else(|| {
             track
                 .clips
                 .iter()
@@ -148,39 +164,28 @@ impl Selection {
     /// Every clip on the timeline, keeping the main one.
     pub(crate) fn all(&self, document: &Document) -> Self {
         let clips = document.tracks.iter().flat_map(|track| &track.clips);
-        Self::of(self.main.into_iter().chain(clips.map(|clip| clip.id)))
+        Self::of(self.main().into_iter().chain(clips.map(|clip| clip.id)))
     }
 
-    /// Drop clips that no longer exist on this timeline.
     pub(crate) fn still_in(&self, document: &Document) -> Self {
+        if let Self::Marker(id) = self {
+            return document
+                .marker(*id)
+                .filter(|marker| !is_internal_marker(marker))
+                .map_or(Self::Empty, |marker| Self::Marker(marker.id));
+        }
         Self::of(self.iter().filter(|clip| document.clip(*clip).is_some()))
     }
 }
 
 impl ProjectSession {
-    pub(crate) fn selection(&self) -> Selection {
-        let others = if self.also_selected.main == self.selected_clip {
-            self.also_selected.clips.clone()
-        } else {
-            BTreeSet::new()
-        };
-        Selection {
-            main: self.selected_clip,
-            others,
-        }
-    }
-
-    pub(crate) fn set_selection(&mut self, selection: Selection) {
-        self.selected_clip = selection.main;
-        self.also_selected = AlsoSelected {
-            main: selection.main,
-            clips: selection.others,
-        };
+    pub(crate) fn select_clip(&mut self, clip: ClipId) {
+        self.selection = Selection::one(clip);
     }
 
     /// Every selected clip on the open timeline, linked clips included.
     pub(crate) fn selected_clips(&self) -> BTreeSet<ClipId> {
-        self.selection().with_links(self.view())
+        self.selection.with_links(self.view())
     }
 }
 
@@ -420,11 +425,15 @@ mod tests {
         let document = document();
         let one = Selection::one(ClipId(1));
         let two = one.clicked(&document, ClipId(3), Pick::Toggle);
-        assert_eq!(two.main, Some(ClipId(3)), "the one just picked is the main");
+        assert_eq!(
+            two.main(),
+            Some(ClipId(3)),
+            "the one just picked is the main"
+        );
         assert_eq!(selected(&two, &document), [1, 3, 11, 13]);
         let back = two.clicked(&document, ClipId(13), Pick::Toggle);
         assert_eq!(selected(&back, &document), [1, 11]);
-        assert_eq!(back.main, Some(ClipId(1)), "another clip takes over");
+        assert_eq!(back.main(), Some(ClipId(1)), "another clip takes over");
         let none = back.clicked(&document, ClipId(1), Pick::Toggle);
         assert_eq!(none, Selection::default());
     }
@@ -434,7 +443,7 @@ mod tests {
         let document = document();
         let one = Selection::one(ClipId(1));
         let range = one.clicked(&document, ClipId(3), Pick::Extend);
-        assert_eq!(range.main, Some(ClipId(1)), "the range keeps its start");
+        assert_eq!(range.main(), Some(ClipId(1)), "the range keeps its start");
         assert_eq!(selected(&range, &document), [1, 2, 3, 11, 12, 13]);
         // From the main clip's linked sound, along the sound track.
         let along = one.clicked(&document, ClipId(12), Pick::Extend);
@@ -461,13 +470,13 @@ mod tests {
     fn everything_can_be_selected_and_gone_clips_drop_out() {
         let document = document();
         let all = Selection::one(ClipId(3)).all(&document);
-        assert_eq!(all.main, Some(ClipId(3)));
+        assert_eq!(all.main(), Some(ClipId(3)));
         assert_eq!(selected(&all, &document), [1, 2, 3, 4, 5, 11, 12, 13]);
         let mut fewer = document.clone();
         fewer.tracks[0].clips.retain(|clip| clip.id != ClipId(3));
         let left = all.still_in(&fewer);
-        assert_ne!(left.main, Some(ClipId(3)));
-        assert!(left.main.is_some());
+        assert_ne!(left.main(), Some(ClipId(3)));
+        assert!(left.main().is_some());
         assert!(!left.with_links(&fewer).contains(&ClipId(3)));
     }
 

@@ -28,7 +28,6 @@ fn target(document: Arc<Document>) -> Target {
         session: 1,
         revision: TimelineRevision(0),
         selection: Selection::one(ClipId(1)),
-        marker: None,
         node: MatteTarget::new(ClipId(1), EffectId(1)),
         window: 0,
         document,
@@ -309,7 +308,7 @@ fn reselecting_during_work_cancels_the_old_worker_even_if_the_selection_returns(
         altered(|t| t.revision.0 += 1),
         altered(|t| t.document = Arc::new((*t.document).clone())),
         altered(|t| t.selection = Selection::of([ClipId(1), ClipId(2)])),
-        altered(|t| t.marker = Some(MarkerId(1))),
+        altered(|t| t.selection = Selection::Marker(kinewright_core::MarkerId(1))),
         altered(|t| t.node.effect = EffectId(2)),
         altered(|t| t.node.clip = ClipId(2)),
         altered(|t| t.window = 1),
@@ -392,7 +391,7 @@ fn tracking_off_clip_uses_the_first_frame_when_the_last_window_disappears() {
     let (mut app, _engine) = in1_harness(document.clone());
     in1_silence_media_events(&mut app);
     let node = MatteTarget::new(ClipId(1), EffectId(1));
-    app.focused_mut().selected_clip = Some(node.clip);
+    app.focused_mut().select_clip(node.clip);
     app.matte_overlay.report_expanded(node);
     app.matte_overlay.select_window(1, 2);
     for position in [TimeCode::ZERO, end] {
@@ -442,7 +441,7 @@ fn tracking_discards_the_review_if_the_viewer_loses_its_window() {
     let (mut app, _engine) = in1_harness(document.clone());
     in1_silence_media_events(&mut app);
     let node = MatteTarget::new(ClipId(1), EffectId(1));
-    app.focused_mut().selected_clip = Some(node.clip);
+    app.focused_mut().select_clip(node.clip);
     app.focused_mut().position = TimeCode(0);
     app.matte_overlay.report_expanded(node);
     app.matte_overlay.select_window(1, 2);

@@ -640,7 +640,8 @@ mod tests {
     };
 
     use super::*;
-    use crate::app::in1_tests::{in1_drain_core, in1_harness, in1_shutdown};
+    use crate::app::in1_tests::{in1_harness, in1_shutdown, in1_silence_media_events};
+    use crate::selection::Selection;
 
     mod parents;
     mod speed_ramps;
@@ -736,7 +737,8 @@ mod tests {
 
     impl Bench {
         fn new(document: Document) -> Self {
-            let (app, engine) = in1_harness(document);
+            let (mut app, engine) = in1_harness(document);
+            in1_silence_media_events(&mut app);
             let ctx = egui::Context::default();
             crate::theme::install(&ctx);
             let mut bench = Self {
@@ -769,7 +771,7 @@ mod tests {
             let app = &mut self.app;
             let _ = self.ctx.run_ui(input, |ui| app.timeline(ui));
             self.rects = crate::mixer_ui::take_strip_rects();
-            in1_drain_core(&mut self.app, 0);
+            self.app.poll_background(&self.ctx);
         }
 
         fn rect(&self, name: &str) -> egui::Rect {
@@ -783,6 +785,12 @@ mod tests {
 
         fn clip_rect(&self, id: u64) -> egui::Rect {
             self.rect(&format!("timeline_clip:{id}"))
+        }
+
+        fn marker_flag(&self) -> egui::Pos2 {
+            let canvas_left = self.clip_rect(1).left() - self.frames(60);
+            let y = self.rect("timeline_track:3").top() - 12.0;
+            egui::pos2(canvas_left + self.frames(20) + 3.0, y)
         }
 
         fn button(&self, pos: egui::Pos2, pressed: bool) -> egui::Event {
@@ -918,7 +926,7 @@ mod tests {
                 (2, 2, 85, 100, 160)
             ]
         );
-        assert_eq!(bench.app.focused().selected_clip, Some(ClipId(1)));
+        assert_eq!(bench.app.focused().selection.main(), Some(ClipId(1)));
         bench.app.undo();
         bench.settle();
         assert_eq!(bench.layout(), before, "one undo puts both clips back");
@@ -1185,11 +1193,7 @@ mod tests {
         ];
         document.validate().unwrap();
         let mut bench = Bench::new(document);
-        let selection = crate::selection::Selection {
-            main: Some(ClipId(1)),
-            others: BTreeSet::from([ClipId(5)]),
-        };
-        bench.app.focused_mut().set_selection(selection);
+        bench.app.focused_mut().selection = Selection::of([ClipId(1), ClipId(5)]);
         let from = bench.clip_rect(1).center();
         bench.drag(from, egui::vec2(bench.frames(40), 0.0));
         assert_eq!(
@@ -1206,14 +1210,14 @@ mod tests {
     #[test]
     fn dragging_a_marker_moves_it() {
         let mut bench = Bench::new(shot());
-        let canvas_left = bench.clip_rect(1).left() - bench.frames(60);
-        let y = bench.rect("timeline_track:3").top() - 12.0;
-        let at = egui::pos2(canvas_left + bench.frames(20) + 3.0, y);
-        bench.drag(at, egui::vec2(bench.frames(13), 0.0));
+        bench.drag(bench.marker_flag(), egui::vec2(bench.frames(13), 0.0));
         assert_eq!(
             bench.app.focused().document.markers[0].position,
             TimeCode(33)
         );
+        bench.key(egui::Key::Delete, egui::Modifiers::NONE);
+        assert!(bench.app.focused().document.markers.is_empty());
+        assert_eq!(bench.layout(), layout(&shot()));
     }
 
     #[test]
@@ -1255,7 +1259,7 @@ mod tests {
     #[test]
     fn splitting_a_linked_shot_cuts_its_sound_and_deleting_a_half_keeps_the_other() {
         let mut bench = Bench::new(shot());
-        bench.app.focused_mut().selected_clip = Some(ClipId(1));
+        bench.app.focused_mut().select_clip(ClipId(1));
         bench.app.focused_mut().position = TimeCode(80);
         bench.app.split_at_playhead();
         bench.settle();
@@ -1275,7 +1279,7 @@ mod tests {
         assert_eq!(link(4), link(5));
         assert!(link(4).is_some() && link(4) != link(1));
 
-        bench.app.focused_mut().selected_clip = Some(ClipId(4));
+        bench.app.focused_mut().select_clip(ClipId(4));
         bench.app.delete_selected();
         bench.settle();
         assert_eq!(
@@ -1297,7 +1301,7 @@ mod tests {
     #[test]
     fn a_second_cut_lands_under_the_playhead_without_reselecting() {
         let mut bench = Bench::new(shot());
-        bench.app.focused_mut().selected_clip = Some(ClipId(1));
+        bench.app.focused_mut().select_clip(ClipId(1));
         for at in [80, 100] {
             bench.app.focused_mut().position = TimeCode(at);
             bench.app.split_at_playhead();
@@ -1372,7 +1376,7 @@ mod tests {
         document.duration = TimeCode(210);
         document.validate().expect("a legal sped-up clip");
         let mut bench = Bench::new(document);
-        bench.app.focused_mut().selected_clip = Some(ClipId(3));
+        bench.app.focused_mut().select_clip(ClipId(3));
         bench.app.focused_mut().position = TimeCode(200);
         bench.key(egui::Key::O, egui::Modifiers::NONE);
         assert_eq!(bench.layout()[1], (1, 3, 180, 0, 40), "out at frame 200");
@@ -1403,7 +1407,7 @@ mod tests {
     #[test]
     fn backspace_deletes_and_ctrl_shift_z_redoes() {
         let mut bench = Bench::new(shot());
-        bench.app.focused_mut().selected_clip = Some(ClipId(3));
+        bench.app.focused_mut().select_clip(ClipId(3));
         bench.key(egui::Key::Backspace, egui::Modifiers::NONE);
         assert_eq!(bench.layout().len(), 2, "the clip is gone");
         bench.key(egui::Key::Z, egui::Modifiers::CTRL);
@@ -1417,12 +1421,12 @@ mod tests {
         let mut bench = Bench::new(shot());
         let lane = bench.rect("timeline_track:3");
         let x = bench.clip_rect(1).center().x;
-        bench.app.focused_mut().selected_clip = Some(ClipId(3));
+        bench.app.focused_mut().select_clip(ClipId(3));
         bench.click(egui::pos2(x, lane.top() - 12.0));
-        assert_eq!(bench.app.focused().selected_clip, Some(ClipId(3)));
+        assert_eq!(bench.app.focused().selection.main(), Some(ClipId(3)));
         assert_eq!(bench.app.focused().position, TimeCode(90));
         bench.click(egui::pos2(x, lane.center().y));
-        assert_eq!(bench.app.focused().selected_clip, None);
+        assert_eq!(bench.app.focused().selection.main(), None);
     }
 
     #[test]
@@ -1469,6 +1473,56 @@ mod tests {
     }
 
     #[test]
+    fn select_all_after_a_marker_click_deletes_only_the_clips() {
+        let mut bench = Bench::new(shot());
+        let before = Arc::clone(&bench.app.focused().document);
+        bench.click_with(bench.marker_flag(), egui::Modifiers::NONE);
+        assert_eq!(
+            bench.app.focused().selection,
+            Selection::Marker(MarkerId(1))
+        );
+        bench.key(egui::Key::A, egui::Modifiers::CTRL);
+        assert_eq!(bench.selected(), [1, 2, 3]);
+        assert_eq!(bench.revision(), 0);
+
+        bench.key(egui::Key::Delete, egui::Modifiers::NONE);
+        assert_eq!(bench.revision(), 1);
+        assert_eq!(
+            bench.app.focused().document.markers,
+            before.markers,
+            "clips left after Delete: {:?}",
+            bench.layout()
+        );
+        assert!(bench.layout().is_empty());
+        assert!(bench.selected().is_empty());
+
+        bench.key(egui::Key::Z, egui::Modifiers::CTRL);
+        assert_eq!(bench.revision(), 2);
+        assert_eq!(bench.app.focused().document, before);
+        assert_eq!(bench.app.focused().selection, Selection::Empty);
+    }
+
+    #[test]
+    fn a_marker_click_after_select_all_deletes_only_the_marker() {
+        let mut bench = Bench::new(shot());
+        let before = Arc::clone(&bench.app.focused().document);
+        bench.key(egui::Key::A, egui::Modifiers::CTRL);
+        assert_eq!(bench.selected(), [1, 2, 3]);
+        bench.click_with(bench.marker_flag(), egui::Modifiers::NONE);
+        assert!(bench.selected().is_empty());
+
+        bench.key(egui::Key::Delete, egui::Modifiers::NONE);
+        assert_eq!(bench.revision(), 1);
+        assert!(bench.app.focused().document.markers.is_empty());
+        assert_eq!(bench.app.focused().document.tracks, before.tracks);
+
+        bench.key(egui::Key::Z, egui::Modifiers::CTRL);
+        assert_eq!(bench.revision(), 2);
+        assert_eq!(bench.app.focused().document, before);
+        assert_eq!(bench.app.focused().selection, Selection::Empty);
+    }
+
+    #[test]
     fn clicks_with_ctrl_and_shift_build_a_selection_and_delete_takes_all_of_it() {
         let mut bench = Bench::new(three_clips());
         let before = bench.layout();
@@ -1477,7 +1531,7 @@ mod tests {
         assert_eq!(bench.selected(), [1, 2], "picture and sound together");
         bench.click_with(at(&bench, 4), egui::Modifiers::COMMAND);
         assert_eq!(bench.selected(), [1, 2, 4]);
-        assert_eq!(bench.app.focused().selected_clip, Some(ClipId(4)));
+        assert_eq!(bench.app.focused().selection.main(), Some(ClipId(4)));
         bench.click_with(at(&bench, 4), egui::Modifiers::COMMAND);
         assert_eq!(bench.selected(), [1, 2]);
         bench.click_with(at(&bench, 4), egui::Modifiers::SHIFT);
@@ -1559,7 +1613,7 @@ mod tests {
         let mut bench = Bench::new(shot());
         bench.click_with(bench.clip_rect(1).center(), egui::Modifiers::NONE);
         bench.key(egui::Key::G, egui::Modifiers::CTRL);
-        let shown = bench.app.focused().selected_clip.unwrap();
+        let shown = bench.app.focused().selection.main().unwrap();
         let shot = bench
             .app
             .focused()

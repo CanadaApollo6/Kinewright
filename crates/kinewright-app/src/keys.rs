@@ -581,8 +581,8 @@ impl KinewrightApp {
             KeyAction::SetIn => self.trim_selected_at_playhead(true),
             KeyAction::SetOut => self.trim_selected_at_playhead(false),
             KeyAction::SelectAll => {
-                let selection = self.focused().selection().all(self.focused().view());
-                self.focused_mut().set_selection(selection);
+                let session = self.focused_mut();
+                session.selection = session.selection.all(session.view());
             }
             KeyAction::MakeCompositeShot => self.make_composite_shot(),
             KeyAction::StepOut => self.step_out_of_shot(),
@@ -632,7 +632,7 @@ impl KinewrightApp {
 
     /// The selected clip, or a note that there is none to trim.
     fn clip_to_trim(&mut self) -> Option<Clip> {
-        let Some(clip_id) = self.focused().selected_clip else {
+        let Some(clip_id) = self.focused().selection.main() else {
             // Appendix B row 65: the site fires because nothing is selected,
             // so it names no clip.
             self.note_label(

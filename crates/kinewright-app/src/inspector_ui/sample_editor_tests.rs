@@ -99,11 +99,12 @@ impl Inspector {
         let mut retire = crate::studio::tests::Retire::default();
         retire.arm(&engine);
         in1_silence_media_events(&mut app);
-        app.focused_mut().selected_clip = Some(if app.focused().view().clip(PICTURE).is_some() {
+        let selected = if app.focused().view().clip(PICTURE).is_some() {
             PICTURE
         } else {
             AUDIO
-        });
+        };
+        app.focused_mut().select_clip(selected);
         app.focused_mut().position = TimeCode(2);
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
@@ -297,7 +298,7 @@ fn sample_editor_converts_the_linked_recording_and_splits_twice_inside_one_frame
     ui.click("+1");
     ui.click("Split");
     ui.click("Next");
-    assert_eq!(ui.app.focused().selected_clip, Some(ClipId(3)));
+    assert_eq!(ui.app.focused().selection.main(), Some(ClipId(3)));
     ui.click("+1");
     ui.click("Split");
     assert_eq!(ui.audio(0).project().unwrap(), 3203..3204);
@@ -432,7 +433,7 @@ fn sample_editor_skips_a_late_conversion_after_selection_or_revision_changes() {
         let mut ui = Inspector::new(|_| {});
         ui.start_click("Edit in samples");
         if change_selection {
-            ui.app.focused_mut().selected_clip = Some(AUDIO);
+            ui.app.focused_mut().select_clip(AUDIO);
         } else {
             ui.app
                 .send_operations(vec![super::clip_audio_operation(AUDIO, -40, 0, 0)]);
@@ -615,7 +616,7 @@ fn studio_inspector(fixtures: &mut crate::studio::tests::Fixtures) -> Inspector 
     }
     drop(std::mem::take(&mut ui.app.media_workers));
     ui.settle();
-    ui.app.focused_mut().selected_clip = Some(AUDIO);
+    ui.app.focused_mut().select_clip(AUDIO);
     ui
 }
 
@@ -814,7 +815,7 @@ fn sample_editor_drops_a_checked_split_when_its_target_or_access_changes() {
         }
         assert_eq!(ui.doc().tracks[1].clips.len(), 1, "sent before check");
         match change {
-            "selection" => ui.app.focused_mut().selected_clip = Some(AUDIO),
+            "selection" => ui.app.focused_mut().select_clip(AUDIO),
             "revision" => {
                 ui.app
                     .send_operations(vec![super::clip_audio_operation(AUDIO, -40, 0, 0)]);

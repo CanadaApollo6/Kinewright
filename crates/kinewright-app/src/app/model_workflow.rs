@@ -59,7 +59,7 @@ impl ModelView {
             grant,
             revision: session.revision,
             view: Arc::clone(session.view()),
-            selection: session.selection(),
+            selection: session.selection.clips_only(),
             at: session.position,
             project: session.project_io_path()?,
         })
@@ -70,7 +70,7 @@ impl ModelView {
         self.session == session.id
             && self.revision == session.revision
             && Arc::ptr_eq(&self.view, session.view())
-            && self.selection == session.selection()
+            && self.selection == session.selection.clips_only()
             && self.at == session.position
             && session.project_io_path().as_ref() == Some(&self.project)
             && !session.history_pending()

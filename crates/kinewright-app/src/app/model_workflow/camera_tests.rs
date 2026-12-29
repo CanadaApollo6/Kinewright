@@ -82,7 +82,7 @@ pub(super) fn open_camera_scene(dir: &TempDirectory, nested: bool) -> Bench {
         bench.app.open_shot(INSERT);
         bench.settle();
     }
-    bench.app.focused_mut().selected_clip = Some(MODEL);
+    bench.app.focused_mut().select_clip(MODEL);
     bench.app.focused_mut().position = TimeCode(30);
     bench.screen.y = 2500.;
     bind_picture(&mut bench);
@@ -204,7 +204,7 @@ fn model_camera_legacy_discovery_drops_a_result_after_selection_revision_or_gran
         assert!(bench.app.focused().models.discovering.is_some());
         hold.wait(1);
         match change {
-            "selection" => bench.app.focused_mut().selected_clip = None,
+            "selection" => bench.app.focused_mut().selection = crate::selection::Selection::Empty,
             "revision" => bench.add_marker(),
             "grant" => bench.app.focused().source_admission.revoke_legacy_media(),
             _ => unreachable!(),

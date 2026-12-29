@@ -14,7 +14,7 @@ use kinewright_agent::{
     matte_tracking::{self, Proposal, Range},
     tracked_graphics::TrackingProgress,
 };
-use kinewright_core::{Analysis, Document, MarkerId, Operation, TimeCode, TimelineRevision};
+use kinewright_core::{Analysis, Document, Operation, TimeCode, TimelineRevision};
 
 use super::{KinewrightApp, motion_dialog::WorkerPermit};
 use crate::{
@@ -35,7 +35,6 @@ struct Target {
     revision: TimelineRevision,
     document: Arc<Document>,
     selection: Selection,
-    marker: Option<MarkerId>,
     node: MatteTarget,
     window: u8,
 }
@@ -47,7 +46,6 @@ impl Target {
             && self.revision == live.revision
             && Arc::ptr_eq(&self.document, &live.document)
             && self.selection == live.selection
-            && self.marker == live.marker
             && self.node == live.node
             && self.window == live.window
     }
@@ -57,7 +55,7 @@ impl KinewrightApp {
     fn window_target(&self) -> Option<Target> {
         let session = self.focused();
         let node = self.matte_overlay.colour_target()?;
-        if session.selected_clip != Some(node.clip)
+        if session.selection.main() != Some(node.clip)
             || session.ja1_read_only()
             || session.history_pending()
             || session
@@ -89,8 +87,7 @@ impl KinewrightApp {
             session: session.id,
             revision: session.revision,
             document: Arc::clone(session.view()),
-            selection: session.selection(),
-            marker: session.selected_marker,
+            selection: session.selection.clone(),
             node,
             window,
         })

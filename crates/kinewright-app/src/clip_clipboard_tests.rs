@@ -33,7 +33,7 @@ impl Bench {
 
     fn choose(&mut self, clips: &[u64]) {
         let clips = clips.iter().copied().map(ClipId);
-        self.app.focused_mut().set_selection(Selection::of(clips));
+        self.app.focused_mut().selection = Selection::of(clips);
     }
 
     /// `(kind, id, start)` of every clip on screen.
@@ -572,7 +572,7 @@ fn editing_and_undoing_elsewhere_keeps_the_copied_clips() {
 #[test]
 fn the_menu_offers_what_can_be_done_and_does_it() {
     let mut bench = Bench::new();
-    bench.app.focused_mut().selected_clip = None;
+    bench.app.focused_mut().selection = Selection::Empty;
     bench.click("menu_paste", MENU);
     bench.click("menu_copy", MENU);
     assert!(

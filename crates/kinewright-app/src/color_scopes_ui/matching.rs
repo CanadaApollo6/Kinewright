@@ -99,10 +99,10 @@ impl KinewrightApp {
         }
         let reference = shot(session.view(), reference.key.frame)?;
         let clip = shot(session.view(), key.frame)?;
-        let selected = session.selected_clip;
+        let selected = session.selection.main();
         if clip == reference
             || selected.is_some_and(|id| id != clip)
-            || !session.selection().others.is_empty()
+            || session.selection.has_others()
         {
             return None;
         }

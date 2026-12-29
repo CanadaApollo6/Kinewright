@@ -719,7 +719,7 @@ fn a_drag_belongs_to_one_project() {
     bench.app.projects.push(second.expect("a second project"));
     let tool = bench.app.focused().viewer_tool;
     let second = &mut bench.app.projects[1];
-    second.selected_clip = Some(CLIP);
+    second.select_clip(CLIP);
     second.position = TimeCode(25);
     second.viewer_tool = tool;
 

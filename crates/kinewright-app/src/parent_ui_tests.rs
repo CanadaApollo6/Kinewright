@@ -310,7 +310,7 @@ fn deleting_a_parent_lets_its_layers_go_where_they_are_in_one_step() {
 
     for ripple in [false, true] {
         let mut project = Project::on(document.clone());
-        project.app.focused_mut().selected_clip = Some(ARM);
+        project.app.focused_mut().select_clip(ARM);
         project.app.focused_mut().position = TimeCode(60);
         project.app.delete_selected_clips(ripple);
         project.settle();
@@ -499,7 +499,7 @@ fn a_layer_under_a_turned_parent_goes_where_the_pointer_goes() {
     follow(HAND, Some(ARM), None).apply(&mut document).unwrap();
     let before = seen(&document, HAND, 20);
     let mut project = Project::on(document.clone());
-    project.app.focused_mut().selected_clip = Some(HAND);
+    project.app.focused_mut().select_clip(HAND);
     project.app.focused_mut().position = TimeCode(20);
     let start = image().center();
     let by = egui::vec2(45.0, -36.0);
@@ -535,9 +535,9 @@ fn a_cross_marks_a_controller_only_while_it_is_selected() {
     };
     let start = image().center();
     assert!(crosses(drag(&mut project, start, start)).is_empty());
-    project.app.focused_mut().selected_clip = Some(HAND);
+    project.app.focused_mut().select_clip(HAND);
     assert!(crosses(drag(&mut project, start, start)).is_empty());
-    project.app.focused_mut().selected_clip = Some(controller);
+    project.app.focused_mut().select_clip(controller);
     let to = start + egui::vec2(40.0, 0.0);
     let drawn = crosses(drag(&mut project, start, to));
     assert_near(drawn[0], start, 0.01);

@@ -7,7 +7,7 @@ use super::*;
 use crate::graphic_copy_ui::tests::{Bench, Draw, clip, title, track};
 
 const MENU: Draw = |app, ui| {
-    let clip = app.focused().selected_clip;
+    let clip = app.focused().selection.main();
     app.transparent_export_menu_item(ui, clip);
 };
 const DIALOG: Draw = |app, ui| app.show_transparent_export(ui.ctx());
@@ -36,7 +36,7 @@ fn project(length: i64) -> Document {
 
 fn open(document: Document, clip: u64) -> Bench {
     let mut bench = Bench::on(document);
-    bench.app.focused_mut().selected_clip = Some(ClipId(clip));
+    bench.app.focused_mut().select_clip(ClipId(clip));
     bench.press("menu_transparent_export", MENU);
     assert!(bench.app.focused().transparent_export.is_some());
     bench
