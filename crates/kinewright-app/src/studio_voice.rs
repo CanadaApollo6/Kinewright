@@ -370,6 +370,9 @@ impl KinewrightApp {
         self.focused_mut().studio.feedback.active_voice = Some(note.clone());
         self.focused_mut().studio.feedback.active = Some(comment);
         let voice = &mut self.focused_mut().studio.voice;
+        if voice.note.as_ref() != Some(note) {
+            voice.message.clear();
+        }
         voice.comment = Some(kept.comment);
         voice.note = Some(note.clone());
         voice.text = kept.text;
@@ -457,6 +460,7 @@ impl KinewrightApp {
         if let Err(why) = attached {
             return Err((captured, why));
         }
+        self.focused_mut().studio.voice.message.clear();
         let residue = match captured.cleanup_acknowledged() {
             Ok(()) => {
                 let feedback = &mut self.focused_mut().studio.feedback;
@@ -834,11 +838,7 @@ impl KinewrightApp {
                         Err(TryRecvError::Disconnected) => reply = None,
                         Err(TryRecvError::Empty) => (),
                     }
-                }
-                if reply.is_none()
-                    && Instant::now() >= next_poll
-                    && status.voice.original_asr_ref.is_none()
-                {
+                } else if Instant::now() >= next_poll && status.voice.original_asr_ref.is_none() {
                     if let Ok(client) = self.voice_client() {
                         let note = status.voice.note_id.clone();
                         let installs = self.lut_publisher.speech_models().installs();
@@ -1433,6 +1433,27 @@ mod tests {
     ) {
         reopen_at(app, fixture, engine, None);
     }
+    #[track_caller]
+    fn poll_saved_voice(app: &mut KinewrightApp, ready: impl Fn(&KinewrightApp) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !ready(app) {
+            app.voice_frame();
+            let voice = &app.focused().studio.voice;
+            let State::Saved { status, reply, .. } = &voice.state else {
+                panic!("lost saved note: {}", voice.message);
+            };
+            assert!(
+                Instant::now() < deadline,
+                "{:?} progress={:?} awaiting_model={} pending={} message={:?}",
+                status.voice.note_id,
+                status.progress,
+                status.awaiting_model,
+                reply.is_some(),
+                voice.message
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
     #[test]
     fn a_spoken_note_offers_the_missing_model_and_retries_after_the_download() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1441,18 +1462,6 @@ mod tests {
                 &app.focused().studio.voice.state,
                 State::Saved { status, .. } if status.awaiting_model
             )
-        }
-        fn poll_until(app: &mut KinewrightApp, ready: impl Fn(&KinewrightApp) -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while !ready(app) {
-                app.voice_frame();
-                assert!(
-                    Instant::now() < deadline,
-                    "{}",
-                    app.focused().studio.voice.message
-                );
-                std::thread::sleep(Duration::from_millis(10));
-            }
         }
         // A provisioned root would transcribe the tone instead of waiting for a model.
         if std::env::var_os("KINEWRIGHT_STUDIO_VOICE_MODEL_DATA_DIR").is_some() {
@@ -1485,10 +1494,8 @@ mod tests {
             let record = |app: &mut KinewrightApp| {
                 app.begin_spoken_note(crate::recording::FeedbackInput::Wav(tone.clone()))
                     .unwrap();
-                let captured = finished(app);
-                send_capture(app, captured, false);
                 wait_saved(app);
-                poll_until(app, saved_awaiting);
+                poll_saved_voice(app, saved_awaiting);
                 app.focused().studio.voice.note.clone().unwrap()
             };
             let earliest = record(app);
@@ -1503,6 +1510,10 @@ mod tests {
                 painted.contains("Transcripts need a speech model"),
                 "{painted}"
             );
+            assert!(
+                !painted.contains("Saving audio…") && !painted.contains("Press Stop"),
+                "{painted}"
+            );
             assert_eq!(attempts.load(Ordering::SeqCst), 0);
             let at = crate::ix1_tests::layout_text_position(&output, |text| {
                 text.starts_with("Download (")
@@ -1515,15 +1526,29 @@ mod tests {
             for note in [current, earlier, earliest] {
                 if app.focused().studio.voice.note.as_ref() != Some(&note) {
                     app.restore_spoken_note(&note).unwrap();
+                    app.voice_frame();
+                    let State::Saved {
+                        reply: Some(_),
+                        next_poll,
+                        ..
+                    } = &mut app.focused_mut().studio.voice.state
+                    else {
+                        panic!("expected a retry for {note:?}");
+                    };
+                    *next_poll = Instant::now();
                 }
-                poll_until(app, |app| {
-                    matches!(&app.focused().studio.voice.state,
-                    State::Saved { status, reply: None, .. } if status.voice.note_id == note
-                        && status.progress == "Transcribing…" && !status.awaiting_model)
+                poll_saved_voice(app, |app| {
+                    app.focused().studio.feedback.voices[&note].model_installs_seen == 1
                 });
+                assert!(
+                    matches!(&app.focused().studio.voice.state,
+                        State::Saved { status, reply: None, .. } if status.voice.note_id == note
+                            && status.progress == "Transcribing…" && !status.awaiting_model),
+                    "expected accepted retry before polling {note:?}"
+                );
             }
             // The fake installer leaves this host without weights.
-            poll_until(app, saved_awaiting);
+            poll_saved_voice(app, saved_awaiting);
             assert_eq!(attempts.load(Ordering::SeqCst), 1);
             assert_eq!(models.installs(), 1);
         });
@@ -1728,7 +1753,12 @@ mod tests {
             );
             send_capture(app, second, false);
             wait_saved(app);
+            app.focused_mut().studio.voice.text = "Choose these words for the second note.".into();
+            app.choose_spoken_transcript().unwrap();
+            let confirmation = app.focused().studio.voice.message.clone();
+            assert!(!confirmation.is_empty());
             app.restore_spoken_note(&note).unwrap();
+            assert_ne!(app.focused().studio.voice.message, confirmation);
             assert_eq!(
                 app.focused().studio.voice.text.as_bytes(),
                 corrected.as_bytes()
