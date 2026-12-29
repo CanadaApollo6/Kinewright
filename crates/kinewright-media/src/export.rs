@@ -1517,7 +1517,8 @@ fn add_segment(
     let start = interleaved(start_frame)?.min(track_mix.len());
     let end = interleaved(end_frame)?.min(track_mix.len());
     let output = &mut track_mix[start..end.max(start)];
-    let mut wanted = output.iter_mut().enumerate();
+    let total = output.len();
+    let mut wanted = output.iter_mut();
     let clip_duration = timeline
         .clip_duration(segment.clip)
         .map_err(|error| MediaError::Backend(error.to_string()))?;
@@ -1526,12 +1527,18 @@ fn add_segment(
         let shaping = shaping.get_or_insert_with(|| {
             ClipAudioShaping::new(segment.clip, clip_duration, AUDIO_RATE, timeline.fps)
         });
-        for (sample, (index, destination)) in samples.iter().zip(wanted.by_ref()) {
-            if checks.inputs.is_some() && index % 2_048 == 0 {
+        let index = total - wanted.len();
+        let frame_offset = u64::try_from(index / channels).unwrap_or(u64::MAX);
+        let gains = shaping
+            .interleaved_gains(start_frame.saturating_add(frame_offset), channels)
+            .skip(index % channels);
+        for (offset, ((sample, destination), gain)) in
+            samples.iter().zip(wanted.by_ref()).zip(gains).enumerate()
+        {
+            if checks.inputs.is_some() && (index + offset).is_multiple_of(2_048) {
                 checks.check()?;
             }
-            let frame_offset = u64::try_from(index / channels).unwrap_or(u64::MAX);
-            *destination += sample * shaping.gain_at(start_frame.saturating_add(frame_offset));
+            *destination += sample * gain;
         }
         Ok::<_, MediaError>(())
     };

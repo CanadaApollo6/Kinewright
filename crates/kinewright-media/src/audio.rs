@@ -641,6 +641,12 @@ pub(crate) struct ClipAudioShaping {
     project_fps: Rational,
 }
 
+struct ClipGainSpan {
+    frame: TimeCode,
+    automation: AutomationSpan,
+    anchors: (f32, f32),
+}
+
 impl ClipAudioShaping {
     pub(crate) fn new(
         clip: &Clip,
@@ -719,11 +725,29 @@ impl ClipAudioShaping {
     /// `AudioMixSource::add_samples` — and both already pass the same absolute
     /// project sample index, so identity is by construction, not by tolerance.
     pub(crate) fn gain_at(&self, project_sample: u64) -> f32 {
+        self.gain_in(project_sample, &mut None)
+    }
+
+    pub(crate) fn interleaved_gains(
+        &self,
+        mut sample: u64,
+        channels: usize,
+    ) -> impl Iterator<Item = f32> + '_ {
+        let mut span = None;
+        std::iter::repeat_with(move || {
+            let gain = self.gain_in(sample, &mut span);
+            sample = sample.saturating_add(1);
+            std::iter::repeat_n(gain, channels)
+        })
+        .flatten()
+    }
+
+    fn gain_in(&self, project_sample: u64, span: &mut Option<ClipGainSpan>) -> f32 {
         if let Some(samples) = &self.samples {
             return self.constant_gain * samples.at(project_sample, self.sample_rate);
         }
         let project_sample = project_sample.saturating_sub(self.frame_offset);
-        let gain = self.envelope_at(project_sample);
+        let gain = self.envelope_at(project_sample, span);
         let gain = gain * self.constant_gain;
         let gain = gain
             * self
@@ -738,30 +762,36 @@ impl ClipAudioShaping {
             .map_or(1.0, |ramp| ramp.gain_at(project_sample))
     }
 
-    fn envelope_at(&self, project_sample: u64) -> f32 {
+    fn envelope_at(&self, project_sample: u64, span: &mut Option<ClipGainSpan>) -> f32 {
         let Some(curve) = self.curve.as_ref() else {
             return 1.0;
         };
-        let step = automation_step(
-            Some(curve),
-            self.gain_tenth_db,
-            self.origin,
-            project_sample,
-            self.sample_rate,
-            self.project_fps,
-        );
-        let frame = automation_frame(
-            self.origin,
-            project_sample,
-            self.sample_rate,
-            self.project_fps,
-        );
-        let mut memo = self.memo.get();
-        let anchors = memo.anchors(frame, self.curve_epoch, || {
-            (db_gain(step.v0), db_gain(step.v1))
-        });
-        self.memo.set(memo);
-        automated_gain(&step, anchors)
+        let frame = samples_to_frame(project_sample, self.sample_rate, self.project_fps);
+        let span = match span {
+            Some(current) if current.frame == frame => current,
+            _ => {
+                let automation = automation_span(
+                    Some(curve),
+                    self.gain_tenth_db,
+                    self.origin,
+                    frame,
+                    self.sample_rate,
+                    self.project_fps,
+                );
+                let local = frame.0.saturating_sub(self.origin.0).max(0);
+                let mut memo = self.memo.get();
+                let anchors = memo.anchors(local, self.curve_epoch, || {
+                    (db_gain(automation.v0), db_gain(automation.v1))
+                });
+                self.memo.set(memo);
+                span.insert(ClipGainSpan {
+                    frame,
+                    automation,
+                    anchors,
+                })
+            }
+        };
+        automated_gain(&span.automation.at(project_sample), span.anchors)
     }
 
     /// AU4 §3.8 rule 73: rebuild one source's shaping in place from a new
@@ -2743,7 +2773,6 @@ pub(crate) struct AutomationStep {
 ///
 /// `origin` is the owner's time base — a clip envelope subtracts the clip's
 /// `timeline_start`, every project-frame owner passes [`TimeCode::ZERO`].
-#[allow(clippy::cast_precision_loss)]
 pub(crate) fn automation_step(
     curve: Option<&AutomationCurve>,
     static_value: i64,
@@ -2752,10 +2781,48 @@ pub(crate) fn automation_step(
     sample_rate: u32,
     project_fps: Rational,
 ) -> AutomationStep {
-    let local = samples_to_frame(project_sample, sample_rate, project_fps)
-        .0
-        .saturating_sub(origin.0);
-    let before_origin = local < 0;
+    let frame = samples_to_frame(project_sample, sample_rate, project_fps);
+    automation_span(curve, static_value, origin, frame, sample_rate, project_fps).at(project_sample)
+}
+
+struct AutomationSpan {
+    start: u64,
+    length: u64,
+    v0: i64,
+    v1: i64,
+    declick: Option<(i64, u64)>,
+}
+
+impl AutomationSpan {
+    #[allow(clippy::cast_precision_loss)]
+    fn at(&self, sample: u64) -> AutomationStep {
+        let offset = sample.saturating_sub(self.start);
+        let t = if self.length <= 1 {
+            0.0
+        } else {
+            (offset as f32 / self.length as f32).clamp(0.0, 1.0)
+        };
+        let declick = self.declick.and_then(|(held, frames)| {
+            (offset < frames).then(|| (held, offset.saturating_add(1) as f32 / frames as f32))
+        });
+        AutomationStep {
+            v0: self.v0,
+            v1: self.v1,
+            t,
+            declick,
+        }
+    }
+}
+
+fn automation_span(
+    curve: Option<&AutomationCurve>,
+    static_value: i64,
+    origin: TimeCode,
+    project_frame: TimeCode,
+    sample_rate: u32,
+    project_fps: Rational,
+) -> AutomationSpan {
+    let local = project_frame.0.saturating_sub(origin.0);
     let frame = local.max(0);
     // Rule 41.2: both bounds are exact u128 floors.
     let s0 = frame_to_samples(
@@ -2778,18 +2845,11 @@ pub(crate) fn automation_step(
             .and_then(|curve| curve.value_at(TimeCode(frame.saturating_add(1))))
             .unwrap_or(static_value)
     };
-    let offset = project_sample.saturating_sub(s0);
     let frame_span = s1.saturating_sub(s0);
-    // Rule 41.5, with rule 41.1's `t = 0.0` for a negative local frame.
-    let t = if before_origin || s1 <= s0 + 1 {
-        0.0
-    } else {
-        (offset as f32 / frame_span as f32).clamp(0.0, 1.0)
-    };
     // Rule 41.6: the forward declick.
     let declick = curve
         .and_then(|curve| curve.hold_step_at(TimeCode(frame)))
-        .and_then(|step| {
+        .map(|step| {
             let segment_span = match step.next_key {
                 Some(next) => frame_to_samples(
                     TimeCode(next.0.saturating_add(origin.0)),
@@ -2803,14 +2863,15 @@ pub(crate) fn automation_step(
                 .min(frame_span)
                 .min(segment_span)
                 .max(1);
-            (offset < declick_frames).then(|| {
-                (
-                    step.previous_value,
-                    (offset.saturating_add(1)) as f32 / declick_frames as f32,
-                )
-            })
+            (step.previous_value, declick_frames)
         });
-    AutomationStep { v0, v1, t, declick }
+    AutomationSpan {
+        start: s0,
+        length: if local < 0 { 0 } else { frame_span },
+        v0,
+        v1,
+        declick,
+    }
 }
 
 /// AU4 §3.1 rule 46: one **curve's** per-project-frame memo of its two anchor
@@ -4225,13 +4286,18 @@ impl AudioMixSource {
         }
         let mut destination_index = 0;
         while destination_index < destination.len() {
-            while self.pending_index < self.pending.len() && destination_index < destination.len() {
-                let gain = self.shaping.gain_at(self.next_project_sample);
+            let count = (self.pending.len() - self.pending_index)
+                .min(destination.len() - destination_index);
+            let channels = usize::from(self.output_channels).max(1);
+            let gains = self
+                .shaping
+                .interleaved_gains(self.next_project_sample, channels);
+            for gain in gains.skip(self.next_channel).take(count) {
                 destination[destination_index] += self.pending[self.pending_index] * gain;
                 destination_index += 1;
                 self.pending_index += 1;
                 self.next_channel = self.next_channel.saturating_add(1);
-                if self.next_channel >= usize::from(self.output_channels).max(1) {
+                if self.next_channel >= channels {
                     self.next_channel = 0;
                     self.next_project_sample = self.next_project_sample.saturating_add(1);
                 }
@@ -12736,6 +12802,52 @@ mod tests {
                 * shaping.transition.map_or(1.0, |ramp| ramp.gain_at(sample));
             assert_eq!(shaping.gain_at(sample).to_bits(), reference.to_bits());
         }
+    }
+
+    #[test]
+    fn clip_hold_uses_the_fractional_frame_clock_across_blocks_and_live_edits() {
+        crate::initialize_ffmpeg().unwrap();
+        let fps = Rational::new(30_000, 1_001).unwrap();
+        let pcm = [0.5, -0.25].repeat(4_804);
+        let source = GeneratedMedia::from_bytes("clip-hold", "wav", &wav_f32(&pcm, 48_000, 2));
+        let mut document = one_clip_document(source.path(), fps, 3);
+        document.tracks[0].clips[0].audio_gain_curve =
+            Some(Box::new(au4_hold_step_curve(0, 0, 1, -600)));
+
+        let exported = crate::export::mix_audio(&document, &parity_settings(fps)).unwrap();
+        let mut mixer = AudioMixer::open(&document, TimeCode::ZERO, 48_000, 2, None).unwrap();
+        let mut played = Vec::new();
+        for count in [1_600, 3, 237, 1] {
+            played.extend(mixer.next_chunk_limited(count).unwrap().unwrap());
+        }
+
+        let frame_floor = 48_000_usize * 1_001 / 30_000;
+        let first_after = frame_floor + 1;
+        let five_ms = 48_u16 * 5;
+        let ramp_end = frame_floor + usize::from(five_ms) - 1;
+        let first_weight = 2.0 / f32::from(five_ms);
+        for (sample, gain) in [
+            (frame_floor, 1.0_f32),
+            (first_after, 1.0 + (0.001 - 1.0) * first_weight),
+            (ramp_end, 0.001),
+        ] {
+            let expected = [0.5 * gain, -0.25 * gain].map(f32::to_bits);
+            for mix in [&played, &exported] {
+                let i = sample * 2;
+                assert_eq!([mix[i], mix[i + 1]].map(f32::to_bits), expected);
+            }
+        }
+
+        document.tracks[0].clips[0].audio_gain_curve = Some(Box::new(au4_curve(
+            &[(0, -200)],
+            KeyframeInterpolation::Linear,
+        )));
+        assert!(mixer.update_clip_shaping(document.timeline()));
+        let edited = mixer.next_chunk_limited(1).unwrap().unwrap();
+        assert_eq!(
+            [edited[0], edited[1]].map(f32::to_bits),
+            [0.05, -0.025].map(f32::to_bits)
+        );
     }
 
     /// AU4 §7 item A13 (rule 52): the envelope is **not gained twice**.
