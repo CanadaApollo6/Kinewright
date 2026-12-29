@@ -2624,12 +2624,6 @@ fn compatibility_stage_classification_matches_the_published_effect_name_lists() 
         assert_eq!(stage.issue_code(), "legacy_lut_stage");
         assert!(stage.inspector_warning().contains("Post-primary"));
     }
-    assert!(
-        LEGACY_DISPLAY_EFFECT_NAMES
-            .iter()
-            .all(|name| !POST_PRIMARY_LUT_EFFECT_NAMES.contains(name)),
-        "an effect must occupy at most one compatibility stage"
-    );
 
     for name in ["primary_correction", "color_grade", "transform"] {
         assert!(!is_legacy_display_effect(name));

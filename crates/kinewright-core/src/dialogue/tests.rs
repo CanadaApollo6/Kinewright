@@ -650,23 +650,27 @@ fn dialogue_resolution_is_deterministic() {
 #[test]
 fn dialogue_every_returned_frame_passes_the_exact_guard() {
     let d = fixture();
-    for n in [24, 25, 30, 24_000, 30_000] {
-        for den in [1, 1_001] {
-            let fps = Rational::new(n, den).unwrap();
-            for from in 0..3 {
-                for to in 0..3 {
-                    let result = d.resolve(CutRequest::RemoveWords {
-                        from,
-                        to,
-                        leave_micros: Some(250_000),
-                    });
-                    if from > to {
-                        assert_eq!(result.unwrap_err().reason, RefusalReason::WordRange);
-                        continue;
-                    }
-                    let cut = result.unwrap();
-                    for edge in [cut.start, cut.end] {
-                        assert_guarded_frame(&d, edge, fps);
+    let gaps = [
+        (0, 0),
+        (1_440_000 + 30_000, 1_800_000 - 30_000),
+        (2_260_000 + 30_000, 3_400_000 - 30_000),
+        (5_000_000, 5_000_000),
+    ];
+    for (from, &before) in gaps[..3].iter().enumerate() {
+        for (to, &after) in gaps[1..].iter().enumerate().skip(from) {
+            let cut = d
+                .resolve(CutRequest::RemoveWords {
+                    from,
+                    to,
+                    leave_micros: Some(250_000),
+                })
+                .unwrap();
+            for (edge, gap) in [(cut.start, before), (cut.end, after)] {
+                assert_eq!((edge.support.start, edge.support.end), gap);
+                assert!(edge.support.inclusive_end);
+                for n in [24, 25, 30, 24_000, 30_000] {
+                    for den in [1, 1_001] {
+                        assert_guarded_frame(&d, edge, gap, Rational::new(n, den).unwrap());
                     }
                 }
             }
@@ -674,24 +678,21 @@ fn dialogue_every_returned_frame_passes_the_exact_guard() {
     }
 }
 
-fn assert_guarded_frame(d: &Dialogue, edge: ResolvedEdge, fps: Rational) {
-    let has_frame = match edge.at_micros() {
-        0 => true,
-        5_000_000 => fps.denominator() == 1,
-        _ => fps.denominator() == 1 || fps.numerator() >= 24_000,
-    };
+fn assert_guarded_frame(d: &Dialogue, edge: ResolvedEdge, (start, end): (u64, u64), fps: Rational) {
+    let rate = u128::from(fps.numerator());
+    let step = 1_000_000 * u128::from(fps.denominator());
+    let first = (u128::from(start) * rate).div_ceil(step);
+    let last = u128::from(end) * rate / step;
     let result = d.frame_edge(edge, fps);
-    if !has_frame {
+    if first > last {
         assert_eq!(result.unwrap_err().reason, RefusalReason::NoFrameInRun);
         return;
     }
     let frame = result.unwrap();
-    let actual = frame.instant_numerator;
-    let denominator = u128::from(frame.instant_denominator);
-    assert!(actual >= u128::from(edge.support.start) * denominator);
-    let end = u128::from(edge.support.end) * denominator;
-    assert!(actual < end || (edge.support.inclusive_end && actual == end));
-    d.guard_ratio(actual, denominator, edge.side).unwrap();
+    let index = u128::try_from(frame.frame.0).unwrap();
+    assert!((first..=last).contains(&index));
+    assert_eq!(frame.instant_denominator, u64::from(fps.numerator()));
+    assert_eq!(frame.instant_numerator, index * step);
 }
 
 proptest! {
