@@ -449,10 +449,10 @@ fn s4b_c4_notes_close_readiness_and_stale_stop_preserve_work() {
     };
     let setting = serde_json::to_vec(&unavailable).unwrap();
     std::fs::write(&path, &setting).unwrap();
-    app.refresh_director_setting();
+    app.open_settings();
     app.check_director_readiness();
     assert!(
-        matches!(&app.director_setting.as_ref().unwrap().status, kinewright_agent::writer_host::DirectorStatus::NoLongerOffered(selection) if selection == &unavailable.director),
+        matches!(&app.settings_sheet.as_ref().unwrap().status, kinewright_agent::writer_host::DirectorStatus::NoLongerOffered(selection) if selection == &unavailable.director),
         "C4_UNAVAILABLE_SELECTION_PRESERVED"
     );
     app.focused_mut().studio.tab = crate::studio::Tab::Commentary;

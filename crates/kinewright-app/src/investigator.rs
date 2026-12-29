@@ -8,9 +8,7 @@
 //! approve / reject / re-investigate / mute actions (§4.4, §2.4).
 //!
 //! Session state lives on [`InvestigatorSession`], one per [`ProjectSession`]
-//! (`crate::project`), never on the app struct. The only app-wide state here
-//! is behind module statics: the one-strike set, the detection-refresh
-//! channel, the settings-write failure flag, and the settings-window edge.
+//! (`crate::project`), never on the app struct.
 //!
 //! [`ProjectSession`]: crate::project::ProjectSession
 
@@ -26,6 +24,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, TryRecvError, unbounded};
+use eframe::egui;
 use kinewright_agent::{
     BranchApplyOutcome, BudgetKind, ConfirmationBroker, ConfirmationPolicy,
     INVESTIGATOR_CAPABILITY_DENYLIST, INVESTIGATOR_CONFIRMATION_REFUSAL, INVESTIGATOR_TOOL_NAMES,
@@ -373,50 +372,115 @@ pub(crate) fn disable_harness_for_session(key: &str) {
 // Discovery refresh (IN2 §2.2 rule 7)
 // ---------------------------------------------------------------------------
 
-static REFRESH_CHANNEL: OnceLock<(Sender<HarnessUpdate>, Receiver<HarnessUpdate>)> =
-    OnceLock::new();
-
-fn refresh_channel() -> &'static (Sender<HarnessUpdate>, Receiver<HarnessUpdate>) {
-    REFRESH_CHANNEL.get_or_init(unbounded)
+enum Discovery {
+    Startup,
+    Settings,
+    Director(AgentHarnessChoice),
 }
 
-static REFRESH_RUNNING: AtomicBool = AtomicBool::new(false);
+pub(crate) struct HarnessProbes {
+    pub(crate) updates: Receiver<HarnessUpdate>,
+    requests: Sender<Discovery>,
+    checking: Vec<AgentHarnessChoice>,
+}
 
-/// Re-run harness detection on a background thread, delivering through the
-/// same update shape the startup probe uses. At most one re-probe runs at a
-/// time; detection-only, never catalogs, never on the frame.
-pub(crate) fn refresh_harness_detection() {
-    if REFRESH_RUNNING.swap(true, Ordering::SeqCst) {
-        return;
+impl HarnessProbes {
+    pub(crate) fn start(ctx: &egui::Context, screenshotting: bool) -> Option<Self> {
+        if screenshotting || cfg!(test) {
+            return None;
+        }
+        let probes = Self::with_detector(ctx, detect_harness).ok()?;
+        probes.requests.send(Discovery::Startup).ok()?;
+        Some(probes)
     }
-    let updates = refresh_channel().0.clone();
-    std::thread::spawn(move || {
-        for choice in AgentHarnessChoice::ALL {
-            let detected = HarnessUpdate::Detected(choice, Box::new(detect_harness(choice)));
-            if updates.send(detected).is_err() {
-                break;
+
+    pub(crate) fn with_detector(
+        ctx: &egui::Context,
+        detect: impl Fn(AgentHarnessChoice) -> Option<kinewright_core::HarnessInfo>
+        + std::panic::RefUnwindSafe
+        + Send
+        + 'static,
+    ) -> std::io::Result<Self> {
+        let (sender, updates) = unbounded();
+        let (requests, pending) = unbounded();
+        let ctx = ctx.clone();
+        std::thread::Builder::new()
+            .name("kinewright-harness-probes".into())
+            .spawn(move || {
+                let probe = |choice| {
+                    std::panic::catch_unwind(|| detect(choice))
+                        .map(Box::new)
+                        .map_err(|_| ())
+                };
+                for first in &pending {
+                    let mut batch = std::iter::once(first).chain(pending.try_iter()).peekable();
+                    while let Some(request) = batch.next() {
+                        if matches!(request, Discovery::Settings)
+                            && matches!(batch.peek(), Some(Discovery::Settings))
+                        {
+                            continue;
+                        }
+                        let choices = match &request {
+                            Discovery::Director(choice) => std::slice::from_ref(choice),
+                            Discovery::Startup | Discovery::Settings => &AgentHarnessChoice::ALL,
+                        };
+                        for &choice in choices {
+                            let result = probe(choice);
+                            let update = match request {
+                                Discovery::Director(_) => HarnessUpdate::Checked(choice, result),
+                                Discovery::Startup | Discovery::Settings => {
+                                    HarnessUpdate::Detected(choice, result)
+                                }
+                            };
+                            if sender.send(update).is_err() {
+                                return;
+                            }
+                            ctx.request_repaint();
+                        }
+                        if matches!(request, Discovery::Startup) {
+                            let catalogs = sender.clone();
+                            let repaint = ctx.clone();
+                            let _ = std::thread::Builder::new()
+                                .name("kinewright-model-catalogs".into())
+                                .spawn(move || {
+                                    crate::chat_ui::load_harness_catalogs(&catalogs, &repaint);
+                                });
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            updates,
+            requests,
+            checking: Vec::new(),
+        })
+    }
+
+    pub(crate) fn checking(&self, choice: AgentHarnessChoice) -> bool {
+        self.checking.contains(&choice)
+    }
+
+    pub(crate) fn check_director(&mut self, choice: AgentHarnessChoice) -> bool {
+        if !self.checking(choice) {
+            if self.requests.send(Discovery::Director(choice)).is_err() {
+                return false;
             }
+            self.checking.push(choice);
         }
-        REFRESH_RUNNING.store(false, Ordering::SeqCst);
-    });
-}
+        true
+    }
 
-/// Drain detection-refresh deliveries (§2.2 rule 7).
-pub(crate) fn drain_detection_refresh() -> Vec<HarnessUpdate> {
-    refresh_channel().1.try_iter().collect()
-}
+    pub(crate) fn drain(&mut self) -> impl Iterator<Item = HarnessUpdate> + '_ {
+        let checking = &mut self.checking;
+        self.updates.try_iter().inspect(move |update| {
+            if let HarnessUpdate::Checked(choice, _) = update {
+                checking.retain(|item| item != choice);
+            }
+        })
+    }
 
-static SETTINGS_WAS_OPEN: AtomicBool = AtomicBool::new(false);
-
-/// Note the settings window's open state; on the closed-to-open edge, re-run
-/// detection so a harness installed after launch appears (§2.2 rule 7).
-pub(crate) fn note_settings_window(open: bool) {
-    if open {
-        if !SETTINGS_WAS_OPEN.swap(true, Ordering::SeqCst) {
-            refresh_harness_detection();
-        }
-    } else {
-        SETTINGS_WAS_OPEN.store(false, Ordering::SeqCst);
+    pub(crate) fn refresh_detection(&self) {
+        let _ = self.requests.send(Discovery::Settings);
     }
 }
 
@@ -1082,14 +1146,14 @@ impl KinewrightApp {
             match &session.settings.harness {
                 Some(key) => {
                     let choice = AgentHarnessChoice::from_key(key)?;
-                    let info = self.harness[choice.index()].info.as_ref()?;
+                    let info = self.harness[choice.index()].info()?;
                     if info.authentication == AuthenticationStatus::Unauthenticated {
                         return None;
                     }
                     key.clone()
                 }
                 None => AgentHarnessChoice::ALL.iter().find_map(|choice| {
-                    let info = self.harness[choice.index()].info.as_ref()?;
+                    let info = self.harness[choice.index()].info()?;
                     if info.authentication == AuthenticationStatus::Unauthenticated {
                         return None;
                     }
