@@ -1261,25 +1261,16 @@ struct ChannelAccumulator {
     under: u64,
     maximum_encoded: f64,
     minimum_encoded: f64,
-    saw_over: bool,
-    saw_under: bool,
 }
 
 impl ChannelAccumulator {
     fn add(&mut self, encoded: f64) {
         if encoded > 1.0 {
             self.over = self.over.saturating_add(1);
-            if !self.saw_over || encoded > self.maximum_encoded {
-                self.maximum_encoded = encoded;
-                self.saw_over = true;
-            }
-        }
-        if encoded < 0.0 {
+            self.maximum_encoded = self.maximum_encoded.max(encoded);
+        } else if encoded < 0.0 {
             self.under = self.under.saturating_add(1);
-            if !self.saw_under || encoded < self.minimum_encoded {
-                self.minimum_encoded = encoded;
-                self.saw_under = true;
-            }
+            self.minimum_encoded = self.minimum_encoded.min(encoded);
         }
     }
 
@@ -1289,16 +1280,12 @@ impl ChannelAccumulator {
             under_pixel_count: self.under,
             over_basis_points: basis_points(self.over, visible),
             under_basis_points: basis_points(self.under, visible),
-            maximum_over_excursion_millionths: if self.saw_over {
+            maximum_over_excursion_millionths: if self.over > 0 {
                 millionths(self.maximum_encoded - 1.0)
             } else {
                 0
             },
-            minimum_under_excursion_millionths: if self.saw_under {
-                millionths(self.minimum_encoded.min(0.0))
-            } else {
-                0
-            },
+            minimum_under_excursion_millionths: millionths(self.minimum_encoded),
         }
     }
 }
@@ -1312,7 +1299,6 @@ struct PlaneAccumulator {
     above: u64,
     minimum: f64,
     maximum: f64,
-    seen: bool,
 }
 
 impl PlaneAccumulator {
@@ -1322,21 +1308,14 @@ impl PlaneAccumulator {
             high,
             below: 0,
             above: 0,
-            minimum: 0.0,
-            maximum: 0.0,
-            seen: false,
+            minimum: f64::INFINITY,
+            maximum: f64::NEG_INFINITY,
         }
     }
 
     fn add(&mut self, code: f64) {
-        if self.seen {
-            self.minimum = self.minimum.min(code);
-            self.maximum = self.maximum.max(code);
-        } else {
-            self.minimum = code;
-            self.maximum = code;
-            self.seen = true;
-        }
+        self.minimum = self.minimum.min(code);
+        self.maximum = self.maximum.max(code);
         if code < self.low {
             self.below = self.below.saturating_add(1);
         }
@@ -1346,7 +1325,7 @@ impl PlaneAccumulator {
     }
 
     fn report(self, visible: u64) -> PlaneLegalExcursion {
-        let (minimum, maximum) = if self.seen {
+        let (minimum, maximum) = if self.minimum <= self.maximum {
             (hundredths(self.minimum), hundredths(self.maximum))
         } else {
             (
@@ -1379,7 +1358,6 @@ struct RegionAccumulator {
     below_black: u64,
     minimum_linear: f64,
     maximum_desaturation: f64,
-    saw_desaturation: bool,
     luma: PlaneAccumulator,
     cb: PlaneAccumulator,
     cr: PlaneAccumulator,
@@ -1415,7 +1393,6 @@ impl RegionAccumulator {
             below_black: 0,
             minimum_linear: 0.0,
             maximum_desaturation: 0.0,
-            saw_desaturation: false,
             luma: PlaneAccumulator::new(
                 f64::from(YCBCR_LUMA_OFFSET) * scale,
                 f64::from(YCBCR_LUMA_LEGAL_HIGH) * scale,
@@ -1504,10 +1481,7 @@ impl RegionAccumulator {
             } else {
                 // `Y >= m` always and `m < 0`, so the denominator is positive.
                 let desaturation = -minimum / (luma - minimum);
-                if !self.saw_desaturation || desaturation > self.maximum_desaturation {
-                    self.maximum_desaturation = desaturation;
-                    self.saw_desaturation = true;
-                }
+                self.maximum_desaturation = self.maximum_desaturation.max(desaturation);
             }
         }
 
@@ -1572,11 +1546,7 @@ impl RegionAccumulator {
             out_of_gamut_pixel_count: self.out_of_gamut,
             out_of_gamut_basis_points: basis_points(self.out_of_gamut, visible),
             minimum_linear_millionths: millionths(self.minimum_linear.min(0.0)),
-            maximum_desaturation_millionths: if self.saw_desaturation {
-                millionths(self.maximum_desaturation)
-            } else {
-                0
-            },
+            maximum_desaturation_millionths: millionths(self.maximum_desaturation),
             below_black_pixel_count: self.below_black,
             definition: GAMUT_DEFINITION.to_owned(),
         }
