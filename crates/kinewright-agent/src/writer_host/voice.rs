@@ -1,6 +1,6 @@
 //! Voice commands share the authenticated owner and C5's per-note publication slot.
 use super::*;
-use kinewright_media::voice_note::{OriginalVoiceAsr, VoiceTask, VoiceTranscript};
+use kinewright_media::voice_note::{OriginalVoiceAsr, VoiceCompletion, VoiceTask, VoiceTranscript};
 use kinewright_project::{
     studio_records::{FeedbackAnchor, JobId, MetadataEnvelope, NoteId, VoiceRef},
     voice_ingress::VoiceUpload,
@@ -27,19 +27,65 @@ pub struct VoiceStatus {
     #[serde(default)]
     pub awaiting_model: bool,
 }
+
 pub(super) struct Job {
-    pub(super) note: VoiceNoteHandle,
-    pub(super) key: JobKey,
-    pub(super) task: Option<VoiceTask<JobKey>>,
-    pub(super) completion: Option<VoiceTranscript>,
-    pub(super) envelope: MetadataEnvelope,
-    pub(super) progress: String,
-    pub(super) awaiting_model: bool,
+    note: VoiceNoteHandle,
+    envelope: MetadataEnvelope,
+    state: Inference,
+}
+
+enum Inference {
+    Running(VoiceTask<JobKey>),
+    // The project takes the transcript only after it locks the note.
+    Publishing(JobKey, Option<VoiceTranscript>),
+    AwaitingModel,
+    NoSpeech,
+    Failed(String),
 }
 
 impl Job {
     fn occupies_slot(&self) -> bool {
-        self.task.is_some() || self.completion.is_some()
+        matches!(
+            self.state,
+            Inference::Running(_) | Inference::Publishing(_, Some(_))
+        )
+    }
+
+    fn poll(&mut self, owner: &mut Ja1EditingSession) -> Result<(), BundleError> {
+        if let Inference::Running(task) = &mut self.state {
+            match task.try_complete() {
+                Ok(None) => (),
+                Ok(Some(VoiceCompletion {
+                    key,
+                    result: Ok(transcript),
+                })) => {
+                    self.state = Inference::Publishing(key, Some(transcript));
+                }
+                Ok(Some(VoiceCompletion {
+                    result: Err(error), ..
+                }))
+                | Err(error) => {
+                    self.state = Inference::Failed(error.to_string());
+                }
+            }
+        }
+        owner.retry_voice(&self.note)?;
+        if let Inference::Publishing(key, completion) = &mut self.state
+            && let Some(transcript) = completion
+        {
+            let stopped = match transcript {
+                VoiceTranscript::AwaitingModel => Some(Inference::AwaitingModel),
+                VoiceTranscript::NoSpeech => Some(Inference::NoSpeech),
+                VoiceTranscript::Ready(_) => None,
+            };
+            owner.accept_voice_asr(&self.note, &self.envelope, key, completion)?;
+            if completion.is_none()
+                && let Some(stopped) = stopped
+            {
+                self.state = stopped;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -310,9 +356,7 @@ impl HostCommandOwner {
                 );
             }
             HostCommand::StartTranscription { note } => {
-                if self.voice_jobs.contains_key(&note) {
-                    self.poll_voice(&note)?;
-                }
+                self.poll_voice(&note)?;
                 let handle = self.owner()?.voice_note(&note)?;
                 let voice = handle.snapshot()?.voice;
                 if voice.original_asr_ref.is_none()
@@ -344,12 +388,8 @@ impl HostCommandOwner {
                         note.clone(),
                         Job {
                             note: handle,
-                            key,
-                            task: Some(task),
-                            completion: None,
                             envelope,
-                            progress: "Transcribing…".into(),
-                            awaiting_model: false,
+                            state: Inference::Running(task),
                         },
                     );
                 }
@@ -429,61 +469,11 @@ impl HostCommandOwner {
         let Some(mut job) = self.voice_jobs.remove(note) else {
             return Ok(());
         };
-        let result = (|| -> Result<(), HostError> {
-            if let Some(task) = &mut job.task {
-                match task.try_complete() {
-                    Ok(Some(done)) => {
-                        job.task = None;
-                        match done.result {
-                            Ok(t) => {
-                                job.awaiting_model = matches!(t, VoiceTranscript::AwaitingModel);
-                                job.progress = match &t {
-                                    VoiceTranscript::AwaitingModel => format!(
-                                        "{} is not installed. Audio is saved; download the model to transcribe.",
-                                        kinewright_media::recognizer::default_model().name
-                                    ),
-                                    VoiceTranscript::NoSpeech => {
-                                        "No speech detected. Audio is saved.".into()
-                                    }
-                                    VoiceTranscript::Ready(_) => "Saving transcript…".into(),
-                                };
-                                job.completion = Some(t);
-                            }
-                            Err(e) => job.progress = e.to_string(),
-                        }
-                    }
-                    Ok(None) => (),
-                    Err(e) => {
-                        job.task = None;
-                        job.progress = e.to_string();
-                    }
-                }
-            }
-            self.owner_mut()?.retry_voice(&job.note)?;
-            if job.completion.is_some() {
-                self.owner_mut()?.accept_voice_asr(
-                    &job.note,
-                    &job.envelope,
-                    &job.key,
-                    &mut job.completion,
-                )?;
-            }
-            if self
-                .owner()?
-                .voice_note(note)?
-                .snapshot()?
-                .voice
-                .original_asr_ref
-                .is_some()
-            {
-                job.progress = "Transcript ready".into();
-            }
-            Ok(())
-        })();
+        let result = self.owner_mut().and_then(|owner| match job.poll(owner) {
+            Ok(()) | Err(BundleError::Unsettled) => Ok(()),
+            Err(error) => Err(error.into()),
+        });
         self.voice_jobs.insert(note.clone(), job);
-        if matches!(&result, Err(HostError::Refused(e)) if e.code == "unsettled") {
-            return Ok(());
-        }
         result
     }
     fn voice_status(&self, note: &NoteId) -> Result<VoiceStatus, HostError> {
@@ -508,23 +498,33 @@ impl HostCommandOwner {
                     .join(" ");
             }
         }
+        let (progress, awaiting_model) = if voice.original_asr_ref.is_some() {
+            ("Transcript ready".into(), false)
+        } else {
+            match self.voice_jobs.get(note).map(|job| &job.state) {
+                None => ("Audio saved".into(), false),
+                Some(Inference::Running(_)) => ("Transcribing…".into(), false),
+                Some(
+                    Inference::AwaitingModel
+                    | Inference::Publishing(_, Some(VoiceTranscript::AwaitingModel)),
+                ) => (
+                    format!(
+                        "{} is not installed. Audio is saved; download the model to transcribe.",
+                        kinewright_media::recognizer::default_model().name
+                    ),
+                    true,
+                ),
+                Some(
+                    Inference::NoSpeech | Inference::Publishing(_, Some(VoiceTranscript::NoSpeech)),
+                ) => ("No speech detected. Audio is saved.".into(), false),
+                Some(Inference::Publishing(..)) => ("Saving transcript…".into(), false),
+                Some(Inference::Failed(error)) => (error.clone(), false),
+            }
+        };
         Ok(VoiceStatus {
-            progress: self.voice_jobs.get(note).map_or_else(
-                || {
-                    if voice.original_asr_ref.is_some() {
-                        "Transcript ready"
-                    } else {
-                        "Audio saved"
-                    }
-                    .into()
-                },
-                |j| j.progress.clone(),
-            ),
+            progress,
             text,
-            awaiting_model: self
-                .voice_jobs
-                .get(note)
-                .is_some_and(|job| job.awaiting_model),
+            awaiting_model,
             voice: snapshot.voice,
             anchor: snapshot.anchor,
             complete: snapshot.complete,

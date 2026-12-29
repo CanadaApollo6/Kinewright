@@ -676,15 +676,16 @@ pub struct VoiceCompletion<K> {
 }
 pub struct VoiceTask<K> {
     result: std::sync::mpsc::Receiver<VoiceCompletion<K>>,
-    cancellation: ExportCancellation,
-    completed: bool,
+    cancel_on_drop: Option<ExportCancellation>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 impl<K> VoiceTask<K> {
     pub fn try_complete(&mut self) -> Result<Option<VoiceCompletion<K>>, MediaError> {
         match self.result.try_recv() {
             Ok(completion) => {
-                self.completed = true;
+                if completion.result.is_ok() {
+                    self.cancel_on_drop = None;
+                }
                 Ok(Some(completion))
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
@@ -696,8 +697,8 @@ impl<K> VoiceTask<K> {
 }
 impl<K> Drop for VoiceTask<K> {
     fn drop(&mut self) {
-        if !self.completed {
-            self.cancellation.cancel();
+        if let Some(cancellation) = &self.cancel_on_drop {
+            cancellation.cancel();
         }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -737,8 +738,7 @@ where
         .map_err(|e| MediaError::Backend(e.to_string()))?;
     Ok(VoiceTask {
         result,
-        cancellation,
-        completed: false,
+        cancel_on_drop: Some(cancellation),
         worker: Some(worker),
     })
 }
