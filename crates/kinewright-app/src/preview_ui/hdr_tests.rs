@@ -441,12 +441,15 @@ fn edit_loop_shows_the_preview_only_once_a_picture_arrives() {
 fn an_open_shot_keeps_the_project_preview_on_a_reduced_frame() {
     use crate::graphic_copy_ui::tests::{TEMPLATE, project};
     let mut document = project();
+    document.media_pool = mo2_tests::transform_document(false).media_pool;
+    let source = document.media_pool[0].id;
     document.color_context = ColorContext::hdr_rec2020();
     document.color_context.management.preview.target_peak_nits = Some(450);
     let (_root, mut app, ctx) = viewer(document);
     app.open_shot(TEMPLATE);
     app.take_timeline_step(&ctx);
     assert_eq!(app.focused().open_timeline(), TEMPLATE);
+    app.focused_mut().cue_source_asset(source);
     bind(&mut app, &ctx);
     let output = ctx.run_ui(
         egui::RawInput {
@@ -464,6 +467,12 @@ fn an_open_shot_keeps_the_project_preview_on_a_reduced_frame() {
     let picture = image(&output, app.program_picture().unwrap().0).unwrap();
     let painted = labels(&output);
     in1_shutdown(&mut app);
+    assert!(
+        painted.contains("SOURCE")
+            && painted.contains("Mark In")
+            && painted.contains("PATCH DESTINATIONS"),
+        "{painted}"
+    );
     assert_eq!(painted.matches("SDR preview").count(), 1, "{painted}");
     assert!(
         painted.contains("450 nits") && painted.contains("EETF"),
