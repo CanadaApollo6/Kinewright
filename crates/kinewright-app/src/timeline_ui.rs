@@ -124,9 +124,11 @@ fn envelope_band_rect(clip_rect: egui::Rect, kind: MediaKind) -> Option<egui::Re
 
 /// What a media clip has a sound band for: nothing when it is there for the
 /// picture alone.
-fn band_kind(clip: &Clip, asset: &MediaAsset) -> MediaKind {
+fn band_kind(track: TrackKind, clip: &Clip, asset: &MediaAsset) -> MediaKind {
     if clip.picture_only {
         MediaKind::Video
+    } else if track == TrackKind::Audio && asset.kind == MediaKind::AudioVideo {
+        MediaKind::Audio
     } else {
         asset.kind
     }
@@ -1826,7 +1828,9 @@ impl KinewrightApp {
                                 .on_hover_cursor(edge_cursor);
 
                             let envelope_kind = match &clip.content {
-                                ClipContent::Media => asset.map(|asset| band_kind(clip, asset)),
+                                ClipContent::Media => {
+                                    asset.map(|asset| band_kind(track.kind, clip, asset))
+                                }
                                 ClipContent::Composite(shot)
                                     if crate::shots::has_sound(&document, *shot, track.kind) =>
                                 {
@@ -3489,20 +3493,16 @@ fn paint_clip(
         });
     }
     if rect.intersects(clip_bounds)
-        && matches!(
-            band_kind(clip, asset),
-            MediaKind::Audio | MediaKind::AudioVideo
-        )
+        && let Some(waveform_rect) = envelope_band_rect(rect, band_kind(track, clip, asset))
     {
-        let band = if has_picture {
-            let band = sound_over_picture(rect);
+        if has_picture {
             let scrim = po0::WELL.lerp_to_gamma(SOUND.deep, 0.26);
-            painter.rect_filled(band, radius::XS, scrim.gamma_multiply(0.84));
-            band
-        } else {
-            audio_body(rect)
-        };
-        let waveform_rect = inset_audio_band(band);
+            painter.rect_filled(
+                sound_over_picture(rect),
+                radius::XS,
+                scrim.gamma_multiply(0.84),
+            );
+        }
         if let Some(audio) = clip.sample_audio() {
             if let Some(peaks) = app.sample_peaks(painter.ctx(), media, asset, audio) {
                 let per_pixel = f64::from(AUDIO_EDIT_RATE) * f64::from(project_fps.denominator())
@@ -5754,12 +5754,15 @@ mod tests {
         };
         operation.apply(&mut document).unwrap();
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200.0, 60.0));
-        let has_band = |track: usize| {
-            let clip = &document.tracks[track].clips[0];
-            envelope_band_rect(rect, band_kind(clip, &document.media_pool[0])).is_some()
+        let band = |track: &Track| {
+            let kind = band_kind(track.kind, &track.clips[0], &document.media_pool[0]);
+            envelope_band_rect(rect, kind)
         };
-        assert!(!has_band(0), "the picture");
-        assert!(has_band(1), "the sound");
+        assert_eq!(band(&document.tracks[0]), None);
+        assert_eq!(
+            band(&document.tracks[1]),
+            envelope_band_rect(rect, MediaKind::Audio)
+        );
     }
 
     #[test]

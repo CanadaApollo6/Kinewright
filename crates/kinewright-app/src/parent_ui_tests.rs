@@ -280,7 +280,8 @@ fn a_layer_shows_the_name_of_what_it_follows_beside_its_matte() {
     let (text, rects) = paint(&document, narrow);
     assert!(text[0].starts_with("Matte: F"), "{text:?}");
     assert!(text[1].starts_with("Parent: B"), "{text:?}");
-    assert!(rects[1].1.right() < rects[0].1.left() && narrow.contains_rect(rects[0].1));
+    assert!(rects[1].1.right() < rects[0].1.left());
+    assert!(rects.iter().all(|(_, rect)| narrow.contains_rect(*rect)));
 }
 
 #[test]

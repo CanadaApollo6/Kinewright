@@ -78,6 +78,7 @@ fn linked_recording_shows_the_filmstrip_only_on_the_picture_track() {
     let file = recording("0");
     let mut doc = recording_document(&file);
     doc.tracks[0].clips[0].picture_only = true;
+    doc.tracks[1].clips[0].audio_gain_curve = Some(Box::new(envelope_curve(&[(15, 120)])));
     let mut retire = Retire::default();
     let mut app = offscreen(doc, &root, &mut retire);
     let ctx = egui::Context::default();
@@ -120,6 +121,14 @@ fn linked_recording_shows_the_filmstrip_only_on_the_picture_track() {
             if sound.contains(*a) && sound.contains(*b) && (a.x - b.x).abs() < 0.1 && b.y - a.y > sound.height() * 0.25)
     }).count();
     assert!(peaks > 4, "missing waveform on the sound track");
+    let top = sound.top() + MEDIA_LABEL_HEIGHT + space::ONE;
+    assert!(
+        output.shapes.iter().any(|item| {
+            matches!(&item.shape, egui::Shape::Circle(key)
+                if (key.center.x - sound.center().x).abs() < 1.0 && (key.center.y - top).abs() < 0.5)
+        }),
+        "the +12 dB key should sit at the top of the waveform, y = {top}"
+    );
 }
 
 fn painted_onsets(delay: &str, frames: u64, edits: &[AudioEdit]) -> (f32, f32) {
