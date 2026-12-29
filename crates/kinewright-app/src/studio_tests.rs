@@ -1678,3 +1678,65 @@ fn the_compact_composer_preserves_decision_input_and_shows_local_results() {
     editor.frame(vec![egui::Event::Text(" ".into())], draw);
     assert_eq!(editor.app.active_thread().input, "Shorten this");
 }
+
+#[test]
+fn studio_buttons_keep_visible_focus_until_pointer_input() {
+    use egui::{Key, Modifiers, PointerButton};
+    let key = |key, pressed| egui::Event::Key {
+        key,
+        pressed,
+        physical_key: None,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    for draw in [
+        (|ui: &mut egui::Ui| seg_item(ui, "A", true, Seg::Version))
+            as fn(&mut egui::Ui) -> egui::Response,
+        |ui| round_button(ui, Icon::Play, "Play", "Space", 36.0, Round::Tinted, true),
+    ] {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        egui_extras::install_image_loaders(&ctx);
+        let frame = |events| {
+            let mut response = None;
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    response = Some(draw(ui));
+                },
+            );
+            (response.unwrap(), output.shapes)
+        };
+        frame(vec![]);
+        let (r, idle) = frame(vec![]);
+        let pos = r.rect.center();
+        frame(vec![key(Key::Tab, true)]);
+        let (r, focused) = frame(vec![key(Key::Tab, false)]);
+        assert!(r.has_focus());
+        assert_ne!(idle, focused);
+        for activation in [Key::Enter, Key::Space] {
+            assert!(frame(vec![key(activation, true)]).0.clicked());
+            let (r, still_focused) = frame(vec![key(activation, false)]);
+            assert!(!r.clicked() && r.has_focus());
+            assert_eq!(still_focused, focused);
+        }
+        let right = |pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Secondary,
+            modifiers: Modifiers::NONE,
+        };
+        let (r, _) = frame(vec![
+            egui::Event::PointerMoved(pos),
+            right(true),
+            right(false),
+        ]);
+        assert!(r.secondary_clicked() && !r.clicked());
+        let (r, after) = frame(vec![egui::Event::PointerMoved(egui::pos2(200., 80.))]);
+        assert!(!r.has_focus());
+        assert_eq!(after, idle);
+    }
+}

@@ -2569,7 +2569,7 @@ fn button_focus_ring(painter: &egui::Painter, rect: Rect, response: &egui::Respo
     if !response.has_focus() {
         return;
     }
-    if response.is_pointer_button_down_on() || response.clicked_by(egui::PointerButton::Primary) {
+    if response.interact_pointer_pos().is_some() {
         response.surrender_focus();
         return;
     }
