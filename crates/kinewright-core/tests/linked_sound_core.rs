@@ -118,16 +118,6 @@ fn the_picture_stays_silent_once_its_sound_was_on_its_own_clip() {
     assert_eq!(heard(&unlinked), []);
 }
 
-/// A song under a picture is not the picture's sound.
-#[test]
-fn linking_other_sound_keeps_the_pictures_own() {
-    let mut document = empty();
-    for operation in [place(V1, 1, 0), place(A1, 2, 0), link()] {
-        apply(&mut document, operation);
-    }
-    assert_eq!(heard(&document), [PICTURE, SOUND]);
-}
-
 #[test]
 fn a_source_edit_plays_only_the_sound_it_was_asked_for() {
     let patched = |video_track, audio_track| {
@@ -267,13 +257,15 @@ fn a_saved_project_names_picture_only_clips_and_no_others() {
 
 #[test]
 fn replacement_that_matches_a_linked_partner_plays_once() {
+    let mut linked = empty();
+    for operation in [place(V1, 1, 0), place(A1, 2, 0), link()] {
+        apply(&mut linked, operation);
+    }
+    assert_eq!(heard(&linked), [PICTURE, SOUND]);
+
     for (clip, asset) in [(PICTURE, AssetId(2)), (SOUND, AssetId(1))] {
         for fit in [false, true] {
-            let mut document = empty();
-            for operation in [place(V1, 1, 0), place(A1, 2, 0), link()] {
-                apply(&mut document, operation);
-            }
-            assert_eq!(heard(&document), [PICTURE, SOUND]);
+            let mut document = linked.clone();
             let source = TimeCode(0)..TimeCode(60);
             let replace = if fit {
                 Operation::FitToFill {
