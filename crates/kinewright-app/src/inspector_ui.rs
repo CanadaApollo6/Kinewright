@@ -12320,7 +12320,6 @@ mod tests {
         );
     }
 
-    /// AU4 §7 B10 and rule 119: the slider shows and edits the parked gain.
     #[test]
     fn the_clip_gain_slider_stays_editable_while_the_envelope_rides() {
         use crate::ix1_tests::{click_text, layout_text_position};
