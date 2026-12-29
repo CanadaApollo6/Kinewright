@@ -48,7 +48,7 @@ impl Job {
         matches!(self.state, Inference::Running(_) | Inference::Pending(..))
     }
 
-    fn poll(&mut self, owner: &mut Ja1EditingSession) -> Result<(), BundleError> {
+    fn poll(&mut self, owner: &mut Ja1EditingSession) -> Result<bool, BundleError> {
         if let Inference::Running(task) = &mut self.state {
             match task.try_complete() {
                 Ok(None) => (),
@@ -67,10 +67,17 @@ impl Job {
             }
         }
         owner.retry_voice(&self.note)?;
+        self.submit_pending(owner)
+    }
+
+    pub(super) fn submit_pending(
+        &mut self,
+        owner: &mut Ja1EditingSession,
+    ) -> Result<bool, BundleError> {
         let pending = std::mem::replace(&mut self.state, Inference::Saving);
         let Inference::Pending(key, transcript) = pending else {
             self.state = pending;
-            return Ok(());
+            return Ok(true);
         };
         let submitted = match transcript {
             VoiceTranscript::AwaitingModel => Inference::AwaitingModel,
@@ -80,7 +87,7 @@ impl Job {
         let mut completion = Some(transcript);
         let result = owner.accept_voice_asr(&self.note, &self.envelope, &key, &mut completion);
         self.state = completion.map_or(submitted, |words| Inference::Pending(key, words));
-        result.map(|_| ())
+        result
     }
 
     #[cfg(test)]
@@ -459,7 +466,7 @@ impl HostCommandOwner {
         }
         for note in busy {
             self.poll_voice(&note)?;
-            if !self.voice_jobs[&note].occupies_slot() {
+            if !self.voice_jobs.get(&note).is_some_and(Job::occupies_slot) {
                 return Ok(());
             }
         }
@@ -470,11 +477,14 @@ impl HostCommandOwner {
             return Ok(());
         };
         let result = self.owner_mut().and_then(|owner| match job.poll(owner) {
-            Ok(()) | Err(BundleError::Unsettled) => Ok(()),
+            Ok(current) => Ok(current),
+            Err(BundleError::Unsettled) => Ok(true),
             Err(error) => Err(error.into()),
         });
-        self.voice_jobs.insert(note.clone(), job);
-        result
+        if !matches!(result, Ok(false)) {
+            self.voice_jobs.insert(note.clone(), job);
+        }
+        result.map(|_| ())
     }
     fn voice_status(&self, note: &NoteId) -> Result<VoiceStatus, HostError> {
         let snapshot = self.owner()?.voice_note(note)?.snapshot()?;

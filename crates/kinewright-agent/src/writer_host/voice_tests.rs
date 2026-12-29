@@ -257,14 +257,11 @@ mod tests {
         assert_eq!(notes(&client).notes.len(), 1);
     }
 
-    #[test]
-    fn c8_private_range_and_transcript_in_batch() {
-        let (_temp, host, refs) = fixture();
-        let key = snapshot(&host);
-        let client = host.client();
-        let (upload, wav, log) = descriptor(&client, key.clone(), &refs, false);
-        let mut voice = send(&client, &upload, &wav, &log).voice.unwrap().voice;
-        let text = b"Make this chart warmer, please.";
+    fn transcript_choice(
+        client: &HostClient,
+        upload: &VoiceUpload,
+        text: &[u8],
+    ) -> (ObjectRef, MetadataIssuer) {
         let text_ref = accepted(
             client
                 .request(HostCommand::AdmitFeedbackEvidence {
@@ -284,6 +281,18 @@ mod tests {
         )
         .metadata_issuer
         .unwrap();
+        (text_ref, grant)
+    }
+
+    #[test]
+    fn c8_private_range_and_transcript_in_batch() {
+        let (_temp, host, refs) = fixture();
+        let key = snapshot(&host);
+        let client = host.client();
+        let (upload, wav, log) = descriptor(&client, key.clone(), &refs, false);
+        let mut voice = send(&client, &upload, &wav, &log).voice.unwrap().voice;
+        let text = b"Make this chart warmer, please.";
+        let (text_ref, grant) = transcript_choice(&client, &upload, text);
         let mut stale = grant.envelope.clone();
         stale.owner_epoch = stale.owner_epoch.wrapping_add(1).max(1);
         let refused = client
@@ -793,24 +802,16 @@ mod tests {
         );
     }
 
-    #[test]
-    fn c8_completed_asr_kept_on_unsettled() {
-        let (_temp, host, refs) = fixture();
-        let key = snapshot(&host);
+    fn hold_completed_transcript(host: &WriterHost, upload: &VoiceUpload) {
         let client = host.client();
-        let (upload, wav, log) = descriptor(&client, key, &refs, false);
-        send(&client, &upload, &wav, &log);
-        let blocker = {
-            let owner = host.owner.upgrade().unwrap();
-            let owner = owner.lock().unwrap();
-            cache_transcript(
-                owner.config.data_dir.as_ref().unwrap(),
-                &upload,
-                "retain completed words",
-            );
-            owner.owner().unwrap().voice_note(&upload.note).unwrap()
-        };
-        let _inference = inference_slot();
+        let owner = host.owner.upgrade().unwrap();
+        let blocker = owner
+            .lock()
+            .unwrap()
+            .owner()
+            .unwrap()
+            .voice_note(&upload.note)
+            .unwrap();
         start_transcription(&client, &upload.note);
         let entered = Arc::new(std::sync::Barrier::new(2));
         let release = Arc::new(std::sync::Barrier::new(2));
@@ -822,7 +823,6 @@ mod tests {
                 .unwrap();
         });
         entered.wait();
-        let owner = host.owner.upgrade().unwrap();
         let deadline = Instant::now() + Duration::from_secs(15);
         let reply = loop {
             let reply = client.request(HostCommand::VoiceStatus {
@@ -836,21 +836,102 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(10));
         };
+        let busy = {
+            let mut host = owner.lock().unwrap();
+            let mut job = host.voice_jobs.remove(&upload.note).unwrap();
+            let result = job.submit_pending(host.owner_mut().unwrap());
+            host.voice_jobs.insert(upload.note.clone(), job);
+            result
+        };
         release.wait();
         worker.join().unwrap();
+        assert!(
+            Instant::now() < deadline,
+            "the worker never delivered its result"
+        );
         assert_eq!(reply.unwrap().error.unwrap().code, "unsettled");
-        assert!(!owner.lock().unwrap().voice_jobs[&upload.note].is_running());
-        let status = accepted(
-            client
-                .request(HostCommand::VoiceStatus { note: upload.note })
-                .unwrap(),
-        )
-        .voice
-        .unwrap();
+        assert!(matches!(busy, Err(BundleError::Unsettled)), "{busy:?}");
+    }
+
+    #[test]
+    fn c8_completed_asr_kept_on_unsettled() {
+        let (_temp, host, refs) = fixture();
+        let client = host.client();
+        let (upload, wav, log) = descriptor(&client, snapshot(&host), &refs, false);
+        send(&client, &upload, &wav, &log);
+        let owner = host.owner.upgrade().unwrap();
+        cache_transcript(
+            owner.lock().unwrap().config.data_dir.as_ref().unwrap(),
+            &upload,
+            "retain completed words",
+        );
+        let _inference = inference_slot();
+        hold_completed_transcript(&host, &upload);
+        let generation = || {
+            owner
+                .lock()
+                .unwrap()
+                .owner()
+                .unwrap()
+                .metadata_generation()
+                .unwrap()
+        };
+        let before = generation();
+        let request = HostCommand::VoiceStatus { note: upload.note };
+        let status = accepted(client.request(request.clone()).unwrap())
+            .voice
+            .unwrap();
         assert_eq!(
             status.text, "retain completed words",
             "C8_COMPLETION_RETRIED"
         );
+        assert_eq!(status.progress, "Transcript ready");
+        accepted(client.request(request).unwrap());
+        assert_eq!(generation(), before + 1);
+    }
+
+    #[test]
+    fn choosing_text_supersedes_unpublished_words_and_model_prompts() {
+        let _inference = inference_slot();
+        for cached in [true, false] {
+            let (_temp, host, refs) = fixture();
+            let client = host.client();
+            let (upload, wav, log) = descriptor(&client, snapshot(&host), &refs, false);
+            send(&client, &upload, &wav, &log);
+            let owner = host.owner.upgrade().unwrap();
+            if cached {
+                cache_transcript(
+                    owner.lock().unwrap().config.data_dir.as_ref().unwrap(),
+                    &upload,
+                    "unpublished words",
+                );
+            }
+            hold_completed_transcript(&host, &upload);
+            let (text_ref, grant) = transcript_choice(&client, &upload, b"my own words");
+            accepted(
+                client
+                    .request(HostCommand::ChooseTranscript {
+                        envelope: grant.envelope,
+                        note: upload.note.clone(),
+                        text_ref,
+                    })
+                    .unwrap(),
+            );
+            let status = accepted(
+                client
+                    .request(HostCommand::VoiceStatus {
+                        note: upload.note.clone(),
+                    })
+                    .unwrap(),
+            )
+            .voice
+            .unwrap();
+            assert_eq!(status.text, "my own words");
+            assert!(status.voice.original_asr_ref.is_none());
+            assert_eq!(status.progress, "Audio saved", "cached={cached}");
+            assert!(!status.awaiting_model);
+            start_transcription(&client, &upload.note);
+        }
     }
 
     include!("voice_te13_fix5_tests.rs");
