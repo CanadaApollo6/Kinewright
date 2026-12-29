@@ -2713,7 +2713,6 @@ fn plate_label(ui: &mut egui::Ui, name: &str, dot: Color32, status: &str, tip: &
         response.on_hover_text(tip);
     }
 }
-/// `type-timecode` with the frames in `text-3`, over "of <duration>".
 fn timecode_block(ui: &mut egui::Ui, time: &str, frames: &str, of: &str) {
     let font = theme::or_monospace(ui.ctx(), theme::tabular(15.0));
     let mut job = egui::text::LayoutJob::default();
