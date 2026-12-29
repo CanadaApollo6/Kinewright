@@ -182,9 +182,14 @@ const fn unzigzag(number: u64) -> i64 {
 /// Follows a read through the index by packet position.
 pub(super) struct PacketCursor {
     index: Arc<PacketIndex>,
-    at: Option<usize>,
-    began: bool,
+    state: CursorState,
     _charge: Option<LifetimeGuard>,
+}
+
+enum CursorState {
+    BeforeFirst,
+    At(usize),
+    Lost,
 }
 
 impl PacketCursor {
@@ -197,8 +202,7 @@ impl PacketCursor {
             .transpose()?;
         Ok(Self {
             index,
-            at: None,
-            began: false,
+            state: CursorState::BeforeFirst,
             _charge: charge,
         })
     }
@@ -207,20 +211,24 @@ impl PacketCursor {
     /// does not know ends its use.
     pub(super) fn follow(&mut self, position: isize) {
         let position = u64::try_from(position).unwrap_or(u64::MAX);
-        let next = if self.began {
-            self.at.map(|at| at + 1)
-        } else {
-            Some(self.index.ends.partition_point(|(at, _)| *at < position))
+        let ends = &self.index.ends;
+        let next = match self.state {
+            CursorState::BeforeFirst => ends.partition_point(|(at, _)| *at < position),
+            CursorState::At(at) => at + 1,
+            CursorState::Lost => return,
         };
-        self.began = true;
-        self.at = next.filter(|next| {
-            (self.index.ends.get(*next)).is_some_and(|(expected, _)| *expected == position)
-        });
+        self.state = match ends.get(next) {
+            Some(&(expected, _)) if expected == position => CursorState::At(next),
+            _ => CursorState::Lost,
+        };
     }
 
     /// The sample number just after the last packet noted.
     pub(super) fn end(&self) -> Option<i64> {
-        self.index.ends.get(self.at?).map(|(_, end)| *end)
+        match self.state {
+            CursorState::At(at) => Some(self.index.ends[at].1),
+            CursorState::BeforeFirst | CursorState::Lost => None,
+        }
     }
 }
 
