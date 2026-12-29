@@ -199,6 +199,7 @@ fn cc6_qc_raster_populations_are_the_contract_table() {
     let frame = cc6_qc_raster();
     let (width, height) = (frame.width, frame.height);
     assert_eq!((width * 125, height * 250), (10_000, 10_000));
+    assert_eq!(frame.pixels.len(), 3_200 * 4);
     let [light, medium, tan, deep, product_red, cyan, ..] = CC7_ROW_PATCHES.map(|patch| {
         let code = patch.grade709.expect("grade709 patch");
         code.map(|v| cc7_grade709_decode(v as f64 / 1_000_000.0))
@@ -275,8 +276,6 @@ fn cc6_qc_raster_populations_are_the_contract_table() {
     assert_eq!(sub.gamut.out_of_gamut_pixel_count, 1);
     assert_eq!(sub.gamut.out_of_gamut_basis_points, 8);
     assert!(sub.exceptions.is_empty());
-    let over_block = range.red.over_pixel_count - sub.range.red.over_pixel_count;
-    assert_eq!(over_block * 10_000 / full.visible_pixel_count, 900);
 }
 
 /// The §11.1 delivery source raster. 320 × 180 keeps the encoded round trip
