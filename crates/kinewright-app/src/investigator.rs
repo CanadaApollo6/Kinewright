@@ -382,7 +382,7 @@ enum Discovery {
 pub(crate) struct HarnessProbes {
     pub(crate) updates: Receiver<HarnessUpdate>,
     requests: Sender<Discovery>,
-    checking: Option<AgentHarnessChoice>,
+    checking: Vec<AgentHarnessChoice>,
 }
 
 impl HarnessProbes {
@@ -397,7 +397,10 @@ impl HarnessProbes {
 
     pub(crate) fn with_detector(
         ctx: &egui::Context,
-        detect: fn(AgentHarnessChoice) -> Option<kinewright_core::HarnessInfo>,
+        detect: impl Fn(AgentHarnessChoice) -> Option<kinewright_core::HarnessInfo>
+        + std::panic::RefUnwindSafe
+        + Send
+        + 'static,
     ) -> std::io::Result<Self> {
         let (sender, updates) = unbounded();
         let (requests, pending) = unbounded();
@@ -405,50 +408,61 @@ impl HarnessProbes {
         std::thread::Builder::new()
             .name("kinewright-harness-probes".into())
             .spawn(move || {
-                for request in pending {
-                    if let Discovery::Director(choice) = request {
-                        let result = HarnessUpdate::Checked(choice, Box::new(detect(choice)));
-                        if sender.send(result).is_err() {
-                            return;
+                let probe = |choice| std::panic::catch_unwind(|| detect(choice)).map(Box::new);
+                for first in &pending {
+                    let mut batch = std::iter::once(first).chain(pending.try_iter()).peekable();
+                    while let Some(request) = batch.next() {
+                        if matches!(request, Discovery::Settings)
+                            && matches!(batch.peek(), Some(Discovery::Settings))
+                        {
+                            continue;
                         }
-                        ctx.request_repaint();
-                        continue;
-                    }
-                    for choice in AgentHarnessChoice::ALL {
-                        let result = HarnessUpdate::Detected(choice, Box::new(detect(choice)));
-                        if sender.send(result).is_err() {
-                            return;
+                        if let Discovery::Director(choice) = request {
+                            let checked =
+                                HarnessUpdate::Checked(choice, probe(choice).map_err(|_| ()));
+                            if sender.send(checked).is_err() {
+                                return;
+                            }
+                            ctx.request_repaint();
+                            continue;
                         }
-                        ctx.request_repaint();
-                    }
-                    if matches!(request, Discovery::Startup) {
-                        let catalogs = sender.clone();
-                        let repaint = ctx.clone();
-                        let _ = std::thread::Builder::new()
-                            .name("kinewright-model-catalogs".into())
-                            .spawn(move || {
-                                crate::chat_ui::load_harness_catalogs(&catalogs, &repaint);
-                            });
+                        for choice in AgentHarnessChoice::ALL {
+                            if let Ok(info) = probe(choice) {
+                                if sender.send(HarnessUpdate::Detected(choice, info)).is_err() {
+                                    return;
+                                }
+                                ctx.request_repaint();
+                            }
+                        }
+                        if matches!(request, Discovery::Startup) {
+                            let catalogs = sender.clone();
+                            let repaint = ctx.clone();
+                            let _ = std::thread::Builder::new()
+                                .name("kinewright-model-catalogs".into())
+                                .spawn(move || {
+                                    crate::chat_ui::load_harness_catalogs(&catalogs, &repaint);
+                                });
+                        }
                     }
                 }
             })?;
         Ok(Self {
             updates,
             requests,
-            checking: None,
+            checking: Vec::new(),
         })
     }
 
-    pub(crate) fn checking(&self) -> Option<AgentHarnessChoice> {
-        self.checking
+    pub(crate) fn checking(&self, choice: AgentHarnessChoice) -> bool {
+        self.checking.contains(&choice)
     }
 
     pub(crate) fn check_director(&mut self, choice: AgentHarnessChoice) -> bool {
-        if self.checking.is_none() {
+        if !self.checking(choice) {
             if self.requests.send(Discovery::Director(choice)).is_err() {
                 return false;
             }
-            self.checking = Some(choice);
+            self.checking.push(choice);
         }
         true
     }
@@ -456,8 +470,8 @@ impl HarnessProbes {
     pub(crate) fn drain(&mut self) -> impl Iterator<Item = HarnessUpdate> + '_ {
         let checking = &mut self.checking;
         self.updates.try_iter().inspect(move |update| {
-            if matches!(update, HarnessUpdate::Checked(..)) {
-                *checking = None;
+            if let HarnessUpdate::Checked(choice, _) = update {
+                checking.retain(|item| item != choice);
             }
         })
     }

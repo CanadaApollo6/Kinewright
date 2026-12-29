@@ -34,6 +34,14 @@ pub(crate) struct SettingsSheet {
     specialist_error: Option<String>,
 }
 impl SettingsSheet {
+    pub(crate) fn check_failed(&mut self, choice: AgentHarnessChoice) {
+        if let DirectorStatus::Set(selection) = &self.status
+            && director_harness(selection) == Some(choice)
+        {
+            self.error = Some("Could not check the local sign-in right now.".into());
+        }
+    }
+
     fn read(folder: Option<&Path>) -> Self {
         Self {
             choices: director_choices(),
@@ -98,7 +106,7 @@ impl KinewrightApp {
         if self.settings_sheet.is_some() {
             return;
         }
-        self.reload_settings_sheet();
+        self.load_settings_sheet();
         if let Some(probes) = &self.harness_probes {
             probes.refresh_detection();
         }
@@ -151,12 +159,12 @@ impl KinewrightApp {
         }
     }
 
-    pub(crate) fn reload_settings_sheet(&mut self) {
+    pub(crate) fn load_settings_sheet(&mut self) {
         self.settings_sheet = Some(SettingsSheet::read(director_folder().as_deref()));
     }
 
     pub(crate) fn check_director_readiness(&mut self) {
-        self.reload_settings_sheet();
+        self.load_settings_sheet();
         let (Some(view), Some(probes)) = (&mut self.settings_sheet, &mut self.harness_probes)
         else {
             return;
@@ -165,7 +173,7 @@ impl KinewrightApp {
             && let Some(choice) = director_harness(selection)
             && !probes.check_director(choice)
         {
-            view.error = Some("Could not check the local sign-in right now.".into());
+            view.check_failed(choice);
         }
     }
 
@@ -364,14 +372,14 @@ impl KinewrightApp {
             let checking = self
                 .harness_probes
                 .as_ref()
-                .and_then(crate::investigator::HarnessProbes::checking);
-            let label = if checking == Some(choice) {
+                .is_some_and(|p| p.checking(choice));
+            let label = if checking {
                 "Checking…"
             } else {
                 "Check again"
             };
             ui.add_enabled(
-                self.harness_probes.is_some() && checking.is_none(),
+                self.harness_probes.is_some() && !checking,
                 egui::Button::new(label),
             )
             .clicked()
@@ -420,42 +428,45 @@ impl KinewrightApp {
             AgentHarnessChoice::from_key(key).map(|choice| choice.label().to_owned())
         });
         let mut harness_changed = None;
-        picker(
-            ui,
-            "investigator-harness",
-            selected.as_deref().unwrap_or("Automatic"),
-            |ui| {
-                if ui
-                    .selectable_value(&mut picked, None, "Automatic")
-                    .changed()
-                {
-                    harness_changed = Some(None);
-                }
-                for choice in AgentHarnessChoice::ALL {
-                    let state = &self.harness[choice.index()];
-                    let status = match (&state.info, state.detected) {
-                        (Some(info), _) => format!(
-                            "{} · {}",
-                            authentication_label(info.authentication),
-                            info.version.as_deref().unwrap_or("version unknown")
-                        ),
-                        (None, true) => "not detected".to_owned(),
-                        (None, false) => "detecting…".to_owned(),
-                    };
-                    let value = Some(choice.key().to_owned());
+        ui.horizontal(|ui| {
+            field_label(ui, "Provider");
+            picker(
+                ui,
+                "investigator-harness",
+                selected.as_deref().unwrap_or("Automatic"),
+                |ui| {
                     if ui
-                        .selectable_value(
-                            &mut picked,
-                            value.clone(),
-                            format!("{} ({status})", choice.label()),
-                        )
+                        .selectable_value(&mut picked, None, "Automatic")
                         .changed()
                     {
-                        harness_changed = Some(value);
+                        harness_changed = Some(None);
                     }
-                }
-            },
-        );
+                    for choice in AgentHarnessChoice::ALL {
+                        let state = &self.harness[choice.index()];
+                        let status = match (&state.info, state.detected) {
+                            (Some(info), _) => format!(
+                                "{} · {}",
+                                authentication_label(info.authentication),
+                                info.version.as_deref().unwrap_or("version unknown")
+                            ),
+                            (None, true) => "not detected".to_owned(),
+                            (None, false) => "detecting…".to_owned(),
+                        };
+                        let value = Some(choice.key().to_owned());
+                        if ui
+                            .selectable_value(
+                                &mut picked,
+                                value.clone(),
+                                format!("{} ({status})", choice.label()),
+                            )
+                            .changed()
+                        {
+                            harness_changed = Some(value);
+                        }
+                    }
+                },
+            );
+        });
         if let Some(harness) = harness_changed {
             self.update_investigator_settings(|settings| settings.harness.clone_from(&harness));
             self.commit_investigator_settings();
@@ -779,7 +790,7 @@ mod tests {
         crate::ja1_attachment::SCHEDULER_SETTINGS
             .with(|folder| *folder.borrow_mut() = Some(temp.root().into()));
         let (mut app, _engine) = in1_harness(kinewright_core::Document::default());
-        app.reload_settings_sheet();
+        app.load_settings_sheet();
         assert_eq!(
             app.settings_sheet.as_ref().unwrap().specialist_status,
             SpecialistStatus::Set(SpecialistChoice::SameAsDirector)
@@ -818,7 +829,7 @@ mod tests {
                 .unwrap(),
         );
         app.choose_specialist(&specific);
-        app.reload_settings_sheet();
+        app.load_settings_sheet();
         assert_eq!(
             app.settings_sheet.as_ref().unwrap().specialist_status,
             SpecialistStatus::Set(specific)
@@ -944,7 +955,6 @@ mod tests {
             .max_by_key(|s| specialist_label(s).len())
             .unwrap();
         let label = specialist_label(&specialist);
-        app.open_settings();
         app.choose_specialist(&SpecialistChoice::Specific(specialist));
         for size in [
             egui::vec2(1280.0, 720.0),
@@ -991,8 +1001,6 @@ mod tests {
             return;
         }
         let ctx = egui::Context::default();
-        assert!(HarnessProbes::start(&ctx, false).is_none());
-        assert!(HarnessProbes::start(&ctx, true).is_none());
         let (mut first, _engine) = in1_harness(kinewright_core::Document::default());
         first.open_settings();
         first.choose_director(&director_choices()[0]);
@@ -1029,25 +1037,82 @@ mod tests {
             let detected: Vec<_> = updates
                 .into_iter()
                 .map(|update| {
-                    let (HarnessUpdate::Detected(choice, info)
-                    | HarnessUpdate::Checked(choice, info)) = update
-                    else {
-                        panic!("opening Settings requested a catalog");
+                    let (choice, manual, info) = match update {
+                        HarnessUpdate::Detected(choice, info) => (choice, false, info),
+                        HarnessUpdate::Checked(choice, Ok(info)) => (choice, true, info),
+                        _ => panic!("unexpected result from Settings"),
                     };
                     assert_ne!(info.unwrap().version.unwrap(), ui_thread);
-                    choice
+                    (choice, manual)
                 })
                 .collect();
-            let mut expected = AgentHarnessChoice::ALL.repeat(openings);
+            let mut expected = AgentHarnessChoice::ALL
+                .map(|choice| (choice, false))
+                .repeat(openings);
             if openings == 2 {
                 expected.insert(
                     AgentHarnessChoice::ALL.len(),
-                    director_harness(&director_choices()[0]).unwrap(),
+                    (director_harness(&director_choices()[0]).unwrap(), true),
                 );
             }
             assert_eq!(detected, expected);
             in1_shutdown(app);
         }
+    }
+
+    #[test]
+    fn manual_checks_survive_a_switch_a_failed_check_and_rapid_reopens() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let ctx = egui::Context::default();
+        let (entered, waiting) = crossbeam_channel::bounded(1);
+        let (resume, latch) = crossbeam_channel::bounded(1);
+        let calls = AtomicUsize::new(0);
+        let mut probes = HarnessProbes::with_detector(&ctx, move |_| {
+            match calls.fetch_add(1, Ordering::Relaxed) {
+                0 => {
+                    entered.send(()).unwrap();
+                    latch.recv().unwrap();
+                    panic!("fixture failed to detect the first provider");
+                }
+                2 => {
+                    entered.send(()).unwrap();
+                    latch.recv().unwrap();
+                }
+                _ => {}
+            }
+            None
+        })
+        .unwrap();
+        let [first, second, ..] = AgentHarnessChoice::ALL;
+        let wait = || {
+            waiting
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+        };
+        assert!(probes.check_director(first));
+        wait();
+        assert!(probes.check_director(second));
+        assert!(probes.check_director(first));
+        for _ in 0..6 {
+            probes.refresh_detection();
+        }
+        assert!(probes.checking(first) && probes.checking(second));
+        resume.send(()).unwrap();
+        wait();
+        let ready: Vec<_> = probes.drain().collect();
+        assert!(matches!(ready.as_slice(), [
+            HarnessUpdate::Checked(a, Err(())), HarnessUpdate::Checked(b, Ok(_))
+        ] if *a == first && *b == second));
+        assert!(!probes.checking(first) && !probes.checking(second));
+        assert!(probes.check_director(first));
+        resume.send(()).unwrap();
+        let mut rest = probes.updates.clone().into_iter();
+        drop(probes);
+        for choice in AgentHarnessChoice::ALL {
+            assert!(matches!(rest.next(), Some(HarnessUpdate::Detected(c,_)) if c == choice));
+        }
+        assert!(matches!(rest.next(), Some(HarnessUpdate::Checked(c,Ok(_))) if c == first));
+        assert!(rest.next().is_none());
     }
 
     #[test]

@@ -278,7 +278,7 @@ pub(crate) enum HarnessUpdate {
     /// One harness's CLI, or `None` when it is not installed. Always sent,
     /// so the card can stop saying "detecting" either way.
     Detected(AgentHarnessChoice, Box<Option<HarnessInfo>>),
-    Checked(AgentHarnessChoice, Box<Option<HarnessInfo>>),
+    Checked(AgentHarnessChoice, Result<Box<Option<HarnessInfo>>, ()>),
     /// One harness's model catalog, and (Codex only) the CLI config's
     /// default model.
     Catalog(
@@ -304,7 +304,8 @@ pub(crate) fn apply_harness_update(
     update: HarnessUpdate,
 ) {
     match update {
-        HarnessUpdate::Detected(choice, info) | HarnessUpdate::Checked(choice, info) => {
+        HarnessUpdate::Checked(_, Err(())) => {}
+        HarnessUpdate::Detected(choice, info) | HarnessUpdate::Checked(choice, Ok(info)) => {
             let state = &mut harness[choice.index()];
             state.info = *info;
             state.detected = true;

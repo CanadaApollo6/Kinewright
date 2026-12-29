@@ -393,7 +393,7 @@ fn s3_c10_settings_choose_director_then_revise_uses_it() {
     let ctx = egui::Context::default();
     crate::theme::install(&ctx);
     let settings = |app: &mut KinewrightApp| {
-        app.reload_settings_sheet();
+        app.load_settings_sheet();
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
             app.show_director_settings(ui);
         });
