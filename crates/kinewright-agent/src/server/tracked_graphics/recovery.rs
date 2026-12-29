@@ -224,7 +224,6 @@ impl<'a> Recovery<'a> {
         !self.trail.is_empty()
     }
 
-    /// A nearby match still has to beat lookalikes seen before the loss or on this frame.
     pub(super) fn uncontested(
         &self,
         image: &RgbaImage,
