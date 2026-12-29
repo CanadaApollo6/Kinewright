@@ -5068,6 +5068,9 @@ impl KinewrightApp {
     }
 
     fn panel_layout(&mut self, ui: &mut egui::Ui) {
+        const MIN_MONITOR_WIDTH: f32 = 340.0;
+        const MIN_CHAT_WIDTH: f32 = 240.0;
+
         let mut strip_open = self.show_material_strip
             || self
                 .focused()
@@ -5124,25 +5127,25 @@ impl KinewrightApp {
         }
         self.show_thread_rail = thread_rail_open;
         self.show_media_rail = media_rail_open;
-        egui::Panel::right("monitor-dock")
-            .default_size(460.0)
-            .min_size(340.0)
+        egui::Panel::right("agent-rail")
+            .default_size(300.0)
+            .min_size(MIN_CHAT_WIDTH)
+            .max_size((ui.available_width() - MIN_MONITOR_WIDTH).max(MIN_CHAT_WIDTH))
             .resizable(true)
-            .frame(
-                egui::Frame::new()
-                    .fill(color::PANEL)
-                    .inner_margin(egui::Margin::same(theme::margin(space::TWO))),
-            )
+            .frame(theme::panel_frame())
             .show(ui, |ui| {
-                self.monitor_dock(ui);
+                egui::ScrollArea::both()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.agent_panel(ui));
             });
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(color::PANEL)
-                    .inner_margin(egui::Margin::same(theme::margin(space::THREE))),
-            )
-            .show(ui, |ui| self.agent_panel(ui));
+            .frame(theme::panel_frame().fill(color::CANVAS))
+            .show(ui, |ui| {
+                if ui.available_width() < 600.0 {
+                    ui.spacing_mut().item_spacing.x = space::ONE;
+                }
+                self.monitor_dock(ui);
+            });
         self.matte_overlay.expire_unreported();
     }
 
@@ -5161,10 +5164,16 @@ impl KinewrightApp {
             ui.selectable_value(&mut focused, true, "Inspector");
         });
         ui.data_mut(|d| d.insert_temp(id, focused));
+        let transport = |app: &mut Self, ui: &mut egui::Ui| {
+            egui::ScrollArea::horizontal()
+                .id_salt("monitor-transport")
+                .auto_shrink([false, true])
+                .show(ui, |ui| app.transport(ui));
+        };
         if focused {
             let height = (ui.available_height() * 0.34).clamp(96.0, 320.0);
             self.program_viewer(ui, height);
-            self.transport(ui);
+            transport(self, ui);
             ui.separator();
             self.inspector_dock(ui);
         } else {
@@ -5173,10 +5182,9 @@ impl KinewrightApp {
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     self.preview(ui);
+                    transport(self, ui);
                     ui.separator();
                     self.color_scopes_panel(ui);
-                    ui.separator();
-                    self.transport(ui);
                     ui.separator();
                     self.inspector_dock(ui);
                 });
@@ -6370,6 +6378,66 @@ mod bl1_save_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn monitor_layout_keeps_program_central_when_the_editor_resizes() {
+        use crate::graphic_copy_ui::tests::Bench;
+        use eframe::egui;
+
+        let mut bench = Bench::new();
+        bench.app.show_material_strip = true;
+        bench.show_picture([160, 90]);
+        for screen in [egui::vec2(1600.0, 960.0), egui::vec2(1100.0, 700.0)] {
+            bench.screen = screen;
+            for _ in 0..3 {
+                bench.frame(Vec::new(), super::KinewrightApp::panel_layout);
+            }
+            let picture = bench.rect("program_picture").unwrap();
+            let composer = bench.rect("agent-composer").unwrap();
+            let timeline = bench.rect("timeline_canvas").unwrap();
+            assert!(!bench.shows("SOURCE"));
+            assert!(picture.width() > screen.x * 0.4, "{picture:?}");
+            assert!((picture.center().x - screen.x / 2.0).abs() < screen.x * 0.1);
+            assert!((picture.aspect_ratio() - 16.0 / 9.0).abs() < 0.001);
+            assert!(picture.right() < composer.left() && composer.right() <= screen.x);
+            assert!(picture.bottom() < timeline.top() && composer.bottom() < timeline.top());
+        }
+    }
+
+    #[test]
+    fn monitor_layout_chat_drag_keeps_room_for_both_panels() {
+        use crate::graphic_copy_ui::tests::Bench;
+        use eframe::egui;
+
+        let mut bench = Bench::new();
+        bench.show_picture([160, 90]);
+        let layout = super::KinewrightApp::panel_layout;
+        bench.screen = egui::vec2(1600.0, 960.0);
+        for _ in 0..3 {
+            bench.frame(Vec::new(), layout);
+        }
+        let start = bench.rect("agent-composer").unwrap();
+        bench.drag(egui::pos2(1300.0, 160.0), egui::pos2(1590.0, 160.0), layout);
+        let narrow = bench.rect("agent-composer").unwrap();
+        assert!(
+            (narrow.left() - start.left() - 60.0).abs() < 1.0,
+            "{narrow:?}"
+        );
+        bench.drag(egui::pos2(1360.0, 160.0), egui::pos2(200.0, 160.0), layout);
+        let wide = bench.rect("agent-composer").unwrap();
+        assert!(wide.left() < start.left() - 300.0);
+        bench.screen = egui::vec2(1000.0, 700.0);
+        for _ in 0..3 {
+            bench.frame(Vec::new(), layout);
+        }
+        let compact = bench.rect("agent-composer").unwrap();
+        let picture = bench.rect("program_picture").unwrap();
+        assert!(
+            picture.width() >= 270.0 && picture.right() < compact.left(),
+            "{picture:?}"
+        );
+        assert!((compact.left() - wide.left()).abs() < 1.0 && compact.right() <= bench.screen.x);
+    }
+
     #[track_caller]
     pub(super) fn wait_for_worker<T>(receiver: &std::sync::mpsc::Receiver<T>) -> T {
         receiver

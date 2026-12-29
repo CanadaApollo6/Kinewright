@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use eframe::egui;
 use kinewright_core::{
-    Clip, DeliveryLane, Effect, EffectId, EffectUniform, IncidentObservation, IncidentSubject,
-    LabelIncident, MatteParams, MatteWindowParams, MediaKind, Operation, ThreePointMode, TimeCode,
-    TimelineRevision, TrackId, TrackKind, mask_window_reach,
+    AssetId, Clip, DeliveryLane, Effect, EffectId, EffectUniform, IncidentObservation,
+    IncidentSubject, LabelIncident, MatteParams, MatteWindowParams, MediaKind, Operation,
+    ThreePointMode, TimeCode, TimelineRevision, TrackId, TrackKind, mask_window_reach,
 };
 
 use crate::{
@@ -27,7 +27,7 @@ use crate::{
         paint_source_status, should_display_source_texture, source_access_is_allowed,
         source_display_state, source_edit_controls_are_enabled,
     },
-    theme::{self, color, radius, space, type_size},
+    theme::{self, color, radius, size, space, type_size},
 };
 
 /// What one painted viewer frame occupies on screen.
@@ -906,44 +906,92 @@ fn matte_overlay_context_for(
     })
 }
 
+fn source_caption(
+    ui: &mut egui::Ui,
+    name: &str,
+    state: crate::media_workflow::SourceDisplayState,
+) -> egui::Response {
+    let compact = ui.available_width() < 240.0;
+    let close = ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), size::CONTROL_HEIGHT),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            let label = egui::RichText::new("Close Source").font(theme::medium(type_size::CAPTION));
+            let close = ui.button(label);
+            if close.has_focus() {
+                ui.painter().rect_stroke(
+                    close.rect,
+                    radius::SM,
+                    theme::input_stroke(true),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                if !compact {
+                    paint_source_status(ui, state);
+                }
+                ui.add(
+                    egui::Label::new(egui::RichText::new(name).color(color::TEXT_MUTED)).truncate(),
+                );
+            });
+            close
+        },
+    );
+    if compact {
+        paint_source_status(ui, state);
+    }
+    close.inner
+}
+
 impl KinewrightApp {
-    /// The monitor dock deliberately keeps Source and Program side by side.
-    /// Source is a frame-accurate still/scrub monitor backed by `VisualCache`;
-    /// Program remains the live project playback output.
     #[allow(clippy::cast_precision_loss)]
     pub(crate) fn preview(&mut self, ui: &mut egui::Ui) {
         let available = ui.available_size();
-        let (width_px, height_px) = self.focused().view().resolution;
+        let (width_px, height_px) = self.program_document().resolution;
         let aspect = height_px.max(1) as f32 / width_px.max(1) as f32;
-        let panel_width = ((available.x - space::TWO) / 2.0).max(120.0);
-        let frame_height = (panel_width * aspect).clamp(112.0, (available.y * 0.46).max(112.0));
-        ui.columns(2, |columns| {
-            self.source_viewer(&mut columns[0], frame_height);
-            self.program_viewer(&mut columns[1], frame_height);
+        let well_height = |width: f32, limit: f32| {
+            let inset = 2.0 * space::FOUR;
+            ((width - inset) * aspect + inset).clamp(112.0, limit.max(112.0))
+        };
+        let Some(source) = self.focused().selected_asset else {
+            let controls = 2.0 * size::CONTROL_HEIGHT
+                + size::TRANSPORT_HEIGHT
+                + 5.0 * ui.spacing().item_spacing.y;
+            self.program_viewer(ui, well_height(available.x, available.y - controls));
+            return;
+        };
+        let limit = available.y * 0.46;
+        if available.x < 260.0 {
+            let height = well_height(available.x, limit);
+            self.program_viewer(ui, height);
+            self.source_viewer(ui, None, source, height);
+            return;
+        }
+        ui.columns_const(|[left, right]| {
+            let height = well_height(left.available_width(), limit);
+            self.program_viewer(right, height);
+            self.source_viewer(left, Some(right), source, height);
         });
     }
 
-    #[allow(clippy::cast_precision_loss)]
-    fn source_viewer(&mut self, ui: &mut egui::Ui, frame_height: f32) {
+    fn source_viewer(
+        &mut self,
+        ui: &mut egui::Ui,
+        destinations: Option<&mut egui::Ui>,
+        asset_id: AssetId,
+        frame_height: f32,
+    ) {
         let available_width = ui.available_width();
-        let Some(asset_id) = self.focused().selected_asset else {
-            Self::paint_empty_viewer(
-                ui,
-                egui::vec2(available_width, frame_height),
-                "SOURCE",
-                "Select an asset to cue Source",
-                color::TEXT_MUTED,
-            );
-            return;
-        };
         let Some(asset) = self.focused().document.asset(asset_id).cloned() else {
             self.focused_mut().reconcile_source_state();
-            Self::paint_empty_viewer(
+            Self::paint_viewer_frame(
                 ui,
                 egui::vec2(available_width, frame_height),
                 "SOURCE",
+                None,
                 "Source asset is no longer in this project",
                 color::STATUS_DANGER,
+                egui::Sense::hover(),
             );
             return;
         };
@@ -962,11 +1010,6 @@ impl KinewrightApp {
             .clamp(0, asset.duration.0.saturating_sub(1).max(0));
         self.focused_mut().source_position = TimeCode(source_position);
 
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("SOURCE").font(theme::semibold(type_size::CAPTION)));
-            ui.colored_label(color::TEXT_MUTED, &asset.name);
-            paint_source_status(ui, source_state);
-        });
         let source_texture = if source_access_allowed
             && matches!(asset.kind, MediaKind::Video | MediaKind::AudioVideo)
         {
@@ -1004,7 +1047,20 @@ impl KinewrightApp {
             },
             egui::Sense::hover(),
         );
-        self.source_controls(ui, &asset, source_state, revalidation_pending);
+        if source_caption(ui, &asset.name, source_state).clicked() {
+            let session = self.focused_mut();
+            session.selected_asset = None;
+            session.reconcile_source_state();
+            let session_id = session.id;
+            if crate::media_workflow::cancel_pending_source_edit_for_session(
+                &mut self.pending_source_edit,
+                session_id,
+            ) {
+                "Source edit canceled".clone_into(&mut self.status);
+            }
+            return;
+        }
+        self.source_controls(ui, destinations, &asset, source_state, revalidation_pending);
     }
 
     pub(crate) fn program_viewer(&mut self, ui: &mut egui::Ui, frame_height: f32) {
@@ -1647,24 +1703,6 @@ impl KinewrightApp {
         Some(texture)
     }
 
-    fn paint_empty_viewer(
-        ui: &mut egui::Ui,
-        size: egui::Vec2,
-        label: &str,
-        message: &str,
-        message_color: egui::Color32,
-    ) {
-        Self::paint_viewer_frame(
-            ui,
-            size,
-            label,
-            None,
-            message,
-            message_color,
-            egui::Sense::hover(),
-        );
-    }
-
     fn paint_viewer_frame(
         ui: &mut egui::Ui,
         size: egui::Vec2,
@@ -1681,7 +1719,7 @@ impl KinewrightApp {
         theme::paint_caps(
             &painter,
             rect.left_top() + egui::vec2(space::TWO, space::TWO),
-            egui::Align2::LEFT_TOP,
+            egui::Align2::LEFT_CENTER,
             label,
             color::TEXT_MUTED,
         );
@@ -1737,6 +1775,7 @@ impl KinewrightApp {
     fn source_controls(
         &mut self,
         ui: &mut egui::Ui,
+        destinations: Option<&mut egui::Ui>,
         asset: &kinewright_core::MediaAsset,
         source_state: crate::media_workflow::SourceDisplayState,
         revalidation_pending: bool,
@@ -1762,7 +1801,7 @@ impl KinewrightApp {
             );
         }
         ui.add_enabled_ui(!revalidation_pending, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.small_button("−1").clicked() {
                     source_position = source_position.saturating_sub(1);
                 }
@@ -1771,12 +1810,14 @@ impl KinewrightApp {
                 }
                 ui.label(format!("Frame {source_position}/{max_frame}"));
             });
+            let room = (ui.available_width() - 52.0).max(space::EIGHT);
+            ui.spacing_mut().slider_width = ui.spacing().slider_width.min(room);
             ui.add(
                 egui::Slider::new(&mut source_position, 0..=max_frame)
                     .text("Source")
                     .show_value(false),
             );
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("Mark In").clicked() && duration > 0 {
                     source_in = source_position.min(duration.saturating_sub(1));
                     source_out = source_out.max(source_in.saturating_add(1)).min(duration);
@@ -1786,17 +1827,24 @@ impl KinewrightApp {
                         .saturating_add(1)
                         .clamp(source_in.saturating_add(1), duration);
                 }
-                ui.label("In");
-                ui.add(egui::DragValue::new(&mut source_in).range(0..=max_frame));
-                ui.label("Out");
-                ui.add(egui::DragValue::new(&mut source_out).range(1..=duration.max(1)));
+                ui.add(
+                    egui::DragValue::new(&mut source_in)
+                        .prefix("In ")
+                        .range(0..=max_frame),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut source_out)
+                        .prefix("Out ")
+                        .range(1..=duration.max(1)),
+                );
             });
             if duration > 0 {
                 source_in = source_in.clamp(0, max_frame);
                 source_out = source_out.clamp(source_in.saturating_add(1), duration);
             }
-
-            ui.separator();
+        });
+        let destinations = destinations.unwrap_or(ui);
+        destinations.add_enabled_ui(!revalidation_pending, |ui| {
             ui.label(
                 egui::RichText::new("PATCH DESTINATIONS").font(theme::semibold(type_size::CAPTION)),
             );
@@ -1836,7 +1884,7 @@ impl KinewrightApp {
             session.source_video_target = video_target;
             session.source_audio_target = audio_target;
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 for (label, mode) in [
                     ("Insert", ThreePointMode::Insert),
                     ("Overwrite", ThreePointMode::Overwrite),
