@@ -20,9 +20,7 @@ use std::path::{Path, PathBuf};
 use crate::{
     app::KinewrightApp,
     chat_ui::{AgentHarnessChoice, authentication_label},
-    investigator::{
-        harness_disabled_by_one_strike, investigator_config_path, note_settings_window,
-    },
+    investigator::{harness_disabled_by_one_strike, investigator_config_path},
     theme::{self, color, radius, size, space, type_size},
 };
 
@@ -99,53 +97,58 @@ fn set_provider_enabled(ctx: &egui::Context, harness: AgentHarnessChoice, enable
 }
 
 impl KinewrightApp {
-    pub(crate) fn show_settings_dialog(&mut self, ctx: &egui::Context) {
-        // The closed-to-open edge re-runs harness detection (IN2 §2.2 rule 7).
-        note_settings_window(self.settings_open);
-        if !self.settings_open {
+    pub(crate) fn open_settings(&mut self) {
+        if self.director_setting.is_some() {
             return;
         }
-        let was_open = self.settings_open;
-        // The Director section reads S4's setting once per opening; nothing
-        // here detects, launches or calls a provider.
+        self.refresh_director_setting();
+        if let Some(probes) = &mut self.harness_probes {
+            probes.refresh_detection();
+        }
+    }
+
+    pub(crate) fn show_settings_dialog(&mut self, ctx: &egui::Context) {
         if self.director_setting.is_none() {
-            self.refresh_director_setting();
+            return;
         }
         let mut open = true;
+        let bounds = ctx.content_rect().shrink(space::FOUR);
+        let frame = egui::Frame::window(&ctx.global_style())
+            .fill(color::CANVAS)
+            .inner_margin(egui::Margin::symmetric(
+                theme::margin(space::FOUR),
+                theme::margin(space::THREE),
+            ));
         egui::Window::new("Settings")
             .open(&mut open)
             .collapsible(false)
-            .resizable(false)
+            .frame(frame)
+            .fixed_size(bounds.size().min(egui::vec2(512.0, 800.0)))
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .vscroll(true)
             .show(ctx, |ui| {
-                ui.set_width(440.0);
                 self.show_director_settings(ui);
-                ui.add_space(space::TWO);
+                ui.add(egui::Separator::default().spacing(space::FOUR));
                 self.show_specialist_settings(ui);
-                ui.add_space(space::TWO);
+                ui.add(egui::Separator::default().spacing(space::FOUR));
                 self.show_investigator_settings(ui);
-                ui.add_space(space::TWO);
+                ui.add(egui::Separator::default().spacing(space::FOUR));
                 self.show_speech_model_settings(ui);
-                ui.add_space(space::TWO);
+                ui.add(egui::Separator::default().spacing(space::FOUR));
                 ui.label(theme::caps_label("PROVIDERS", color::TEXT_MUTED));
                 ui.add_space(space::ONE);
-                egui::ScrollArea::vertical()
-                    .max_height(360.0)
-                    .show(ui, |ui| {
-                        for harness in AgentHarnessChoice::ALL {
-                            provider_card(
-                                ui,
-                                harness,
-                                self.harness[harness.index()].info.as_ref(),
-                                self.harness[harness.index()].detected,
-                                harness.install_url(),
-                            );
-                            ui.add_space(space::ONE);
-                        }
-                    });
+                for harness in AgentHarnessChoice::ALL {
+                    let state = &self.harness[harness.index()];
+                    provider_card(
+                        ui,
+                        harness,
+                        state.info.as_ref(),
+                        state.detected,
+                        harness.install_url(),
+                    );
+                }
             });
-        self.settings_open = open;
-        if was_open && !open {
+        if !open {
             self.director_setting = None;
             self.commit_investigator_settings();
         }
@@ -170,6 +173,10 @@ impl KinewrightApp {
         let DirectorStatus::Set(selection) = &view.status else {
             return;
         };
+        let Some(probes) = &self.harness_probes else {
+            return;
+        };
+        let detect = probes.detect;
         let Some(choice) = director_harness(selection) else {
             return;
         };
@@ -191,7 +198,7 @@ impl KinewrightApp {
             .spawn(move || {
                 let _guard = guard;
                 // Only local --version and login/auth status; never model discovery or a session.
-                let _ = sender.send((choice, crate::chat_ui::detect_harness(choice)));
+                let _ = sender.send((choice, detect(choice)));
             }) {
             Ok(_) => view.check = Some(receiver),
             Err(_) => view.error = Some("Could not check the local sign-in right now.".into()),
@@ -253,10 +260,12 @@ impl KinewrightApp {
                 }
             }
             ui.horizontal(|ui| {
-                ui.label("Provider");
-                egui::ComboBox::from_id_salt("director-provider")
-                    .selected_text(current.map_or("Not chosen", |d| d.connector.as_str()))
-                    .show_ui(ui, |ui| {
+                field_label(ui, "Provider");
+                picker(
+                    ui,
+                    "director-provider",
+                    current.map_or("Not chosen", |d| d.connector.as_str()),
+                    |ui| {
                         for connector in &connectors {
                             let selected =
                                 current.is_some_and(|d| d.connector.as_str() == *connector);
@@ -268,27 +277,24 @@ impl KinewrightApp {
                                     .cloned();
                             }
                         }
-                    });
+                    },
+                );
             });
             if let Some(current) = current {
                 ui.horizontal(|ui| {
-                    ui.label("Model");
-                    egui::ComboBox::from_id_salt("director-model")
-                        .selected_text(current.model.as_str())
-                        .show_ui(ui, |ui| {
-                            for choice in view
-                                .choices
-                                .iter()
-                                .filter(|choice| choice.connector == current.connector)
-                            {
-                                let selected = choice == current;
-                                if ui.selectable_label(selected, &choice.model).clicked()
-                                    && !selected
-                                {
-                                    chosen = Some(choice.clone());
-                                }
+                    field_label(ui, "Model");
+                    picker(ui, "director-model", current.model.as_str(), |ui| {
+                        for choice in view
+                            .choices
+                            .iter()
+                            .filter(|choice| choice.connector == current.connector)
+                        {
+                            let selected = choice == current;
+                            if ui.selectable_label(selected, &choice.model).clicked() && !selected {
+                                chosen = Some(choice.clone());
                             }
-                        });
+                        }
+                    });
                 });
             }
         }
@@ -332,6 +338,7 @@ impl KinewrightApp {
             return;
         };
         ui.label(theme::caps_label("SPECIALISTS", color::TEXT_MUTED));
+        ui.add_space(space::ONE);
         let label = match &view.specialist_status {
             SpecialistStatus::Set(SpecialistChoice::SameAsDirector) => {
                 "Same as Director".to_owned()
@@ -343,33 +350,30 @@ impl KinewrightApp {
             SpecialistStatus::Unreadable(_) => "Saved choice cannot be read".to_owned(),
         };
         let mut chosen = None;
-        egui::ComboBox::from_id_salt("specialist-choice")
-            .width(410.0)
-            .selected_text(label)
-            .show_ui(ui, |ui| {
+        picker(ui, "specialist-choice", label, |ui| {
+            if ui
+                .selectable_label(
+                    view.specialist_status
+                        == SpecialistStatus::Set(SpecialistChoice::SameAsDirector),
+                    "Same as Director",
+                )
+                .clicked()
+            {
+                chosen = Some(SpecialistChoice::SameAsDirector);
+            }
+            for selection in &view.specialist_choices {
+                let choice = SpecialistChoice::Specific(selection.clone());
                 if ui
                     .selectable_label(
-                        view.specialist_status
-                            == SpecialistStatus::Set(SpecialistChoice::SameAsDirector),
-                        "Same as Director",
+                        view.specialist_status == SpecialistStatus::Set(choice.clone()),
+                        specialist_label(selection),
                     )
                     .clicked()
                 {
-                    chosen = Some(SpecialistChoice::SameAsDirector);
+                    chosen = Some(choice);
                 }
-                for selection in &view.specialist_choices {
-                    let choice = SpecialistChoice::Specific(selection.clone());
-                    if ui
-                        .selectable_label(
-                            view.specialist_status == SpecialistStatus::Set(choice.clone()),
-                            specialist_label(selection),
-                        )
-                        .clicked()
-                    {
-                        chosen = Some(choice);
-                    }
-                }
-            });
+            }
+        });
         match &view.specialist_status {
             SpecialistStatus::Set(SpecialistChoice::SameAsDirector) => {
                 ui.colored_label(color::TEXT_MUTED, "Specialists follow the Director of their run. A run that's already open keeps its own.");
@@ -440,9 +444,6 @@ impl KinewrightApp {
 
     /// The Investigator section: the off switch, the harness and budget
     /// editors, and the focused project's mutes (IN2 §2).
-    ///
-    /// Untested by design, exactly as the provider cards are: the tested
-    /// things are the settings file round-trip and the session behaviour.
     #[allow(
         clippy::too_many_lines,
         reason = "the settings page keeps one coherent investigator section"
@@ -466,7 +467,7 @@ impl KinewrightApp {
                 if toggle_switch(ui, &mut enabled).changed() {
                     enabled_changed = Some(enabled);
                 }
-                ui.label("Investigate refused edits with an agent session");
+                ui.add(egui::Label::new("Investigate refused edits with an agent session").wrap());
             });
         });
         if let Some(enabled) = enabled_changed {
@@ -482,9 +483,11 @@ impl KinewrightApp {
             AgentHarnessChoice::from_key(key).map(|choice| choice.label().to_owned())
         });
         let mut harness_changed = None;
-        egui::ComboBox::from_id_salt("investigator-harness")
-            .selected_text(selected.as_deref().unwrap_or("Automatic"))
-            .show_ui(ui, |ui| {
+        picker(
+            ui,
+            "investigator-harness",
+            selected.as_deref().unwrap_or("Automatic"),
+            |ui| {
                 if ui
                     .selectable_value(&mut picked, None, "Automatic")
                     .changed()
@@ -514,7 +517,8 @@ impl KinewrightApp {
                         harness_changed = Some(value);
                     }
                 }
-            });
+            },
+        );
         if let Some(harness) = harness_changed {
             self.update_investigator_settings(|settings| settings.harness.clone_from(&harness));
             self.commit_investigator_settings();
@@ -533,9 +537,10 @@ impl KinewrightApp {
             }
         }
         // Model, effort, and tier overrides: empty means the CLI's default.
+        ui.spacing_mut().text_edit_width = ui.available_width();
         let mut model = settings.model.clone().unwrap_or_default();
         ui.horizontal(|ui| {
-            ui.label("Model");
+            field_label(ui, "Model");
             let response = ui.text_edit_singleline(&mut model);
             if response.changed() {
                 let trimmed = model.trim();
@@ -548,7 +553,7 @@ impl KinewrightApp {
         });
         let mut effort = settings.effort.clone().unwrap_or_default();
         ui.horizontal(|ui| {
-            ui.label("Effort");
+            field_label(ui, "Effort");
             let response = ui.text_edit_singleline(&mut effort);
             if response.changed() {
                 let trimmed = effort.trim();
@@ -561,7 +566,7 @@ impl KinewrightApp {
         });
         let mut tier = settings.service_tier.clone().unwrap_or_default();
         ui.horizontal(|ui| {
-            ui.label("Service tier");
+            field_label(ui, "Service tier");
             let response = ui.text_edit_singleline(&mut tier);
             if response.changed() {
                 let trimmed = tier.trim();
@@ -575,11 +580,14 @@ impl KinewrightApp {
             }
         });
         // The three budgets (§2.1 rule 5, §5.1 rule 2): clamped, never refused.
+        ui.add_space(space::ONE);
+        let budget_size = egui::vec2(FIELD_LABEL_WIDTH, size::CONTROL_HEIGHT);
         let mut turns = settings.budgets.max_turns;
         let mut turns_commit = false;
         ui.horizontal(|ui| {
-            ui.label("Turns");
-            let response = ui.add(egui::DragValue::new(&mut turns).range(1..=64));
+            field_label(ui, "Turns");
+            let response =
+                ui.add_sized(budget_size, egui::DragValue::new(&mut turns).range(1..=64));
             turns_commit = response.drag_stopped() || response.lost_focus();
         });
         if turns != settings.budgets.max_turns {
@@ -594,8 +602,9 @@ impl KinewrightApp {
         let mut wall = settings.budgets.max_wall_time_seconds;
         let mut wall_commit = false;
         ui.horizontal(|ui| {
-            ui.label("Wall time (s)");
-            let response = ui.add(egui::DragValue::new(&mut wall).range(5..=900));
+            field_label(ui, "Wall time (s)");
+            let response =
+                ui.add_sized(budget_size, egui::DragValue::new(&mut wall).range(5..=900));
             wall_commit = response.drag_stopped() || response.lost_focus();
         });
         if wall != settings.budgets.max_wall_time_seconds {
@@ -610,8 +619,11 @@ impl KinewrightApp {
         let mut tokens = settings.budgets.max_tokens;
         let mut tokens_commit = false;
         ui.horizontal(|ui| {
-            ui.label("Tokens");
-            let response = ui.add(egui::DragValue::new(&mut tokens).range(1_000..=2_000_000));
+            field_label(ui, "Tokens");
+            let response = ui.add_sized(
+                budget_size,
+                egui::DragValue::new(&mut tokens).range(1_000..=2_000_000),
+            );
             tokens_commit = response.drag_stopped() || response.lost_focus();
         });
         if tokens != settings.budgets.max_tokens {
@@ -651,7 +663,7 @@ impl KinewrightApp {
             ui.label(theme::caps_label("MUTED CODES", color::TEXT_MUTED));
             let mut unmute = None;
             for code in &mutes {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(code);
                     if ui.button("Remove").clicked() {
                         unmute = Some(code.clone());
@@ -664,6 +676,31 @@ impl KinewrightApp {
             }
         }
     }
+}
+
+fn picker(
+    ui: &mut egui::Ui,
+    id: &str,
+    selected: impl Into<egui::WidgetText>,
+    contents: impl FnOnce(&mut egui::Ui),
+) {
+    egui::ComboBox::from_id_salt(id)
+        .width(ui.available_width())
+        .wrap()
+        .selected_text(selected)
+        .show_ui(ui, |ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            contents(ui);
+        });
+}
+
+const FIELD_LABEL_WIDTH: f32 = space::SIX * 4.0;
+
+fn field_label(ui: &mut egui::Ui, label: &str) {
+    ui.scope(|ui| {
+        ui.set_width(FIELD_LABEL_WIDTH);
+        ui.colored_label(color::TEXT_SECONDARY, label);
+    });
 }
 
 /// A small pill toggle - reads as a switch, not a form checkbox. Toggles are
@@ -714,12 +751,6 @@ fn provider_card(
                 ui.label(
                     egui::RichText::new(harness.label()).font(theme::semibold(type_size::BODY)),
                 );
-                if let Some(info) = info {
-                    ui.colored_label(
-                        color::TEXT_SECONDARY,
-                        info.version.as_deref().unwrap_or("version unknown"),
-                    );
-                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let mut enabled = provider_enabled(&ctx, harness);
                     if toggle_switch(ui, &mut enabled).changed() {
@@ -728,6 +759,10 @@ fn provider_card(
                 });
             });
             if let Some(info) = info {
+                ui.colored_label(
+                    color::TEXT_SECONDARY,
+                    info.version.as_deref().unwrap_or("version unknown"),
+                );
                 let identity = info.subscription_tier.as_ref().map_or_else(
                     || authentication_label(info.authentication).to_owned(),
                     |tier| format!("{} · {tier}", authentication_label(info.authentication)),
@@ -740,7 +775,7 @@ fn provider_card(
                     );
                 }
             } else if detected {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.colored_label(color::TEXT_MUTED, "Not detected on this machine.");
                     ui.hyperlink_to("Install", install_url.to_owned());
                 });
@@ -794,6 +829,8 @@ mod te15_tests {
     use super::*;
     include!("../../kinewright-agent/tests/fixtures/te15_catalog.rs");
     use crate::app::in1_tests::{in1_harness, in1_shutdown};
+    use crate::chat_ui::HarnessUpdate;
+    use crate::investigator::HarnessProbes;
     use kinewright_media::test_support::{TempDirectory, workspace_target_dir};
     #[test]
     fn te15_b1_settings_show_default_and_persist_specific_without_director_change() {
@@ -857,5 +894,214 @@ mod te15_tests {
         assert_eq!(std::fs::read(temp.path("director.json")).unwrap(), before);
         in1_shutdown(&mut app);
         crate::ja1_attachment::SCHEDULER_SETTINGS.with(|folder| *folder.borrow_mut() = None);
+    }
+
+    fn sheet_frame(
+        app: &mut KinewrightApp,
+        ctx: &egui::Context,
+        screen: egui::Rect,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(ctx.input(|i| i.time) + 0.05),
+                events,
+                ..Default::default()
+            },
+            |ui| app.show_settings_dialog(ui.ctx()),
+        )
+    }
+
+    fn scroll_sheet(
+        app: &mut KinewrightApp,
+        ctx: &egui::Context,
+        screen: egui::Rect,
+        version: &str,
+        specialist: &str,
+    ) -> (egui::Pos2, egui::Pos2) {
+        let mut frame = |events| sheet_frame(app, ctx, screen, events);
+        for _ in 0..4 {
+            frame(vec![egui::Event::PointerMoved(screen.center())]);
+        }
+        let layer = ctx.layer_id_at(screen.center()).unwrap();
+        let sheet = ctx.memory(|mem| mem.area_rect(layer.id)).unwrap();
+        assert!(
+            screen.contains_rect(sheet),
+            "Settings {sheet:?} exceeds {screen:?}"
+        );
+        let mut seen = std::collections::HashMap::new();
+        let mut output = frame(vec![]);
+        for _ in 0..24 {
+            let mut title = false;
+            for clipped in &output.shapes {
+                if let egui::Shape::Text(text) = &clipped.shape {
+                    assert!(!text.galley.elided, "truncated {}", text.galley.text());
+                    let rect = text.galley.rect.translate(text.pos.to_vec2());
+                    let clip = clipped.clip_rect.intersect(screen).expand(1.0);
+                    assert!(
+                        rect.left() >= clip.left() && rect.right() <= clip.right(),
+                        "{} clipped horizontally: {rect:?} in {clip:?}",
+                        text.galley.text()
+                    );
+                    if clip.contains_rect(rect) {
+                        title |= text.galley.text() == "Settings";
+                        seen.insert(text.galley.text().to_owned(), rect);
+                    }
+                }
+            }
+            assert!(title, "Settings title scrolled away at {screen:?}");
+            output = frame(vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -120.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        for name in [
+            "DIRECTOR",
+            "SPECIALISTS",
+            specialist,
+            "INVESTIGATOR",
+            "Tokens",
+            "SPEECH MODEL",
+            "PROVIDERS",
+            version,
+            "Copilot",
+        ] {
+            assert!(seen.contains_key(name), "cannot reach {name} at {screen:?}");
+        }
+        let knob = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Circle(circle)
+                    if seen["Copilot"].y_range().contains(circle.center.y)
+                        && clipped.clip_rect.intersect(screen).contains(circle.center) =>
+                {
+                    Some(circle.center)
+                }
+                _ => None,
+            })
+            .expect("last provider switch");
+        let close = egui::pos2(
+            sheet.right() - space::FOUR - size::ICON_MD / 2.0,
+            seen["Settings"].center().y,
+        );
+        (knob, close)
+    }
+
+    #[test]
+    fn settings_sheet_keeps_the_title_and_scrolls_to_the_last_switch() {
+        if !te15_catalog_child(
+            "settings_ui::te15_tests::settings_sheet_keeps_the_title_and_scrolls_to_the_last_switch",
+        ) {
+            return;
+        }
+        let (mut app, _engine) = in1_harness(kinewright_core::Document::default());
+        let version = "1.0.0-dev".repeat(10);
+        app.harness[AgentHarnessChoice::Codex.index()].info = Some(HarnessInfo {
+            id: kinewright_core::HarnessId::new("codex"),
+            executable: "fixture".into(),
+            version: Some(version.clone()),
+            authentication: kinewright_core::AuthenticationStatus::Authenticated,
+            subscription_tier: None,
+        });
+        let specialist = specialist_choices()
+            .into_iter()
+            .max_by_key(|s| specialist_label(s).len())
+            .unwrap();
+        let label = specialist_label(&specialist);
+        app.open_settings();
+        app.choose_specialist(&SpecialistChoice::Specific(specialist));
+        for size in [
+            egui::vec2(1280.0, 720.0),
+            egui::vec2(980.0, 700.0),
+            egui::vec2(360.0, 480.0),
+        ] {
+            app.open_settings();
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            egui_extras::install_image_loaders(&ctx);
+            let desktop = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0));
+            for _ in 0..3 {
+                sheet_frame(&mut app, &ctx, desktop, vec![]);
+            }
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            let (knob, close) = scroll_sheet(&mut app, &ctx, screen, &version, &label);
+            for pos in [knob, close] {
+                sheet_frame(&mut app, &ctx, screen, vec![egui::Event::PointerMoved(pos)]);
+                for pressed in [true, false] {
+                    sheet_frame(
+                        &mut app,
+                        &ctx,
+                        screen,
+                        vec![egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        }],
+                    );
+                }
+            }
+            assert!(!provider_enabled(&ctx, AgentHarnessChoice::Copilot));
+            assert!(app.director_setting.is_none(), "close at {size:?}");
+        }
+        in1_shutdown(&mut app);
+    }
+
+    #[test]
+    fn settings_refreshes_once_per_opening_without_live_probes() {
+        if !te15_catalog_child(
+            "settings_ui::te15_tests::settings_refreshes_once_per_opening_without_live_probes",
+        ) {
+            return;
+        }
+        assert!(HarnessProbes::start(false).is_none());
+        assert!(HarnessProbes::start(true).is_none());
+        let (mut first, _engine) = in1_harness(kinewright_core::Document::default());
+        first.open_settings();
+        first.choose_director(&director_choices()[0]);
+        first.check_director_readiness();
+        assert!(first.director_setting.as_ref().unwrap().check.is_none());
+
+        let make_probes = || {
+            HarnessProbes::with_detector(|choice| {
+                Some(HarnessInfo {
+                    id: kinewright_core::HarnessId::new(choice.key()),
+                    executable: "fixture".into(),
+                    version: Some(format!("{:?}", std::thread::current().id())),
+                    authentication: kinewright_core::AuthenticationStatus::Unknown,
+                    subscription_tier: None,
+                })
+            })
+        };
+        let (mut second, _other_engine) = in1_harness(kinewright_core::Document::default());
+        first.director_setting = None;
+        first.harness_probes = Some(make_probes());
+        second.harness_probes = Some(make_probes());
+        first.open_settings();
+        first.open_settings();
+        second.open_settings();
+        first.director_setting = None;
+        first.open_settings();
+        second.open_settings();
+        let ui_thread = format!("{:?}", std::thread::current().id());
+        for (app, openings) in [(&mut first, 2), (&mut second, 1)] {
+            let updates = app.harness_probes.take().unwrap().updates;
+            let detected: Vec<_> = updates
+                .into_iter()
+                .map(|update| {
+                    let HarnessUpdate::Detected(choice, info) = update else {
+                        panic!("opening Settings requested a catalog");
+                    };
+                    assert_ne!(info.unwrap().version.unwrap(), ui_thread);
+                    choice
+                })
+                .collect();
+            assert_eq!(detected, AgentHarnessChoice::ALL.repeat(openings));
+            in1_shutdown(app);
+        }
     }
 }

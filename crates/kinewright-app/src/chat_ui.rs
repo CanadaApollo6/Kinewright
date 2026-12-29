@@ -787,20 +787,11 @@ impl KinewrightApp {
     /// repaints once, so the provider cards and the pickers fill in without
     /// further interaction.
     fn pump_harness_updates(&mut self, ctx: &egui::Context) {
+        let Some(probes) = &self.harness_probes else {
+            return;
+        };
         let mut updated = false;
-        if let Some(receiver) = &self.harness_update_rx {
-            let mut pending = Vec::new();
-            while let Ok(update) = receiver.try_recv() {
-                pending.push(update);
-                updated = true;
-            }
-            for update in pending {
-                apply_harness_update(&mut self.harness, update);
-            }
-        }
-        // The investigator settings section re-probes on open; those
-        // deliveries arrive here too (IN2 §2.2 rule 7).
-        for update in crate::investigator::drain_detection_refresh() {
+        for update in probes.updates.try_iter() {
             apply_harness_update(&mut self.harness, update);
             updated = true;
         }
@@ -1101,7 +1092,7 @@ impl KinewrightApp {
             SlashAction::FreezeFrame => self.freeze_frame_at_playhead(),
             SlashAction::Record => self.open_record_dialog(),
             SlashAction::Export => self.open_export_dialog(),
-            SlashAction::Settings => self.settings_open = true,
+            SlashAction::Settings => self.open_settings(),
             SlashAction::Undo => self.undo(),
             SlashAction::Redo => self.redo(),
             SlashAction::Help => self
@@ -1871,7 +1862,7 @@ impl KinewrightApp {
                 .image_tint_follows_text_color(true)
                 .fill(egui::Color32::TRANSPARENT);
                 if ui.add(button).clicked() {
-                    self.settings_open = true;
+                    self.open_settings();
                 }
             });
 
@@ -2306,7 +2297,7 @@ impl KinewrightApp {
                 } else if any_installed {
                     ui.label("Every provider is switched off.");
                     if ui.button("Open Settings").clicked() {
-                        self.settings_open = true;
+                        self.open_settings();
                     }
                 } else {
                     for harness in AgentHarnessChoice::ALL {

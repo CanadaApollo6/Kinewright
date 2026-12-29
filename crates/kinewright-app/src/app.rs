@@ -409,14 +409,9 @@ pub(crate) struct KinewrightApp {
     /// Per-harness detection, model catalog, and remembered picks, indexed
     /// by [`AgentHarnessChoice::index`](crate::chat_ui::AgentHarnessChoice::index).
     pub(crate) harness: [crate::chat_ui::HarnessUiState; crate::chat_ui::HARNESS_COUNT],
-    /// Detection results and model catalogs arriving from the background
-    /// harness-probe thread. `None` in tests, where no probe runs, so every
-    /// harness stays undetected with an empty catalog.
-    pub(crate) harness_update_rx:
-        Option<crossbeam_channel::Receiver<crate::chat_ui::HarnessUpdate>>,
+    pub(crate) harness_probes: Option<crate::investigator::HarnessProbes>,
     pub(crate) show_thread_rail: bool,
-    pub(crate) settings_open: bool,
-    /// The Settings window's Director section, read when the window opens.
+    /// Present while the Settings window is open.
     pub(crate) director_setting: Option<crate::settings_ui::DirectorView>,
     pub(crate) probe_tx: mpsc::Sender<ImportProbe>,
     probe_rx: mpsc::Receiver<ImportProbe>,
@@ -730,16 +725,7 @@ impl KinewrightApp {
         // seconds of the startup path on a machine with all ten installed,
         // and `devin auth status` is a network round trip, so an unreachable
         // endpoint held the first frame with no window to show for it.
-        let (harness_update_tx, harness_update_rx) = crossbeam_channel::unbounded();
-        let harness_update_rx = if screenshotting || cfg!(test) {
-            None
-        } else {
-            std::thread::Builder::new()
-                .name("kinewright-harness-probes".to_owned())
-                .spawn(move || crate::chat_ui::probe_harnesses(&harness_update_tx))
-                .map(|_| harness_update_rx)
-                .ok()
-        };
+        let harness_probes = crate::investigator::HarnessProbes::start(screenshotting);
         let resolution = document.resolution;
         let fps = document.fps;
         let error_log_open = error_log.len() > 0;
@@ -755,12 +741,8 @@ impl KinewrightApp {
             media_events,
             visual_cache,
             harness,
-            harness_update_rx,
+            harness_probes,
             show_thread_rail: true,
-            settings_open: matches!(
-                std::env::var("KINEWRIGHT_SCREENSHOT_SHOW").as_deref(),
-                Ok("settings")
-            ),
             director_setting: None,
             probe_tx,
             probe_rx,
@@ -899,6 +881,9 @@ impl KinewrightApp {
             look_ab_hold_seen: false,
             performance: None,
         };
+        if std::env::var("KINEWRIGHT_SCREENSHOT_SHOW").as_deref() == Ok("settings") {
+            app.open_settings();
+        }
         if app.focused().source_admission.is_studio() {
             if !screenshotting {
                 app.enable_ja1();
@@ -7779,9 +7764,8 @@ pub(crate) mod in1_tests {
             media_events,
             visual_cache: crate::visual_cache::VisualCache::new(engine.visual_asset_results()),
             harness: std::array::from_fn(|_| crate::chat_ui::HarnessUiState::default()),
-            harness_update_rx: None,
+            harness_probes: None,
             show_thread_rail: true,
-            settings_open: false,
             director_setting: None,
             probe_tx,
             probe_rx,
@@ -13186,9 +13170,8 @@ mod in2b_tests {
             media_events,
             visual_cache: crate::visual_cache::VisualCache::new(engine.visual_asset_results()),
             harness: std::array::from_fn(|_| crate::chat_ui::HarnessUiState::default()),
-            harness_update_rx: None,
+            harness_probes: None,
             show_thread_rail: true,
-            settings_open: false,
             director_setting: None,
             probe_tx,
             probe_rx,
