@@ -9,15 +9,14 @@ Surfaces are nearly flat, borders establish hierarchy, type is compact, and
 color is reserved for state.
 
 The timeline is the signature. Video texture and audio shape remain visible at
-editing scale, the ruler is always legible, and the blue playhead cuts through
-the stack as the strongest line in the application. Other panels stay visually
-subordinate.
+editing scale. The ruler stays legible and the playhead is the brightest line
+on the timeline. Other panels stay visually subordinate.
 
 Design rules:
 
 - Information density is a feature. Prefer compact rows, labels, and controls.
 - Hierarchy comes from tone, border weight, spacing, and type before color.
-- Blue marks selection, focus, the playhead, active transport and snap state.
+- Blue marks selection, focus, active transport and snap state.
   Never assign decorative colors per clip.
 - Status colors are functional signals only. They never identify navigation,
   selection, panels, tracks, or media.
