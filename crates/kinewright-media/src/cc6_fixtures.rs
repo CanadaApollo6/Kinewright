@@ -189,88 +189,93 @@ pub(crate) fn cc6_qc_raster() -> WorkingFrame {
     }
 }
 
-/// §11.1. The raster's populations and its basis-point table are consistent on
-/// the 3 200 denominator, and every threshold-relevant figure is derived from
-/// the counts rather than restated.
-///
-/// This is the arithmetic §11.1 states in prose — `288/3200 = 900 bp` trips the
-/// 10 bp threshold and `1/3200 = 3 bp` cannot — written out so a change to the
-/// layout cannot leave the manifest's table describing a raster that no longer
-/// exists.
 #[test]
 fn cc6_qc_raster_populations_are_the_contract_table() {
-    let raster = cc6_qc_raster();
-    let pixels = u64::from(CC6_QC_RASTER.0 * CC6_QC_RASTER.1);
-    assert_eq!(pixels, 3_200);
-    assert_eq!(raster.pixels.len(), (pixels * 4) as usize);
+    use kinewright_core::{
+        LinearRgbaImage, MonitorProofMetadata, WORKING_PROOF_ENCODING, WORKING_PROOF_STAGE,
+        WorkingProof, WorkingProofMetadata, cc7_grade709_decode, cc7_scenarios::CC7_ROW_PATCHES,
+    };
 
-    // One pixel is exactly 125 basis points horizontally and 250 vertically.
-    assert_eq!(10_000 / u64::from(CC6_QC_RASTER.0), 125);
-    assert_eq!(10_000 / u64::from(CC6_QC_RASTER.1), 250);
+    let frame = cc6_qc_raster();
+    let (width, height) = (frame.width, frame.height);
+    assert_eq!((width * 125, height * 250), (10_000, 10_000));
+    assert_eq!(frame.pixels.len(), 3_200 * 4);
+    let [light, medium, tan, deep, product_red, cyan, ..] = CC7_ROW_PATCHES.map(|patch| {
+        let code = patch.grade709.expect("grade709 patch");
+        code.map(|v| cc7_grade709_decode(v as f64 / 1_000_000.0))
+    });
+    for (index, &pixel) in frame.pixels.as_chunks::<4>().0.iter().enumerate() {
+        let (x, y) = (index % width as usize, index / width as usize);
+        let [red, green, blue] = match (x, y) {
+            (0..48, 0..24) => {
+                let (r, g) = (x as f64 / 47.0, y as f64 / 23.0);
+                [r, g, f64::midpoint(r, g)]
+            }
+            (48, 0) => [1.2; 3],
+            (48, 1) => [-0.02, -0.005, -0.005],
+            (0..36, 24..32) => [1.05; 3],
+            (0..36, 32..40) => [-0.01, 0.5, 0.5],
+            (36..72, 24..32) => [light, medium, product_red][(x - 36) / 12],
+            (36..72, 32..40) => [tan, deep, cyan][(x - 36) / 12],
+            _ => [0.45; 3],
+        };
+        let expected = [red, green, blue, 1.0].map(f16::from_f64);
+        assert_eq!(pixel, expected, "({x}, {y})");
+    }
 
-    let basis_points = |count: u64| u32::try_from(count * 10_000 / pixels).expect("basis points");
-    let [
-        ramp,
-        over_block,
-        under_block,
-        skin,
-        product,
-        below_black,
-        isolated_over,
-        surround,
-    ] = CC6_QC_RASTER_POPULATIONS.map(u64::from);
-    assert_eq!(
-        ramp + over_block + under_block + skin + product + below_black + isolated_over + surround,
-        pixels
-    );
-    assert_eq!(skin, 4 * 96);
-    assert_eq!(product, 2 * 96);
+    let pixels = frame.pixels.iter().map(|p| p.to_f32()).collect();
+    let image = LinearRgbaImage {
+        width,
+        height,
+        pixels,
+    };
+    let metadata = WorkingProofMetadata {
+        render: MonitorProofMetadata::test_double(),
+        stage: WORKING_PROOF_STAGE.to_owned(),
+        encoding: WORKING_PROOF_ENCODING.to_owned(),
+        raster_aspect_millionths: 2_000_000,
+    };
+    let proof = WorkingProof { image, metadata };
+    let mut request = ColorQcRequest::default();
+    let full = measure_color_qc(&proof, &request).expect("whole raster");
+    assert_eq!(full.visible_pixel_count, 3_200);
+    let [over, red, gb, gamut_bp, clamped] = CC6_QC_RASTER_BASIS_POINTS;
+    let range = full.range;
+    let channels = [range.red, range.green, range.blue];
+    assert_eq!(channels.map(|c| c.over_pixel_count), [289; 3]);
+    assert_eq!(channels.map(|c| c.over_basis_points), [over; 3]);
+    assert_eq!(channels.map(|c| c.under_pixel_count), [289, 1, 1]);
+    assert_eq!(channels.map(|c| c.under_basis_points), [red, gb, gb]);
+    assert_eq!(range.clamped_pixel_count, 578);
+    assert_eq!(range.clamped_basis_points, clamped);
+    assert_eq!(full.gamut.out_of_gamut_pixel_count, 289);
+    assert_eq!(full.gamut.out_of_gamut_basis_points, gamut_bp);
+    assert_eq!(full.gamut.below_black_pixel_count, 1);
+    let (gamut, ranges) = full.exceptions.split_first().expect("gamut excursion");
+    assert_eq!(gamut.code, "delivery_gamut_excursion");
+    let fields = ["blue.over", "green.over", "red.over", "red.under"];
+    assert_eq!(ranges.len(), fields.len());
+    for (warning, field) in ranges.iter().zip(fields) {
+        assert_eq!(warning.code, "delivery_range_excursion");
+        assert_eq!(warning.field, Some(format!("{field}_basis_points")));
+    }
 
-    // Over: the 288-pixel block plus the isolated 1.2 pixel.
-    assert_eq!(over_block + isolated_over, 289);
-    assert_eq!(basis_points(over_block + isolated_over), 903);
-    // Under, red: the 288-pixel block plus the below-black pixel.
-    assert_eq!(basis_points(under_block + below_black), 903);
-    assert_eq!(basis_points(below_black), 3);
-    // Gamut is the under-range pixel set exactly (§3.3).
-    assert_eq!(basis_points(under_block + below_black), 903);
-    // Clamped is over ∪ under: 289 + 289.
+    request.roi = Some(CC6_SUB_THRESHOLD_ROI);
+    let sub = measure_color_qc(&proof, &request).expect("sub-threshold region");
     assert_eq!(
-        basis_points(over_block + isolated_over + under_block + below_black),
-        1_806
+        sub.region.normalized_roi,
+        NormalizedRoi::new(0, 0, 6125, 6000)
     );
-    assert_eq!(
-        [
-            basis_points(over_block + isolated_over),
-            basis_points(under_block + below_black),
-            basis_points(below_black),
-            basis_points(under_block + below_black),
-            basis_points(over_block + isolated_over + under_block + below_black),
-        ],
-        CC6_QC_RASTER_BASIS_POINTS
-    );
-    // A single pixel can never trip the 10 bp threshold at whole-raster scope.
-    assert_eq!(basis_points(1), 3);
-    assert!(basis_points(1) < 10);
-    // ... while a 288-pixel block always does.
-    assert_eq!(basis_points(288), 900);
-    assert!(basis_points(288) >= 10);
-
-    assert_eq!(CC6_SUB_THRESHOLD_ROI.width_basis_points, 6_125);
-    assert_eq!(CC6_SUB_THRESHOLD_ROI.height_basis_points, 6_000);
-    let roi_pixels = 49_u64 * 24;
-    assert_eq!(roi_pixels, 1_176);
-    assert_eq!(
-        u64::from(CC6_QC_RASTER.0) * u64::from(CC6_SUB_THRESHOLD_ROI.width_basis_points) / 10_000,
-        49
-    );
-    assert_eq!(
-        u64::from(CC6_QC_RASTER.1) * u64::from(CC6_SUB_THRESHOLD_ROI.height_basis_points) / 10_000,
-        24
-    );
-    // In it every counter is one pixel out of 1 176 = 8 bp, below 10.
-    assert_eq!(10_000 / roi_pixels, 8);
-    assert!(10_000 / roi_pixels < 10);
+    let rect = sub.region.pixel_roi;
+    assert_eq!((rect.x, rect.y, rect.width, rect.height), (0, 0, 49, 24));
+    assert_eq!(sub.visible_pixel_count, 1_176);
+    for c in [sub.range.red, sub.range.green, sub.range.blue] {
+        assert_eq!((c.over_pixel_count, c.over_basis_points), (1, 8));
+        assert_eq!((c.under_pixel_count, c.under_basis_points), (1, 8));
+    }
+    assert_eq!(sub.gamut.out_of_gamut_pixel_count, 1);
+    assert_eq!(sub.gamut.out_of_gamut_basis_points, 8);
+    assert!(sub.exceptions.is_empty());
 }
 
 /// The §11.1 delivery source raster. 320 × 180 keeps the encoded round trip
