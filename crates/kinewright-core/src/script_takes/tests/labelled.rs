@@ -207,6 +207,26 @@ fn a_line_without_a_take_is_explained_word_by_word() {
 }
 
 #[test]
+fn equally_close_attempts_keep_three_word_joins_in_recording_order() {
+    let script = plain("Newfoundland is cold.");
+    let transcripts = [
+        transcript(1, "All right. New found land is warm."),
+        transcript(2, "New found land is wet."),
+    ];
+    let search =
+        TakeSearch::new(&script, recordings(&transcripts), SearchLimits::default()).unwrap();
+    // Four script positions, fourteen scan rows and two six-row traces.
+    let mut budget = 3 * 4 * (8 + 6 + 6 + 6);
+    let attempts = search.near_misses(0, &mut budget).unwrap();
+    let spans: Vec<_> = attempts
+        .into_iter()
+        .map(|attempt| (attempt.recording, attempt.words))
+        .collect();
+    assert_eq!(spans, [(0, 2..7), (1, 0..5)]);
+    assert_eq!(budget, 0);
+}
+
+#[test]
 fn a_search_that_hits_a_limit_never_calls_a_line_missing() {
     let script = plain("First things first.\nThe very last words.");
     let transcripts = [transcript(1, "First things first. The very last words.")];

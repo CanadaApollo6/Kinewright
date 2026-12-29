@@ -93,7 +93,6 @@ impl Cell {
 
 /// The three ways a path can arrive: on a compared word, after leaving out
 /// script words, or after extra heard words.
-#[derive(Clone)]
 struct Row {
     paired: Vec<Cell>,
     missing: Vec<Cell>,
@@ -130,17 +129,10 @@ pub(super) fn nearest(
     let nothing = GAP + GAP_WORD * u32::try_from(length).unwrap_or(FAR);
     let mut ends = Vec::new();
     for (recording, heard) in recordings.iter().enumerate() {
-        let mut rows: Vec<Row> = Vec::new();
-        for at in 0..=heard.ids.len() {
-            let row = next_row(line, heard, at, &rows);
-            let cell = row.best(length);
+        for (at, cell) in scores(line, heard) {
             if cell.cost > 0 && cell.cost < nothing {
                 ends.push((cell.cost, at - cell.start, recording, cell.start..at));
             }
-            if rows.len() == 3 {
-                rows.remove(0);
-            }
-            rows.push(row);
         }
     }
     ends.sort_by_key(|(cost, length, recording, range)| (*cost, *length, *recording, range.start));
@@ -174,47 +166,55 @@ pub(super) fn nearest(
     Some(attempts)
 }
 
-/// One row of the comparison: every script position after `at` heard tokens.
-/// `rows` holds up to three rows before it, the newest last.
-fn next_row(line: &Stream, heard: &Stream, at: usize, rows: &[Row]) -> Row {
+fn scores(line: &Stream, heard: &Stream) -> impl Iterator<Item = (usize, Cell)> {
+    let mut rows = Vec::new();
+    (0..=heard.ids.len()).map(move |at| {
+        // A join can reach three rows back. Reuse the fourth as the next row.
+        let spare = (rows.len() == 4).then(|| rows.remove(0));
+        let row = next_row(line, heard, at, &rows, spare);
+        let cell = row.best(line.ids.len());
+        rows.push(row);
+        (at, cell)
+    })
+}
+
+/// Every script position after `at` heard tokens, with prior rows newest last.
+fn next_row(line: &Stream, heard: &Stream, at: usize, rows: &[Row], spare: Option<Row>) -> Row {
     let length = line.ids.len();
-    let mut row = Row {
+    let mut row = spare.unwrap_or_else(|| Row {
         paired: vec![UNREACHED; length + 1],
         missing: vec![UNREACHED; length + 1],
         added: vec![UNREACHED; length + 1],
-    };
+    });
     let back = |tokens: usize| rows.len().checked_sub(tokens).map(|index| &rows[index]);
+    let extra = rows.last().map(|before| {
+        let word = if heard.tokens[at - 1].is_filler() {
+            GAP_WORD
+        } else {
+            GAP + GAP_WORD
+        };
+        (before, word)
+    });
     // An attempt may start anywhere at no cost.
     row.paired[0] = Cell { cost: 0, start: at };
-    for said in 0..=length {
-        if said > 0 {
-            let mut paired = UNREACHED;
-            for (tokens, words, cost) in pairings(line, heard, at, said) {
-                if let Some(earlier) = back(tokens) {
-                    paired = paired.better(earlier.best(said - words).plus(cost));
-                }
+    for said in 1..=length {
+        let mut paired = UNREACHED;
+        for (tokens, words, cost) in pairings(line, heard, at, said) {
+            if let Some(earlier) = back(tokens) {
+                paired = paired.better(earlier.best(said - words).plus(cost));
             }
-            row.paired[said] = paired;
         }
-        if said > 0
-            && let Some(before) = back(1)
-        {
-            let word = if heard.tokens[at - 1].is_filler() {
-                GAP_WORD
-            } else {
-                GAP + GAP_WORD
-            };
+        row.paired[said] = paired;
+        if let Some((before, word)) = extra {
             row.added[said] = before
                 .best(said)
                 .plus(word)
                 .better(before.added[said].plus(GAP_WORD));
         }
-        if said > 0 {
-            row.missing[said] = row
-                .best(said - 1)
-                .plus(GAP + GAP_WORD)
-                .better(row.missing[said - 1].plus(GAP_WORD));
-        }
+        row.missing[said] = row
+            .best(said - 1)
+            .plus(GAP + GAP_WORD)
+            .better(row.missing[said - 1].plus(GAP_WORD));
     }
     row
 }
@@ -284,7 +284,7 @@ struct Move {
 fn trace(line: &Stream, heard: &Stream, range: Range<usize>) -> Vec<Move> {
     let mut rows: Vec<Row> = Vec::with_capacity(range.len() + 1);
     for at in range.start..=range.end {
-        let mut row = next_row(line, heard, at, &rows);
+        let mut row = next_row(line, heard, at, &rows, None);
         if at > range.start {
             // Only the start of the range is free here.
             row.paired[0] = UNREACHED;
@@ -478,11 +478,7 @@ mod tests {
             let index = Index::new(vec![read(&line)], vec![read(&spoken)]);
             let (line, heard) = (&index.lines[0], &index.recordings[0]);
             let length = line.ids.len();
-            let mut rows = Vec::new();
-            for at in 0..=heard.ids.len() {
-                let row = next_row(line, heard, at, &rows[rows.len().saturating_sub(3)..]);
-                let cell = row.best(length);
-                rows.push(row);
+            for (at, cell) in scores(line, heard) {
                 if cell.cost >= GAP + GAP_WORD * u32::try_from(length).unwrap() {
                     continue;
                 }
