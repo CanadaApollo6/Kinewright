@@ -86,7 +86,9 @@ pub(crate) fn paint_clip_badge(
     clip: &Clip,
     rect: egui::Rect,
 ) {
-    if let Some(matte) = clip.track_matte {
+    if let Some(matte) = clip.track_matte
+        && let Some(rect) = crate::timeline_ui::clip_labels(painter, clip, rect).matte
+    {
         let text = format!("Matte: {}", track_name(document, matte.track));
         paint_badge(painter, rect, text, ("clip_matte_badge", clip.id.0));
     }
@@ -99,12 +101,7 @@ pub(crate) fn paint_badge(
     text: String,
     (name, id): (&'static str, u64),
 ) {
-    // On the right of what is in view, where the clip's own name leaves room.
-    let right = rect.right().min(painter.clip_rect().right()) - 2.0 * space::ONE;
-    let width = rect.width() / 2.0 - 2.0 * space::ONE;
-    if width < 24.0 {
-        return;
-    }
+    let width = rect.width() - space::TWO;
     let mut job = egui::text::LayoutJob::simple(
         text,
         egui::FontId::new(type_size::MICRO, egui::FontFamily::Proportional),
@@ -113,7 +110,7 @@ pub(crate) fn paint_badge(
     );
     job.wrap.max_rows = 1;
     let galley = painter.layout_job(job);
-    let left = (right - galley.size().x).max(rect.left() + 2.0 * space::ONE);
+    let left = rect.right() - space::TWO - galley.size().x;
     let at = egui::pos2(left, rect.top() + space::ONE);
     let pill = egui::Rect::from_min_size(at, galley.size()).expand(2.0);
     painter.rect_filled(pill, radius::SM, color::SURFACE_RAISED);

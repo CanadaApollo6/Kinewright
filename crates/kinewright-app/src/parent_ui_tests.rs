@@ -223,15 +223,18 @@ fn clips_of_one_name_on_a_track_are_told_apart() {
 #[test]
 fn a_layer_shows_the_name_of_what_it_follows_beside_its_matte() {
     let mut document = document();
+    let visible = egui::Rect::from_min_size(egui::pos2(8.0, 24.0), egui::vec2(400.0, 36.0));
     let paint = |document: &Document| {
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 36.0));
+            let rect =
+                egui::Rect::from_min_size(egui::pos2(-400.0, 24.0), egui::vec2(1000.0, 36.0));
+            let painter = ui.painter_at(visible);
             let placed = PlacedClips::on(document.timeline());
             for clip in document.tracks.iter().flat_map(|track| &track.clips) {
-                crate::track_matte_ui::paint_clip_badge(ui.painter(), document, clip, rect);
-                paint_clip_badge(ui.painter(), &placed, clip, rect);
+                crate::track_matte_ui::paint_clip_badge(&painter, document, clip, rect);
+                paint_clip_badge(&painter, &placed, clip, rect);
             }
         });
         (
@@ -256,9 +259,13 @@ fn a_layer_shows_the_name_of_what_it_follows_beside_its_matte() {
     matte.apply(&mut document).unwrap();
     let (text, rects) = paint(&document);
     assert_eq!(text, ["Matte: Arm", "Parent: V3 \u{b7} Name"]);
+    assert!(
+        rects.iter().all(|(_, rect)| visible.contains_rect(*rect)),
+        "{rects:?}"
+    );
     assert!(rects[1].1.right() < rects[0].1.left(), "{rects:?}");
     assert!(
-        rects[1].1.left() > 90.0,
+        rects[1].1.left() > visible.left() + 90.0,
         "the clip's own name keeps its room"
     );
 }
