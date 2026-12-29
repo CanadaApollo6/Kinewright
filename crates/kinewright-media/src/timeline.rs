@@ -131,7 +131,7 @@ impl TimelineModelScreen {
         let at = map_frames_with_rounding(source, timeline.fps, shot.fps, FrameRounding::Floor)
             .map_err(|error| MediaError::Backend(error.to_string()))?;
         let layers = if at < shot.duration {
-            visual_layers_on(shot, at, depth + 1)?
+            visual_layers_on(shot, at, depth + 1, &[])?
         } else {
             Vec::new()
         };
@@ -365,13 +365,24 @@ pub fn visual_layers_at(
     document: &Document,
     project_at: TimeCode,
 ) -> Result<Vec<TimelineVisualLayer>, MediaError> {
-    visual_layers_on(document.timeline(), project_at, 0)
+    visual_layers_on(document.timeline(), project_at, 0, &[])
+}
+
+/// Resolve spatial placement along one review path even where an empty
+/// matte hides it. Only the visible frame can supply the probe's pixels.
+pub(crate) fn placement_layers_at(
+    document: &Document,
+    project_at: TimeCode,
+    path: &[ClipId],
+) -> Result<Vec<TimelineVisualLayer>, MediaError> {
+    visual_layers_on(document.timeline(), project_at, 0, path)
 }
 
 fn visual_layers_on(
     timeline: Timeline<'_>,
     project_at: TimeCode,
     depth: usize,
+    placement: &[ClipId],
 ) -> Result<Vec<TimelineVisualLayer>, MediaError> {
     if project_at < TimeCode::ZERO {
         return Ok(Vec::new());
@@ -387,8 +398,9 @@ fn visual_layers_on(
         }
     }
     let parents = Parents::of(timeline, active.iter().map(|(_, clip)| *clip));
-    shaped_layers(&active, |track, clip| {
-        clip_layer(&parents, track, clip, project_at, depth)
+    shaped_layers(&active, placement.first().copied(), |track, clip| {
+        let inside = placement.strip_prefix(&[clip.id]).unwrap_or_default();
+        clip_layer(&parents, track, clip, project_at, depth, inside)
     })
 }
 
@@ -400,6 +412,7 @@ fn clip_layer(
     clip: &Clip,
     project_at: TimeCode,
     depth: usize,
+    placement: &[ClipId],
 ) -> Result<TimelineVisualLayer, MediaError> {
     let timeline = parents.timeline();
     let effects = evaluated_effects(clip, project_at);
@@ -537,7 +550,7 @@ fn clip_layer(
                 composite: *composite,
                 at,
                 resolution: shot.resolution,
-                layers: visual_layers_on(shot, at, depth + 1)?,
+                layers: visual_layers_on(shot, at, depth + 1, placement)?,
                 effects,
                 transition,
                 blend_mode,

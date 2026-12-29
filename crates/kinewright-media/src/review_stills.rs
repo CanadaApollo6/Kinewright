@@ -195,13 +195,12 @@ impl OmittedReferenceOverlay {
                 }
             _ => "a graphic".into(),
         };
-        if self.reason == MASK_OR_KEY_REASON {
-            format!(
-                "The visual review could not check {name} at frame {frame} because of a mask or key."
-            )
-        } else {
-            format!("The visual review could not check {name} at frame {frame}.")
-        }
+        let cause = match self.reason.as_str() {
+            MASK_OR_KEY_REASON => " because of a mask or key",
+            TRACK_MATTE_REASON => " because of a track matte",
+            _ => "",
+        };
+        format!("The visual review could not check {name} at frame {frame}{cause}.")
     }
 }
 
@@ -923,23 +922,48 @@ fn render_overlay_reference_still(
 /// Whether a main timeline clip has a track matte, or is on a track some other
 /// clip uses as one. Either way its own picture is not what is on the output.
 pub(crate) fn is_shaped_or_shapes(document: &Document, clip: &Clip) -> bool {
-    clips_with_mattes(document).contains(&clip.id)
+    clips_with_mattes(document).contains(clip.id)
 }
 
-/// Every clip of the project, in shots too, that has a track matte or is on a
-/// track some other clip uses as one, whenever either of them plays. A graphic
-/// inside one of them is not on the output as itself either.
-pub(crate) fn clips_with_mattes(document: &Document) -> BTreeSet<ClipId> {
-    let mut found = BTreeSet::new();
+/// A shaped graphic can be compared with the export. The source of the
+/// matte may never be drawn in its own right. Neither can stand alone in a
+/// reference still. A source that is itself shaped remains a source.
+#[derive(Default)]
+pub(crate) struct MatteClips {
+    sources: BTreeSet<ClipId>,
+    shaped: BTreeSet<ClipId>,
+}
+
+impl MatteClips {
+    pub(crate) fn contains(&self, clip: ClipId) -> bool {
+        self.sources.contains(&clip) || self.shaped.contains(&clip)
+    }
+
+    pub(crate) fn is_source(&self, path: &[ClipId]) -> bool {
+        path.iter().any(|id| self.sources.contains(id))
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.shaped.is_empty()
+    }
+}
+
+pub(crate) fn clips_with_mattes(document: &Document) -> MatteClips {
+    let mut found = MatteClips::default();
     for timeline in document.timelines() {
         let clips = timeline.tracks.iter().flat_map(|track| &track.clips);
         let used: BTreeSet<_> = clips
             .filter_map(|clip| clip.track_matte.map(|matte| matte.track))
             .collect();
         for track in timeline.tracks {
-            let shapes = used.contains(&track.id);
-            let touched = (track.clips.iter()).filter(|it| shapes || it.track_matte.is_some());
-            found.extend(touched.map(|clip| clip.id));
+            for clip in &track.clips {
+                if used.contains(&track.id) {
+                    found.sources.insert(clip.id);
+                }
+                if clip.track_matte.is_some() {
+                    found.shaped.insert(clip.id);
+                }
+            }
         }
     }
     found

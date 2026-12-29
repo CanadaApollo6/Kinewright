@@ -56,8 +56,7 @@ impl Choice {
             frame,
             shown: Shown {
                 score: -1.0,
-                mask_area: 1.0,
-                moving: false,
+                ..Shown::FULL
             },
         }
     }
@@ -105,8 +104,7 @@ mod tests {
             assert!(looked_at.insert(frame), "frame {frame} is looked at once");
             Ok::<_, ()>(Shown {
                 score: scores[usize::try_from(frame - start).unwrap()],
-                mask_area: 1.0,
-                moving: false,
+                ..Shown::FULL
             })
         })
         .unwrap();

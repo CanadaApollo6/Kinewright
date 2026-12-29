@@ -78,7 +78,6 @@ pub fn shot_picture_runs<E: From<MediaError>>(
     let main = (document.resolution, export.unwrap_or(document.resolution));
     let mut placer = export.map(|raster| ShotOverlayPlacer::new(document, raster));
     let with_mattes = clips_with_mattes(document);
-    let has_matte = |path: &[ClipId]| path.iter().any(|clip| with_mattes.contains(clip));
     let bare = (placer.is_some() && !with_mattes.is_empty()).then(|| without_mattes(document));
     let mut runs: Vec<ShotPictureRun> = Vec::new();
     let mut latest: BTreeMap<Vec<ClipId>, usize> = BTreeMap::new();
@@ -100,7 +99,12 @@ pub fn shot_picture_runs<E: From<MediaError>>(
             for (clip_path, picture, raster) in drawn {
                 let bounds = match &mut placer {
                     Some(placer) if !placer.is_graphic(&picture) => None,
-                    Some(_) if has_matte(&clip_path) => Some(Err(OverlayUnknown::TrackMatte)),
+                    Some(_)
+                        if picture == ShotPicture::HiddenByMatte
+                            || with_mattes.is_source(&clip_path) =>
+                    {
+                        Some(Err(OverlayUnknown::TrackMatte))
+                    }
                     Some(placer) => {
                         charge(clip_path.len())?;
                         placer.place(&layers, &clip_path, at)
@@ -438,9 +442,13 @@ mod tests {
                 .map(|run| {
                     let clip = run.clip_path.last().unwrap().0;
                     let frames = run.project.start.0..run.project.end.0;
-                    let matted =
-                        (run.placed.iter()).all(|it| it.bounds == Err(OverlayUnknown::TrackMatte));
-                    assert!(matted, "{run:?}");
+                    for placed in &run.placed {
+                        if clip == 2 || run.picture == ShotPicture::HiddenByMatte {
+                            assert_eq!(placed.bounds, Err(OverlayUnknown::TrackMatte));
+                        } else {
+                            assert!(placed.bounds.is_ok(), "{run:?}");
+                        }
+                    }
                     assert_eq!(run.placed.is_empty(), export.is_none());
                     (clip, frames, run.picture == ShotPicture::HiddenByMatte)
                 })

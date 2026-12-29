@@ -27,26 +27,28 @@ pub(super) struct Shown {
     pub mask_area: f32,
     /// Whether letters are on their way.
     pub moving: bool,
+    /// The moving letters would draw here if the matte track were present.
+    pub ink_behind_gap: bool,
 }
 
 impl Shown {
+    pub(super) const FULL: Self = Self {
+        score: 1.0,
+        mask_area: 1.0,
+        moving: false,
+        ink_behind_gap: false,
+    };
+
     /// What a title shows by itself, evaluated at a frame.
     pub(super) fn of(title: &Title, raster: (u32, u32)) -> Self {
         let drawing = has_moves(title)
             .then(|| title_drawing(title, raster))
             .flatten();
-        drawing.map_or(
-            Self {
-                mask_area: 1.0,
-                score: 1.0,
-                moving: false,
-            },
-            |drawing| Self {
-                mask_area: 1.0,
-                score: drawing.shown,
-                moving: drawing.moving,
-            },
-        )
+        drawing.map_or(Self::FULL, |drawing| Self {
+            score: drawing.shown,
+            moving: drawing.moving,
+            ..Self::FULL
+        })
     }
 }
 

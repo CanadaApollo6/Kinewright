@@ -89,12 +89,21 @@ listing shows ` matte=track:3,luma,inverted` after a clip that has one, and a ra
 gives the matte and what it shows. A scoped editor needs permission for the clip, for the
 track it takes up and for the one it gives up, because each starts or stops being drawn.
 
-A solo render of a clip keeps what shapes it. Studio's version review leaves the picture
-of a matted clip, and of a clip that shapes one, unchecked and says why. It does so for the
-clip's whole time, whether or not the matte does anything on a given frame, and for every
-[graphic inside a composite shot](MO3-COMPOSITE-SHOTS.md#in-a-studio-version-review) when a clip
-on the way to it has or shapes a matte. It still checks the other graphics. Its colour proof
-covers a clip that shapes another one, because that clip is part of the picture.
+A solo render of a clip keeps what shapes it. Studio checks the part of a title,
+caption or image card that shows through a matte in the exported file. This also
+works when the matte shapes a [shot around the graphic](MO3-COMPOSITE-SHOTS.md#in-a-studio-version-review).
+A graphic on the track that supplies the matte can disappear into the shape of
+another layer. Studio leaves that graphic unchecked for its whole use. It still
+checks the other graphics.
+
+When a matte starts late or ends early, Studio checks the frame just
+before or after the title. It looks for stray letters where they enter or
+leave the picture as well as where they show most clearly. If the matte
+hides that part of the move, an unexpected change there can leave timing
+unverified. For a title inside a shot, a gap can leave that use unverified.
+
+The separate picture scan skips both the shaped clip and the source of its matte.
+The colour proof covers the source because it contributes to the picture.
 
 ## Rendering
 

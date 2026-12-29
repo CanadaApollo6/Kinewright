@@ -558,10 +558,13 @@ fn compare_overlays(
     let mut any_unknown_element = false;
     let with_mattes = clips_with_mattes(frozen_document);
     for overlay in all_overlays {
-        // MO5: a track matte on the overlay or on a clip around it leaves only
-        // this overlay unchecked, not the others.
-        let matted = (overlay.clip_path().iter()).any(|clip| with_mattes.contains(clip));
-        let schedule = if matted {
+        let path = overlay.clip_path();
+        let schedule = if with_mattes.is_source(&path)
+            || overlay
+                .visible
+                .iter()
+                .any(|run| run.bounds == Err(OverlayUnknown::TrackMatte))
+        {
             Err(Unscheduled::Because(TRACK_MATTE_REASON.to_owned()))
         } else {
             build_overlay_schedule(
@@ -580,7 +583,8 @@ fn compare_overlays(
                 // One graphic with a matte or in a shot that nobody can check
                 // leaves the row unknown, and the others are still worth
                 // checking.
-                let only_this_one = matted || !overlay.through.is_empty();
+                let only_this_one =
+                    !overlay.through.is_empty() || with_mattes.contains(overlay.element);
                 unresolved |= !only_this_one;
                 any_unknown_element |= only_this_one;
                 report.push_finding(
@@ -1157,7 +1161,10 @@ fn compare_overlays(
                     )
                 };
                 let injected = match staged_probe {
-                    Ok(Some(layer)) => layer,
+                    Ok(Some(layer)) => Some(layer),
+                    // An empty matte leaves no layer to inject. Still compare
+                    // the displaced letters' box with the unmodified picture.
+                    Ok(None) if probe.faint_edge => None,
                     Ok(None) => {
                         let state = &mut states[probe.schedule_index];
                         state.boundary_unmeasured_frames =
@@ -1205,12 +1212,13 @@ fn compare_overlays(
                         continue;
                     }
                 };
-                let probe_render = if schedule.through.is_empty() {
-                    renderer.render_staged_delivery_with_injected(target, &staged, &injected)
-                } else {
-                    renderer.render_with_shot_layer_injected(target, &staged, &injected)
-                };
-                let with_injected = match probe_render {
+                let probe_render = injected
+                    .as_ref()
+                    .map(|layer| {
+                        renderer.render_staged_delivery_with_injected(target, &mut staged, layer)
+                    })
+                    .transpose();
+                let probe_frames = match probe_render {
                     Ok(frame) => frame,
                     Err(MediaError::Cancelled) => return Err(MediaError::Cancelled),
                     Err(error) => {
@@ -1238,16 +1246,23 @@ fn compare_overlays(
                 };
                 drop(injected);
 
+                let (with_injected, backdrop) = match &probe_frames {
+                    Some((frame, behind)) => (frame, behind.as_ref()),
+                    None => (&base_delivery, None),
+                };
                 let outcome = compare_outside_cue_frame(
                     decoded_slice,
-                    &base_delivery.rgba64le,
-                    &with_injected.rgba64le,
+                    TimingReference {
+                        original: &base_delivery.rgba64le,
+                        injected: &with_injected.rgba64le,
+                        backdrop: backdrop.map(|frame| frame.rgba64le.as_slice()),
+                    },
                     expectations.raster,
                     probe.bounds,
                     frame_noise,
                     config,
                 );
-                drop(with_injected);
+                drop(probe_frames);
 
                 let state = &mut states[probe.schedule_index];
                 match outcome {
@@ -1866,11 +1881,26 @@ fn shown_on_output(
     }
     let project_at = output_frame_to_project_at(frame, expectations, document)?;
     let raster = expectations.raster;
-    Ok(if through.is_empty() {
-        overlay_shown(document, clip, project_at, raster)?
-    } else {
-        shots::shown(document, through, clip.id, project_at, raster)?
-    })
+    // A track matte can hide the entire clip. Use the evaluated layer
+    // for those cues just as we do for titles inside a shot.
+    if through.is_empty() && clip.track_matte.is_none() {
+        return Ok(overlay_shown(document, clip, project_at, raster)?);
+    }
+    let mut shown = shots::shown(document, through, clip.id, project_at, raster)?;
+    // A missing matte source removes the title from the rendered layers.
+    // Keep its visibility at zero, but count this frame as part of the
+    // letter move instead of a separate stop that must show readable ink.
+    if through.is_empty()
+        && shown.score == 0.0
+        && !shown.moving
+        && let ClipContent::Title(title) = &clip.content
+        && title.lettering.is_some()
+    {
+        let letters = overlay_shown(document, clip, project_at, raster)?;
+        shown.moving = letters.moving;
+        shown.ink_behind_gap = letters.moving && letters.score > 0.0;
+    }
+    Ok(shown)
 }
 
 fn overlay_shown(
@@ -1881,11 +1911,7 @@ fn overlay_shown(
 ) -> Result<Shown, String> {
     let mut transition = transition_render_params(clip, project_at);
     let local = TimeCode(project_at.0.saturating_sub(clip.timeline_start.0));
-    let mut shown = Shown {
-        score: 1.0,
-        moving: false,
-        mask_area: 1.0,
-    };
+    let mut shown = Shown::FULL;
     if let ClipContent::Title(title) = &clip.content {
         transition.alpha *= title_alpha(document.timeline(), clip, title, project_at)
             .map_err(|error| format!("overlay title alpha evaluation failed: {error}"))?;
@@ -2043,7 +2069,7 @@ fn compute_boundary_probes(
             } else {
                 // A fixed scrim can enclose different letters at both positions.
                 if at_edge.moving
-                    && at_edge.score > 0.0
+                    && (at_edge.score > 0.0 || at_edge.ink_behind_gap)
                     && best.0 != edge.0
                     && bounds_area(edge.1) >= min_support_pixels
                 {
@@ -2499,11 +2525,36 @@ fn compare_in_range_frame(
     }
 }
 
+#[derive(Clone, Copy)]
+struct TimingReference<'a> {
+    original: &'a [u8],
+    injected: &'a [u8],
+    backdrop: Option<&'a [u8]>,
+}
+
+impl TimingReference<'_> {
+    /// A matte can disappear even where the title draws no ink. Measure
+    /// the change to the original frame for detecting ghosts, but require
+    /// contrast against the picture behind the letters as well.
+    fn signal(
+        self,
+        decoded: DecodedRgba64<'_>,
+        px: usize,
+        original: [f32; 3],
+        injected: [f32; 3],
+    ) -> (f32, f32) {
+        let change = ycbcr_dist_sq(injected, original);
+        let contrast = self.backdrop.map_or(change, |backdrop| {
+            change.min(ycbcr_dist_sq(injected, decoded.reference(backdrop, px)))
+        });
+        (change, contrast)
+    }
+}
+
 #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 fn compare_outside_cue_frame(
     decoded: DecodedRgba64<'_>,
-    without_ref: &[u8],
-    with_injected_ref: &[u8],
+    image: TimingReference<'_>,
     raster: (u32, u32),
     bounds: TitlePixelBounds,
     noise: FrameNoiseFloor,
@@ -2521,6 +2572,7 @@ fn compare_outside_cue_frame(
     let mut errors = Vec::with_capacity((x1 - x0) * (y1 - y0));
     let mut support = 0_usize;
     let mut sum_ref_sq = 0.0_f64;
+    let mut sum_contrast = 0.0_f64;
     let mut sum_without_sq = 0.0_f64;
     let mut sum_with_sq = 0.0_f64;
     let mut dot_proj = 0.0_f64;
@@ -2530,15 +2582,16 @@ fn compare_outside_cue_frame(
         for x in x0..x1 {
             let px = row_base + x;
             let d = decoded.pixel(px);
-            let b = decoded.reference(without_ref, px);
-            let w = decoded.reference(with_injected_ref, px);
+            let b = decoded.reference(image.original, px);
+            let w = decoded.reference(image.injected, px);
 
             let error = ycbcr_dist_sq(d, b);
             errors.push(error);
-            let r2 = ycbcr_dist_sq(w, b);
-            if r2 < min_sig_sq {
+            let (r2, contrast) = image.signal(decoded, px, b, w);
+            if contrast < min_sig_sq {
                 continue;
             }
+            sum_contrast += f64::from(contrast);
             support += 1;
             sum_ref_sq += f64::from(r2);
             sum_without_sq += f64::from(error);
@@ -2575,7 +2628,7 @@ fn compare_outside_cue_frame(
     let strokes_match = without_rms <= absence_ceiling
         && (!noise.beyond_calibration() || without_rms <= config.timing_max_without_rms);
     let min_ref_sep = effective_min_reference_separation(config, noise);
-    let ref_rms = (sum_ref_sq / support as f64).sqrt() as f32;
+    let ref_rms = (sum_contrast / support as f64).sqrt() as f32;
     if ref_rms < min_ref_sep {
         if changed || !strokes_match || noise.obscures_contrast(config, ref_rms) {
             return OutsideCueOutcome::Uncertain;

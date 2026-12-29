@@ -71,7 +71,7 @@ impl Drawing<'_> {
     ) -> Result<Option<String>, MediaError> {
         let path = overlay.clip_path();
         let with_mattes = clips_with_mattes(self.document);
-        if path.iter().any(|clip| with_mattes.contains(clip)) {
+        if path.iter().any(|clip| with_mattes.contains(*clip)) {
             return Ok(Some(TRACK_MATTE_REASON.into()));
         }
         if let Some(reason) = overlay.visible.iter().find_map(|run| run.bounds.err()) {

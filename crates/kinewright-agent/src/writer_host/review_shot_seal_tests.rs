@@ -127,38 +127,101 @@ fn a_lower_third_under_a_blend_mode_stops_the_seal_and_is_named() {
     });
 }
 
+#[cfg(target_os = "linux")]
+fn matte_on_second_lower_third(doc: &mut Document, duration: i64) {
+    use kinewright_core::{MatteChannel, TrackId, TrackMatte};
+    let white = kinewright_core::SolidColor {
+        r: 255,
+        g: 255,
+        b: 255,
+    };
+    let mut shape = doc.tracks[2].clone();
+    shape.id = TrackId(4);
+    shape.clips = vec![s5_c6_solid_clip(13, 30, duration, white)];
+    doc.tracks.push(shape);
+    doc.tracks[2].clips[1].track_matte = Some(TrackMatte {
+        track: TrackId(4),
+        channel: MatteChannel::Alpha,
+        invert: false,
+    });
+}
+
 #[test]
 #[cfg(target_os = "linux")]
 #[cfg_attr(
     all(target_os = "linux", not(feature = "slow-tests")),
     ignore = "slow tier: cargo test --features slow-tests"
 )]
-fn a_lower_third_with_a_track_matte_stops_the_seal_and_is_named() {
+fn a_lower_third_with_a_matte_gap_stops_the_seal_and_is_named() {
     second_use_stops_the_seal("a track matte changes how it looks", |doc| {
-        use kinewright_core::{MatteChannel, TrackId, TrackMatte};
-        let white = kinewright_core::SolidColor {
-            r: 255,
-            g: 255,
-            b: 255,
-        };
-        let mut shape = doc.tracks[2].clone();
-        shape.id = TrackId(4);
-        shape.clips = vec![s5_c6_solid_clip(13, 30, 8, white)];
-        doc.tracks.push(shape);
-        doc.tracks[2].clips[1].track_matte = Some(TrackMatte {
-            track: TrackId(4),
-            channel: MatteChannel::Alpha,
-            invert: false,
-        });
+        matte_on_second_lower_third(doc, 4);
     });
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[cfg_attr(
+    all(target_os = "linux", not(feature = "slow-tests")),
+    ignore = "slow tier: cargo test --features slow-tests"
+)]
+fn a_lower_third_with_a_full_matte_passes_export_review_but_needs_visual_review() {
+    use kinewright_core::{
+        ClipId,
+        output_review::{RequiredReviewRow, ReviewRowResult},
+    };
+    use kinewright_project::review_job::{ReviewCheckpoint, SealResult};
+
+    let result = shot_seal(|doc| {
+        shot_lower_thirds(doc);
+        matte_on_second_lower_third(doc, 8);
+    });
+    let SealResult::Paused(status) = result else {
+        panic!("the missing reference must stop sealing: {result:#?}");
+    };
+    let ReviewPhase::Paused {
+        checkpoint: ReviewCheckpoint::Checking(checks),
+        findings,
+        ..
+    } = &status.phase
+    else {
+        panic!("expected paused checks: {:?}", status.phase);
+    };
+    let overlay = RequiredReviewRow::OverlayVerification;
+    let visual = RequiredReviewRow::IndependentVisualReview;
+    let checked = &checks.rows[&overlay];
+    assert_eq!(checked.result, ReviewRowResult::Pass, "{checked:#?}");
+    for shot in [ClipId(11), ClipId(12)] {
+        assert!(
+            checked
+                .ranges
+                .iter()
+                .any(|range| range.clips == [shot, ClipId(22)]
+                    && range.result == ReviewRowResult::Pass),
+            "{checked:#?}"
+        );
+    }
+    assert!(!findings.iter().any(|finding| finding.row == Some(overlay)));
+    let reason =
+        "The visual review could not check “Jane Doe” at frame 30 because of a track matte.";
+    assert_eq!(checks.rows[&visual].result, ReviewRowResult::Unknown);
+    assert_eq!(checks.rows[&visual].reason.as_deref(), Some(reason));
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding.row == Some(visual) && finding.note == reason),
+        "{findings:#?}"
+    );
 }
 
 /// Change the second use of the lower third so that nobody can check it: the
 /// review pauses with one finding, about that use.
 #[cfg(target_os = "linux")]
 fn second_use_stops_the_seal(reason: &str, make: impl FnOnce(&mut Document)) {
-    use kinewright_core::{ClipId, output_review::RequiredReviewRow};
-    use kinewright_project::review_job::SealResult;
+    use kinewright_core::{
+        ClipId,
+        output_review::{RequiredReviewRow, ReviewRowResult},
+    };
+    use kinewright_project::review_job::{ReviewCheckpoint, SealResult};
     let result = shot_seal(|doc| {
         shot_lower_thirds(doc);
         make(doc);
@@ -166,11 +229,25 @@ fn second_use_stops_the_seal(reason: &str, make: impl FnOnce(&mut Document)) {
     let SealResult::Paused(status) = result else {
         panic!("the version does not seal: {result:#?}");
     };
-    let ReviewPhase::Paused { findings, .. } = &status.phase else {
+    let ReviewPhase::Paused {
+        checkpoint: ReviewCheckpoint::Checking(checks),
+        findings,
+        ..
+    } = &status.phase
+    else {
         panic!("paused: {:?}", status.phase);
     };
-    let row = Some(RequiredReviewRow::OverlayVerification);
-    let mut about = findings.iter().filter(|finding| finding.row == row);
+    let row = RequiredReviewRow::OverlayVerification;
+    let checked = &checks.rows[&row];
+    assert!(
+        checked
+            .ranges
+            .iter()
+            .any(|range| range.clips == [ClipId(11), ClipId(22)]
+                && range.result == ReviewRowResult::Pass),
+        "{checked:#?}"
+    );
+    let mut about = findings.iter().filter(|finding| finding.row == Some(row));
     let (Some(finding), None) = (about.next(), about.next()) else {
         panic!("one finding about the graphics: {findings:#?}");
     };

@@ -1324,7 +1324,9 @@ fn ja1_s5a_c7_seal_refuses_missing_unknown_and_stale_rows() {
         .update_review_job(&ready.token, UpdateReviewJob::RetireStopped)
         .unwrap();
 
-    // An Unknown row keeps its reason.
+    // An Unknown row keeps the entire reason, including the last multibyte character.
+    let reason = "a界".repeat(MAX_REVIEW_FINDING_NOTE / 4);
+    assert_eq!(reason.len(), MAX_REVIEW_FINDING_NOTE);
     let ready = c7_checked(
         &mut bundle,
         &temp,
@@ -1337,18 +1339,14 @@ fn ja1_s5a_c7_seal_refuses_missing_unknown_and_stale_rows() {
             UpdateReviewJob::RecordUnknown {
                 binding: ready.binding.clone(),
                 row: RequiredReviewRow::LoudnessAndPeak,
-                reason: "The decoder stalled.".into(),
+                reason: reason.clone(),
             },
         )
         .unwrap();
     let result = c7_seal(&mut bundle, &ready).unwrap();
     let findings = c7_refused(&mut bundle, result);
     assert!(
-        c7_has(
-            &findings,
-            Some(RequiredReviewRow::LoudnessAndPeak),
-            "The decoder stalled."
-        ),
+        c7_has(&findings, Some(RequiredReviewRow::LoudnessAndPeak), &reason),
         "C7_UNKNOWN_ROW: {findings:?}"
     );
     c7_retire(&mut bundle, &ready.token);

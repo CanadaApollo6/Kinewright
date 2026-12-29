@@ -13,7 +13,7 @@ use super::{
     compositor_layers_from_refs, layer_effects_and_transition_mut, merge_boundary_placement,
     validate_managed_context,
 };
-use crate::timeline::{TimelineVisualLayer, visual_layers_at};
+use crate::timeline::{TimelineVisualLayer, placement_layers_at, visual_layers_at};
 
 /// One output target shared by the full frame and every overlay reference.
 #[derive(Clone, Copy)]
@@ -81,6 +81,50 @@ impl StagedDeliveryLayers {
             order,
             layer,
         })
+    }
+
+    /// A matte track can show as a picture in its own right just outside
+    /// the cue. The probe consumes it, including inside a shot that stays
+    /// on screen. Follow the one staged path so repeated shots stay intact.
+    fn take_probe_mattes(&mut self, document: &Document, mut layer: &DecodedLayer) -> Vec<Taken> {
+        let mut taken = Vec::new();
+        let mut path = Vec::new();
+        loop {
+            // A shape can itself have a matte. Every source lives on
+            // this same timeline, even inside a repeated shot.
+            let sources =
+                std::iter::successors(Some(layer), |item| item.matte.as_ref()?.source.as_deref());
+            for item in sources {
+                // An inverted empty matte disappears from the rendered
+                // layer but the clip still consumes its track.
+                let track_id = item.matte.as_ref().map(|matte| matte.track).or_else(|| {
+                    document
+                        .every_clip()
+                        .find(|clip| clip.id == item.clip)?
+                        .track_matte
+                        .map(|matte| matte.track)
+                });
+                let Some(track) =
+                    track_id.and_then(|id| document.every_track().find(|track| track.id == id))
+                else {
+                    continue;
+                };
+                for source in &track.clips {
+                    path.push(source.id);
+                    if let Some(indices) = self.locate(&path)
+                        && let Some((&index, parents)) = indices.split_last()
+                    {
+                        taken.extend(self.take(parents, index));
+                    }
+                    path.pop();
+                }
+            }
+            let Some(child) = layer.shot.as_ref().and_then(|shot| shot.layers.first()) else {
+                return taken;
+            };
+            path.push(layer.clip);
+            layer = child;
+        }
     }
 
     /// Undo a list of takes, last one first.
@@ -207,20 +251,37 @@ impl FrameRenderer {
         }))
     }
 
-    /// Render the staged frame with one more layer, over the clip that would
-    /// show it. That clip may be on screen here and then stays.
-    pub(crate) fn render_with_shot_layer_injected(
+    /// Render the early or lingering graphic at its track position. When
+    /// it consumes a visible matte, also render the picture behind the ink
+    /// so the matte disappearing cannot supply the probe's contrast.
+    pub(crate) fn render_staged_delivery_with_injected(
         &mut self,
         target: FrameTarget<'_>,
-        staged: &StagedDeliveryLayers,
+        staged: &mut StagedDeliveryLayers,
         injected: &StagedClipLayer,
-    ) -> Result<DeliveryFrame, MediaError> {
-        let above = (staged.layers.iter())
-            .position(|(order, _)| *order > injected.track_order)
-            .unwrap_or(staged.layers.len());
-        let mut layers: Vec<&DecodedLayer> = staged.layers.iter().map(|(_, it)| it).collect();
-        layers.insert(above, &injected.layer);
-        self.render_refs(target, &layers)
+    ) -> Result<(DeliveryFrame, Option<DeliveryFrame>), MediaError> {
+        let taken = staged.take_probe_mattes(target.document, &injected.layer);
+        let mut combined = Vec::with_capacity(staged.layers.len() + 1);
+        let mut insert_at = None;
+        for (order, layer) in &staged.layers {
+            if *order > injected.track_order {
+                insert_at.get_or_insert(combined.len());
+            }
+            // A shot can outlast the graphic. Keep its other layers.
+            if injected.layer.shot.is_some() || layer.clip != injected.layer.clip {
+                combined.push(layer);
+            }
+        }
+        let backdrop = (!taken.is_empty())
+            .then(|| self.render_refs(target, &combined))
+            .transpose();
+        let result = backdrop.and_then(|backdrop| {
+            combined.insert(insert_at.unwrap_or(combined.len()), &injected.layer);
+            self.render_refs(target, &combined)
+                .map(|with| (with, backdrop))
+        });
+        staged.put_back(taken);
+        result
     }
 
     fn render_all(
@@ -270,7 +331,7 @@ pub(crate) fn boundary_layer(
         return Ok(None);
     };
     if placement_at != visibility_at {
-        let Some(placement) = only(visual_layers_at(document, placement_at)?, path) else {
+        let Some(placement) = only(placement_layers_at(document, placement_at, path)?, path) else {
             return Ok(None);
         };
         place_like(&mut layer, &placement);
@@ -278,16 +339,13 @@ pub(crate) fn boundary_layer(
     Ok(Some(layer))
 }
 
-/// The first clip of `path` with nothing in it but the rest of the path. No
-/// clip on it may have a track matte, which is not drawn for one clip alone.
+/// Keep only the path to the graphic and the mattes that shape it.
+/// A letter hidden by a matte cannot establish contrast at a cue edge.
 fn only(layers: Vec<TimelineVisualLayer>, path: &[ClipId]) -> Option<TimelineVisualLayer> {
     let (clip, inside) = path.split_first()?;
     let mut layer = layers.into_iter().find(|layer| layer.clip() == *clip)?;
-    if matches!(layer, TimelineVisualLayer::Matted(_)) {
-        return None;
-    }
     if !inside.is_empty() {
-        let TimelineVisualLayer::Composite(shot) = &mut layer else {
+        let TimelineVisualLayer::Composite(shot) = layer.unmatted_mut() else {
             return None;
         };
         shot.layers = vec![only(std::mem::take(&mut shot.layers), inside)?];
@@ -305,19 +363,34 @@ fn without_fade_colour(layer: &mut TimelineVisualLayer) {
         transition.alpha = 1.0 - transition.fade_mix.min(1.0);
         transition.fade_mix = 0.0;
     }
-    if let TimelineVisualLayer::Composite(shot) = layer {
+    if let TimelineVisualLayer::Composite(shot) = layer.unmatted_mut() {
         shot.layers.iter_mut().for_each(without_fade_colour);
     }
 }
 
 /// Move the layer, and each one inside it, to where `placement` has it.
 fn place_like(layer: &mut TimelineVisualLayer, placement: &TimelineVisualLayer) {
+    // Follow a moving shape along with the letters, but never apply a
+    // different source clip's transforms across a cut on the matte track.
+    if let (TimelineVisualLayer::Matted(visible), TimelineVisualLayer::Matted(at_edge)) =
+        (&mut *layer, placement)
+        && let (Some(shape), Some(target)) = (&mut visible.matte.source, &at_edge.matte.source)
+        && shape.clip() == target.clip()
+    {
+        place_like(shape, target);
+    }
     merge_boundary_placement(layer, placement);
     if let (TimelineVisualLayer::Composite(layer), TimelineVisualLayer::Composite(placement)) =
-        (layer, placement)
+        (layer.unmatted_mut(), placement.unmatted())
     {
-        for (layer, placement) in layer.layers.iter_mut().zip(&placement.layers) {
-            place_like(layer, placement);
+        for child in &mut layer.layers {
+            if let Some(target) = placement
+                .layers
+                .iter()
+                .find(|item| item.clip() == child.clip())
+            {
+                place_like(child, target);
+            }
         }
     }
 }

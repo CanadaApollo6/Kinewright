@@ -3224,8 +3224,11 @@ fn cue_edge_checks_include_tiles_beside_the_letters() {
                 full_u16_range: false,
                 lane: None,
             },
-            &base,
-            &probe,
+            TimingReference {
+                original: &base,
+                injected: &probe,
+                backdrop: None,
+            },
             (32, 16),
             TitlePixelBounds {
                 left: 0,
@@ -3375,8 +3378,11 @@ fn a_noisy_backdrop_does_not_make_a_timing_probe_optional() {
             full_u16_range: false,
             lane: None,
         },
-        &base,
-        &letters,
+        TimingReference {
+            original: &base,
+            injected: &letters,
+            backdrop: None,
+        },
         (8, 8),
         TitlePixelBounds {
             left: 0,
@@ -3421,8 +3427,11 @@ fn an_empty_or_faint_timing_reference_does_not_excuse_a_changed_tile() {
                     full_u16_range: false,
                     lane: None,
                 },
-                &base,
-                &reference,
+                TimingReference {
+                    original: &base,
+                    injected: &reference,
+                    backdrop: None,
+                },
                 (8, 8),
                 TitlePixelBounds {
                     left: 0,

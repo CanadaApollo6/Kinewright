@@ -150,27 +150,30 @@ graphic and compares both with the export. A graphic that is missing, wrong, mov
 late or hidden fails the overlay row. If a layer in your own edit hides it, the review
 names that layer.
 
-A [mask or chroma key](MO5-MATTES-AND-KEYS.md) can cut away part of the graphic,
+A [mask, chroma key or track matte](MO5-MATTES-AND-KEYS.md) can cut away part of the graphic,
 on its own clip or on a shot around it. Studio compares the part that shows.
-If a mask closes for a frame, extra letters showing through in the export can
+If a mask or matte closes for a frame, extra letters showing through in the export can
 still block a pass. When enough of the cue is visible to check, Studio marks
 the span of the unexpected pixels. Otherwise the whole cue stays unverified.
 
 Just before and after the cue, Studio checks the visible letters against the
 background and looks for stray pixels across the whole graphic area. It keeps
-the mask and key on the timing reference. A name hidden throughout the cue,
+the mask, key and matte on the timing reference. A name hidden throughout the cue,
 or indistinguishable from the background at an edge, stays unverified.
 When only one frame beside the cue differs too much to verify, Studio
 points to that frame. If both edges differ, the range spans both. If the
 cue itself is too faint to measure, the range includes the cue and the
 affected edge.
 For a rectangular wipe, Studio favours frames where more of the mask is
-open. The rendered letters still have to stand out against the background.
+open, including a mask on a non-inverted matte. A matte that hides
+the letters at an edge can still leave timing unverified. If the matte shows
+on its own outside the cue, the letters must stand out against both the matte
+and the picture behind it.
 If the background differs too much to estimate compression noise reliably,
 Studio cannot use that estimate to excuse a colour change or to conclude
 that an adjustment layer hid the letters.
 
-The standalone reference still leaves out masked and keyed graphics and says why.
+The standalone reference still omits masked, keyed and matted graphics.
 The decoded still shows the actual export. If a sampled reference omits a
 graphic, the separate visual judgment stays unknown and the version cannot
 be sealed, even if the export comparison passes. The visual review names
@@ -183,9 +186,10 @@ sealed, and the report gives one of these reasons:
 - An adjustment layer is above it inside a shot. An adjustment layer on the main timeline
   that only changes colour is fine.
 - The graphic or a shot around it uses a reframe.
-- The graphic or a shot around it has a [track matte](MO5-MATTES-AND-KEYS.md), or is on a track
-  that another clip uses as one. This holds for all of its time, also on frames where the matte
-  does nothing or hides it.
+- The graphic or a shot around it sits on a track used as a matte. Studio leaves
+  the whole use unchecked even when the track supplies the matte at another time.
+- A track matte has a gap that hides a graphic inside a shot for part of that use.
+  Studio can still check a second use starting after the gap.
 - A layer above it moves with a push, or an adjustment layer above the shot moves or
   reshapes the picture.
 - It is too faint, too small or too covered to tell from the picture behind it.
@@ -193,8 +197,7 @@ sealed, and the report gives one of these reasons:
 A layer with a track matte above a graphic is compared like any other layer above it.
 
 In these cases, change the treatment, or break the shot apart and check the graphic on the
-main timeline. Breaking it apart does not help with a track matte, which is left unchecked
-there too.
+main timeline. If the graphic supplies a matte, it stays unchecked there too.
 
 **Versions** shows the export as two coloured strips, one for the graphics and one for the
 picture, with a count of each result. Open **All checked and skipped parts** for the times,

@@ -1,6 +1,6 @@
 //! MO5: which layers of a frame are shaped by another track, and by what.
 
-use kinewright_core::{Clip, MatteChannel, MediaError, TRACK_MATTE_DEPTH_MAX, TrackId};
+use kinewright_core::{Clip, ClipId, MatteChannel, MediaError, TRACK_MATTE_DEPTH_MAX, TrackId};
 
 use crate::timeline::{TimelineVisualLayer, TransitionRenderParams};
 
@@ -34,6 +34,14 @@ impl TimelineVisualLayer {
         }
     }
 
+    /// Change the graphic while keeping the matte attached.
+    pub(crate) fn unmatted_mut(&mut self) -> &mut Self {
+        match self {
+            Self::Matted(matted) => &mut matted.layer,
+            layer => layer,
+        }
+    }
+
     /// The transition of the clip this layer was resolved from.
     pub(crate) fn transition(&self) -> TransitionRenderParams {
         match self {
@@ -58,9 +66,11 @@ impl TimelineVisualLayer {
 
 /// Resolve one timeline's active clips, bottom to top, into its layers. A
 /// track that one of them uses as its matte is not a layer of its own.
-/// `resolve` gives a clip's layer before any matte.
+/// `resolve` gives a clip's layer before any matte. For a timing probe
+/// `placement` names the clip whose position matters even if hidden.
 pub(crate) fn shaped_layers(
     active: &[(TrackId, &Clip)],
+    placement: Option<ClipId>,
     resolve: impl Fn(TrackId, &Clip) -> Result<TimelineVisualLayer, MediaError>,
 ) -> Result<Vec<TimelineVisualLayer>, MediaError> {
     let used = |track| {
@@ -69,7 +79,14 @@ pub(crate) fn shaped_layers(
     let mut layers = Vec::new();
     for (track, clip) in active {
         if !used(*track) {
-            layers.extend(shaped_layer(active, *track, clip, &resolve, 0)?);
+            layers.extend(shaped_layer(
+                active,
+                *track,
+                clip,
+                &resolve,
+                0,
+                placement == Some(clip.id),
+            )?);
         }
     }
     Ok(layers)
@@ -83,6 +100,7 @@ fn shaped_layer(
     clip: &Clip,
     resolve: &impl Fn(TrackId, &Clip) -> Result<TimelineVisualLayer, MediaError>,
     depth: usize,
+    keep_position: bool,
 ) -> Result<Option<TimelineVisualLayer>, MediaError> {
     let Some(matte) = clip.track_matte else {
         return resolve(track, clip).map(Some);
@@ -93,7 +111,7 @@ fn shaped_layer(
         )));
     }
     let source = match active.iter().find(|(track, _)| *track == matte.track) {
-        Some((track, clip)) => shaped_layer(active, *track, clip, resolve, depth + 1)?,
+        Some((track, clip)) => shaped_layer(active, *track, clip, resolve, depth + 1, false)?,
         None => None,
     };
     // An adjustment alone on a track has nothing to adjust, so it shows nothing.
@@ -102,7 +120,7 @@ fn shaped_layer(
         .map(Box::new);
     let layer = resolve(track, clip)?;
     if source.is_none() {
-        if matte.invert {
+        if matte.invert || keep_position {
             return Ok(Some(layer));
         }
         if !layer.moves_the_picture_below() {

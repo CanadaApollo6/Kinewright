@@ -37,7 +37,7 @@ pub(super) fn of(
         let summary = (report.overlays.iter())
             .find(|it| it.element == overlay.element && it.through == overlay.through);
         let path = overlay.clip_path();
-        let matted = path.iter().any(|clip| with_mattes.contains(clip));
+        let matted = with_mattes.is_source(&path);
         let (result, reason) = verdict(report, overlay, summary, (document, matted));
         let mut frames = expected_frames(overlay, expectations, total);
         if let Some(summary) = summary
