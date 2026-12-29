@@ -423,13 +423,10 @@ mod tests {
     }
 
     fn cache_transcript(data: &Path, upload: &VoiceUpload, text: &str) {
-        // Voice notes use the source transcript recipe with a microsecond clock.
-        kinewright_media::test_store_source_transcript(
+        kinewright_media::test_store_voice_transcript(
             data,
             &upload.audio.sha256,
-            kinewright_core::Rational::new(1_000_000, 1).unwrap(),
-            kinewright_core::TimeCode(i64::try_from(upload.duration_micros).unwrap()),
-            0,
+            upload.duration_micros,
             &[kinewright_core::dialogue::Word {
                 text: text.into(),
                 start_micros: 0,
@@ -437,7 +434,6 @@ mod tests {
             }],
         )
         .unwrap();
-        std::fs::rename(data.join("transcripts"), data.join("voice-transcripts")).unwrap();
     }
 
     fn inference_slot() -> std::sync::MutexGuard<'static, ()> {
@@ -815,14 +811,7 @@ mod tests {
             owner.owner().unwrap().voice_note(&upload.note).unwrap()
         };
         let _inference = inference_slot();
-        let before = usage(&host).decoder_bytes;
         start_transcription(&client, &upload.note);
-        // The worker sends its completion before releasing the decoder reservation.
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while usage(&host).decoder_bytes != before {
-            assert!(Instant::now() < deadline, "voice worker still running");
-            thread::sleep(Duration::from_millis(10));
-        }
         let entered = Arc::new(std::sync::Barrier::new(2));
         let release = Arc::new(std::sync::Barrier::new(2));
         let child_entered = Arc::clone(&entered);
@@ -833,13 +822,24 @@ mod tests {
                 .unwrap();
         });
         entered.wait();
-        // Read status after the publication attempt, then release the slot on every result.
-        let reply = client.request(HostCommand::VoiceStatus {
-            note: upload.note.clone(),
-        });
+        let owner = host.owner.upgrade().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let reply = loop {
+            let reply = client.request(HostCommand::VoiceStatus {
+                note: upload.note.clone(),
+            });
+            if reply.is_err()
+                || !owner.lock().unwrap().voice_jobs[&upload.note].is_running()
+                || Instant::now() > deadline
+            {
+                break reply;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
         release.wait();
         worker.join().unwrap();
         assert_eq!(reply.unwrap().error.unwrap().code, "unsettled");
+        assert!(!owner.lock().unwrap().voice_jobs[&upload.note].is_running());
         let status = accepted(
             client
                 .request(HostCommand::VoiceStatus { note: upload.note })

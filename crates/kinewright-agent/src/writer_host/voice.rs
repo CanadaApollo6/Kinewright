@@ -36,8 +36,8 @@ pub(super) struct Job {
 
 enum Inference {
     Running(VoiceTask<JobKey>),
-    // The project takes the transcript only after it locks the note.
-    Publishing(JobKey, Option<VoiceTranscript>),
+    Pending(JobKey, VoiceTranscript),
+    Saving,
     AwaitingModel,
     NoSpeech,
     Failed(String),
@@ -45,10 +45,7 @@ enum Inference {
 
 impl Job {
     fn occupies_slot(&self) -> bool {
-        matches!(
-            self.state,
-            Inference::Running(_) | Inference::Publishing(_, Some(_))
-        )
+        matches!(self.state, Inference::Running(_) | Inference::Pending(..))
     }
 
     fn poll(&mut self, owner: &mut Ja1EditingSession) -> Result<(), BundleError> {
@@ -59,7 +56,7 @@ impl Job {
                     key,
                     result: Ok(transcript),
                 })) => {
-                    self.state = Inference::Publishing(key, Some(transcript));
+                    self.state = Inference::Pending(key, transcript);
                 }
                 Ok(Some(VoiceCompletion {
                     result: Err(error), ..
@@ -70,22 +67,25 @@ impl Job {
             }
         }
         owner.retry_voice(&self.note)?;
-        if let Inference::Publishing(key, completion) = &mut self.state
-            && let Some(transcript) = completion
-        {
-            let stopped = match transcript {
-                VoiceTranscript::AwaitingModel => Some(Inference::AwaitingModel),
-                VoiceTranscript::NoSpeech => Some(Inference::NoSpeech),
-                VoiceTranscript::Ready(_) => None,
-            };
-            owner.accept_voice_asr(&self.note, &self.envelope, key, completion)?;
-            if completion.is_none()
-                && let Some(stopped) = stopped
-            {
-                self.state = stopped;
-            }
-        }
-        Ok(())
+        let pending = std::mem::replace(&mut self.state, Inference::Saving);
+        let Inference::Pending(key, transcript) = pending else {
+            self.state = pending;
+            return Ok(());
+        };
+        let submitted = match transcript {
+            VoiceTranscript::AwaitingModel => Inference::AwaitingModel,
+            VoiceTranscript::NoSpeech => Inference::NoSpeech,
+            VoiceTranscript::Ready(_) => Inference::Saving,
+        };
+        let mut completion = Some(transcript);
+        let result = owner.accept_voice_asr(&self.note, &self.envelope, &key, &mut completion);
+        self.state = completion.map_or(submitted, |words| Inference::Pending(key, words));
+        result.map(|_| ())
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_running(&self) -> bool {
+        matches!(self.state, Inference::Running(_))
     }
 }
 
@@ -506,7 +506,7 @@ impl HostCommandOwner {
                 Some(Inference::Running(_)) => ("Transcribing…".into(), false),
                 Some(
                     Inference::AwaitingModel
-                    | Inference::Publishing(_, Some(VoiceTranscript::AwaitingModel)),
+                    | Inference::Pending(_, VoiceTranscript::AwaitingModel),
                 ) => (
                     format!(
                         "{} is not installed. Audio is saved; download the model to transcribe.",
@@ -514,10 +514,12 @@ impl HostCommandOwner {
                     ),
                     true,
                 ),
-                Some(
-                    Inference::NoSpeech | Inference::Publishing(_, Some(VoiceTranscript::NoSpeech)),
-                ) => ("No speech detected. Audio is saved.".into(), false),
-                Some(Inference::Publishing(..)) => ("Saving transcript…".into(), false),
+                Some(Inference::NoSpeech | Inference::Pending(_, VoiceTranscript::NoSpeech)) => {
+                    ("No speech detected. Audio is saved.".into(), false)
+                }
+                Some(Inference::Pending(_, VoiceTranscript::Ready(_)) | Inference::Saving) => {
+                    ("Saving transcript…".into(), false)
+                }
                 Some(Inference::Failed(error)) => (error.clone(), false),
             }
         };

@@ -806,6 +806,43 @@ mod tests {
         bytes
     }
     #[test]
+    fn only_delivered_successes_keep_the_job_for_publication() {
+        for message in [
+            None,
+            Some(Err(MediaError::Backend("failed".into()))),
+            Some(Ok(VoiceTranscript::AwaitingModel)),
+            Some(Ok(VoiceTranscript::NoSpeech)),
+            Some(Ok(transcript())),
+        ] {
+            let mut job = VoiceJob::new(key());
+            let (send, result) = std::sync::mpsc::sync_channel(1);
+            let mut task = VoiceTask {
+                result,
+                cancel_on_drop: Some(job.cancellation()),
+                worker: None,
+            };
+            assert!(matches!(task.try_complete(), Ok(None)));
+            let words = if let Some(result) = message {
+                let success = result.is_ok();
+                send.send(VoiceCompletion { key: key(), result }).unwrap();
+                let ready = task.try_complete().unwrap().unwrap().result;
+                assert_eq!(ready.is_ok(), success);
+                ready.ok()
+            } else {
+                drop(send);
+                assert!(task.try_complete().is_err());
+                None
+            };
+            drop(task);
+            assert_eq!(job.is_active(), words.is_some());
+            if let Some(words) = words {
+                assert!(job.accept(&key(), &key(), words).is_some());
+                assert!(!job.is_active());
+            }
+        }
+    }
+
+    #[test]
     fn s3_voice_job_identity() {
         let original = key();
         let mut variants = Vec::new();
