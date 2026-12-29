@@ -999,7 +999,7 @@ fn ja1_s6_c1_a_queue_without_a_loudness_target_pauses_loudness_unknown() {
         .expect("S6_C1_LOUDNESS_ROW_RECORDED");
     assert_eq!(row.result, ReviewRowResult::Unknown, "S6_C1_ROW_UNKNOWN");
     assert_eq!(row.reason.as_deref(), Some(expected), "S6_C1_ROW_REASON");
-    // The paused finding keeps the reason's first 64 characters.
+    // The paused finding must identify the missing target.
     assert!(
         findings.iter().any(
             |finding| finding.row == Some(RequiredReviewRow::LoudnessAndPeak)

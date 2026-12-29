@@ -165,7 +165,7 @@ pub(in crate::writer_host) fn run_technical_review_checks(
 }
 
 /// Why the loudness row is Unknown when the frozen settings carry no target
-/// (JA-1 S6 R1). The seal keeps the first 64 characters: lead with the cause.
+/// (JA-1 S6 R1). This reason also appears in the paused review.
 pub(in crate::writer_host) const NO_LOUDNESS_TARGET: &str = "No loudness target: the review's export settings name none, so integrated loudness was not judged.";
 
 /// Run the check on opened inputs. Any failure becomes the reason every row
@@ -247,7 +247,7 @@ fn untranscribed_sources(
         }
         names
     });
-    // The seal keeps the first 64 characters of a note: lead with the source.
+    // Put the sources first in case the list exceeds the row's byte limit.
     Some(match assets.len() {
         0 => "Speech not checked: a source needs transcribing.".into(),
         1 => format!("Transcribe {names} to check its speech."),
