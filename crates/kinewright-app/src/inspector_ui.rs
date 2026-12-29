@@ -12320,31 +12320,61 @@ mod tests {
         );
     }
 
-    /// AU4 §7 B10 and rule 119: the clip-gain slider is **not** disabled while
-    /// a curve exists — it carries the `KEYFRAMED` badge and writes the parked
-    /// scalar, unlike the mixer rail of rule 109.
+    /// AU4 §7 B10 and rule 119: the slider shows and edits the parked gain.
     #[test]
     fn the_clip_gain_slider_stays_editable_while_the_envelope_rides() {
-        const SOURCE: &str = include_str!("inspector_ui.rs");
-        let audio = SOURCE
-            .split_once("fn clip_audio_controls(")
-            .expect("the Audio section")
-            .1
-            .split_once("envelope_block(")
-            .expect("which ends at the ENVELOPE block")
-            .0;
-        assert!(
-            !audio.contains("add_enabled"),
-            "no control in the Audio section is disabled by an envelope"
+        use crate::ix1_tests::{click_text, layout_text_position};
+
+        let mut clip = media_clip(ClipId(2), AssetId(1), None);
+        clip.audio_gain_tenth_db = -30;
+        clip.audio_gain_curve = Some(Box::new(envelope_fixture()));
+        clip.audio_fade_in_frames = TimeCode(3);
+        clip.audio_fade_out_frames = TimeCode(7);
+        let mut document = super::mo2_parity::mo2_document(clip.clone());
+        document.media_pool[0].kind = MediaKind::AudioVideo;
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut pending = InspectorEdits::default();
+        let mut draw =
+            |ui: &mut egui::Ui| clip_audio_controls(ui, &document, &clip, 15, &mut pending);
+        let output = ctx.run_ui(egui::RawInput::default(), &mut draw);
+        let painted = theme::painted_text(&output);
+        for label in ["KEYFRAMED", ENVELOPE_KEYFRAMED_NOTE] {
+            assert!(painted.iter().any(|text| text == label), "missing {label}");
+        }
+        let gain = layout_text_position(&output, |text| text == "-3.0 dB");
+        let _ = click_text(&ctx, gain, egui::PointerButton::Primary, &mut draw);
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                events: vec![
+                    egui::Event::Text("-4.5".into()),
+                    egui::Event::Key {
+                        key: egui::Key::Enter,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            draw,
         );
-        assert!(
-            audio.contains("KEYFRAMED"),
-            "the slider wears the badge instead"
+
+        assert_eq!(
+            pending.operations(),
+            [Operation::SetClipAudio {
+                clip: clip.id,
+                gain_tenth_db: -45,
+                fade_in_frames: clip.audio_fade_in_frames,
+                fade_out_frames: clip.audio_fade_out_frames,
+            }]
         );
-        assert!(
-            SOURCE.contains(ENVELOPE_KEYFRAMED_NOTE),
-            "and says which value it is showing"
-        );
+        apply(&mut document, pending.operations(), "edit parked gain");
+        let edited = document.clip(clip.id).unwrap();
+        assert_eq!(edited.audio_gain_tenth_db, -45);
+        assert_eq!(edited.audio_gain_curve, clip.audio_gain_curve);
     }
 
     /// AU4 §5.4 rule 114 and §5.5: the shared pure fold, provable with no
