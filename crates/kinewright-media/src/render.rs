@@ -1012,7 +1012,6 @@ impl DecoderSlotKey {
     }
 }
 
-/// Validation belongs to this document borrow. Each frame still needs read authority.
 pub(crate) struct RenderSequence<'a> {
     document: &'a Document,
     validation: OnceCell<Result<(), Box<kinewright_core::OpError>>>,
