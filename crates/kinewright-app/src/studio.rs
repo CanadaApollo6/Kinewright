@@ -2713,9 +2713,9 @@ fn plate_label(ui: &mut egui::Ui, name: &str, dot: Color32, status: &str, tip: &
         response.on_hover_text(tip);
     }
 }
-/// `type-timecode` with the frames in `text-3`, over "of <duration>". Tabular
-/// digits come from PO0's fallback, `JetBrains Mono`, until `Inter Tabular` lands.
+/// `type-timecode` with the frames in `text-3`, over "of <duration>".
 fn timecode_block(ui: &mut egui::Ui, time: &str, frames: &str, of: &str) {
+    let font = theme::or_monospace(ui.ctx(), theme::tabular(15.0));
     let mut job = egui::text::LayoutJob::default();
     for (text, color) in [
         (time.to_owned(), po0::TEXT),
@@ -2725,7 +2725,8 @@ fn timecode_block(ui: &mut egui::Ui, time: &str, frames: &str, of: &str) {
             &text,
             0.0,
             egui::TextFormat {
-                font_id: egui::FontId::monospace(14.5),
+                font_id: font.clone(),
+                extra_letter_spacing: 0.15,
                 color,
                 ..Default::default()
             },
@@ -2733,8 +2734,11 @@ fn timecode_block(ui: &mut egui::Ui, time: &str, frames: &str, of: &str) {
     }
     let painter = ui.painter();
     let main = painter.layout_job(job);
-    let under =
-        painter.layout_no_wrap(of.to_owned(), egui::FontId::proportional(11.5), po0::TEXT_3);
+    let under = painter.layout_no_wrap(
+        of.to_owned(),
+        egui::FontId::new(11.5, font.family),
+        po0::TEXT_3,
+    );
     let width = main.size().x.max(under.size().x);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 36.0), egui::Sense::hover());
     response.widget_info(|| {
@@ -2765,32 +2769,30 @@ fn time_chip(
 ) {
     let (time, _) = clock(at, fps);
     let mut job = egui::text::LayoutJob::default();
-    let quiet = |text: &str| (text.to_owned(), theme::medium(12.0), po0::TEXT_2);
-    let strong = |text: &str| (text.to_owned(), theme::semibold(12.0), po0::TEXT);
-    let mut parts = vec![quiet("@ "), strong(&time)];
-    if let Some(letter) = letter {
-        parts.push(quiet(" on "));
-        parts.push(strong(&letter.to_string()));
-    }
-    let mut spoken = String::new();
-    for (text, font_id, color) in parts {
-        spoken.push_str(&text);
+    let mut append = |text: &str, font, color| {
         job.append(
-            &text,
+            text,
             0.0,
             egui::TextFormat {
-                font_id,
+                font_id: theme::or_monospace(ui.ctx(), font),
                 color,
                 ..Default::default()
             },
         );
+    };
+    append("@ ", theme::medium(12.0), po0::TEXT_2);
+    append(&time, theme::tabular(12.0), po0::TEXT);
+    if let Some(letter) = letter {
+        append(" on ", theme::medium(12.0), po0::TEXT_2);
+        append(&letter.to_string(), theme::semibold(12.0), po0::TEXT);
     }
     let galley = ui.painter().layout_job(job);
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(galley.size().x + 24.0, 32.0),
         egui::Sense::hover(),
     );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &spoken));
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, galley.text()));
     ui.painter().rect_filled(rect, 16, po0::TRACK);
     ui.painter()
         .galley(rect.center() - galley.size() / 2.0, galley, po0::TEXT);
