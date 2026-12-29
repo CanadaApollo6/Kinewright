@@ -411,8 +411,7 @@ pub(crate) struct KinewrightApp {
     pub(crate) harness: [crate::chat_ui::HarnessUiState; crate::chat_ui::HARNESS_COUNT],
     pub(crate) harness_probes: Option<crate::investigator::HarnessProbes>,
     pub(crate) show_thread_rail: bool,
-    /// Present while the Settings window is open.
-    pub(crate) director_setting: Option<crate::settings_ui::DirectorView>,
+    pub(crate) settings_sheet: Option<crate::settings_ui::SettingsSheet>,
     pub(crate) probe_tx: mpsc::Sender<ImportProbe>,
     probe_rx: mpsc::Receiver<ImportProbe>,
     pub(crate) relink_probe_tx: mpsc::Sender<crate::media_workflow::RelinkProbeResponse>,
@@ -720,12 +719,6 @@ impl KinewrightApp {
         let assets = project.document.media_pool.clone();
         let error_log = ErrorLog::default();
         let harness = std::array::from_fn(|_| crate::chat_ui::HarnessUiState::default());
-        // Detection and model catalogs both spawn the harness CLIs, so both
-        // run off the frame. Detecting ten harnesses took about three
-        // seconds of the startup path on a machine with all ten installed,
-        // and `devin auth status` is a network round trip, so an unreachable
-        // endpoint held the first frame with no window to show for it.
-        let harness_probes = crate::investigator::HarnessProbes::start(screenshotting);
         let resolution = document.resolution;
         let fps = document.fps;
         let error_log_open = error_log.len() > 0;
@@ -741,9 +734,9 @@ impl KinewrightApp {
             media_events,
             visual_cache,
             harness,
-            harness_probes,
+            harness_probes: None,
             show_thread_rail: true,
-            director_setting: None,
+            settings_sheet: None,
             probe_tx,
             probe_rx,
             relink_probe_tx,
@@ -3941,6 +3934,11 @@ impl KinewrightApp {
             return;
         }
         self.poll_ja1(ctx);
+        if let Some(probes) = &mut self.harness_probes {
+            for update in probes.drain() {
+                crate::chat_ui::apply_harness_update(&mut self.harness, update);
+            }
+        }
         while let Ok(reply) = self.ui_replies.1.try_recv() {
             reply(self, ctx);
         }
@@ -5821,6 +5819,10 @@ pub(crate) fn run() -> eframe::Result {
                 repaint: Arc::new(move || repaint_context.request_repaint()),
             });
             let mut app = KinewrightApp::new(media, startup)?;
+            app.harness_probes = crate::investigator::HarnessProbes::start(
+                &creation_context.egui_ctx,
+                std::env::var_os("KINEWRIGHT_SCREENSHOT_TO").is_some(),
+            );
             app.native_display = Some(NativeDisplay {
                 session: display,
                 renderer: render_state.clone(),
@@ -7766,7 +7768,7 @@ pub(crate) mod in1_tests {
             harness: std::array::from_fn(|_| crate::chat_ui::HarnessUiState::default()),
             harness_probes: None,
             show_thread_rail: true,
-            director_setting: None,
+            settings_sheet: None,
             probe_tx,
             probe_rx,
             relink_probe_tx,
@@ -13172,7 +13174,7 @@ mod in2b_tests {
             harness: std::array::from_fn(|_| crate::chat_ui::HarnessUiState::default()),
             harness_probes: None,
             show_thread_rail: true,
-            director_setting: None,
+            settings_sheet: None,
             probe_tx,
             probe_rx,
             relink_probe_tx,

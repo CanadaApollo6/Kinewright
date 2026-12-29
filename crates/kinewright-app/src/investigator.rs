@@ -25,6 +25,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, TryRecvError, unbounded};
+use eframe::egui;
 use kinewright_agent::{
     BranchApplyOutcome, BudgetKind, ConfirmationBroker, ConfirmationPolicy,
     INVESTIGATOR_CAPABILITY_DENYLIST, INVESTIGATOR_CONFIRMATION_REFUSAL, INVESTIGATOR_TOOL_NAMES,
@@ -372,58 +373,97 @@ pub(crate) fn disable_harness_for_session(key: &str) {
 // Discovery refresh (IN2 §2.2 rule 7)
 // ---------------------------------------------------------------------------
 
+enum Discovery {
+    Startup,
+    Settings,
+    Director(AgentHarnessChoice),
+}
+
 pub(crate) struct HarnessProbes {
     pub(crate) updates: Receiver<HarnessUpdate>,
-    sender: Sender<HarnessUpdate>,
-    refresh: Option<Sender<()>>,
-    pub(crate) detect: fn(AgentHarnessChoice) -> Option<kinewright_core::HarnessInfo>,
+    requests: Sender<Discovery>,
+    checking: Option<AgentHarnessChoice>,
 }
 
 impl HarnessProbes {
-    pub(crate) fn start(screenshotting: bool) -> Option<Self> {
+    pub(crate) fn start(ctx: &egui::Context, screenshotting: bool) -> Option<Self> {
         if screenshotting || cfg!(test) {
             return None;
         }
-        let probes = Self::with_detector(detect_harness);
-        let startup = probes.sender.clone();
-        std::thread::Builder::new()
-            .name("kinewright-harness-probes".into())
-            .spawn(move || crate::chat_ui::probe_harnesses(&startup))
-            .ok()?;
+        let probes = Self::with_detector(ctx, detect_harness).ok()?;
+        probes.requests.send(Discovery::Startup).ok()?;
         Some(probes)
     }
 
     pub(crate) fn with_detector(
+        ctx: &egui::Context,
         detect: fn(AgentHarnessChoice) -> Option<kinewright_core::HarnessInfo>,
-    ) -> Self {
+    ) -> std::io::Result<Self> {
         let (sender, updates) = unbounded();
-        Self {
-            sender,
-            updates,
-            refresh: None,
-            detect,
-        }
-    }
-
-    /// Queue one detection pass per opening, even if the previous pass is still running.
-    pub(crate) fn refresh_detection(&mut self) {
-        let refresh = self.refresh.get_or_insert_with(|| {
-            let (refresh, requests) = unbounded();
-            let results = self.sender.clone();
-            let detect = self.detect;
-            std::thread::spawn(move || {
-                for () in requests {
-                    for choice in AgentHarnessChoice::ALL {
-                        let update = HarnessUpdate::Detected(choice, Box::new(detect(choice)));
-                        if results.send(update).is_err() {
+        let (requests, pending) = unbounded();
+        let ctx = ctx.clone();
+        std::thread::Builder::new()
+            .name("kinewright-harness-probes".into())
+            .spawn(move || {
+                for request in pending {
+                    if let Discovery::Director(choice) = request {
+                        let result = HarnessUpdate::Checked(choice, Box::new(detect(choice)));
+                        if sender.send(result).is_err() {
                             return;
                         }
+                        ctx.request_repaint();
+                        continue;
+                    }
+                    for choice in AgentHarnessChoice::ALL {
+                        let result = HarnessUpdate::Detected(choice, Box::new(detect(choice)));
+                        if sender.send(result).is_err() {
+                            return;
+                        }
+                        ctx.request_repaint();
+                    }
+                    if matches!(request, Discovery::Startup) {
+                        let catalogs = sender.clone();
+                        let repaint = ctx.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("kinewright-model-catalogs".into())
+                            .spawn(move || {
+                                crate::chat_ui::load_harness_catalogs(&catalogs, &repaint);
+                            });
                     }
                 }
-            });
-            refresh
-        });
-        let _ = refresh.send(());
+            })?;
+        Ok(Self {
+            updates,
+            requests,
+            checking: None,
+        })
+    }
+
+    pub(crate) fn checking(&self) -> Option<AgentHarnessChoice> {
+        self.checking
+    }
+
+    pub(crate) fn check_director(&mut self, choice: AgentHarnessChoice) -> bool {
+        if self.checking.is_none() {
+            if self.requests.send(Discovery::Director(choice)).is_err() {
+                return false;
+            }
+            self.checking = Some(choice);
+        }
+        true
+    }
+
+    pub(crate) fn drain(&mut self) -> impl Iterator<Item = HarnessUpdate> + '_ {
+        let checking = &mut self.checking;
+        self.updates.try_iter().inspect(move |update| {
+            if matches!(update, HarnessUpdate::Checked(..)) {
+                *checking = None;
+            }
+        })
+    }
+
+    pub(crate) fn refresh_detection(&self) {
+        let _ = self.requests.send(Discovery::Settings);
     }
 }
 

@@ -393,11 +393,11 @@ fn s3_c10_settings_choose_director_then_revise_uses_it() {
     let ctx = egui::Context::default();
     crate::theme::install(&ctx);
     let settings = |app: &mut KinewrightApp| {
-        app.refresh_director_setting();
+        app.reload_settings_sheet();
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
             app.show_director_settings(ui);
         });
-        app.director_setting.clone().expect("C10_APP_VIEW")
+        app.settings_sheet.clone().expect("C10_APP_VIEW")
     };
     let runs = |app: &mut KinewrightApp| {
         app.with_feedback(|feedback, port| {
@@ -470,7 +470,7 @@ fn s3_c10_settings_choose_director_then_revise_uses_it() {
     // Choosing writes S4's setting and starts no run.
     app.choose_director(&fixture);
     assert!(
-        app.director_setting.as_ref().unwrap().error.is_some(),
+        app.settings_sheet.as_ref().unwrap().error.is_some(),
         "C5_FIXTURE_CHOICE_REFUSED"
     );
     kinewright_agent::orchestration::director_setting::write_fixture_director_setting(&folder)

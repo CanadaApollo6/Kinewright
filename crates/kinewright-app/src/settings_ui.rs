@@ -24,18 +24,16 @@ use crate::{
     theme::{self, color, radius, size, space, type_size},
 };
 
-/// What the Settings window shows of S4's Director setting.
 #[derive(Clone, Debug)]
-pub(crate) struct DirectorView {
+pub(crate) struct SettingsSheet {
     pub(crate) choices: Vec<ProviderSelectionRecord>,
     pub(crate) status: DirectorStatus,
     pub(crate) error: Option<String>,
     specialist_choices: Vec<ProviderSelectionRecord>,
     specialist_status: SpecialistStatus,
     specialist_error: Option<String>,
-    check: Option<crossbeam_channel::Receiver<(AgentHarnessChoice, Option<HarnessInfo>)>>,
 }
-impl DirectorView {
+impl SettingsSheet {
     fn read(folder: Option<&Path>) -> Self {
         Self {
             choices: director_choices(),
@@ -44,7 +42,6 @@ impl DirectorView {
             specialist_choices: specialist_choices(),
             specialist_status: specialist_status(folder),
             specialist_error: None,
-            check: None,
         }
     }
 }
@@ -98,17 +95,17 @@ fn set_provider_enabled(ctx: &egui::Context, harness: AgentHarnessChoice, enable
 
 impl KinewrightApp {
     pub(crate) fn open_settings(&mut self) {
-        if self.director_setting.is_some() {
+        if self.settings_sheet.is_some() {
             return;
         }
-        self.refresh_director_setting();
-        if let Some(probes) = &mut self.harness_probes {
+        self.reload_settings_sheet();
+        if let Some(probes) = &self.harness_probes {
             probes.refresh_detection();
         }
     }
 
     pub(crate) fn show_settings_dialog(&mut self, ctx: &egui::Context) {
-        if self.director_setting.is_none() {
+        if self.settings_sheet.is_none() {
             return;
         }
         let mut open = true;
@@ -149,78 +146,26 @@ impl KinewrightApp {
                 }
             });
         if !open {
-            self.director_setting = None;
+            self.settings_sheet = None;
             self.commit_investigator_settings();
         }
     }
 
-    pub(crate) fn refresh_director_setting(&mut self) {
-        self.director_setting = Some(DirectorView::read(director_folder().as_deref()));
+    pub(crate) fn reload_settings_sheet(&mut self) {
+        self.settings_sheet = Some(SettingsSheet::read(director_folder().as_deref()));
     }
 
     pub(crate) fn check_director_readiness(&mut self) {
-        if self
-            .director_setting
-            .as_ref()
-            .is_some_and(|view| view.check.is_some())
+        self.reload_settings_sheet();
+        let (Some(view), Some(probes)) = (&mut self.settings_sheet, &mut self.harness_probes)
+        else {
+            return;
+        };
+        if let DirectorStatus::Set(selection) = &view.status
+            && let Some(choice) = director_harness(selection)
+            && !probes.check_director(choice)
         {
-            return;
-        }
-        self.refresh_director_setting();
-        let Some(view) = &mut self.director_setting else {
-            return;
-        };
-        let DirectorStatus::Set(selection) = &view.status else {
-            return;
-        };
-        let Some(probes) = &self.harness_probes else {
-            return;
-        };
-        let detect = probes.detect;
-        let Some(choice) = director_harness(selection) else {
-            return;
-        };
-        if READINESS_CHECKING
-            .compare_exchange(
-                false,
-                true,
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-            )
-            .is_err()
-        {
-            return;
-        }
-        let guard = ReadinessCheck;
-        let (sender, receiver) = crossbeam_channel::bounded(1);
-        match std::thread::Builder::new()
-            .name("kinewright-director-readiness".into())
-            .spawn(move || {
-                let _guard = guard;
-                // Only local --version and login/auth status; never model discovery or a session.
-                let _ = sender.send((choice, detect(choice)));
-            }) {
-            Ok(_) => view.check = Some(receiver),
-            Err(_) => view.error = Some("Could not check the local sign-in right now.".into()),
-        }
-    }
-    fn poll_director_readiness(&mut self, ctx: &egui::Context) {
-        let Some(view) = &mut self.director_setting else {
-            return;
-        };
-        let Some(receiver) = &view.check else {
-            return;
-        };
-        match receiver.try_recv() {
-            Ok((choice, info)) => {
-                self.harness[choice.index()].info = info;
-                self.harness[choice.index()].detected = true;
-                view.check = None;
-            }
-            Err(crossbeam_channel::TryRecvError::Disconnected) => view.check = None,
-            Err(crossbeam_channel::TryRecvError::Empty) => {
-                ctx.request_repaint_after(std::time::Duration::from_millis(100));
-            }
+            view.error = Some("Could not check the local sign-in right now.".into());
         }
     }
 
@@ -228,26 +173,22 @@ impl KinewrightApp {
     pub(crate) fn choose_director(&mut self, choice: &ProviderSelectionRecord) {
         let folder = director_folder();
         let error = write_director_setting(folder.as_deref(), choice).err();
-        let mut view = DirectorView::read(folder.as_deref());
+        let mut view = SettingsSheet::read(folder.as_deref());
         view.error = error;
-        self.director_setting = Some(view);
+        self.settings_sheet = Some(view);
     }
 
     /// The Director section (JA-1 S3 C10): the certified connectors S4 offers,
     /// and the one Revise cut runs start with.
     pub(crate) fn show_director_settings(&mut self, ui: &mut egui::Ui) {
-        self.poll_director_readiness(ui.ctx());
-        let Some(view) = self.director_setting.clone() else {
+        let Some(view) = &self.settings_sheet else {
             return;
         };
         ui.label(theme::caps_label("DIRECTOR", color::TEXT_MUTED));
         ui.add_space(space::ONE);
         let mut chosen = None;
         if view.choices.is_empty() {
-            ui.colored_label(
-                color::TEXT_MUTED,
-                "The Director is not available yet. Your notes and saved choice are kept.",
-            );
+            ui.colored_label(color::TEXT_MUTED, "Director unavailable");
         } else {
             let current = match &view.status {
                 DirectorStatus::Set(director) => Some(director),
@@ -298,27 +239,29 @@ impl KinewrightApp {
                 });
             }
         }
-        let status = match &view.status {
-            DirectorStatus::Set(_) => "Revise cut runs start with this Director.".to_owned(),
-            DirectorStatus::Missing if view.choices.is_empty() => String::new(),
-            DirectorStatus::Missing => "Choose a Director to start Revise cut runs.".to_owned(),
-            DirectorStatus::NoLongerOffered(director) => format!(
-                "Your earlier choice ({} · {}) is no longer available. Revise cut waits until you choose another.",
-                director.connector, director.model
-            ),
-            DirectorStatus::Unreadable(why) => {
-                format!("{why} Choose a Director to replace it.")
+        match &view.status {
+            DirectorStatus::Set(_) | DirectorStatus::Missing => {}
+            DirectorStatus::NoLongerOffered(director) => {
+                ui.colored_label(
+                    color::TEXT_MUTED,
+                    format!(
+                        "{} · {} is no longer available.",
+                        director.connector, director.model
+                    ),
+                );
             }
-        };
-        if !status.is_empty() {
-            ui.colored_label(color::TEXT_MUTED, status);
+            DirectorStatus::Unreadable(why) => {
+                ui.colored_label(color::TEXT_MUTED, why);
+            }
         }
-        self.show_director_readiness(ui, &view);
+        let check_again = self.show_director_readiness(ui, view);
         if let Some(error) = &view.error {
             ui.colored_label(color::TEXT_MUTED, error);
         }
         if let Some(choice) = chosen {
             self.choose_director(&choice);
+        } else if check_again {
+            self.check_director_readiness();
         }
     }
 
@@ -327,17 +270,20 @@ impl KinewrightApp {
     pub(crate) fn choose_specialist(&mut self, choice: &SpecialistChoice) {
         let folder = director_folder();
         let error = write_specialist_setting(folder.as_deref(), choice).err();
-        if let Some(view) = &mut self.director_setting {
+        if let Some(view) = &mut self.settings_sheet {
             view.specialist_status = specialist_status(folder.as_deref());
             view.specialist_error = error;
         }
     }
 
     fn show_specialist_settings(&mut self, ui: &mut egui::Ui) {
-        let Some(view) = self.director_setting.clone() else {
+        let Some(view) = &self.settings_sheet else {
             return;
         };
-        ui.label(theme::caps_label("SPECIALISTS", color::TEXT_MUTED));
+        ui.label(theme::caps_label(
+            "SPECIALISTS FOR NEW RUNS",
+            color::TEXT_MUTED,
+        ));
         ui.add_space(space::ONE);
         let label = match &view.specialist_status {
             SpecialistStatus::Set(SpecialistChoice::SameAsDirector) => {
@@ -374,22 +320,9 @@ impl KinewrightApp {
                 }
             }
         });
-        match &view.specialist_status {
-            SpecialistStatus::Set(SpecialistChoice::SameAsDirector) => {
-                ui.colored_label(color::TEXT_MUTED, "Specialists follow the Director of their run. A run that's already open keeps its own.");
-            }
-            SpecialistStatus::NoLongerOffered(_) => {
-                ui.colored_label(color::TEXT_MUTED, "This choice is kept. Runs wait until you choose an available specialist in Settings.");
-            }
-            SpecialistStatus::Unreadable(why) => {
-                ui.colored_label(color::TEXT_MUTED, why);
-            }
-            SpecialistStatus::Set(SpecialistChoice::Specific(_)) => {}
+        if let SpecialistStatus::Unreadable(why) = &view.specialist_status {
+            ui.colored_label(color::TEXT_MUTED, why);
         }
-        ui.colored_label(
-            color::TEXT_MUTED,
-            "Tasks already started keep their model and options.",
-        );
         if let Some(error) = &view.specialist_error {
             ui.colored_label(color::TEXT_MUTED, error);
         }
@@ -398,48 +331,52 @@ impl KinewrightApp {
         }
     }
 
-    fn show_director_readiness(&mut self, ui: &mut egui::Ui, view: &DirectorView) {
-        let selection = match &view.status {
-            DirectorStatus::Set(selection) | DirectorStatus::NoLongerOffered(selection) => {
-                Some(selection)
-            }
-            _ => None,
+    fn show_director_readiness(&self, ui: &mut egui::Ui, view: &SettingsSheet) -> bool {
+        let DirectorStatus::Set(selection) = &view.status else {
+            return false;
         };
-        if let Some(selection) = selection {
-            let qualified = view.choices.contains(selection);
-            if let Some(choice) = director_harness(selection) {
-                let local = &self.harness[choice.index()];
-                match readiness(qualified, local.detected, local.info.as_ref()) {
-                    Readiness::Install => {
-                        ui.hyperlink_to("Install", choice.install_url());
-                    }
-                    Readiness::SignIn => {
-                        ui.hyperlink_to("Sign in", choice.install_url())
-                            .on_hover_text(
-                                "Follow the provider's CLI sign-in instructions, then Check again.",
-                            );
-                    }
-                    Readiness::LocalSignIn => {
-                        ui.colored_label(
-                            color::TEXT_MUTED,
-                            "Installed · local sign-in detected. Launch checks run when needed.",
-                        );
-                    }
-                    Readiness::CheckAgain => {
-                        ui.colored_label(color::TEXT_MUTED, "Local readiness needs checking.");
-                    }
-                    Readiness::NotAvailable => {
-                        ui.colored_label(color::TEXT_MUTED, "Not available yet.");
-                    }
+        let Some(choice) = director_harness(selection) else {
+            return false;
+        };
+        let local = &self.harness[choice.index()];
+        let available = view.choices.contains(selection);
+        ui.horizontal_wrapped(|ui| {
+            match readiness(available, local.detected, local.info.as_ref()) {
+                Readiness::Install => {
+                    ui.hyperlink_to("Install", choice.install_url());
+                }
+                Readiness::SignIn => {
+                    ui.hyperlink_to("Sign in", choice.install_url());
+                }
+                Readiness::LocalSignIn => {
+                    ui.colored_label(color::TEXT_MUTED, "Signed in locally");
+                }
+                Readiness::CheckAgain if local.detected => {
+                    ui.colored_label(color::TEXT_MUTED, "Sign-in unknown");
+                }
+                Readiness::CheckAgain => {
+                    ui.colored_label(color::TEXT_MUTED, "Detecting…");
+                }
+                Readiness::NotAvailable => {
+                    ui.colored_label(color::TEXT_MUTED, "Unavailable");
                 }
             }
-        }
-        if ui
-            .add_enabled(view.check.is_none(), egui::Button::new("Check again"))
+            let checking = self
+                .harness_probes
+                .as_ref()
+                .and_then(crate::investigator::HarnessProbes::checking);
+            let label = if checking == Some(choice) {
+                "Checking…"
+            } else {
+                "Check again"
+            };
+            ui.add_enabled(
+                self.harness_probes.is_some() && checking.is_none(),
+                egui::Button::new(label),
+            )
             .clicked()
-        {
-            self.check_director_readiness();
-        }
+        })
+        .inner
     }
 
     /// The Investigator section: the off switch, the harness and budget
@@ -467,15 +404,15 @@ impl KinewrightApp {
                 if toggle_switch(ui, &mut enabled).changed() {
                     enabled_changed = Some(enabled);
                 }
-                ui.add(egui::Label::new("Investigate refused edits with an agent session").wrap());
+                ui.add(egui::Label::new("Investigate refused edits with an agent").wrap());
             });
         });
         if let Some(enabled) = enabled_changed {
             self.update_investigator_settings(|settings| settings.enabled = enabled);
             self.commit_investigator_settings();
         }
-        if !any_detected {
-            ui.colored_label(color::TEXT_MUTED, "No harness detected on this machine.");
+        if !any_detected && self.harness_detection_finished() {
+            ui.colored_label(color::TEXT_MUTED, "No providers detected");
         }
         // The harness picker (§2.2): automatic, or one named harness.
         let mut picked = settings.harness.clone();
@@ -525,14 +462,16 @@ impl KinewrightApp {
         }
         // The named-harness states (§2.2 rules 7–8): missing, or struck out.
         if let Some(key) = settings.harness.as_deref() {
-            let missing = AgentHarnessChoice::from_key(key)
-                .is_none_or(|choice| self.harness[choice.index()].info.is_none());
-            if missing {
-                ui.colored_label(color::TEXT_MUTED, "harness not detected");
+            let missing = AgentHarnessChoice::from_key(key).is_none_or(|choice| {
+                let local = &self.harness[choice.index()];
+                local.detected && local.info.is_none()
+            });
+            if missing && any_detected {
+                ui.colored_label(color::TEXT_MUTED, "Selected provider not detected");
             } else if harness_disabled_by_one_strike(key) {
                 ui.colored_label(
                     color::TEXT_MUTED,
-                    "Harness disabled for this session after a failure.",
+                    "Provider disabled for this session after a failure.",
                 );
             }
         }
@@ -800,16 +739,6 @@ fn director_harness(selection: &ProviderSelectionRecord) -> Option<AgentHarnessC
     }
 }
 
-// One local check at a time, including across closing and reopening Settings.
-static READINESS_CHECKING: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-struct ReadinessCheck;
-impl Drop for ReadinessCheck {
-    fn drop(&mut self) {
-        READINESS_CHECKING.store(false, std::sync::atomic::Ordering::Release);
-    }
-}
-
 fn specialist_label(selection: &ProviderSelectionRecord) -> String {
     let mut label = format!("{} · {}", selection.connector, selection.model);
     for option in &selection.options {
@@ -824,8 +753,8 @@ fn specialist_label(selection: &ProviderSelectionRecord) -> String {
     label
 }
 
-#[cfg(all(test, target_os = "linux"))]
-mod te15_tests {
+#[cfg(test)]
+mod tests {
     use super::*;
     include!("../../kinewright-agent/tests/fixtures/te15_catalog.rs");
     use crate::app::in1_tests::{in1_harness, in1_shutdown};
@@ -835,7 +764,7 @@ mod te15_tests {
     #[test]
     fn te15_b1_settings_show_default_and_persist_specific_without_director_change() {
         if !te15_catalog_child(
-            "settings_ui::te15_tests::te15_b1_settings_show_default_and_persist_specific_without_director_change",
+            "settings_ui::tests::te15_b1_settings_show_default_and_persist_specific_without_director_change",
         ) {
             return;
         }
@@ -850,9 +779,9 @@ mod te15_tests {
         crate::ja1_attachment::SCHEDULER_SETTINGS
             .with(|folder| *folder.borrow_mut() = Some(temp.root().into()));
         let (mut app, _engine) = in1_harness(kinewright_core::Document::default());
-        app.refresh_director_setting();
+        app.reload_settings_sheet();
         assert_eq!(
-            app.director_setting.as_ref().unwrap().specialist_status,
+            app.settings_sheet.as_ref().unwrap().specialist_status,
             SpecialistStatus::Set(SpecialistChoice::SameAsDirector)
         );
         let ctx = egui::Context::default();
@@ -862,7 +791,10 @@ mod te15_tests {
         });
         let shapes = format!("{:?}", output.shapes);
         assert!(shapes.contains("Same as Director"), "TE15_VISIBLE_DEFAULT");
-        assert!(shapes.contains("Specialists follow the Director of their run. A run that's already open keeps its own."), "TE15_FIX_RUN_WORDS");
+        assert!(
+            shapes.contains("SPECIALISTS FOR NEW RUNS"),
+            "TE15_FIX_RUN_WORDS"
+        );
         let fast = specialist_choices()
             .into_iter()
             .find(|selection| {
@@ -886,9 +818,9 @@ mod te15_tests {
                 .unwrap(),
         );
         app.choose_specialist(&specific);
-        app.refresh_director_setting();
+        app.reload_settings_sheet();
         assert_eq!(
-            app.director_setting.as_ref().unwrap().specialist_status,
+            app.settings_sheet.as_ref().unwrap().specialist_status,
             SpecialistStatus::Set(specific)
         );
         assert_eq!(std::fs::read(temp.path("director.json")).unwrap(), before);
@@ -960,7 +892,7 @@ mod te15_tests {
         }
         for name in [
             "DIRECTOR",
-            "SPECIALISTS",
+            "SPECIALISTS FOR NEW RUNS",
             specialist,
             "INVESTIGATOR",
             "Tokens",
@@ -994,7 +926,7 @@ mod te15_tests {
     #[test]
     fn settings_sheet_keeps_the_title_and_scrolls_to_the_last_switch() {
         if !te15_catalog_child(
-            "settings_ui::te15_tests::settings_sheet_keeps_the_title_and_scrolls_to_the_last_switch",
+            "settings_ui::tests::settings_sheet_keeps_the_title_and_scrolls_to_the_last_switch",
         ) {
             return;
         }
@@ -1046,7 +978,7 @@ mod te15_tests {
                 }
             }
             assert!(!provider_enabled(&ctx, AgentHarnessChoice::Copilot));
-            assert!(app.director_setting.is_none(), "close at {size:?}");
+            assert!(app.settings_sheet.is_none(), "close at {size:?}");
         }
         in1_shutdown(&mut app);
     }
@@ -1054,20 +986,21 @@ mod te15_tests {
     #[test]
     fn settings_refreshes_once_per_opening_without_live_probes() {
         if !te15_catalog_child(
-            "settings_ui::te15_tests::settings_refreshes_once_per_opening_without_live_probes",
+            "settings_ui::tests::settings_refreshes_once_per_opening_without_live_probes",
         ) {
             return;
         }
-        assert!(HarnessProbes::start(false).is_none());
-        assert!(HarnessProbes::start(true).is_none());
+        let ctx = egui::Context::default();
+        assert!(HarnessProbes::start(&ctx, false).is_none());
+        assert!(HarnessProbes::start(&ctx, true).is_none());
         let (mut first, _engine) = in1_harness(kinewright_core::Document::default());
         first.open_settings();
         first.choose_director(&director_choices()[0]);
         first.check_director_readiness();
-        assert!(first.director_setting.as_ref().unwrap().check.is_none());
+        assert!(first.harness_probes.is_none());
 
         let make_probes = || {
-            HarnessProbes::with_detector(|choice| {
+            HarnessProbes::with_detector(&ctx, |choice| {
                 Some(HarnessInfo {
                     id: kinewright_core::HarnessId::new(choice.key()),
                     executable: "fixture".into(),
@@ -1076,15 +1009,18 @@ mod te15_tests {
                     subscription_tier: None,
                 })
             })
+            .unwrap()
         };
         let (mut second, _other_engine) = in1_harness(kinewright_core::Document::default());
-        first.director_setting = None;
+        first.settings_sheet = None;
         first.harness_probes = Some(make_probes());
         second.harness_probes = Some(make_probes());
         first.open_settings();
         first.open_settings();
+        first.check_director_readiness();
+        first.check_director_readiness();
         second.open_settings();
-        first.director_setting = None;
+        first.settings_sheet = None;
         first.open_settings();
         second.open_settings();
         let ui_thread = format!("{:?}", std::thread::current().id());
@@ -1093,15 +1029,86 @@ mod te15_tests {
             let detected: Vec<_> = updates
                 .into_iter()
                 .map(|update| {
-                    let HarnessUpdate::Detected(choice, info) = update else {
+                    let (HarnessUpdate::Detected(choice, info)
+                    | HarnessUpdate::Checked(choice, info)) = update
+                    else {
                         panic!("opening Settings requested a catalog");
                     };
                     assert_ne!(info.unwrap().version.unwrap(), ui_thread);
                     choice
                 })
                 .collect();
-            assert_eq!(detected, AgentHarnessChoice::ALL.repeat(openings));
+            let mut expected = AgentHarnessChoice::ALL.repeat(openings);
+            if openings == 2 {
+                expected.insert(
+                    AgentHarnessChoice::ALL.len(),
+                    director_harness(&director_choices()[0]).unwrap(),
+                );
+            }
+            assert_eq!(detected, expected);
             in1_shutdown(app);
         }
+    }
+
+    #[test]
+    fn settings_deliver_detection_while_studio_is_showing() {
+        if !te15_catalog_child(
+            "settings_ui::tests::settings_deliver_detection_while_studio_is_showing",
+        ) {
+            return;
+        }
+        let ctx = egui::Context::default();
+        let (mut app, _engine) = in1_harness(kinewright_core::Document::default());
+        app.focused_mut().studio.mode = crate::studio::Mode::Studio;
+        let choice = AgentHarnessChoice::ALL[0];
+        app.harness[choice.index()].detected = false;
+        let (wake, repaint) = crossbeam_channel::unbounded();
+        ctx.set_request_repaint_callback(move |_| {
+            let _ = wake.send(());
+        });
+        app.harness_probes = Some(HarnessProbes::with_detector(&ctx, |_| None).unwrap());
+        app.open_settings();
+        repaint
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("provider detection should wake the window");
+        app.poll_background(&ctx);
+        assert!(
+            app.harness[choice.index()].detected,
+            "Studio missed the detection result"
+        );
+        in1_shutdown(&mut app);
+    }
+
+    #[test]
+    fn check_again_requires_a_director_and_absence_requires_a_result() {
+        if !te15_catalog_child(
+            "settings_ui::tests::check_again_requires_a_director_and_absence_requires_a_result",
+        ) {
+            return;
+        }
+        let (mut app, _engine) = in1_harness(kinewright_core::Document::default());
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        egui_extras::install_image_loaders(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 900.0));
+        let visible = |app: &mut KinewrightApp| {
+            sheet_frame(app, &ctx, screen, vec![]);
+            let frame = sheet_frame(app, &ctx, screen, vec![]);
+            let has = |label| {
+                frame.shapes.iter().any(|item| match &item.shape {
+                    egui::Shape::Text(text) => text.galley.text() == label,
+                    _ => false,
+                })
+            };
+            (has("Check again"), has("No providers detected"))
+        };
+        app.open_settings();
+        assert_eq!(visible(&mut app), (false, false));
+        app.choose_director(&director_choices()[0]);
+        for state in &mut app.harness {
+            state.detected = true;
+        }
+        assert_eq!(visible(&mut app), (true, true));
+        in1_shutdown(&mut app);
     }
 }

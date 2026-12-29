@@ -278,6 +278,7 @@ pub(crate) enum HarnessUpdate {
     /// One harness's CLI, or `None` when it is not installed. Always sent,
     /// so the card can stop saying "detecting" either way.
     Detected(AgentHarnessChoice, Box<Option<HarnessInfo>>),
+    Checked(AgentHarnessChoice, Box<Option<HarnessInfo>>),
     /// One harness's model catalog, and (Codex only) the CLI config's
     /// default model.
     Catalog(
@@ -303,7 +304,7 @@ pub(crate) fn apply_harness_update(
     update: HarnessUpdate,
 ) {
     match update {
-        HarnessUpdate::Detected(choice, info) => {
+        HarnessUpdate::Detected(choice, info) | HarnessUpdate::Checked(choice, info) => {
             let state = &mut harness[choice.index()];
             state.info = *info;
             state.detected = true;
@@ -319,15 +320,10 @@ pub(crate) fn apply_harness_update(
     }
 }
 
-/// Probe every harness: detection first, so the picker fills in as soon as
-/// it can, then the catalogs.
-pub(crate) fn probe_harnesses(updates: &crossbeam_channel::Sender<HarnessUpdate>) {
-    for choice in AgentHarnessChoice::ALL {
-        let detected = HarnessUpdate::Detected(choice, Box::new(detect_harness(choice)));
-        if updates.send(detected).is_err() {
-            return;
-        }
-    }
+pub(crate) fn load_harness_catalogs(
+    updates: &crossbeam_channel::Sender<HarnessUpdate>,
+    ctx: &egui::Context,
+) {
     for choice in AgentHarnessChoice::ALL {
         let models = load_harness_models(choice);
         let default_model = (choice == AgentHarnessChoice::Codex)
@@ -339,6 +335,7 @@ pub(crate) fn probe_harnesses(updates: &crossbeam_channel::Sender<HarnessUpdate>
         {
             return;
         }
+        ctx.request_repaint();
     }
 }
 
@@ -781,23 +778,6 @@ impl KinewrightApp {
             state.effort.clone(),
             state.tier.clone(),
         )
-    }
-
-    /// Drain whatever the background probe thread has finished. Each arrival
-    /// repaints once, so the provider cards and the pickers fill in without
-    /// further interaction.
-    fn pump_harness_updates(&mut self, ctx: &egui::Context) {
-        let Some(probes) = &self.harness_probes else {
-            return;
-        };
-        let mut updated = false;
-        for update in probes.updates.try_iter() {
-            apply_harness_update(&mut self.harness, update);
-            updated = true;
-        }
-        if updated {
-            ctx.request_repaint();
-        }
     }
 
     /// Whether the probe thread has reported on every harness.
@@ -2256,7 +2236,6 @@ impl KinewrightApp {
         let project_index = self.focused_project;
         let project_id = self.projects[project_index].id;
         let active_thread = self.projects[project_index].active_thread;
-        self.pump_harness_updates(ui.ctx());
         let ready_harnesses = AgentHarnessChoice::ALL
             .into_iter()
             .filter(|harness| {
