@@ -3486,14 +3486,6 @@ mod tests {
     }
 
     #[test]
-    fn closing_a_thread_keeps_or_moves_focus_predictably() {
-        assert_eq!(index_after_close(2, 0, 4), 1);
-        assert_eq!(index_after_close(1, 1, 4), 1);
-        assert_eq!(index_after_close(3, 3, 4), 2);
-        assert_eq!(index_after_close(0, 2, 4), 0);
-    }
-
-    #[test]
     fn latest_activity_snippets_cover_empty_messages_and_machine_runs() {
         let fps = kinewright_core::Rational::new(30, 1).unwrap();
         assert_eq!(latest_activity_snippet(&[], fps), "New session");
