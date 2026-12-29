@@ -62,15 +62,58 @@ fn recording(delay: &str) -> GeneratedMedia {
     )
 }
 
-fn painted_onsets(delay: &str, frames: u64, edits: &[AudioEdit]) -> (f32, f32) {
-    let root = TempDirectory::new("timeline-sample-peaks");
-    let file = recording(delay);
+fn recording_document(file: &GeneratedMedia) -> Document {
     let mut doc = linked_fixture();
     let asset = &mut doc.media_pool[0];
     asset.path = file.path().to_owned();
     asset.source_fingerprint = kinewright_media::source_fingerprint(file.path()).unwrap();
     asset.duration = TimeCode(30);
     asset.resolution = Some((32, 32));
+    doc
+}
+
+#[test]
+fn linked_recording_shows_the_filmstrip_only_on_the_picture_track() {
+    let root = TempDirectory::new("timeline-linked-recording");
+    let file = recording("0");
+    let mut doc = recording_document(&file);
+    doc.tracks[0].clips[0].picture_only = true;
+    let mut retire = Retire::default();
+    let mut app = offscreen(doc, &root, &mut retire);
+    let ctx = egui::Context::default();
+    crate::theme::install(&ctx);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let _ = crate::mixer_ui::take_strip_rects();
+    let (output, rects) = loop {
+        let analysis = app.focused().analysis();
+        app.visual_cache.poll_scoped(&ctx, analysis.as_ref());
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| app.timeline(ui));
+        let rects = crate::mixer_ui::take_strip_rects();
+        if !app.visual_cache.has_pending() {
+            break (output, rects);
+        }
+        assert!(Instant::now() < deadline, "waiting for recording artwork");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    in1_shutdown(&mut app);
+    let has_picture = |id| {
+        let (_, clip) = rects
+            .iter()
+            .find(|(key, _)| key == &format!("timeline_clip:{id}"))
+            .unwrap();
+        output.shapes.iter().any(|item| {
+            matches!(&item.shape, egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default()
+                && clip.contains(mesh.calc_bounds().center()))
+        })
+    };
+    assert!(has_picture(1), "missing picture on the video track");
+    assert!(!has_picture(2), "filmstrip repeated on the sound track");
+}
+
+fn painted_onsets(delay: &str, frames: u64, edits: &[AudioEdit]) -> (f32, f32) {
+    let root = TempDirectory::new("timeline-sample-peaks");
+    let file = recording(delay);
+    let mut doc = recording_document(&file);
     for track in &mut doc.tracks {
         track.kind = TrackKind::Audio;
         track.clips[0].link = None;
@@ -117,14 +160,14 @@ fn painted_onsets(delay: &str, frames: u64, edits: &[AudioEdit]) -> (f32, f32) {
         };
         let origin = rect(ClipId(1)).left();
         let onset = |id| {
-            let band = envelope_band_rect(rect(id), MediaKind::AudioVideo).unwrap();
+            let band = envelope_band_rect(rect(id), MediaKind::Audio).unwrap();
             out.shapes
                 .iter()
                 .filter_map(|shape| match &shape.shape {
                     egui::Shape::LineSegment {
                         points: [a, b],
                         stroke,
-                    } if [color::TEXT_PRIMARY, color::TEXT_PRIMARY_64].contains(&stroke.color)
+                    } if [color::TEXT_PRIMARY, SOUND.ink].contains(&stroke.color)
                         && band.contains(*a)
                         && band.contains(*b)
                         && b.y - a.y > band.height() * 0.4 =>
@@ -338,7 +381,7 @@ fn painted_clicks(
     let out = ctx.run_ui(egui::RawInput::default(), |ui| {
         paint_clip(
             &ui.painter().with_clip_rect(bounds),
-            bounds,
+            TrackKind::Audio,
             app,
             analysis.as_ref(),
             &doc.media_pool[0],
@@ -359,7 +402,7 @@ fn painted_clicks(
             egui::Shape::LineSegment {
                 points: [a, b],
                 stroke,
-            } if stroke.color == color::TEXT_PRIMARY_64 && b.y - a.y > band.height() * 0.25 => {
+            } if stroke.color == SOUND.ink && b.y - a.y > band.height() * 0.25 => {
                 assert!(bounds.contains(*a) && bounds.contains(*b));
                 Some((
                     a.x - rect.left(),
@@ -470,18 +513,19 @@ fn thirty_three_visible_recordings_paint_and_stay_cached_across_passes() {
                 .filter_map(|(_, rect)| envelope_band_rect(rect, MediaKind::Audio))
                 .collect::<Vec<_>>();
             assert_eq!(bands.len(), files.len());
-            let painted =
-                bands
-                    .iter()
-                    .filter(|band| {
-                        out.shapes.iter().any(|shape| matches!(&shape.shape,
-                    egui::Shape::LineSegment { points: [a,b], stroke }
-                    if [color::TEXT_PRIMARY, color::TEXT_PRIMARY_64].contains(&stroke.color)
-                        && band.contains(*a) && band.contains(*b)
-                        && b.y - a.y > band.height() * 0.25
-                ))
+            let painted = bands
+                .iter()
+                .filter(|band| {
+                    out.shapes.iter().any(|shape| {
+                        matches!(&shape.shape,
+                            egui::Shape::LineSegment { points: [a,b], stroke }
+                            if [color::TEXT_PRIMARY, SOUND.ink].contains(&stroke.color)
+                                && band.contains(*a) && band.contains(*b)
+                                && b.y - a.y > band.height() * 0.25
+                        )
                     })
-                    .count();
+                })
+                .count();
             assert_eq!(painted, files.len(), "paint pass {pass}");
             assert!(!app.visual_cache.has_pending(), "recordings read again");
         }
