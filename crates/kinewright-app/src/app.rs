@@ -47,6 +47,7 @@ use crate::{
 };
 
 pub(crate) mod blender;
+mod compact;
 pub(crate) mod decisions;
 pub(crate) mod model_workflow;
 mod motion_dialog;
@@ -564,6 +565,7 @@ pub(crate) struct KinewrightApp {
     pub(crate) stale_caption: Option<crate::preview_ui::hdr::Caption>,
     pub(crate) transcript_scope: TranscriptScope,
     pub(crate) material_tab: MaterialTab,
+    compact_dock: compact::Dock,
     pub(crate) show_material_strip: bool,
     pub(crate) show_media_rail: bool,
     pending_project_action: Option<ProjectAction>,
@@ -817,6 +819,7 @@ impl KinewrightApp {
             pending_resume: None,
             stale_caption: None,
             transcript_scope: TranscriptScope::default(),
+            compact_dock: compact::Dock::default(),
             material_tab: match std::env::var("KINEWRIGHT_SCREENSHOT_SHOW").as_deref() {
                 Ok("transcript") => MaterialTab::Transcript,
                 Ok("mixer" | "mixer-chain") => MaterialTab::Mixer,
@@ -3971,7 +3974,13 @@ impl KinewrightApp {
         self.poll_transcript_failure();
         self.poll_speech_model(ctx);
         self.recover_stranded_ab_hold(ctx);
-        self.release_hidden_monitor_gain();
+        if self.in_compact_editor(ctx) {
+            if self.compact_dock != compact::Dock::Mixer {
+                self.playback.set_monitor_gain_tenth_db(0);
+            }
+        } else {
+            self.release_hidden_monitor_gain();
+        }
         // Appendix B row 20, the third aggregate: **one incident per asset**,
         // because a per-asset failure is per-asset by construction and the
         // dedup key collapses the repeats correctly (`IN1b` §5.1 rule 14).
@@ -4851,10 +4860,12 @@ impl eframe::App for KinewrightApp {
         }
         if self.focused().studio.mode == crate::studio::Mode::Studio
             || self.focused().studio.selection.is_some()
-            || ui.available_width() < 1000.0
         {
             self.edit_loop = None;
+            self.compact_dock = compact::Dock::Timeline;
             self.studio_layout(ui);
+        } else if ui.available_width() < compact::DESKTOP_WIDTH {
+            self.compact_editor(ui);
         } else {
             self.app_top_bar(ui);
             self.panel_layout(ui);
@@ -7981,6 +7992,7 @@ pub(crate) mod in1_tests {
             pending_resume: None,
             stale_caption: None,
             transcript_scope: TranscriptScope::default(),
+            compact_dock: compact::Dock::default(),
             material_tab: MaterialTab::default(),
             show_material_strip: false,
             show_media_rail: false,
@@ -13386,6 +13398,7 @@ mod in2b_tests {
             pending_resume: None,
             stale_caption: None,
             transcript_scope: TranscriptScope::default(),
+            compact_dock: compact::Dock::default(),
             material_tab: MaterialTab::default(),
             show_material_strip: false,
             show_media_rail: false,

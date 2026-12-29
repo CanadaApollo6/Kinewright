@@ -7,7 +7,7 @@ use kinewright_core::{
     TimeCode, map_frames_with_rounding,
 };
 
-use crate::app::{KinewrightApp, MaterialTab};
+use crate::app::KinewrightApp;
 use crate::edit_loop::point::adjacent_edit;
 use crate::timeline_ui::{TimelineTool, constant_rate};
 
@@ -510,10 +510,6 @@ impl KinewrightApp {
             return;
         }
         if let Some(action) = ctx.input(pressed_action) {
-            if action == KeyAction::LoopCut && ctx.content_rect().width() < 1000.0 {
-                self.status = "Widen the window to show the timeline and loop a cut.".into();
-                return;
-            }
             let angle = matches!(
                 action,
                 KeyAction::CutToAngle(_) | KeyAction::ChangeShotAngle(_)
@@ -591,10 +587,7 @@ impl KinewrightApp {
             }
             KeyAction::Export => self.open_export_dialog(),
             KeyAction::ColorQc => self.color_qc.open = true,
-            KeyAction::Mixer => {
-                self.show_material_strip = true;
-                self.material_tab = MaterialTab::Mixer;
-            }
+            KeyAction::Mixer => self.open_mixer(ctx),
             KeyAction::Help => self.help_open = true,
             KeyAction::Tool(tool) => self.timeline_tool = tool,
             KeyAction::Copy => {
