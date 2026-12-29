@@ -141,6 +141,79 @@ fn seek_split_undo_and_loop_in_the_compact_editor_then_resize() {
 }
 
 #[test]
+fn play_and_the_timeline_share_a_short_window() {
+    let mut bench = Bench::new();
+    bench.show_picture([160, 90]);
+    for screen in [
+        egui::vec2(360.0, 700.0),
+        egui::vec2(980.0, 700.0),
+        egui::vec2(360.0, 480.0),
+        egui::vec2(980.0, 480.0),
+    ] {
+        bench.screen = screen;
+        for _ in 0..3 {
+            bench.frame(Vec::new(), draw);
+        }
+        let monitor = bench.rect("compact_monitor").unwrap();
+        let transport = bench.rect("compact_transport").unwrap();
+        let canvas = bench.rect("timeline_canvas").unwrap();
+        assert!(
+            transport.bottom() <= monitor.bottom() && canvas.top() < screen.y - 60.0,
+            "{screen:?}: {monitor:?} {transport:?} {canvas:?}"
+        );
+    }
+}
+
+#[test]
+fn the_keyboard_reaches_the_editor_and_its_timeline() {
+    let mut bench = Bench::new();
+    let app = &mut bench.app;
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    crate::theme::install(&ctx);
+    app.focused_mut().studio.mode = Mode::Studio;
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 700.0));
+    let mut tap = |key| {
+        let mut focus = String::new();
+        for pressed in [true, false] {
+            let event = egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let _ = crate::mixer_ui::take_strip_rects();
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![event],
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| draw(app, ui));
+            let tree = output.platform_output.accesskit_update.unwrap();
+            let focused = tree.nodes.iter().find(|(id, _)| *id == tree.focus);
+            focus = focused
+                .and_then(|(_, node)| node.label())
+                .unwrap_or_default()
+                .to_owned();
+        }
+        (focus, crate::mixer_ui::take_strip_rects())
+    };
+    for (name, control) in [
+        ("Editor", "timeline_canvas"),
+        ("Mixer", "master_fader"),
+        ("Timeline", "timeline_canvas"),
+    ] {
+        assert!(
+            (0..80).any(|_| tap(egui::Key::Tab).0 == name),
+            "Tab never reached {name}"
+        );
+        let (_, rects) = tap(egui::Key::Enter);
+        assert!(rects.iter().any(|(drawn, _)| drawn == control), "{name}");
+    }
+}
+
+#[test]
 fn a_selected_version_stays_in_studio_even_in_editor_mode() {
     let fixtures = crate::studio::tests::fixtures();
     let version = &fixtures.contexts[0];

@@ -1,5 +1,6 @@
 use super::{Icon, KinewrightApp, MaterialTab};
 use crate::{
+    mixer_ui::record_strip_rect,
     studio::Mode,
     theme::{self, color, size, space},
 };
@@ -39,7 +40,7 @@ impl KinewrightApp {
     pub(super) fn compact_editor(&mut self, ui: &mut egui::Ui) {
         let height = ui.available_height();
         let monitor = (ui.available_width() * 9.0 / 16.0 + 128.0).min(height * 0.60);
-        egui::Panel::top("compact-monitor")
+        let monitor = egui::Panel::top("compact-monitor")
             .default_size(monitor)
             .resizable(true)
             .size_range(240.0..=(height - 240.0).max(240.0))
@@ -75,6 +76,7 @@ impl KinewrightApp {
                 });
                 self.compact_monitor(ui);
             });
+        record_strip_rect("compact_monitor", monitor.response.rect);
         egui::CentralPanel::default()
             .frame(theme::panel_frame())
             .show(ui, |ui| {
@@ -101,6 +103,22 @@ impl KinewrightApp {
     }
 
     fn compact_monitor(&mut self, ui: &mut egui::Ui) {
+        if self.edit_loop.is_none() {
+            let transport = egui::Panel::bottom("compact-transport")
+                .show_separator_line(false)
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    egui::ScrollArea::horizontal()
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            if ui.available_width() < 420.0 {
+                                ui.spacing_mut().slider_width = 48.0;
+                            }
+                            self.transport(ui);
+                        });
+                });
+            record_strip_rect("compact_transport", transport.response.rect);
+        }
         let source = self.compact_dock == Dock::Media && self.focused().selected_asset.is_some();
         egui::ScrollArea::both()
             .id_salt(("compact-viewer", source, self.edit_loop.is_some()))
@@ -108,26 +126,13 @@ impl KinewrightApp {
             .show(ui, |ui| {
                 if self.edit_loop.is_some() {
                     self.edit_loop_monitor(ui);
-                    return;
-                }
-                if source {
+                } else if source {
                     ui.set_min_width(600.0);
                     self.preview(ui);
                 } else {
-                    let height = ui.available_height()
-                        - size::TRANSPORT_HEIGHT
-                        - ui.spacing().item_spacing.y;
-                    self.program_viewer(ui, height.max(112.0));
+                    let controls = size::CONTROL_HEIGHT + ui.spacing().item_spacing.y;
+                    self.program_viewer(ui, (ui.available_height() - controls).max(112.0));
                 }
-                egui::ScrollArea::horizontal()
-                    .id_salt("compact-transport")
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        if ui.available_width() < 420.0 {
-                            ui.spacing_mut().slider_width = 48.0;
-                        }
-                        self.transport(ui);
-                    });
             });
     }
 
