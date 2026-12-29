@@ -298,6 +298,11 @@ struct DeltaPrefix {
     max_delta: i64,
 }
 
+#[cfg(test)]
+thread_local! {
+    static DELTA_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl DeltaPrefix {
     fn push_removed(&mut self, old_end: i64, old_len: i64) {
         if old_len != 0 {
@@ -356,6 +361,8 @@ impl DeltaPrefix {
     }
 
     fn length_delta_before(&self, old_cutoff: i64, new_cutoff: i64) -> i64 {
+        #[cfg(test)]
+        DELTA_QUERIES.set(DELTA_QUERIES.get() + 1);
         let mut delta = prefix_sum_at(&self.added_prefix, new_cutoff)
             .saturating_sub(prefix_sum_at(&self.removed_prefix, old_cutoff));
         if !self.monotone_trims.is_empty() {
@@ -1644,15 +1651,14 @@ mod tests {
 
     #[test]
     fn many_tracks_with_unmatched_moves_avoid_quadratic_cross_track_scan() {
+        const TRACKS: i64 = 256;
         let mut old = fixture();
         let template = old.tracks[0].clips[0].clone();
-        old.media_pool[0].duration = TimeCode(100_000);
         old.tracks.clear();
         let mut next_clip = 1_u64;
-        for t in 1_u64..=256 {
-            let mut clips = Vec::with_capacity(129);
-            for i in 0_i64..129 {
-                let start = i * 10;
+        for t in 1..=TRACKS {
+            let mut clips = Vec::new();
+            for start in [0, 10, 20, 10 * (t + 2)] {
                 clips.push(Clip {
                     id: ClipId(next_clip),
                     timeline_start: TimeCode(start),
@@ -1662,30 +1668,51 @@ mod tests {
                 next_clip += 1;
             }
             old.tracks.push(Track {
-                id: TrackId(t),
+                id: TrackId(u64::try_from(t).unwrap()),
                 kind: TrackKind::Video,
                 name: None,
                 sync_lock: true,
                 clips,
             });
         }
-        old.duration = TimeCode(1_290);
+        old.duration = TimeCode(10 * (TRACKS + 2) + 8);
         let mut new = old.clone();
         for track in &mut new.tracks {
             track.clips.remove(0);
-            for clip in &mut track.clips {
-                clip.timeline_start = TimeCode(clip.timeline_start.0 + 1);
-            }
+            track.clips[0].timeline_start = TimeCode(9);
+            track.clips[1].timeline_start = TimeCode(19);
+            track.clips[2].timeline_start.0 += 1;
         }
-        new.duration = TimeCode(1_291);
+        new.duration.0 += 1;
 
-        let started = std::time::Instant::now();
+        DELTA_QUERIES.set(0);
         let spans = changed_project_spans(&old, &new);
-        let elapsed = started.elapsed();
-        assert!(!spans.is_empty());
+        let queries = DELTA_QUERIES.get();
+
+        let mut expected = vec![ChangedSpan {
+            start: TimeCode(0),
+            end: TimeCode(0),
+            kinds: ChangeKinds::REMOVED,
+        }];
+        let shared_starts = [9, 19];
+        let distinct_starts = (31..new.duration.0).step_by(10);
+        for start in shared_starts.into_iter().chain(distinct_starts) {
+            expected.push(ChangedSpan {
+                start: TimeCode(start),
+                end: TimeCode(start + 8),
+                kinds: ChangeKinds::MOVED,
+            });
+        }
+        assert_eq!(spans, expected);
+
+        // Each move can check its own track and the whole project. Only the
+        // two shared left shifts need a pass over the candidate tracks.
+        let tracks = new.tracks.len();
+        let moves = 3 * tracks;
+        let budget = 2 * moves + shared_starts.len() * tracks;
         assert!(
-            elapsed < std::time::Duration::from_millis(500),
-            "256-track cross-track diff should stay fast without scanning all tracks, took {elapsed:?}"
+            (1..=budget).contains(&queries),
+            "{queries} delta queries for {moves} moves on {tracks} tracks"
         );
     }
 }
