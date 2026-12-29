@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::sync::OnceLock;
 
 use ab_glyph::{Font, FontArc, FontRef, PxScale, PxScaleFont, ScaleFont, VariableFont};
@@ -670,14 +671,17 @@ pub fn title_layout(title: &Title, resolution: (u32, u32)) -> Option<TitleLayout
         .saturating_add(REFERENCE_SHORT_EDGE / 2)
         / REFERENCE_SHORT_EDGE;
     let base_font_pixels = base_font_pixels.max(MINIMUM_FONT_PIXELS);
-    let safe_bounds = safe_bounds(resolution);
-    let layout_bounds = if title.caption_preset.is_some() {
-        caption_motion_base_bounds(safe_bounds, resolution)
-    } else {
-        safe_bounds
-    };
     let font = title_font(descriptor.bold);
     let (tightest, widest) = title.letter_spacing_range();
+    let safe_bounds = safe_bounds(resolution);
+    let mut lines = Vec::new();
+    let (layout_bounds, metrics) = if title.caption_preset.is_some() {
+        (caption_motion_base_bounds(safe_bounds, resolution), None)
+    } else {
+        lines = title.text.split('\n').map(str::to_owned).collect();
+        let metrics = (tightest >= 0).then(|| LineMetrics::measure(font, &lines, widest != 0));
+        (safe_bounds, metrics)
+    };
 
     for font_pixels in (MINIMUM_FONT_PIXELS..=base_font_pixels).rev() {
         let scale = PxScale::from(font_pixels as f32);
@@ -685,31 +689,17 @@ pub fn title_layout(title: &Title, resolution: (u32, u32)) -> Option<TitleLayout
         let spacing = letter_spacing_pixels(widest, font_pixels);
         let tight = letter_spacing_pixels(tightest, font_pixels);
         let line_height = title_line_height(&scaled);
-        let horizontal_padding = if title.background_scrim {
-            (font_pixels as f32 * 0.55).ceil() as i32
-        } else {
-            (font_pixels as f32 * 0.08).ceil() as i32
-        };
-        let vertical_padding = if title.background_scrim {
-            (font_pixels as f32 * 0.28).ceil() as i32
-        } else {
-            (font_pixels as f32 * 0.08).ceil() as i32
-        };
-        let maximum_line_width = layout_bounds
-            .right
-            .saturating_sub(layout_bounds.left)
-            .saturating_sub(horizontal_padding.saturating_mul(2))
-            .max(1) as f32;
-        let lines = if title.caption_preset.is_some() {
-            wrap_title_text(&scaled, spacing, title, maximum_line_width)
-        } else {
-            explicit_title_lines(&title.text)
-        };
-        let line_widths = lines
-            .iter()
-            .map(|line| widest_line(&scaled, line, spacing, tight))
-            .collect::<Vec<_>>();
-        let block_width = line_widths.iter().copied().fold(0.0_f32, f32::max);
+        let padding = |fraction: f32| (scale.x * fraction).ceil() as i32;
+        let horizontal_padding = padding(if title.background_scrim { 0.55 } else { 0.08 });
+        let vertical_padding = padding(if title.background_scrim { 0.28 } else { 0.08 });
+        if title.caption_preset.is_some() {
+            let maximum_line_width = layout_bounds
+                .right
+                .saturating_sub(layout_bounds.left)
+                .saturating_sub(horizontal_padding.saturating_mul(2))
+                .max(1) as f32;
+            lines = wrap_title_text(&scaled, spacing, title, maximum_line_width);
+        }
         let line_count = u32::try_from(lines.len().max(1)).unwrap_or(u32::MAX);
         let block_height = line_height.saturating_mul(line_count);
         let visual_height = i32::try_from(block_height)
@@ -719,6 +709,14 @@ pub fn title_layout(title: &Title, resolution: (u32, u32)) -> Option<TitleLayout
             continue;
         }
 
+        let block_width = if let Some(metrics) = &metrics {
+            metrics.widest(scaled.h_scale_factor(), spacing)
+        } else {
+            lines
+                .iter()
+                .map(|line| widest_line(&scaled, line, spacing, tight))
+                .fold(0.0_f32, f32::max)
+        };
         let block_width_i32 = block_width.ceil() as i32;
         let block_height_i32 = i32::try_from(block_height).unwrap_or(i32::MAX);
         let desired_center_y = match title.position {
@@ -823,12 +821,53 @@ fn saturating_i32(value: i64) -> i32 {
     })
 }
 
-fn explicit_title_lines(text: &str) -> Vec<String> {
-    let lines = text.split('\n').map(str::to_owned).collect::<Vec<_>>();
-    if lines.is_empty() {
-        vec![String::new()]
-    } else {
-        lines
+/// Kerning and advances in font units, and the gaps between graphemes on each line.
+struct LineMetrics {
+    steps: Vec<f32>,
+    lines: Vec<(Range<usize>, usize)>,
+}
+
+impl LineMetrics {
+    fn measure(font: &FontArc, text: &[String], spaced: bool) -> Self {
+        let characters = text.iter().map(|line| line.chars().count()).sum::<usize>();
+        let mut steps = Vec::with_capacity(2 * characters);
+        let mut lines = Vec::with_capacity(text.len());
+        for line in text {
+            let start = steps.len();
+            let mut previous = None;
+            for character in line.chars() {
+                let id = font.glyph_id(character);
+                if let Some(previous) = previous {
+                    steps.push(font.kern_unscaled(previous, id));
+                }
+                steps.push(font.h_advance_unscaled(id));
+                previous = Some(id);
+            }
+            let gaps = if spaced {
+                letter_starts(line).skip(1).count()
+            } else {
+                0
+            };
+            lines.push((start..steps.len(), gaps));
+        }
+        Self { steps, lines }
+    }
+
+    fn widest(&self, factor: f32, spacing: f32) -> f32 {
+        let mut widest = 0.0_f32;
+        for (steps, gaps) in &self.lines {
+            // Scaling a sum can move a line across a pixel boundary. Keep
+            // the order of the individual additions in title_line_span.
+            let mut width = 0.0;
+            for step in &self.steps[steps.clone()] {
+                width += factor * step;
+            }
+            for _ in 0..*gaps {
+                width += spacing;
+            }
+            widest = widest.max(width);
+        }
+        widest
     }
 }
 
@@ -1044,6 +1083,23 @@ mod tests {
         assert!(layout.lines.len() > 1);
         assert_eq!(layout.lines.concat(), "W".repeat(128));
         assert!(layout.safe_bounds.contains(layout.visual_bounds));
+    }
+
+    #[test]
+    fn a_spaced_title_keeps_the_last_pixel_at_the_safe_margin() {
+        let title = Title {
+            text: "x\u{301}y 😁".repeat(7).into(),
+            lettering: Some(Box::new(Lettering {
+                spacing: 125,
+                ..Lettering::default()
+            })),
+            ..Title::default()
+        };
+
+        let layout = title_layout(&title, (468, 1_080)).unwrap();
+        assert_eq!(layout.font_pixels, 24);
+        assert_eq!(layout.visual_bounds.left, layout.safe_bounds.left);
+        assert_eq!(layout.visual_bounds.right, layout.safe_bounds.right);
     }
 
     #[test]
