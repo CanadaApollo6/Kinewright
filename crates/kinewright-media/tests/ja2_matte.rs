@@ -1,5 +1,9 @@
 //! Offline alpha measurements for JA-2 §13.1.
 
+use image::{
+    ExtendedColorType, ImageDecoder, ImageEncoder, Luma, PixelWithColorType, Primitive,
+    codecs::png::{PngDecoder, PngEncoder},
+};
 use serde_json::{Value, json};
 use std::fs::File;
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
@@ -22,10 +26,6 @@ struct Pixel {
 }
 
 impl Pixel {
-    fn error(&self) -> f64 {
-        f64::from(self.alpha) - f64::from(self.reference)
-    }
-
     fn class(&self) -> u8 {
         match self.support {
             Support::Valid if self.reference >= 0.5 => FOREGROUND,
@@ -75,7 +75,19 @@ impl Errors {
     }
 }
 
-fn measure(frame: u32, current: &[Pixel], previous: &[Pixel]) -> Value {
+#[derive(Default)]
+struct Frame {
+    pixels: Vec<Pixel>,
+    gray8: Vec<u8>,
+    gray16: Vec<u16>,
+}
+
+fn measure(
+    frame: u32,
+    current: &Frame,
+    previous: &Frame,
+    coverage: impl Fn(&Frame, usize) -> f64,
+) -> Value {
     let mut spatial = Errors::default();
     let mut boundary = Errors::default();
     let mut residual = Errors::default();
@@ -83,7 +95,7 @@ fn measure(frame: u32, current: &[Pixel], previous: &[Pixel]) -> Value {
     let mut moving = Errors::default();
     let (mut excluded, mut uncertain) = (0_u32, 0_u32);
     let (mut intersection, mut union) = (0_u32, 0_u32);
-    for (index, pixel) in current.iter().enumerate() {
+    for (index, pixel) in current.pixels.iter().enumerate() {
         match pixel.support {
             Support::Excluded => {
                 excluded += 1;
@@ -95,26 +107,28 @@ fn measure(frame: u32, current: &[Pixel], previous: &[Pixel]) -> Value {
             }
             Support::Valid => {}
         }
-        let error = pixel.error();
+        let alpha = coverage(current, index);
+        let error = alpha - f64::from(pixel.reference);
         spatial.add(error);
-        let foreground = pixel.alpha >= 0.5;
+        let foreground = alpha >= 0.5;
         let expected = pixel.reference >= 0.5;
         intersection += u32::from(foreground && expected);
         union += u32::from(foreground || expected);
         if pixel.edge {
             boundary.add(error);
         }
-        if let Some(prev) = previous.get(index)
+        if let Some(prev) = previous.pixels.get(index)
             && prev.support == Support::Valid
         {
-            residual.add(error - prev.error());
+            let prev_alpha = coverage(previous, index);
+            residual.add(error - (prev_alpha - f64::from(prev.reference)));
             let reference_change = (pixel.reference - prev.reference).abs();
             if reference_change > 0.0 {
                 if pixel.edge || prev.edge {
                     moving.add(error);
                 }
             } else {
-                flicker.add(f64::from(pixel.alpha) - f64::from(prev.alpha));
+                flicker.add(alpha - prev_alpha);
             }
         }
     }
@@ -133,7 +147,42 @@ fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }
 
-fn score(mut input: impl Read + Seek, mut report: impl FnMut(Value)) -> io::Result<()> {
+fn png_roundtrip<T>(pixels: &[Pixel], width: u32, height: u32) -> io::Result<(Vec<T>, usize)>
+where
+    T: Primitive + bytemuck::Pod + Into<f64>,
+    Luma<T>: PixelWithColorType,
+{
+    let max: f64 = T::DEFAULT_MAX_VALUE.into();
+    let codes: Vec<T> = pixels
+        .iter()
+        .map(|p| T::from((f64::from(p.alpha) * max).round()).unwrap())
+        .collect();
+    let color = Luma::<T>::COLOR_TYPE;
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png)
+        .write_image(bytemuck::cast_slice(&codes), width, height, color)
+        .map_err(io::Error::other)?;
+    let reader = PngDecoder::new(Cursor::new(&png)).map_err(io::Error::other)?;
+    if reader.dimensions() != (width, height)
+        || ExtendedColorType::from(reader.color_type()) != color
+    {
+        return Err(invalid("PNG shape or precision changed"));
+    }
+    let mut decoded = vec![T::zeroed(); codes.len()];
+    reader
+        .read_image(bytemuck::cast_slice_mut(&mut decoded))
+        .map_err(io::Error::other)?;
+    if decoded != codes {
+        return Err(invalid("PNG changed alpha samples"));
+    }
+    Ok((decoded, png.len()))
+}
+
+fn score(
+    mut input: impl Read + Seek,
+    compare_png: bool,
+    mut report: impl FnMut(Value),
+) -> io::Result<()> {
     let size = input.seek(SeekFrom::End(0))?;
     input.rewind()?;
     let mut header = [0; 12];
@@ -149,9 +198,12 @@ fn score(mut input: impl Read + Seek, mut report: impl FnMut(Value)) -> io::Resu
         return Err(invalid("wrong sequence length"));
     }
     let mut reader = BufReader::new(input);
-    let mut previous = Vec::new();
+    let mut previous = Frame::default();
     for frame in 0..frames {
-        let mut current = Vec::with_capacity(usize::try_from(pixels).unwrap());
+        let mut current = Frame {
+            pixels: Vec::with_capacity(usize::try_from(pixels).unwrap()),
+            ..Frame::default()
+        };
         for _ in 0..pixels {
             let mut record = [0; 9];
             reader.read_exact(&mut record)?;
@@ -166,15 +218,31 @@ fn score(mut input: impl Read + Seek, mut report: impl FnMut(Value)) -> io::Resu
                 2 => Support::Uncertain,
                 _ => return Err(invalid("unknown reference support")),
             };
-            current.push(Pixel {
+            current.pixels.push(Pixel {
                 alpha,
                 reference,
                 support,
                 edge: false,
             });
         }
-        mark_edges(&mut current, width as usize);
-        report(measure(frame, &current, &previous));
+        mark_edges(&mut current.pixels, width as usize);
+        let mut row = measure(frame, &current, &previous, |f, i| {
+            f64::from(f.pixels[i].alpha)
+        });
+        if compare_png {
+            let (bytes8, bytes16);
+            (current.gray8, bytes8) = png_roundtrip(&current.pixels, width, height)?;
+            (current.gray16, bytes16) = png_roundtrip(&current.pixels, width, height)?;
+            row["gray8"] = measure(frame, &current, &previous, |f, i| {
+                f64::from(f.gray8[i]) / 255.
+            });
+            row["gray8"]["png_bytes"] = json!(bytes8);
+            row["gray16"] = measure(frame, &current, &previous, |f, i| {
+                f64::from(f.gray16[i]) / 65_535.
+            });
+            row["gray16"]["png_bytes"] = json!(bytes16);
+        }
+        report(row);
         previous = current;
     }
     Ok(())
@@ -202,7 +270,7 @@ fn stream(
 
 fn scores(bytes: Vec<u8>) -> Vec<Value> {
     let mut rows = Vec::new();
-    score(Cursor::new(bytes), |row| rows.push(row)).unwrap();
+    score(Cursor::new(bytes), false, |row| rows.push(row)).unwrap();
     rows
 }
 
@@ -213,12 +281,13 @@ fn score_fixture() -> io::Result<()> {
     let samples = [(0., 0., 1), (1., 1., 1), (0.25, 0., 1), (1., 0.5, 1)];
     std::fs::write(&fixture, stream(2, 1, 2, samples))?;
     let mut rows = Vec::new();
-    score(File::open(fixture)?, |row| rows.push(row))?;
+    score(File::open(fixture)?, false, |row| rows.push(row))?;
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[1]["residual"], 0.375);
 
     if let Some(path) = std::env::var_os("KINEWRIGHT_JA2_MATTE") {
-        score(File::open(path)?, |row| println!("{row}"))?;
+        let compare_png = std::env::var_os("KINEWRIGHT_JA2_COMPARE_PNG").is_some_and(|v| v == "1");
+        score(File::open(path)?, compare_png, |row| println!("{row}"))?;
     }
     Ok(())
 }
@@ -318,6 +387,74 @@ fn reference_band_reaches_five_pixels_on_both_axes() {
 }
 
 #[test]
+fn png_scores_resolve_sub_gray8_motion_only_on_valid_pairs() {
+    let step = 1.0 / 65_536.;
+    let input = stream(
+        4,
+        1,
+        4,
+        [
+            (step, 0., 1),
+            (0.5, 1., 1),
+            (1., 0., 0),
+            (0., 1., 2),
+            (2. * step, 0., 1),
+            (0.5, 0.75, 1),
+            (0., 0., 1),
+            (1., 1., 1),
+            (1., 0., 0),
+            (0., 1., 2),
+            (0., 1., 2),
+            (1., 0., 0),
+            (0., 0., 1),
+            (1., 1., 1),
+            (0., 0., 1),
+            (1., 1., 1),
+        ],
+    );
+    let raw = scores(input.clone());
+    let mut rows = Vec::new();
+    score(Cursor::new(input), true, |row| rows.push(row)).unwrap();
+    assert_eq!(rows.len(), 4);
+    for (row, original) in rows.iter().zip(&raw) {
+        assert_eq!(row["mae"], original["mae"]);
+        assert_eq!(row["residual"], original["residual"]);
+    }
+    for (key, low, half) in [
+        ("gray8", 0., 128. / 255.),
+        ("gray16", 1. / 65_535., 32_768. / 65_535.),
+    ] {
+        let [first, second, gap, after] = [0_usize, 1, 2, 3].map(|i| &rows[i][key]);
+        let close = |value: &Value, expected: f64| {
+            assert!(
+                (value.as_f64().unwrap() - expected).abs() < 1e-12,
+                "{key} got {value}, expected {expected}"
+            );
+        };
+        assert_eq!(first["valid"], 2);
+        assert_eq!(first["excluded"], 1);
+        assert_eq!(first["uncertain"], 1);
+        close(&first["mae"], f64::midpoint(low, 1. - half));
+        assert_eq!(second["pairs"], 2);
+        assert_eq!(second["static_pixels"], 1);
+        assert_eq!(second["moving_edge_pixels"], 1);
+        close(&second["flicker"], low);
+        close(&second["moving_edge_mae"], 0.75 - half);
+        close(&second["boundary_mae"], (2. * low + 0.75 - half) / 4.);
+        close(&second["residual"], f64::midpoint(low, 0.25));
+        assert_eq!(gap["valid"], 0);
+        assert!(gap["mae"].is_null());
+        for row in [first, gap, after] {
+            assert_eq!(row["pairs"], 0);
+            assert!(row["residual"].is_null());
+        }
+        for row in &rows {
+            assert!(row[key]["png_bytes"].as_u64().unwrap() > 33);
+        }
+    }
+}
+
+#[test]
 fn preserves_sub_gray8_coverage() {
     let step = 1.0_f32 / 65_535.;
     let rows = scores(stream(2, 1, 1, [(1., 0., 1), (step, 0., 1)]));
@@ -357,7 +494,10 @@ fn rejects_invalid_samples_even_outside_support() {
 }
 
 fn assert_invalid(bytes: Vec<u8>) {
-    assert!(score(Cursor::new(bytes), |_| panic!("unexpected frame")).is_err());
+    let mut reader = Cursor::new(bytes);
+    for compare_png in [false, true] {
+        assert!(score(&mut reader, compare_png, |_| panic!("unexpected frame")).is_err());
+    }
 }
 
 #[test]

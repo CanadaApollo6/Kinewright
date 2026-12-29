@@ -209,6 +209,9 @@ quality advantage is needed and its capacity/read costs pass. Alpha is coverage,
 Reject nonfinite/out-of-range values before pinned round-to-nearest quantization.
 Version precision, quantization, estimator and resampling independently in their recipes.
 
+Use the [offline scorer](#score-alpha-planes-offline) to compare both PNG sizes and decoded
+alpha errors on the same unquantized sequence. Keep the reference and its mask fixed.
+
 | Raw alpha at 1080p30 | Per minute | At 20 / 40 / 60 minutes |
 | --- | --- | --- |
 | Gray8 | 3,732,480,000 bytes, about 3.48 GiB | about 69.5 / 139.0 / 208.6 GiB |
@@ -778,6 +781,28 @@ Flicker measures absolute alpha change where reference coverage stays exactly eq
 Moving-edge MAE measures current spatial error where coverage changes inside either frame's band.
 An empty sample set gives `null`, including IoU for an empty union. The scorer does no warping,
 model inference or precision selection.
+
+To compare precisions, supply the original float candidate and an independent reference.
+Starting with an 8-bit candidate loses the detail this comparison measures.
+
+```sh
+KINEWRIGHT_JA2_MATTE="$PWD/target/paired.raw" KINEWRIGHT_JA2_COMPARE_PNG=1 \
+  cargo test --locked -p kinewright-media --test ja2_matte -- \
+  --exact score_fixture --nocapture --test-threads=2
+```
+
+Each frame keeps its float scores and adds `gray8` and `gray16` objects. Each object repeats
+the scores and counts for the decoded candidate against the original reference. The scorer
+multiplies linear coverage by 255 or 65,535 in `f64` and rounds to nearest, with ties up.
+It encodes each full plane as one grayscale PNG in memory with the pinned `image` defaults
+(fast compression and adaptive filtering). It checks the decoded shape, depth and every code
+before dividing by the same scale. Temporal pairs use the preceding decoded frame at the same precision.
+
+Sum `gray8.png_bytes` and `gray16.png_bytes` separately over the measured frames. Each count
+includes the PNG header and all pixels, even where the reference is missing. It excludes
+storage overhead such as chunk indexes. To combine frame means, weight each by its sample
+count and skip empty sets. Generated controls alone cannot establish real matte
+quality (G2), read costs or long-take capacity (G13).
 
 ### 13.2 Gates
 
