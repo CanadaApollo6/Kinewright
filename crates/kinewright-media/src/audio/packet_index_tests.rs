@@ -854,6 +854,21 @@ fn a_count_that_ends_early_lets_the_next_one_begin() {
     assert!(session.claim(&name).is_some());
 }
 
+#[test]
+fn a_seek_cannot_rejoin_the_index_after_a_missing_position() {
+    let index = PacketIndex {
+        ends: vec![(10, 1_024), (20, 2_048)],
+        ..PacketIndex::default()
+    };
+    let mut cursor = PacketCursor::new(Arc::new(index), None).unwrap();
+    cursor.follow(10);
+    assert_eq!(cursor.end(), Some(1_024));
+    cursor.follow(-1);
+    assert_eq!(cursor.end(), None);
+    cursor.follow(20);
+    assert_eq!(cursor.end(), None);
+}
+
 /// A long clip would otherwise hold the index of its file until it ends.
 #[test]
 fn a_reader_lets_go_of_the_index_once_it_is_placed() {
