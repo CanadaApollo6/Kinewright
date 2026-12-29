@@ -303,18 +303,20 @@ impl Effect {
     /// Produce an ephemeral static effect for one rendered frame.
     #[must_use]
     pub fn evaluated_at(&self, at: TimeCode) -> Self {
-        let mut evaluated = self.clone();
+        let mut parameters = self.parameters.clone();
         for (name, curve) in &self.keyframes {
             if let Some(value) = curve.value_at(at) {
-                evaluated
-                    .parameters
-                    .insert(name.clone(), ParamValue::Integer(value));
+                parameters.insert(name.clone(), ParamValue::Integer(value));
             }
         }
-        evaluated.keyframes.clear();
-        evaluated.enabled = self.is_enabled_at(at);
-        evaluated.enabled_curve = None;
-        evaluated
+        Self {
+            id: self.id,
+            name: self.name.clone(),
+            parameters,
+            keyframes: BTreeMap::new(),
+            enabled: self.is_enabled_at(at),
+            enabled_curve: None,
+        }
     }
 
     /// MO1 R4: whether this effect applies at one clip-local frame.
