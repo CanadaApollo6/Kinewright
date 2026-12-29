@@ -2565,6 +2565,21 @@ fn segmented<T: Copy + PartialEq>(ui: &mut egui::Ui, items: &[(T, &str)], curren
         picked
     })
 }
+fn button_focus_ring(painter: &egui::Painter, rect: Rect, response: &egui::Response) {
+    if !response.has_focus() {
+        return;
+    }
+    if response.interact_pointer_pos().is_some() {
+        response.surrender_focus();
+        return;
+    }
+    let rect = rect.shrink(1.0);
+    let keyline = (3.0, po0::BASE);
+    let ring = (2.0, po0::YOU);
+    for stroke in [keyline, ring] {
+        painter.rect_stroke(rect, rect.height() / 2.0, stroke, egui::StrokeKind::Inside);
+    }
+}
 fn seg_item(ui: &mut egui::Ui, label: &str, selected: bool, kind: Seg) -> egui::Response {
     let font = match kind {
         Seg::Version => theme::semibold(12.0),
@@ -2608,6 +2623,7 @@ fn seg_item(ui: &mut egui::Ui, label: &str, selected: bool, kind: Seg) -> egui::
             }
             _ => {}
         }
+        button_focus_ring(painter, rect, &response);
         let ink = match (selected, kind) {
             (true, Seg::Version) => Color32::WHITE,
             (true, Seg::Choice) => po0::TEXT,
@@ -2669,6 +2685,7 @@ fn round_button(
                 egui::Stroke::new(1.0, po0::YOU_RING),
             );
         }
+        button_focus_ring(ui.painter(), rect, &response);
         let ink = match kind {
             _ if !enabled => po0::TEXT_OFF,
             Round::Send => Color32::WHITE,

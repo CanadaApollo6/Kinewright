@@ -199,7 +199,7 @@ impl Icon {
 
 pub(crate) fn button(ui: &mut egui::Ui, icon: Icon, label: &str) -> egui::Response {
     ui.add(
-        egui::Button::image(icon.image(size::ICON_MD))
+        egui::Button::image(icon.image(size::ICON_MD).alt_text(label))
             .image_tint_follows_text_color(true)
             .min_size(egui::vec2(size::ICON_BUTTON, size::ICON_BUTTON))
             .corner_radius(radius::SM),
@@ -214,7 +214,7 @@ pub(crate) fn transport_button(
     selected: bool,
 ) -> egui::Response {
     ui.add(
-        egui::Button::image(icon.image(size::ICON_LG))
+        egui::Button::image(icon.image(size::ICON_LG).alt_text(label))
             .image_tint_follows_text_color(true)
             .selected(selected)
             .min_size(egui::vec2(size::TRANSPORT_BUTTON, size::TRANSPORT_BUTTON))
@@ -299,5 +299,27 @@ mod tests {
     fn icon_uris_are_unique() {
         let uris: BTreeSet<&str> = Icon::ALL.iter().map(|icon| icon.uri()).collect();
         assert_eq!(uris.len(), Icon::ALL.len(), "two icons share a URI");
+    }
+
+    #[test]
+    fn icon_buttons_expose_names_and_state_to_accesskit() {
+        use egui::accesskit::{Role, Toggled};
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        egui_extras::install_image_loaders(&ctx);
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.add_enabled_ui(false, |ui| button(ui, Icon::Add, "Add captions"));
+            transport_button(ui, Icon::Pause, "Pause", true);
+        });
+        let tree = output.platform_output.accesskit_update.unwrap();
+        let buttons: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == Role::Button)
+            .map(|(_, node)| (node.label(), node.is_disabled(), node.toggled()))
+            .collect();
+        assert!(buttons.contains(&(Some("Add captions"), true, None)));
+        assert!(buttons.contains(&(Some("Pause"), false, Some(Toggled::True))));
     }
 }
