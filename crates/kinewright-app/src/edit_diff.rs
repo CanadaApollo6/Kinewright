@@ -118,26 +118,18 @@ pub(crate) fn changed_project_spans(old: &Document, new: &Document) -> Vec<Chang
                 push(seam, seam, ChangeKinds::REMOVED);
             }
             Some(new_entry) => {
-                let content_equal = clip_content_equal(old_entry.clip, new_entry.clip);
-                let same_track = old_entry.track == new_entry.track;
-                if content_equal
-                    && same_track
-                    && old_entry.clip.timeline_start == new_entry.clip.timeline_start
-                {
-                    continue;
-                }
-                if content_equal
-                    && same_track
-                    && track_index.shift_attributable_to_ripple(old_entry, new_entry)
-                {
-                    continue;
-                }
                 let kinds = classify_clip_delta(
                     old_entry.track,
                     old_entry.clip,
                     new_entry.track,
                     new_entry.clip,
                 );
+                if kinds == ChangeKinds::MOVED
+                    && old_entry.track == new_entry.track
+                    && track_index.shift_attributable_to_ripple(old_entry, new_entry)
+                {
+                    continue;
+                }
                 push(new_entry.clip.timeline_start.0, new_entry.end, kinds);
             }
         }
@@ -663,27 +655,6 @@ fn prefix_sum_at(prefix: &[(i64, i64)], cutoff: i64) -> i64 {
     idx.checked_sub(1).map_or(0, |i| prefix[i].1)
 }
 
-/// Everything that affects rendered output, ignoring absolute position.
-fn clip_content_equal(left: &Clip, right: &Clip) -> bool {
-    left.asset == right.asset
-        && left.source_range == right.source_range
-        && left.content == right.content
-        && left.effects == right.effects
-        && left.transition_in == right.transition_in
-        && left.speed_percent == right.speed_percent
-        && left.time_remap == right.time_remap
-        && left.picture_only == right.picture_only
-        && left.audio_gain_tenth_db == right.audio_gain_tenth_db
-        && left.audio_fade_in_frames == right.audio_fade_in_frames
-        && left.audio_fade_out_frames == right.audio_fade_out_frames
-        && left.audio_gain_curve == right.audio_gain_curve
-        && left.blend_mode == right.blend_mode
-        && left.track_matte == right.track_matte
-        && left.parent == right.parent
-        && left.enabled == right.enabled
-        && left.enabled_curve == right.enabled_curve
-}
-
 fn curve_span(curve: &AutomationCurve, duration: i64) -> (i64, i64) {
     let start = curve
         .keyframes
@@ -1116,12 +1087,14 @@ mod tests {
         let mut new = old.clone();
         new.tracks[0].clips[1].picture_only = true;
         let spans = changed_project_spans(&old, &new);
-        assert_eq!(spans.len(), 1);
-        assert_eq!(spans[0].kinds, ChangeKinds::AUDIO);
-        assert!(!clip_content_equal(
-            &old.tracks[0].clips[1],
-            &new.tracks[0].clips[1]
-        ));
+        assert_eq!(
+            spans,
+            vec![ChangedSpan {
+                start: TimeCode(100),
+                end: TimeCode(200),
+                kinds: ChangeKinds::AUDIO,
+            }]
+        );
     }
 
     #[test]
