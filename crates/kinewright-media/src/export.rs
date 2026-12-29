@@ -36,7 +36,7 @@ use crate::{
     loudness::{LOUDNESS_GATING_BLOCK_FRAMES, LoudnessMeter, nearest_rank_index},
     lut_store::LutLibrary,
     owned_io::PlaybackInputs,
-    render::FrameRenderer,
+    render::{FrameRenderer, RenderSequence},
     spectrum::{
         NOISE_PROFILE_HOP_FRAMES, NOISE_PROFILE_MINIMUM_FRAMES, NOISE_PROFILE_PERCENT,
         NOISE_PROFILE_SEGMENT_FRAMES, SILENCE_POWER, SPECTRUM_HOP_FRAMES, SPECTRUM_MINIMUM_FRAMES,
@@ -720,6 +720,7 @@ fn encode_document(
                         Some(Arc::clone(inputs))
                     }
                 };
+                let sequence = RenderSequence::new(document);
                 for output_frame in 0..total_frames {
                     if abort_ref.load(std::sync::atomic::Ordering::Acquire) {
                         break;
@@ -755,15 +756,16 @@ fn encode_document(
                         }
                     };
                     let stride = rgba.stride(0);
-                    let render_res = renderer.render_output_into(
-                        document,
+                    let render_res = renderer.render_sequence_frame_into(
+                        &sequence,
                         project_at,
                         settings.resolution,
-                        crate::render::RenderScale::FullResolution,
-                        crate::render::DecodeStrategy::Sequential,
+                        (
+                            crate::render::RenderScale::FullResolution,
+                            crate::render::DecodeStrategy::Sequential,
+                        ),
                         lane,
-                        rgba.data_mut(0),
-                        stride,
+                        (rgba.data_mut(0), stride),
                     );
                     match render_res {
                         Ok(light) => {
@@ -3999,6 +4001,51 @@ mod tests {
         assert_eq!(delivery_x264_threads(DeliveryEncodeDepth::Ten), 1);
         let eight = delivery_x264_threads(DeliveryEncodeDepth::Eight);
         assert!((1..=8).contains(&eight), "unexpected thread count {eight}");
+    }
+
+    #[test]
+    fn export_requires_read_authority_after_the_first_frame() {
+        use crate::mo2_fixtures::{BLUE, document, solid};
+        use kinewright_core::{BlendMode, MediaSourceOrigin};
+
+        crate::initialize_ffmpeg().unwrap();
+        let directory = TempDirectory::new("export-revoked");
+        let out = directory.path("prior.mp4");
+        fs::write(&out, b"prior").unwrap();
+        let doc = document(vec![solid(1, BLUE, BlendMode::Normal, vec![])]);
+        let settings = DeliveryProfile::SourceMaster.export_settings(
+            &doc,
+            DeliveryEncodeDepth::Eight,
+            ExportCancellation::default(),
+        );
+        let origin = MediaSourceOrigin::new_project();
+        let context = LegacyRenderContext {
+            library: Arc::new(LutLibrary::default()),
+            grant: origin.legacy_media().unwrap(),
+        };
+        let (progress, events) = crossbeam_channel::bounded::<ExportProgress>(0);
+        let revoke = std::thread::spawn(move || {
+            for event in events {
+                if event.completed_frames == 1 {
+                    origin.revoke_legacy_media();
+                    return;
+                }
+            }
+            panic!("no frame reached the encoder");
+        });
+        let result = export_document_with_luts(
+            &doc,
+            &out,
+            &settings,
+            &progress,
+            fallback_gpu().context(),
+            context,
+        );
+        drop(progress);
+        revoke.join().unwrap();
+        assert_eq!(result.err(), Some(MediaError::MediaAdmissionRequired));
+        assert_eq!(fs::read(&out).unwrap(), b"prior");
+        assert!(!temporary_output(&out).exists());
     }
 
     #[test]

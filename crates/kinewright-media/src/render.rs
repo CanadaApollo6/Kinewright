@@ -1,4 +1,5 @@
 use std::{
+    cell::OnceCell,
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
     path::Path,
     slice,
@@ -1011,6 +1012,28 @@ impl DecoderSlotKey {
     }
 }
 
+pub(crate) struct RenderSequence<'a> {
+    document: &'a Document,
+    validation: OnceCell<Result<(), Box<kinewright_core::OpError>>>,
+}
+
+impl<'a> RenderSequence<'a> {
+    pub(crate) fn new(document: &'a Document) -> Self {
+        Self {
+            document,
+            validation: OnceCell::new(),
+        }
+    }
+
+    fn validated(&self) -> Result<&'a Document, MediaError> {
+        self.validation
+            .get_or_init(|| self.document.validate().map_err(Box::new))
+            .clone()
+            .map_err(MediaError::InvalidDocument)?;
+        Ok(self.document)
+    }
+}
+
 /// The single frame-rendering path used by both playback preview and export.
 pub(crate) struct FrameRenderer {
     video_sources: HashMap<DecoderSlotKey, VideoSource>,
@@ -1699,14 +1722,35 @@ impl FrameRenderer {
         dst: &mut [u8],
         dst_stride: usize,
     ) -> Result<Option<crate::managed_output::FrameLight>, MediaError> {
-        let decoded_layers = self.decoded_layers(
-            document,
+        self.render_sequence_frame_into(
+            &RenderSequence::new(document),
+            project_at,
+            resolution,
+            (scale, strategy),
+            lane,
+            (dst, dst_stride),
+        )
+    }
+
+    pub(crate) fn render_sequence_frame_into(
+        &mut self,
+        sequence: &RenderSequence<'_>,
+        project_at: TimeCode,
+        resolution: (u32, u32),
+        (scale, strategy): (RenderScale, DecodeStrategy),
+        lane: Option<DeliveryLane>,
+        (dst, dst_stride): (&mut [u8], usize),
+    ) -> Result<Option<crate::managed_output::FrameLight>, MediaError> {
+        let decoded_layers = self.decoded_layers_with_inputs(
+            sequence,
             project_at,
             resolution,
             scale,
             Video::Decode(strategy),
+            None,
         )?;
         let layers = compositor_layers(&decoded_layers);
+        let document = sequence.document;
         let management = &document.color_context.management;
         let reference = management.working_reference;
         if let Some(lane) = lane {
@@ -1784,7 +1828,7 @@ impl FrameRenderer {
         inputs: Option<&mut InputReports>,
     ) -> Result<(LinearRgbaImage, Vec<kinewright_core::NodeDomainReport>), MediaError> {
         let decoded_layers = self.decoded_layers_with_inputs(
-            document,
+            &RenderSequence::new(document),
             project_at,
             resolution,
             scale,
@@ -1876,12 +1920,19 @@ impl FrameRenderer {
         scale: RenderScale,
         video: Video<'_>,
     ) -> Result<Vec<DecodedLayer>, MediaError> {
-        self.decoded_layers_with_inputs(document, project_at, resolution, scale, video, None)
+        self.decoded_layers_with_inputs(
+            &RenderSequence::new(document),
+            project_at,
+            resolution,
+            scale,
+            video,
+            None,
+        )
     }
 
     fn decoded_layers_with_inputs(
         &mut self,
-        document: &Document,
+        sequence: &RenderSequence<'_>,
         project_at: TimeCode,
         resolution: (u32, u32),
         scale: RenderScale,
@@ -1894,9 +1945,7 @@ impl FrameRenderer {
         let _access = crate::locator::enter_retained(self.legacy_media.as_ref())?;
         // MO2 R8 (review-1 B1): every render root refuses an invalid
         // document defensively, disabled clips included, before resolving.
-        document
-            .validate()
-            .map_err(|error| MediaError::InvalidDocument(Box::new(error)))?;
+        let document = sequence.validated()?;
         validate_managed_context(document)?;
         let layer_specs = visual_layers_at(document, project_at)?;
         if let Video::Decode(_) = video {
@@ -4196,6 +4245,19 @@ mod tests {
         let clip = &mut document.tracks[0].clips[0];
         clip.enabled = false;
         let valid = document.clone();
+        let mut pixels = [0; 32 * 18 * 8];
+        let mut deliver = |doc: &Document| {
+            renderer.render_delivery_into(
+                doc,
+                TimeCode::ZERO,
+                doc.resolution,
+                RenderScale::FullResolution,
+                DecodeStrategy::Sequential,
+                &mut pixels,
+                32 * 8,
+            )
+        };
+        deliver(&document).unwrap();
         let clip = &mut document.tracks[0].clips[0];
         clip.transition_in = Some(Transition {
             name: "fade_from_black".into(),
@@ -4206,6 +4268,10 @@ mod tests {
             transition: "fade_from_black".into(),
         };
         assert_eq!(document.validate(), Err(expected.clone()));
+        assert_eq!(
+            deliver(&document),
+            Err(MediaError::InvalidDocument(Box::new(expected.clone())))
+        );
         let (at, full) = (TimeCode(0), RenderScale::FullResolution);
         let refused = renderer.render(&document, at, (32, 18), full, DecodeStrategy::Seek);
         assert_eq!(
