@@ -807,6 +807,16 @@ mod tests {
     }
     #[test]
     fn only_delivered_successes_keep_the_job_for_publication() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Finish {
+            Abandon,
+            CancelQueued,
+            CancelReceived,
+            CancelAfterDrop,
+            Publish,
+        }
+        use Finish::{Abandon, CancelAfterDrop, CancelQueued, CancelReceived, Publish};
+
         for message in [
             None,
             Some(Err(MediaError::Backend("failed".into()))),
@@ -814,30 +824,56 @@ mod tests {
             Some(Ok(VoiceTranscript::NoSpeech)),
             Some(Ok(transcript())),
         ] {
-            let mut job = VoiceJob::new(key());
-            let (send, result) = std::sync::mpsc::sync_channel(1);
-            let mut task = VoiceTask {
-                result,
-                cancel_on_drop: Some(job.cancellation()),
-                worker: None,
-            };
-            assert!(matches!(task.try_complete(), Ok(None)));
-            let words = if let Some(result) = message {
-                let success = result.is_ok();
-                send.send(VoiceCompletion { key: key(), result }).unwrap();
-                let ready = task.try_complete().unwrap().unwrap().result;
-                assert_eq!(ready.is_ok(), success);
-                ready.ok()
-            } else {
+            for finish in [
+                Abandon,
+                CancelQueued,
+                CancelReceived,
+                CancelAfterDrop,
+                Publish,
+            ] {
+                let mut job = VoiceJob::new(key());
+                let (send, result) = std::sync::mpsc::sync_channel(1);
+                let mut task = VoiceTask {
+                    result,
+                    cancel_on_drop: Some(job.cancellation()),
+                    worker: None,
+                };
+                assert!(matches!(task.try_complete(), Ok(None)));
+                assert!(job.is_active());
+                if let Some(result) = message.clone() {
+                    send.send(VoiceCompletion { key: key(), result }).unwrap();
+                }
                 drop(send);
-                assert!(task.try_complete().is_err());
-                None
-            };
-            drop(task);
-            assert_eq!(job.is_active(), words.is_some());
-            if let Some(words) = words {
-                assert!(job.accept(&key(), &key(), words).is_some());
-                assert!(!job.is_active());
+                if finish == CancelQueued {
+                    job.cancel();
+                }
+                let words = if finish == Abandon {
+                    None
+                } else if let Some(expected) = &message {
+                    let ready = task.try_complete().unwrap().unwrap();
+                    assert_eq!(ready.key, key());
+                    assert_eq!(&ready.result, expected);
+                    ready.result.ok()
+                } else {
+                    assert!(task.try_complete().is_err());
+                    None
+                };
+                if finish == CancelReceived {
+                    job.cancel();
+                }
+                drop(task);
+                if finish == CancelAfterDrop {
+                    job.cancel();
+                }
+                let publish = finish == Publish && matches!(message, Some(Ok(_)));
+                assert_eq!(job.is_active(), publish, "{message:?} {finish:?}");
+                if let Some(words) = words {
+                    assert_eq!(
+                        job.accept(&key(), &key(), words.clone()),
+                        publish.then_some(words)
+                    );
+                    assert!(!job.is_active());
+                }
             }
         }
     }
