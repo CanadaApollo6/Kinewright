@@ -8,8 +8,7 @@
 //! approve / reject / re-investigate / mute actions (§4.4, §2.4).
 //!
 //! Session state lives on [`InvestigatorSession`], one per [`ProjectSession`]
-//! (`crate::project`), never on the app struct. The only app-wide state here
-//! behind module statics is the one-strike set and the settings-write failure flag.
+//! (`crate::project`), never on the app struct.
 //!
 //! [`ProjectSession`]: crate::project::ProjectSession
 
