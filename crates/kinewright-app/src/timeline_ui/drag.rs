@@ -640,7 +640,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::app::in1_tests::{in1_drain_core, in1_harness, in1_shutdown};
+    use crate::app::in1_tests::{in1_harness, in1_shutdown, in1_silence_media_events};
 
     mod parents;
     mod speed_ramps;
@@ -736,7 +736,8 @@ mod tests {
 
     impl Bench {
         fn new(document: Document) -> Self {
-            let (app, engine) = in1_harness(document);
+            let (mut app, engine) = in1_harness(document);
+            in1_silence_media_events(&mut app);
             let ctx = egui::Context::default();
             crate::theme::install(&ctx);
             let mut bench = Self {
@@ -769,7 +770,7 @@ mod tests {
             let app = &mut self.app;
             let _ = self.ctx.run_ui(input, |ui| app.timeline(ui));
             self.rects = crate::mixer_ui::take_strip_rects();
-            in1_drain_core(&mut self.app, 0);
+            self.app.poll_background(&self.ctx);
         }
 
         fn rect(&self, name: &str) -> egui::Rect {
@@ -1203,13 +1204,18 @@ mod tests {
         );
     }
 
+    impl Bench {
+        fn marker_flag(&self) -> egui::Pos2 {
+            let canvas_left = self.clip_rect(1).left() - self.frames(60);
+            let y = self.rect("timeline_track:3").top() - 12.0;
+            egui::pos2(canvas_left + self.frames(20) + 3.0, y)
+        }
+    }
+
     #[test]
     fn dragging_a_marker_moves_it() {
         let mut bench = Bench::new(shot());
-        let canvas_left = bench.clip_rect(1).left() - bench.frames(60);
-        let y = bench.rect("timeline_track:3").top() - 12.0;
-        let at = egui::pos2(canvas_left + bench.frames(20) + 3.0, y);
-        bench.drag(at, egui::vec2(bench.frames(13), 0.0));
+        bench.drag(bench.marker_flag(), egui::vec2(bench.frames(13), 0.0));
         assert_eq!(
             bench.app.focused().document.markers[0].position,
             TimeCode(33)
@@ -1466,6 +1472,55 @@ mod tests {
             self.time += 1.0;
             self.modifiers = egui::Modifiers::ALT;
         }
+    }
+
+    #[test]
+    fn select_all_after_a_marker_click_deletes_only_the_clips() {
+        let mut bench = Bench::new(shot());
+        let before = Arc::clone(&bench.app.focused().document);
+        bench.click_with(bench.marker_flag(), egui::Modifiers::NONE);
+        assert_eq!(bench.app.focused().selected_marker, Some(MarkerId(1)));
+        bench.key(egui::Key::A, egui::Modifiers::CTRL);
+        assert_eq!(bench.selected(), [1, 2, 3]);
+        assert_eq!(bench.revision(), 0);
+
+        bench.key(egui::Key::Delete, egui::Modifiers::NONE);
+        assert_eq!(bench.revision(), 1);
+        assert_eq!(
+            bench.app.focused().document.markers,
+            before.markers,
+            "clips left after Delete: {:?}",
+            bench.layout()
+        );
+        assert!(bench.layout().is_empty());
+        assert!(bench.selected().is_empty());
+
+        bench.key(egui::Key::Z, egui::Modifiers::CTRL);
+        assert_eq!(bench.revision(), 2);
+        assert_eq!(bench.app.focused().document, before);
+        assert_eq!(bench.app.focused().selected_marker, None);
+        assert!(bench.selected().is_empty());
+    }
+
+    #[test]
+    fn a_marker_click_after_select_all_deletes_only_the_marker() {
+        let mut bench = Bench::new(shot());
+        let before = Arc::clone(&bench.app.focused().document);
+        bench.key(egui::Key::A, egui::Modifiers::CTRL);
+        assert_eq!(bench.selected(), [1, 2, 3]);
+        bench.click_with(bench.marker_flag(), egui::Modifiers::NONE);
+        assert!(bench.selected().is_empty());
+
+        bench.key(egui::Key::Delete, egui::Modifiers::NONE);
+        assert_eq!(bench.revision(), 1);
+        assert!(bench.app.focused().document.markers.is_empty());
+        assert_eq!(bench.app.focused().document.tracks, before.tracks);
+
+        bench.key(egui::Key::Z, egui::Modifiers::CTRL);
+        assert_eq!(bench.revision(), 2);
+        assert_eq!(bench.app.focused().document, before);
+        assert_eq!(bench.app.focused().selected_marker, None);
+        assert!(bench.selected().is_empty());
     }
 
     #[test]
