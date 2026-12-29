@@ -67,6 +67,9 @@ impl Job {
             }
         }
         owner.retry_voice(&self.note)?;
+        if matches!(self.state, Inference::Saving) {
+            return Ok(false);
+        }
         self.submit_pending(owner)
     }
 
@@ -487,7 +490,7 @@ impl HostCommandOwner {
         result.map(|_| ())
     }
     fn voice_status(&self, note: &NoteId) -> Result<VoiceStatus, HostError> {
-        let snapshot = self.owner()?.voice_note(note)?.snapshot()?;
+        let (snapshot, attempted) = self.owner()?.voice_note(note)?.snapshot_with_attempt()?;
         let voice = &snapshot.voice;
         let mut text = String::new();
         if let Some(reference) = &voice.chosen_transcript_revision {
@@ -508,7 +511,9 @@ impl HostCommandOwner {
                     .join(" ");
             }
         }
-        let (progress, awaiting_model) = if voice.original_asr_ref.is_some() {
+        let (progress, awaiting_model) = if voice.original_asr_ref.is_some()
+            || (voice.chosen_transcript_revision.is_some() && !attempted)
+        {
             ("Transcript ready".into(), false)
         } else {
             match self.voice_jobs.get(note).map(|job| &job.state) {

@@ -209,6 +209,7 @@ impl VoiceNoteState {
             }
         };
         self.voice = self.write_voice(owner, &envelope, &voice)?;
+        self.job = None;
         Ok(true)
     }
     pub(crate) fn reopen(owner: &ProjectBundle, note: &NoteId) -> Result<Self, BundleError> {
@@ -346,6 +347,7 @@ impl VoiceNoteState {
         let mut voice = self.voice.clone();
         voice.chosen_transcript_revision = Some(reference);
         self.voice = self.write_voice(owner, envelope, &voice)?;
+        self.job = None;
         Ok(())
     }
     pub(crate) fn accept_asr(
@@ -612,6 +614,7 @@ pub(crate) fn metadata_command(
                 .ok_or(BundleError::HistoryChanged)?;
             if state.voice != current {
                 state.cancel();
+                state.job = None;
                 state.voice = current;
             }
         }
@@ -633,13 +636,22 @@ impl VoiceNoteHandle {
         action(slot.state.as_mut().ok_or(BundleError::HistoryChanged)?)
     }
     pub fn snapshot(&self) -> Result<VoiceNoteSnapshot, BundleError> {
+        self.snapshot_with_attempt().map(|(snapshot, _)| snapshot)
+    }
+    /// The flag includes finished attempts. A new transcript choice retires the attempt.
+    /// # Errors
+    /// Returns an error if the note has closed or its publication slot is busy.
+    pub fn snapshot_with_attempt(&self) -> Result<(VoiceNoteSnapshot, bool), BundleError> {
         self.with_state(|state| {
-            Ok(VoiceNoteSnapshot {
-                anchor: state.anchor.clone(),
-                voice: state.voice.clone(),
-                complete: state.complete,
-                capture_error: state.capture_error.clone(),
-            })
+            Ok((
+                VoiceNoteSnapshot {
+                    anchor: state.anchor.clone(),
+                    voice: state.voice.clone(),
+                    complete: state.complete,
+                    capture_error: state.capture_error.clone(),
+                },
+                state.job.is_some(),
+            ))
         })
     }
     pub fn pending_write(&self) -> Result<Option<PendingVoiceWrite>, BundleError> {
