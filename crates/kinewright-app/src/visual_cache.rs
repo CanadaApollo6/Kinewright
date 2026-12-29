@@ -20,6 +20,12 @@ use kinewright_media::{
 /// Paths distinguish sources within one authority-bound cache instance.
 type ThumbKey = (PathBuf, TimeCode, u32);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StoryRequest {
+    CachedOnly,
+    AllowDecode,
+}
+
 pub(crate) struct VisualCache {
     authority: Option<LegacyMediaIdentity>,
     results: crossbeam_channel::Receiver<VisualAssetResult>,
@@ -121,6 +127,17 @@ impl VisualCache {
         if self.blocked_paths.contains(&asset.path) {
             return None;
         }
+        self.thumbnail_with_policy(media, asset, source_at, max_width, true)
+    }
+
+    fn thumbnail_with_policy(
+        &mut self,
+        media: &dyn Analysis,
+        asset: &MediaAsset,
+        source_at: TimeCode,
+        max_width: u32,
+        request: bool,
+    ) -> Option<egui::TextureHandle> {
         let source_at = TimeCode(
             source_at
                 .0
@@ -133,7 +150,8 @@ impl VisualCache {
             self.touch_thumbnail(&key);
             return Some(texture);
         }
-        if !self.failed_thumbnails.contains(&key)
+        if request
+            && !self.failed_thumbnails.contains(&key)
             && self.requested_thumbnails.insert(key.clone())
             && !media.request_thumbnail(
                 asset.clone(),
@@ -145,6 +163,42 @@ impl VisualCache {
             self.requested_thumbnails.remove(&key);
         }
         None
+    }
+
+    fn story_source(&mut self, media: &dyn Analysis, asset: &MediaAsset) -> bool {
+        self.bind(media);
+        self.authority.is_some() && !self.blocked_paths.contains(&asset.path)
+    }
+
+    pub(crate) fn story_thumbnail(
+        &mut self,
+        media: &dyn Analysis,
+        asset: &MediaAsset,
+        at: TimeCode,
+        request: StoryRequest,
+    ) -> Option<egui::TextureHandle> {
+        let (w, h) = asset.resolution?;
+        let width = (w.saturating_mul(256) / h.max(1)).clamp(1, 128);
+        if !self.story_source(media, asset) {
+            return None;
+        }
+        let allow = request == StoryRequest::AllowDecode && self.requested_thumbnails.len() < 2;
+        self.thumbnail_with_policy(media, asset, at, width, allow)
+    }
+
+    pub(crate) fn story_waveform(
+        &mut self,
+        media: &dyn Analysis,
+        asset: &MediaAsset,
+        request: StoryRequest,
+    ) -> Option<Arc<WaveformData>> {
+        if !self.story_source(media, asset) {
+            return None;
+        }
+        if request == StoryRequest::AllowDecode && self.requested_waveforms.is_empty() {
+            return self.waveform(media, asset);
+        }
+        self.waveforms.get(&asset.path).cloned()
     }
 
     pub(crate) fn poll_scoped(
@@ -823,6 +877,30 @@ mod tests {
                 assert!(Instant::now() < deadline, "native thumbnail did not arrive");
                 std::thread::sleep(Duration::from_millis(5));
             }
+        }
+        for frame in [TimeCode(2), TimeCode::ZERO] {
+            assert!(
+                cache
+                    .story_thumbnail(&*b, &asset, frame, StoryRequest::AllowDecode)
+                    .is_none()
+            );
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while cache
+                .story_thumbnail(&*b, &asset, frame, StoryRequest::CachedOnly)
+                .is_none()
+            {
+                assert!(Instant::now() < deadline, "story thumbnail did not arrive");
+                std::thread::sleep(Duration::from_millis(5));
+                assert!(cache.poll(&ctx).is_empty());
+            }
+        }
+        for (at, expected) in [(TimeCode(2), TimeCode(2)), (TimeCode(-1), TimeCode::ZERO)] {
+            assert!(
+                cache
+                    .story_thumbnail(&*b, &asset, at, StoryRequest::CachedOnly)
+                    .is_some()
+            );
+            assert_eq!(cache.thumbnail_order.back().unwrap().1, expected);
         }
         assert!(cache.thumbnail(&*b, &asset, TimeCode(1), 64).is_none());
         let deadline = Instant::now() + Duration::from_secs(30);

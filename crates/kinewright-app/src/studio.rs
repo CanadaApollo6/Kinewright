@@ -13,6 +13,8 @@ use kinewright_project::{
 };
 use std::sync::Arc;
 
+mod story;
+
 fn show_audit_rulebook(
     ui: &mut egui::Ui,
     prefix: &str,
@@ -379,7 +381,6 @@ pub(crate) mod po0 {
     pub(crate) const ACCENT_FILL_HOVER: Color32 = Color32::from_rgb(0x00, 0x68, 0xD1);
     pub(crate) const WARNING: Color32 = Color32::from_rgb(0xE7, 0xB2, 0x4F);
     pub(crate) const DANGER: Color32 = Color32::from_rgb(0xF2, 0x6B, 0x73);
-    /// Neutral clip bodies: no role hues and no thumbnails until the PO0 rollout.
     pub(crate) const CLIP: Color32 = Color32::from_rgb(0x24, 0x24, 0x29);
     pub(crate) const CLIP_CURRENT: Color32 = Color32::from_rgb(0x2E, 0x2E, 0x34);
     pub(crate) const CLIP_AUDIO: Color32 = Color32::from_rgb(0x1C, 0x1C, 0x20);
@@ -501,6 +502,15 @@ fn at(ui: &mut egui::Ui, id: &'static str, rect: Rect, f: impl FnOnce(&mut egui:
 pub(crate) fn fit(rect: Rect, size: Vec2) -> Rect {
     let scale = (rect.width() / size.x.max(1.0)).min(rect.height() / size.y.max(1.0));
     Rect::from_center_size(rect.center(), size * scale)
+}
+
+impl crate::project::ProjectSession {
+    fn program_document(&self) -> &Document {
+        self.studio
+            .selection
+            .as_ref()
+            .map_or_else(|| self.view().as_ref(), |context| &context.document)
+    }
 }
 
 impl KinewrightApp {
@@ -638,11 +648,7 @@ impl KinewrightApp {
         true
     }
     pub(crate) fn program_document(&self) -> &Document {
-        self.focused()
-            .studio
-            .selection
-            .as_ref()
-            .map_or_else(|| &**self.focused().view(), |context| &context.document)
+        self.focused().program_document()
     }
     pub(crate) fn program_position(&self) -> TimeCode {
         if self.focused().studio.selection.is_some() {
@@ -1934,113 +1940,6 @@ impl KinewrightApp {
             self.focused_mut().studio.jump = true;
         }
     }
-    /// A read-only clip-block lane under a time ruler. Clicking or dragging seeks.
-    /// PO0's filmstrip, waveform, role hues and playhead restyle wait for the probe.
-    #[allow(
-        clippy::cast_precision_loss,
-        clippy::cast_possible_truncation,
-        reason = "frame counts map to screen points well inside f32 precision"
-    )]
-    fn studio_timeline(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        paint_well(&ui.painter_at(rect.expand(40.0)), rect);
-        let painter = ui.painter_at(rect);
-        let content = rect.shrink2(egui::vec2(space::FOUR, 0.0));
-        let document = self.program_document();
-        let duration = document.duration.0.max(1);
-        let x_of = |frame: i64| {
-            content.left() + content.width() * (frame.clamp(0, duration) as f32 / duration as f32)
-        };
-        let ruler = Rect::from_min_size(content.min, egui::vec2(content.width(), 24.0));
-        paint_ruler(&painter, ruler, duration, document.fps);
-        if let Some(diff) = &self.focused().studio.version_diff {
-            paint_version_diff_marks(&painter, ruler, content, duration, &diff.spans);
-        }
-        let picture_lane = Rect::from_min_size(
-            egui::pos2(content.left(), ruler.bottom() + 6.0),
-            egui::vec2(content.width(), 40.0),
-        );
-        let sound_lane = Rect::from_min_size(
-            egui::pos2(content.left(), picture_lane.bottom() + 6.0),
-            egui::vec2(content.width(), 22.0),
-        );
-        let position = self.program_position().0;
-        let mut clips = 0;
-        for track in &document.tracks {
-            let sound = track.kind == kinewright_core::TrackKind::Audio;
-            let lane = if sound { sound_lane } else { picture_lane };
-            for clip in &track.clips {
-                let start = clip.timeline_start.0;
-                let end = start + clip.source_range.end.0 - clip.source_range.start.0;
-                let block =
-                    Rect::from_x_y_ranges(x_of(start) + 1.0..=x_of(end) - 1.0, lane.y_range());
-                if block.width() < 1.0 {
-                    continue;
-                }
-                clips += 1;
-                let fill = if sound {
-                    po0::CLIP_AUDIO
-                } else if (start..end).contains(&position) {
-                    po0::CLIP_CURRENT
-                } else {
-                    po0::CLIP
-                };
-                painter.rect(
-                    block,
-                    5,
-                    fill,
-                    egui::Stroke::new(1.0, Color32::from_white_alpha(18)),
-                    egui::StrokeKind::Inside,
-                );
-                if block.width() > 28.0 {
-                    let (font, ink, inset) = if sound {
-                        (theme::medium(10.0), po0::TEXT_3, 4.0)
-                    } else {
-                        (theme::semibold(11.0), po0::CLIP_LABEL, 5.0)
-                    };
-                    painter.with_clip_rect(block.shrink(2.0)).text(
-                        egui::pos2(block.left() + 8.0, block.top() + inset),
-                        egui::Align2::LEFT_TOP,
-                        clip_label(document, clip),
-                        font,
-                        ink,
-                    );
-                }
-            }
-        }
-        if clips == 0 {
-            painter.text(
-                picture_lane.center(),
-                egui::Align2::CENTER_CENTER,
-                "Takes land here. The story of the cut grows along this line.",
-                egui::FontId::proportional(12.0),
-                po0::TEXT_3,
-            );
-        }
-        let x = x_of(position);
-        painter.vline(
-            x,
-            egui::Rangef::new(ruler.top() + 4.0, rect.bottom() - 6.0),
-            egui::Stroke::new(2.0, po0::TEXT),
-        );
-        painter.circle_filled(egui::pos2(x, ruler.top() + 6.0), 4.0, po0::TEXT);
-        let scrub = Rect::from_x_y_ranges(content.x_range(), rect.y_range());
-        let response = ui.interact(
-            scrub,
-            ui.id().with("studio-timeline-scrub"),
-            egui::Sense::click_and_drag(),
-        );
-        response.widget_info(|| egui::WidgetInfo::slider(true, position as f64, "Frame"));
-        if (response.clicked() || response.dragged())
-            && let Some(pointer) = response.interact_pointer_pos()
-        {
-            let fraction = ((pointer.x - content.left()) / content.width()).clamp(0.0, 1.0);
-            let last = (duration - 1).max(0);
-            let frame = ((fraction * duration as f32).round() as i64).min(last);
-            if frame != position {
-                self.seek_to(TimeCode(frame));
-            }
-        }
-    }
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -2418,57 +2317,6 @@ fn paint_well(painter: &egui::Painter, rect: Rect) {
         egui::StrokeKind::Inside,
     );
     top_sheen(painter, rect, 12.0);
-}
-/// The time ruler: `type-micro` labels in `text-3` with major and minor ticks.
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    reason = "frame counts map to screen points well inside f32 precision"
-)]
-fn paint_ruler(
-    painter: &egui::Painter,
-    ruler: Rect,
-    duration: i64,
-    rate: kinewright_core::Rational,
-) {
-    let fps = crate::timeline_ui::nominal_fps(rate).max(1);
-    let seconds = duration as f32 / fps as f32;
-    let step = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600]
-        .into_iter()
-        .find(|step| ruler.width() * *step as f32 / seconds >= 84.0)
-        .unwrap_or(7200);
-    let minor = step as f32 / 4.0;
-    let mut tick = 0.0_f32;
-    while tick <= seconds {
-        let x = ruler.left() + ruler.width() * tick / seconds;
-        let major = (tick / step as f32).fract().abs() < 1e-3;
-        painter.vline(
-            x,
-            egui::Rangef::new(
-                ruler.bottom() - if major { 7.0 } else { 5.0 },
-                ruler.bottom() - 2.0,
-            ),
-            egui::Stroke::new(1.0, Color32::from_white_alpha(if major { 46 } else { 26 })),
-        );
-        if major {
-            let (label, _) = clock(TimeCode(tick as i64 * i64::from(fps)), rate);
-            let (x, anchor) = if tick == 0.0 {
-                (x + 8.0, egui::Align2::LEFT_TOP)
-            } else {
-                (x, egui::Align2::CENTER_TOP)
-            };
-            if x + 20.0 <= ruler.right() {
-                painter.text(
-                    egui::pos2(x, ruler.top() + 7.0),
-                    anchor,
-                    label,
-                    egui::FontId::monospace(10.0),
-                    po0::TEXT_3,
-                );
-            }
-        }
-        tick += minor;
-    }
 }
 /// `mm:ss` (or `h:mm:ss`) and the frame digits, from the editor's `hh:mm:ss:ff`.
 fn clock(at: TimeCode, fps: kinewright_core::Rational) -> (String, String) {
