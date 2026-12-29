@@ -80,6 +80,176 @@ fn a_subject_returning_across_the_picture_is_found_without_a_click() {
 }
 
 #[test]
+fn a_nearby_fourth_match_confirms_the_first_three_distant_matches() {
+    let position = |i| [150 - 10 * (i - 8), 66];
+    let (doc, media, args) = film(12, |i| {
+        if i < 8 {
+            leaves_and_returns(i, 8)
+        } else {
+            vec![(position(i), 0.0, 1.0)]
+        }
+    });
+    let result = tracked(&doc, &media, &args);
+    assert_eq!(held(&result.samples), [4, 5, 6, 7]);
+    assert_eq!(recovered_frames(&result.samples), [TimeCode(FIRST + 8)]);
+    for (i, sample) in (8..).zip(&result.samples[8..]) {
+        assert!(within_half_a_pixel(
+            sample.center.map(i64::from),
+            point(position(i)).map(i64::from),
+        ));
+    }
+}
+
+#[test]
+fn a_nearby_return_after_a_loss_must_beat_a_distant_copy() {
+    for duplicate in [false, true] {
+        let (doc, media, args) = film(14, |i| {
+            let mut cards = leaves_and_returns(i, if duplicate { 8 } else { i32::MAX });
+            if i >= 8 {
+                cards.push(([100 + i, 70], 0.0, 1.0));
+            }
+            cards
+        });
+        let result = tracked(&doc, &media, &args);
+        let until = if duplicate { 14 } else { 8 };
+        assert_eq!(held(&result.samples), (4..until).collect::<Vec<_>>());
+        assert_eq!(recovered_frames(&result.samples), []);
+    }
+}
+
+#[test]
+fn a_return_just_beyond_local_reach_uses_the_closer_match() {
+    for (trail, angle, scale) in [(0, 0.0, 1.0), (3, 12.0, 0.88)] {
+        let back = 8 + trail;
+        let (doc, media, args) = film(back + 1, |i| match i {
+            0..8 => leaves_and_returns(i, i32::MAX),
+            _ if i < back => vec![([125 + 12 * (back - i), 66], 0.0, 1.0)],
+            _ => vec![([126, 66], angle, scale)],
+        });
+        let result = tracked(&doc, &media, &args);
+        assert_eq!(
+            held(&result.samples),
+            (4..i64::from(back)).collect::<Vec<_>>()
+        );
+        assert_eq!(recovered_frames(&result.samples), []);
+        let last = result.samples.last().unwrap();
+        let expected = point([126, 66]);
+        assert!(last.center[0].abs_diff(expected[0]) <= 13, "{last:?}");
+        assert!(last.center[1].abs_diff(expected[1]) <= 92, "{last:?}");
+    }
+}
+
+#[test]
+fn a_nearby_match_between_two_equal_positions_cannot_choose_for_them() {
+    let (doc, mut media, args) = film(9, |_| Vec::new());
+    let stripes = |center: usize, half_height: usize| {
+        let mut image = blank_frame();
+        for y in 60 - half_height..=60 + half_height {
+            for x in center - 23..=center + 23 {
+                let rgb = if x < center - 12 {
+                    [230, 55, 75]
+                } else if x < center + 2 {
+                    [20, 200, 110]
+                } else {
+                    [220, 200, 245]
+                };
+                let index = (y * 384 + x) * 4;
+                image.pixels[index..index + 3].copy_from_slice(&rgb);
+            }
+        }
+        image
+    };
+    for (frame, image) in &mut media.thumbnail_frames {
+        *image = if frame.0 < FIRST + 4 {
+            stripes(80, 13)
+        } else {
+            blank_frame()
+        };
+    }
+    for (height, ambiguous) in [(16, false), (19, true)] {
+        media
+            .thumbnail_frames
+            .insert(TimeCode(FIRST + 8), stripes(120, height));
+        let result = tracked(&doc, &media, &args);
+        assert_eq!(
+            held(&result.samples),
+            (4..if ambiguous { 9 } else { 8 }).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn a_stray_distant_match_does_not_delay_or_mark_a_separate_nearby_return() {
+    for (strays, duration) in [(1, 1), (3, 4)] {
+        let back = 8 + strays;
+        let (doc, media, args) = film(back + duration, |i| {
+            if i < back {
+                leaves_and_returns(i, 8)
+            } else {
+                vec![([100 + i, 70], 0.0, 1.0)]
+            }
+        });
+        let result = tracked(&doc, &media, &args);
+        assert_eq!(
+            held(&result.samples),
+            (4..i64::from(back)).collect::<Vec<_>>()
+        );
+        assert_eq!(recovered_frames(&result.samples), []);
+        let first = &result.samples[usize::try_from(back).unwrap()];
+        assert!(within_half_a_pixel(
+            first.center.map(i64::from),
+            point([100 + back, 70]).map(i64::from),
+        ));
+    }
+}
+
+#[test]
+fn a_copy_in_the_first_or_last_trusted_picture_blocks_a_nearby_return() {
+    for seen in [0, 3] {
+        let (doc, media, args) = film(12, |i| {
+            let mut cards = leaves_and_returns(i, i32::MAX);
+            if i == seen {
+                cards.push(([250, 150], 0.0, 1.0));
+            }
+            if i >= 8 {
+                cards.push(([100 + i, 70], 0.0, 1.0));
+            }
+            cards
+        });
+        let result = tracked(&doc, &media, &args);
+        assert_eq!(held(&result.samples), (4..12).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn a_weaker_nearby_match_cannot_hide_a_clear_distant_return() {
+    for distant in [false, true] {
+        let (doc, media, args) = film(16, |i| {
+            let mut cards = leaves_and_returns(i, if distant { 8 } else { i32::MAX });
+            if i >= 8 {
+                let turn = if i == 11 { 0.0 } else { 10.0 };
+                cards.push(([100 + i, 70], turn, 1.0));
+            }
+            cards
+        });
+        let result = tracked(&doc, &media, &args);
+        if !distant {
+            assert_eq!(held(&result.samples), [4, 5, 6, 7]);
+            assert_eq!(recovered_frames(&result.samples), []);
+            continue;
+        }
+        assert_eq!(held(&result.samples), (4..12).collect::<Vec<_>>());
+        assert_eq!(recovered_frames(&result.samples), [TimeCode(FIRST + 12)]);
+        for (i, sample) in (12..).zip(&result.samples[12..]) {
+            assert!(within_half_a_pixel(
+                sample.center.map(i64::from),
+                point(leaves_and_returns(i, 8)[0].0).map(i64::from),
+            ));
+        }
+    }
+}
+
+#[test]
 fn a_missing_subject_stays_held() {
     let (doc, media, args) = film(14, |i| leaves_and_returns(i, i32::MAX));
     let result = tracked(&doc, &media, &args);
@@ -133,10 +303,7 @@ fn a_correction_wins_over_a_recovery() {
         center: clicked,
     });
     let result = tracked(&doc, &media, &args);
-    assert_eq!(
-        recovered_frames(&result.samples),
-        [TimeCode(18)]
-    );
+    assert_eq!(recovered_frames(&result.samples), [TimeCode(18)]);
     assert!(result.samples[12].center[0].abs_diff(clicked[0]) < 27);
 
     args.corrections[0].frame = TimeCode(FIRST + 8);
