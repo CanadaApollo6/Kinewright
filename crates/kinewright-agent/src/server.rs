@@ -20006,8 +20006,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn dialogue_keep_ranges_retain_pause_and_pad_fillers() {
+    fn dialogue_with_single_filler() -> (MediaAsset, AssetTranscript, AssetSilences) {
         let fps = Rational::new(30, 1).unwrap();
         let asset = MediaAsset {
             remote_locator: None,
@@ -20046,6 +20045,13 @@ mod tests {
                 source_end: TimeCode(70),
             }],
         };
+
+        (asset, transcript, silences)
+    }
+
+    #[test]
+    fn dialogue_keep_ranges_retain_pause_and_pad_fillers() {
+        let (asset, transcript, silences) = dialogue_with_single_filler();
 
         assert_eq!(
             dialogue_selection(
@@ -20068,44 +20074,7 @@ mod tests {
 
     #[test]
     fn dialogue_keep_ranges_never_escape_the_requested_source_envelope() {
-        let fps = Rational::new(30, 1).unwrap();
-        let asset = MediaAsset {
-            remote_locator: None,
-            id: AssetId(1),
-            path: "dialogue.mp4".into(),
-            name: "dialogue".to_owned(),
-            duration: TimeCode(120),
-            fps,
-            kind: MediaKind::AudioVideo,
-            resolution: Some((320, 180)),
-            source_fingerprint: kinewright_core::MediaSourceFingerprint::default(),
-            color_description: kinewright_core::ColorDescription::default(),
-            hdr_source_metadata: Vec::new(),
-            assumed_from: None,
-        };
-        let transcript = AssetTranscript {
-            asset: asset.id,
-            content_sha256: "fixture".to_owned(),
-            source_fps: fps,
-            words: vec![TranscriptWord {
-                text: "Um".to_owned(),
-                source_start: TimeCode(75),
-                source_end: TimeCode(82),
-                speaker: None,
-            }],
-        };
-        let silences = AssetSilences {
-            asset: asset.id,
-            content_sha256: "fixture".to_owned(),
-            source_fps: fps,
-            source_frames: asset.duration,
-            threshold_dbfs_hundredths: -4_000,
-            window_milliseconds: 20,
-            spans: vec![SilenceSpan {
-                source_start: TimeCode(20),
-                source_end: TimeCode(70),
-            }],
-        };
+        let (asset, transcript, silences) = dialogue_with_single_filler();
 
         assert_eq!(
             dialogue_selection(

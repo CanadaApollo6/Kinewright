@@ -9816,7 +9816,7 @@ mod tests {
     }
 
     #[test]
-    fn media_clip_count_ignores_title_and_freeze_padding() {
+    fn media_clip_count_rejects_title_and_freeze_padding_only_when_requested() {
         let mut final_document = document();
         final_document.tracks[0].clips.extend([
             clip_fixture(
@@ -9840,52 +9840,30 @@ mod tests {
         ]);
         final_document.duration = TimeCode(180);
         let outcome = outcome_for(final_document, FixtureContext::default());
+        let evaluate = |reject_non_media| {
+            evaluate_media_clip_count(
+                TrackId(1),
+                1,
+                1,
+                TimeCode(60),
+                TimeCode(60),
+                reject_non_media,
+                &outcome,
+            )
+        };
 
-        let result = evaluate_media_clip_count(
-            TrackId(1),
-            1,
-            1,
-            TimeCode(60),
-            TimeCode(60),
-            false,
-            &outcome,
-        );
-        assert!(result.passed, "{result:?}");
-    }
+        let allowed = evaluate(false);
+        assert!(allowed.passed, "{allowed:?}");
 
-    #[test]
-    fn media_clip_count_can_reject_title_and_freeze_padding() {
-        let mut final_document = document();
-        final_document.tracks[0].clips.extend([
-            clip_fixture(
-                2,
-                AssetId::default(),
-                60,
-                60,
-                120,
-                ClipContent::Title(CaptionPreset::Social.title("padding")),
-            ),
-            clip_fixture(
-                3,
-                AssetId(1),
-                120,
-                120,
-                180,
-                ClipContent::Freeze(kinewright_core::FreezeFrame {
-                    source_frame: TimeCode(0),
-                }),
-            ),
-        ]);
-        final_document.duration = TimeCode(180);
-        let outcome = outcome_for(final_document, FixtureContext::default());
-
-        let result =
-            evaluate_media_clip_count(TrackId(1), 1, 1, TimeCode(60), TimeCode(60), true, &outcome);
+        let rejected = evaluate(true);
         assert!(
-            !result.passed,
-            "non-media padding unexpectedly passed: {result:?}"
+            !rejected.passed,
+            "non-media padding unexpectedly passed: {rejected:?}"
         );
-        assert!(result.detail.contains("non-media clips are forbidden"));
+        assert!(
+            rejected.detail.contains("non-media clips are forbidden"),
+            "{rejected:?}"
+        );
     }
 
     #[test]
