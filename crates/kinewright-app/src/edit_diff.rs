@@ -1678,11 +1678,11 @@ mod tests {
         }
         assert_eq!(spans, expected);
 
-        // Each move can check its own track and the whole project. Only the
-        // two shared left shifts need a pass over the candidate tracks.
         let tracks = new.tracks.len();
-        let moves = 3 * tracks;
-        let budget = 2 * moves + shared_starts.len() * tracks;
+        let moves: usize = new.tracks.iter().map(|track| track.clips.len()).sum();
+        let track_and_project_queries = 2 * moves;
+        let candidate_queries_for_shared_shifts = shared_starts.len() * tracks;
+        let budget = track_and_project_queries + candidate_queries_for_shared_shifts;
         assert!(
             (1..=budget).contains(&queries),
             "{queries} delta queries for {moves} moves on {tracks} tracks"
