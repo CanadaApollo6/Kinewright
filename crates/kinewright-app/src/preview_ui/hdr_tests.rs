@@ -526,3 +526,149 @@ fn hover_names_the_resolved_ceiling_and_where_to_change_it() {
         "{text}"
     );
 }
+
+fn monitor_input(width: f32) -> egui::RawInput {
+    egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(width, 600.0),
+        )),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn monitor_layout_single_program_fits_the_picture_and_keeps_controls_close() {
+    use crate::ix1_tests::layout_text_position;
+
+    let (_root, mut app, ctx) = viewer(cuts());
+    bind(&mut app, &ctx);
+    let output = ctx.run_ui(monitor_input(536.0), |ui| app.preview(ui));
+    let picture = image(&output, app.program_picture().unwrap().0).unwrap();
+    let controls = layout_text_position(&output, |s| s == "QC MASK");
+    in1_shutdown(&mut app);
+    assert!(picture.width() >= 500.0, "{picture:?}");
+    assert!(
+        picture.top() < 20.0 && (0.0..40.0).contains(&(controls.y - picture.bottom())),
+        "{picture:?} {controls:?}"
+    );
+}
+
+#[test]
+fn monitor_layout_close_source_restores_program_and_allows_a_fresh_cue() {
+    use crate::ix1_tests::{click_text, layout_text_position};
+
+    let document = mo2_tests::transform_document(false);
+    let source = document.media_pool[0].id;
+    let (_root, mut app, ctx) = viewer(document);
+    app.focused_mut().position = TimeCode(7);
+    app.focused_mut().selected_clip = Some(mo2_tests::CLIP);
+    app.focused_mut().cue_source_asset(source);
+    bind(&mut app, &ctx);
+    let texture = app.program_picture().unwrap().0;
+    let draw = |app: &mut KinewrightApp| ctx.run_ui(monitor_input(440.0), |ui| app.preview(ui));
+    let click = |app: &mut KinewrightApp, label: &str| {
+        let at = layout_text_position(&draw(app), |s| s == label);
+        click_text(&ctx, at, egui::PointerButton::Primary, |ui| app.preview(ui));
+    };
+    let dual = draw(&mut app);
+    let small = image(&dual, texture).unwrap();
+    assert!(labels(&dual).contains("PATCH DESTINATIONS"));
+    click(&mut app, "+1");
+    click(&mut app, "Mark In");
+    let _ = crate::mixer_ui::take_strip_rects();
+    let _ = ctx.run_ui(monitor_input(1100.0), |ui| app.timeline(ui));
+    let (_, canvas) = crate::mixer_ui::take_strip_rects()
+        .into_iter()
+        .find(|(name, _)| name == "timeline_canvas")
+        .unwrap();
+    let ruler = canvas.left_top()
+        + egui::vec2(
+            14.0 * app.focused().pixels_per_frame,
+            size::RULER_HEIGHT / 2.0,
+        );
+    click_text(&ctx, ruler, egui::PointerButton::Primary, |ui| {
+        app.timeline(ui);
+    });
+    assert_eq!(app.focused().position, TimeCode(14));
+    assert_eq!(app.focused().source_in, TimeCode(1));
+    assert!(labels(&draw(&mut app)).contains("Close Source"));
+    click(&mut app, "Close Source");
+    let single = draw(&mut app);
+    assert!(image(&single, texture).unwrap().width() > 2.0 * small.width());
+    assert!(!labels(&single).contains("PATCH DESTINATIONS"));
+    let session = app.focused();
+    assert_eq!(session.selected_clip, Some(mo2_tests::CLIP));
+    assert_eq!(session.position, TimeCode(14));
+    assert_eq!(session.selected_asset, None);
+    assert_eq!(session.source_position, TimeCode::ZERO);
+    assert_eq!(session.source_in, TimeCode::ZERO);
+    assert_eq!(session.source_out, TimeCode::ZERO);
+    assert_eq!(session.source_video_target, None);
+    app.focused_mut().cue_source_asset(source);
+    assert_eq!(image(&draw(&mut app), texture), Some(small));
+    assert_eq!(app.focused().source_video_target, Some(TrackId(1)));
+    assert_eq!(app.focused().source_out, TimeCode(120));
+    click(&mut app, "Mark Out");
+    assert_eq!(app.focused().source_out, TimeCode(1));
+    let compact = ctx.run_ui(monitor_input(178.0), |ui| app.preview(ui));
+    let program = image(&compact, texture).unwrap();
+    let close = layout_text_position(&compact, |s| s == "Close Source");
+    let overwrite = layout_text_position(&compact, |s| s == "Overwrite");
+    assert!(program.width() > 140.0 && close.y > program.bottom());
+    assert!(overwrite.x < program.right() && overwrite.y > close.y);
+    in1_shutdown(&mut app);
+}
+
+#[test]
+fn monitor_layout_close_source_is_a_keyboard_button_and_retires_pending_edits() {
+    use egui::accesskit::{Action, Role};
+
+    let document = mo2_tests::transform_document(false);
+    let source = document.media_pool[0].id;
+    let (_root, mut app, ctx) = viewer(document);
+    app.focused_mut().cue_source_asset(source);
+    app.dispatch_source_edit(
+        source,
+        0,
+        120,
+        Some(TrackId(1)),
+        None,
+        ThreePointMode::Insert,
+    );
+    assert!(app.source_edit_revalidation_pending());
+    ctx.enable_accesskit();
+    let press = |app: &mut KinewrightApp, key| {
+        let mut input = monitor_input(300.0);
+        input.events = [true, false]
+            .map(|pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            })
+            .to_vec();
+        ctx.run_ui(input, |ui| {
+            app.keyboard_shortcuts(ui.ctx());
+            app.preview(ui);
+        })
+    };
+    let focused = (0..12).any(|_| {
+        let frame = press(&mut app, egui::Key::Tab);
+        let tree = frame.platform_output.accesskit_update.unwrap();
+        tree.nodes.iter().any(|(id, node)| {
+            *id == tree.focus
+                && node.role() == Role::Button
+                && node.label() == Some("Close Source")
+                && node.supports_action(Action::Click)
+                && node.supports_action(Action::Focus)
+        })
+    });
+    assert!(focused, "Tab reaches the named Close Source button");
+    press(&mut app, egui::Key::Enter);
+    assert_eq!(app.focused().selected_asset, None);
+    app.focused_mut().cue_source_asset(source);
+    assert!(!app.source_edit_revalidation_pending());
+    in1_shutdown(&mut app);
+}

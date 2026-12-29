@@ -6403,6 +6403,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn monitor_layout_chat_drag_keeps_room_for_both_panels() {
+        use crate::graphic_copy_ui::tests::Bench;
+        use eframe::egui;
+
+        let mut bench = Bench::new();
+        bench.show_picture([160, 90]);
+        let layout = super::KinewrightApp::panel_layout;
+        bench.screen = egui::vec2(1600.0, 960.0);
+        for _ in 0..3 {
+            bench.frame(Vec::new(), layout);
+        }
+        let start = bench.rect("agent-composer").unwrap();
+        bench.drag(egui::pos2(1300.0, 160.0), egui::pos2(1590.0, 160.0), layout);
+        let narrow = bench.rect("agent-composer").unwrap();
+        assert!(
+            (narrow.left() - start.left() - 60.0).abs() < 1.0,
+            "{narrow:?}"
+        );
+        bench.drag(egui::pos2(1360.0, 160.0), egui::pos2(200.0, 160.0), layout);
+        let wide = bench.rect("agent-composer").unwrap();
+        assert!(wide.left() < start.left() - 300.0);
+        bench.screen = egui::vec2(1000.0, 700.0);
+        for _ in 0..3 {
+            bench.frame(Vec::new(), layout);
+        }
+        let compact = bench.rect("agent-composer").unwrap();
+        let picture = bench.rect("program_picture").unwrap();
+        assert!(
+            picture.width() >= 270.0 && picture.right() < compact.left(),
+            "{picture:?}"
+        );
+        assert!((compact.left() - wide.left()).abs() < 1.0 && compact.right() <= bench.screen.x);
+    }
+
     #[track_caller]
     pub(super) fn wait_for_worker<T>(receiver: &std::sync::mpsc::Receiver<T>) -> T {
         receiver
