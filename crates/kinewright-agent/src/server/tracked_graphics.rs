@@ -587,15 +587,15 @@ impl Template {
             held: false,
             recovered: false,
         };
-        let nearby = local.map(|found| {
-            let place = Place {
-                pose: Self::pose(found.center),
-                error: self.relative_error(image, found.center),
-            };
-            (place, sample(found))
+        let nearby = local.map(|found| Place {
+            pose: Self::pose(found.center),
+            error: self.relative_error(image, found.center),
         });
         let judge = |pose| {
             let center = whole(pose);
+            if let Some(found) = local.filter(|found| found.center == center) {
+                return Some(sample(found));
+            }
             let (sad, count) = region_sad(&self.image, image, self.origin, center, self.half, 1);
             let found = TrackingMatch {
                 center,

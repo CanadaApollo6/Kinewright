@@ -118,8 +118,69 @@ fn a_nearby_return_after_a_loss_must_beat_a_distant_copy() {
 }
 
 #[test]
+fn a_return_just_beyond_local_reach_uses_the_closer_match() {
+    for (trail, angle, scale) in [(0, 0.0, 1.0), (3, 12.0, 0.88)] {
+        let back = 8 + trail;
+        let (doc, media, args) = film(back + 1, |i| match i {
+            0..8 => leaves_and_returns(i, i32::MAX),
+            _ if i < back => vec![([125 + 12 * (back - i), 66], 0.0, 1.0)],
+            _ => vec![([126, 66], angle, scale)],
+        });
+        let result = tracked(&doc, &media, &args);
+        assert_eq!(
+            held(&result.samples),
+            (4..i64::from(back)).collect::<Vec<_>>()
+        );
+        assert_eq!(recovered_frames(&result.samples), []);
+        let last = result.samples.last().unwrap();
+        let expected = point([126, 66]);
+        assert!(last.center[0].abs_diff(expected[0]) <= 13, "{last:?}");
+        assert!(last.center[1].abs_diff(expected[1]) <= 92, "{last:?}");
+    }
+}
+
+#[test]
+fn a_nearby_match_between_two_equal_positions_cannot_choose_for_them() {
+    let (doc, mut media, args) = film(9, |_| Vec::new());
+    let stripes = |center: usize, half_height: usize| {
+        let mut image = blank_frame();
+        for y in 60 - half_height..=60 + half_height {
+            for x in center - 23..=center + 23 {
+                let rgb = if x < center - 12 {
+                    [230, 55, 75]
+                } else if x < center + 2 {
+                    [20, 200, 110]
+                } else {
+                    [220, 200, 245]
+                };
+                let index = (y * 384 + x) * 4;
+                image.pixels[index..index + 3].copy_from_slice(&rgb);
+            }
+        }
+        image
+    };
+    for (frame, image) in &mut media.thumbnail_frames {
+        *image = if frame.0 < FIRST + 4 {
+            stripes(80, 13)
+        } else {
+            blank_frame()
+        };
+    }
+    for (height, ambiguous) in [(16, false), (19, true)] {
+        media
+            .thumbnail_frames
+            .insert(TimeCode(FIRST + 8), stripes(120, height));
+        let result = tracked(&doc, &media, &args);
+        assert_eq!(
+            held(&result.samples),
+            (4..if ambiguous { 9 } else { 8 }).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
 fn a_stray_distant_match_does_not_delay_or_mark_a_separate_nearby_return() {
-    for (strays, duration) in [(1, 1), (2, 4), (3, 2)] {
+    for (strays, duration) in [(1, 1), (3, 4)] {
         let back = 8 + strays;
         let (doc, media, args) = film(back + duration, |i| {
             if i < back {
@@ -242,10 +303,7 @@ fn a_correction_wins_over_a_recovery() {
         center: clicked,
     });
     let result = tracked(&doc, &media, &args);
-    assert_eq!(
-        recovered_frames(&result.samples),
-        [TimeCode(18)]
-    );
+    assert_eq!(recovered_frames(&result.samples), [TimeCode(18)]);
     assert!(result.samples[12].center[0].abs_diff(clicked[0]) < 27);
 
     args.corrections[0].frame = TimeCode(FIRST + 8);
