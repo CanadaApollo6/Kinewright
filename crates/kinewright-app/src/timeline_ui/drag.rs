@@ -928,7 +928,16 @@ mod tests {
     fn dragging_a_trim_handle_trims_the_clip_and_its_linked_sound() {
         let mut bench = Bench::new(shot());
         let right = bench.clip_rect(1).right_center() - egui::vec2(2.0, 0.0);
-        bench.drag(right, egui::vec2(-bench.frames(15), 0.0));
+        let to = right - egui::vec2(bench.frames(15), 0.0);
+        bench.press(right);
+        bench.glide(right, to);
+        for id in [1, 2] {
+            assert!(
+                (bench.clip_rect(id).width() - bench.frames(45)).abs() < 0.5,
+                "clip {id} shows the trim before release"
+            );
+        }
+        bench.release(to);
         assert_eq!(
             bench.layout(),
             [

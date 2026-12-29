@@ -1630,7 +1630,8 @@ impl KinewrightApp {
         let content_width =
             ((content_frames as f32) * pixels_per_frame + space::SIX).max(viewport_width);
         let (major_tick, minor_tick) = tick_density(pixels_per_frame, document.fps);
-        let clip_bounds = collect_clip_bounds(&document);
+        let bounds = TimelineBounds::for_view(ui, &document);
+        let clip_bounds = &bounds.clips;
         let lanes = lane_order(&document);
         let revision = self.focused().revision;
         let mut finished_drag = None;
@@ -1742,6 +1743,7 @@ impl KinewrightApp {
                     // While a drag is held, every lane shows what releasing it
                     // would produce.
                     let document = Arc::clone(&drag.shown);
+                    let previewing = !Arc::ptr_eq(&document, &committed);
                     let placed = crate::parent_ui::PlacedClips::on(document.timeline());
                     for (lane_index, track_index) in lanes.iter().copied().enumerate() {
                         let Some(track) = document.tracks.get(track_index) else {
@@ -1758,19 +1760,27 @@ impl KinewrightApp {
                             egui::Stroke::new(1.0, color::BORDER_SUBTLE),
                         );
 
-                        for clip in &track.clips {
-                            let Ok(duration) = document.clip_duration(clip) else {
-                                continue;
-                            };
-                            let asset = if clip.content.references_asset() {
-                                document.asset(clip.asset)
-                            } else {
-                                None
-                            };
-                            if clip.content.references_asset() && asset.is_none() {
+                        let track_bounds: &[ClipBounds] = if previewing {
+                            &[]
+                        } else {
+                            &clip_bounds[bounds.tracks[track_index].clone()]
+                        };
+                        for (index, clip) in track.clips.iter().enumerate() {
+                            let x = rect.left() + clip.timeline_start.0 as f32 * pixels_per_frame;
+                            if x > ui.clip_rect().right() {
                                 continue;
                             }
-                            let x = rect.left() + clip.timeline_start.0 as f32 * pixels_per_frame;
+                            let duration = match track_bounds.get(index) {
+                                Some(bound) if bound.id == clip.id => {
+                                    TimeCode(bound.end - bound.start)
+                                }
+                                _ => {
+                                    let Ok(duration) = document.clip_duration(clip) else {
+                                        continue;
+                                    };
+                                    duration
+                                }
+                            };
                             let clip_width =
                                 (duration.0 as f32 * pixels_per_frame).max(MINIMUM_CLIP_WIDTH);
                             let clip_rect = egui::Rect::from_min_size(
@@ -1780,6 +1790,14 @@ impl KinewrightApp {
                             if !clip_rect.intersects(ui.clip_rect()) {
                                 continue;
                             }
+                            let asset = if clip.content.references_asset() {
+                                let Some(asset) = document.asset(clip.asset) else {
+                                    continue;
+                                };
+                                Some(asset)
+                            } else {
+                                None
+                            };
                             let handle_width = edge_handle_width(clip_width);
                             let body_rect = egui::Rect::from_min_max(
                                 egui::pos2(clip_rect.left() + handle_width, clip_rect.top()),
@@ -1890,7 +1908,7 @@ impl KinewrightApp {
                                         || envelope.clicked();
                                     let candidates = if interacting {
                                         snap_candidates(
-                                            &clip_bounds,
+                                            clip_bounds,
                                             &document.markers,
                                             clip.id,
                                             playhead_position.0,
@@ -2105,7 +2123,7 @@ impl KinewrightApp {
                                         || opacity.clicked();
                                     let candidates = if interacting {
                                         snap_candidates(
-                                            &clip_bounds,
+                                            clip_bounds,
                                             &document.markers,
                                             clip.id,
                                             playhead_position.0,
@@ -4710,6 +4728,44 @@ fn next_marker_id(document: &Document) -> Option<MarkerId> {
         .unwrap_or(0)
         .checked_add(1)
         .map(MarkerId)
+}
+
+struct TimelineBounds {
+    document: std::sync::Weak<Document>,
+    clips: Vec<ClipBounds>,
+    tracks: Vec<std::ops::Range<usize>>,
+}
+
+impl TimelineBounds {
+    fn for_view(ui: &egui::Ui, document: &Arc<Document>) -> Arc<Self> {
+        let id = egui::Id::new("timeline-clip-bounds");
+        let source = Arc::downgrade(document);
+        if let Some(bounds) = ui.data(|data| data.get_temp::<Arc<Self>>(id))
+            && bounds.document.ptr_eq(&source)
+        {
+            return bounds;
+        }
+
+        let mut clips = Vec::new();
+        let mut tracks = Vec::with_capacity(document.tracks.len());
+        for track in &document.tracks {
+            let start = clips.len();
+            clips.extend(
+                track
+                    .clips
+                    .iter()
+                    .filter_map(|clip| ClipBounds::of(document, clip)),
+            );
+            tracks.push(start..clips.len());
+        }
+        let bounds = Arc::new(Self {
+            document: source,
+            clips,
+            tracks,
+        });
+        ui.data_mut(|data| data.insert_temp(id, Arc::clone(&bounds)));
+        bounds
+    }
 }
 
 impl ClipBounds {
