@@ -46,9 +46,10 @@ impl KinewrightApp {
     #[allow(clippy::cast_precision_loss, reason = "accessible slider value")]
     pub(super) fn studio_timeline(&mut self, ui: &mut egui::Ui, rect: Rect) {
         paint_well(&ui.painter_at(rect.expand(40.0)), rect);
+        let duration = self.program_document().duration.0;
         let scale = Scale {
             rect: rect.shrink2(vec2(theme::space::FOUR, 0.0)),
-            duration: self.program_document().duration.0.max(1),
+            duration: duration.max(1),
         };
         let response = ui.interact(
             scale.rect,
@@ -67,13 +68,15 @@ impl KinewrightApp {
         response.widget_info(|| egui::WidgetInfo::slider(true, at as f64, "Frame"));
         let painter = ui.painter_at(rect);
         let ruler = Rect::from_min_size(scale.rect.min, vec2(scale.rect.width(), 24.0));
-        paint_ruler(
-            &painter,
-            ruler,
-            scale,
-            self.program_document().fps,
-            scale.x(at),
-        );
+        if duration > 0 {
+            paint_ruler(
+                &painter,
+                ruler,
+                scale,
+                self.program_document().fps,
+                scale.x(at),
+            );
+        }
         if let Some(diff) = &self.focused().studio.version_diff {
             paint_version_diff_marks(&painter, ruler, scale.rect, scale.duration, &diff.spans);
         }
@@ -114,6 +117,7 @@ const LANE_BUDGET: u16 = 32;
 
 struct Run<'a> {
     clips: &'a [Clip],
+    asset: Option<&'a MediaAsset>,
     end: i64,
     linked: bool,
     tiles: u16,
@@ -243,6 +247,7 @@ fn lane_runs(doc: &Document, kind: TrackKind, scale: Scale) -> Vec<Run<'_>> {
                 group_start = compact.then_some(index);
                 runs.push(Run {
                     clips: &track.clips[index..=index],
+                    asset: None,
                     end,
                     linked,
                     tiles: 0,
@@ -251,18 +256,36 @@ fn lane_runs(doc: &Document, kind: TrackKind, scale: Scale) -> Vec<Run<'_>> {
         }
     }
 
-    for run in &mut runs {
+    let mut sources = Vec::new();
+    for run in runs.iter_mut().rev() {
         let width = scale.x(run.end) - scale.x(run.start()) - 2.0;
         let clip = &run.clips[0];
-        run.tiles = if audio {
-            u16::from(width >= 9.0 && plays_source_audio(clip))
-        } else if width >= 15.0 && clip.content.references_asset() {
-            ((width / 72.0).round() as u16).clamp(1, LANE_BUDGET)
-        } else {
-            0
+        if audio && (width < 9.0 || !plays_source_audio(clip))
+            || !audio && (width < 15.0 || !clip.content.references_asset())
+        {
+            continue;
+        }
+        let Some(asset) = doc.asset(clip.asset) else {
+            continue;
         };
+        if audio {
+            if !asset.kind.supports(TrackKind::Audio) {
+                continue;
+            }
+            if !sources.contains(&clip.asset) {
+                if sources.len() == usize::from(LANE_BUDGET) {
+                    continue;
+                }
+                sources.push(clip.asset);
+            }
+            run.tiles = 1;
+        } else if matches!(asset.kind, MediaKind::Video | MediaKind::AudioVideo) {
+            run.tiles = ((width / 72.0).round() as u16).clamp(1, LANE_BUDGET);
+        }
+        run.asset = Some(asset);
     }
-    if runs.iter().map(|r| usize::from(r.tiles)).sum::<usize>() > usize::from(LANE_BUDGET) {
+    if !audio && runs.iter().map(|r| usize::from(r.tiles)).sum::<usize>() > usize::from(LANE_BUDGET)
+    {
         let slot = |frame: i64| {
             let span = i128::from((scale.duration - 1).max(1));
             let at = i128::from(frame).clamp(0, span);
@@ -315,17 +338,15 @@ impl Strip<'_> {
                 if run.tiles > 0
                     && (audio || !self.neutral)
                     && let Some(media) = self.media
-                    && let Some(asset) = self.doc.asset(clip.asset)
+                    && let Some(asset) = run.asset
                     && source_display_state(self.status.status(self.session_id, asset).as_ref())
                         .allows_verified_source_access()
                 {
-                    if audio && asset.kind.supports(TrackKind::Audio) {
+                    if audio {
                         if let Some(wave) = self.cache.story_waveform(media, asset, self.request) {
                             paint_waveform(painter, block, &run, &wave, scale.x(at));
                         }
-                    } else if !audio
-                        && matches!(asset.kind, MediaKind::Video | MediaKind::AudioVideo)
-                    {
+                    } else {
                         let tint = if single && hovered {
                             235
                         } else if single && current {

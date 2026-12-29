@@ -1797,10 +1797,24 @@ fn story_timeline_shows_only_admitted_frames_at_project_time() {
         ..Document::default()
     };
     doc.validate().unwrap();
-    app.focused_mut().adopt_document(Arc::new(doc.clone()));
     let ctx = egui::Context::default();
     crate::theme::install(&ctx);
     let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(832.0, 112.0));
+    let empty = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| app.studio_timeline(ui, screen),
+    );
+    assert!(
+        !empty
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text()=="00:00:01")),
+        "empty timeline reports a one-frame duration"
+    );
+    app.focused_mut().adopt_document(Arc::new(doc.clone()));
     let draw = |app: &mut KinewrightApp, events| {
         let output = ctx.run_ui(
             egui::RawInput {
@@ -1986,6 +2000,14 @@ fn story_timeline_shows_only_admitted_frames_at_project_time() {
         clip.timeline_start = TimeCode(i64::try_from(index).unwrap() * 20);
         overlay.clips.push(clip);
     }
+    let mut spaced = overlay.clone();
+    spaced.id = TrackId(4);
+    spaced.kind = TrackKind::Audio;
+    for clip in &mut spaced.clips {
+        clip.id = ClipId(clip.id.0 + 100);
+        clip.picture_only = false;
+    }
+    layered.tracks.push(spaced);
     layered.tracks.push(overlay);
     layered.validate().unwrap();
     app.focused_mut().adopt_document(Arc::new(layered));
@@ -1994,6 +2016,19 @@ fn story_timeline_shows_only_admitted_frames_at_project_time() {
         visible.left() < 50.0 && visible.right() > 812.0,
         "spaced cuts share the picture budget through the end: {visible:?}"
     );
+    let spaced = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| app.studio_timeline(ui, screen),
+    );
+    for i in 0..40_u16 {
+        let x = screen.left() + 16.0 + 800.0 * (f32::from(i) * 20.0 + 9.0) / 798.0;
+        assert!(spaced.shapes.iter().any(|s|
+            matches!(&s.shape, egui::Shape::Mesh(m) if m.calc_bounds().intersect(s.clip_rect).contains(egui::pos2(x,87.0)))
+        ),"missing waveform at cut {i}");
+    }
 
     app.focused_mut().adopt_document(Arc::new(doc));
     app.visual_cache.block_path(&asset.path);
