@@ -486,6 +486,34 @@ class Sharding(unittest.TestCase):
                 self.assertFalse(result["completed"])
                 self.assertEqual(result["runs"][1]["code"], 0)
 
+    def test_native_stderr_cannot_split_a_libtest_result(self):
+        with tempfile.TemporaryDirectory(prefix="kinewright-ci-selftest-") as directory:
+            root = Path(directory)
+            binary = root / "witness-0123456789abcdef"
+            binary.write_text(
+                "#!/bin/sh\n"
+                "echo 'running 1 test'\n"
+                "printf '[h264 @ 0xabc] ' >&2\n"
+                "printf 'test x ... '\n"
+                "echo 'get_buffer() failed' >&2\n"
+                "printf '[h264 @ 0xabc] ' >&2\n"
+                "printf ok\n"
+                "echo 'no frame!' >&2\n"
+                "echo\n"
+                "echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s'\n"
+            )
+            binary.chmod(0o755)
+            data = {"tier": "fast", "suites": [{"path": str(binary), "cwd": str(root), "label": "witness"}]}
+            unit = {"suite": 0, "tests": ["x"], "full": False}
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = cs.execute_unit(data, unit, 0, 0, root)
+            self.assertEqual(result["code"], 0)
+            stdout = (root / result["log"]).read_text()
+            self.assertNotIn("[h264", stdout)
+            self.assertEqual(st.parse(stdout), [("witness", "x", "ok")])
+            self.assertEqual((root / "shard-0-0.stderr").read_text(),
+                             "[h264 @ 0xabc] get_buffer() failed\n[h264 @ 0xabc] no frame!\n")
+
     def test_alsa_noise_uses_shared_parser_without_hiding_a_crash(self):
         for status in (0, -11):
             with tempfile.TemporaryDirectory(prefix="kinewright-ci-selftest-") as directory:
@@ -512,6 +540,12 @@ class Sharding(unittest.TestCase):
 
                 def execute(*args, **kwargs):
                     output = kwargs["stdout"]
+                    if failure == "crash":
+                        output.write("test named_test ... FAILED\n")
+                        kwargs["stderr"].write("thread 'named_test' panicked at tests/foo.rs:4:5:\nnative failure\n")
+                    if failure == "missing-result":
+                        kwargs["stderr"].write(log("witness", unit["tests"]).split("\n", 1)[1])
+                    kwargs["stderr"].write("".join(f"stderr-{n}\n" for n in range(50)))
                     if failure == "panic":
                         output.write(
                             "running 2 tests\n"
@@ -541,10 +575,15 @@ class Sharding(unittest.TestCase):
                 diagnostic = output.getvalue()
                 self.assertIn("witness::named_test", diagnostic)
                 self.assertIn("Test process 7", diagnostic)
+                self.assertIn("Last 40 stderr lines (shard-2-7.stderr)", diagnostic)
+                self.assertEqual([line for line in diagnostic.splitlines() if line.startswith("stderr-")],
+                                 [f"stderr-{n}" for n in range(10, 50)])
                 self.assertIn("Last 40 output lines (shard-2-7.log)", diagnostic)
                 tail = diagnostic.split("Last 40 output lines (shard-2-7.log):\n", 1)[1].splitlines()
                 self.assertEqual(len(tail), 40)
                 self.assertIn("diagnostic-49", tail)
+                if failure == "crash":
+                    self.assertIn("witness::named_test: native failure", diagnostic)
                 if failure == "panic":
                     self.assertIn("witness::named_test: CreateProcessW (suspended LPAC): os error 2", diagnostic)
                     self.assertNotIn("path detail that belongs in the artifact", diagnostic)

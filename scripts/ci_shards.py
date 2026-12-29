@@ -226,33 +226,39 @@ def execute_unit(data, unit, number, index, directory):
     args += ["--test-threads", threads]
     log_name = f"shard-{index}-{number}.log"
     log_path = directory / log_name
+    stderr_path = log_path.with_suffix(".stderr")
     started = time.monotonic()
     env = {**os.environ, "CARGO_MANIFEST_DIR": suite["cwd"],
            "CARGO_TERM_COLOR": "never", "RUST_TEST_THREADS": threads}
     env.update(ci_display_inputs.environment(unit))
-    with log_path.open("w", encoding="utf-8") as log:
+    with log_path.open("w", encoding="utf-8") as log, stderr_path.open("w", encoding="utf-8") as stderr:
         log.write(f"Running tests/{suite['label']}.rs ({binary})\n")
         log.flush()
         try:
             process = subprocess.run(args, cwd=suite["cwd"], env=env, stdout=log,
-                                     stderr=subprocess.STDOUT, timeout=unit.get("timeout_seconds", 600))
+                                     stderr=stderr, timeout=unit.get("timeout_seconds", 600))
             code = process.returncode
         except subprocess.TimeoutExpired:
             code = 124
     elapsed = time.monotonic() - started
     print(f"{suite['label']} {len(unit['tests'])} tests: {elapsed:.2f}s, exit {code}", flush=True)
     text = log_path.read_text(encoding="utf-8", errors="replace")
+
     def diagnose(reason):
-        # One block keeps concurrent failures readable; the complete log remains an artifact.
+        diagnostics = stderr_path.read_text(encoding="utf-8", errors="replace")
         names = "\n".join(f"  {suite['label']}::{name}" for name in unit["tests"])
         tail = "\n".join(text.splitlines()[-40:])
         failed = set(re.findall(r"(?m)^test (.+?) \.\.\. FAILED$", text))
         failed.intersection_update(unit["tests"])
-        panics = re.findall(r"(?m)^thread '([^'\n]+)'(?: \(\d+\))? panicked at [^\n]*:\n([^\n]+)", text)
-        summary = "".join(f"\n  {suite['label']}::{name}: {message}" for name, message in panics
-                          if name in failed)
+        panic = re.compile(r"(?m)^thread '([^'\n]+)'(?: \(\d+\))? panicked at [^\n]*:\n([^\n]+)")
+        summary = "".join(f"\n  {suite['label']}::{name}: {message}"
+                          for stream in (text, diagnostics)
+                          for name, message in panic.findall(stream) if name in failed)
         if summary:
             summary = f"\nFirst panic lines:{summary}"
+        if diagnostics:
+            stderr_tail = "\n".join(diagnostics.splitlines()[-40:])
+            summary += f"\nLast 40 stderr lines ({stderr_path.name}):\n{stderr_tail}"
         print(f"Test process {number} {reason}:\n{names}{summary}\nLast 40 output lines ({log_name}):\n{tail}", flush=True)
 
     if code:
