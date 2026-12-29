@@ -562,7 +562,7 @@ fn monitor_layout_close_source_restores_program_and_allows_a_fresh_cue() {
     let source = document.media_pool[0].id;
     let (_root, mut app, ctx) = viewer(document);
     app.focused_mut().position = TimeCode(7);
-    app.focused_mut().selected_clip = Some(mo2_tests::CLIP);
+    app.focused_mut().select_clip(mo2_tests::CLIP);
     app.focused_mut().cue_source_asset(source);
     bind(&mut app, &ctx);
     let texture = app.program_picture().unwrap().0;
@@ -598,7 +598,7 @@ fn monitor_layout_close_source_restores_program_and_allows_a_fresh_cue() {
     assert!(image(&single, texture).unwrap().width() > 2.0 * small.width());
     assert!(!labels(&single).contains("PATCH DESTINATIONS"));
     let session = app.focused();
-    assert_eq!(session.selected_clip, Some(mo2_tests::CLIP));
+    assert_eq!(session.selection.main(), Some(mo2_tests::CLIP));
     assert_eq!(session.position, TimeCode(14));
     assert_eq!(session.selected_asset, None);
     assert_eq!(session.source_position, TimeCode::ZERO);
