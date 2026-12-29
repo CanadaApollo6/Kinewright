@@ -12821,11 +12821,15 @@ mod tests {
             played.extend(mixer.next_chunk_limited(count).unwrap().unwrap());
         }
 
-        // Frame 1 starts at 1601.6 samples. Its declick counts from floor(1601.6).
+        let frame_floor = 48_000_usize * 1_001 / 30_000;
+        let first_after = frame_floor + 1;
+        let five_ms = 48_u16 * 5;
+        let ramp_end = frame_floor + usize::from(five_ms) - 1;
+        let first_weight = 2.0 / f32::from(five_ms);
         for (sample, gain) in [
-            (1_601, 1.0_f32),
-            (1_602, 1.0 + (0.001 - 1.0) * (2.0 / 240.0)),
-            (1_840, 0.001),
+            (frame_floor, 1.0_f32),
+            (first_after, 1.0 + (0.001 - 1.0) * first_weight),
+            (ramp_end, 0.001),
         ] {
             let expected = [0.5 * gain, -0.25 * gain].map(f32::to_bits);
             for mix in [&played, &exported] {
