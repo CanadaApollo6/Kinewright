@@ -1,5 +1,3 @@
-//! Timeline selection and edits to selected clips.
-//!
 //! One clip is the main one: the inspector shows it, and tools that work on a
 //! single clip use it. A clip is selected together with the clips linked to
 //! it, so a shot's picture and sound are never edited apart by accident.
