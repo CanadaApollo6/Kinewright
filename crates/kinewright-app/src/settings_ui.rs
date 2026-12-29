@@ -14,12 +14,11 @@ use kinewright_agent::{
         specialist_choices, specialist_status, write_director_setting, write_specialist_setting,
     },
 };
-use kinewright_core::HarnessInfo;
 use std::path::{Path, PathBuf};
 
 use crate::{
     app::KinewrightApp,
-    chat_ui::{AgentHarnessChoice, authentication_label},
+    chat_ui::{AgentHarnessChoice, CHECK_FAILED, Detection, authentication_label},
     investigator::{harness_disabled_by_one_strike, investigator_config_path},
     theme::{self, color, radius, size, space, type_size},
 };
@@ -34,14 +33,6 @@ pub(crate) struct SettingsSheet {
     specialist_error: Option<String>,
 }
 impl SettingsSheet {
-    pub(crate) fn check_failed(&mut self, choice: AgentHarnessChoice) {
-        if let DirectorStatus::Set(selection) = &self.status
-            && director_harness(selection) == Some(choice)
-        {
-            self.error = Some("Could not check the local sign-in right now.".into());
-        }
-    }
-
     fn read(folder: Option<&Path>) -> Self {
         Self {
             choices: director_choices(),
@@ -143,14 +134,7 @@ impl KinewrightApp {
                 ui.label(theme::caps_label("PROVIDERS", color::TEXT_MUTED));
                 ui.add_space(space::ONE);
                 for harness in AgentHarnessChoice::ALL {
-                    let state = &self.harness[harness.index()];
-                    provider_card(
-                        ui,
-                        harness,
-                        state.info.as_ref(),
-                        state.detected,
-                        harness.install_url(),
-                    );
+                    provider_card(ui, harness, &self.harness[harness.index()].detection);
                 }
             });
         if !open {
@@ -164,16 +148,16 @@ impl KinewrightApp {
     }
 
     pub(crate) fn check_director_readiness(&mut self) {
-        self.load_settings_sheet();
         let (Some(view), Some(probes)) = (&mut self.settings_sheet, &mut self.harness_probes)
         else {
             return;
         };
+        view.status = director_status(director_folder().as_deref());
         if let DirectorStatus::Set(selection) = &view.status
             && let Some(choice) = director_harness(selection)
             && !probes.check_director(choice)
         {
-            view.check_failed(choice);
+            self.harness[choice.index()].record_detection(Err(()));
         }
     }
 
@@ -181,9 +165,11 @@ impl KinewrightApp {
     pub(crate) fn choose_director(&mut self, choice: &ProviderSelectionRecord) {
         let folder = director_folder();
         let error = write_director_setting(folder.as_deref(), choice).err();
-        let mut view = SettingsSheet::read(folder.as_deref());
+        let view = self
+            .settings_sheet
+            .get_or_insert_with(|| SettingsSheet::read(folder.as_deref()));
+        view.status = director_status(folder.as_deref());
         view.error = error;
-        self.settings_sheet = Some(view);
     }
 
     /// The Director section (JA-1 S3 C10): the certified connectors S4 offers,
@@ -349,7 +335,8 @@ impl KinewrightApp {
         let local = &self.harness[choice.index()];
         let available = view.choices.contains(selection);
         ui.horizontal_wrapped(|ui| {
-            match readiness(available, local.detected, local.info.as_ref()) {
+            let reported = matches!(local.detection, Detection::Found(_) | Detection::Missing);
+            match readiness(available, reported, local.info()) {
                 Readiness::Install => {
                     ui.hyperlink_to("Install", choice.install_url());
                 }
@@ -359,11 +346,13 @@ impl KinewrightApp {
                 Readiness::LocalSignIn => {
                     ui.colored_label(color::TEXT_MUTED, "Signed in locally");
                 }
-                Readiness::CheckAgain if local.detected => {
-                    ui.colored_label(color::TEXT_MUTED, "Sign-in unknown");
-                }
                 Readiness::CheckAgain => {
-                    ui.colored_label(color::TEXT_MUTED, "Detecting…");
+                    let label = match local.detection {
+                        Detection::Failed(_) => CHECK_FAILED,
+                        Detection::Pending => "Detecting…",
+                        _ => "Sign-in unknown",
+                    };
+                    ui.colored_label(color::TEXT_MUTED, label);
                 }
                 Readiness::NotAvailable => {
                     ui.colored_label(color::TEXT_MUTED, "Unavailable");
@@ -400,7 +389,7 @@ impl KinewrightApp {
             .as_ref()
             .map(|session| session.settings.clone())
             .unwrap_or_default();
-        let any_detected = self.harness.iter().any(|state| state.info.is_some());
+        let any_detected = self.harness.iter().any(|state| state.info().is_some());
         ui.label(theme::caps_label("INVESTIGATOR", color::TEXT_MUTED));
         ui.add_space(space::ONE);
         // The off switch (§2.3 rule 9): switchable on only when a harness is
@@ -419,7 +408,11 @@ impl KinewrightApp {
             self.update_investigator_settings(|settings| settings.enabled = enabled);
             self.commit_investigator_settings();
         }
-        if !any_detected && self.harness_detection_finished() {
+        if self
+            .harness
+            .iter()
+            .all(|state| matches!(state.detection, Detection::Missing))
+        {
             ui.colored_label(color::TEXT_MUTED, "No providers detected");
         }
         // The harness picker (§2.2): automatic, or one named harness.
@@ -443,14 +436,15 @@ impl KinewrightApp {
                     }
                     for choice in AgentHarnessChoice::ALL {
                         let state = &self.harness[choice.index()];
-                        let status = match (&state.info, state.detected) {
-                            (Some(info), _) => format!(
+                        let status = match &state.detection {
+                            Detection::Found(info) => format!(
                                 "{} · {}",
                                 authentication_label(info.authentication),
                                 info.version.as_deref().unwrap_or("version unknown")
                             ),
-                            (None, true) => "not detected".to_owned(),
-                            (None, false) => "detecting…".to_owned(),
+                            Detection::Missing => "not detected".to_owned(),
+                            Detection::Pending => "detecting…".to_owned(),
+                            Detection::Failed(_) => CHECK_FAILED.to_owned(),
                         };
                         let value = Some(choice.key().to_owned());
                         if ui
@@ -474,8 +468,7 @@ impl KinewrightApp {
         // The named-harness states (§2.2 rules 7–8): missing, or struck out.
         if let Some(key) = settings.harness.as_deref() {
             let missing = AgentHarnessChoice::from_key(key).is_none_or(|choice| {
-                let local = &self.harness[choice.index()];
-                local.detected && local.info.is_none()
+                matches!(self.harness[choice.index()].detection, Detection::Missing)
             });
             if missing && any_detected {
                 ui.colored_label(color::TEXT_MUTED, "Selected provider not detected");
@@ -683,13 +676,7 @@ fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     response.on_hover_text(if *on { "Enabled" } else { "Disabled" })
 }
 
-fn provider_card(
-    ui: &mut egui::Ui,
-    harness: AgentHarnessChoice,
-    info: Option<&HarnessInfo>,
-    detected: bool,
-    install_url: &str,
-) {
+fn provider_card(ui: &mut egui::Ui, harness: AgentHarnessChoice, detection: &Detection) {
     let ctx = ui.ctx().clone();
     let card = egui::Frame::new()
         .fill(color::SURFACE)
@@ -708,31 +695,36 @@ fn provider_card(
                     }
                 });
             });
-            if let Some(info) = info {
-                ui.colored_label(
-                    color::TEXT_SECONDARY,
-                    info.version.as_deref().unwrap_or("version unknown"),
-                );
-                let identity = info.subscription_tier.as_ref().map_or_else(
-                    || authentication_label(info.authentication).to_owned(),
-                    |tier| format!("{} · {tier}", authentication_label(info.authentication)),
-                );
-                ui.colored_label(color::TEXT_MUTED, identity);
-                if let Some(notice) = harness.sandbox_notice() {
+            match detection {
+                Detection::Found(info) => {
                     ui.colored_label(
-                        color::TEXT_MUTED,
-                        egui::RichText::new(notice).size(type_size::CAPTION),
+                        color::TEXT_SECONDARY,
+                        info.version.as_deref().unwrap_or("version unknown"),
                     );
+                    let identity = info.subscription_tier.as_ref().map_or_else(
+                        || authentication_label(info.authentication).to_owned(),
+                        |tier| format!("{} · {tier}", authentication_label(info.authentication)),
+                    );
+                    ui.colored_label(color::TEXT_MUTED, identity);
+                    if let Some(notice) = harness.sandbox_notice() {
+                        ui.colored_label(
+                            color::TEXT_MUTED,
+                            egui::RichText::new(notice).size(type_size::CAPTION),
+                        );
+                    }
                 }
-            } else if detected {
-                ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(color::TEXT_MUTED, "Not detected on this machine.");
-                    ui.hyperlink_to("Install", install_url.to_owned());
-                });
-            } else {
-                // The probe thread has not reached this harness yet, so
-                // "not detected" would be a guess rather than an answer.
-                ui.colored_label(color::TEXT_MUTED, "Detecting…");
+                Detection::Missing => {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(color::TEXT_MUTED, "Not detected on this machine.");
+                        ui.hyperlink_to("Install", harness.install_url());
+                    });
+                }
+                Detection::Pending => {
+                    ui.colored_label(color::TEXT_MUTED, "Detecting…");
+                }
+                Detection::Failed(_) => {
+                    ui.colored_label(color::TEXT_MUTED, CHECK_FAILED);
+                }
             }
         });
     theme::paint_raised_lighting(ui.painter(), card.response.rect, radius::px(radius::MD));
@@ -744,8 +736,9 @@ fn director_harness(selection: &ProviderSelectionRecord) -> Option<AgentHarnessC
         .iter()
         .find(|spec| spec.selection() == *selection)?
         .provider();
-    match AgentHarnessChoice::from_key(provider)? {
-        choice @ (AgentHarnessChoice::Codex | AgentHarnessChoice::ClaudeCode) => Some(choice),
+    match provider {
+        "codex" => Some(AgentHarnessChoice::Codex),
+        "claude" => Some(AgentHarnessChoice::ClaudeCode),
         _ => None,
     }
 }
@@ -771,6 +764,7 @@ mod tests {
     use crate::app::in1_tests::{in1_harness, in1_shutdown};
     use crate::chat_ui::HarnessUpdate;
     use crate::investigator::HarnessProbes;
+    use kinewright_core::HarnessInfo;
     use kinewright_media::test_support::{TempDirectory, workspace_target_dir};
     #[test]
     fn te15_b1_settings_show_default_and_persist_specific_without_director_change() {
@@ -839,6 +833,23 @@ mod tests {
         crate::ja1_attachment::SCHEDULER_SETTINGS.with(|folder| *folder.borrow_mut() = None);
     }
 
+    fn director_choice(connector: &str) -> ProviderSelectionRecord {
+        director_choices()
+            .into_iter()
+            .find(|d| d.connector == connector)
+            .unwrap()
+    }
+
+    fn signed_in_codex(version: &str) -> HarnessInfo {
+        HarnessInfo {
+            id: kinewright_core::HarnessId::new("codex"),
+            executable: "fixture".into(),
+            version: Some(version.to_owned()),
+            authentication: kinewright_core::AuthenticationStatus::Authenticated,
+            subscription_tier: None,
+        }
+    }
+
     fn sheet_frame(
         app: &mut KinewrightApp,
         ctx: &egui::Context,
@@ -856,6 +867,28 @@ mod tests {
         )
     }
 
+    fn click_sheet(
+        app: &mut KinewrightApp,
+        ctx: &egui::Context,
+        screen: egui::Rect,
+        pos: egui::Pos2,
+    ) {
+        sheet_frame(app, ctx, screen, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            sheet_frame(
+                app,
+                ctx,
+                screen,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+    }
+
     fn scroll_sheet(
         app: &mut KinewrightApp,
         ctx: &egui::Context,
@@ -863,9 +896,13 @@ mod tests {
         version: &str,
         specialist: &str,
     ) -> (egui::Pos2, egui::Pos2) {
-        let mut frame = |events| sheet_frame(app, ctx, screen, events);
         for _ in 0..4 {
-            frame(vec![egui::Event::PointerMoved(screen.center())]);
+            sheet_frame(
+                app,
+                ctx,
+                screen,
+                vec![egui::Event::PointerMoved(screen.center())],
+            );
         }
         let layer = ctx.layer_id_at(screen.center()).unwrap();
         let sheet = ctx.memory(|mem| mem.area_rect(layer.id)).unwrap();
@@ -874,8 +911,8 @@ mod tests {
             "Settings {sheet:?} exceeds {screen:?}"
         );
         let mut seen = std::collections::HashMap::new();
-        let mut output = frame(vec![]);
-        for _ in 0..24 {
+        let mut output = sheet_frame(app, ctx, screen, vec![]);
+        for step in 0..24 {
             let mut title = false;
             for clipped in &output.shapes {
                 if let egui::Shape::Text(text) = &clipped.shape {
@@ -894,12 +931,29 @@ mod tests {
                 }
             }
             assert!(title, "Settings title scrolled away at {screen:?}");
-            output = frame(vec![egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Point,
-                delta: egui::vec2(0.0, -120.0),
-                phase: egui::TouchPhase::Move,
-                modifiers: egui::Modifiers::NONE,
-            }]);
+            if step == 0 {
+                let check = seen
+                    .get("Check again")
+                    .unwrap_or_else(|| panic!("cannot reach Check again at {screen:?}"));
+                click_sheet(app, ctx, screen, check.center());
+                assert!(
+                    app.harness_probes
+                        .take()
+                        .unwrap()
+                        .checking(AgentHarnessChoice::ClaudeCode)
+                );
+            }
+            output = sheet_frame(
+                app,
+                ctx,
+                screen,
+                vec![egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -120.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
         }
         for name in [
             "DIRECTOR",
@@ -942,14 +996,10 @@ mod tests {
             return;
         }
         let (mut app, _engine) = in1_harness(kinewright_core::Document::default());
+        write_director_setting(director_folder().as_deref(), &director_choice("claude")).unwrap();
         let version = "1.0.0-dev".repeat(10);
-        app.harness[AgentHarnessChoice::Codex.index()].info = Some(HarnessInfo {
-            id: kinewright_core::HarnessId::new("codex"),
-            executable: "fixture".into(),
-            version: Some(version.clone()),
-            authentication: kinewright_core::AuthenticationStatus::Authenticated,
-            subscription_tier: None,
-        });
+        app.harness[AgentHarnessChoice::Codex.index()].detection =
+            Detection::Found(signed_in_codex(&version));
         let specialist = specialist_choices()
             .into_iter()
             .max_by_key(|s| specialist_label(s).len())
@@ -965,6 +1015,7 @@ mod tests {
             let ctx = egui::Context::default();
             theme::install(&ctx);
             egui_extras::install_image_loaders(&ctx);
+            app.harness_probes = Some(HarnessProbes::with_detector(&ctx, |_| None).unwrap());
             let desktop = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0));
             for _ in 0..3 {
                 sheet_frame(&mut app, &ctx, desktop, vec![]);
@@ -972,20 +1023,7 @@ mod tests {
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
             let (knob, close) = scroll_sheet(&mut app, &ctx, screen, &version, &label);
             for pos in [knob, close] {
-                sheet_frame(&mut app, &ctx, screen, vec![egui::Event::PointerMoved(pos)]);
-                for pressed in [true, false] {
-                    sheet_frame(
-                        &mut app,
-                        &ctx,
-                        screen,
-                        vec![egui::Event::PointerButton {
-                            pos,
-                            button: egui::PointerButton::Primary,
-                            pressed,
-                            modifiers: egui::Modifiers::NONE,
-                        }],
-                    );
-                }
+                click_sheet(&mut app, &ctx, screen, pos);
             }
             assert!(!provider_enabled(&ctx, AgentHarnessChoice::Copilot));
             assert!(app.settings_sheet.is_none(), "close at {size:?}");
@@ -1038,7 +1076,7 @@ mod tests {
                 .into_iter()
                 .map(|update| {
                     let (choice, manual, info) = match update {
-                        HarnessUpdate::Detected(choice, info) => (choice, false, info),
+                        HarnessUpdate::Detected(choice, Ok(info)) => (choice, false, info),
                         HarnessUpdate::Checked(choice, Ok(info)) => (choice, true, info),
                         _ => panic!("unexpected result from Settings"),
                     };
@@ -1109,10 +1147,45 @@ mod tests {
         let mut rest = probes.updates.clone().into_iter();
         drop(probes);
         for choice in AgentHarnessChoice::ALL {
-            assert!(matches!(rest.next(), Some(HarnessUpdate::Detected(c,_)) if c == choice));
+            assert!(matches!(rest.next(), Some(HarnessUpdate::Detected(c,Ok(_))) if c == choice));
         }
         assert!(matches!(rest.next(), Some(HarnessUpdate::Checked(c,Ok(_))) if c == first));
         assert!(rest.next().is_none());
+    }
+
+    fn poll_until(
+        app: &mut KinewrightApp,
+        ctx: &egui::Context,
+        done: impl Fn(&KinewrightApp) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            app.poll_background(ctx);
+            if done(app) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Studio missed the detection result"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn sheet_labels(
+        app: &mut KinewrightApp,
+        ctx: &egui::Context,
+    ) -> std::collections::HashSet<String> {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(980.0, 600.0));
+        sheet_frame(app, ctx, screen, vec![]);
+        sheet_frame(app, ctx, screen, vec![])
+            .shapes
+            .into_iter()
+            .filter_map(|item| match item.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect()
     }
 
     #[test]
@@ -1123,29 +1196,45 @@ mod tests {
             return;
         }
         let ctx = egui::Context::default();
+        theme::install(&ctx);
+        egui_extras::install_image_loaders(&ctx);
         let (mut app, _engine) = in1_harness(kinewright_core::Document::default());
         app.focused_mut().studio.mode = crate::studio::Mode::Studio;
-        let choice = AgentHarnessChoice::ALL[0];
-        app.harness[choice.index()].detected = false;
         let (wake, repaint) = crossbeam_channel::unbounded();
         ctx.set_request_repaint_callback(move |_| {
             let _ = wake.send(());
         });
-        app.harness_probes = Some(HarnessProbes::with_detector(&ctx, |_| None).unwrap());
+        app.harness_probes = Some(
+            HarnessProbes::with_detector(&ctx, |choice| {
+                assert_ne!(
+                    choice,
+                    AgentHarnessChoice::Codex,
+                    "fixture detection failed"
+                );
+                None
+            })
+            .unwrap(),
+        );
         app.open_settings();
         repaint
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("provider detection should wake the window");
-        app.poll_background(&ctx);
-        assert!(
-            app.harness[choice.index()].detected,
-            "Studio missed the detection result"
-        );
+        poll_until(&mut app, &ctx, KinewrightApp::harness_detection_finished);
+        app.choose_director(&director_choice("codex"));
+        let failed = sheet_labels(&mut app, &ctx);
+        assert!(failed.contains(CHECK_FAILED), "{failed:?}");
+        assert!(!failed.contains("No providers detected"));
+        assert!(!failed.contains("Install"));
+        app.choose_director(&director_choice("claude"));
+        let other = sheet_labels(&mut app, &ctx);
+        assert!(other.contains("Install") && other.contains("Check again"));
+        assert!(!other.contains(CHECK_FAILED));
         in1_shutdown(&mut app);
     }
 
     #[test]
     fn check_again_requires_a_director_and_absence_requires_a_result() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
         if !te15_catalog_child(
             "settings_ui::tests::check_again_requires_a_director_and_absence_requires_a_result",
         ) {
@@ -1155,25 +1244,63 @@ mod tests {
         let ctx = egui::Context::default();
         theme::install(&ctx);
         egui_extras::install_image_loaders(&ctx);
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 900.0));
-        let visible = |app: &mut KinewrightApp| {
-            sheet_frame(app, &ctx, screen, vec![]);
-            let frame = sheet_frame(app, &ctx, screen, vec![]);
-            let has = |label| {
-                frame.shapes.iter().any(|item| match &item.shape {
-                    egui::Shape::Text(text) => text.galley.text() == label,
-                    _ => false,
-                })
-            };
-            (has("Check again"), has("No providers detected"))
-        };
         app.open_settings();
-        assert_eq!(visible(&mut app), (false, false));
-        app.choose_director(&director_choices()[0]);
-        for state in &mut app.harness {
-            state.detected = true;
-        }
-        assert_eq!(visible(&mut app), (true, true));
+        let initial = sheet_labels(&mut app, &ctx);
+        assert!(!initial.contains("Check again") && !initial.contains("No providers detected"));
+
+        let choice = AgentHarnessChoice::Codex;
+        set_provider_enabled(&ctx, choice, false);
+        let calls = AtomicUsize::new(0);
+        app.harness_probes = Some(
+            HarnessProbes::with_detector(&ctx, move |provider| {
+                if provider == choice {
+                    match calls.fetch_add(1, Ordering::Relaxed) {
+                        0 | 3 => return Some(signed_in_codex("1.2.3")),
+                        1 => panic!("fixture sign-in failed"),
+                        _ => {}
+                    }
+                }
+                None
+            })
+            .unwrap(),
+        );
+        let check = |app: &mut KinewrightApp| {
+            app.check_director_readiness();
+            poll_until(app, &ctx, |app| {
+                !app.harness_probes.as_ref().unwrap().checking(choice)
+            });
+        };
+        let mut director = director_choice("codex");
+        app.choose_director(&director);
+        check(&mut app);
+        assert!(sheet_labels(&mut app, &ctx).contains("Signed in locally"));
+        director.model = "unavailable-model".into();
+        app.choose_director(&director);
+        app.choose_specialist(&SpecialistChoice::Specific(director));
+        let sheet = app.settings_sheet.as_ref().unwrap();
+        let write_error = sheet.error.clone().unwrap();
+        let specialist_error = sheet.specialist_error.clone().unwrap();
+        check(&mut app);
+        let failed = sheet_labels(&mut app, &ctx);
+        assert!(failed.contains(CHECK_FAILED), "{failed:?}");
+        assert!(!failed.contains("Signed in locally"));
+        assert!(
+            failed.contains(&write_error) && failed.contains(&specialist_error),
+            "{failed:?}"
+        );
+        assert_eq!(
+            app.harness[choice.index()].info(),
+            Some(&signed_in_codex("1.2.3"))
+        );
+        app.harness_probes.as_ref().unwrap().refresh_detection();
+        poll_until(&mut app, &ctx, KinewrightApp::harness_detection_finished);
+        let recovered = sheet_labels(&mut app, &ctx);
+        assert!(recovered.contains("Check again") && recovered.contains("No providers detected"));
+        assert!(!recovered.contains(CHECK_FAILED));
+        assert!(recovered.contains(&write_error) && recovered.contains(&specialist_error));
+        check(&mut app);
+        assert!(sheet_labels(&mut app, &ctx).contains("Signed in locally"));
+        assert!(!provider_enabled(&ctx, choice));
         in1_shutdown(&mut app);
     }
 }

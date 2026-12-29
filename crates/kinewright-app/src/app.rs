@@ -3936,11 +3936,6 @@ impl KinewrightApp {
         self.poll_ja1(ctx);
         if let Some(probes) = &mut self.harness_probes {
             for update in probes.drain() {
-                if let crate::chat_ui::HarnessUpdate::Checked(choice, Err(())) = &update
-                    && let Some(sheet) = &mut self.settings_sheet
-                {
-                    sheet.check_failed(*choice);
-                }
                 crate::chat_ui::apply_harness_update(&mut self.harness, update);
             }
         }

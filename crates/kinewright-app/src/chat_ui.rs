@@ -243,16 +243,23 @@ impl AgentHarnessChoice {
     }
 }
 
+pub(crate) const CHECK_FAILED: &str = "Could not check the local sign-in right now.";
+
+#[derive(Debug, Clone, Default)]
+pub(crate) enum Detection {
+    #[default]
+    Pending,
+    Missing,
+    Found(HarnessInfo),
+    Failed(Option<HarnessInfo>),
+}
+
 /// Per-harness UI state: detection, the model catalog, and the user's
 /// remembered model/effort/tier picks. Stored as one array on the app indexed
 /// by [`AgentHarnessChoice::index`].
 #[derive(Debug, Clone, Default)]
 pub(crate) struct HarnessUiState {
-    pub info: Option<HarnessInfo>,
-    /// Whether the probe thread has reported on this harness yet. Until it
-    /// has, `info: None` means "not looked yet", not "not installed", and
-    /// the settings card says so.
-    pub detected: bool,
+    pub detection: Detection,
     /// Selectable models; `None` chosen means the CLI's default.
     pub models: Vec<kinewright_agent::ModelChoice>,
     /// Whether the background catalog loader has reported for this harness.
@@ -269,16 +276,32 @@ pub(crate) struct HarnessUiState {
     pub default_model: Option<String>,
 }
 
+type ProbeResult = Result<Box<Option<HarnessInfo>>, ()>;
+
+impl HarnessUiState {
+    pub(crate) fn info(&self) -> Option<&HarnessInfo> {
+        match &self.detection {
+            Detection::Found(info) | Detection::Failed(Some(info)) => Some(info),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn record_detection(&mut self, result: ProbeResult) {
+        self.detection = match result {
+            Ok(info) => info.map_or(Detection::Missing, Detection::Found),
+            Err(()) => Detection::Failed(self.info().cloned()),
+        };
+    }
+}
+
 /// One delivery from the background harness-probe thread.
 ///
 /// Detection and the model catalogs both spawn the harness CLI — ten
 /// `detect()` calls cost seconds on this machine and several of them are
 /// network round trips — so neither runs on the frame and both arrive here.
 pub(crate) enum HarnessUpdate {
-    /// One harness's CLI, or `None` when it is not installed. Always sent,
-    /// so the card can stop saying "detecting" either way.
-    Detected(AgentHarnessChoice, Box<Option<HarnessInfo>>),
-    Checked(AgentHarnessChoice, Result<Box<Option<HarnessInfo>>, ()>),
+    Detected(AgentHarnessChoice, ProbeResult),
+    Checked(AgentHarnessChoice, ProbeResult),
     /// One harness's model catalog, and (Codex only) the CLI config's
     /// default model.
     Catalog(
@@ -295,20 +318,13 @@ pub(crate) fn detect_harness(harness: AgentHarnessChoice) -> Option<HarnessInfo>
     harness_driver(harness.key())?.detect()
 }
 
-/// Fold one probe delivery into the per-harness state. Split out from the
-/// pump so the "detecting" contract is testable without an app: until the
-/// `Detected` arrives, `info: None` means "not looked yet" and the settings
-/// card must not claim the CLI is missing.
 pub(crate) fn apply_harness_update(
     harness: &mut [HarnessUiState; HARNESS_COUNT],
     update: HarnessUpdate,
 ) {
     match update {
-        HarnessUpdate::Checked(_, Err(())) => {}
-        HarnessUpdate::Detected(choice, info) | HarnessUpdate::Checked(choice, Ok(info)) => {
-            let state = &mut harness[choice.index()];
-            state.info = *info;
-            state.detected = true;
+        HarnessUpdate::Detected(choice, result) | HarnessUpdate::Checked(choice, result) => {
+            harness[choice.index()].record_detection(result);
         }
         HarnessUpdate::Catalog(choice, models, default_model) => {
             let state = &mut harness[choice.index()];
@@ -783,7 +799,9 @@ impl KinewrightApp {
 
     /// Whether the probe thread has reported on every harness.
     pub(crate) fn harness_detection_finished(&self) -> bool {
-        self.harness.iter().all(|state| state.detected)
+        self.harness
+            .iter()
+            .all(|state| !matches!(state.detection, Detection::Pending))
     }
 
     /// Restore one harness's remembered picks from persisted memory, and keep
@@ -895,12 +913,17 @@ impl KinewrightApp {
             return;
         };
         let harness = self.projects[project_index].threads[thread_index].harness;
-        if self.harness[harness.index()].info.is_none() {
+        let local = &self.harness[harness.index()];
+        if local.info().is_none() {
             // Appendix B row 35.
             self.note_label(
                 LabelIncident::Agent,
                 IncidentSubject::Agent,
-                format!("{} is not installed on PATH", harness.label()),
+                match local.detection {
+                    Detection::Missing => format!("{} is not installed on PATH", harness.label()),
+                    Detection::Pending => "Looking for installed agent CLIs…".into(),
+                    _ => CHECK_FAILED.into(),
+                },
             );
             return;
         }
@@ -2240,7 +2263,7 @@ impl KinewrightApp {
         let ready_harnesses = AgentHarnessChoice::ALL
             .into_iter()
             .filter(|harness| {
-                self.harness[harness.index()].info.is_some()
+                self.harness[harness.index()].info().is_some()
                     && crate::settings_ui::provider_enabled(ui.ctx(), *harness)
             })
             .collect::<Vec<_>>();
@@ -2269,13 +2292,21 @@ impl KinewrightApp {
         let any_harness = !ready_harnesses.is_empty();
 
         if !any_harness {
-            let any_installed = self.harness.iter().any(|state| state.info.is_some());
+            let any_installed = self.harness.iter().any(|state| state.info().is_some());
+            let failed = self
+                .harness
+                .iter()
+                .any(|state| matches!(state.detection, Detection::Failed(_)));
             let detecting = !self.harness_detection_finished();
             chat_frame(color::SURFACE).show(ui, |ui| {
                 if detecting {
                     ui.label("Looking for installed agent CLIs…");
-                } else if any_installed {
-                    ui.label("Every provider is switched off.");
+                } else if failed || any_installed {
+                    ui.label(if failed {
+                        CHECK_FAILED
+                    } else {
+                        "Every provider is switched off."
+                    });
                     if ui.button("Open Settings").clicked() {
                         self.open_settings();
                     }
@@ -2285,7 +2316,7 @@ impl KinewrightApp {
                             ui,
                             harness.brand_icon(),
                             harness.label(),
-                            self.harness[harness.index()].info.as_ref(),
+                            self.harness[harness.index()].info(),
                         );
                     }
                     ui.separator();
@@ -2302,10 +2333,13 @@ impl KinewrightApp {
         }
 
         let harness = self.projects[project_index].threads[active_thread].harness;
-        let selected_info = self.harness[harness.index()].info.as_ref();
+        let selected = &self.harness[harness.index()];
         let selected_available = ready_harnesses.contains(&harness);
         // Owned summary so the composer row can render it while self mutates.
-        let harness_summary = selected_info.map(harness_summary);
+        let harness_summary = match &selected.detection {
+            Detection::Failed(_) => Some(CHECK_FAILED.to_owned()),
+            _ => selected.info().map(harness_summary),
+        };
         let harness_hover = harness_summary.map(|summary| {
             harness
                 .sandbox_notice()
@@ -3273,7 +3307,7 @@ mod tests {
     /// Connects an installed agent, so only the composer can hold a command back.
     pub(crate) fn listen(bench: &mut Bench) -> Receiver<(String, String)> {
         let harness = bench.app.active_thread().harness;
-        bench.app.harness[harness.index()].info = Some(HarnessInfo {
+        bench.app.harness[harness.index()].detection = Detection::Found(HarnessInfo {
             id: HarnessId(harness.key().into()),
             executable: PathBuf::from("listener"),
             version: None,
@@ -3533,38 +3567,37 @@ mod tests {
         let mut harness: [HarnessUiState; HARNESS_COUNT] =
             std::array::from_fn(|_| HarnessUiState::default());
         assert!(
-            harness.iter().all(|state| !state.detected),
+            harness
+                .iter()
+                .all(|state| matches!(state.detection, Detection::Pending)),
             "nothing is known before the probe thread reports"
         );
 
         // A harness that is not installed: reported, and still `None`.
         apply_harness_update(
             &mut harness,
-            HarnessUpdate::Detected(AgentHarnessChoice::Kiro, Box::new(None)),
+            HarnessUpdate::Detected(AgentHarnessChoice::Kiro, Ok(Box::new(None))),
         );
         let kiro = &harness[AgentHarnessChoice::Kiro.index()];
-        assert!(kiro.detected && kiro.info.is_none());
+        assert!(matches!(kiro.detection, Detection::Missing));
 
         // A harness that is installed.
         apply_harness_update(
             &mut harness,
             HarnessUpdate::Detected(
                 AgentHarnessChoice::Codex,
-                Box::new(Some(HarnessInfo {
+                Ok(Box::new(Some(HarnessInfo {
                     id: kinewright_core::HarnessId::new("codex"),
                     executable: std::path::PathBuf::from("codex"),
                     version: Some("0.147.0".to_owned()),
                     authentication: AuthenticationStatus::Authenticated,
                     subscription_tier: None,
-                })),
+                }))),
             ),
         );
         let codex = &harness[AgentHarnessChoice::Codex.index()];
-        assert!(codex.detected);
-        assert_eq!(
-            codex.info.as_ref().unwrap().version.as_deref(),
-            Some("0.147.0")
-        );
+        assert!(matches!(codex.detection, Detection::Found(_)));
+        assert_eq!(codex.info().unwrap().version.as_deref(), Some("0.147.0"));
 
         // A catalog lands separately and never un-reports the detection.
         assert!(!codex.models_loaded);
@@ -3582,10 +3615,13 @@ mod tests {
             ),
         );
         let codex = &harness[AgentHarnessChoice::Codex.index()];
-        assert!(codex.detected && codex.models_loaded);
+        assert!(codex.models_loaded);
         assert_eq!(codex.models.len(), 1);
         assert_eq!(codex.default_model.as_deref(), Some("gpt-5.3-codex"));
-        assert!(codex.info.is_some(), "the catalog must not clear detection");
+        assert!(
+            matches!(codex.detection, Detection::Found(_)),
+            "the catalog must not clear detection"
+        );
 
         // A catalog for a harness the probe has not reached yet says
         // nothing about whether its CLI is there: catalogs are loaded for
@@ -3596,13 +3632,16 @@ mod tests {
         );
         let muse = &harness[AgentHarnessChoice::Muse.index()];
         assert!(
-            muse.models_loaded && !muse.detected,
+            muse.models_loaded && matches!(muse.detection, Detection::Pending),
             "a catalog must not settle detection"
         );
 
         // Every other harness is still unreported.
         assert_eq!(
-            harness.iter().filter(|state| state.detected).count(),
+            harness
+                .iter()
+                .filter(|state| !matches!(state.detection, Detection::Pending))
+                .count(),
             2,
             "only the harnesses the probe reported are settled"
         );

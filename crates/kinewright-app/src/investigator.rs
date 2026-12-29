@@ -408,7 +408,11 @@ impl HarnessProbes {
         std::thread::Builder::new()
             .name("kinewright-harness-probes".into())
             .spawn(move || {
-                let probe = |choice| std::panic::catch_unwind(|| detect(choice)).map(Box::new);
+                let probe = |choice| {
+                    std::panic::catch_unwind(|| detect(choice))
+                        .map(Box::new)
+                        .map_err(|_| ())
+                };
                 for first in &pending {
                     let mut batch = std::iter::once(first).chain(pending.try_iter()).peekable();
                     while let Some(request) = batch.next() {
@@ -417,22 +421,22 @@ impl HarnessProbes {
                         {
                             continue;
                         }
-                        if let Discovery::Director(choice) = request {
-                            let checked =
-                                HarnessUpdate::Checked(choice, probe(choice).map_err(|_| ()));
-                            if sender.send(checked).is_err() {
+                        let choices = match &request {
+                            Discovery::Director(choice) => std::slice::from_ref(choice),
+                            Discovery::Startup | Discovery::Settings => &AgentHarnessChoice::ALL,
+                        };
+                        for &choice in choices {
+                            let result = probe(choice);
+                            let update = match request {
+                                Discovery::Director(_) => HarnessUpdate::Checked(choice, result),
+                                Discovery::Startup | Discovery::Settings => {
+                                    HarnessUpdate::Detected(choice, result)
+                                }
+                            };
+                            if sender.send(update).is_err() {
                                 return;
                             }
                             ctx.request_repaint();
-                            continue;
-                        }
-                        for choice in AgentHarnessChoice::ALL {
-                            if let Ok(info) = probe(choice) {
-                                if sender.send(HarnessUpdate::Detected(choice, info)).is_err() {
-                                    return;
-                                }
-                                ctx.request_repaint();
-                            }
                         }
                         if matches!(request, Discovery::Startup) {
                             let catalogs = sender.clone();
@@ -1143,14 +1147,14 @@ impl KinewrightApp {
             match &session.settings.harness {
                 Some(key) => {
                     let choice = AgentHarnessChoice::from_key(key)?;
-                    let info = self.harness[choice.index()].info.as_ref()?;
+                    let info = self.harness[choice.index()].info()?;
                     if info.authentication == AuthenticationStatus::Unauthenticated {
                         return None;
                     }
                     key.clone()
                 }
                 None => AgentHarnessChoice::ALL.iter().find_map(|choice| {
-                    let info = self.harness[choice.index()].info.as_ref()?;
+                    let info = self.harness[choice.index()].info()?;
                     if info.authentication == AuthenticationStatus::Unauthenticated {
                         return None;
                     }
