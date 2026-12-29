@@ -1400,6 +1400,93 @@ mod tests {
         assert_eq!(bench.app.focused().position.0, 120);
     }
 
+    fn gain_band_center(bench: &Bench) -> egui::Pos2 {
+        crate::timeline_ui::envelope_band_rect(bench.clip_rect(2), MediaKind::AudioVideo)
+            .unwrap()
+            .center()
+    }
+
+    fn hovered_envelope() -> Bench {
+        use crate::inspector_ui::upsert_keyframe;
+
+        let mut document = shot();
+        let first = upsert_keyframe(None, TimeCode(0), 0);
+        let middle = upsert_keyframe(Some(&first), TimeCode(30), -140);
+        let curve = upsert_keyframe(Some(&middle), TimeCode(59), -60);
+        document.tracks[1].clips[0].audio_gain_curve = Some(Box::new(curve));
+        let mut bench = Bench::new(document);
+        bench.click(bench.clip_rect(3).center());
+        bench.frame(vec![egui::Event::PointerMoved(gain_band_center(&bench))]);
+        bench.frame(Vec::new());
+        assert_eq!(bench.selected(), [3]);
+        bench
+    }
+
+    #[test]
+    fn delete_and_backspace_remove_only_the_hovered_envelope_key() {
+        for key in [egui::Key::Delete, egui::Key::Backspace] {
+            let mut bench = hovered_envelope();
+            let before = Arc::clone(&bench.app.focused().document);
+            let mut after = (*before).clone();
+            let curve = after.tracks[1].clips[0].audio_gain_curve.as_mut().unwrap();
+            curve.keyframes.remove(1);
+
+            bench.key(key, egui::Modifiers::NONE);
+            assert_eq!(bench.app.focused().document.as_ref(), &after, "{key:?}");
+            assert_eq!(bench.selected(), [3]);
+            bench.key(egui::Key::Z, egui::Modifiers::CTRL);
+            assert_eq!(bench.app.focused().document, before);
+        }
+    }
+
+    #[test]
+    fn a_focused_text_field_protects_the_hovered_envelope_and_selection() {
+        let mut bench = hovered_envelope();
+        let before = Arc::clone(&bench.app.focused().document);
+        let _ = bench.ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.text_edit_singleline(&mut String::new()).request_focus();
+        });
+        assert!(bench.ctx.text_edit_focused());
+        bench.key(egui::Key::Delete, egui::Modifiers::NONE);
+        assert_eq!(bench.app.focused().document, before);
+        assert_eq!(bench.selected(), [3]);
+    }
+
+    #[test]
+    fn envelope_hover_expires_after_one_frame_without_the_timeline() {
+        let mut bench = hovered_envelope();
+        let before = Arc::clone(&bench.app.focused().document);
+        let _ = bench.ctx.run_ui(egui::RawInput::default(), |ui| {
+            bench.app.keyboard_shortcuts(ui.ctx());
+        });
+        bench.key(egui::Key::Delete, egui::Modifiers::NONE);
+        let document = &bench.app.focused().document;
+        assert!(document.clip(ClipId(3)).is_none());
+        assert_eq!(document.clip(ClipId(2)), before.clip(ClipId(2)));
+    }
+
+    #[test]
+    fn dragging_the_unkeyed_gain_line_moves_the_clip_and_clicking_adds_a_key() {
+        let mut document = shot();
+        document.tracks[1].clips[0].audio_gain_tenth_db = -140;
+        let mut bench = Bench::new(document);
+        bench.drag(gain_band_center(&bench), egui::vec2(bench.frames(10), 0.0));
+        let clip = bench.app.focused().document.clip(ClipId(2)).unwrap();
+        assert_eq!(clip.timeline_start, TimeCode(70));
+        assert!(clip.audio_gain_curve.is_none());
+
+        bench.click(gain_band_center(&bench));
+        let before = Arc::clone(&bench.app.focused().document);
+        let curve = before.tracks[1].clips[0].audio_gain_curve.as_ref().unwrap();
+        assert_eq!(curve.keyframes.len(), 1);
+        let key = curve.keyframes[0];
+        assert_eq!((key.at, key.value), (TimeCode(30), -140));
+        bench.key(egui::Key::Delete, egui::Modifiers::NONE);
+        assert_eq!(bench.app.focused().document, before, "the last key stays");
+        let note = bench.app.pending_observations.last().unwrap();
+        assert_eq!(note.observed, crate::timeline_ui::ENVELOPE_LAST_KEY_NOTE);
+    }
+
     #[test]
     fn backspace_deletes_and_ctrl_shift_z_redoes() {
         let mut bench = Bench::new(shot());
