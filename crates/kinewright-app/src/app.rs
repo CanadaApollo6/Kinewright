@@ -4919,27 +4919,43 @@ impl KinewrightApp {
     fn app_top_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("app-top-bar")
             .exact_size(size::TOP_BAR_HEIGHT)
-            .show_separator_line(false)
             .frame(
                 egui::Frame::new()
-                    .fill(color::SURFACE)
+                    .fill(color::CANVAS)
                     .inner_margin(egui::Margin::symmetric(
                         theme::margin(space::THREE),
-                        theme::margin(space::ONE),
+                        theme::margin(space::ONE_HALF),
                     )),
             )
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.label(theme::wordmark("KINEWRIGHT", color::TEXT_SECONDARY));
-                    ui.separator();
-                    if ui.selectable_label(false, "Studio").clicked() {
-                        self.focused_mut().studio.mode = crate::studio::Mode::Studio;
+                    let compact = ui.available_width() < 1280.0;
+                    let gap = if compact { space::ONE } else { space::THREE };
+                    ui.spacing_mut().item_spacing.x =
+                        if compact { space::HALF } else { space::ONE };
+                    if compact {
+                        ui.spacing_mut().button_padding.x = space::ONE_HALF;
                     }
-                    self.file_menu(ui);
-                    ui.menu_button("Edit", |ui| self.clipboard_menu(ui));
-                    ui.menu_button("Project", |ui| self.project_menu(ui));
-                    self.view_menu(ui);
-                    self.look_menu(ui, crate::media_workflow::choose_lut_file);
+                    ui.style_mut().text_styles.insert(
+                        egui::TextStyle::Body,
+                        theme::medium(theme::type_size::TOOLBAR),
+                    );
+                    ui.visuals_mut().widgets.inactive.bg_stroke = egui::Stroke::NONE;
+                    ui.visuals_mut().selection.bg_fill = crate::studio::po0::YOU_TINT;
+                    ui.visuals_mut().selection.stroke.color = color::TEXT_PRIMARY;
+
+                    self.toolbar_project(ui);
+                    ui.scope(|ui| {
+                        ui.visuals_mut().widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+                        self.file_menu(ui);
+                        ui.menu_button("Edit", |ui| self.clipboard_menu(ui));
+                        ui.menu_button("Project", |ui| self.project_menu(ui));
+                        self.view_menu(ui);
+                        self.look_menu(ui, crate::media_workflow::choose_lut_file);
+                    });
+                    ui.add_space(gap);
+                    self.toolbar_mode(ui);
+                    ui.add_space(gap);
                     if ui
                         .add_enabled(
                             self.export_job.is_none(),
@@ -4952,30 +4968,7 @@ impl KinewrightApp {
                     {
                         self.open_export_dialog();
                     }
-                    self.record_control(ui);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // `IN1b` §5.4 rule 25: the badge counts **problems
-                        // currently unresolved**, not lines ever written this
-                        // session. `IncidentLog::open_count()` falls as an
-                        // incident is auto-applied, reverted or explained;
-                        // `ErrorLog::len()` never falls, and a badge summing
-                        // both double-counts every auto-applied incident — the
-                        // one case IN1 exists to make invisible. The error-log
-                        // window keeps `entries.len()`, because it is now
-                        // genuinely an audit view.
-                        //
-                        // Erratum `IN1b`-C-R49 decides *visibility* separately
-                        // from the number: `incident_badge` keeps the badge on
-                        // screen while the audit view has anything to show, so
-                        // the session's record never becomes unreachable.
-                        //
-                        // `ErrorLog::len()` is the whole log and not a count of
-                        // `"Incident"`-source lines, and after Part B those are
-                        // the same number: `note_incident` is the crate's only
-                        // writer and it writes that one source, which the sink
-                        // gate's counts 2 and 3 prove (review-final nit 6). The
-                        // tests read `count_with_source` because they predate
-                        // the gate, not because the log holds anything else.
                         if let Some(open_incidents) = crate::incident_ui::incident_badge(
                             self.open_incident_count(),
                             self.error_log.len(),
@@ -4989,32 +4982,105 @@ impl KinewrightApp {
                         {
                             self.incidents_open = true;
                         }
-                        // Summon toggles for the non-resident surfaces.
-                        if ui
-                            .selectable_label(self.show_material_strip, "Timeline")
-                            .on_hover_text("Show the timeline and transcript strip")
-                            .clicked()
-                        {
-                            self.show_material_strip = !self.show_material_strip;
-                        }
-                        if ui
-                            .selectable_label(self.show_media_rail, "Media")
-                            .on_hover_text("Show the media rail")
-                            .clicked()
-                        {
-                            self.show_media_rail = !self.show_media_rail;
-                        }
-                        if ui
-                            .selectable_label(self.show_thread_rail, "Threads")
-                            .on_hover_text("Show the thread rail")
-                            .clicked()
-                        {
-                            self.show_thread_rail = !self.show_thread_rail;
-                        }
-                        ui.separator();
-                        self.toolbar_status(ui);
+                        ui.toggle_value(&mut self.show_material_strip, "Timeline")
+                            .on_hover_text("Show the timeline and transcript strip");
+                        ui.toggle_value(&mut self.show_media_rail, "Media")
+                            .on_hover_text("Show the media rail");
+                        ui.toggle_value(&mut self.show_thread_rail, "Threads")
+                            .on_hover_text("Show the thread rail");
+                        ui.add_space(gap);
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            self.toolbar_recording(ui, gap);
+                        });
                     });
                 });
+            });
+    }
+
+    fn toolbar_recording(&mut self, ui: &mut egui::Ui, gap: f32) {
+        if let crate::recording::Recorder::Finalizing { path, .. } = &self.recording {
+            if self.status == format!("Finalizing recording at {}", path.display()) {
+                self.toolbar_status(ui);
+                return;
+            }
+            ui.scope(|ui| {
+                ui.set_max_width(ui.available_width() * 0.5);
+                self.record_control(ui);
+            });
+        } else {
+            self.record_control(ui);
+        }
+        ui.add_space(gap);
+        self.toolbar_status(ui);
+    }
+
+    fn toolbar_project(&self, ui: &mut egui::Ui) {
+        use crate::display_text::{DETAIL_CHARS, copyable_label, display_text, fit_label};
+
+        let width = (ui.available_width() / 6.0).min(256.0);
+        ui.allocate_ui(egui::vec2(width, size::CONTROL_HEIGHT), |ui| {
+            ui.set_min_width(width);
+            ui.label(theme::wordmark("K", color::TEXT_PRIMARY));
+            ui.add_space(space::ONE);
+            let project = self.focused();
+            let name = project.display_name();
+            let available = ui.available_width() - space::TWO;
+            let title = fit_label(ui, &egui::TextStyle::Heading, available, |limit| {
+                display_text(&[&name], limit)
+            });
+            let detail = project.project_path.as_deref().map_or_else(
+                || std::borrow::Cow::Borrowed(name.as_str()),
+                Path::to_string_lossy,
+            );
+            copyable_label(
+                ui,
+                egui::RichText::new(title)
+                    .heading()
+                    .color(color::TEXT_PRIMARY),
+                &detail,
+            )
+            .on_hover_ui(|ui| {
+                ui.label(display_text(&[&detail], DETAIL_CHARS));
+            });
+        });
+    }
+
+    fn toolbar_mode(&mut self, ui: &mut egui::Ui) {
+        use crate::studio::{Mode, po0};
+
+        egui::Frame::new()
+            .fill(po0::TRACK)
+            .corner_radius(15)
+            .inner_margin(theme::margin(space::HALF))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.spacing_mut().button_padding.x = space::THREE;
+                ui.visuals_mut().widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+                let mode = &mut self.focused_mut().studio.mode;
+                for (value, label) in [(Mode::Studio, "Studio"), (Mode::Editor, "Editor")] {
+                    let selected = value == *mode;
+                    let text =
+                        egui::RichText::new(label).font(theme::medium(theme::type_size::MODE));
+                    let button = egui::Button::new(if selected {
+                        text
+                    } else {
+                        text.color(color::TEXT_SECONDARY)
+                    })
+                    .selected(selected)
+                    .corner_radius(13);
+                    let response = ui.add(button);
+                    if selected && !response.has_focus() {
+                        ui.painter().rect_stroke(
+                            response.rect,
+                            13,
+                            egui::Stroke::new(1.0, po0::YOU_RING),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    if response.clicked() {
+                        *mode = value;
+                    }
+                }
             });
     }
 
@@ -5025,13 +5091,23 @@ impl KinewrightApp {
         if width < ui.spacing().interact_size.x {
             return;
         }
-        let text = fit_label(ui, &egui::TextStyle::Body, width, |limit| {
-            display_text(&[&self.status], limit)
+        let status = match self.status.split_once(' ') {
+            Some((action @ ("Saved" | "Opened"), path))
+                if self.focused().project_path.as_deref() == Some(Path::new(path)) =>
+            {
+                action
+            }
+            _ => self.status.as_str(),
+        };
+        let text = fit_label(ui, &egui::TextStyle::Small, width, |limit| {
+            display_text(&[status], limit)
         });
         let shortened = text != self.status;
         let response = copyable_label(
             ui,
-            egui::RichText::new(text).color(color::TEXT_MUTED),
+            egui::RichText::new(text)
+                .small()
+                .color(color::TEXT_SECONDARY),
             &self.status,
         );
         if shortened {
@@ -7692,6 +7768,7 @@ pub(crate) mod in1_tests {
 
     #[cfg(all(test, target_os = "linux"))]
     mod recording_exit;
+    mod toolbar;
 
     /// `in1_untagged.mp4` probed through the ordinary probe path. The
     /// returned guard must be held for as long as the document is in use, or

@@ -7,36 +7,35 @@ use eframe::egui::{
 };
 
 pub(crate) mod color {
+    use crate::studio::po0;
     use eframe::egui::Color32;
 
-    pub const CANVAS: Color32 = Color32::from_rgb(0x13, 0x15, 0x19);
-    pub const PANEL: Color32 = Color32::from_rgb(0x1A, 0x1D, 0x23);
-    pub const SURFACE: Color32 = Color32::from_rgb(0x21, 0x25, 0x2C);
-    pub const SURFACE_RAISED: Color32 = Color32::from_rgb(0x27, 0x2C, 0x34);
-    pub const SURFACE_ACTIVE: Color32 = Color32::from_rgb(0x2E, 0x34, 0x3D);
-    pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x35, 0x3C, 0x46);
-    pub const BORDER_STRONG: Color32 = Color32::from_rgb(0x46, 0x50, 0x5C);
-    pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xE6, 0xEC, 0xF2);
-    pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xA8, 0xB0, 0xBA);
-    pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x78, 0x81, 0x8C);
-    /// Viewer letterbox and timeline track well: darker than chrome CANVAS.
-    pub const LETTERBOX: Color32 = Color32::from_rgb(0x0B, 0x0C, 0x0E);
+    pub const CANVAS: Color32 = po0::BASE;
+    pub const PANEL: Color32 = po0::WELL;
+    pub const SURFACE: Color32 = Color32::from_rgb(0x22, 0x22, 0x26);
+    pub const SURFACE_RAISED: Color32 = Color32::from_rgb(0x2B, 0x2B, 0x30);
+    pub const SURFACE_ACTIVE: Color32 = Color32::from_rgb(0x2E, 0x2E, 0x34);
+    pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x2D, 0x2D, 0x32);
+    pub const BORDER_STRONG: Color32 = Color32::from_rgb(0x52, 0x52, 0x59);
+    pub const TEXT_PRIMARY: Color32 = po0::TEXT;
+    pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xB2, 0xB2, 0xBB);
+    pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x9D, 0x9D, 0xA7);
+    pub const LETTERBOX: Color32 = Color32::BLACK;
     pub const MEDIA_SHADOW: Color32 = LETTERBOX;
-    pub const ACCENT: Color32 = Color32::from_rgb(0x42, 0xC7, 0xC9);
-    pub const ACCENT_DIM_BORDER: Color32 = Color32::from_rgb(0x1E, 0x4E, 0x50);
-    pub const STATUS_SUCCESS: Color32 = Color32::from_rgb(0x70, 0xC3, 0x91);
-    pub const STATUS_WARNING: Color32 = Color32::from_rgb(0xD7, 0xB2, 0x6D);
-    pub const STATUS_DANGER: Color32 = Color32::from_rgb(0xF0, 0x6C, 0x75);
+    pub const FOCUS: Color32 = po0::YOU;
+    pub const ACCENT: Color32 = Color32::from_rgb(0x54, 0xA6, 0xFF);
+    pub const ACCENT_DIM_BORDER: Color32 = po0::YOU_RING;
+    pub const STATUS_SUCCESS: Color32 = Color32::from_rgb(0x30, 0xD1, 0x58);
+    pub const STATUS_WARNING: Color32 = po0::WARNING;
+    pub const STATUS_DANGER: Color32 = po0::DANGER;
 
-    /// Accent at 14% alpha: persistent selection and demoted accent fills.
-    pub const ACCENT_WASH: Color32 = Color32::from_rgba_unmultiplied_const(0x42, 0xC7, 0xC9, 36);
+    pub const ACCENT_WASH: Color32 = Color32::from_rgba_unmultiplied_const(0x0A, 0x84, 0xFF, 36);
     pub const MEDIA_TINT_78: Color32 = Color32::from_rgba_unmultiplied_const(0xFF, 0xFF, 0xFF, 199);
     /// MO1 R23: the dim wash over a disabled clip.
-    pub const MEDIA_VEIL_24: Color32 = Color32::from_rgba_unmultiplied_const(0x0B, 0x0C, 0x0E, 61);
-    pub const MEDIA_SCRIM_78: Color32 =
-        Color32::from_rgba_unmultiplied_const(0x0B, 0x0C, 0x0E, 199);
+    pub const MEDIA_VEIL_24: Color32 = Color32::from_black_alpha(61);
+    pub const MEDIA_SCRIM_78: Color32 = Color32::from_black_alpha(199);
     pub const TEXT_PRIMARY_64: Color32 =
-        Color32::from_rgba_unmultiplied_const(0xE6, 0xEC, 0xF2, 163);
+        Color32::from_rgba_unmultiplied_const(0xF5, 0xF5, 0xF7, 163);
 }
 
 pub(crate) mod space {
@@ -76,7 +75,7 @@ pub(crate) mod size {
     pub const ICON_LG: f32 = 18.0;
     pub const ICON_BUTTON: f32 = 26.0;
     pub const TRANSPORT_BUTTON: f32 = 30.0;
-    pub const TOP_BAR_HEIGHT: f32 = 34.0;
+    pub const TOP_BAR_HEIGHT: f32 = 42.0;
     pub const TRANSPORT_HEIGHT: f32 = 34.0;
     pub const TIMELINE_TOOLBAR_HEIGHT: f32 = 32.0;
     pub const RULER_HEIGHT: f32 = 30.0;
@@ -116,7 +115,9 @@ pub(crate) mod type_size {
     pub const TITLE: f32 = 19.0;
     pub const HEADING: f32 = 15.0;
     pub const BODY: f32 = 13.0;
-    pub const CAPTION: f32 = 11.0;
+    pub const TOOLBAR: f32 = 12.5;
+    pub const MODE: f32 = 12.0;
+    pub const CAPTION: f32 = 11.5;
     pub const MICRO: f32 = 10.0;
     pub const TIMECODE: f32 = 14.0;
     pub const RULER: f32 = 10.0;
@@ -178,9 +179,9 @@ pub(crate) fn caps_label(text: &str, color: egui::Color32) -> egui::text::Layout
         text,
         0.0,
         egui::TextFormat {
-            font_id: medium(type_size::MICRO),
+            font_id: semibold(type_size::MICRO),
             color,
-            extra_letter_spacing: 1.2,
+            extra_letter_spacing: 0.7,
             ..Default::default()
         },
     );
@@ -198,7 +199,7 @@ pub(crate) fn caps_prefix(prefix: &str, rest: &str, color: egui::Color32) -> egu
         rest,
         0.0,
         egui::TextFormat {
-            font_id: medium(type_size::MICRO),
+            font_id: semibold(type_size::MICRO),
             color,
             extra_letter_spacing: 0.0,
             ..Default::default()
@@ -237,27 +238,11 @@ pub(crate) fn paint_caps(
     painter.galley(rect.min, galley, color);
 }
 
-/// Paint the house lighting on a raised surface: a faint sheen falling
-/// from the top plus a 1px specular top edge. Call AFTER the frame's
-/// contents so it overlays the fill (alphas are single-digit; content
-/// remains fully legible).
 pub(crate) fn paint_raised_lighting(painter: &egui::Painter, rect: egui::Rect, corner: f32) {
     if !rect.is_positive() {
         return;
     }
     let painter = painter.with_clip_rect(rect);
-    let sheen_height = (rect.height() * 0.5).min(48.0);
-    let sheen = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), sheen_height));
-    let mut mesh = egui::Mesh::default();
-    let top = egui::Color32::from_white_alpha(8);
-    let bottom = egui::Color32::TRANSPARENT;
-    mesh.colored_vertex(sheen.left_top(), top);
-    mesh.colored_vertex(sheen.right_top(), top);
-    mesh.colored_vertex(sheen.right_bottom(), bottom);
-    mesh.colored_vertex(sheen.left_bottom(), bottom);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    painter.add(mesh);
     painter.hline(
         egui::Rangef::new(rect.left() + corner, rect.right() - corner),
         rect.top() + 0.5,
@@ -271,18 +256,6 @@ pub(crate) fn paint_inset_well(painter: &egui::Painter, rect: egui::Rect, corner
         return;
     }
     let painter = painter.with_clip_rect(rect);
-    let shade_height = 6.0_f32.min(rect.height() * 0.25);
-    let shade = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), shade_height));
-    let mut mesh = egui::Mesh::default();
-    let top = egui::Color32::from_black_alpha(18);
-    let bottom = egui::Color32::TRANSPARENT;
-    mesh.colored_vertex(shade.left_top(), top);
-    mesh.colored_vertex(shade.right_top(), top);
-    mesh.colored_vertex(shade.right_bottom(), bottom);
-    mesh.colored_vertex(shade.left_bottom(), bottom);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    painter.add(mesh);
     painter.hline(
         egui::Rangef::new(rect.left() + corner, rect.right() - corner),
         rect.top() + 0.5,
@@ -323,7 +296,7 @@ pub(crate) fn input_stroke(focused: bool) -> Stroke {
     Stroke::new(
         1.0,
         if focused {
-            color::ACCENT
+            color::FOCUS
         } else {
             color::BORDER_STRONG
         },
@@ -351,10 +324,7 @@ pub(crate) fn install(ctx: &egui::Context) {
             TextStyle::Body,
             FontId::new(type_size::BODY, FontFamily::Proportional),
         ),
-        (
-            TextStyle::Button,
-            FontId::new(type_size::BODY, FontFamily::Proportional),
-        ),
+        (TextStyle::Button, medium(type_size::BODY)),
         (
             TextStyle::Small,
             FontId::new(type_size::CAPTION, FontFamily::Proportional),
@@ -463,7 +433,7 @@ fn visuals() -> Visuals {
     visuals.hyperlink_color = color::ACCENT;
     visuals.faint_bg_color = color::SURFACE;
     visuals.extreme_bg_color = color::CANVAS;
-    visuals.text_edit_bg_color = Some(color::SURFACE);
+    visuals.text_edit_bg_color = Some(color::CANVAS);
     visuals.code_bg_color = color::CANVAS;
     visuals.warn_fg_color = color::STATUS_WARNING;
     visuals.error_fg_color = color::STATUS_DANGER;
@@ -474,7 +444,7 @@ fn visuals() -> Visuals {
         spread: 0,
         color: Color32::from_black_alpha(102),
     };
-    visuals.window_fill = color::SURFACE_ACTIVE;
+    visuals.window_fill = color::SURFACE_RAISED;
     visuals.window_stroke = Stroke::new(1.0, color::BORDER_STRONG);
     visuals.menu_corner_radius = radius::MD;
     visuals.panel_fill = color::PANEL;
@@ -497,30 +467,31 @@ fn visuals() -> Visuals {
         Color32::TRANSPARENT,
         color::BORDER_SUBTLE,
         color::TEXT_SECONDARY,
-        radius::SM,
+        radius::MD,
     );
     visuals.widgets.inactive = widget(
         color::SURFACE,
         color::SURFACE,
         Color32::TRANSPARENT,
         color::TEXT_SECONDARY,
-        radius::SM,
+        radius::MD,
     );
     visuals.widgets.hovered = widget(
         color::SURFACE_RAISED,
         color::SURFACE_RAISED,
-        Color32::TRANSPARENT,
+        color::BORDER_STRONG,
         color::TEXT_PRIMARY,
-        radius::SM,
+        radius::MD,
     );
     visuals.widgets.active = widget(
         color::SURFACE_ACTIVE,
         color::SURFACE_ACTIVE,
-        Color32::TRANSPARENT,
+        color::FOCUS,
         color::TEXT_PRIMARY,
-        radius::SM,
+        radius::MD,
     );
     visuals.widgets.open = visuals.widgets.active;
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0, color::BORDER_STRONG);
     visuals
 }
 
