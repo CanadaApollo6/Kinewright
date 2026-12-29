@@ -101,7 +101,7 @@ pub(crate) fn paint_badge(
     text: String,
     (name, id): (&'static str, u64),
 ) {
-    let width = rect.width() - space::TWO;
+    let width = (rect.width() - space::TWO - space::HALF).max(0.0);
     let mut job = egui::text::LayoutJob::simple(
         text,
         egui::FontId::new(type_size::MICRO, egui::FontFamily::Proportional),
@@ -109,10 +109,11 @@ pub(crate) fn paint_badge(
         width,
     );
     job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
     let galley = painter.layout_job(job);
     let left = rect.right() - space::TWO - galley.size().x;
     let at = egui::pos2(left, rect.top() + space::ONE);
-    let pill = egui::Rect::from_min_size(at, galley.size()).expand(2.0);
+    let pill = egui::Rect::from_min_size(at, galley.size()).expand(space::HALF);
     painter.rect_filled(pill, radius::SM, color::SURFACE_RAISED);
     painter.galley(at, galley, color::TEXT_PRIMARY);
     record_keyed_rect(name, id, pill);

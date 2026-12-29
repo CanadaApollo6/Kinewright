@@ -96,18 +96,30 @@ fn linked_recording_shows_the_filmstrip_only_on_the_picture_track() {
         std::thread::sleep(Duration::from_millis(10));
     };
     in1_shutdown(&mut app);
-    let has_picture = |id| {
-        let (_, clip) = rects
+    let clip_rect = |id| {
+        rects
             .iter()
             .find(|(key, _)| key == &format!("timeline_clip:{id}"))
-            .unwrap();
+            .unwrap()
+            .1
+    };
+    let has_picture = |clip: egui::Rect| {
         output.shapes.iter().any(|item| {
             matches!(&item.shape, egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default()
                 && clip.contains(mesh.calc_bounds().center()))
         })
     };
-    assert!(has_picture(1), "missing picture on the video track");
-    assert!(!has_picture(2), "filmstrip repeated on the sound track");
+    let sound = clip_rect(2);
+    assert!(
+        has_picture(clip_rect(1)),
+        "missing picture on the video track"
+    );
+    assert!(!has_picture(sound), "filmstrip repeated on the sound track");
+    let peaks = output.shapes.iter().filter(|item| {
+        matches!(&item.shape, egui::Shape::LineSegment {points: [a,b], ..}
+            if sound.contains(*a) && sound.contains(*b) && (a.x - b.x).abs() < 0.1 && b.y - a.y > sound.height() * 0.25)
+    }).count();
+    assert!(peaks > 4, "missing waveform on the sound track");
 }
 
 fn painted_onsets(delay: &str, frames: u64, edits: &[AudioEdit]) -> (f32, f32) {

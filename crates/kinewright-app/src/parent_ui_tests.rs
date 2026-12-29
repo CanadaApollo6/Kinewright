@@ -224,7 +224,7 @@ fn clips_of_one_name_on_a_track_are_told_apart() {
 fn a_layer_shows_the_name_of_what_it_follows_beside_its_matte() {
     let mut document = document();
     let visible = egui::Rect::from_min_size(egui::pos2(8.0, 24.0), egui::vec2(400.0, 36.0));
-    let paint = |document: &Document| {
+    let paint = |document: &Document, visible: egui::Rect| {
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -237,17 +237,22 @@ fn a_layer_shows_the_name_of_what_it_follows_beside_its_matte() {
                 paint_clip_badge(&painter, &placed, clip, rect);
             }
         });
-        (
-            crate::theme::painted_text(&output),
-            crate::mixer_ui::take_strip_rects(),
-        )
+        let labels: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|item| match &item.shape {
+                egui::Shape::Text(t) => Some(t.galley.rows[0].text()),
+                _ => None,
+            })
+            .collect();
+        (labels, crate::mixer_ui::take_strip_rects())
     };
     let _ = crate::mixer_ui::take_strip_rects();
-    assert_eq!(paint(&document), (Vec::new(), Vec::new()));
+    assert_eq!(paint(&document, visible), (Vec::new(), Vec::new()));
     follow(HAND, Some(ClipId(3)), Some(0))
         .apply(&mut document)
         .unwrap();
-    assert_eq!(paint(&document).0, ["Parent: V3 \u{b7} Name"]);
+    assert_eq!(paint(&document, visible).0, ["Parent: V3 \u{b7} Name"]);
     let matte = Operation::SetClipTrackMatte {
         clip: HAND,
         matte: Some(kinewright_core::TrackMatte {
@@ -257,7 +262,7 @@ fn a_layer_shows_the_name_of_what_it_follows_beside_its_matte() {
         }),
     };
     matte.apply(&mut document).unwrap();
-    let (text, rects) = paint(&document);
+    let (text, rects) = paint(&document, visible);
     assert_eq!(text, ["Matte: Arm", "Parent: V3 \u{b7} Name"]);
     assert!(
         rects.iter().all(|(_, rect)| visible.contains_rect(*rect)),
@@ -268,6 +273,14 @@ fn a_layer_shows_the_name_of_what_it_follows_beside_its_matte() {
         rects[1].1.left() > visible.left() + 90.0,
         "the clip's own name keeps its room"
     );
+
+    document.tracks[0].name = Some("Foreground".into());
+    document.tracks[2].name = Some("Background".into());
+    let narrow = egui::Rect::from_min_size(visible.min, egui::vec2(220.0, visible.height()));
+    let (text, rects) = paint(&document, narrow);
+    assert!(text[0].starts_with("Matte: F"), "{text:?}");
+    assert!(text[1].starts_with("Parent: B"), "{text:?}");
+    assert!(rects[1].1.right() < rects[0].1.left() && narrow.contains_rect(rects[0].1));
 }
 
 #[test]

@@ -3336,7 +3336,7 @@ fn paint_playhead(painter: &egui::Painter, panel_clip: egui::Rect, rect: egui::R
     let bounds = painter.clip_rect().expand2(egui::vec2(space::TWO, 0.0));
     painter.set_clip_rect(panel_clip.intersect(bounds));
     let edge = egui::Color32::from_black_alpha(217);
-    let top = rect.top() + size::RULER_HEIGHT - space::TWO;
+    let top = rect.top() + size::RULER_HEIGHT - space::HALF - space::THREE;
     let line = [egui::pos2(x, top + 8.0), egui::pos2(x, rect.bottom())];
     painter.line_segment(line, egui::Stroke::new(3.5, edge));
     painter.line_segment(line, egui::Stroke::new(2.0, po0::TEXT));
@@ -3435,7 +3435,7 @@ fn paint_project_marker(
         _ => color::ACCENT,
     };
     let marker_color = token_color;
-    let top = timeline_rect.top() + size::RULER_HEIGHT - space::TWO;
+    let top = timeline_rect.top() + size::RULER_HEIGHT - space::HALF - space::TWO;
     painter.line_segment(
         [
             egui::pos2(x, top),
@@ -3572,8 +3572,8 @@ fn paint_clip(
         clip,
         Some((project_duration, project_fps)),
     );
-    paint_clip_chrome(painter, rect, hovered, selected, dragging);
     paint_derived_markers(painter, clip_bounds, media, asset, shown, rect);
+    paint_clip_chrome(painter, rect, hovered, selected, dragging);
 }
 
 fn paint_clip_name(painter: &egui::Painter, rect: egui::Rect, name: &str, ink: egui::Color32) {
@@ -3601,17 +3601,18 @@ pub(crate) struct ClipLabels {
 
 pub(crate) fn clip_labels(painter: &egui::Painter, clip: &Clip, rect: egui::Rect) -> ClipLabels {
     let mut name = rect.intersect(painter.clip_rect());
-    let mut reserve = |needed: bool| {
-        if !needed || name.width() < 64.0 {
-            return None;
-        }
+    let room = name.width();
+    let show_matte = clip.track_matte.is_some() && room >= 64.0;
+    let show_parent = clip.parent_clip().is_some() && room >= if show_matte { 128.0 } else { 64.0 };
+    let width = room / if show_matte && show_parent { 3.0 } else { 2.0 };
+    let mut reserve = || {
         let mut badge = name;
-        badge.min.x = name.center().x;
+        badge.min.x = name.right() - width;
         name.max.x = badge.left();
-        Some(badge)
+        badge
     };
-    let matte = reserve(clip.track_matte.is_some());
-    let parent = reserve(clip.parent_clip().is_some());
+    let matte = show_matte.then(&mut reserve);
+    let parent = show_parent.then(reserve);
     ClipLabels {
         name,
         matte,
@@ -3758,7 +3759,7 @@ fn paint_generated_clip(
     };
     let label_rect = clip_labels(painter, clip, rect)
         .name
-        .shrink2(egui::vec2(space::TWO, 0.0));
+        .shrink2(egui::vec2(space::TWO + space::HALF, 0.0));
     paint_clip_name(painter, label_rect, label, text_color);
     paint_clip_chrome(painter, rect, hovered, selected, dragging);
 }
@@ -4804,11 +4805,15 @@ fn nearest_snap(raw: i64, candidates: &[i64], pixels_per_frame: f32) -> (i64, Op
 // Tick selection compares exact frame intervals in egui's f32 pixel coordinate space.
 #[allow(clippy::cast_precision_loss)]
 fn tick_density(pixels_per_frame: f32, fps: Rational) -> (i64, i64) {
-    let nominal = i64::from(nominal_fps(fps));
+    let nominal = i64::from(nominal_fps(fps).max(1));
     let candidates = [
         1_i64,
         2,
+        3,
+        4,
         5,
+        6,
+        8,
         10,
         nominal / 2,
         nominal,
@@ -4822,7 +4827,7 @@ fn tick_density(pixels_per_frame: f32, fps: Rational) -> (i64, i64) {
     ];
     let major = candidates
         .into_iter()
-        .filter(|candidate| *candidate > 0)
+        .filter(|&frames| frames > 0 && (nominal % frames == 0 || frames % nominal == 0))
         .find(|candidate| *candidate as f32 * pixels_per_frame >= 72.0)
         .unwrap_or(nominal.saturating_mul(600).max(1));
     let minor = [major / 10, major / 5, major / 2, major]
@@ -5608,12 +5613,15 @@ mod tests {
     // This test checks the same intentional frame-to-pixel projection as tick_density.
     #[allow(clippy::cast_precision_loss)]
     fn ruler_density_keeps_labels_and_minor_ticks_readable() {
-        let fps = Rational::new(30, 1).unwrap();
-        for zoom in [0.25, 1.0, 6.0, 20.0] {
-            let (major, minor) = tick_density(zoom, fps);
-            assert!(major as f32 * zoom >= 72.0);
-            assert!(minor as f32 * zoom >= 8.0);
-            assert!(major >= minor);
+        for rate in [24, 25, 30, 60] {
+            let fps = Rational::new(rate, 1).unwrap();
+            for zoom in [0.25, 0.75, 1.0, 6.0, 20.0] {
+                let (major, minor) = tick_density(zoom, fps);
+                assert!(major as f32 * zoom >= 72.0);
+                assert!(minor as f32 * zoom >= 8.0);
+                assert_eq!(major % minor, 0);
+                assert!(i64::from(rate) % major == 0 || major % i64::from(rate) == 0);
+            }
         }
     }
 
@@ -5638,6 +5646,12 @@ mod tests {
             .map(|mark| mark.shape.visual_bounding_rect())
             .collect();
         assert_eq!(marks.len(), 2);
+        let ruler =
+            egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), size::RULER_HEIGHT));
+        assert!(
+            marks.iter().all(|mark| ruler.contains_rect(*mark)),
+            "{marks:?}"
+        );
         let mut labels = Vec::new();
         for shape in &output.shapes {
             if let egui::Shape::Text(text) = &shape.shape {
