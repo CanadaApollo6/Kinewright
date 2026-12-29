@@ -1533,7 +1533,7 @@ fn add_segment(
         for (offset, ((sample, destination), gain)) in
             samples.iter().zip(wanted.by_ref()).zip(gains).enumerate()
         {
-            if checks.inputs.is_some() && (index + offset) % 2_048 == 0 {
+            if checks.inputs.is_some() && (index + offset).is_multiple_of(2_048) {
                 checks.check()?;
             }
             *destination += sample * gain;
