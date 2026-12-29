@@ -170,7 +170,7 @@ fn model_camera_match_drops_a_stale_frame_revision_selection_or_grant() {
     let dir = TempDirectory::new("camera-stale-match");
     let (mut bench, _) = camera_bench(&dir, false, false);
     for change in ["time", "seek", "revision", "clip", "grant"] {
-        bench.app.focused_mut().selected_clip = Some(MODEL);
+        bench.app.focused_mut().select_clip(MODEL);
         bench.app.focused_mut().position = TimeCode(30);
         let image = start(&mut bench);
         draw(&mut bench, rectangle(image, 0.));
@@ -179,7 +179,7 @@ fn model_camera_match_drops_a_stale_frame_revision_selection_or_grant() {
             "time" => bench.app.focused_mut().position = TimeCode(31),
             "seek" => bench.app.seek_to(TimeCode(30)),
             "revision" => bench.add_marker(),
-            "clip" => bench.app.focused_mut().selected_clip = None,
+            "clip" => bench.app.focused_mut().selection = crate::selection::Selection::Empty,
             "grant" => bench.app.focused().source_admission.revoke_legacy_media(),
             _ => unreachable!(),
         }

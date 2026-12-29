@@ -60,7 +60,7 @@ fn display(dir: &TempDirectory, legacy: bool, nested: bool) -> (Bench, String) {
         bench.app.open_shot(PHONE);
         bench.settle();
     }
-    bench.app.focused_mut().selected_clip = Some(MODEL);
+    bench.app.focused_mut().select_clip(MODEL);
     bench.app.focused_mut().position = TimeCode(30);
     bench.screen.y = 2000.0;
     bind_picture(&mut bench);
@@ -122,7 +122,7 @@ fn model_screen_click_assigns_and_clears_in_one_undo_per_edit() {
             assert_eq!(bench.document(), before);
             assign(&mut bench);
             let shown = bench.document();
-            assert_eq!(bench.app.focused().selected_clip, Some(MODEL));
+            assert_eq!(bench.app.focused().selection.main(), Some(MODEL));
             assert_eq!(
                 bench.app.focused().open_timeline(),
                 if nested { PHONE } else { MAIN_TIMELINE }
@@ -250,7 +250,7 @@ fn model_screen_pending_pick_cannot_follow_a_changed_view_or_grant() {
         hold.wait(1);
         let index = bench.app.focused_project;
         match change {
-            "selection" => bench.app.focused_mut().selected_clip = None,
+            "selection" => bench.app.focused_mut().selection = crate::selection::Selection::Empty,
             "frame" => bench.app.focused_mut().position = TimeCode(35),
             "size" => {
                 let fps = bench.document().fps;
@@ -295,7 +295,7 @@ fn model_screen_pending_pick_cannot_follow_a_changed_view_or_grant() {
         if change == "project" {
             bench.app.focus_project(index);
         }
-        bench.app.focused_mut().selected_clip = Some(MODEL);
+        bench.app.focused_mut().select_clip(MODEL);
         bench.app.focused_mut().position = TimeCode(30);
         drop(hold);
         finish_pick(&mut bench);

@@ -211,11 +211,7 @@ pub(crate) struct ProjectSession {
     pub(crate) next_thread_number: usize,
     pub(crate) pending_timeline_adds: Vec<AssetId>,
     pub(crate) position: TimeCode,
-    /// The main selected clip: the one the inspector shows.
-    pub(crate) selected_clip: Option<ClipId>,
-    /// The clips selected along with it. Read through `selected_clips`.
-    pub(crate) also_selected: crate::selection::AlsoSelected,
-    pub(crate) selected_marker: Option<MarkerId>,
+    pub(crate) selection: crate::selection::Selection,
     pub(crate) selected_asset: Option<AssetId>,
     /// Ephemeral source-monitor cursor in the selected asset's frame domain.
     /// This intentionally never enters the serialized Document.
@@ -530,9 +526,7 @@ impl ProjectSession {
             next_thread_number: 2,
             pending_timeline_adds: Vec::new(),
             position: TimeCode::ZERO,
-            selected_clip: None,
-            also_selected: crate::selection::AlsoSelected::default(),
-            selected_marker: None,
+            selection: crate::selection::Selection::default(),
             selected_asset: None,
             source_position: TimeCode::ZERO,
             source_in: TimeCode::ZERO,

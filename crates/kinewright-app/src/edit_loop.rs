@@ -300,7 +300,7 @@ impl KinewrightApp {
         let project = self.focused();
         let doc = project.view();
         let Some((point, cut)) = point
-            .or_else(|| EditPoint::nearest(doc, project.position, project.selected_clip))
+            .or_else(|| EditPoint::nearest(doc, project.position, project.selection.main()))
             .and_then(|point| Some((point, point.position(doc)?)))
         else {
             self.status = "Loop Cut needs an edit inside the timeline.".into();

@@ -37,7 +37,7 @@ pub(crate) fn bench(kind: ShapeKind, look: &[(&str, i64)], place: &[(&str, i64)]
     let mut bench = Bench::on(document);
     let session = bench.app.focused_mut();
     session.position = TimeCode(30);
-    session.selected_clip = Some(SHAPE);
+    session.select_clip(SHAPE);
     bench
 }
 
@@ -483,7 +483,7 @@ fn a_shape_off_the_playhead_has_no_handles() {
     // The plate is not a shape.
     let session = bench.app.focused_mut();
     session.position = TimeCode(30);
-    session.selected_clip = Some(crate::shapes_ui::tests::PLATE);
+    session.select_clip(crate::shapes_ui::tests::PLATE);
     assert!(bench.app.generated_on_picture().is_none());
 }
 

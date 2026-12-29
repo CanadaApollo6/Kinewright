@@ -27,6 +27,7 @@ use crate::{
     display_text::{DETAIL_CHARS, ROW_CHARS, copyable_label, display_text},
     matte_overlay_ui::{MatteHit, MatteTarget},
     media_workflow::{LutReplacement, paint_source_status, source_display_state},
+    selection::Selection,
     theme::{self, color, size, space, type_size},
     timeline_ui::{is_internal_marker, linked_members, linked_transition_operations},
     viewer_tool::{ToolChoice, ViewerTool},
@@ -1067,7 +1068,8 @@ impl KinewrightApp {
         let code = edits.incident_code();
         let subject = self
             .focused()
-            .selected_clip
+            .selection
+            .main()
             .map_or(IncidentSubject::Project, IncidentSubject::Clip);
         for message in edits.errors {
             self.note_plain(code, subject, message);
@@ -1238,7 +1240,8 @@ impl KinewrightApp {
     pub(crate) fn inspector(&mut self, ui: &mut egui::Ui) {
         if let Some(clip) = self
             .focused()
-            .selected_clip
+            .selection
+            .main()
             .and_then(|id| self.focused().view().clip(id))
             .cloned()
         {
@@ -1258,12 +1261,13 @@ impl KinewrightApp {
                 }
                 ClipContent::Composite(shot) => self.shot_clip_inspector(ui, &clip, *shot),
             }
-        } else if let Some(marker) = self
-            .focused()
-            .selected_marker
-            .and_then(|id| self.focused().view().marker(id))
-            .filter(|marker| !is_internal_marker(marker))
-            .cloned()
+        } else if let Selection::Marker(id) = self.focused().selection
+            && let Some(marker) = self
+                .focused()
+                .view()
+                .marker(id)
+                .filter(|marker| !is_internal_marker(marker))
+                .cloned()
         {
             self.marker_inspector(ui, &marker);
         } else {
@@ -10858,7 +10862,7 @@ mod tests {
 
         let node = MatteTarget::new(clip.id, effect.id);
         let (mut app, _engine) = crate::app::in1_tests::in1_harness(document.clone());
-        app.focused_mut().selected_clip = Some(node.clip);
+        app.focused_mut().select_clip(node.clip);
         app.submit_inspector_edits(edits);
         app.assert_tracking_setup(node, 1);
         assert_eq!(*app.focused().document, document);
@@ -15067,7 +15071,7 @@ pub(crate) mod mo2_parity {
     /// selected); returns what the Core applied and the settled app.
     fn inspector_sends(document: Document, presses: &[&str]) -> (Vec<Operation>, KinewrightApp) {
         let (mut app, _engine) = crate::app::in1_tests::in1_harness(document);
-        app.focused_mut().selected_clip = Some(ClipId(2));
+        app.focused_mut().select_clip(ClipId(2));
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         let mut time = 0.0;
@@ -15339,7 +15343,7 @@ pub(crate) mod mo2_parity {
     }
     fn reviewer2_solid_app() -> (KinewrightApp, egui::Context) {
         let (mut app, _engine) = crate::app::in1_tests::in1_harness(mo2_document(solid_clip()));
-        app.focused_mut().selected_clip = Some(ClipId(2));
+        app.focused_mut().select_clip(ClipId(2));
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         (app, ctx)

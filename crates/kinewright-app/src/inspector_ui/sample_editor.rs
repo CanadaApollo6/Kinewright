@@ -634,9 +634,7 @@ impl KinewrightApp {
             .inner;
         match action {
             Ok(Some(Action::Select(id))) => {
-                let project = self.focused_mut();
-                project.set_selection(Selection::one(id));
-                project.selected_marker = None;
+                self.focused_mut().select_clip(id);
                 ui.ctx().request_repaint();
                 return;
             }

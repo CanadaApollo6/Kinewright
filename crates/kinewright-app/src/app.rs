@@ -43,7 +43,6 @@ use crate::{
     },
     recovery::{RestoreRequest, recovery_damage_observation, recovery_unavailable_observation},
     theme::{self, color, size, space},
-    timeline_ui::is_internal_marker,
     transcript_ui::TranscriptScope,
 };
 
@@ -719,7 +718,7 @@ impl KinewrightApp {
                 .flat_map(|track| &track.clips)
                 .find(|clip| clip.content.title().is_some())
         {
-            project.selected_clip = Some(clip.id);
+            project.selection = crate::selection::Selection::one(clip.id);
         }
         let screenshotting = std::env::var_os("KINEWRIGHT_SCREENSHOT_TO").is_some();
         let assets = project.document.media_pool.clone();
@@ -4212,14 +4211,6 @@ impl KinewrightApp {
                         self.lut_publisher.set_lut_library(&library);
                     }
                     self.projects[project_index].transcript_selection = None;
-                    let selection = self.projects[project_index].selection().still_in(&view);
-                    self.projects[project_index].set_selection(selection);
-                    if self.projects[project_index]
-                        .selected_marker
-                        .is_some_and(|marker| view.marker(marker).is_none_or(is_internal_marker))
-                    {
-                        self.projects[project_index].selected_marker = None;
-                    }
                     if self.projects[project_index]
                         .selected_asset
                         .is_some_and(|asset| doc.asset(asset).is_none())
@@ -4691,7 +4682,7 @@ impl KinewrightApp {
                 ui.close();
                 self.open_export_dialog();
             }
-            let clip = self.focused().selected_clip;
+            let clip = self.focused().selection.main();
             self.transparent_export_menu_item(ui, clip);
         });
     }
@@ -4778,7 +4769,7 @@ impl KinewrightApp {
     /// be applied to.
     pub(crate) fn selected_media_clip(&self) -> Option<kinewright_core::ClipId> {
         let session = self.focused();
-        session.selected_clip.filter(|clip| {
+        session.selection.main().filter(|clip| {
             session
                 .view()
                 .clip(*clip)
@@ -8619,8 +8610,7 @@ pub(crate) mod in1_tests {
     #[test]
     fn in1b_operations_produces_its_declared_code_class_and_severity() {
         let (_fixture, mut app) = in1b_app();
-        app.focused_mut().selected_clip = None;
-        app.focused_mut().selected_marker = None;
+        app.focused_mut().selection = crate::selection::Selection::Empty;
         app.delete_selected();
         let incident = in1b_route_one(&mut app);
         in1b_declares(
@@ -9110,7 +9100,7 @@ pub(crate) mod in1_tests {
     fn in1b_timeline_produces_its_declared_code_class_and_severity() {
         let (_fixture, mut app) = in1b_app();
         let clip = app.focused().document.tracks[0].clips[0].id;
-        app.focused_mut().selected_clip = Some(clip);
+        app.focused_mut().select_clip(clip);
         let mut edits = crate::inspector_ui::InspectorEdits::default();
         edits.set_incident_code(crate::timeline_ui::ROOM_TONE_INCIDENT_CODE);
         edits.push_error("That track has no gap to fill");
@@ -9134,7 +9124,7 @@ pub(crate) mod in1_tests {
     fn in1b_repeated_inspector_messages_collapse_to_one_incident_each() {
         let (_fixture, mut app) = in1b_app();
         let clip = app.focused().document.tracks[0].clips[0].id;
-        app.focused_mut().selected_clip = Some(clip);
+        app.focused_mut().select_clip(clip);
         let mut edits = crate::inspector_ui::InspectorEdits::default();
         edits.push_error("the same refusal");
         edits.push_error("the same refusal");

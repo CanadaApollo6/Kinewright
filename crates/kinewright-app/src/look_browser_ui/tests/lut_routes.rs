@@ -67,7 +67,7 @@ fn click_first(project_first: bool, position: i64, action: &str, deselect: bool)
     theme::install(&ctx);
     app.open_shot(SHOT);
     app.take_timeline_step(&ctx);
-    app.focused_mut().selected_clip = Some(ClipId(10));
+    app.focused_mut().select_clip(ClipId(10));
     app.focused_mut().position = TimeCode(position);
     app.open_look_browser(ClipId(10), Some(EffectId(2)));
     let mut draw = |ui: &mut egui::Ui| app.look_browser(ui.ctx(), || None);
@@ -77,7 +77,7 @@ fn click_first(project_first: bool, position: i64, action: &str, deselect: bool)
     assert!(text.contains("Authored in SDR Rec.709"), "{text}");
     let button = layout_text_position(&output, |text| text == action);
     if deselect {
-        app.focused_mut().selected_clip = None;
+        app.focused_mut().selection = crate::selection::Selection::Empty;
     }
     click_text(&ctx, button, egui::PointerButton::Primary, |ui| {
         app.look_browser(ui.ctx(), || None);

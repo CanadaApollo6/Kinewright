@@ -101,7 +101,7 @@ impl Panel {
     fn seek(&mut self, at: i64, clip: u64) {
         let session = self.app.focused_mut();
         session.position = TimeCode(at);
-        session.selected_clip = Some(ClipId(clip));
+        session.select_clip(ClipId(clip));
     }
 }
 
@@ -253,7 +253,7 @@ fn a_completed_match_cannot_follow_a_changed_selection_or_playback() {
         if play {
             panel.app.playing = true;
         } else {
-            panel.app.focused_mut().selected_clip = Some(ClipId(1));
+            panel.app.focused_mut().select_clip(ClipId(1));
         }
         panel.draw(vec![]);
         panel.app.playing = false;

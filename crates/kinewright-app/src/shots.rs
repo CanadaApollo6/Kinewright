@@ -179,6 +179,7 @@ impl ProjectSession {
         self.build_view();
         self.keep_fitting_tool();
         if self.open_timeline() == open {
+            self.selection = self.selection.still_in(self.view());
             return false;
         }
         self.enter_place(None);
@@ -238,7 +239,7 @@ impl ProjectSession {
             zoom: self.pixels_per_frame,
             zoom_target: self.timeline_zoom_target,
             scroll_target: self.timeline_scroll_target,
-            selection: self.selection(),
+            selection: self.selection.clips_only(),
         };
         self.shots.places.insert(open, place);
         self.shots.path = path;
@@ -258,9 +259,7 @@ impl ProjectSession {
         self.pixels_per_frame = place.zoom;
         self.timeline_zoom_target = place.zoom_target;
         self.timeline_scroll_target = place.scroll_target;
-        let selection = place.selection.still_in(self.view());
-        self.set_selection(selection);
-        self.selected_marker = None;
+        self.selection = place.selection.still_in(self.view());
         self.title_text_draft = None;
         self.title_text_focus = None;
         self.marker_label_draft = None;
@@ -696,7 +695,7 @@ impl KinewrightApp {
             path.push(shot);
         }
         let main = around.first().copied().unwrap_or(select);
-        self.focused_mut().set_selection(Selection::one(main));
+        self.focused_mut().select_clip(main);
         self.focused_mut().shots.wanted = Some(Step {
             path,
             at: Some(at),
@@ -767,7 +766,7 @@ impl KinewrightApp {
             if let Some(clip) = step.select
                 && self.focused().view().clip(clip).is_some()
             {
-                self.focused_mut().set_selection(Selection::one(clip));
+                self.focused_mut().select_clip(clip);
             }
         }
         self.end_stale_gestures(ctx);
@@ -910,10 +909,9 @@ impl KinewrightApp {
             .find(|clip| clip.content.composite() == Some(shot))
             .map(|clip| clip.id);
         if let Some(clip) = clip {
-            session.selected_marker = None;
             session.selected_asset = None;
             session.reconcile_source_state();
-            session.set_selection(Selection::one(clip));
+            session.select_clip(clip);
         }
         session.shots.name_focus = Some((NameField::Inspector, shot));
     }

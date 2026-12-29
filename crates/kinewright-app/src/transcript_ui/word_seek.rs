@@ -109,7 +109,7 @@ fn selected_asset_seeks_each_repeated_word_after_trimming_a_picture_offset() {
     )
     .unwrap();
     let (mut app, _engine) = in1_harness_with_engine(doc, Arc::new(engine));
-    app.focused_mut().selected_clip = Some(ClipId(1));
+    app.focused_mut().select_clip(ClipId(1));
     let analysis = app.focused().analysis();
     analysis.request_transcription(asset.clone());
     let transcript =

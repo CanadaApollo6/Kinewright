@@ -81,7 +81,7 @@ fn model_drag_uses_the_open_shot_and_inverts_parent_crop_and_rotation() {
     bench.settle();
     assert_eq!(bench.app.focused().open_timeline(), shot);
     bench.screen.y = 1600.0;
-    bench.app.focused_mut().selected_clip = Some(MODEL);
+    bench.app.focused_mut().select_clip(MODEL);
     bench.app.focused_mut().position = TimeCode(20);
     key(&mut bench, "x_basis_points");
     let before = bench.document();
@@ -201,7 +201,7 @@ fn model_handles_leave_other_selections_and_playback_alone() {
         (Some(PLATE), 30, image.center()),
         (None, 30, image.center()),
     ] {
-        bench.app.focused_mut().selected_clip = clip;
+        bench.app.focused_mut().selection = crate::selection::Selection::of(clip);
         bench.app.focused_mut().position = TimeCode(at);
         bench.app.playing = true;
         bench.frame(vec![egui::Event::PointerMoved(pos), wheel(1.0)], viewer);
@@ -335,7 +335,7 @@ fn model_with_held_height(initial: i64) -> kinewright_core::Document {
 #[test]
 fn horizontal_model_drag_preserves_the_held_vertical_channel() {
     let mut bench = Bench::on(model_with_held_height(5000));
-    bench.app.focused_mut().selected_clip = Some(MODEL);
+    bench.app.focused_mut().select_clip(MODEL);
     bench.app.focused_mut().position = TimeCode(30);
     bench.screen.y = 1_600.;
     let before = bench.document();
@@ -368,7 +368,7 @@ fn a_model_drag_against_the_vertical_limit_only_changes_the_horizontal_position(
     .apply(&mut doc)
     .unwrap();
     let mut bench = Bench::on(doc);
-    bench.app.focused_mut().selected_clip = Some(MODEL);
+    bench.app.focused_mut().select_clip(MODEL);
     bench.app.focused_mut().position = TimeCode(30);
     bench.screen.y = 1_600.;
     let before = bench.document();

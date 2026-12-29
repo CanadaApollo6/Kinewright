@@ -404,7 +404,7 @@ impl KinewrightApp {
         let elsewhere = (shapes.drawing.as_ref()).is_some_and(|drawing| drawing.timeline != open)
             || (shapes.drag.as_ref()).is_some_and(|drag| {
                 drag.timeline != open
-                    || session.selected_clip != Some(drag.clip.id)
+                    || session.selection.main() != Some(drag.clip.id)
                     || session.view().clip(drag.clip.id).is_none()
             });
         if escaped_or_left(ctx) || elsewhere || !pictured {

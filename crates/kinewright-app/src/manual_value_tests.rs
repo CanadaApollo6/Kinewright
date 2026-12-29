@@ -969,7 +969,7 @@ fn copied_clips_are_let_go_when_a_studio_view_changes_what_they_use() {
     };
     kinewright_core::apply_batch(&mut document, &[solid(1), solid(2), matte]).unwrap();
     let mut f = Fixture::with_document(document);
-    f.app.focused_mut().selected_clip = Some(ClipId(1));
+    f.app.focused_mut().select_clip(ClipId(1));
     assert!(f.app.copy_selected_clips(&f.ctx));
 
     let install = |f: &mut Fixture, change: Option<Operation>| {
@@ -1014,7 +1014,7 @@ fn a_duplicate_dropped_by_a_full_queue_can_be_made_again() {
             .send_manual_command(Command::Do(param(-i64::try_from(value).unwrap())))
             .unwrap();
     }
-    f.app.focused_mut().selected_clip = Some(ClipId(1));
+    f.app.focused_mut().select_clip(ClipId(1));
     f.app.duplicate_selected_clips();
     assert!(f.app.status.contains("Too many edits"), "{}", f.app.status);
     f.finish();
@@ -1612,8 +1612,7 @@ fn a_paste_dropped_by_recovery_does_not_hold_up_the_next() {
 
 /// Duplicate the first clip and say what the status line shows.
 fn duplicated(app: &mut KinewrightApp) -> String {
-    let selection = crate::selection::Selection::one(ClipId(1));
-    app.focused_mut().set_selection(selection);
+    app.focused_mut().select_clip(ClipId(1));
     app.duplicate_selected_clips();
     app.status.clone()
 }

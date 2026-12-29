@@ -1192,7 +1192,7 @@ impl KinewrightApp {
         match generated_clip_placement(
             session.view(),
             adjustment,
-            session.selected_clip,
+            session.selection.main(),
             session.position,
             session.source_video_target,
         ) {
@@ -1241,7 +1241,7 @@ impl KinewrightApp {
     pub(crate) fn split_at_playhead(&mut self) {
         let position = self.focused().position;
         let document = Arc::clone(self.focused().view());
-        let Some(clip) = clip_to_split(&document, self.focused().selected_clip, position) else {
+        let Some(clip) = clip_to_split(&document, self.focused().selection.main(), position) else {
             // Appendix B row 119, amended by erratum `IN1b`-C-R41: the site
             // fires because there is no clip.
             self.note_label(
@@ -1268,18 +1268,18 @@ impl KinewrightApp {
             self.cut_selected_transcript_words();
             return;
         }
-        let selected_marker = self.focused().selected_marker;
-        if selected_marker.is_some_and(|id| {
-            self.focused()
+        if let Selection::Marker(marker) = self.focused().selection {
+            if self
+                .focused()
                 .view()
-                .marker(id)
+                .marker(marker)
                 .is_some_and(is_internal_marker)
-        }) {
-            self.focused_mut().selected_marker = None;
-        }
-        if let Some(marker) = self.focused().selected_marker {
-            self.send_operation(Operation::RemoveMarker { marker });
-            return;
+            {
+                self.focused_mut().selection = Selection::Empty;
+            } else {
+                self.send_operation(Operation::RemoveMarker { marker });
+                return;
+            }
         }
         self.delete_selected_clips(self.ripple_mode);
     }
@@ -1289,7 +1289,7 @@ impl KinewrightApp {
     }
 
     pub(crate) fn delete_selected_clips(&mut self, ripple: bool) {
-        let Some(clip) = self.focused().selected_clip else {
+        let Some(clip) = self.focused().selection.main() else {
             // Appendix B row 120, amended by erratum `IN1b`-C-R41: the site
             // fires because nothing is selected.
             self.note_label(
@@ -1302,7 +1302,7 @@ impl KinewrightApp {
         let session = self.focused();
         match crate::selection::delete_operations(
             session.view(),
-            &session.selection(),
+            &session.selection,
             ripple,
             session.position,
         ) {
@@ -1335,8 +1335,7 @@ impl KinewrightApp {
             color_token: u8::try_from(id.0.saturating_sub(1) % u64::from(MARKER_COLOR_TOKEN_COUNT))
                 .expect("marker color token is bounded by a u8 constant"),
         };
-        self.focused_mut().selected_marker = Some(id);
-        self.focused_mut().selected_clip = None;
+        self.focused_mut().selection = Selection::Marker(id);
         self.send_operation(Operation::AddMarker { marker });
     }
 
@@ -1588,8 +1587,7 @@ impl KinewrightApp {
         self.projects[project_index].show_speed = show_speed;
 
         let document = Arc::clone(self.focused().view());
-        let mut selection = self.focused().selection();
-        let mut selected_marker = self.focused().selected_marker;
+        let mut selection = self.focused().selection.clone();
         let mut selected_asset = self.focused().selected_asset;
         let mut title_text_focus = self.focused().title_text_focus;
         if document.tracks.is_empty() {
@@ -2043,7 +2041,6 @@ impl KinewrightApp {
                                 }
                                 if lane.clicked() {
                                     selection = Selection::one(clip.id);
-                                    selected_marker = None;
                                     selected_asset = asset.map(|asset| asset.id);
                                     // N5 K4: a diamond click focuses its key
                                     // in the keyframe editor.
@@ -2269,15 +2266,13 @@ impl KinewrightApp {
                                             frame_at,
                                         );
                                     }
-                                    selected_marker = None;
                                 }
                             }
                             if body.clicked() {
                                 let pick = Pick::from_modifiers(ui.input(|input| input.modifiers));
                                 selection = selection.clicked(&document, clip.id, pick);
-                                selected_marker = None;
                                 selected_asset = selection
-                                    .main
+                                    .main()
                                     .and_then(|clip| document.clip(clip))
                                     .filter(|clip| clip.content.references_asset())
                                     .map(|clip| clip.asset);
@@ -2288,7 +2283,6 @@ impl KinewrightApp {
                                 && !selection.with_links(&document).contains(&clip.id)
                             {
                                 selection = Selection::one(clip.id);
-                                selected_marker = None;
                                 selected_asset = asset.map(|asset| asset.id);
                             }
                             if body.double_clicked()
@@ -2588,13 +2582,13 @@ impl KinewrightApp {
                                 frame_at,
                             );
                         }
-                        if response.clicked() || response.drag_started() {
-                            selected_marker = Some(marker.id);
-                            selection = Selection::default();
+                        if response.clicked()
+                            || response.drag_started()
+                            || response.secondary_clicked()
+                        {
+                            selection = Selection::Marker(marker.id);
                         }
                         if response.secondary_clicked() {
-                            selected_marker = Some(marker.id);
-                            selection = Selection::default();
                             pending_operations =
                                 Some(vec![Operation::RemoveMarker { marker: marker.id }]);
                         }
@@ -2603,7 +2597,7 @@ impl KinewrightApp {
                             rect,
                             marker.position.0,
                             marker.color_token,
-                            selected_marker == Some(marker.id),
+                            selection == Selection::Marker(marker.id),
                             drag.held == Some(DragTarget::Marker(marker.id)),
                             pixels_per_frame,
                         );
@@ -2670,8 +2664,7 @@ impl KinewrightApp {
                         // Empty lane space lets go of the selection. The ruler
                         // only moves the playhead.
                         if pointer.y >= rect.top() + size::RULER_HEIGHT {
-                            selection = Selection::default();
-                            selected_marker = None;
+                            selection = Selection::Empty;
                         }
                     }
 
@@ -2685,9 +2678,8 @@ impl KinewrightApp {
                         );
                         if boxing.released {
                             selection = selection.boxed(&boxing.clips, adding);
-                            selected_marker = None;
                             selected_asset = selection
-                                .main
+                                .main()
                                 .and_then(|clip| document.clip(clip))
                                 .filter(|clip| clip.content.references_asset())
                                 .map(|clip| clip.asset);
@@ -2811,8 +2803,7 @@ impl KinewrightApp {
         let session = &mut self.projects[project_index];
         let previous_selected_asset = session.selected_asset;
         session.position = playhead_position;
-        session.set_selection(selection);
-        session.selected_marker = selected_marker;
+        session.selection = selection;
         session.selected_asset = selected_asset;
         if previous_selected_asset != selected_asset {
             if let Some(asset_id) = selected_asset {
@@ -5135,7 +5126,7 @@ impl KinewrightApp {
     /// AU5 §6.4 rule 129: why the `Room tone` button is grey, if it is.
     pub(crate) fn room_tone_block(&self) -> Option<&'static str> {
         let session = self.focused();
-        let Some(clip) = session.selected_clip else {
+        let Some(clip) = session.selection.main() else {
             return Some(ROOM_TONE_NEEDS_CLIP);
         };
         if room_tone_target(session.view(), clip, session.position).is_none() {
@@ -5171,7 +5162,7 @@ impl KinewrightApp {
     /// stays the envelope's (AU4 §5.1 rule 105).
     fn plan_room_tone_fill(&self, edits: &mut InspectorEdits) -> Option<RoomToneCaptureJob> {
         let session = self.focused();
-        let Some(clip) = session.selected_clip else {
+        let Some(clip) = session.selection.main() else {
             edits.push_error(ROOM_TONE_NEEDS_CLIP);
             return None;
         };
@@ -9031,7 +9022,7 @@ pub(crate) mod mo2_tests {
         (document.resolution, document.duration) = ((320, 180), TimeCode(40));
         let selected = document.tracks[0].clips[0].id;
         let (mut app, _engine) = in1_harness(document);
-        app.focused_mut().selected_clip = Some(selected);
+        app.focused_mut().select_clip(selected);
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         let (mut time, from) = (0.0, app.focused().revision);
@@ -9198,7 +9189,7 @@ pub(crate) mod mo2_tests {
         let original = document.clone();
         let selected = document.tracks[0].clips[0].id;
         let (mut app, _engine) = in1_harness(document);
-        app.focused_mut().selected_clip = Some(selected);
+        app.focused_mut().select_clip(selected);
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         let mut time = 0.0;

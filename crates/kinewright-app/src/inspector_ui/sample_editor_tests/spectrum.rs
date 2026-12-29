@@ -217,7 +217,7 @@ fn stale_spectral_reads_and_checked_edits_do_not_follow_a_new_target() {
     let mut ui = Inspector::new(whistle);
     ui.start_click("Spectral repair");
     drop(std::mem::take(&mut ui.app.media_workers));
-    ui.app.focused_mut().selected_clip = Some(AUDIO);
+    ui.app.focused_mut().select_clip(AUDIO);
     assert!(!plot_visible(&mut ui));
     ui.click("Spectral repair");
     draw(&mut ui);
@@ -269,7 +269,7 @@ fn studio_repairs_the_admitted_recording_even_after_its_locator_changes() {
     }
     drop(std::mem::take(&mut ui.app.media_workers));
     ui.settle();
-    ui.app.focused_mut().selected_clip = Some(AUDIO);
+    ui.app.focused_mut().select_clip(AUDIO);
     ui.convert();
     assert_eq!(ui.audio(0).decoded_frames, 24_000);
     ui.click("Spectral repair");
@@ -572,7 +572,7 @@ fn replacement_does_not_follow_a_toggle_into_undo_redo_or_another_selection() {
     assert_field(&mut ui, "spectral_db", "30.0");
     ui.enter("spectral_db", "12.");
     ui.click("Enable");
-    ui.app.focused_mut().selected_clip = Some(AUDIO);
+    ui.app.focused_mut().select_clip(AUDIO);
     assert!(!plot_visible(&mut ui));
     ui.click("Spectral repair");
     assert_field(&mut ui, "spectral_db", "30.0");

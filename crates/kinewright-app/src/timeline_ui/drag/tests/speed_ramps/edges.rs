@@ -304,7 +304,7 @@ fn a_clip_with_a_curve_shows_no_constant_speed() {
 fn muted_is_shown_only_for_a_clip_whose_sound_is_muted() {
     let muted = |document: Document| {
         let mut bench = Bench::new(document);
-        bench.app.focused_mut().selected_clip = Some(ClipId(1));
+        bench.app.focused_mut().select_clip(ClipId(1));
         let painted = bench.painted(true);
         assert!(!painted.iter().any(|text| text.contains("1.00x ")));
         painted.iter().any(|text| text == "Muted")

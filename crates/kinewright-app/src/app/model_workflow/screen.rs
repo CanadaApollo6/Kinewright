@@ -149,7 +149,8 @@ impl KinewrightApp {
                     Ok(None) => session.models.cancel_pick(),
                     Err(error) => {
                         let subject = session
-                            .selected_clip
+                            .selection
+                            .main()
                             .map_or(IncidentSubject::Project, IncidentSubject::Clip);
                         session.models.cancel_pick();
                         self.note_label(LabelIncident::Media, subject, error.to_string());
@@ -164,7 +165,7 @@ impl KinewrightApp {
         let State::Queued(pixel) = pick.state else {
             return;
         };
-        let Some(clip) = pick.target.selection.main else {
+        let Some(clip) = pick.target.selection.main() else {
             return;
         };
         let view = Arc::clone(&pick.target.view);

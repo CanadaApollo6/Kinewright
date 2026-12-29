@@ -206,7 +206,7 @@ impl KinewrightApp {
             return;
         };
         let clip_id = browser.clip;
-        if self.focused().selected_clip != Some(clip_id)
+        if self.focused().selection.main() != Some(clip_id)
             || browser.context != self.lut_edit_context()
         {
             self.look_browser = None;

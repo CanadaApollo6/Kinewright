@@ -100,7 +100,7 @@ impl Bench {
     /// A project with clips 1 and 2 made into a shot. Returns the shot.
     pub(crate) fn with_shot() -> (Self, CompositeId) {
         let mut bench = Self::new();
-        bench.app.focused_mut().selected_clip = Some(ClipId(1));
+        bench.app.focused_mut().select_clip(ClipId(1));
         bench.app.make_composite_shot();
         bench.settle();
         let shot = bench.real().composites[0].id;
@@ -391,7 +391,12 @@ fn work_that_finishes_late_reaches_the_timeline_it_was_planned_for() {
 fn a_new_shot_is_selected_and_its_name_is_ready_to_edit() {
     let (mut bench, shot) = Bench::with_shot();
     assert_eq!(bench.real().composite_name(shot), Some("Composite shot 1"));
-    let selected = bench.app.focused().selected_clip.expect("it is selected");
+    let selected = bench
+        .app
+        .focused()
+        .selection
+        .main()
+        .expect("it is selected");
     assert_eq!(
         bench.view().clip(selected).unwrap().content.composite(),
         Some(shot)
@@ -424,7 +429,7 @@ fn a_new_shot_is_selected_and_its_name_is_ready_to_edit() {
 #[test]
 fn a_shot_opens_at_the_moment_shown_and_stepping_out_returns_to_where_the_person_was() {
     let (mut bench, shot) = Bench::with_shot();
-    let shown = bench.app.focused().selected_clip.unwrap();
+    let shown = bench.app.focused().selection.main().unwrap();
     // The shot starts at frame 60 of the main timeline.
     bench.app.focused_mut().position = TimeCode(75);
     bench.app.open_shot_in_clip(shown);
@@ -443,7 +448,7 @@ fn a_shot_opens_at_the_moment_shown_and_stepping_out_returns_to_where_the_person
     bench.app.take_timeline_step(&bench.ctx);
     assert_eq!(bench.app.focused().open_timeline(), MAIN_TIMELINE);
     assert_eq!(bench.app.focused().position, TimeCode(75));
-    assert_eq!(bench.app.focused().selected_clip, Some(shown));
+    assert_eq!(bench.app.focused().selection.main(), Some(shown));
 
     // From the media bin there is no moment to match, so it opens as it was.
     bench.open(shot);
@@ -515,10 +520,10 @@ fn saving_while_a_shot_is_open_writes_the_main_timeline() {
 fn when_the_open_shot_goes_the_person_is_back_on_the_nearest_timeline_left() {
     let (mut bench, outer) = Bench::with_shot();
     bench.open(outer);
-    bench.app.focused_mut().selected_clip = Some(bench.view().tracks[0].clips[0].id);
+    bench.app.focused_mut().selection = Selection::one(bench.view().tracks[0].clips[0].id);
     bench.app.make_composite_shot();
     bench.settle();
-    let inner_clip = bench.app.focused().selected_clip.unwrap();
+    let inner_clip = bench.app.focused().selection.main().unwrap();
     let inner = bench
         .view()
         .clip(inner_clip)
@@ -756,7 +761,7 @@ fn a_shot_without_its_sound_offers_to_add_it() {
 #[test]
 fn breaking_apart_restores_the_clips_or_says_why_it_cannot() {
     let (mut bench, _) = Bench::with_shot();
-    let shown = bench.app.focused().selected_clip.unwrap();
+    let shown = bench.app.focused().selection.main().unwrap();
     bench.app.send_operation(Operation::SetClipSpeed {
         clip: shown,
         speed_percent: 200,
@@ -792,7 +797,7 @@ fn breaking_apart_restores_the_clips_or_says_why_it_cannot() {
 #[test]
 fn breaking_a_followed_shot_lets_its_layers_go() {
     let (mut bench, _) = Bench::with_shot();
-    let shown = bench.app.focused().selected_clip.unwrap();
+    let shown = bench.app.focused().selection.main().unwrap();
     let track = bench.view().next_track_id().unwrap();
     let layer = bench.view().next_clip_id().unwrap();
     bench.app.send_operations(vec![
@@ -829,10 +834,10 @@ fn breaking_a_followed_shot_lets_its_layers_go() {
 fn the_breadcrumb_steps_out_to_the_part_clicked() {
     let (mut bench, outer) = Bench::with_shot();
     bench.open(outer);
-    bench.app.focused_mut().selected_clip = Some(bench.view().tracks[0].clips[0].id);
+    bench.app.focused_mut().selection = Selection::one(bench.view().tracks[0].clips[0].id);
     bench.app.make_composite_shot();
     bench.settle();
-    let inner = bench.app.focused().selected_clip.unwrap();
+    let inner = bench.app.focused().selection.main().unwrap();
     bench.app.open_shot_in_clip(inner);
     bench.app.take_timeline_step(&bench.ctx);
     assert_eq!(bench.app.focused().open_path().len(), 2);
@@ -849,7 +854,7 @@ fn every_panel_draws_the_open_shot() {
     bench.frame(Vec::new(), KinewrightApp::media_bin);
     bench.frame(Vec::new(), KinewrightApp::inspector_dock);
     bench.open(shot);
-    bench.app.focused_mut().selected_clip = Some(bench.view().tracks[0].clips[0].id);
+    bench.app.focused_mut().selection = Selection::one(bench.view().tracks[0].clips[0].id);
     bench.app.material_tab = MaterialTab::Mixer;
     bench.frame(Vec::new(), KinewrightApp::timeline);
     let clip = bench.view().tracks[0].clips[0].id;

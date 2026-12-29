@@ -480,7 +480,7 @@ impl KinewrightApp {
                         project.view(),
                         &transcript,
                         index,
-                        project.selected_clip,
+                        project.selection.main(),
                     ) {
                         self.seek_to(position);
                     }
@@ -671,7 +671,8 @@ impl KinewrightApp {
 
     fn selected_transcript_asset(&self) -> Option<&MediaAsset> {
         self.focused()
-            .selected_clip
+            .selection
+            .main()
             .and_then(|clip| self.focused().view().clip(clip))
             .and_then(|clip| self.focused().document.asset(clip.asset))
             .or_else(|| {

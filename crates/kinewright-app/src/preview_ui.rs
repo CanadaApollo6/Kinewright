@@ -1204,7 +1204,7 @@ impl KinewrightApp {
     pub(crate) fn clip_on_picture(&self) -> Option<(&Clip, TimeCode)> {
         let session = self.focused();
         let document = session.view();
-        let clip = session.selected_clip.and_then(|id| document.clip(id))?;
+        let clip = session.selection.main().and_then(|id| document.clip(id))?;
         let local = TimeCode(session.position.0 - clip.timeline_start.0);
         let duration = document.clip_duration(clip).ok()?;
         let on_video = (document.tracks.iter())
@@ -1471,7 +1471,7 @@ impl KinewrightApp {
         }
         let mut context = matte_overlay_context_for(
             session.view(),
-            session.selected_clip,
+            session.selection.main(),
             session.position,
             target,
             session.id,
@@ -2982,7 +2982,7 @@ pub(crate) mod mo2_tests {
         at: i64,
     ) {
         app.projects[0].document = Arc::new(document);
-        app.projects[0].selected_clip = clip;
+        app.projects[0].selection = crate::selection::Selection::of(clip);
         app.projects[0].position = TimeCode(at);
     }
 

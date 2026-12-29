@@ -5,7 +5,8 @@ use crate::{app::KinewrightApp, graphic_copy_ui::tests::Bench, shapes_ui::tests:
 fn selected(bench: &Bench) -> &Clip {
     let session = bench.app.focused();
     let id = session
-        .selected_clip
+        .selection
+        .main()
         .unwrap_or_else(|| panic!("nothing selected after {}", bench.app.status));
     session.view().clip(id).unwrap()
 }
@@ -473,7 +474,7 @@ fn the_emitter_only_responds_on_the_active_selected_clip() {
     }
     let session = bench.app.focused_mut();
     session.position = TimeCode(20);
-    session.selected_clip = Some(crate::shapes_ui::tests::PLATE);
+    session.select_clip(crate::shapes_ui::tests::PLATE);
     bench.frame(Vec::new(), viewer);
     assert!(bench.rect("particle_emitter").is_none());
 }

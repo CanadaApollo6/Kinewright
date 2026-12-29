@@ -119,7 +119,12 @@ fn bench() -> Bench {
 }
 
 pub(crate) fn drawn_shape(bench: &Bench) -> Clip {
-    let selected = bench.app.focused().selected_clip.expect("it is selected");
+    let selected = bench
+        .app
+        .focused()
+        .selection
+        .main()
+        .expect("it is selected");
     bench.app.focused().view().clip(selected).unwrap().clone()
 }
 
@@ -152,7 +157,7 @@ fn with_card(name: &str) -> Bench {
     .unwrap();
     let mut bench = Bench::on(document);
     let session = bench.app.focused_mut();
-    session.selected_clip = Some(PLATE);
+    session.select_clip(PLATE);
     session.position = TimeCode(10);
     bench.show_picture([640, 360]);
     bench

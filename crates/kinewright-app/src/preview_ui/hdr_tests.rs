@@ -307,7 +307,7 @@ fn matte_and_qc_textures_replace_the_picture_and_its_transform_together() {
     let (_root, mut app, ctx) = viewer(document);
     bind(&mut app, &ctx);
     let picture = app.program_picture().unwrap().0;
-    app.focused_mut().selected_clip = Some(ClipId(1));
+    app.focused_mut().select_clip(ClipId(1));
     app.matte_overlay
         .report_expanded(MatteTarget::new(ClipId(1), effect));
     app.matte_overlay.set_matte_view(true);
