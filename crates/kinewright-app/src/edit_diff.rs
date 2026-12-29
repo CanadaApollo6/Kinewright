@@ -118,26 +118,18 @@ pub(crate) fn changed_project_spans(old: &Document, new: &Document) -> Vec<Chang
                 push(seam, seam, ChangeKinds::REMOVED);
             }
             Some(new_entry) => {
-                let content_equal = clip_content_equal(old_entry.clip, new_entry.clip);
-                let same_track = old_entry.track == new_entry.track;
-                if content_equal
-                    && same_track
-                    && old_entry.clip.timeline_start == new_entry.clip.timeline_start
-                {
-                    continue;
-                }
-                if content_equal
-                    && same_track
-                    && track_index.shift_attributable_to_ripple(old_entry, new_entry)
-                {
-                    continue;
-                }
                 let kinds = classify_clip_delta(
                     old_entry.track,
                     old_entry.clip,
                     new_entry.track,
                     new_entry.clip,
                 );
+                if kinds == ChangeKinds::MOVED
+                    && old_entry.track == new_entry.track
+                    && track_index.shift_attributable_to_ripple(old_entry, new_entry)
+                {
+                    continue;
+                }
                 push(new_entry.clip.timeline_start.0, new_entry.end, kinds);
             }
         }
@@ -298,6 +290,11 @@ struct DeltaPrefix {
     max_delta: i64,
 }
 
+#[cfg(test)]
+thread_local! {
+    static DELTA_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl DeltaPrefix {
     fn push_removed(&mut self, old_end: i64, old_len: i64) {
         if old_len != 0 {
@@ -356,6 +353,8 @@ impl DeltaPrefix {
     }
 
     fn length_delta_before(&self, old_cutoff: i64, new_cutoff: i64) -> i64 {
+        #[cfg(test)]
+        DELTA_QUERIES.set(DELTA_QUERIES.get() + 1);
         let mut delta = prefix_sum_at(&self.added_prefix, new_cutoff)
             .saturating_sub(prefix_sum_at(&self.removed_prefix, old_cutoff));
         if !self.monotone_trims.is_empty() {
@@ -654,27 +653,6 @@ fn build_prefix_sums(events: &mut Vec<(i64, i64)>) {
 fn prefix_sum_at(prefix: &[(i64, i64)], cutoff: i64) -> i64 {
     let idx = prefix.partition_point(|&(at, _)| at <= cutoff);
     idx.checked_sub(1).map_or(0, |i| prefix[i].1)
-}
-
-/// Everything that affects rendered output, ignoring absolute position.
-fn clip_content_equal(left: &Clip, right: &Clip) -> bool {
-    left.asset == right.asset
-        && left.source_range == right.source_range
-        && left.content == right.content
-        && left.effects == right.effects
-        && left.transition_in == right.transition_in
-        && left.speed_percent == right.speed_percent
-        && left.time_remap == right.time_remap
-        && left.picture_only == right.picture_only
-        && left.audio_gain_tenth_db == right.audio_gain_tenth_db
-        && left.audio_fade_in_frames == right.audio_fade_in_frames
-        && left.audio_fade_out_frames == right.audio_fade_out_frames
-        && left.audio_gain_curve == right.audio_gain_curve
-        && left.blend_mode == right.blend_mode
-        && left.track_matte == right.track_matte
-        && left.parent == right.parent
-        && left.enabled == right.enabled
-        && left.enabled_curve == right.enabled_curve
 }
 
 fn curve_span(curve: &AutomationCurve, duration: i64) -> (i64, i64) {
@@ -1109,12 +1087,14 @@ mod tests {
         let mut new = old.clone();
         new.tracks[0].clips[1].picture_only = true;
         let spans = changed_project_spans(&old, &new);
-        assert_eq!(spans.len(), 1);
-        assert_eq!(spans[0].kinds, ChangeKinds::AUDIO);
-        assert!(!clip_content_equal(
-            &old.tracks[0].clips[1],
-            &new.tracks[0].clips[1]
-        ));
+        assert_eq!(
+            spans,
+            vec![ChangedSpan {
+                start: TimeCode(100),
+                end: TimeCode(200),
+                kinds: ChangeKinds::AUDIO,
+            }]
+        );
     }
 
     #[test]
@@ -1644,15 +1624,14 @@ mod tests {
 
     #[test]
     fn many_tracks_with_unmatched_moves_avoid_quadratic_cross_track_scan() {
+        const TRACKS: i64 = 256;
         let mut old = fixture();
         let template = old.tracks[0].clips[0].clone();
-        old.media_pool[0].duration = TimeCode(100_000);
         old.tracks.clear();
         let mut next_clip = 1_u64;
-        for t in 1_u64..=256 {
-            let mut clips = Vec::with_capacity(129);
-            for i in 0_i64..129 {
-                let start = i * 10;
+        for t in 1..=TRACKS {
+            let mut clips = Vec::new();
+            for start in [0, 10, 20, 10 * (t + 2)] {
                 clips.push(Clip {
                     id: ClipId(next_clip),
                     timeline_start: TimeCode(start),
@@ -1662,30 +1641,51 @@ mod tests {
                 next_clip += 1;
             }
             old.tracks.push(Track {
-                id: TrackId(t),
+                id: TrackId(u64::try_from(t).unwrap()),
                 kind: TrackKind::Video,
                 name: None,
                 sync_lock: true,
                 clips,
             });
         }
-        old.duration = TimeCode(1_290);
+        old.duration = TimeCode(10 * (TRACKS + 2) + 8);
         let mut new = old.clone();
         for track in &mut new.tracks {
             track.clips.remove(0);
-            for clip in &mut track.clips {
-                clip.timeline_start = TimeCode(clip.timeline_start.0 + 1);
-            }
+            track.clips[0].timeline_start = TimeCode(9);
+            track.clips[1].timeline_start = TimeCode(19);
+            track.clips[2].timeline_start.0 += 1;
         }
-        new.duration = TimeCode(1_291);
+        new.duration.0 += 1;
 
-        let started = std::time::Instant::now();
+        DELTA_QUERIES.set(0);
         let spans = changed_project_spans(&old, &new);
-        let elapsed = started.elapsed();
-        assert!(!spans.is_empty());
+        let queries = DELTA_QUERIES.get();
+
+        let mut expected = vec![ChangedSpan {
+            start: TimeCode(0),
+            end: TimeCode(0),
+            kinds: ChangeKinds::REMOVED,
+        }];
+        let shared_starts = [9, 19];
+        let distinct_starts = (31..new.duration.0).step_by(10);
+        for start in shared_starts.into_iter().chain(distinct_starts) {
+            expected.push(ChangedSpan {
+                start: TimeCode(start),
+                end: TimeCode(start + 8),
+                kinds: ChangeKinds::MOVED,
+            });
+        }
+        assert_eq!(spans, expected);
+
+        let tracks = new.tracks.len();
+        let moves: usize = new.tracks.iter().map(|track| track.clips.len()).sum();
+        let track_and_project_queries = 2 * moves;
+        let candidate_queries_for_shared_shifts = shared_starts.len() * tracks;
+        let budget = track_and_project_queries + candidate_queries_for_shared_shifts;
         assert!(
-            elapsed < std::time::Duration::from_millis(500),
-            "256-track cross-track diff should stay fast without scanning all tracks, took {elapsed:?}"
+            (1..=budget).contains(&queries),
+            "{queries} delta queries for {moves} moves on {tracks} tracks"
         );
     }
 }
