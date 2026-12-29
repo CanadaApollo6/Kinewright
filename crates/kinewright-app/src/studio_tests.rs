@@ -738,6 +738,53 @@ fn audio_frequency(samples: &[f32]) -> f64 {
 }
 
 #[test]
+fn the_timestamp_keeps_the_note_field_and_clock_still() {
+    let fps = kinewright_core::Rational::new(30, 1).unwrap();
+    for themed in [true, false] {
+        let ctx = egui::Context::default();
+        if themed {
+            theme::install(&ctx);
+        }
+        let mut reference = None;
+        for (second, label) in [
+            (0, "00:00"),
+            (671, "11:11"),
+            (1356, "22:36"),
+            (2097, "34:57"),
+            (2939, "48:59"),
+        ] {
+            let mut note = 0.0;
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.horizontal(|ui| {
+                    time_chip(ui, TimeCode(second * 30), fps, Some('B'));
+                    note = ui.cursor().left();
+                });
+                timecode_block(ui, label, "00", "of 59:59");
+            });
+            let width = |text: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::epaint::Shape::Text(t) if t.galley.text() == text => {
+                            Some(t.galley.size().x)
+                        }
+                        _ => None,
+                    })
+                    .expect("visible timestamp")
+            };
+            let layout = [
+                note,
+                width(&format!("@ {label} on B")),
+                width(&format!("{label}:00")),
+            ]
+            .map(f32::to_bits);
+            assert_eq!(layout, *reference.get_or_insert(layout), "{label}");
+        }
+    }
+}
+
+#[test]
 fn s3_layout_roundtrip() {
     let mut retire = tests::Retire::default();
     let fixtures = fixtures();
