@@ -1535,7 +1535,6 @@ mod tests {
                     else {
                         panic!("expected a retry for {note:?}");
                     };
-                    // Make the status poll due before this retry reply is applied.
                     *next_poll = Instant::now();
                 }
                 poll_saved_voice(app, |app| {
