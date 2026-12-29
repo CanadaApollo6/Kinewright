@@ -53,15 +53,17 @@ See NVIDIA-models-NOTICE.txt for the pinned model sources and attribution.
 Embedded fonts
 --------------
 
-The Kinewright interface embeds Inter Variable from The Inter Project Authors.
+The Kinewright interface embeds Inter from The Inter Project Authors.
+The Studio clock and timestamps use Kinewright Time, a subset of Inter
+Medium with tabular digits.
 Inter is licensed under the SIL Open Font License, Version 1.1. The complete
 license text is installed beside this file as Inter-OFL.txt.
 
 Project source:
 https://github.com/rsms/inter
 
-Timecodes and machine-readable data use JetBrains Mono Variable from The
-JetBrains Mono Project Authors. JetBrains Mono is licensed under the SIL Open
+Editor timecodes and machine-readable data use JetBrains Mono Variable from
+The JetBrains Mono Project Authors. JetBrains Mono is licensed under the SIL Open
 Font License, Version 1.1. The complete license text is installed beside this
 file as JetBrains-Mono-OFL.txt.
 

@@ -125,6 +125,7 @@ pub(crate) mod type_size {
 
 const INTER_MEDIUM: &str = "InterMedium";
 const INTER_SEMIBOLD: &str = "InterSemiBold";
+const TABULAR: &str = "KinewrightTime";
 
 pub(crate) fn diamond(centre: egui::Pos2, reach: f32) -> Vec<egui::Pos2> {
     vec![
@@ -133,6 +134,18 @@ pub(crate) fn diamond(centre: egui::Pos2, reach: f32) -> Vec<egui::Pos2> {
         egui::pos2(centre.x, centre.y + reach),
         egui::pos2(centre.x - reach, centre.y),
     ]
+}
+
+pub(crate) fn tabular(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(TABULAR.into()))
+}
+
+pub(crate) fn or_monospace(ctx: &egui::Context, font: FontId) -> FontId {
+    if ctx.fonts(|fonts| fonts.definitions().families.contains_key(&font.family)) {
+        font
+    } else {
+        FontId::monospace(font.size)
+    }
 }
 
 pub(crate) fn timecode_font() -> FontId {
@@ -393,6 +406,12 @@ fn install_fonts(ctx: &egui::Context) {
         ))),
     );
     fonts.font_data.insert(
+        TABULAR.to_owned(),
+        Arc::new(FontData::from_static(include_bytes!(
+            "../assets/fonts/KinewrightTime-Medium.ttf"
+        ))),
+    );
+    fonts.font_data.insert(
         "Kinewright JetBrains Mono".to_owned(),
         Arc::new(FontData::from_static(include_bytes!(
             "../assets/fonts/JetBrainsMono-Variable.ttf"
@@ -415,6 +434,10 @@ fn install_fonts(ctx: &egui::Context) {
     fonts.families.insert(
         FontFamily::Name(INTER_SEMIBOLD.into()),
         prepend_family(INTER_SEMIBOLD, &proportional_fallbacks),
+    );
+    fonts.families.insert(
+        FontFamily::Name(TABULAR.into()),
+        prepend_family(TABULAR, &fonts.families[&FontFamily::Proportional]),
     );
     fonts
         .families
