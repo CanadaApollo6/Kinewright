@@ -154,22 +154,15 @@ pub(crate) fn paint_clip_badge(
     painter: &egui::Painter,
     placed: &PlacedClips<'_>,
     clip: &Clip,
-    mut rect: egui::Rect,
+    rect: egui::Rect,
 ) {
-    // No room for words, so the parent is not looked up.
-    if rect.width() < 48.0 {
-        return;
+    if let Some(id) = clip.parent_clip()
+        && let Some(rect) = crate::timeline_ui::clip_labels(painter, clip, rect).parent
+        && let Some(parent) = placed.name(id)
+    {
+        let text = format!("Parent: {parent}");
+        crate::track_matte_ui::paint_badge(painter, rect, text, ("clip_parent_badge", clip.id.0));
     }
-    let Some(parent) = clip.parent_clip().and_then(|id| placed.name(id)) else {
-        return;
-    };
-    if clip.track_matte.is_some() {
-        // The matte's name takes the right half.
-        let right = rect.right().min(painter.clip_rect().right());
-        rect.max.x = right - rect.width() / 2.0;
-    }
-    let text = format!("Parent: {parent}");
-    crate::track_matte_ui::paint_badge(painter, rect, text, ("clip_parent_badge", clip.id.0));
 }
 
 /// Where the parents of a clip take the points of the painted picture.

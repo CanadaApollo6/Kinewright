@@ -24,6 +24,7 @@ use crate::{
     inspector_ui::{InspectorEdits, is_live_drag},
     mixer_ui::{MixToggle, paint_mix_toggle, track_caption_and_icon, track_mix_toggle_operation},
     selection::{Pick, Selection},
+    studio::po0,
     theme::{self, color, radius, size, space, type_size},
     visual_cache::VisualCache,
 };
@@ -113,53 +114,38 @@ const OPACITY_DRAG_MEMORY_ID: &str = "timeline-opacity-drag";
 pub(crate) const KEYFRAME_FOCUS_MEMORY_ID: &str = "timeline-keyframe-focus";
 
 /// AU4 §5.1 rule 95a: the envelope's paint, hit and interact rect.
-///
-/// Pure; no `Ui`, no session state. `band` is built exactly as the waveform's
-/// is — `rect.top() + 18.0` for a pure-audio asset, `rect.bottom() −
-/// rect.height() * 0.42` otherwise — and the return is
-/// `band.shrink2(vec2(space::HALF, space::ONE))`, the same rect
-/// `paint_waveform` draws into, so the ride and the waveform agree pixel for
-/// pixel.
-///
-/// One helper because the interact is allocated some 750 lines before the
-/// painting path builds its own `band`: without it the two sites would
-/// disagree by `space::HALF = 2` px in x and `space::ONE = 4` px in y and the
-/// drawn key would not be the grabbed key. A `MediaKind::Video` asset — and
-/// every Title and Freeze clip, which reach this with no asset at all — has no
-/// band, no paint and no interact.
 fn envelope_band_rect(clip_rect: egui::Rect, kind: MediaKind) -> Option<egui::Rect> {
-    envelope_band_unshrunk(clip_rect, kind)
-        .map(|band| band.shrink2(egui::vec2(space::HALF, space::ONE)))
+    match kind {
+        MediaKind::Audio => Some(inset_audio_band(audio_body(clip_rect))),
+        MediaKind::AudioVideo => Some(inset_audio_band(sound_over_picture(clip_rect))),
+        _ => None,
+    }
 }
 
 /// What a media clip has a sound band for: nothing when it is there for the
 /// picture alone.
-fn band_kind(clip: &Clip, asset: &MediaAsset) -> MediaKind {
+fn band_kind(track: TrackKind, clip: &Clip, asset: &MediaAsset) -> MediaKind {
     if clip.picture_only {
         MediaKind::Video
+    } else if track == TrackKind::Audio && asset.kind == MediaKind::AudioVideo {
+        MediaKind::Audio
     } else {
         asset.kind
     }
 }
 
-/// The same band before the shrink — what `paint_clip`'s waveform scrim fills.
-///
-/// The single expression [`envelope_band_rect`] is derived from, so the scrim,
-/// the waveform and the ride cannot drift apart when the `18.0` or the `0.42`
-/// changes.
-fn envelope_band_unshrunk(clip_rect: egui::Rect, kind: MediaKind) -> Option<egui::Rect> {
-    if !matches!(kind, MediaKind::Audio | MediaKind::AudioVideo) {
-        return None;
-    }
-    let band_top = if matches!(kind, MediaKind::Audio) {
-        clip_rect.top() + 18.0
-    } else {
-        clip_rect.bottom() - clip_rect.height() * 0.42
-    };
-    Some(egui::Rect::from_min_max(
-        egui::pos2(clip_rect.left(), band_top),
-        clip_rect.max,
-    ))
+fn audio_body(mut rect: egui::Rect) -> egui::Rect {
+    rect.min.y += MEDIA_LABEL_HEIGHT;
+    rect
+}
+
+fn sound_over_picture(mut rect: egui::Rect) -> egui::Rect {
+    rect.min.y = rect.bottom() - rect.height() * 0.42;
+    rect
+}
+
+fn inset_audio_band(band: egui::Rect) -> egui::Rect {
+    band.shrink2(egui::vec2(space::HALF, space::ONE))
 }
 
 /// AU4 §5.1 rule 98: the rect the envelope's `ui.interact` takes.
@@ -1669,6 +1655,7 @@ impl KinewrightApp {
             {
                 pending_operations = Some(operations);
             }
+            let panel_clip = ui.clip_rect();
             let output = egui::ScrollArea::horizontal()
                 .id_salt("timeline-scroll")
                 .auto_shrink([false, false])
@@ -1841,7 +1828,9 @@ impl KinewrightApp {
                                 .on_hover_cursor(edge_cursor);
 
                             let envelope_kind = match &clip.content {
-                                ClipContent::Media => asset.map(|asset| band_kind(clip, asset)),
+                                ClipContent::Media => {
+                                    asset.map(|asset| band_kind(track.kind, clip, asset))
+                                }
                                 ClipContent::Composite(shot)
                                     if crate::shots::has_sound(&document, *shot, track.kind) =>
                                 {
@@ -2357,7 +2346,7 @@ impl KinewrightApp {
                                 (ClipContent::Media | ClipContent::SampleAudio(_), Some(asset)) => {
                                     paint_clip(
                                         &painter,
-                                        ui.clip_rect(),
+                                        track.kind,
                                         self,
                                         analysis.as_ref(),
                                         asset,
@@ -2378,14 +2367,12 @@ impl KinewrightApp {
                                     body.hovered() || left.hovered() || right.hovered(),
                                     selected,
                                     dragging,
-                                    clip.transition_in
-                                        .as_ref()
-                                        .map(|transition| transition.duration),
+                                    clip,
                                     pixels_per_frame,
                                 ),
                                 (ClipContent::Freeze(freeze), Some(asset)) => paint_freeze_clip(
                                     &painter,
-                                    ui.clip_rect(),
+                                    clip,
                                     &mut self.visual_cache,
                                     analysis.as_ref(),
                                     asset,
@@ -2394,9 +2381,6 @@ impl KinewrightApp {
                                     body.hovered() || left.hovered() || right.hovered(),
                                     selected,
                                     dragging,
-                                    clip.transition_in
-                                        .as_ref()
-                                        .map(|transition| transition.duration),
                                     pixels_per_frame,
                                 ),
                                 (
@@ -2423,16 +2407,14 @@ impl KinewrightApp {
                                         .flatten();
                                     paint_shot_clip(
                                         &painter,
-                                        ui.clip_rect(),
+                                        track.kind,
                                         document.composite_name(*shot).unwrap_or("Shot"),
                                         picture.as_ref(),
                                         draw_rect,
                                         body.hovered() || left.hovered() || right.hovered(),
                                         selected,
                                         dragging,
-                                        clip.transition_in
-                                            .as_ref()
-                                            .map(|transition| transition.duration),
+                                        clip,
                                         pixels_per_frame,
                                     );
                                 }
@@ -2615,25 +2597,9 @@ impl KinewrightApp {
                         });
                     }
                     let playhead_x = rect.left() + playhead_position.0 as f32 * pixels_per_frame;
-                    painter.line_segment(
-                        [
-                            egui::pos2(playhead_x, rect.top()),
-                            egui::pos2(playhead_x, rect.bottom()),
-                        ],
-                        egui::Stroke::new(2.0, color::ACCENT),
-                    );
-                    let handle_points = vec![
-                        egui::pos2(playhead_x - 5.0, rect.top()),
-                        egui::pos2(playhead_x + 5.0, rect.top()),
-                        egui::pos2(playhead_x + 5.0, rect.top() + 5.0),
-                        egui::pos2(playhead_x, rect.top() + 9.0),
-                        egui::pos2(playhead_x - 5.0, rect.top() + 5.0),
-                    ];
-                    painter.add(egui::Shape::convex_polygon(
-                        handle_points,
-                        color::ACCENT,
-                        egui::Stroke::NONE,
-                    ));
+                    if painter.clip_rect().x_range().contains(playhead_x) {
+                        paint_playhead(&painter, panel_clip, rect, playhead_x);
+                    }
                     let playhead_response = ui
                         .interact(
                             egui::Rect::from_center_size(
@@ -3042,6 +3008,34 @@ fn paint_refused_drop(painter: &egui::Painter, rect: egui::Rect) {
     );
 }
 
+const MEDIA_LABEL_HEIGHT: f32 = 18.0;
+
+#[derive(Clone, Copy)]
+struct LaneColor {
+    ink: egui::Color32,
+    deep: egui::Color32,
+}
+
+const PICTURE: LaneColor = LaneColor {
+    ink: egui::Color32::from_rgb(0x70, 0xDB, 0xFE),
+    deep: egui::Color32::from_rgb(0x03, 0x95, 0xB7),
+};
+const SOUND: LaneColor = LaneColor {
+    ink: egui::Color32::from_rgb(0x6F, 0xE2, 0xCD),
+    deep: egui::Color32::from_rgb(0x03, 0x9C, 0x89),
+};
+const MOTION: LaneColor = LaneColor {
+    ink: egui::Color32::from_rgb(0xFE, 0xAD, 0xDF),
+    deep: egui::Color32::from_rgb(0xC1, 0x5D, 0x9F),
+};
+
+fn lane_color(kind: TrackKind) -> LaneColor {
+    match kind {
+        TrackKind::Video => PICTURE,
+        TrackKind::Audio => SOUND,
+    }
+}
+
 // Track indices are small and intentionally projected into egui's f32 coordinate space.
 #[allow(clippy::cast_precision_loss)]
 fn paint_track_labels(
@@ -3116,7 +3110,7 @@ fn paint_track_labels(
             egui::vec2(size::ICON_SM, size::ICON_SM),
         );
         icon.image(size::ICON_SM)
-            .tint(color::TEXT_MUTED)
+            .tint(lane_color(track.kind).ink)
             .paint_at(ui, icon_rect);
         crate::track_matte_ui::paint_track_mark(ui, document, track, icon_rect);
 
@@ -3341,6 +3335,28 @@ fn paint_sync_lock_toggle(
     })
 }
 
+fn paint_playhead(painter: &egui::Painter, panel_clip: egui::Rect, rect: egui::Rect, x: f32) {
+    let mut painter = painter.clone();
+    let bounds = painter.clip_rect().expand2(egui::vec2(space::TWO, 0.0));
+    painter.set_clip_rect(panel_clip.intersect(bounds));
+    let edge = egui::Color32::from_black_alpha(217);
+    let top = rect.top() + size::RULER_HEIGHT - space::HALF - space::THREE;
+    let line = [egui::pos2(x, top + 8.0), egui::pos2(x, rect.bottom())];
+    painter.line_segment(line, egui::Stroke::new(3.5, edge));
+    painter.line_segment(line, egui::Stroke::new(2.0, po0::TEXT));
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            egui::pos2(x - 6.0, top),
+            egui::pos2(x + 6.0, top),
+            egui::pos2(x + 6.0, top + 7.0),
+            egui::pos2(x, top + 12.0),
+            egui::pos2(x - 6.0, top + 7.0),
+        ],
+        po0::TEXT,
+        egui::Stroke::new(0.75, edge),
+    ));
+}
+
 // Ruler bounds intentionally convert between exact frames and f32 viewport pixels.
 #[allow(
     clippy::too_many_arguments,
@@ -3367,6 +3383,7 @@ fn paint_ruler(
         (((clip_rect.left() - rect.left()) / pixels_per_frame).floor() as i64).max(0);
     let visible_end =
         (((clip_rect.right() - rect.left()) / pixels_per_frame).ceil() as i64).min(content_frames);
+    let visible = ruler.intersect(clip_rect);
     let mut frame = visible_start - visible_start.rem_euclid(minor_tick);
     while frame <= visible_end {
         let x = rect.left() + frame as f32 * pixels_per_frame;
@@ -3374,7 +3391,7 @@ fn paint_ruler(
         painter.line_segment(
             [
                 egui::pos2(x, ruler.bottom()),
-                egui::pos2(x, ruler.bottom() - if major { 9.0 } else { 4.0 }),
+                egui::pos2(x, ruler.bottom() - if major { 7.0 } else { 3.0 }),
             ],
             egui::Stroke::new(
                 1.0,
@@ -3385,14 +3402,19 @@ fn paint_ruler(
                 },
             ),
         );
-        if major {
-            painter.text(
-                egui::pos2(x + space::ONE, ruler.top() + space::ONE),
-                egui::Align2::LEFT_TOP,
+        if major && x >= visible.left() {
+            let label = painter.layout_no_wrap(
                 format_timecode(TimeCode(frame), fps),
                 theme::ruler_font(),
                 color::TEXT_SECONDARY,
             );
+            let at = egui::pos2(x + space::TWO, ruler.top() + space::HALF);
+            let crowded = major_tick as f32 * pixels_per_frame < label.size().x + space::FOUR;
+            if at.x + label.size().x <= visible.right()
+                && (!crowded || (frame / major_tick) % 2 == 0)
+            {
+                painter.galley(at, label, color::TEXT_SECONDARY);
+            }
         }
         frame = frame.saturating_add(minor_tick);
     }
@@ -3417,7 +3439,7 @@ fn paint_project_marker(
         _ => color::ACCENT,
     };
     let marker_color = token_color;
-    let top = timeline_rect.top() + space::ONE;
+    let top = timeline_rect.top() + size::RULER_HEIGHT - space::HALF - space::TWO;
     painter.line_segment(
         [
             egui::pos2(x, top),
@@ -3444,7 +3466,7 @@ fn paint_project_marker(
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn paint_clip(
     painter: &egui::Painter,
-    clip_bounds: egui::Rect,
+    track: TrackKind,
     app: &mut KinewrightApp,
     media: &dyn Analysis,
     asset: &MediaAsset,
@@ -3458,27 +3480,29 @@ fn paint_clip(
     project_fps: Rational,
 ) {
     let shown = speed_ramps::Shown::of(clip);
-    let band_kind = band_kind(clip, asset);
-    painter.rect_filled(rect, radius::SM, color::SURFACE);
-    if rect.intersects(clip_bounds)
-        && matches!(asset.kind, MediaKind::Video | MediaKind::AudioVideo)
-    {
-        paint_filmstrip(
-            painter,
-            clip_bounds,
-            &mut app.visual_cache,
-            media,
-            asset,
-            shown,
-            rect,
-        );
+    let clip_bounds = painter.clip_rect();
+    let lane = lane_color(track);
+    let has_picture =
+        track == TrackKind::Video && matches!(asset.kind, MediaKind::Video | MediaKind::AudioVideo);
+    painter.rect_filled(rect, radius::SM, po0::WELL.lerp_to_gamma(lane.deep, 0.26));
+    if has_picture {
+        paint_filmstrip(painter, rect, |ratio| {
+            app.visual_cache
+                .thumbnail(media, asset, shown.frame(ratio), THUMBNAIL_WIDTH)
+                .map(|texture| (texture.id(), texture.aspect_ratio()))
+        });
     }
     if rect.intersects(clip_bounds)
-        && let Some(band) = envelope_band_unshrunk(rect, band_kind)
-        && let Some(waveform_rect) = envelope_band_rect(rect, band_kind)
+        && let Some(waveform_rect) = envelope_band_rect(rect, band_kind(track, clip, asset))
     {
-        // A strong scrim keeps waveforms legible over saturated footage.
-        painter.rect_filled(band, radius::XS, color::MEDIA_SCRIM_78);
+        if has_picture {
+            let scrim = po0::WELL.lerp_to_gamma(SOUND.deep, 0.26);
+            painter.rect_filled(
+                sound_over_picture(rect),
+                radius::XS,
+                scrim.gamma_multiply(0.84),
+            );
+        }
         if let Some(audio) = clip.sample_audio() {
             if let Some(peaks) = app.sample_peaks(painter.ctx(), media, asset, audio) {
                 let per_pixel = f64::from(AUDIO_EDIT_RATE) * f64::from(project_fps.denominator())
@@ -3538,73 +3562,110 @@ fn paint_clip(
             });
         }
     }
-    let transition_duration = clip
-        .transition_in
-        .as_ref()
-        .map(|transition| transition.duration);
-    paint_transition_affordance(painter, rect, transition_duration, pixels_per_frame);
+    paint_transition_affordance(painter, rect, clip, pixels_per_frame);
 
-    let label_strip = egui::Rect::from_min_max(
-        rect.min,
-        egui::pos2(rect.right(), (rect.top() + 19.0).min(rect.bottom())),
-    );
-    painter.rect_filled(label_strip, radius::SM, color::MEDIA_SCRIM_78);
-    // Clipped, so a short clip's name does not run over the next clip.
-    painter.with_clip_rect(rect.intersect(clip_bounds)).text(
-        egui::pos2(rect.left() + space::TWO, rect.top() + space::ONE),
-        egui::Align2::LEFT_TOP,
+    paint_media_label(
+        painter,
+        rect,
+        lane,
         &asset.name,
-        egui::FontId::new(type_size::CAPTION, egui::FontFamily::Proportional),
-        color::TEXT_PRIMARY,
+        clip,
+        Some((project_duration, project_fps)),
     );
-    if rect.width() >= 140.0 {
-        // Project duration, not source length: they differ on speeded clips.
-        painter.text(
-            egui::pos2(rect.right() - space::TWO, rect.top() + space::ONE),
-            egui::Align2::RIGHT_TOP,
-            format_timecode(project_duration, project_fps),
-            theme::code_font(),
-            color::TEXT_SECONDARY,
-        );
-    }
-    if selected {
-        painter.rect_filled(rect, radius::SM, color::ACCENT_WASH);
-    }
-    if dragging {
-        painter.rect_filled(rect, radius::SM, color::SURFACE_ACTIVE);
-    }
     paint_derived_markers(painter, clip_bounds, media, asset, shown, rect);
     paint_clip_chrome(painter, rect, hovered, selected, dragging);
-    if hovered || selected || dragging {
-        let handle_width = edge_handle_width(rect.width());
-        painter.rect_filled(
-            egui::Rect::from_min_max(
-                rect.min,
-                egui::pos2(rect.left() + handle_width, rect.bottom()),
-            ),
-            radius::XS,
-            color::ACCENT_DIM_BORDER,
-        );
-        painter.rect_filled(
-            egui::Rect::from_min_max(
-                egui::pos2(rect.right() - handle_width, rect.top()),
-                rect.max,
-            ),
-            radius::XS,
-            color::ACCENT_DIM_BORDER,
-        );
+}
+
+fn paint_clip_name(painter: &egui::Painter, rect: egui::Rect, name: &str, ink: egui::Color32) {
+    if rect.width() < space::FOUR {
+        return;
+    }
+    let mut job = egui::text::LayoutJob::simple(
+        name.to_owned(),
+        egui::FontId::proportional(type_size::CAPTION),
+        ink,
+        rect.width(),
+    );
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let name = painter.layout_job(job);
+    let at = egui::Align2::LEFT_CENTER.anchor_size(rect.left_center(), name.size());
+    painter.galley(at.min, name, ink);
+}
+
+pub(crate) struct ClipLabels {
+    name: egui::Rect,
+    pub(crate) matte: Option<egui::Rect>,
+    pub(crate) parent: Option<egui::Rect>,
+}
+
+pub(crate) fn clip_labels(painter: &egui::Painter, clip: &Clip, rect: egui::Rect) -> ClipLabels {
+    let mut name = rect.intersect(painter.clip_rect());
+    let room = name.width();
+    let show_matte = clip.track_matte.is_some() && room >= 64.0;
+    let show_parent = clip.parent_clip().is_some() && room >= if show_matte { 128.0 } else { 64.0 };
+    let width = room / if show_matte && show_parent { 3.0 } else { 2.0 };
+    let mut reserve = || {
+        let mut badge = name;
+        badge.min.x = name.right() - width;
+        name.max.x = badge.left();
+        badge
+    };
+    let matte = show_matte.then(&mut reserve);
+    let parent = show_parent.then(reserve);
+    ClipLabels {
+        name,
+        matte,
+        parent,
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss
-)]
+fn paint_media_label(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    lane: LaneColor,
+    name: &str,
+    clip: &Clip,
+    duration: Option<(TimeCode, Rational)>,
+) {
+    let strip = egui::Rect::from_min_max(
+        rect.min,
+        egui::pos2(rect.right(), rect.top() + MEDIA_LABEL_HEIGHT),
+    );
+    let corners = egui::CornerRadius {
+        sw: 0,
+        se: 0,
+        ..radius::SM
+    };
+    painter.rect_filled(strip, corners, po0::WELL.lerp_to_gamma(lane.deep, 0.42));
+    let mut room = clip_labels(painter, clip, strip)
+        .name
+        .shrink2(egui::vec2(space::TWO, 0.0));
+    let detail = match duration {
+        Some((frames, fps)) if room.width() >= 124.0 => {
+            Some(painter.layout_no_wrap(format_timecode(frames, fps), theme::code_font(), lane.ink))
+        }
+        None => {
+            let hold = painter.layout_job(theme::caps_label("HOLD", lane.ink));
+            if room.width() < hold.size().x {
+                room = room.expand2(egui::vec2(space::ONE, 0.0));
+            }
+            Some(hold)
+        }
+        _ => None,
+    };
+    if let Some(galley) = detail.filter(|galley| galley.size().x <= room.width()) {
+        let at = egui::Align2::RIGHT_CENTER.anchor_size(room.right_center(), galley.size());
+        room.max.x = at.left() - space::TWO;
+        painter.galley(at.min, galley, lane.ink);
+    }
+    paint_clip_name(painter, room, name, po0::TEXT);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_freeze_clip(
     painter: &egui::Painter,
-    clip_bounds: egui::Rect,
+    clip: &Clip,
     visual_cache: &mut VisualCache,
     media: &dyn Analysis,
     asset: &MediaAsset,
@@ -3613,64 +3674,21 @@ fn paint_freeze_clip(
     hovered: bool,
     selected: bool,
     dragging: bool,
-    transition_duration: Option<TimeCode>,
     pixels_per_frame: f32,
 ) {
-    painter.rect_filled(rect, radius::SM, color::SURFACE);
-    let visible = rect.intersect(clip_bounds);
-    if visible.is_positive()
+    painter.rect_filled(
+        rect,
+        radius::SM,
+        po0::WELL.lerp_to_gamma(PICTURE.deep, 0.26),
+    );
+    if rect.intersects(painter.clip_rect())
         && let Some(texture) = visual_cache.thumbnail(media, asset, source_frame, THUMBNAIL_WIDTH)
     {
-        let first = ((visible.left() - rect.left()) / FILMSTRIP_TILE_WIDTH)
-            .floor()
-            .max(0.0) as usize;
-        let last = ((visible.right() - rect.left()) / FILMSTRIP_TILE_WIDTH)
-            .ceil()
-            .max(1.0) as usize;
-        for tile in first..last {
-            let left = rect.left() + tile as f32 * FILMSTRIP_TILE_WIDTH;
-            let tile_rect = egui::Rect::from_min_max(
-                egui::pos2(left, rect.top()),
-                egui::pos2(
-                    (left + FILMSTRIP_TILE_WIDTH).min(rect.right()),
-                    rect.bottom(),
-                ),
-            );
-            painter.image(
-                texture.id(),
-                tile_rect,
-                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                color::MEDIA_TINT_78,
-            );
-        }
+        let frame = (texture.id(), texture.aspect_ratio());
+        paint_filmstrip(painter, rect, |_| Some(frame));
     }
-    paint_transition_affordance(painter, rect, transition_duration, pixels_per_frame);
-    let label_strip = egui::Rect::from_min_max(
-        rect.min,
-        egui::pos2(rect.right(), (rect.top() + 19.0).min(rect.bottom())),
-    );
-    painter.rect_filled(label_strip, radius::SM, color::MEDIA_SCRIM_78);
-    // Clipped, so a short clip's name does not run over the next clip.
-    painter.with_clip_rect(rect.intersect(clip_bounds)).text(
-        egui::pos2(rect.left() + space::TWO, rect.top() + space::ONE),
-        egui::Align2::LEFT_TOP,
-        &asset.name,
-        egui::FontId::new(type_size::CAPTION, egui::FontFamily::Proportional),
-        color::TEXT_PRIMARY,
-    );
-    theme::paint_caps(
-        painter,
-        egui::pos2(rect.right() - space::TWO, rect.top() + space::ONE),
-        egui::Align2::RIGHT_TOP,
-        "HOLD",
-        color::TEXT_SECONDARY,
-    );
-    if selected {
-        painter.rect_filled(rect, radius::SM, color::ACCENT_WASH);
-    }
-    if dragging {
-        painter.rect_filled(rect, radius::SM, color::SURFACE_ACTIVE);
-    }
+    paint_transition_affordance(painter, rect, clip, pixels_per_frame);
+    paint_media_label(painter, rect, PICTURE, &asset.name, clip, None);
     paint_clip_chrome(painter, rect, hovered, selected, dragging);
 }
 
@@ -3682,41 +3700,29 @@ fn paint_title_clip(
     hovered: bool,
     selected: bool,
     dragging: bool,
-    transition_duration: Option<TimeCode>,
+    clip: &Clip,
     pixels_per_frame: f32,
 ) {
-    let fill = if dragging || hovered {
-        color::SURFACE_ACTIVE
-    } else {
-        color::SURFACE_RAISED
-    };
-    painter.rect_filled(rect, radius::SM, fill);
-    paint_transition_affordance(painter, rect, transition_duration, pixels_per_frame);
-    painter.rect_filled(
-        egui::Rect::from_min_max(
-            rect.min,
-            egui::pos2((rect.left() + 28.0).min(rect.right()), rect.bottom()),
-        ),
-        radius::SM,
-        color::ACCENT_WASH,
-    );
-    painter.text(
-        egui::pos2(rect.left() + space::TWO, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        "T",
-        egui::FontId::new(type_size::HEADING, egui::FontFamily::Proportional),
-        color::TEXT_PRIMARY,
-    );
-    let label = title.text.lines().next().unwrap_or("Title");
-    painter.text(
-        egui::pos2(rect.left() + 32.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        egui::FontId::new(type_size::CAPTION, egui::FontFamily::Proportional),
-        color::TEXT_PRIMARY,
-    );
-    if selected {
-        painter.rect_filled(rect, radius::SM, color::ACCENT_WASH);
+    painter.rect_filled(rect, radius::SM, po0::WELL.lerp_to_gamma(MOTION.deep, 0.42));
+    paint_transition_affordance(painter, rect, clip, pixels_per_frame);
+    let visible = clip_labels(painter, clip, rect).name;
+    if visible.width() >= 18.0 {
+        let mut label = visible.shrink2(egui::vec2(space::TWO, 0.0));
+        let icon_center = (label.left() + space::TWO).min(visible.center().x);
+        painter.text(
+            egui::pos2(icon_center, visible.center().y),
+            egui::Align2::CENTER_CENTER,
+            "T",
+            theme::semibold(type_size::HEADING),
+            MOTION.ink,
+        );
+        label.min.x = icon_center + space::THREE;
+        paint_clip_name(
+            painter,
+            label,
+            title.text.lines().next().unwrap_or("Title"),
+            po0::TEXT,
+        );
     }
     paint_clip_chrome(painter, rect, hovered, selected, dragging);
 }
@@ -3731,11 +3737,9 @@ fn paint_generated_clip(
     selected: bool,
     dragging: bool,
 ) {
-    let raised = [color::SURFACE_RAISED, color::SURFACE_ACTIVE][usize::from(dragging || hovered)];
+    let raised = po0::WELL.lerp_to_gamma(MOTION.deep, 0.32);
     let (fill, label) = match &clip.content {
-        ClipContent::Solid(_) if crate::parent_ui::is_controller(clip) => {
-            (color::SURFACE_RAISED, "Controller")
-        }
+        ClipContent::Solid(_) if crate::parent_ui::is_controller(clip) => (raised, "Controller"),
         ClipContent::Solid(color) => (egui::Color32::from_rgb(color.r, color.g, color.b), "Solid"),
         ClipContent::Shape(kind) => (raised, kind.label()),
         ClipContent::Particles(preset) => (raised, preset.label()),
@@ -3753,12 +3757,10 @@ fn paint_generated_clip(
     } else {
         color::TEXT_PRIMARY
     };
-    let font = egui::FontId::new(type_size::CAPTION, egui::FontFamily::Proportional);
-    let at = egui::pos2(rect.left() + space::TWO, rect.center().y);
-    painter.text(at, egui::Align2::LEFT_CENTER, label, font, text_color);
-    if selected {
-        painter.rect_filled(rect, radius::SM, color::ACCENT_WASH);
-    }
+    let label_rect = clip_labels(painter, clip, rect)
+        .name
+        .shrink2(egui::vec2(space::TWO + space::HALF, 0.0));
+    paint_clip_name(painter, label_rect, label, text_color);
     paint_clip_chrome(painter, rect, hovered, selected, dragging);
 }
 
@@ -3767,25 +3769,21 @@ fn paint_generated_clip(
 #[allow(clippy::too_many_arguments)]
 fn paint_shot_clip(
     painter: &egui::Painter,
-    clip_bounds: egui::Rect,
+    track: TrackKind,
     name: &str,
     picture: Option<&egui::TextureHandle>,
     rect: egui::Rect,
     hovered: bool,
     selected: bool,
     dragging: bool,
-    transition_duration: Option<TimeCode>,
+    clip: &Clip,
     pixels_per_frame: f32,
 ) {
     const STACK_EDGE: f32 = 4.0;
     const SHOT_NAME_ROOM: f32 = 48.0;
-    let fill = if dragging || hovered {
-        color::SURFACE_ACTIVE
-    } else {
-        color::SURFACE_RAISED
-    };
-    painter.rect_filled(rect, radius::SM, fill);
-    let painter = painter.with_clip_rect(rect.intersect(clip_bounds));
+    let lane = lane_color(track);
+    painter.rect_filled(rect, radius::SM, po0::WELL.lerp_to_gamma(lane.deep, 0.32));
+    let painter = painter.with_clip_rect(rect);
     let front =
         egui::Rect::from_min_max(egui::pos2(rect.left(), rect.top() + STACK_EDGE), rect.max);
     let mut text_left = rect.left() + space::TWO;
@@ -3808,21 +3806,17 @@ fn paint_shot_clip(
         );
         text_left = picture_rect.right() + space::TWO;
     }
-    paint_transition_affordance(&painter, rect, transition_duration, pixels_per_frame);
+    paint_transition_affordance(&painter, rect, clip, pixels_per_frame);
     painter.line_segment(
         [front.left_top(), front.right_top()],
-        egui::Stroke::new(1.0, color::BORDER_STRONG),
+        egui::Stroke::new(1.0, lane.ink.gamma_multiply(0.56)),
     );
-    painter.text(
-        egui::pos2(text_left, front.center().y),
-        egui::Align2::LEFT_CENTER,
-        name,
-        egui::FontId::new(type_size::CAPTION, egui::FontFamily::Proportional),
-        color::TEXT_PRIMARY,
-    );
-    if selected {
-        painter.rect_filled(rect, radius::SM, color::ACCENT_WASH);
-    }
+    let mut label = clip_labels(&painter, clip, rect)
+        .name
+        .intersect(front)
+        .shrink2(egui::vec2(space::TWO, 0.0));
+    label.min.x = label.left().max(text_left);
+    paint_clip_name(&painter, label, name, po0::TEXT);
     paint_clip_chrome(&painter, rect, hovered, selected, dragging);
 }
 
@@ -4006,18 +4000,42 @@ fn paint_clip_chrome(
     selected: bool,
     dragging: bool,
 ) {
-    let stroke = if dragging {
-        egui::Stroke::new(2.0, color::ACCENT_DIM_BORDER)
-    } else if selected {
-        egui::Stroke::new(1.0, color::ACCENT_DIM_BORDER)
-    } else if hovered {
-        egui::Stroke::new(1.0, color::BORDER_SUBTLE)
-    } else {
-        egui::Stroke::NONE
-    };
-    if stroke.width > 0.0 {
-        painter.rect_stroke(rect, radius::SM, stroke, egui::StrokeKind::Inside);
+    let active = selected || dragging;
+    if active || hovered {
+        let wash = if dragging {
+            color::SURFACE_ACTIVE.gamma_multiply(0.72)
+        } else {
+            po0::YOU.gamma_multiply(if selected { 0.16 } else { 0.08 })
+        };
+        painter.rect_filled(rect, radius::SM, wash);
+        if rect.width() >= 24.0 {
+            let inset = edge_handle_width(rect.width()) - 1.5;
+            for x in [rect.left() + inset, rect.right() - inset] {
+                let grip = egui::Rect::from_center_size(
+                    egui::pos2(x, rect.center().y),
+                    egui::vec2(2.0, space::THREE),
+                );
+                painter.rect_filled(grip.expand(1.0), radius::XS, color::MEDIA_SCRIM_78);
+                painter.rect_filled(grip, radius::XS, po0::TEXT);
+            }
+        }
     }
+    if active && rect.width() >= 6.0 {
+        painter.rect_stroke(
+            rect.shrink(2.0),
+            radius::XS,
+            egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(8, 8, 10, 128)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let stroke = if active {
+        egui::Stroke::new(2.0, po0::YOU)
+    } else if hovered {
+        egui::Stroke::new(1.0, po0::YOU)
+    } else {
+        egui::Stroke::new(1.0, color::LETTERBOX)
+    };
+    painter.rect_stroke(rect, radius::SM, stroke, egui::StrokeKind::Inside);
 }
 
 // Transition frame widths are intentionally projected into f32 timeline pixels.
@@ -4025,10 +4043,15 @@ fn paint_clip_chrome(
 fn paint_transition_affordance(
     painter: &egui::Painter,
     rect: egui::Rect,
-    duration: Option<TimeCode>,
+    clip: &Clip,
     pixels_per_frame: f32,
 ) {
-    let Some(duration) = duration.filter(|duration| duration.0 > 0) else {
+    let Some(duration) = clip
+        .transition_in
+        .as_ref()
+        .map(|transition| transition.duration)
+        .filter(|duration| duration.0 > 0)
+    else {
         return;
     };
     let left = rect.left() + EDGE_HANDLE_WIDTH;
@@ -4122,21 +4145,16 @@ fn paint_derived_markers(
 
 // Filmstrip sampling intentionally converts between bounded pixel columns and source frames.
 #[allow(
-    clippy::too_many_arguments,
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss
 )]
 fn paint_filmstrip(
     painter: &egui::Painter,
-    clip_bounds: egui::Rect,
-    visual_cache: &mut VisualCache,
-    media: &dyn Analysis,
-    asset: &MediaAsset,
-    shown: speed_ramps::Shown<'_>,
     rect: egui::Rect,
+    mut frame_at: impl FnMut(f64) -> Option<(egui::TextureId, f32)>,
 ) {
-    let visible = rect.intersect(clip_bounds);
+    let visible = rect.intersect(painter.clip_rect());
     if !visible.is_positive() {
         return;
     }
@@ -4148,21 +4166,20 @@ fn paint_filmstrip(
     for tile in first..last.max(first + 1) {
         let left = rect.left() + tile as f32 * FILMSTRIP_TILE_WIDTH;
         let tile_rect = egui::Rect::from_min_max(
-            egui::pos2(left, rect.top()),
+            egui::pos2(left, rect.top() + MEDIA_LABEL_HEIGHT),
             egui::pos2(
                 (left + FILMSTRIP_TILE_WIDTH).min(rect.right()),
                 rect.bottom(),
             ),
         );
         let ratio = (tile as f64 + 0.5) / tile_count as f64;
-        let source_at = shown.frame(ratio);
-        if let Some(texture) = visual_cache.thumbnail(media, asset, source_at, THUMBNAIL_WIDTH) {
-            painter.image(
-                texture.id(),
-                tile_rect,
-                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                color::MEDIA_TINT_78,
+        if let Some((id, aspect)) = frame_at(ratio) {
+            let scale = tile_rect.aspect_ratio() / aspect;
+            let uv = egui::Rect::from_center_size(
+                egui::pos2(0.5, 0.5),
+                egui::vec2(scale.min(1.0), scale.recip().min(1.0)),
             );
+            painter.image(id, tile_rect, uv, color::MEDIA_TINT_78);
         }
     }
 }
@@ -4187,6 +4204,14 @@ fn paint_waveform(
     let columns = visible.width().ceil().max(1.0) as usize;
     let center = rect.center().y;
     let amplitude = rect.height() / 2.0;
+    let stroke = egui::Stroke::new(
+        1.0,
+        if selected {
+            color::TEXT_PRIMARY
+        } else {
+            SOUND.ink
+        },
+    );
     for column in 0..columns {
         let x = visible.left() + column as f32;
         let Some(peak) = peak_at(x) else { continue };
@@ -4197,14 +4222,7 @@ fn paint_waveform(
                 egui::pos2(x, center - maximum * amplitude),
                 egui::pos2(x, center - minimum * amplitude),
             ],
-            egui::Stroke::new(
-                1.0,
-                if selected {
-                    color::TEXT_PRIMARY
-                } else {
-                    color::TEXT_PRIMARY_64
-                },
-            ),
+            stroke,
         );
     }
 }
@@ -4787,11 +4805,15 @@ fn nearest_snap(raw: i64, candidates: &[i64], pixels_per_frame: f32) -> (i64, Op
 // Tick selection compares exact frame intervals in egui's f32 pixel coordinate space.
 #[allow(clippy::cast_precision_loss)]
 fn tick_density(pixels_per_frame: f32, fps: Rational) -> (i64, i64) {
-    let nominal = i64::from(nominal_fps(fps));
+    let nominal = i64::from(nominal_fps(fps).max(1));
     let candidates = [
         1_i64,
         2,
+        3,
+        4,
         5,
+        6,
+        8,
         10,
         nominal / 2,
         nominal,
@@ -4805,12 +4827,12 @@ fn tick_density(pixels_per_frame: f32, fps: Rational) -> (i64, i64) {
     ];
     let major = candidates
         .into_iter()
-        .filter(|candidate| *candidate > 0)
+        .filter(|&frames| frames > 0 && (nominal % frames == 0 || frames % nominal == 0))
         .find(|candidate| *candidate as f32 * pixels_per_frame >= 72.0)
         .unwrap_or(nominal.saturating_mul(600).max(1));
     let minor = [major / 10, major / 5, major / 2, major]
         .into_iter()
-        .filter(|candidate| *candidate > 0)
+        .filter(|candidate| *candidate > 0 && major % candidate == 0)
         .find(|candidate| *candidate as f32 * pixels_per_frame >= 8.0)
         .unwrap_or(major)
         .max(1);
@@ -5591,13 +5613,63 @@ mod tests {
     // This test checks the same intentional frame-to-pixel projection as tick_density.
     #[allow(clippy::cast_precision_loss)]
     fn ruler_density_keeps_labels_and_minor_ticks_readable() {
-        let fps = Rational::new(30, 1).unwrap();
-        for zoom in [0.25, 1.0, 6.0, 20.0] {
-            let (major, minor) = tick_density(zoom, fps);
-            assert!(major as f32 * zoom >= 72.0);
-            assert!(minor as f32 * zoom >= 8.0);
-            assert!(major >= minor);
+        for rate in [24, 25, 30, 60] {
+            let fps = Rational::new(rate, 1).unwrap();
+            for zoom in [0.25, 0.75, 1.0, 6.0, 20.0] {
+                let (major, minor) = tick_density(zoom, fps);
+                assert!(major as f32 * zoom >= 72.0);
+                assert!(minor as f32 * zoom >= 8.0);
+                assert_eq!(major % minor, 0);
+                assert!(i64::from(rate) % major == 0 || major % i64::from(rate) == 0);
+            }
         }
+    }
+
+    #[test]
+    fn ruler_keeps_scrolled_timecodes_clear_of_the_playhead_and_markers() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 120.0));
+        let viewport = egui::Rect::from_x_y_ranges(8.5..=320.0, rect.y_range());
+        let fps = Rational::new(25, 1).unwrap();
+        let (major, minor) = tick_density(0.75, fps);
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.painter_at(viewport);
+            paint_ruler(&painter, rect, viewport, 0.75, fps, 1200, major, minor);
+            paint_project_marker(&painter, rect, 165, 1, true, false, 0.75);
+            paint_playhead(&painter, rect, rect, 210.0);
+        });
+        let marks: Vec<_> = output
+            .shapes
+            .iter()
+            .filter(|mark| matches!(mark.shape, egui::Shape::Path(_)))
+            .map(|mark| mark.shape.visual_bounding_rect())
+            .collect();
+        assert_eq!(marks.len(), 2);
+        let ruler =
+            egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), size::RULER_HEIGHT));
+        assert!(
+            marks.iter().all(|mark| ruler.contains_rect(*mark)),
+            "{marks:?}"
+        );
+        let mut labels = Vec::new();
+        for shape in &output.shapes {
+            if let egui::Shape::Text(text) = &shape.shape {
+                let bounds = text.galley.rect.translate(text.pos.to_vec2());
+                assert!(
+                    viewport.contains_rect(bounds),
+                    "clipped timecode at {bounds:?}"
+                );
+                for mark in &marks {
+                    assert!(
+                        !text.visual_bounding_rect().intersects(*mark),
+                        "ruler text {bounds:?} overlaps indicator {mark:?}"
+                    );
+                }
+                labels.push(text.galley.text());
+            }
+        }
+        assert_eq!(labels, ["00:00:05:00", "00:00:10:00"]);
     }
 
     #[test]
@@ -5682,12 +5754,15 @@ mod tests {
         };
         operation.apply(&mut document).unwrap();
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200.0, 60.0));
-        let has_band = |track: usize| {
-            let clip = &document.tracks[track].clips[0];
-            envelope_band_rect(rect, band_kind(clip, &document.media_pool[0])).is_some()
+        let band = |track: &Track| {
+            let kind = band_kind(track.kind, &track.clips[0], &document.media_pool[0]);
+            envelope_band_rect(rect, kind)
         };
-        assert!(!has_band(0), "the picture");
-        assert!(has_band(1), "the sound");
+        assert_eq!(band(&document.tracks[0]), None);
+        assert_eq!(
+            band(&document.tracks[1]),
+            envelope_band_rect(rect, MediaKind::Audio)
+        );
     }
 
     #[test]

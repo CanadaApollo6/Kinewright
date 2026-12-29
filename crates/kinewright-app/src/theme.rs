@@ -79,7 +79,7 @@ pub(crate) mod size {
     pub const TOP_BAR_HEIGHT: f32 = 34.0;
     pub const TRANSPORT_HEIGHT: f32 = 34.0;
     pub const TIMELINE_TOOLBAR_HEIGHT: f32 = 32.0;
-    pub const RULER_HEIGHT: f32 = 24.0;
+    pub const RULER_HEIGHT: f32 = 30.0;
     pub const TRACK_HEIGHT: f32 = 72.0;
     /// Width of one mixer strip — track, bus, or master (AU1 §5.1).
     pub const MIXER_STRIP_WIDTH: f32 = 72.0;
