@@ -1740,3 +1740,275 @@ fn studio_buttons_keep_visible_focus_until_pointer_input() {
         assert_eq!(after, idle);
     }
 }
+
+#[test]
+fn story_timeline_shows_only_admitted_frames_at_project_time() {
+    use kinewright_core::{Clip, ClipContent, ClipId, LinkId, Rational};
+    use kinewright_media::test_support::GeneratedMedia;
+
+    let file = GeneratedMedia::ffmpeg(
+        "studio-story",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=red:s=64x32:r=30:d=2",
+            "-f",
+            "lavfi",
+            "-i",
+            r"aevalsrc=if(between(t\,0.95\,1.12)\,0.75*sin(2*PI*440*t)\,0):s=48000:d=2",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "pcm_s16le",
+        ],
+        "mkv",
+    );
+    let mut retire = Retire::default();
+    let (mut app, engine) = in1_harness(Document::default());
+    retire.arm(&engine);
+    let mut asset = app.focused().analysis().probe(file.path()).unwrap();
+    asset.name = "Take.mkv".to_owned();
+    let track = |id, kind, start| {
+        let mut clip = Clip::showing(
+            ClipId(id),
+            ClipContent::Media,
+            TimeCode(15)..TimeCode(45),
+            TimeCode(start),
+        );
+        clip.asset = asset.id;
+        clip.picture_only = kind == TrackKind::Video;
+        Track {
+            id: TrackId(id),
+            kind,
+            name: None,
+            sync_lock: true,
+            clips: vec![clip],
+        }
+    };
+    let doc = Document {
+        tracks: vec![
+            track(1, TrackKind::Video, 0),
+            track(2, TrackKind::Audio, 24),
+        ],
+        fps: Rational::new(24, 1).unwrap(),
+        duration: TimeCode(48),
+        media_pool: vec![asset.clone()],
+        ..Document::default()
+    };
+    doc.validate().unwrap();
+    app.focused_mut().adopt_document(Arc::new(doc.clone()));
+    let ctx = egui::Context::default();
+    crate::theme::install(&ctx);
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(832.0, 112.0));
+    let draw = |app: &mut KinewrightApp, events| {
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ui| app.studio_timeline(ui, screen),
+        );
+        let tiles = output
+            .shapes
+            .iter()
+            .filter(|s| s.shape.texture_id() != egui::TextureId::default())
+            .map(|s| s.shape.visual_bounding_rect().intersect(s.clip_rect))
+            .collect::<Vec<_>>();
+        assert!(tiles.len() <= 32);
+        let audio_label = output.shapes.iter().any(|s| {
+            matches!(&s.shape,
+                egui::Shape::Text(t) if t.pos.y >= 76.0 && t.galley.job.text == "Take"
+            )
+        });
+        let mut tone = Rect::NOTHING;
+        for shape in &output.shapes {
+            if let egui::Shape::Mesh(mesh) = &shape.shape {
+                for vertex in &mesh.vertices {
+                    if (78.0..85.0).contains(&vertex.pos.y) {
+                        tone.extend_with(vertex.pos);
+                    }
+                }
+            }
+        }
+        (tiles, tone, audio_label)
+    };
+
+    let paint = |app: &mut KinewrightApp| {
+        let (tiles, tone, _) = draw(app, vec![]);
+        (tiles.into_iter().fold(Rect::NOTHING, Rect::union), tone)
+    };
+    assert!(draw(&mut app, vec![]).2, "standalone audio keeps its name");
+    assert!(
+        !app.visual_cache.has_pending(),
+        "wait for source verification"
+    );
+    app.queue_media_status_checks_for_project(0);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while app.media_statuses.has_pending() {
+        app.poll_media_workflow(&ctx);
+        assert!(
+            Instant::now() < deadline,
+            "media verification did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    app.playing = true;
+    assert_eq!(paint(&mut app), (Rect::NOTHING, Rect::NOTHING));
+    assert!(
+        !app.visual_cache.has_pending(),
+        "cold playback must not start decoding"
+    );
+    app.playing = false;
+    let at = |x| egui::pos2(x, 48.0);
+    let button = |x, pressed| egui::Event::PointerButton {
+        pos: at(x),
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    draw(
+        &mut app,
+        vec![egui::Event::PointerMoved(at(40.0)), button(40.0, true)],
+    );
+    draw(&mut app, vec![egui::Event::PointerMoved(at(300.0))]);
+    assert!(
+        !app.visual_cache.has_pending(),
+        "scrubbing started a cold request"
+    );
+    draw(&mut app, vec![button(300.0, false)]);
+    assert!(
+        app.visual_cache.has_pending(),
+        "paused Studio should request source visuals"
+    );
+    let settle = |app: &mut KinewrightApp| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let analysis = app.focused().analysis();
+        loop {
+            assert!(app.visual_cache.poll_scoped(&ctx, &*analysis).is_empty());
+            let photos = paint(app);
+            if !app.visual_cache.has_pending() {
+                break photos;
+            }
+            assert!(Instant::now() < deadline, "the strip did not settle");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let (photos, tone) = settle(&mut app);
+    assert!((photos.left() - 16.0).abs() < 3.0, "{photos:?}");
+    assert!(
+        (photos.right() - 416.0).abs() < 3.0,
+        "30 source frames end at project frame 24: {photos:?}"
+    );
+    let audio_start = 416.0;
+    let trimmed_seconds = 0.5;
+    let source_x = |seconds: f32| audio_start + (seconds - trimmed_seconds) * 400.0;
+    assert!((tone.left() - source_x(0.95)).abs() < 5.0, "{tone:?}");
+    assert!((tone.right() - source_x(1.12)).abs() < 5.0, "{tone:?}");
+    app.playing = true;
+    assert_eq!(paint(&mut app), (photos, tone));
+    app.playing = false;
+    app.focused_mut().studio.neutral = true;
+    assert_eq!(paint(&mut app), (Rect::NOTHING, tone));
+    app.focused_mut().studio.neutral = false;
+
+    let mut dense = doc.clone();
+    dense.duration = TimeCode(800);
+    dense.fps = asset.fps;
+    let mut unverified = asset.clone();
+    unverified.id = kinewright_core::AssetId(asset.id.0 + 1);
+    dense.media_pool.push(unverified.clone());
+    for track in &mut dense.tracks {
+        let template = track.clips.pop().unwrap();
+        for index in 0..240 {
+            let mut clip = template.clone();
+            clip.id = ClipId(track.id.0 * 1000 + index);
+            clip.link = Some(LinkId(index + 1));
+            if (60..90).contains(&index) {
+                clip.asset = unverified.id;
+            }
+            let start = i64::try_from(index).unwrap() * 3;
+            clip.timeline_start = TimeCode(if index < 120 { start } else { start + 80 });
+            let source = if index < 180 { 0 } else { 30 };
+            clip.source_range = TimeCode(source)..TimeCode(source + 3);
+            track.clips.push(clip);
+        }
+    }
+    dense.validate().unwrap();
+    app.focused_mut().adopt_document(Arc::new(dense));
+    let (dense_photos, dense_tone) = settle(&mut app);
+    assert!(
+        dense_photos.left() < 20.0 && dense_photos.right() > 812.0,
+        "dense edit should show pictures across both runs: {dense_photos:?}"
+    );
+    assert!(
+        (dense_tone.left() - (16.0 + 540.0 + 80.0)).abs() < 5.0 && dense_tone.right() > 812.0,
+        "only the final sixty clips contain the tone: {dense_tone:?}"
+    );
+    let (tiles, _, label) = draw(&mut app, vec![]);
+    let unverified_take = 180.0..270.0;
+    let gap = 360.0..440.0;
+    for excluded in [unverified_take, gap] {
+        assert!(
+            tiles
+                .iter()
+                .all(|r| r.right() <= 16.0 + excluded.start || r.left() >= 16.0 + excluded.end),
+            "{tiles:?}"
+        );
+    }
+    assert!(
+        tiles.iter().map(Rect::width).sum::<f32>() > 600.0,
+        "{tiles:?}"
+    );
+    assert!(!label, "linked picture already identifies this recording");
+    let (hover_tiles, _, _) = draw(&mut app, vec![egui::Event::PointerMoved(at(783.0))]);
+    assert_eq!(hover_tiles, tiles);
+    assert!(
+        !app.visual_cache.has_pending(),
+        "hover should reuse settled pictures"
+    );
+    let verified = std::mem::take(&mut app.media_statuses);
+    assert_eq!(paint(&mut app), (Rect::NOTHING, Rect::NOTHING));
+    app.media_statuses = verified;
+
+    let mut layered = doc.clone();
+    layered.tracks.truncate(1);
+    layered.fps = asset.fps;
+    layered.duration = TimeCode(798);
+    let mut overlay = layered.tracks[0].clone();
+    overlay.id = TrackId(3);
+    let template = overlay.clips.pop().unwrap();
+    for index in 0..40 {
+        let mut clip = template.clone();
+        clip.id = ClipId(index + 10);
+        clip.source_range = TimeCode(0)..TimeCode(18);
+        clip.timeline_start = TimeCode(i64::try_from(index).unwrap() * 20);
+        overlay.clips.push(clip);
+    }
+    layered.tracks.push(overlay);
+    layered.validate().unwrap();
+    app.focused_mut().adopt_document(Arc::new(layered));
+    let (visible, _) = settle(&mut app);
+    assert!(
+        visible.left() < 50.0 && visible.right() > 812.0,
+        "spaced cuts share the picture budget through the end: {visible:?}"
+    );
+
+    app.focused_mut().adopt_document(Arc::new(doc));
+    app.visual_cache.block_path(&asset.path);
+    assert_eq!(paint(&mut app), (Rect::NOTHING, Rect::NOTHING));
+    assert!(!app.visual_cache.has_pending());
+
+    draw(
+        &mut app,
+        vec![egui::Event::PointerMoved(at(416.0)), button(416.0, true)],
+    );
+    draw(&mut app, vec![button(416.0, false)]);
+    assert_eq!(app.program_position(), TimeCode(24));
+    draw(&mut app, vec![button(416.0, true)]);
+    draw(&mut app, vec![egui::Event::PointerMoved(at(830.0))]);
+    assert_eq!(app.program_position(), TimeCode(47));
+    draw(&mut app, vec![button(830.0, false)]);
+    in1_shutdown(&mut app);
+}

@@ -4003,9 +4003,6 @@ impl KinewrightApp {
                 format!("Could not build timeline visuals for asset {asset}: {error}"),
             );
         }
-        if self.visual_cache.has_pending() {
-            ctx.request_repaint_after(Duration::from_millis(50));
-        }
         if self.media_statuses.has_pending()
             || self.relink_probe_pending > 0
             || self.lut_worker_pending > 0
@@ -4924,7 +4921,8 @@ impl eframe::App for KinewrightApp {
             std::process::exit(code);
         }
         self.finish_manual_frame(ui.ctx());
-        if self.projects.iter().any(|p| p.models.is_importing()) {
+        if self.visual_cache.has_pending() || self.projects.iter().any(|p| p.models.is_importing())
+        {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
         if self.step_wanted() {

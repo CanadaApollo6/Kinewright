@@ -20,6 +20,12 @@ use kinewright_media::{
 /// Paths distinguish sources within one authority-bound cache instance.
 type ThumbKey = (PathBuf, TimeCode, u32);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StoryRequest {
+    CachedOnly,
+    AllowDecode,
+}
+
 pub(crate) struct VisualCache {
     authority: Option<LegacyMediaIdentity>,
     results: crossbeam_channel::Receiver<VisualAssetResult>,
@@ -145,6 +151,47 @@ impl VisualCache {
             self.requested_thumbnails.remove(&key);
         }
         None
+    }
+
+    fn story_source(&mut self, media: &dyn Analysis, asset: &MediaAsset) -> bool {
+        self.bind(media);
+        self.authority.is_some() && !self.blocked_paths.contains(&asset.path)
+    }
+
+    pub(crate) fn story_thumbnail(
+        &mut self,
+        media: &dyn Analysis,
+        asset: &MediaAsset,
+        at: TimeCode,
+        request: StoryRequest,
+    ) -> Option<egui::TextureHandle> {
+        let (w, h) = asset.resolution?;
+        let width = (w.saturating_mul(256) / h.max(1)).clamp(1, 128);
+        if !self.story_source(media, asset) {
+            return None;
+        }
+        if let Some(cached) = self.thumbnails.get(&(asset.path.clone(), at, width)) {
+            return Some(cached.texture.clone());
+        }
+        if request == StoryRequest::AllowDecode && self.requested_thumbnails.len() < 2 {
+            return self.thumbnail(media, asset, at, width);
+        }
+        None
+    }
+
+    pub(crate) fn story_waveform(
+        &mut self,
+        media: &dyn Analysis,
+        asset: &MediaAsset,
+        request: StoryRequest,
+    ) -> Option<Arc<WaveformData>> {
+        if !self.story_source(media, asset) {
+            return None;
+        }
+        if request == StoryRequest::AllowDecode && self.requested_waveforms.is_empty() {
+            return self.waveform(media, asset);
+        }
+        self.waveforms.get(&asset.path).cloned()
     }
 
     pub(crate) fn poll_scoped(
