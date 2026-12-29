@@ -821,50 +821,70 @@ fn saturating_i32(value: i64) -> i32 {
     })
 }
 
-/// Kerning and advances in font units, and the gaps between graphemes on each line.
+fn visit_unscaled_glyph_steps(font: &FontArc, text: &str, mut visit: impl FnMut(f32)) {
+    let mut previous = None;
+    for character in text.chars() {
+        let id = font.glyph_id(character);
+        if let Some(previous) = previous {
+            visit(font.kern_unscaled(previous, id));
+        }
+        visit(font.h_advance_unscaled(id));
+        previous = Some(id);
+    }
+}
+
+fn grapheme_gap_count(text: &str, spaced: bool) -> usize {
+    if spaced {
+        letter_starts(text).skip(1).count()
+    } else {
+        0
+    }
+}
+
+fn add_grapheme_gaps(mut width: f32, grapheme_gaps: usize, spacing: f32) -> f32 {
+    for _ in 0..grapheme_gaps {
+        width += spacing;
+    }
+    width
+}
+
 struct LineMetrics {
-    steps: Vec<f32>,
-    lines: Vec<(Range<usize>, usize)>,
+    unscaled_steps: Vec<f32>,
+    lines: Vec<MeasuredLine>,
+}
+
+struct MeasuredLine {
+    step_indices: Range<usize>,
+    grapheme_gaps: usize,
 }
 
 impl LineMetrics {
     fn measure(font: &FontArc, text: &[String], spaced: bool) -> Self {
         let characters = text.iter().map(|line| line.chars().count()).sum::<usize>();
-        let mut steps = Vec::with_capacity(2 * characters);
+        let mut unscaled_steps = Vec::with_capacity(2 * characters);
         let mut lines = Vec::with_capacity(text.len());
         for line in text {
-            let start = steps.len();
-            let mut previous = None;
-            for character in line.chars() {
-                let id = font.glyph_id(character);
-                if let Some(previous) = previous {
-                    steps.push(font.kern_unscaled(previous, id));
-                }
-                steps.push(font.h_advance_unscaled(id));
-                previous = Some(id);
-            }
-            let gaps = if spaced {
-                letter_starts(line).skip(1).count()
-            } else {
-                0
-            };
-            lines.push((start..steps.len(), gaps));
+            let start = unscaled_steps.len();
+            visit_unscaled_glyph_steps(font, line, |step| unscaled_steps.push(step));
+            lines.push(MeasuredLine {
+                step_indices: start..unscaled_steps.len(),
+                grapheme_gaps: grapheme_gap_count(line, spaced),
+            });
         }
-        Self { steps, lines }
+        Self {
+            unscaled_steps,
+            lines,
+        }
     }
 
     fn widest(&self, factor: f32, spacing: f32) -> f32 {
         let mut widest = 0.0_f32;
-        for (steps, gaps) in &self.lines {
-            // Scaling a sum can move a line across a pixel boundary. Keep
-            // the order of the individual additions in title_line_span.
+        for line in &self.lines {
             let mut width = 0.0;
-            for step in &self.steps[steps.clone()] {
+            for step in &self.unscaled_steps[line.step_indices.clone()] {
                 width += factor * step;
             }
-            for _ in 0..*gaps {
-                width += spacing;
-            }
+            let width = add_grapheme_gaps(width, line.grapheme_gaps, spacing);
             widest = widest.max(width);
         }
         widest
@@ -978,21 +998,10 @@ pub(crate) fn title_line_span(
     text: &str,
     spacing: f32,
 ) -> (f32, f32) {
+    let factor = font.h_scale_factor();
     let mut width = 0.0;
-    let mut previous = None;
-    for character in text.chars() {
-        let id = font.glyph_id(character);
-        if let Some(previous) = previous {
-            width += font.kern(previous, id);
-        }
-        width += font.h_advance(id);
-        previous = Some(id);
-    }
-    if spacing != 0.0 {
-        for _ in letter_starts(text).skip(1) {
-            width += spacing;
-        }
-    }
+    visit_unscaled_glyph_steps(font.font, text, |step| width += factor * step);
+    let width = add_grapheme_gaps(width, grapheme_gap_count(text, spacing != 0.0), spacing);
     if spacing < 0.0 {
         let placed = place_line(font, text, 0.0, spacing);
         let left = placed.iter().map(|glyph| glyph.x).fold(0.0, f32::min);
