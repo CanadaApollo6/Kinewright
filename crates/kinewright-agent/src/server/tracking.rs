@@ -2953,8 +2953,9 @@ pub(super) fn track_template(
             refinement_radius = refinement_radius.div_ceil(8);
             refinement_radius
         };
+        let columns = candidate_axis(minimum[0], maximum[0], step);
         for y in candidate_axis(minimum[1], maximum[1], step) {
-            for x in candidate_axis(minimum[0], maximum[0], step) {
+            for &x in &columns {
                 best = best.min(tracking_candidate(
                     previous,
                     current,
@@ -3058,45 +3059,100 @@ pub(super) fn region_sad(
     half_size: [u32; 2],
     sample_step: u32,
 ) -> (u64, u64) {
-    let step = usize::try_from(sample_step).unwrap_or(1).max(1);
+    let step = sample_step.max(1);
+    let span = half_size.map(|half| half.saturating_mul(2));
+    let [columns, rows] = span.map(|last| u64::from(last / step) + 1);
+    let row_start = |image: &RgbaImage, center: [u32; 2], offset_y: u32| {
+        let x = center[0].saturating_sub(half_size[0]);
+        let y = center[1]
+            .saturating_sub(half_size[1])
+            .saturating_add(offset_y);
+        y.saturating_mul(image.width)
+            .saturating_add(x)
+            .saturating_mul(4)
+    };
     let mut sad = 0_u64;
-    let mut samples = 0_u64;
-    for offset_y in (0..=half_size[1].saturating_mul(2)).step_by(step) {
-        for offset_x in (0..=half_size[0].saturating_mul(2)).step_by(step) {
-            let previous_x = previous_center[0]
-                .saturating_sub(half_size[0])
-                .saturating_add(offset_x);
-            let previous_y = previous_center[1]
-                .saturating_sub(half_size[1])
-                .saturating_add(offset_y);
-            let current_x = candidate_center[0]
-                .saturating_sub(half_size[0])
-                .saturating_add(offset_x);
-            let current_y = candidate_center[1]
-                .saturating_sub(half_size[1])
-                .saturating_add(offset_y);
-            let previous_index = usize::try_from(
-                previous_y
-                    .saturating_mul(previous.width)
-                    .saturating_add(previous_x)
-                    .saturating_mul(4),
-            )
-            .unwrap_or_default();
-            let current_index = usize::try_from(
-                current_y
-                    .saturating_mul(current.width)
-                    .saturating_add(current_x)
-                    .saturating_mul(4),
-            )
-            .unwrap_or_default();
+    for y in (0..=span[1]).step_by(step as usize) {
+        let previous_row = row_start(previous, previous_center, y);
+        let current_row = row_start(current, candidate_center, y);
+        let mut row_sad = 0_u64;
+        for x in (0..=span[0]).step_by(step as usize) {
+            let offset = x.saturating_mul(4);
+            let i = previous_row.saturating_add(offset) as usize;
+            let j = current_row.saturating_add(offset) as usize;
+            let source = &previous.pixels[i..i + 3];
+            let candidate = &current.pixels[j..j + 3];
             for channel in 0..3 {
-                sad = sad.saturating_add(u64::from(
-                    previous.pixels[previous_index + channel]
-                        .abs_diff(current.pixels[current_index + channel]),
-                ));
+                row_sad += u64::from(source[channel].abs_diff(candidate[channel]));
             }
-            samples = samples.saturating_add(1);
         }
+        sad = sad.saturating_add(row_sad);
     }
-    (sad, samples)
+    (sad, columns.saturating_mul(rows))
+}
+
+#[cfg(test)]
+mod template_tests {
+    use super::{RgbaImage, Search, TrackingMatch, region_sad, track_template};
+
+    #[test]
+    fn the_last_sample_breaks_a_tie_between_nearby_matches() {
+        let previous = RgbaImage {
+            width: 27,
+            height: 5,
+            pixels: vec![0; 27 * 5 * 4],
+        };
+        let mut current = previous.clone();
+        for x in 0..27 {
+            current.pixels[(2 * 27 + x) * 4 + 1] = 255;
+        }
+        let search = |image: &RgbaImage| {
+            track_template(
+                &previous,
+                image,
+                [13, 2],
+                [13, 2],
+                [12, 2],
+                Search::Adjacent(10),
+            )
+        };
+        assert_eq!(
+            search(&current),
+            TrackingMatch {
+                center: [13, 2],
+                confidence_basis_points: 8889
+            }
+        );
+
+        current.pixels[(4 * 27 + 25) * 4] = 255;
+        assert_eq!(
+            search(&current),
+            TrackingMatch {
+                center: [12, 2],
+                confidence_basis_points: 8889,
+            }
+        );
+    }
+
+    #[test]
+    fn region_error_samples_only_the_grid_even_at_the_picture_edge() {
+        let previous = RgbaImage {
+            width: 5,
+            height: 5,
+            pixels: vec![0; 5 * 5 * 4],
+        };
+        let mut current = RgbaImage {
+            width: 7,
+            height: 5,
+            pixels: [0, 0, 0, 255].repeat(7 * 5),
+        };
+        current.pixels[2 * 4] = 12;
+        current.pixels[(3 * 7 + 5) * 4 + 2] = 87;
+        current.pixels[(4 * 7 + 6) * 4] = 255;
+
+        assert_eq!(
+            region_sad(&previous, &current, [2, 2], [4, 2], [2, 2], 3),
+            (99, 4)
+        );
+    }
 }
