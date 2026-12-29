@@ -440,7 +440,12 @@ mod tests {
         std::fs::rename(data.join("transcripts"), data.join("voice-transcripts")).unwrap();
     }
 
-    static INFERENCE_TESTS: Mutex<()> = Mutex::new(());
+    fn inference_slot() -> std::sync::MutexGuard<'static, ()> {
+        static INFERENCE_TESTS: Mutex<()> = Mutex::new(());
+        INFERENCE_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 
     fn start_transcription(client: &HostClient, note: &NoteId) {
         let started = accepted(
@@ -455,7 +460,7 @@ mod tests {
     }
 
     fn transcribe(client: &HostClient, note: &NoteId) -> VoiceStatus {
-        let _inference = INFERENCE_TESTS.lock().unwrap();
+        let _inference = inference_slot();
         start_transcription(client, note);
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
@@ -809,7 +814,7 @@ mod tests {
             );
             owner.owner().unwrap().voice_note(&upload.note).unwrap()
         };
-        let _inference = INFERENCE_TESTS.lock().unwrap();
+        let _inference = inference_slot();
         let before = usage(&host).decoder_bytes;
         start_transcription(&client, &upload.note);
         // The worker sends its completion before releasing the decoder reservation.
