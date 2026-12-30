@@ -1,10 +1,15 @@
+mod painter;
+mod picture;
+mod surface;
+
+use picture::Picture;
 use std::{cell::RefCell, env, path::PathBuf, sync::Arc, time::Instant};
 
 use crossbeam_channel::Receiver;
 use kinewright_core::{
     ClipContent, Document, MediaError, MediaEvent, Playback, PreviewFrame, TimeCode, TrackKind,
 };
-use kinewright_media::{FfmpegMediaEngine, SessionMedia};
+use kinewright_media::{DisplaySession, FfmpegMediaEngine, GpuContext, SessionMedia};
 use kinewright_project::bundle::BundleWriteAdmission;
 
 const MUTED_GAIN: i32 = i32::MIN;
@@ -17,11 +22,14 @@ struct Segment {
 }
 
 struct Player {
+    picture: Option<Picture>,
+    display: Option<DisplaySession>,
+    gpu: GpuContext,
+    uploads: usize,
     _admission: BundleWriteAdmission,
     media: Arc<SessionMedia>,
     frames: Receiver<PreviewFrame>,
     events: Receiver<MediaEvent>,
-    frame: Option<PreviewFrame>,
     document: Arc<Document>,
     name: String,
     segments: Vec<Segment>,
@@ -32,6 +40,14 @@ struct Player {
     trace: bool,
     painted: usize,
     last_audio_retry: Option<Instant>,
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        // Media shutdown waits for all display leases, including the last paused picture.
+        self.picture.take();
+        self.display.take();
+    }
 }
 
 impl Player {
@@ -69,8 +85,13 @@ impl Player {
             }
         }
         let cache = PathBuf::from(env::var_os("KINEWRIGHT_CACHE").ok_or("Missing cache path")?);
-        let engine =
-            Arc::new(FfmpegMediaEngine::new_with_data_dir(cache).map_err(|e| e.to_string())?);
+        let gpu = surface::gpu()?;
+        let engine = Arc::new(
+            FfmpegMediaEngine::new_with_gpu_and_data_dir(gpu.clone(), cache)
+                .map_err(|e| e.to_string())?,
+        );
+        let display = (!env::var_os("KINEWRIGHT_FORCE_UPLOAD").is_some_and(|v| v == "1"))
+            .then(|| engine.enable_display(picture::display_config()));
         let media = engine.legacy_media(grant, document.clone());
         let frames = media.frames();
         let events = media.events();
@@ -89,7 +110,10 @@ impl Player {
             media,
             frames,
             events,
-            frame: None,
+            picture: None,
+            display,
+            gpu,
+            uploads: 0,
             document,
             name: path
                 .file_stem()
@@ -160,6 +184,11 @@ impl Player {
                 _ => (),
             }
         }
+        if self.failed {
+            self.frames.try_iter().for_each(drop);
+            drop(self.display.as_ref().and_then(DisplaySession::reserve));
+            return false;
+        }
         if self.playing {
             self.position = self.media.position().0;
         }
@@ -184,11 +213,51 @@ impl Player {
             .try_iter()
             .filter(|f| f.stamp.is_current(stamp))
             .last();
-        if let Some(frame) = latest {
-            self.frame = Some(frame);
-            true
+        if let Some(frame) = self
+            .display
+            .as_ref()
+            .and_then(DisplaySession::reserve)
+            .filter(|f| f.stamp.is_current(stamp))
+        {
+            self.picture = Some(Picture::direct(frame));
+        } else if let Some(frame) = latest {
+            self.uploads += 1;
+            self.picture = Some(Picture::upload(&self.gpu, frame, self.picture.take()));
         } else {
-            false
+            return false;
+        }
+        true
+    }
+
+    fn submitted(&mut self) {
+        let Some(picture) = self.picture.as_mut().filter(|p| p.pending) else {
+            return;
+        };
+        picture.pending = false;
+        if !picture.stamp.is_current(self.media.stamp()) {
+            return;
+        }
+        let clock = self.media.position();
+        self.media.ack_presented(
+            picture.stamp,
+            picture.at,
+            Instant::now(),
+            clock > picture.at,
+        );
+        self.painted += 1;
+        if self.trace {
+            let size = picture.view.texture().size();
+            eprintln!(
+                "Submitted {} clock={} epoch={} size={}x{} slot={:?} readbacks={} uploads={}",
+                picture.at.0,
+                clock.0,
+                picture.stamp.epoch,
+                size.width,
+                size.height,
+                picture.slot(),
+                self.gpu.full_frame_readbacks(),
+                self.uploads
+            );
         }
     }
 }
@@ -217,7 +286,12 @@ pub extern "C" fn kw_open() -> u64 {
 pub extern "C" fn kw_close() {
     if let Some(p) = PLAYER.take() {
         p.media.pause();
-        eprintln!("Submitted {} frames", p.painted);
+        eprintln!(
+            "Submitted {} frames, readbacks={} uploads={}",
+            p.painted,
+            p.gpu.full_frame_readbacks(),
+            p.uploads
+        );
     }
 }
 
@@ -242,16 +316,7 @@ query!(kw_looping, p, p.looping);
 query!(kw_position, p, p.position);
 query!(kw_error, p, p.failed);
 query!(kw_update, p, p.update());
-query!(
-    kw_frame_width,
-    p,
-    p.frame.as_ref().map_or(0, |f| f.texture.width)
-);
-query!(
-    kw_frame_height,
-    p,
-    p.frame.as_ref().map_or(0, |f| f.texture.height)
-);
+query!(kw_painted, p, p.painted);
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kw_audio(track: u64) -> u64 {
@@ -300,41 +365,6 @@ pub extern "C" fn kw_loop(enabled: u64) {
             eprintln!("Loop {}", p.looping);
         }
     });
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn kw_ack() {
-    with_player(|p| {
-        if let Some(frame) = p.frame.take() {
-            let clock = p.media.position();
-            p.media
-                .ack_presented(frame.stamp, frame.at, Instant::now(), clock > frame.at);
-            p.painted += 1;
-            if p.trace {
-                eprintln!(
-                    "Submitted {} clock={} epoch={} size={}x{}",
-                    frame.at.0,
-                    clock.0,
-                    frame.stamp.epoch,
-                    frame.texture.width,
-                    frame.texture.height
-                );
-            }
-        }
-    });
-}
-
-#[unsafe(no_mangle)]
-unsafe extern "C" fn kw_pixels(dst: *mut u8, len: u64) -> u64 {
-    with_player(|p| {
-        let Some(frame) = &p.frame else { return 0 };
-        let bytes = &frame.texture.rgba;
-        if dst.is_null() || bytes.len() as u64 != len {
-            return 0;
-        }
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
-        1
-    })
 }
 
 #[unsafe(no_mangle)]

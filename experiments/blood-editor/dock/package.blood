@@ -6,7 +6,7 @@ Package {
         symbols: ["kw_*"]
         linux: Link {
             lib_dirs: ["vendor"]
-            libs: ["blood_editor", "wgpu_native"]
+            libs: ["blood_editor"]
         }
     } }
     deps: [

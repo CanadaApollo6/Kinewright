@@ -177,10 +177,14 @@ dependencies = [
 name = "blood-editor"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "crossbeam-channel",
  "kinewright-core",
  "kinewright-media",
  "kinewright-project",
+ "pollster",
+ "raw-window-handle",
+ "wgpu",
 ]
 
 [[package]]

@@ -22,10 +22,8 @@ extern service Media {
     fn playing() -> u64 = "kw_playing"
     fn position() -> u64 = "kw_position"
     fn failed() -> u64 = "kw_error"
-    fn frame_width() -> u64 = "kw_frame_width"
-    fn frame_height() -> u64 = "kw_frame_height"
-    fn pixels(mut dst: [u8]) -> u64 = "kw_pixels"
-    fn ack() = "kw_ack"
+    fn painted() -> u64 = "kw_painted"
+    fn lost_surface() -> u64 = "kw_lost_surface"
 }
 
 @derive(Copy, Eq) enum Msg { Toggle, Mute, Repeat, First, Back, Forward, Last, Press(f32), Drag(f32), Release }
@@ -110,17 +108,18 @@ fn dispatch(mut s: Editor) needs { Media } {
 }
 
 fn run() -> u8 needs { Media, ui.WindowHost } {
+    let sh = ui.Window.open(1240.0, 820.0, "Kinewright   ·   Blood", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard { min_w_pt: 680.0, min_h_pt: 480.0 })
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
     if Media.open() == 0u64 { return 1u8 }
     defer Media.close()
     let s = load()
-    let sh = ui.Window.open(1240.0, 820.0, "Kinewright   /   ${s.project}   ·   Blood", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard { min_w_pt: 680.0, min_h_pt: 480.0 })
-    if !sh.is_open() { return 2u8 }
-    defer sh.close()
+    let _ = sh.set_title("Kinewright   /   ${s.project}   ·   Blood")
+    let .Some(program) = ui.ExternalSlot.new(1u32) else { return 3u8 }
     let w = ui.Scene.open<Msg>(128, 1240.0, 820.0)
     w.prefer(.Instant)
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     let text = ui.OutlineText {}
-    let pixels = std.bytes.Bytes.zeroed(0u64)
     let start = true
     while !w.quit {
         let wait = if s.playing || s.image.is_none() || s.dragging { 5u64 } else { 22u64 }
@@ -132,18 +131,9 @@ fn run() -> u8 needs { Media, ui.WindowHost } {
             if !sh.route_event_with(ev.get(i), mut w, mut s, draw, on) { return 0u8 }
             if s.pending is .Some(_) { dispatch(mut s); w.invalidate(); start = false }
         }
-        let fresh = Media.update() == 1u64
-        if fresh {
-            let fw = Media.frame_width(); let fh = Media.frame_height()
-            let size = fw * fh * 4u64
-            if pixels.view_of().len != size { pixels = std.bytes.Bytes.zeroed(size) }
-            {
-                let dst: [u8] = pixels.slice_mut(0u64, size)
-                if Media.pixels(mut dst) == 0u64 { return 3u8 }
-            }
-            let image = sh.replace_image(s.image, pixels.view_of(), fw, fh)
-            if image.is_none() { return 4u8 }
-            s.image = image
+        if Media.update() == 1u64 {
+            if !sh.bind_program(program) { return 4u8 }
+            s.image = ui.ImageId.external(program)
             w.invalidate()
         }
         let at = Media.position(); let playing = Media.playing() == 1u64; let failed = Media.failed() == 1u64
@@ -153,11 +143,11 @@ fn run() -> u8 needs { Media, ui.WindowHost } {
         }
         let kind = w.step_host_with(s, mut sh, draw)
         if !(kind is .Idle) || sh.has_pending_submit() {
-            let _ = sh.present(mut w, kind, false)
-            if fresh {
-                Media.ack()
-                if start && !failed { start = false; Media.play() }
+            if sh.present(mut w, kind, false) == 0u64 {
+                if Media.lost_surface() == 1u64 { return 5u8 }
+                w.invalidate()
             }
+            if start && !failed && Media.painted() > 0u64 { start = false; Media.play() }
         }
     }
     0u8

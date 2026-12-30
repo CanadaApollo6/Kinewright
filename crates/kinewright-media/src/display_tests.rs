@@ -92,7 +92,17 @@ fn i16_epochs_conserve_retained_leases_and_terminal() {
     conservation(&pool, &session, &[]);
     let a = pool.acquire((8, 8), Duration::ZERO, || false).unwrap();
     conservation(&pool, &session, &[a]);
-    session.bind(1, pool.candidate(a, TimeCode(0), stamp));
+    let first = pool.candidate(a, TimeCode(0), stamp);
+    {
+        let texture = first.view.texture();
+        assert_eq!(texture.format(), wgpu::TextureFormat::Rgba8Unorm);
+        let _srgb = texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(wgpu::TextureFormat::Rgba8UnormSrgb),
+            usage: Some(wgpu::TextureUsages::TEXTURE_BINDING),
+            ..Default::default()
+        });
+    }
+    session.bind(1, first);
     conservation(&pool, &session, &[]);
     let b = pool.acquire((8, 8), Duration::ZERO, || false).unwrap();
     conservation(&pool, &session, &[b]);

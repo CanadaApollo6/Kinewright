@@ -15,6 +15,10 @@ kinewright-core = { path = "../../crates/kinewright-core" }
 kinewright-media = { path = "../../crates/kinewright-media" }
 kinewright-project = { path = "../../crates/kinewright-project" }
 crossbeam-channel = "=0.5.16"
+bytemuck = "=1.25.2"
+pollster = "=0.4.0"
+raw-window-handle = "=0.6.2"
+wgpu = "=29.0.4"
 
 [profile.dev]
 debug = 0

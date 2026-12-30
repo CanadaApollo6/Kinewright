@@ -10,7 +10,11 @@ After building, run this from the Kinewright root to record 16 seconds of the na
 
 The command prints the output directory under `target/blood-editor`. It saves a silent `playback.mp4` and the frame log in `player.log`. Use a standalone project and footage stored inside this checkout. With no argument it uses the local example below.
 
-The recording runs inside Bubblewrap with Xvfb, Mesa lavapipe and a virtual PipeWire sink. It has its own display sockets and no hardware GPU devices. This path needs Xvfb, Mesa EGL and lavapipe, D-Bus, PipeWire, WirePlumber and a system FFmpeg with x11grab and libx264. The script uses the Arch Linux paths for the Mesa drivers.
+The recording runs inside Bubblewrap with Xvfb, Mesa lavapipe and a virtual PipeWire sink. It has its own display sockets and no hardware GPU devices. This path needs Xvfb, Python 3, libX11, Mesa EGL and lavapipe, D-Bus, PipeWire, WirePlumber and a system FFmpeg with x11grab and libx264. The script uses the Arch Linux paths for the Mesa drivers.
+
+### Verify the display path
+
+For an SDR cut with at least five different timeline frames, add `--verify` before the project path. This checks that the recording used at least two display slots with zero full-frame readbacks and uploads. It then starts the player again on the private display with `KINEWRIGHT_FORCE_UPLOAD=1`. The check fails unless the second run detects both kinds of copy. Its trace is in `control.log`.
 
 ## Open on the desktop
 
@@ -26,13 +30,12 @@ Without an argument the launcher loops the local Helen Hill practice edit at `ta
 
 ## First build
 
-Follow [the Linux build instructions](../../docs/BUILDING.md) and install Bubblewrap. The UI build needs three unpacked directories.
+Follow [the Linux build instructions](../../docs/BUILDING.md) and install Bubblewrap. The UI build needs two unpacked directories.
 
 - Set `BLOOD_HOME` to the directory containing the [Blood 0.0.26 Linux x86-64 compiler](https://github.com/anomalyco/blood/releases/tag/v0.0.26) and its standard library.
 - Set `BLOOD_SRC` to the root of the [matching source tree](https://github.com/anomalyco/blood/tree/v0.0.26) containing `pkg/ui`.
-- Set `WGPU_HOME` to the unpacked [wgpu-native v29.0.1.1 Linux x86-64 release](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1) containing `include` and `lib`.
 
-The launcher also recognizes these under `target/swarm/wave7/blood` as `tool`, `blood-0.0.26` and `wgpu`, respectively.
+The launcher also recognizes these under `target/swarm/wave7/blood` as `tool` and `blood-0.0.26`, respectively.
 
 ```sh
 source ./scripts/setup-ffmpeg.sh
@@ -45,4 +48,16 @@ The launcher builds missing binaries and reuses them on subsequent runs. Repeat 
 
 This is a read-only playback experiment for standalone documents. Studio-owned projects need a writer session. The window has no editing or save commands.
 
-[Blood](dock/lib.blood) owns the native window, input, transport, timeline and program monitor. The [Rust bridge](bridge.rs) opens and validates the document through Kinewright, then drives its media engine. The engine decodes the source clips, mixes audio and composites the timeline, including titles and captions. Blood copies each new RGBA frame into a reusable buffer and uploads it with `Window.replace_image`. The bridge acknowledges the frame after calling present. A submission does not prove physical scanout. If the audio stream fails during playback, the bridge tries to reopen it once. A second failure within ten seconds stops playback. If rendering falls behind the clock, intermediate frames can be skipped.
+[Blood](dock/lib.blood) owns the native window, input, transport, timeline and program monitor. The [Rust bridge](bridge.rs) opens and validates the document through Kinewright, then drives its media engine. The engine decodes the source clips, mixes audio and composites the timeline, including titles and captions. A failed audio stream gets one retry within ten seconds. The player can skip pictures when rendering falls behind the clock.
+
+## How the window draws the program
+
+[The build script](build-ui) overlays a small [Linux host](host.c) on the pinned Blood UI package in a private mount. The original package stays unchanged. The experiment supports the scene this window emits, including rectangles, glyphs, clips and one external program image. Other Blood applications may need additional drawing primitives.
+
+[The window](surface.rs) creates a Vulkan device and queue that Kinewright also uses for compositing. For SDR, [the bridge](picture.rs) takes a display frame from Kinewright and creates an sRGB sampling view of the same texture. The program is composited over opaque black. Blood's shader handles premultiplication, so the display lookup table leaves the color bytes unchanged.
+
+[The painter](painter.rs) binds the current texture for each draw and submits Blood's drawing commands in layer order on that queue. The player retains the frame lease across paused redraws and resizing, returning it on replacement or close. Only a submitted picture with a current media stamp gets an acknowledgement. Submission does not prove physical scanout.
+
+Zero-copy here covers the composited SDR picture from the display pool to the monitor. Source decode, uploads into the compositor, startup checks, small validity flags, UI data and screen recording remain separate. CPU preview frames, including managed HDR output, use an upload. The trace prints the slot, readbacks and uploads so a fallback is visible.
+
+[Smear's decoder benchmark](smear/) runs separately. The player still uses Kinewright's FFmpeg decoder.
