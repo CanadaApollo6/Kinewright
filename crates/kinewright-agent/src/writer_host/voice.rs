@@ -28,6 +28,8 @@ pub struct VoiceStatus {
     pub awaiting_model: bool,
 }
 
+pub(super) type Task = VoiceTask<JobKey>;
+
 pub(super) struct Job {
     note: VoiceNoteHandle,
     envelope: MetadataEnvelope,
@@ -35,7 +37,7 @@ pub(super) struct Job {
 }
 
 enum Inference {
-    Running(VoiceTask<JobKey>),
+    Running(Task),
     Pending(JobKey, VoiceTranscript),
     Saving,
     AwaitingModel,
@@ -368,7 +370,14 @@ impl HostCommandOwner {
             HostCommand::StartTranscription { note } => {
                 self.poll_voice(&note)?;
                 let handle = self.owner()?.voice_note(&note)?;
-                let voice = handle.snapshot()?.voice;
+                let (snapshot, attempted) = handle.snapshot_with_attempt()?;
+                if !attempted
+                    && let Some(job) = self.voice_jobs.remove(&note)
+                    && let Inference::Running(task) = job.state
+                {
+                    self.retiring_voice_tasks.push(task);
+                }
+                let voice = snapshot.voice;
                 if voice.original_asr_ref.is_none()
                     && !self.voice_jobs.get(&note).is_some_and(Job::occupies_slot)
                 {
@@ -386,14 +395,9 @@ impl HostCommandOwner {
                             sequence: 1,
                         },
                     )?;
-                    let key = self.owner()?.start_voice_job(&handle, &voice, 0)?;
-                    let task = match self.owner()?.spawn_voice_job(&handle, data_dir, &key) {
-                        Ok(task) => task,
-                        Err(error) => {
-                            handle.cancel();
-                            return Err(error.into());
-                        }
-                    };
+                    let task = self
+                        .owner()?
+                        .start_voice_transcription(&handle, &voice, 0, data_dir)?;
                     self.voice_jobs.insert(
                         note.clone(),
                         Job {
@@ -464,7 +468,7 @@ impl HostCommandOwner {
             .filter(|(_, job)| job.occupies_slot())
             .map(|(note, _)| note.clone())
             .collect();
-        if busy.len() < 2 {
+        if busy.len() + self.retiring_voice_tasks.len() < 2 {
             return Ok(());
         }
         for note in busy {
@@ -476,6 +480,8 @@ impl HostCommandOwner {
         Err(BundleError::Capacity("voice inference and pending slot").into())
     }
     fn poll_voice(&mut self, note: &NoteId) -> Result<(), HostError> {
+        self.retiring_voice_tasks
+            .retain_mut(|task| matches!(task.try_complete(), Ok(None)));
         let Some(mut job) = self.voice_jobs.remove(note) else {
             return Ok(());
         };

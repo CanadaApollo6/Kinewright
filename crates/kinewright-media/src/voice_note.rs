@@ -706,6 +706,23 @@ impl<K> Drop for VoiceTask<K> {
     }
 }
 
+#[cfg(feature = "test-util")]
+type DeliveryHolds = std::collections::BTreeMap<std::path::PathBuf, Box<dyn FnOnce() + Send>>;
+#[cfg(feature = "test-util")]
+static DELIVERY_HOLDS: std::sync::Mutex<DeliveryHolds> =
+    std::sync::Mutex::new(DeliveryHolds::new());
+
+#[cfg(feature = "test-util")]
+pub fn hold_voice_delivery_for_fixture(
+    root: std::path::PathBuf,
+    hold: impl FnOnce() + Send + 'static,
+) {
+    DELIVERY_HOLDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(root, Box::new(hold));
+}
+
 /// Moving the owner's read reservation into this worker retains its measured bytes.
 pub fn spawn_voice_transcription<P, N, J, B>(
     key: VoiceJobKey<P, N, J>,
@@ -733,6 +750,16 @@ where
             let result = permit.wait(&inference_cancel).and_then(|()| {
                 transcribe_reserved(&data_dir, &key.audio_sha256, &audio, &inference_cancel)
             });
+            #[cfg(feature = "test-util")]
+            {
+                let hold = DELIVERY_HOLDS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&data_dir);
+                if let Some(hold) = hold {
+                    hold();
+                }
+            }
             let _ = tx.send(VoiceCompletion { key, result });
         })
         .map_err(|e| MediaError::Backend(e.to_string()))?;
