@@ -1,0 +1,166 @@
+namespace dock
+
+extern service Media {
+    fn open() -> u64 = "kw_open"
+    fn close() = "kw_close"
+    fn width() -> u64 = "kw_width"
+    fn height() -> u64 = "kw_height"
+    fn numerator() -> u64 = "kw_numerator"
+    fn denominator() -> u64 = "kw_denominator"
+    fn duration() -> u64 = "kw_duration"
+    fn tracks() -> u64 = "kw_tracks"
+    fn clips() -> u64 = "kw_clips"
+    fn audio(track: u64) -> u64 = "kw_audio"
+    fn clip(index: u64, field: u64) -> u64 = "kw_clip"
+    fn label(index: u64, mut dst: [u8]) -> u64 = "kw_label"
+    fn play() = "kw_play"
+    fn seek(at: u64) = "kw_seek"
+    fn mute(muted: u64) = "kw_mute"
+    fn repeat(enabled: u64) = "kw_loop"
+    fn update() -> u64 = "kw_update"
+    fn looping() -> u64 = "kw_looping"
+    fn playing() -> u64 = "kw_playing"
+    fn position() -> u64 = "kw_position"
+    fn failed() -> u64 = "kw_error"
+    fn frame_width() -> u64 = "kw_frame_width"
+    fn frame_height() -> u64 = "kw_frame_height"
+    fn pixels(mut dst: [u8]) -> u64 = "kw_pixels"
+    fn ack() = "kw_ack"
+}
+
+@derive(Copy, Eq) enum Msg { Toggle, Mute, Repeat, First, Back, Forward, Last, Press(f32), Drag(f32), Release }
+struct Segment { lane: u64, start: u64, span: u64, label: str }
+struct Editor {
+    project: str
+    width: u64
+    height: u64
+    duration: u64
+    num: u64
+    den: u64
+    lanes: Vec<bool>
+    segments: Vec<Segment>
+    image: ui.ImageId
+    at: u64 = 0
+    playing: bool = false
+    muted: bool = true
+    looping: bool = false
+    failed: bool = false
+    dragging: bool = false
+    resume: bool = false
+    pending: Option<Msg> = .None
+}
+
+fn label(index: u64) -> str needs { Media } {
+    let raw = std.bytes.Bytes.zeroed(160u64)
+    let n = {
+        let dst: [u8] = raw.slice_mut(0u64, 160u64)
+        Media.label(index, mut dst)
+    }
+    (try std.bytes.to_str(raw.view_of()[0u64..n])).ok() ?? ""
+}
+
+fn load() -> Editor needs { Media } {
+    let lanes = Vec.new<bool>()
+    for i in 0u64..Media.tracks() { lanes.push(Media.audio(i) == 1u64) }
+    let segments = Vec.new<Segment>()
+    for i in 0u64..Media.clips() {
+        segments.push(Segment { lane: Media.clip(i, 0), start: Media.clip(i, 1), span: Media.clip(i, 2), label: label(i + 1) })
+    }
+    Editor {
+        project: label(0), width: Media.width(), height: Media.height(),
+        duration: Media.duration(), num: Media.numerator(), den: Media.denominator(),
+        looping: Media.looping() == 1u64, lanes: move lanes, segments: move segments, image: ui.ImageId.none()
+    }
+}
+
+fn on(mut s: Editor, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    s.pending = .Some(msg)
+    move cmds
+}
+
+fn scrub(s: Editor, ratio: f32) needs { Media } {
+    let x = std.num.clamp<f32>(ratio, 0.0, 1.0)
+    Media.seek((x.to_f64() * (s.duration - 1).to_f64() + 0.5).to_u64())
+}
+
+fn dispatch(mut s: Editor) needs { Media } {
+    let .Some(msg) = s.pending else { return }
+    s.pending = .None
+    match msg {
+        .Toggle => {
+            if s.dragging { s.resume = !s.resume }
+            else if s.playing { Media.seek(s.at) }
+            else { Media.play() }
+        }
+        .Repeat => { s.looping = !s.looping; Media.repeat(if s.looping { 1u64 } else { 0u64 }) }
+        .Mute => { s.muted = !s.muted; Media.mute(if s.muted { 1u64 } else { 0u64 }) }
+        .First => Media.seek(0)
+        .Last => Media.seek(s.duration - 1)
+        .Back => Media.seek(if s.at > 0 { s.at - 1 } else { 0u64 })
+        .Forward => Media.seek(s.at + 1)
+        .Press(x) => { s.dragging = true; s.resume = s.playing; scrub(s, x) }
+        .Drag(x) => { if s.dragging { scrub(s, x) } }
+        .Release => {
+            if s.dragging && s.resume { Media.play() }
+            s.dragging = false; s.resume = false
+        }
+    }
+    s.at = Media.position()
+    s.playing = Media.playing() == 1u64
+}
+
+fn run() -> u8 needs { Media, ui.WindowHost } {
+    if Media.open() == 0u64 { return 1u8 }
+    defer Media.close()
+    let s = load()
+    let sh = ui.Window.open(1240.0, 820.0, "Kinewright   /   ${s.project}   ·   Blood", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard { min_w_pt: 680.0, min_h_pt: 480.0 })
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+    let w = ui.Scene.open<Msg>(128, 1240.0, 820.0)
+    w.prefer(.Instant)
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let text = ui.OutlineText {}
+    let pixels = std.bytes.Bytes.zeroed(0u64)
+    let start = true
+    while !w.quit {
+        let wait = if s.playing || s.image.is_none() || s.dragging { 5u64 } else { 22u64 }
+        let n = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0, 64)
+            sh.poll_window(wait, mut into, mut w, text)
+        }
+        for i in 0..n {
+            if !sh.route_event_with(ev.get(i), mut w, mut s, draw, on) { return 0u8 }
+            if s.pending is .Some(_) { dispatch(mut s); w.invalidate(); start = false }
+        }
+        let fresh = Media.update() == 1u64
+        if fresh {
+            let fw = Media.frame_width(); let fh = Media.frame_height()
+            let size = fw * fh * 4u64
+            if pixels.view_of().len != size { pixels = std.bytes.Bytes.zeroed(size) }
+            {
+                let dst: [u8] = pixels.slice_mut(0u64, size)
+                if Media.pixels(mut dst) == 0u64 { return 3u8 }
+            }
+            let image = sh.replace_image(s.image, pixels.view_of(), fw, fh)
+            if image.is_none() { return 4u8 }
+            s.image = image
+            w.invalidate()
+        }
+        let at = Media.position(); let playing = Media.playing() == 1u64; let failed = Media.failed() == 1u64
+        if s.at != at || s.playing != playing || s.failed != failed {
+            s.at = at; s.playing = playing; s.failed = failed
+            w.invalidate()
+        }
+        let kind = w.step_host_with(s, mut sh, draw)
+        if !(kind is .Idle) || sh.has_pending_submit() {
+            let _ = sh.present(mut w, kind, false)
+            if fresh {
+                Media.ack()
+                if start && !failed { start = false; Media.play() }
+            }
+        }
+    }
+    0u8
+}
+
+pub fn main() -> u8 { provide { ui.WindowHost, Media } { run() } }

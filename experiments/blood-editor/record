@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+set -euo pipefail
+here=$(dirname "$(realpath "$0")")
+root=$(realpath "$here/../..")
+build="$root/target/blood-editor"
+project=$(realpath "${1:-"$root/target/title-shots/moving/captioned.kinewright"}")
+if (( $# > 1 )) || [[ ! -f "$project" || "$project" != "$root/"* ]]; then
+    echo "Pass a project inside $root" >&2
+    exit 1
+fi
+for file in speech-dirs cargo/debug/{kinewright-blood,libblood_editor.so,kinewright-media-helper,kinewright-media-supervisor}; do
+    if [[ ! -f "$build/$file" ]]; then
+        echo "Build the player first with $here/run --build-only" >&2
+        exit 1
+    fi
+done
+mapfile -t speech < "$build/speech-dirs"
+gpu=/usr/share/vulkan/icd.d/lvp_icd.json
+egl=/usr/share/glvnd/egl_vendor.d/50_mesa.json
+if [[ ! -r "$gpu" || ! -r "$egl" ]]; then
+    echo "Recording requires Mesa lavapipe and Mesa EGL." >&2
+    exit 1
+fi
+out=$(mktemp -d "$build/record.XXXXXXXX")
+echo "Recording in $out" >&2
+exec timeout 120 bwrap --die-with-parent --new-session --unshare-all --clearenv \
+    --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib /lib64 \
+    --ro-bind /etc /etc --tmpfs /tmp --perms 0700 --dir /tmp/runtime --tmpfs /run --tmpfs /var/lib/xkb \
+    --ro-bind-try /var/cache/fontconfig /var/cache/fontconfig --proc /proc --dev /dev --tmpfs /dev/shm \
+    --ro-bind "$root" "$root" --ro-bind "${speech[0]}" "${speech[0]}" --ro-bind "${speech[1]}" "${speech[1]}" \
+    --ro-bind "${WGPU_HOME:-$root/target/swarm/wave7/blood/wgpu}" /opt/wgpu \
+    --ro-bind "${FFMPEG_DIR:-$root/third_party/ffmpeg}" /opt/ffmpeg \
+    --tmpfs "$build/cache" --tmpfs "$build/tmp" --bind "$out" /out \
+    --setenv PATH /usr/bin --setenv HOME /tmp/home --setenv XDG_RUNTIME_DIR /tmp/runtime \
+    --setenv GIO_USE_VFS local --setenv WGPU_HOME /opt/wgpu --setenv FFMPEG_DIR /opt/ffmpeg --setenv KINEWRIGHT_TRACE 1 \
+    --setenv VK_DRIVER_FILES "$gpu" --setenv VK_ICD_FILENAMES "$gpu" --setenv LP_NUM_THREADS 2 \
+    --setenv __EGL_VENDOR_LIBRARY_FILENAMES "$egl" --setenv __GLX_VENDOR_LIBRARY_NAME mesa \
+    --setenv LIBGL_ALWAYS_SOFTWARE 1 --setenv XDG_SESSION_TYPE x11 --setenv LANG C.UTF-8 \
+    --chdir /out dbus-run-session -- bash -s -- "$here/run" "$project" <<'SANDBOX'
+set -euo pipefail
+[[ -z ${WAYLAND_DISPLAY:-} && -z ${DISPLAY:-} && ! -e /dev/dri ]]
+ulimit -c 0
+mkdir -m 1777 /tmp/.X11-unix
+mkdir -m 700 "$HOME"
+mkdir -p "$HOME/.config/pipewire/pipewire.conf.d"
+cat > "$HOME/.config/pipewire/pipewire.conf.d/sink.conf" <<'AUDIO'
+context.objects = [
+    { factory = adapter args = {
+        factory.name = support.null-audio-sink
+        node.name = virtual-monitor
+        node.description = virtual-monitor
+        media.class = Audio/Sink
+        audio.position = [ FL FR ]
+    } }
+]
+AUDIO
+Xvfb :186 -extension GLX -screen 0 1240x820x24 -nolisten tcp -noreset -displayfd 1 >/tmp/display 2>x11.log &
+pipewire >pipewire.log 2>&1 &
+wireplumber >wireplumber.log 2>&1 &
+for i in {1..100}; do
+    if [[ -s /tmp/display ]] && wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | grep -F 'virtual-monitor' >/dev/null; then break; fi
+    sleep .1
+done
+[[ $(cat /tmp/display) == 186 ]]
+wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | grep -F 'virtual-monitor' >/dev/null
+export DISPLAY=:186
+capture() {
+    ffmpeg -nostdin -v error -f x11grab -video_size 1240x820 -draw_mouse 0 -framerate 25 -i "$DISPLAY" \
+        -t "$1" -an -c:v libx264 -threads 2 -preset ultrafast -crf 17 -pix_fmt yuv420p -movflags +faststart "$2"
+}
+capture 0.2 /tmp/blank.mp4
+cd /tmp
+touch player.log
+trap 'cp player.log /out/player.log' EXIT
+"$1" "$2" >player.log 2>&1 &
+pid=$!
+for i in {1..550}; do
+    if grep -q '^Submitted .* clock=' player.log; then break; fi
+    kill -0 "$pid"
+    sleep .1
+done
+grep -q '^Submitted .* clock=' player.log
+grep -q 'libvulkan_lvp' "/proc/$pid/maps"
+if grep -Eq 'libnvidia|libvulkan_(intel|radeon)' "/proc/$pid/maps"; then exit 1; fi
+capture 16 /tmp/playback.mp4
+kill -0 "$pid"
+grep -q '^Submitted [1-9].* clock=' player.log
+if grep -q 'Playback error:' player.log; then exit 1; fi
+cp /tmp/playback.mp4 /out/playback.mp4
+SANDBOX

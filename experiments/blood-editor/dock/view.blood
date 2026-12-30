@@ -1,0 +1,188 @@
+namespace dock
+
+const INK: u32 = 0xEBECF1
+const DIM: u32 = 0xA0A3AF
+const MINT: u32 = 0x84E4C7
+const SHELL: u32 = 0x1A1B20
+const WELL: u32 = 0x0B0C0E
+const RAIL: u32 = 0x111216
+const HEAD: f32 = 65.0
+const RULER: f32 = 28.0
+
+fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+fn two(n: u64) -> str { "${n / 10}${n % 10}" }
+fn tc(frame: u64, rate: u64) -> str {
+    let sec = frame / rate
+    "${two(sec / 3600)}:${two(sec / 60 % 60)}:${two(sec % 60)}:${two(frame % rate)}"
+}
+fn fps(s: Editor) -> u64 { std.num.max<u64>(1, (s.num + s.den / 2) / s.den) }
+
+fn rect(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, rgb: u32, r: f32) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill: ink(rgb), radius: r })
+}
+
+fn write(mut v: ui.View<Msg>, txt: str, x: f32, y: f32, w: f32, h: f32, pt: f32, face: u8, rgb: u32) {
+    let _ = v.paint_text(txt, ui.PaintText { at: ui.Rect.new(x, y, w, h), color: ink(rgb), font: ui.Font.sized(pt, face) })
+}
+
+fn words(mut v: ui.View<Msg>, key: str, txt: str, pt: f32, face: u8, rgb: u32) {
+    v.text(key, txt, v.style(ui.Style { color: .Some(ink(rgb)), font: ui.Font.sized(pt, face) }))
+}
+
+fn button(mut v: ui.View<Msg>, key: str, txt: str, accent: bool, primary: bool, msg: Msg) {
+    let bg = if primary { MINT } else if accent { 0x24413C } else { 0x27292F }
+    let color = if primary { 0x0A241F } else if accent { MINT } else { INK }
+    let style = v.style(ui.Style {
+        color: .Some(ink(color)), bg: .Some(ink(bg)), radius: 6.0,
+        hover_bg: .Some(ink(if primary { 0xACF4E2 } else { 0x39414A })),
+        pressed_bg: .Some(ink(if primary { 0x5DBAA6 } else { 0x46555A })),
+        pad: ui.Insets.xy(if primary { 20.0 } else { 11.0 }, 7.0),
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+    })
+    v.button_styled(key, txt, style, msg)
+}
+
+fn header(s: Editor, mut v: ui.View<Msg>) {
+    let style = v.style(ui.Style { bg: .Some(ink(SHELL)), pad: ui.Insets.xy(18.0, 0.0) })
+    v.row("bar", ui.Box { style, h: .Fixed(45.0), gap: 13.0, align: .Center }) { mut v =>
+        v.stack("mark", ui.Box { w: .Fixed(18.0), h: .Fixed(20.0) }) { mut v =>
+            rect(mut v, 0.0, 1.0, 4.0, 18.0, MINT, 1.5)
+            rect(mut v, 6.0, 6.0, 4.0, 8.0, MINT, 1.5)
+            rect(mut v, 12.0, 1.0, 4.0, 6.0, MINT, 1.5)
+            rect(mut v, 12.0, 13.0, 4.0, 6.0, MINT, 1.5)
+        }
+        words(mut v, "brand", "Kinewright", 14.0, ui.FACE_SEMIBOLD, INK)
+        words(mut v, "sep", "/", 13.0, ui.FACE_REGULAR, 0x656A72)
+        words(mut v, "project", s.project, 13.0, ui.FACE_MEDIUM, INK)
+        v.spacer("space", .Fill, .Fixed(1.0))
+        words(mut v, "res", "${s.width} × ${s.height}", 12.0, ui.FACE_MONO, DIM)
+        let hz = (s.num * 100 + s.den / 2) / s.den
+        let rate = if hz % 100 == 0 { "${hz / 100}" } else { "${hz / 100}.${two(hz % 100)}" }
+        words(mut v, "fps", "$rate fps", 12.0, ui.FACE_MEDIUM, DIM)
+    }
+}
+
+fn program(s: Editor, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let style = v.style(ui.Style { bg: .Some(ink(WELL)), clip_children: true })
+    let scale = std.num.min<f32>(w / s.width.to_f32(), h / s.height.to_f32())
+    v.col("monitor", ui.Box { style, h: .Fixed(h), align: .Center, justify: .Center }) { mut v =>
+        if s.failed {
+            words(mut v, "error", "Preview unavailable", 14.0, ui.FACE_MEDIUM, 0xFFB59E)
+        } else if s.image.is_none() {
+            words(mut v, "loading", "Opening…", 14.0, ui.FACE_MEDIUM, DIM)
+        } else {
+            v.image("program", ui.Size { w: s.width.to_f32() * scale, h: s.height.to_f32() * scale }, s.image)
+        }
+    }
+}
+
+fn transport(s: Editor, mut v: ui.View<Msg>, w: f32) {
+    let style = v.style(ui.Style { bg: .Some(ink(SHELL)), pad: ui.Insets.xy(18.0, 0.0) })
+    v.row("transport", ui.Box { style, h: .Fixed(56.0), gap: 6.0, align: .Center }) { mut v =>
+        v.row("clock", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
+            words(mut v, "time", tc(s.at, fps(s)), 14.0, ui.FACE_MONO, MINT)
+            if w > 805.0 {
+                words(mut v, "slash", "/", 11.0, ui.FACE_REGULAR, DIM)
+                words(mut v, "length", tc(s.duration, fps(s)), 12.0, ui.FACE_MONO, DIM)
+            }
+        }
+        button(mut v, "first", "|‹", false, false, .First)
+        button(mut v, "back", "−1", false, false, .Back)
+        button(mut v, "play", if s.playing { "Pause" } else { "Play" }, false, true, .Toggle)
+        button(mut v, "forward", "+1", false, false, .Forward)
+        button(mut v, "last", "›|", false, false, .Last)
+        v.row("options", ui.Box { w: .Fill, gap: 6.0, align: .Center, justify: .End }) { mut v =>
+            button(mut v, "loop", "Loop", s.looping, false, .Repeat)
+            button(mut v, "audio", if s.muted { "Unmute" } else { "Mute" }, !s.muted, false, .Mute)
+        }
+    }
+}
+
+fn ruler(s: Editor, mut v: ui.View<Msg>, width: f32) {
+    let rate = fps(s)
+    let step = 1u64
+    while width * (step * rate).to_f32() / s.duration.to_f32() < 78.0 {
+        step = if step == 2 { 5u64 } else { step * 2 }
+    }
+    let tick = width * (step * rate).to_f32() / s.duration.to_f32()
+    let count = (width / tick).to_u64() + 1
+    for i in 0u64..count {
+        let x = i.to_f32() * tick
+        let t = i * step
+        rect(mut v, x, 19.0, 1.0, 8.0, 0x747986, 0.0)
+        if x + 52.0 < width {
+            write(mut v, "${two(t / 60)}:${two(t % 60)}", x + 5.0, 5.0, 62.0, 14.0, 10.5, ui.FACE_MONO, DIM)
+        }
+        for j in 1u64..5u64 {
+            rect(mut v, x + tick * j.to_f32() / 5.0, 23.0, 1.0, 4.0, 0x515361, 0.0)
+        }
+    }
+}
+
+fn timeline(s: Editor, mut v: ui.View<Msg>, width: f32, height: f32) {
+    let lanes = std.num.max<u64>(1u64, s.lanes.len())
+    let lane = (height - RULER - 7.0) / lanes.to_f32()
+    let w = width - HEAD - 15.0
+    let unit = w / s.duration.to_f32()
+    let style = v.style(ui.Style { bg: .Some(ink(RAIL)), clip_children: true })
+    v.row("edit", ui.Box { style, h: .Fixed(height) }) { mut v =>
+        v.stack("heads", ui.Box { w: .Fixed(HEAD), h: .Fill }) { mut v =>
+            let audio = 0u64; let video = 0u64
+            for i in 0u64..s.lanes.len() {
+                let y = RULER + lane * i.to_f32()
+                if s.lanes[i] { audio += 1 } else { video += 1 }
+                let key = if s.lanes[i] { "A$audio" } else { "V$video" }
+                let color = if s.lanes[i] { MINT } else { 0xC3CEED }
+                if lane > 12.0 { write(mut v, key, 20.0, y + lane * 0.5 - 7.0, 38.0, 14.0, 11.5, ui.FACE_MONO, color) }
+            }
+        }
+        v.stack("tracks", ui.Box { w: .Fixed(w), h: .Fill, style }) { mut v =>
+            ruler(s, mut v, w)
+            for i in 0u64..s.lanes.len() {
+                rect(mut v, 0.0, RULER + lane * i.to_f32() + 1.0, w, lane - 2.0, 0x1F2027, 3.0)
+            }
+            for i in 0u64..s.segments.len() {
+                let c = s.segments[i]
+                let x = c.start.to_f32() * unit
+                let y = RULER + lane * c.lane.to_f32() + 1.0
+                let cw = std.num.max<f32>(1.0, c.span.to_f32() * unit - 1.5)
+                let (color, stripe) = if s.lanes[c.lane] { (0x20534Fu32, 0x5AB7A5u32) }
+                    else if c.lane == 0 { (0x324F7Fu32, 0x8DB6F3u32) }
+                    else if c.lane % 2 == 1 { (0x594679u32, 0xB19AE7u32) }
+                    else { (0x614559u32, 0xDE9BB8u32) }
+                rect(mut v, x, y, cw, lane - 2.0, color, 3.0)
+                if cw > 4.0 && lane > 8.0 { rect(mut v, x + 1.0, y + 2.0, 2.0, lane - 6.0, stripe, 1.0) }
+                if lane >= 19.0 && cw > c.label.len.to_f32() * 7.0 + 14.0 {
+                    write(mut v, c.label, x + 8.0, y + lane * 0.5 - 8.0, cw - 12.0, 15.0, 11.0, ui.FACE_MEDIUM, INK)
+                }
+            }
+            let x = s.at.to_f32() * unit
+            rect(mut v, x - 0.8, 13.0, 1.6, height - 18.0, 0xFF9774, 0.0)
+            rect(mut v, x - 5.0, 7.0, 10.0, 11.0, 0xFF9774, 2.5)
+        }
+        v.on_input { move e => match e.kind {
+            .Down { button: .Left, .. } => .Send(.Press(e.x / e.rect.w))
+            .Move if s.dragging => .Send(.Drag(e.x / e.rect.w))
+            .Up { .. } | .Cancel => .Send(.Release)
+            _ => .Pass
+        } }
+    }
+}
+
+fn draw(s: Editor, mut v: ui.View<Msg>) {
+    let w = v.width(); let h = v.height()
+    let th = std.num.min<f32>(h * 0.33, 35.0 * s.lanes.len().to_f32() + 35.0)
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ink(RAIL)) }) }) { mut v =>
+        v.key(.Space, ui.Mods {}, .Toggle)
+        v.key(.Left, ui.Mods {}, .Back)
+        v.key(.Right, ui.Mods {}, .Forward)
+        v.key(.Home, ui.Mods {}, .First)
+        v.key(.End, ui.Mods {}, .Last)
+        v.key(.Char { ch: 'm' }, ui.Mods {}, .Mute)
+        v.key(.Char { ch: 'l' }, ui.Mods {}, .Repeat)
+        header(s, mut v)
+        program(s, mut v, w, std.num.max<f32>(1.0, h - th - 101.0))
+        transport(s, mut v, w)
+        timeline(s, mut v, w, th)
+    }
+}

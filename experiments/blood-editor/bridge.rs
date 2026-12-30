@@ -1,0 +1,358 @@
+use std::{cell::RefCell, env, path::PathBuf, sync::Arc, time::Instant};
+
+use crossbeam_channel::Receiver;
+use kinewright_core::{
+    ClipContent, Document, MediaError, MediaEvent, Playback, PreviewFrame, TimeCode, TrackKind,
+};
+use kinewright_media::{FfmpegMediaEngine, SessionMedia};
+use kinewright_project::bundle::BundleWriteAdmission;
+
+const MUTED_GAIN: i32 = i32::MIN;
+
+struct Segment {
+    start: u64,
+    duration: u64,
+    lane: u64,
+    name: String,
+}
+
+struct Player {
+    _admission: BundleWriteAdmission,
+    media: Arc<SessionMedia>,
+    frames: Receiver<PreviewFrame>,
+    events: Receiver<MediaEvent>,
+    frame: Option<PreviewFrame>,
+    document: Arc<Document>,
+    name: String,
+    segments: Vec<Segment>,
+    position: i64,
+    playing: bool,
+    looping: bool,
+    failed: bool,
+    trace: bool,
+    painted: usize,
+    last_audio_retry: Option<Instant>,
+}
+
+impl Player {
+    fn open() -> Result<Self, String> {
+        let path = PathBuf::from(env::var_os("KINEWRIGHT_PROJECT").ok_or("Missing project path")?);
+        let admission = BundleWriteAdmission::read(&path).map_err(|e| e.to_string())?;
+        let document = Arc::new(admission.legacy_document().map_err(|e| e.to_string())?);
+        document.validate().map_err(|e| e.to_string())?;
+        if document.duration.0 <= 0 {
+            return Err("The timeline is empty".into());
+        }
+        let grant = admission
+            .legacy_media()
+            .ok_or("Local media access refused")?;
+        let mut segments = Vec::new();
+        for (lane, track) in document.tracks.iter().enumerate() {
+            for clip in &track.clips {
+                let name = match &clip.content {
+                    ClipContent::Title(title) => title.text.to_string(),
+                    ClipContent::Composite(_) => "Composite".into(),
+                    ClipContent::Solid(_) => "Solid".into(),
+                    _ => document
+                        .media_pool
+                        .iter()
+                        .find(|asset| asset.id == clip.asset)
+                        .map(|asset| asset.name.clone())
+                        .unwrap_or_else(|| format!("Clip {}", clip.id.0)),
+                };
+                segments.push(Segment {
+                    start: clip.timeline_start.0 as u64,
+                    duration: document.clip_duration(clip).map_err(|e| e.to_string())?.0 as u64,
+                    lane: lane as u64,
+                    name,
+                });
+            }
+        }
+        let cache = PathBuf::from(env::var_os("KINEWRIGHT_CACHE").ok_or("Missing cache path")?);
+        let engine =
+            Arc::new(FfmpegMediaEngine::new_with_data_dir(cache).map_err(|e| e.to_string())?);
+        let media = engine.legacy_media(grant, document.clone());
+        let frames = media.frames();
+        let events = media.events();
+        media.set_document(document.clone());
+        media.set_monitor_gain_tenth_db(MUTED_GAIN);
+        media.request_frame(TimeCode(0));
+        eprintln!(
+            "Opened {} ({} frames, {} tracks, {} clips)",
+            path.display(),
+            document.duration.0,
+            document.tracks.len(),
+            segments.len()
+        );
+        Ok(Self {
+            _admission: admission,
+            media,
+            frames,
+            events,
+            frame: None,
+            document,
+            name: path
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            segments,
+            position: 0,
+            playing: false,
+            looping: env::var_os("KINEWRIGHT_LOOP").is_some_and(|v| v == "1"),
+            failed: false,
+            trace: env::var_os("KINEWRIGHT_TRACE").is_some(),
+            painted: 0,
+            last_audio_retry: None,
+        })
+    }
+
+    fn seek(&mut self, at: i64) {
+        self.failed = false;
+        self.position = at.clamp(0, self.document.duration.0 - 1);
+        if self.playing {
+            self.media.pause();
+            self.playing = false;
+        }
+        self.media.seek(TimeCode(self.position));
+        self.media.request_frame(TimeCode(self.position));
+        if self.trace {
+            eprintln!("Seek {}", self.position);
+        }
+    }
+
+    fn play(&mut self) {
+        if self.position >= self.document.duration.0 - 1 {
+            self.position = 0;
+        }
+        self.failed = false;
+        self.media.play(TimeCode(self.position));
+        self.playing = true;
+        if self.trace {
+            eprintln!("Play {}", self.position);
+        }
+    }
+
+    fn update(&mut self) -> bool {
+        let stamp = self.media.stamp();
+        let mut restart_audio = false;
+        for event in self.events.try_iter() {
+            match event {
+                MediaEvent::StampedError(s, _) if !s.is_current(stamp) => (),
+                MediaEvent::Error(MediaError::Backend(message))
+                    if message == "audio output stream failed"
+                        && self.playing
+                        && self
+                            .last_audio_retry
+                            .is_none_or(|t| t.elapsed().as_secs() >= 10) =>
+                {
+                    self.last_audio_retry = Some(Instant::now());
+                    restart_audio = true;
+                }
+                MediaEvent::Error(error) | MediaEvent::StampedError(_, error) => {
+                    eprintln!("Playback error: {error}");
+                    if self.playing {
+                        self.media.pause();
+                        self.playing = false;
+                    }
+                    self.failed = true;
+                }
+                _ => (),
+            }
+        }
+        if self.playing {
+            self.position = self.media.position().0;
+        }
+        if self.position >= self.document.duration.0 {
+            if self.looping && !self.failed {
+                self.play();
+            } else {
+                self.seek(self.document.duration.0 - 1);
+            }
+            return false;
+        }
+        if restart_audio && self.playing {
+            eprintln!(
+                "Audio output stream failed. Reopening at frame {}",
+                self.position
+            );
+            self.media.play(TimeCode(self.position));
+            return false;
+        }
+        let latest = self
+            .frames
+            .try_iter()
+            .filter(|f| f.stamp.is_current(stamp))
+            .last();
+        if let Some(frame) = latest {
+            self.frame = Some(frame);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+thread_local! { static PLAYER: RefCell<Option<Player>> = const { RefCell::new(None) }; }
+
+fn with_player<T: Default>(f: impl FnOnce(&mut Player) -> T) -> T {
+    PLAYER.with_borrow_mut(|slot| slot.as_mut().map(f).unwrap_or_default())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_open() -> u64 {
+    match Player::open() {
+        Ok(player) => {
+            PLAYER.with_borrow_mut(|slot| *slot = Some(player));
+            1
+        }
+        Err(e) => {
+            eprintln!("Cannot open project: {e}");
+            0
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_close() {
+    if let Some(p) = PLAYER.take() {
+        p.media.pause();
+        eprintln!("Submitted {} frames", p.painted);
+    }
+}
+
+macro_rules! query {
+    ($name:ident, $player:ident, $value:expr) => {
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $name() -> u64 {
+            with_player(|$player| ($value) as u64)
+        }
+    };
+}
+
+query!(kw_duration, p, p.document.duration.0);
+query!(kw_width, p, p.document.resolution.0);
+query!(kw_height, p, p.document.resolution.1);
+query!(kw_numerator, p, p.document.fps.numerator());
+query!(kw_denominator, p, p.document.fps.denominator());
+query!(kw_tracks, p, p.document.tracks.len());
+query!(kw_clips, p, p.segments.len());
+query!(kw_playing, p, p.playing);
+query!(kw_looping, p, p.looping);
+query!(kw_position, p, p.position);
+query!(kw_error, p, p.failed);
+query!(kw_update, p, p.update());
+query!(
+    kw_frame_width,
+    p,
+    p.frame.as_ref().map_or(0, |f| f.texture.width)
+);
+query!(
+    kw_frame_height,
+    p,
+    p.frame.as_ref().map_or(0, |f| f.texture.height)
+);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_audio(track: u64) -> u64 {
+    with_player(|p| {
+        p.document
+            .tracks
+            .get(track as usize)
+            .is_some_and(|t| t.kind == TrackKind::Audio) as u64
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_clip(i: u64, field: u64) -> u64 {
+    with_player(|p| {
+        p.segments.get(i as usize).map_or(0, |c| match field {
+            0 => c.lane,
+            1 => c.start,
+            _ => c.duration,
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_play() {
+    with_player(Player::play);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_seek(at: u64) {
+    with_player(|p| p.seek(at as i64));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_mute(muted: u64) {
+    with_player(|p| {
+        p.media
+            .set_monitor_gain_tenth_db(if muted == 0 { 0 } else { MUTED_GAIN })
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_loop(enabled: u64) {
+    with_player(|p| {
+        p.looping = enabled != 0;
+        if p.trace {
+            eprintln!("Loop {}", p.looping);
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_ack() {
+    with_player(|p| {
+        if let Some(frame) = p.frame.take() {
+            let clock = p.media.position();
+            p.media
+                .ack_presented(frame.stamp, frame.at, Instant::now(), clock > frame.at);
+            p.painted += 1;
+            if p.trace {
+                eprintln!(
+                    "Submitted {} clock={} epoch={} size={}x{}",
+                    frame.at.0,
+                    clock.0,
+                    frame.stamp.epoch,
+                    frame.texture.width,
+                    frame.texture.height
+                );
+            }
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kw_pixels(dst: *mut u8, len: u64) -> u64 {
+    with_player(|p| {
+        let Some(frame) = &p.frame else { return 0 };
+        let bytes = &frame.texture.rgba;
+        if dst.is_null() || bytes.len() as u64 != len {
+            return 0;
+        }
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
+        1
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kw_label(index: u64, dst: *mut u8, len: u64) -> u64 {
+    with_player(|p| {
+        let text = if index == 0 {
+            &p.name
+        } else {
+            let Some(c) = p.segments.get((index - 1) as usize) else {
+                return 0;
+            };
+            &c.name
+        };
+        let n = text.floor_char_boundary(text.len().min(len as usize));
+        if dst.is_null() {
+            return 0;
+        }
+        unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), dst, n) };
+        n as u64
+    })
+}

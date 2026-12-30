@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+here=$(dirname "$(realpath "$0")")
+lab="$BUILD/lab"
+mkdir -p "$lab"/{home,runtime,native/{pkg,dock/vendor}}
+chmod 700 "$lab/runtime"
+cp "$here/workspace.blood" "$lab/native/"
+cp "$here"/dock/*.blood "$lab/native/dock/"
+cp "$CARGO_TARGET_DIR/debug/libblood_editor.so" "$lab/native/dock/vendor/"
+bwrap --die-with-parent --unshare-all --new-session --clearenv \
+    --ro-bind /usr /usr --ro-bind "$WGPU_HOME" /usr/local \
+    --symlink usr/lib /lib --symlink usr/bin /bin --symlink usr/lib /lib64 \
+    --ro-bind "$KINEWRIGHT_NEMO_DIR/lib" /nemo --ro-bind "$KINEWRIGHT_COHERE_V2_DIR/lib" /cohere \
+    --ro-bind "$FFMPEG_DIR/lib" /ffmpeg --setenv LD_LIBRARY_PATH /nemo:/cohere:/ffmpeg:/usr/local/lib \
+    --ro-bind "$BLOOD_HOME" /opt/blood --bind "$lab" /lab \
+    --ro-bind "$BLOOD_SRC/pkg" /lab/native/pkg \
+    --proc /proc --dev /dev --tmpfs /tmp --dir /etc \
+    --ro-bind /etc/ld.so.cache /etc/ld.so.cache --ro-bind /etc/fonts /etc/fonts \
+    --setenv HOME /lab/home --setenv XDG_RUNTIME_DIR /lab/runtime \
+    --setenv XDG_CACHE_HOME /lab/home/.cache --setenv BLOOD_JOBS 1 \
+    --setenv LANG C.UTF-8 --setenv PATH /opt/blood:/usr/bin \
+    --setenv LIBRARY_PATH /usr/local/lib --chdir /lab/native \
+    blood build dock.main --offline --dev -o /lab/editor
+install -m 755 "$lab/editor" "$CARGO_TARGET_DIR/debug/kinewright-blood"

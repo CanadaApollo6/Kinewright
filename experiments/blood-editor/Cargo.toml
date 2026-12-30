@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "blood-editor"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "bridge.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+kinewright-core = { path = "../../crates/kinewright-core" }
+kinewright-media = { path = "../../crates/kinewright-media" }
+kinewright-project = { path = "../../crates/kinewright-project" }
+crossbeam-channel = "=0.5.16"
+
+[profile.dev]
+debug = 0
+incremental = false

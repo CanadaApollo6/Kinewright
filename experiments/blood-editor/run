@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+set -euo pipefail
+here=$(dirname "$(realpath "$0")")
+root=$(realpath "$here/../..")
+export BUILD="$root/target/blood-editor"
+export CARGO_TARGET_DIR="$BUILD/cargo"
+export KINEWRIGHT_CACHE="$BUILD/cache"
+sdk="$root/target/swarm/wave7/blood"
+export BLOOD_HOME="${BLOOD_HOME:-$sdk/tool}"
+export BLOOD_SRC="${BLOOD_SRC:-$sdk/blood-0.0.26}"
+export WGPU_HOME="${WGPU_HOME:-$sdk/wgpu}"
+export FFMPEG_DIR="${FFMPEG_DIR:-$root/third_party/ffmpeg}"
+bin="$CARGO_TARGET_DIR/debug"
+rebuild=0
+build_only=0
+if [[ ${1:-} == --build-only ]]; then
+    build_only=1
+    rebuild=1
+    shift
+elif [[ ${1:-} == --build ]]; then
+    rebuild=1
+    shift
+fi
+if [[ ${1:-} == --help ]]; then
+    echo "Usage: $0 [--build|--build-only] [project.kinewright]"
+    exit 0
+fi
+if (( $# > 1 )); then
+    echo "Usage: $0 [--build|--build-only] [project.kinewright]"
+    exit 2
+fi
+project=${1:-"$root/target/title-shots/moving/captioned.kinewright"}
+if (( !build_only )) && [[ ! -f "$project" ]]; then
+    echo "Pass the path to a local .kinewright project. File missing: $project" >&2
+    exit 1
+fi
+if (( !build_only )); then
+    KINEWRIGHT_PROJECT=$(realpath "$project")
+    export KINEWRIGHT_PROJECT
+    if (( $# == 0 )); then export KINEWRIGHT_LOOP=1; fi
+fi
+mkdir -p "$BUILD/tmp" "$KINEWRIGHT_CACHE"
+cd "$root"
+for file in "$WGPU_HOME/lib/libwgpu_native.so" "$FFMPEG_DIR/lib/libavcodec.so"; do
+    if [[ ! -f "$file" ]]; then echo "Missing $file. See $here/README.md" >&2; exit 1; fi
+done
+if [[ -f "$BUILD/speech-dirs" ]]; then
+    mapfile -t speech < "$BUILD/speech-dirs"
+    export KINEWRIGHT_NEMO_DIR="${KINEWRIGHT_NEMO_DIR:-${speech[0]}}"
+    export KINEWRIGHT_COHERE_V2_DIR="${KINEWRIGHT_COHERE_V2_DIR:-${speech[1]}}"
+fi
+if [[ -z ${KINEWRIGHT_NEMO_DIR:-} || -z ${KINEWRIGHT_COHERE_V2_DIR:-} ||
+      ! -d $KINEWRIGHT_NEMO_DIR/lib || ! -d $KINEWRIGHT_COHERE_V2_DIR/lib ]]; then
+    echo "Run source ./scripts/setup-ffmpeg.sh from $root before the first build." >&2
+    exit 1
+fi
+export LD_LIBRARY_PATH="$KINEWRIGHT_COHERE_V2_DIR/lib:$KINEWRIGHT_NEMO_DIR/lib:$FFMPEG_DIR/lib:$WGPU_HOME/lib:$bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export WGPU_BACKEND=vulkan
+for output in kinewright-blood libblood_editor.so kinewright-media-helper kinewright-media-supervisor; do
+    if [[ ! -e "$bin/$output" ]]; then rebuild=1; fi
+done
+if (( rebuild )); then
+    if [[ ! -x "$BLOOD_HOME/blood" || ! -d "$BLOOD_SRC/pkg/ui" ]]; then
+        echo "Set BLOOD_HOME and BLOOD_SRC. See $here/README.md" >&2
+        exit 1
+    fi
+    export PKG_CONFIG_PATH="$FFMPEG_DIR/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+    export TMPDIR="$BUILD/tmp" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" CARGO_INCREMENTAL=0
+    export RUSTFLAGS="${RUSTFLAGS:--Lnative=$FFMPEG_DIR/lib}"
+    heavy="$HOME/.agents/skills/p3-mode/scripts/heavy"
+    gate=()
+    if [[ -x "$heavy" ]]; then gate=("$heavy" -m 4); fi
+    "${gate[@]}" cargo build --locked -p kinewright-media-helper -p kinewright-media-supervisor
+    "${gate[@]}" cargo build --locked --manifest-path "$here/Cargo.toml"
+    "${gate[@]}" "$here/build-ui"
+    printf '%s\n' "$KINEWRIGHT_NEMO_DIR" "$KINEWRIGHT_COHERE_V2_DIR" > "$BUILD/speech-dirs"
+fi
+if (( build_only )); then exit 0; fi
+exec "$bin/kinewright-blood"
