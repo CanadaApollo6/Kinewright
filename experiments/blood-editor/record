@@ -3,6 +3,13 @@ set -euo pipefail
 here=$(dirname "$(realpath "$0")")
 root=$(realpath "$here/../..")
 build="$root/target/blood-editor"
+flags=()
+profile=debug
+if [[ ${1:-} == --release ]]; then
+    flags=(--release)
+    profile=release
+    shift
+fi
 verify=0
 measure=0
 if [[ ${1:-} == --verify ]]; then
@@ -10,7 +17,7 @@ if [[ ${1:-} == --verify ]]; then
     shift
 elif [[ ${1:-} == --measure ]]; then
     if [[ ! ${2:-} =~ ^[1-9][0-9]*$ ]]; then
-        echo "Usage: $0 --measure SECONDS [project.kinewright]" >&2
+        echo "Usage: $0 [--release] --measure SECONDS [project.kinewright]" >&2
         exit 2
     fi
     measure=$2
@@ -21,13 +28,13 @@ if (( $# > 1 )) || [[ ! -f "$project" || "$project" != "$root/"* ]]; then
     echo "Pass a project inside $root" >&2
     exit 1
 fi
-if [[ ${KINEWRIGHT_DECODER:-ffmpeg} == smear && ! -x "$build/cargo/debug/kinewright-smear" ]]; then
-    echo "Build Smear first with KINEWRIGHT_DECODER=smear $here/run --build-only" >&2
+if [[ ${KINEWRIGHT_DECODER:-ffmpeg} == smear && ! -x "$build/cargo/$profile/kinewright-smear" ]]; then
+    echo "Build Smear first with KINEWRIGHT_DECODER=smear $here/run ${flags[*]} --build-only" >&2
     exit 1
 fi
-for file in speech-dirs cargo/debug/{kinewright-blood,libblood_editor.so,kinewright-media-helper,kinewright-media-supervisor}; do
+for file in speech-dirs cargo/"$profile"/{kinewright-blood,libblood_editor.so,kinewright-media-helper,kinewright-media-supervisor}; do
     if [[ ! -f "$build/$file" ]]; then
-        echo "Build the player first with $here/run --build-only" >&2
+        echo "Build the player first with $here/run ${flags[*]} --build-only" >&2
         exit 1
     fi
 done
@@ -54,7 +61,7 @@ exec timeout "$((120 + measure))" bwrap --die-with-parent --new-session --unshar
     --setenv VK_DRIVER_FILES "$gpu" --setenv VK_ICD_FILENAMES "$gpu" --setenv LP_NUM_THREADS 2 \
     --setenv __EGL_VENDOR_LIBRARY_FILENAMES "$egl" --setenv __GLX_VENDOR_LIBRARY_NAME mesa \
     --setenv LIBGL_ALWAYS_SOFTWARE 1 --setenv XDG_SESSION_TYPE x11 --setenv LANG C.UTF-8 \
-    --chdir /out dbus-run-session -- bash -s -- "$here/run" "$project" "$verify" "$measure" "$out" <<'SANDBOX'
+    --chdir /out dbus-run-session -- bash -s -- "$here/run" "$project" "$verify" "$measure" "$out" "${flags[@]}" <<'SANDBOX'
 set -euo pipefail
 [[ -z ${WAYLAND_DISPLAY:-} && -z ${DISPLAY:-} && ! -e /dev/dri ]]
 ulimit -c 0
@@ -90,7 +97,7 @@ cd /tmp
 trap 'cp player.log /out/player.log' EXIT
 
 start_player() {
-    "$launcher" "$project" >"$log" 2>&1 &
+    "${launcher[@]}" "$project" >"$log" 2>&1 &
     pid=$!
     for i in {1..550}; do
         if grep -q '^Submitted .* clock=' "$log"; then break; fi
@@ -140,7 +147,7 @@ PY
     fi
 }
 
-launcher=$1
+launcher=("$1" "${@:6}")
 project=$2
 log=player.log
 start_player

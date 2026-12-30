@@ -8,7 +8,6 @@ import struct
 import subprocess
 
 TARGET = Path(__file__).resolve().parents[3] / "target"
-WORKER = TARGET / "blood-editor/cargo/debug/kinewright-smear"
 HEADER = struct.Struct("<QqQQ")
 
 
@@ -16,7 +15,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("clip", type=Path, nargs="?", default=TARGET / "title-shots/moving/source.mp4")
     parser.add_argument("--threads", type=int, default=4, choices=range(1, 17))
+    parser.add_argument("--release", action="store_true", help="check the release build's worker")
     args = parser.parse_args()
+    profile = "release" if args.release else "debug"
+    worker_path = TARGET / "blood-editor/cargo" / profile / "kinewright-smear"
     video = json.loads(subprocess.check_output([
         "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
         "stream=width,height,time_base,pix_fmt,has_b_frames,codec_name:packet=pos,pts,flags",
@@ -47,7 +49,7 @@ def main():
         if reference.stdout.read(1) or reference.wait():
             raise ValueError("FFmpeg frame count or exit status disagrees")
 
-    with subprocess.Popen([WORKER, args.clip, str(args.threads)],
+    with subprocess.Popen([worker_path, args.clip, str(args.threads)],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as worker:
         for turn, start in enumerate((0, keys[-1], keys[len(keys) // 2], 0)):
             end = min(start + 32, len(packets)) if turn else len(packets)

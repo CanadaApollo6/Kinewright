@@ -13,6 +13,18 @@ python3 experiments/blood-editor/smear/playback.py --full --pairs 3 path/to/proj
 
 Omit the paths for the local practice project. The source check compares every YUV frame to system FFmpeg, then seeks to the last, middle and first keyframes on the same worker. It checks dimensions, time base and presentation timestamp against the MP4 packets. The playback command writes a CSV with paths to all the editor traces under `target/blood-editor/playback.*`. To collect a longer trace, use `KINEWRIGHT_DECODER=smear ./experiments/blood-editor/record --measure 67 path/to/project.kinewright`.
 
+For the full release build, select the same profile at each step. Smear itself always builds in release mode.
+
+```sh
+KINEWRIGHT_DECODER=smear ./experiments/blood-editor/run --release --build-only
+python3 experiments/blood-editor/smear/check_stream.py --release
+python3 experiments/blood-editor/smear/playback.py --release --full --gap-at 222
+```
+
+`--gap-at` measures the time from the last distinct frame submitted before the target to the first at or after it. Choose a frame inside the timed window. The initial still and warm-up launches do not count. Frame 222 starts the name graphic in the Helen Hill cut.
+
+See the [Clang warning](../README.md#release-build) before building. To check the timing rules without launching Blood, run `python3 -B -m unittest discover -s experiments/blood-editor/smear -p test_playback.py`.
+
 ## What changes
 
 The Blood editor enables the private Cargo feature `blood-smear`. Setting `KINEWRIGHT_DECODER=smear` selects the [Smear worker](stream.blood) for standalone H.264 preview readers. FFmpeg still reads packets for timing and seeking, handles other codecs, and converts the decoded picture. Kinewright still mixes the audio, plans the timeline, composites titles and captions and submits the SDR texture to Blood.
@@ -21,7 +33,7 @@ The [reader](../../../crates/kinewright-media/src/decode/smear.rs) starts a work
 
 Use trusted, unfragmented MP4s with one H.264 video track, even dimensions, 8-bit planar 4:2:0, no B-frames, a 1/N stream time base and a zero start. The worker requires a single edit segment and one picture per packet in decode order. Unsupported H.264 inputs or mismatched frame headers fail playback. Use the default FFmpeg path for other H.264 material. The comparison requires Smear activity, an SDR display slot, no full-frame display copies and a monotonic clock through playback. The benchmark rejects synchronous FFmpeg fallback. For the default 12-second window, use a cut longer than 14 seconds. With `--full`, leave several seconds of headroom beyond the five-second warm-up launch.
 
-The harness checks for a decoded Smear frame during the timed window on the practice cut. For a custom project it checks for a Smear response anywhere in the trace. Only keyframe responses carry that log line. The full-cut validator accepts the one-frame clock correction observed when the player parks on the final picture. Longer delays or a larger clock correction may reject a run. Inspect its player log before drawing conclusions.
+The harness checks for a decoded Smear frame during the timed window on the practice cut. For a custom project it checks for a Smear response anywhere in the trace. Only keyframe responses carry that log line. The full-cut validator allows the clock to move from the duration to the final frame only across the logged final seek, with both submissions outside the timed window. The picture must stay put or advance. If the validator rejects a run, inspect the player log.
 
 ## Timeline results
 

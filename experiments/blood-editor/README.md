@@ -44,6 +44,19 @@ source ./scripts/setup-ffmpeg.sh
 
 The launcher builds missing binaries and reuses them on subsequent runs. Repeat `--build-only` after source changes, or use `--build` to rebuild and open a desktop window. Build output, cached native library paths and the playback cache live in `target/blood-editor`. Set `KINEWRIGHT_TRACE=1` to log seeks, play requests and frames submitted to Blood.
 
+### Release build
+
+Put `--release` first on both commands to optimize the Rust engine, media helpers and Blood UI. Development builds remain available in a separate directory.
+
+```sh
+./experiments/blood-editor/run --release --build-only
+./experiments/blood-editor/record --release --verify path/to/project.kinewright
+```
+
+Use `./experiments/blood-editor/run --release path/to/project.kinewright` for a desktop window. See [timeline playback](smear/playback.md) to build the Smear worker and compare decoder performance.
+
+Blood warns that Clang 23.1.4 can miscompile vectorized loops in optimized builds. Use a fixed system Clang such as 23.1.8 or later for the UI. The Smear worker also accepts a compiler path through `BLOOD_CC`.
+
 ## Scope
 
 This is a read-only playback experiment for standalone documents. Studio-owned projects need a writer session. The window has no editing or save commands.

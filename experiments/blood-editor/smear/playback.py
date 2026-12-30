@@ -29,14 +29,14 @@ def p95(values):
     return sorted(values)[ceil(0.95 * len(values)) - 1]
 
 
-def metrics(log, decoder, seconds, check_cut, final=None):
+def metrics(log, decoder, seconds, check_cut, final=None, gap_at=None):
     if re.search(
         r"^(Playback error:|Cannot open project:|Audio output stream failed|Smear:|Smear I/O:|thread .*panicked)",
         log, re.M,
     ):
         raise ValueError("playback error")
-    seeks = re.findall(r"^Seek (.+)$", log, re.M)
-    if seeks != ([] if final is None else [str(final)]):
+    seeks = list(re.finditer(r"^Seek (.+)$", log, re.M))
+    if [seek[1] for seek in seeks] != ([] if final is None else [str(final)]):
         raise ValueError("unexpected seek or missing end-of-cut seek")
     if re.findall(r"^Decoder (.+)$", log, re.M) != [decoder]:
         raise ValueError("unexpected decoder")
@@ -50,18 +50,19 @@ def metrics(log, decoder, seconds, check_cut, final=None):
     if len(plays) != 1 or not (play := re.fullmatch(r"0 elapsed_us=(\d+)", plays[0])):
         raise ValueError("expected one timed Play from frame zero")
     start = int(play[1])
+    end = start + round(seconds * SECOND)
+    parked_index = len(SUBMISSION.findall(log, 0, seeks[0].start())) if seeks else None
     rows = [tuple(map(int, row)) for row in SUBMISSION.findall(log)]
     summary = f"Submitted {len(rows)} frames, readbacks=0 uploads=0"
     if summary not in log.splitlines() or len(re.findall(r"^Submitted ", log, re.M)) != len(rows) + 1:
         raise ValueError("incomplete trace or full-frame copy")
-    for (frame, clock, stamp), (f, c, t) in pairwise(rows):
-        parked_at_end = final is not None and frame == f == c == final and clock == final + 1
+    for i, ((frame, clock, stamp), (f, c, t)) in enumerate(pairwise(rows), 1):
+        parked_at_end = i == parked_index and stamp >= end and f == c == final and clock == final + 1
         if f < frame or (c < clock and not parked_at_end) or t < stamp:
             raise ValueError("timeline or clock went backwards")
 
     if final is not None and (not rows or rows[-1][0] != final):
         raise ValueError("missing final picture")
-    end = start + round(seconds * SECOND)
     window = [(f, c, t) for f, c, t in rows if start <= t < end]
     if len(window) < 2 or rows[-1][2] < end:
         raise ValueError("playback ended early")
@@ -80,7 +81,7 @@ def metrics(log, decoder, seconds, check_cut, final=None):
     frames = list(progress)
     gaps = [(progress[b] - progress[a]) / 1000 for a, b in pairwise(frames)]
     longest = gaps.index(max(gaps))
-    return {
+    stats = {
         "submissions": len(window), "unique": len(frames), "unique_fps": len(frames) / seconds,
         "max_gap_ms": gaps[longest], "end_gap_ms": (end - progress[frames[-1]]) / 1000,
         "p95_gap_ms": p95(gaps), "p95_lag_frames": p95([c - f for f, c, _ in window]),
@@ -88,6 +89,14 @@ def metrics(log, decoder, seconds, check_cut, final=None):
         "trace_smear_streams": streams, "trace_smear_key_frames": decoded,
         "before_gap": frames[longest], "after_gap": frames[longest + 1],
     }
+    if gap_at is not None:
+        for (a, b), gap in zip(pairwise(frames), gaps, strict=True):
+            if a < gap_at <= b:
+                stats["target_gap_ms"] = gap
+                break
+        else:
+            raise ValueError(f"no timed submissions spanning frame {gap_at}")
+    return stats
 
 
 def reader_activity(log):
@@ -101,11 +110,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project", type=Path, nargs="?", default=PROJECT)
     parser.add_argument("--pairs", type=int, default=5)
+    parser.add_argument("--release", action="store_true", help="use the release build of the editor")
+    parser.add_argument("--gap-at", type=int, metavar="FRAME", help="measure the submission gap spanning this frame")
     parser.add_argument("--full", action="store_true", help="play to the final frame of a standalone cut")
     args = parser.parse_args()
     if args.pairs < 1:
         parser.error("at least one pair is required")
+    if args.gap_at is not None and args.gap_at < 1:
+        parser.error("the target frame must be positive")
     project = args.project.resolve(strict=True)
+    record = [EDITOR / "record"]
+    if args.release:
+        record.append("--release")
     seconds_to_time, final = WINDOW, None
     if args.full:
         document = json.loads(project.read_text())
@@ -124,18 +140,23 @@ def main():
             capture = ceil(seconds) + 1 if pair and args.full else seconds + 2
             for decoder in DECODERS if pair % 2 else reversed(DECODERS):
                 log = Path(subprocess.check_output(
-                    [EDITOR / "record", "--measure", str(capture), project],
+                    [*record, "--measure", str(capture), project],
                     env={**os.environ, "KINEWRIGHT_DECODER": decoder}, text=True,
                 ).strip())
                 try:
                     trace = log.read_text()
                     stats = metrics(
                         trace, decoder, seconds, pair > 0 and project == PROJECT, final if pair else None,
+                        args.gap_at if pair else None,
                     )
+                    if args.gap_at is not None:
+                        stats["target_frame"] = args.gap_at
+                        stats.setdefault("target_gap_ms", None)
                     stats["trace_reader_seeks"] = reader_activity(trace)
                 except ValueError as error:
                     raise SystemExit(f"{log}: {error}") from error
-                row = {"pair": pair or "warmup", "decoder": decoder, "seconds": seconds, **stats, "log": log}
+                row = {"pair": pair or "warmup", "decoder": decoder, "seconds": seconds,
+                       "profile": "release" if args.release else "dev", **stats, "log": log}
                 if writer is None:
                     writer = csv.DictWriter(file, fieldnames=row, lineterminator="\n")
                     writer.writeheader()
@@ -146,9 +167,12 @@ def main():
                 print(row["pair"], decoder, f"{stats['unique_fps']:.2f} unique fps", flush=True)
 
     print("metric                 median       min       max")
+    keys = ["unique_fps", "p95_gap_ms", "max_gap_ms", "p95_lag_frames", "first_new_ms"]
+    if args.gap_at is not None:
+        keys.append("target_gap_ms")
     for decoder, runs in results.items():
         print(decoder)
-        for key in ("unique_fps", "p95_gap_ms", "max_gap_ms", "p95_lag_frames", "first_new_ms"):
+        for key in keys:
             values = [run[key] for run in runs]
             print(f"  {key:<18} {median(values):9.2f} {min(values):9.2f} {max(values):9.2f}")
 

@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 here=$(dirname "$(realpath "$0")")
-lab="$BUILD/lab"
+profile=$1
+bin=$2
+lab="$BUILD/lab/$profile"
 mkdir -p "$lab"/{home,runtime,native/{pkg,dock/vendor}}
 chmod 700 "$lab/runtime"
 cp "$here/workspace.blood" "$lab/native/"
 cp "$here"/dock/*.blood "$lab/native/dock/"
-cp "$CARGO_TARGET_DIR/debug/libblood_editor.so" "$lab/native/dock/vendor/"
+cp "$bin/libblood_editor.so" "$lab/native/dock/vendor/"
 ui="$BLOOD_SRC/pkg/ui"
 renderer="$ui/linux/wgpu_linux.c"
 grep -qx '#if UI_LINUX_HAS_WGPU' "$renderer"
@@ -41,5 +43,5 @@ bwrap --die-with-parent --unshare-all --new-session --clearenv \
     --setenv XDG_CACHE_HOME /lab/home/.cache --setenv BLOOD_JOBS 1 \
     --setenv LANG C.UTF-8 --setenv PATH /opt/blood:/usr/bin \
     --chdir /lab/native \
-    blood build dock.main --offline --dev -o /lab/editor
-install -m 755 "$lab/editor" "$CARGO_TARGET_DIR/debug/kinewright-blood"
+    blood build dock.main --offline "--$profile" -o /lab/editor
+install -m 755 "$lab/editor" "$bin/kinewright-blood"
