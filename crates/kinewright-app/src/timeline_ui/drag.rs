@@ -826,6 +826,11 @@ mod tests {
 
         /// Press a shortcut the way the main window hears it.
         fn key(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
+            self.dispatch_key(key, modifiers);
+            self.settle();
+        }
+
+        fn dispatch_key(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
             self.time += 0.02;
             let input = egui::RawInput {
                 time: Some(self.time),
@@ -843,7 +848,6 @@ mod tests {
             let _ = self
                 .ctx
                 .run_ui(input, |ui| app.keyboard_shortcuts(ui.ctx()));
-            self.settle();
         }
 
         /// Draw until the core has been quiet for a while.
@@ -1481,10 +1485,14 @@ mod tests {
         assert_eq!(curve.keyframes.len(), 1);
         let key = curve.keyframes[0];
         assert_eq!((key.at, key.value), (TimeCode(30), -140));
-        bench.key(egui::Key::Delete, egui::Modifiers::NONE);
-        assert_eq!(bench.app.focused().document, before, "the last key stays");
-        let note = bench.app.pending_observations.last().unwrap();
+        let pending = bench.app.pending_observations.len();
+        bench.dispatch_key(egui::Key::Delete, egui::Modifiers::NONE);
+        let [note] = &bench.app.pending_observations[pending..] else {
+            panic!("expected one last-key refusal");
+        };
         assert_eq!(note.observed, crate::timeline_ui::ENVELOPE_LAST_KEY_NOTE);
+        bench.settle();
+        assert_eq!(bench.app.focused().document, before, "the last key stays");
     }
 
     #[test]
