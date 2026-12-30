@@ -1433,6 +1433,14 @@ impl KinewrightApp {
             egui::vec2(ui.available_width(), size::TIMELINE_TOOLBAR_HEIGHT),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
+                let spacing = egui::remap_clamp(
+                    ui.available_width(),
+                    1_000.0..=1_240.0,
+                    space::ONE..=space::TWO,
+                )
+                .round();
+                ui.spacing_mut().item_spacing.x = spacing;
+                ui.spacing_mut().button_padding.x = spacing;
                 self.timeline_tool_picker(ui);
                 if ui.add(egui::Button::new("Loop Cut").selected(self.edit_loop.is_some()))
                     .on_hover_text("Loop around the nearest edit while you trim (Shift+Space). Up/Down changes cuts. Esc stops.")
@@ -1448,7 +1456,7 @@ impl KinewrightApp {
                     self.delete_selected();
                 }
                 if ui
-                    .button("T  Title")
+                    .button("Title")
                     .on_hover_text("Add a three-second title")
                     .clicked()
                 {
@@ -1463,20 +1471,23 @@ impl KinewrightApp {
                 }
                 self.generated_layer_menu(ui);
                 self.shape_menu(ui);
+                ui.separator();
+                let ripple_label: egui::WidgetText = if self.ripple_mode {
+                    theme::caps_label("RIPPLE", color::ACCENT).into()
+                } else {
+                    "Ripple".into()
+                };
                 let ripple = ui
                     .add(
-                        egui::Button::new("Ripple")
+                        egui::Button::new(ripple_label)
                             .selected(self.ripple_mode)
-                            .min_size(egui::vec2(54.0, 22.0)),
+                            .min_size(egui::vec2(56.0, size::CONTROL_HEIGHT)),
                     )
                     .on_hover_text(
                         "Ripple mode: deletes close space on the edited and sync-locked tracks",
                     );
                 if ripple.clicked() {
                     self.ripple_mode = !self.ripple_mode;
-                }
-                if self.ripple_mode {
-                    ui.label(theme::caps_label("RIPPLE", color::ACCENT));
                 }
                 let envelopes = ui
                     .add(
@@ -1526,15 +1537,19 @@ impl KinewrightApp {
                     self.redo();
                 }
                 ui.separator();
+                let step_size = egui::Vec2::splat(size::ICON_BUTTON);
+                let fit_size = egui::vec2(36.0, size::CONTROL_HEIGHT);
+                let slider_room = ui.available_width() - 2.0 * step_size.x - fit_size.x - 3.0 * spacing;
+                let slider_width = ui.spacing().slider_width.min(slider_room.max(64.0));
+                ui.add_space((slider_room - slider_width).max(0.0));
+                ui.spacing_mut().slider_width = slider_width;
                 if ui
-                    .add(egui::Button::new("−").min_size(egui::vec2(22.0, 22.0)))
+                    .add(egui::Button::new("−").min_size(step_size))
                     .on_hover_text("Zoom out")
                     .clicked()
                 {
                     zoom_target = (zoom_target / 1.25).max(minimum_zoom);
                 }
-                let room = (ui.available_width() - 88.0).max(44.0);
-                ui.spacing_mut().slider_width = ui.spacing().slider_width.min(room);
                 ui.add(
                     egui::Slider::new(&mut zoom_target, minimum_zoom..=MAXIMUM_ZOOM)
                         .logarithmic(true)
@@ -1542,14 +1557,14 @@ impl KinewrightApp {
                 )
                 .on_hover_text(format!("Timeline zoom · {zoom_target:.2} px per frame"));
                 if ui
-                    .add(egui::Button::new("+").min_size(egui::vec2(22.0, 22.0)))
+                    .add(egui::Button::new("+").min_size(step_size))
                     .on_hover_text("Zoom in")
                     .clicked()
                 {
                     zoom_target = (zoom_target * 1.25).min(MAXIMUM_ZOOM);
                 }
                 if ui
-                    .button("Fit")
+                    .add(egui::Button::new("Fit").min_size(fit_size))
                     .on_hover_text("Fit the whole project in view")
                     .clicked()
                 {
@@ -5405,6 +5420,7 @@ pub(crate) fn longest_capture_frames(fps: Rational) -> i64 {
 #[cfg(test)]
 mod tests {
     mod sample_peaks;
+    mod toolbar;
     use std::path::PathBuf;
 
     use std::collections::BTreeMap;
