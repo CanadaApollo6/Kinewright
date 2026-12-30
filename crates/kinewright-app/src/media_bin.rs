@@ -379,6 +379,7 @@ impl KinewrightApp {
             .scope_builder(card, |ui| {
                 theme::card_frame(selected).show(ui, |ui| {
                     self.media_thumbnail(ui, media, asset, state);
+                    let caption_top = ui.next_widget_position().y;
                     self.media_caption(ui, asset);
                     ui.horizontal_wrapped(|ui| {
                         ui.set_row_height(ui.text_style_height(&egui::TextStyle::Body));
@@ -395,9 +396,13 @@ impl KinewrightApp {
                     }
                     if cued {
                         self.source_actions(ui, asset);
-                        let values = self.source_summary(ui);
+                        self.source_summary(ui);
                         if reveal {
-                            values.scroll_to_me(None);
+                            let mut target = ui.min_rect();
+                            if target.height() > ui.clip_rect().height() {
+                                target.min.y = caption_top;
+                            }
+                            ui.scroll_to_rect(target, None);
                         }
                     }
                     if let Some(display) = source_color_display(
@@ -450,7 +455,7 @@ impl KinewrightApp {
             ui.painter().rect_stroke(
                 response.rect,
                 radius::MD,
-                theme::input_stroke(true),
+                egui::Stroke::new(2.0, color::FOCUS),
                 egui::StrokeKind::Inside,
             );
         }
@@ -565,7 +570,7 @@ impl KinewrightApp {
         });
     }
 
-    fn source_summary(&self, ui: &mut egui::Ui) -> egui::Response {
+    fn source_summary(&self, ui: &mut egui::Ui) {
         let session = self.focused();
         let route = |lane: &str, target: Option<TrackId>| {
             target.map_or_else(
@@ -586,8 +591,7 @@ impl KinewrightApp {
                 let value = egui::RichText::new(value).size(type_size::CAPTION);
                 ui.colored_label(color::TEXT_SECONDARY, value);
             }
-        })
-        .response
+        });
     }
 
     fn assume_sdr_button(&mut self, ui: &mut egui::Ui, asset: &MediaAsset) {
