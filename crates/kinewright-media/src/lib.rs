@@ -351,6 +351,7 @@ pub use transcript::{
 #[cfg(any(test, feature = "test-util"))]
 pub use transcript::{
     TranscriptInferenceHold, provision_voice_model, test_store_source_transcript,
+    test_store_voice_transcript,
 };
 pub use verify::{DELIVERY_REFERENCE_DENOMINATOR, EBU_R103_TOLERANCE_CODES_8BIT, NativePlaneFrame};
 

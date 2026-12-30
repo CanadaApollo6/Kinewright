@@ -676,15 +676,16 @@ pub struct VoiceCompletion<K> {
 }
 pub struct VoiceTask<K> {
     result: std::sync::mpsc::Receiver<VoiceCompletion<K>>,
-    cancellation: ExportCancellation,
-    completed: bool,
+    cancel_on_drop: Option<ExportCancellation>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 impl<K> VoiceTask<K> {
     pub fn try_complete(&mut self) -> Result<Option<VoiceCompletion<K>>, MediaError> {
         match self.result.try_recv() {
             Ok(completion) => {
-                self.completed = true;
+                if completion.result.is_ok() {
+                    self.cancel_on_drop = None;
+                }
                 Ok(Some(completion))
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
@@ -696,13 +697,30 @@ impl<K> VoiceTask<K> {
 }
 impl<K> Drop for VoiceTask<K> {
     fn drop(&mut self) {
-        if !self.completed {
-            self.cancellation.cancel();
+        if let Some(cancellation) = &self.cancel_on_drop {
+            cancellation.cancel();
         }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
     }
+}
+
+#[cfg(feature = "test-util")]
+type DeliveryHolds = std::collections::BTreeMap<std::path::PathBuf, Box<dyn FnOnce() + Send>>;
+#[cfg(feature = "test-util")]
+static DELIVERY_HOLDS: std::sync::Mutex<DeliveryHolds> =
+    std::sync::Mutex::new(DeliveryHolds::new());
+
+#[cfg(feature = "test-util")]
+pub fn hold_voice_delivery_for_fixture(
+    root: std::path::PathBuf,
+    hold: impl FnOnce() + Send + 'static,
+) {
+    DELIVERY_HOLDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(root, Box::new(hold));
 }
 
 /// Moving the owner's read reservation into this worker retains its measured bytes.
@@ -732,13 +750,22 @@ where
             let result = permit.wait(&inference_cancel).and_then(|()| {
                 transcribe_reserved(&data_dir, &key.audio_sha256, &audio, &inference_cancel)
             });
+            #[cfg(feature = "test-util")]
+            {
+                let hold = DELIVERY_HOLDS
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&data_dir);
+                if let Some(hold) = hold {
+                    hold();
+                }
+            }
             let _ = tx.send(VoiceCompletion { key, result });
         })
         .map_err(|e| MediaError::Backend(e.to_string()))?;
     Ok(VoiceTask {
         result,
-        cancellation,
-        completed: false,
+        cancel_on_drop: Some(cancellation),
         worker: Some(worker),
     })
 }
@@ -805,6 +832,79 @@ mod tests {
         }
         bytes
     }
+    #[test]
+    fn only_delivered_successes_keep_the_job_for_publication() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Finish {
+            Abandon,
+            CancelQueued,
+            CancelReceived,
+            CancelAfterDrop,
+            Publish,
+        }
+        use Finish::{Abandon, CancelAfterDrop, CancelQueued, CancelReceived, Publish};
+
+        for message in [
+            None,
+            Some(Err(MediaError::Backend("failed".into()))),
+            Some(Ok(VoiceTranscript::AwaitingModel)),
+            Some(Ok(VoiceTranscript::NoSpeech)),
+            Some(Ok(transcript())),
+        ] {
+            for finish in [
+                Abandon,
+                CancelQueued,
+                CancelReceived,
+                CancelAfterDrop,
+                Publish,
+            ] {
+                let mut job = VoiceJob::new(key());
+                let (send, result) = std::sync::mpsc::sync_channel(1);
+                let mut task = VoiceTask {
+                    result,
+                    cancel_on_drop: Some(job.cancellation()),
+                    worker: None,
+                };
+                assert!(matches!(task.try_complete(), Ok(None)));
+                assert!(job.is_active());
+                if let Some(result) = message.clone() {
+                    send.send(VoiceCompletion { key: key(), result }).unwrap();
+                }
+                drop(send);
+                if finish == CancelQueued {
+                    job.cancel();
+                }
+                let words = if finish == Abandon {
+                    None
+                } else if let Some(expected) = &message {
+                    let ready = task.try_complete().unwrap().unwrap();
+                    assert_eq!(ready.key, key());
+                    assert_eq!(&ready.result, expected);
+                    ready.result.ok()
+                } else {
+                    assert!(task.try_complete().is_err());
+                    None
+                };
+                if finish == CancelReceived {
+                    job.cancel();
+                }
+                drop(task);
+                if finish == CancelAfterDrop {
+                    job.cancel();
+                }
+                let publish = finish == Publish && matches!(message, Some(Ok(_)));
+                assert_eq!(job.is_active(), publish, "{message:?} {finish:?}");
+                if let Some(words) = words {
+                    assert_eq!(
+                        job.accept(&key(), &key(), words.clone()),
+                        publish.then_some(words)
+                    );
+                    assert!(!job.is_active());
+                }
+            }
+        }
+    }
+
     #[test]
     fn s3_voice_job_identity() {
         let original = key();

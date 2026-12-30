@@ -1279,6 +1279,32 @@ pub fn test_store_source_transcript(
     words: &[kinewright_core::dialogue::Word],
 ) -> Result<(), MediaError> {
     let store = TranscriptStore::new(cache_root(data_dir, "transcripts", CACHE_VERSION)?);
+    test_store_words(&store, content_sha256, fps, frames, audio_stream, words)
+}
+
+/// Store a completed voice note transcript in the cache used by the worker.
+/// # Errors
+/// Returns an error if the duration cannot be represented or the cache cannot be written.
+#[cfg(any(test, feature = "test-util"))]
+pub fn test_store_voice_transcript(
+    data_dir: &Path,
+    content_sha256: &str,
+    duration_micros: u64,
+    words: &[kinewright_core::dialogue::Word],
+) -> Result<(), MediaError> {
+    let (store, fps, frames) = voice_cache(data_dir, duration_micros)?;
+    test_store_words(&store, content_sha256, fps, frames, 0, words)
+}
+
+#[cfg(any(test, feature = "test-util"))]
+fn test_store_words(
+    store: &TranscriptStore,
+    content_sha256: &str,
+    fps: Rational,
+    frames: TimeCode,
+    audio_stream: u32,
+    words: &[kinewright_core::dialogue::Word],
+) -> Result<(), MediaError> {
     store.save(
         &StoredTranscript {
             content_sha256: content_sha256.into(),
@@ -1321,6 +1347,16 @@ fn cancelled(cancel: &ExportCancellation) -> Result<(), MediaError> {
     recognizer::cancelled(cancel).map_err(Into::into)
 }
 
+fn voice_cache(
+    data_dir: &Path,
+    duration: u64,
+) -> Result<(TranscriptStore, Rational, TimeCode), MediaError> {
+    let store = TranscriptStore::new(cache_root(data_dir, "voice-transcripts", CACHE_VERSION)?);
+    let fps = Rational::new(1_000_000, 1).expect("positive rate");
+    let frames = TimeCode(i64::try_from(duration).map_err(|e| MediaError::Backend(e.to_string()))?);
+    Ok((store, fps, frames))
+}
+
 /// Bounded note inference. Missing or altered models require explicit preparation.
 pub(crate) fn transcribe_voice_wav(
     data_dir: &Path,
@@ -1336,9 +1372,7 @@ pub(crate) fn transcribe_voice_wav(
     if samples.iter().all(|sample| sample.abs() < 0.001) {
         return Ok(VoiceTranscript::NoSpeech);
     }
-    let store = TranscriptStore::new(cache_root(data_dir, "voice-transcripts", CACHE_VERSION)?);
-    let fps = Rational::new(1_000_000, 1).expect("positive rate");
-    let frames = TimeCode(i64::try_from(duration).map_err(|e| MediaError::Backend(e.to_string()))?);
+    let (store, fps, frames) = voice_cache(data_dir, duration)?;
     let model = default_model();
     let identity = Identity::for_model(model);
     let cached = store.load_or_cpu_fallback(content_sha256, &identity, fps, frames, None)?;

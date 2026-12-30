@@ -77,21 +77,14 @@ impl Ja1EditingSession {
     pub fn voice_note(&self, note: &NoteId) -> Result<VoiceNoteHandle, BundleError> {
         self.active_bundle()?.voice_note(note)
     }
-    pub fn start_voice_job(
+    pub fn start_voice_transcription(
         &self,
         note: &VoiceNoteHandle,
         voice: &VoiceRef,
         revision: u64,
-    ) -> Result<JobKey, BundleError> {
-        note.start_job(self.active_bundle()?, voice, revision)
-    }
-    pub fn spawn_voice_job(
-        &self,
-        note: &VoiceNoteHandle,
         directory: PathBuf,
-        key: &JobKey,
     ) -> Result<VoiceTask<JobKey>, BundleError> {
-        note.spawn_job(self.active_bundle()?, directory, key)
+        note.start_transcription(self.active_bundle()?, voice, revision, directory)
     }
     pub fn retry_voice(&mut self, note: &VoiceNoteHandle) -> Result<bool, BundleError> {
         note.retry_pending(self.active_bundle_mut()?)

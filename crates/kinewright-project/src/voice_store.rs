@@ -11,7 +11,9 @@ use crate::{
         MetadataUpdate, NoteId, VoiceRef,
     },
 };
-use kinewright_media::voice_note::{PlayheadLog, VoiceJob, VoiceJobKey, VoiceTranscript};
+use kinewright_media::voice_note::{
+    PlayheadLog, VoiceJob, VoiceJobKey, VoiceTask, VoiceTranscript,
+};
 use std::{
     collections::BTreeMap,
     path::PathBuf,
@@ -209,6 +211,7 @@ impl VoiceNoteState {
             }
         };
         self.voice = self.write_voice(owner, &envelope, &voice)?;
+        self.job = None;
         Ok(true)
     }
     pub(crate) fn reopen(owner: &ProjectBundle, note: &NoteId) -> Result<Self, BundleError> {
@@ -263,14 +266,13 @@ impl VoiceNoteState {
             _charge: charge,
         })
     }
-    pub(crate) fn start_job(
-        &mut self,
+    fn prepare_job(
+        &self,
         owner: &ProjectBundle,
+        expected: &VoiceRef,
         transcript_revision: u64,
-    ) -> Result<JobKey, BundleError> {
-        if self.pending_write.is_some() || self.pending_asr.is_some() {
-            return Err(BundleError::Unsettled);
-        }
+    ) -> Result<VoiceJob<JobKey>, BundleError> {
+        self.ready_for_view(expected)?;
         if self.job.as_ref().is_some_and(VoiceJob::is_active) {
             return Err(BundleError::Unsettled);
         }
@@ -287,16 +289,18 @@ impl VoiceNoteState {
             audio_sha256: self.voice.audio_ref.sha256.clone(),
             transcript_revision,
         };
-        self.job = Some(VoiceJob::new(key.clone()));
-        self.expected_chosen = self.voice.chosen_transcript_revision.clone();
-        Ok(key)
+        Ok(VoiceJob::new(key))
     }
-    pub(crate) fn spawn_job(
+    fn record_job(&mut self, job: VoiceJob<JobKey>) {
+        self.job = Some(job);
+        self.expected_chosen = self.voice.chosen_transcript_revision.clone();
+    }
+    fn spawn_job(
         &self,
         owner: &ProjectBundle,
         data_dir: PathBuf,
         key: &JobKey,
-    ) -> Result<kinewright_media::voice_note::VoiceTask<JobKey>, BundleError> {
+    ) -> Result<VoiceTask<JobKey>, BundleError> {
         let Some(job) = &self.job else {
             return Err(BundleError::HistoryChanged);
         };
@@ -307,9 +311,17 @@ impl VoiceNoteState {
         {
             return Err(BundleError::HistoryChanged);
         }
+        self.spawn_worker(owner, data_dir, job)
+    }
+    fn spawn_worker(
+        &self,
+        owner: &ProjectBundle,
+        data_dir: PathBuf,
+        job: &VoiceJob<JobKey>,
+    ) -> Result<VoiceTask<JobKey>, BundleError> {
         let audio = owner.store().read_evidence(&self.voice.audio_ref)?;
         kinewright_media::voice_note::spawn_voice_transcription(
-            key.clone(),
+            job.key().clone(),
             audio,
             data_dir,
             job.cancellation(),
@@ -346,6 +358,7 @@ impl VoiceNoteState {
         let mut voice = self.voice.clone();
         voice.chosen_transcript_revision = Some(reference);
         self.voice = self.write_voice(owner, envelope, &voice)?;
+        self.job = None;
         Ok(())
     }
     pub(crate) fn accept_asr(
@@ -612,6 +625,7 @@ pub(crate) fn metadata_command(
                 .ok_or(BundleError::HistoryChanged)?;
             if state.voice != current {
                 state.cancel();
+                state.job = None;
                 state.voice = current;
             }
         }
@@ -633,13 +647,22 @@ impl VoiceNoteHandle {
         action(slot.state.as_mut().ok_or(BundleError::HistoryChanged)?)
     }
     pub fn snapshot(&self) -> Result<VoiceNoteSnapshot, BundleError> {
+        self.snapshot_with_attempt().map(|(snapshot, _)| snapshot)
+    }
+    /// The flag includes finished attempts. A new transcript choice retires the attempt.
+    /// # Errors
+    /// Returns an error if the note has closed or its publication slot is busy.
+    pub fn snapshot_with_attempt(&self) -> Result<(VoiceNoteSnapshot, bool), BundleError> {
         self.with_state(|state| {
-            Ok(VoiceNoteSnapshot {
-                anchor: state.anchor.clone(),
-                voice: state.voice.clone(),
-                complete: state.complete,
-                capture_error: state.capture_error.clone(),
-            })
+            Ok((
+                VoiceNoteSnapshot {
+                    anchor: state.anchor.clone(),
+                    voice: state.voice.clone(),
+                    complete: state.complete,
+                    capture_error: state.capture_error.clone(),
+                },
+                state.job.is_some(),
+            ))
         })
     }
     pub fn pending_write(&self) -> Result<Option<PendingVoiceWrite>, BundleError> {
@@ -660,8 +683,24 @@ impl VoiceNoteHandle {
         revision: u64,
     ) -> Result<JobKey, BundleError> {
         self.with_state(|state| {
-            state.ready_for_view(expected)?;
-            state.start_job(owner, revision)
+            let job = state.prepare_job(owner, expected, revision)?;
+            let key = job.key().clone();
+            state.record_job(job);
+            Ok(key)
+        })
+    }
+    pub(crate) fn start_transcription(
+        &self,
+        owner: &ProjectBundle,
+        expected: &VoiceRef,
+        revision: u64,
+        data_dir: PathBuf,
+    ) -> Result<VoiceTask<JobKey>, BundleError> {
+        self.with_state(|state| {
+            let job = state.prepare_job(owner, expected, revision)?;
+            let task = state.spawn_worker(owner, data_dir, &job)?;
+            state.record_job(job);
+            Ok(task)
         })
     }
     pub fn spawn_job(
@@ -669,7 +708,7 @@ impl VoiceNoteHandle {
         owner: &ProjectBundle,
         data_dir: PathBuf,
         key: &JobKey,
-    ) -> Result<kinewright_media::voice_note::VoiceTask<JobKey>, BundleError> {
+    ) -> Result<VoiceTask<JobKey>, BundleError> {
         self.with_state(|state| state.spawn_job(owner, data_dir, key))
     }
     pub fn cancel(&self) {
