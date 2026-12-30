@@ -19,7 +19,7 @@ Each cell gives the median and range of five full runs. The title interval in th
 
 The frame 222 gap shrank in four FFmpeg pairs and all five Smear pairs. In FFmpeg round four it grew from 161 to 187 ms as the optimized player jumped from frame 221 to 225. The longest gap in the title interval shrank in seven of ten pairs.
 
-Reader scheduling varied. The first Smear baseline started four workers and recorded three reader seeks. The other nine Smear runs started three workers and recorded 793–828 seeks. We kept every run. These numbers describe the editor as a whole. They cannot isolate decoder speed.
+Reader scheduling varied. The first Smear baseline started four workers and recorded three reader seeks. The other nine Smear runs started three workers and recorded 793–828 seeks. FFmpeg also had one three-seek run. The other nine recorded 877–936 seeks. The [reader traces](seeks.md) explain how the two readers can start alternating at the first cut. We kept every run. These numbers describe the editor as a whole. They cannot isolate decoder speed.
 
 All 20 launches submitted frame 1641, used three display slots and reported zero synchronous fallback frames, full-frame monitor readbacks or monitor uploads. The [decoder handoff](playback.md#what-changes) still copies YUV.
 

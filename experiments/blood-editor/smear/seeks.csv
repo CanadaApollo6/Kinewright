@@ -1,0 +1,9 @@
+mode,scheduler,decoder,decode_targets,reader_seeks,new_decoder,other_reader_ready,other_seeks,required_seeks,lookahead_seeks,distinct_pictures_in_window
+short,3566c9a3,smear,344,91,2,89,0,0,91,148
+short,3566c9a3,ffmpeg,345,93,2,91,0,0,93,140
+full,3566c9a3,smear,1641,790,2,788,0,0,790,882
+full,3566c9a3,ffmpeg,1641,893,2,891,0,0,893,973
+short,distance,ffmpeg,343,3,3,0,0,0,3,150
+short,distance,smear,345,3,3,0,0,0,3,144
+full,3566c9a3+proposal,ffmpeg,1641,1,1,0,0,0,1,996
+full,3566c9a3+proposal,smear,1641,1,1,0,0,0,1,992
