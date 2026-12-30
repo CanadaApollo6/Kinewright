@@ -13,6 +13,7 @@
 //! live ≤ C at all times (I12).
 
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     hash::Hash,
     time::Duration,
@@ -503,6 +504,7 @@ pub(crate) struct Slot<K> {
     lookahead_failed: Option<u64>,
     /// H-5: the permits (frame threads) its decoder holds; 0 when closed.
     pub(crate) threads: usize,
+    requested_threads: usize,
     /// Its ticket's cancel was handed out (once per `PermitWait`).
     cancelled: bool,
     /// K-1: the bytes reserved for its decode in flight (a handoff).
@@ -530,6 +532,70 @@ pub(crate) struct Slot<K> {
     dispatched: BTreeSet<i64>,
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Affinity {
+    Kept(Reverse<usize>, Reverse<usize>),
+    Decoding,
+    Ready,
+    Following,
+    OnlyCandidate,
+    Preroll,
+    Cached,
+    Nearest(usize, u64),
+}
+
+impl<K> Slot<K> {
+    fn follows(&self, last: Option<&i64>) -> bool {
+        last.is_some_and(|t| self.cursor == Some(t.saturating_add(1)))
+    }
+
+    fn wants_to_grow(&self, want: usize) -> bool {
+        self.threads > 0
+            && self.threads < want
+            && (self.threads < self.requested_threads || !self.follows(self.plan.lookahead.last()))
+    }
+
+    fn playback_affinity(
+        &self,
+        region: &Region,
+        index: usize,
+        next: i64,
+        wanted: &HashSet<i64>,
+    ) -> Option<Affinity> {
+        let preroll = region.required.is_empty();
+        let cursor = match self.state {
+            ReaderState::Decoding { at, .. } if !self.converting => {
+                if at == next {
+                    return Some(if preroll {
+                        Affinity::Preroll
+                    } else {
+                        Affinity::Decoding
+                    });
+                }
+                let after = at.saturating_add(1);
+                if after != next
+                    && (at > next || wanted.contains(&at))
+                    && !region.required.contains(&at)
+                    && !region.lookahead.contains(&at)
+                {
+                    return None;
+                }
+                Some(after)
+            }
+            _ => self.cursor,
+        };
+        Some(if cursor != Some(next) {
+            Affinity::Nearest(index, cursor.map_or(u64::MAX, |c| c.abs_diff(next)))
+        } else if preroll {
+            Affinity::Preroll
+        } else if matches!(self.state, ReaderState::Decoding { .. }) {
+            Affinity::Following
+        } else {
+            Affinity::Ready
+        })
+    }
+}
+
 /// One region of demand on a source, served by one reader.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Region {
@@ -545,6 +611,14 @@ impl Region {
     fn first(&self) -> i64 {
         let first = self.required.iter().chain(&self.lookahead).min();
         first.copied().unwrap_or(0)
+    }
+
+    fn first_missing<F>(&self, ring: Option<&BTreeMap<i64, F>>) -> Option<i64> {
+        self.required
+            .iter()
+            .chain(&self.lookahead)
+            .copied()
+            .find(|at| !ring.is_some_and(|cache| cache.contains_key(at)))
     }
 }
 
@@ -930,7 +1004,7 @@ impl<K: Clone + Eq + Hash, F: Weighed> Readers<K, F> {
         plan: (HashMap<K, usize>, usize),
         now: Duration,
     ) -> Posted<K, F> {
-        self.post_within(regions, plan, &[], now)
+        self.post_within(regions, plan, &[], now, |_| false)
     }
 
     /// [`Self::post`], its continued windows fitted in the room `detached`
@@ -945,6 +1019,7 @@ impl<K: Clone + Eq + Hash, F: Weighed> Readers<K, F> {
         (sizes, generated): (HashMap<K, usize>, usize),
         detached: &[u64],
         now: Duration,
+        stopping: impl Fn(u64) -> bool,
     ) -> Posted<K, F> {
         self.version += 1;
         let version = self.version;
@@ -1032,18 +1107,16 @@ impl<K: Clone + Eq + Hash, F: Weighed> Readers<K, F> {
                 (key, region, kept)
             })
             .collect();
-        let keepers = self.keepers(&regions, detached);
+        let readers = self.preferred_readers(&regions, detached, stopping);
         for (index, (key, region, kept)) in regions.into_iter().enumerate() {
-            // Amendment R64 [S2c] (F8): a region goes to the reader that
-            // keeps its times decoded first (keeper affinity). Amendment
-            // R53 [S2c]: otherwise to the free reader that keeps its first
-            // frame decoded, then the nearest; never to another's keeper.
             let first = region.first();
-            let free = match keepers[index] {
-                Some(id) => (self.slots.iter_mut()).find(|slot| slot.id == id),
-                None => (self.slots.iter_mut())
+            let free = match readers[index] {
+                Some(id) => self.slots.iter_mut().find(|slot| slot.id == id),
+                None => self
+                    .slots
+                    .iter_mut()
                     .filter(|slot| slot.key == key && slot.state != ReaderState::Retiring)
-                    .filter(|slot| !keepers.contains(&Some(slot.id)))
+                    .filter(|slot| !readers.contains(&Some(slot.id)))
                     .filter(|slot| slot.plan.required.is_empty() && slot.plan.lookahead.is_empty())
                     .min_by_key(|slot| {
                         let near = slot.cursor.map_or(u64::MAX, |c| c.abs_diff(first));
@@ -1096,51 +1169,76 @@ impl<K: Clone + Eq + Hash, F: Weighed> Readers<K, F> {
         self.release(excess);
     }
 
-    /// Amendment R64 [S2c] (F8, keeper affinity): per region, the reader it
-    /// goes to because that reader keeps some of its times decoded: a
-    /// reader neither retiring nor `detached`. Each reader takes one
-    /// region: the one with most of its kept times required (then most
-    /// kept, then the first); a region with the kept times of two readers
-    /// goes to the one keeping more of them.
-    fn keepers(
+    fn preferred_readers(
         &self,
         regions: &[(K, Region, Option<Vec<i64>>)],
         detached: &[u64],
+        stopping: impl Fn(u64) -> bool,
     ) -> Vec<Option<u64>> {
-        let mut wants: Vec<(
-            std::cmp::Reverse<usize>,
-            std::cmp::Reverse<usize>,
-            usize,
-            u64,
-        )> = Vec::new();
+        let withdrawing = |slot: &Slot<K>| {
+            matches!(slot.state, ReaderState::Decoding { .. }) && stopping(slot.id)
+        };
+        let mut wants = Vec::new();
         for (index, (key, region, _)) in regions.iter().enumerate() {
-            let keepers = (self.slots.iter())
+            let active = self
+                .slots
+                .iter()
                 .filter(|slot| &slot.key == key && slot.state != ReaderState::Retiring)
                 .filter(|slot| !detached.contains(&slot.id));
-            for slot in keepers {
+            let preroll = region.required.is_empty();
+            let spare = || {
+                let required = regions
+                    .iter()
+                    .filter(|(other, r, _)| other == key && !r.required.is_empty())
+                    .count();
+                active.clone().filter(|slot| !withdrawing(slot)).count() > required
+            };
+            let playback = regions
+                .iter()
+                .any(|(other, r, _)| other == key && !r.lookahead.is_empty());
+            let next = if playback && (!preroll || spare()) {
+                region.first_missing(self.rings.get(key))
+            } else {
+                None
+            };
+            let first = wants.len();
+            for slot in active {
                 let kept =
                     |times: &[i64]| times.iter().filter(|t| slot.retained.contains(t)).count();
                 let required = kept(&region.required);
                 let all = required + kept(&region.lookahead);
-                if all > 0 {
-                    wants.push((
-                        std::cmp::Reverse(required),
-                        std::cmp::Reverse(all),
-                        index,
-                        slot.id,
-                    ));
-                }
+                let affinity = if all > 0 {
+                    Affinity::Kept(Reverse(required), Reverse(all))
+                } else if !playback || withdrawing(slot) {
+                    continue;
+                } else if let Some(next) = next {
+                    let Some(rank) = slot.playback_affinity(region, index, next, &self.wanted[key])
+                    else {
+                        continue;
+                    };
+                    rank
+                } else if !preroll
+                    && slot.follows(region.lookahead.last().or(region.required.last()))
+                {
+                    Affinity::Cached
+                } else {
+                    continue;
+                };
+                wants.push((affinity, index, slot.id));
+            }
+            if !preroll && let [(rank @ Affinity::Nearest(..), _, _)] = &mut wants[first..] {
+                *rank = Affinity::OnlyCandidate;
             }
         }
         wants.sort_unstable();
-        let mut keepers = vec![None; regions.len()];
+        let mut assigned = vec![None; regions.len()];
         let mut taken = HashSet::new();
-        for (_, _, index, id) in wants {
-            if keepers[index].is_none() && taken.insert(id) {
-                keepers[index] = Some(id);
+        for (_, index, id) in wants {
+            if assigned[index].is_none() && taken.insert(id) {
+                assigned[index] = Some(id);
             }
         }
-        keepers
+        assigned
     }
 
     /// Amendment R64 [S2c] (F8, B: the fallback): a time a reader keeps
@@ -1495,10 +1593,11 @@ impl<K: Clone + Eq + Hash, F: Weighed> Readers<K, F> {
         plan: (HashMap<K, usize>, usize),
         detached: &[u64],
         now: Duration,
+        stopping: impl Fn(u64) -> bool,
     ) -> Posted<K, F> {
         self.regions_merged += planned.merged;
         self.regions_folded += planned.folded;
-        self.post_within(planned.regions, plan, detached, now)
+        self.post_within(planned.regions, plan, detached, now, stopping)
     }
 
     /// S-3 [S2c]: a paused job's backward windows. `steps` holds each
@@ -1646,6 +1745,7 @@ impl<K: Clone + Eq + Hash, F: Weighed> Readers<K, F> {
                 floor: None,
                 lookahead_failed: None,
                 threads: 0,
+                requested_threads: 0,
                 cancelled: false,
                 flight: 0,
                 retained: BTreeSet::new(),
@@ -1722,9 +1822,7 @@ impl<K: Clone + Eq + Hash, F: Weighed> Readers<K, F> {
         let ticket = others
             .clone()
             .any(|slot| slot.state == ReaderState::PermitWait);
-        let short = others
-            .clone()
-            .any(|slot| slot.threads > 0 && slot.threads < want);
+        let short = others.clone().any(|slot| slot.wants_to_grow(want));
         let free = (self.pool).saturating_sub(self.slots.iter().map(|slot| slot.threads).sum());
         let Some(slot) = self.slot(id) else {
             return Next::Retire;
@@ -1745,6 +1843,7 @@ impl<K: Clone + Eq + Hash, F: Weighed> Readers<K, F> {
         let shrink = slot.threads > want && (ticket || short);
         if let Ok((at, required)) = work {
             if slot.threads == 0 {
+                slot.requested_threads = want;
                 slot.state = ReaderState::PermitWait;
                 return Next::Open { want };
             }
@@ -1768,7 +1867,7 @@ impl<K: Clone + Eq + Hash, F: Weighed> Readers<K, F> {
             return Next::Discard { keep, bytes };
         }
         // Inactive: H-5 rebalancing, then retirement.
-        let grow = slot.threads > 0 && slot.threads < want && free > 0;
+        let grow = free > 0 && slot.wants_to_grow(want);
         if shrink || grow {
             return Next::Close;
         }
@@ -4652,7 +4751,10 @@ mod tests {
         let planned = plan_regions(&per_source, readers.limit()).expect("readers");
         assert!(!readers.detained(&detached, &planned, set), "7f + 8f fit");
         readers.hold(windows, kept);
-        let posted = readers.post_planned(planned, (sizes, 6 * F), &detached, Duration::ZERO);
+        let posted =
+            readers.post_planned(planned, (sizes, 6 * F), &detached, Duration::ZERO, |_| {
+                false
+            });
         readers.release(posted.dropped.0.iter().map(Fr::bytes).sum());
         let continued: BTreeSet<i64> = (readers.required.iter())
             .filter(|(key, at, ())| **key == 0 && *at != 18)
@@ -5183,6 +5285,269 @@ mod tests {
         posted
     }
 
+    #[test]
+    fn playback_continues_past_cached_frames_while_the_other_reader_prerolls() {
+        for in_flight in [false, true] {
+            let mut readers = Model::new(8).with_budget(20 * F);
+            let posted = post_playback(&mut readers, &[(&[0], &[1, 2]), (&[3], &[])], F);
+            assert!(matches!(readers.admit(0), Admission::Ready { .. }));
+            let (early, late) = (posted.spawn[0].0, posted.spawn[1].0);
+            assert_eq!(walk(&mut readers, early, 0), [0, 1, 2]);
+            assert!(matches!(step_reader(&mut readers, late), Next::Open { .. }));
+            let Next::Decode {
+                at: 3,
+                version,
+                bytes,
+                ..
+            } = step_reader(&mut readers, late)
+            else {
+                panic!("the second playhead needs frame 3");
+            };
+            if !in_flight {
+                deliver_ok(&mut readers, late, 0, (3, version, bytes));
+            }
+            post_playback(&mut readers, &[(&[1], &[2, 3, 4]), (&[], &[20])], F);
+            assert!(matches!(readers.admit(0), Admission::Ready { .. }));
+            if in_flight {
+                deliver_ok(&mut readers, late, 0, (3, version, bytes));
+            }
+            assert_eq!(walk(&mut readers, early, 0), [20], "in flight: {in_flight}");
+            assert_eq!(walk(&mut readers, late, 0), [4]);
+        }
+    }
+
+    #[test]
+    fn playback_keeps_the_nearby_reader_when_the_clock_passes_its_decode() {
+        let (mut readers, distant, nearby, decode) = open_two_playheads(499, 10);
+        post_playback(&mut readers, &[(&[12], &[13, 14])], F);
+        assert!(matches!(readers.admit(0), Admission::Ready { .. }));
+        deliver_ok(&mut readers, nearby, 0, decode);
+        assert_eq!(walk(&mut readers, nearby, 0), [12, 13, 14]);
+        assert!(walk(&mut readers, distant, 0).is_empty());
+    }
+
+    #[test]
+    fn playback_prefers_a_ready_reader_to_one_still_decoding_the_previous_frame() {
+        let (mut readers, ready, behind, decode) = open_two_playheads(11, 10);
+        post_playback(&mut readers, &[(&[10], &[])], F);
+        deliver_ok(&mut readers, behind, 0, decode);
+        post_playback(&mut readers, &[(&[11], &[12])], F);
+        assert!(matches!(readers.admit(0), Admission::Ready { .. }));
+        let Next::Decode {
+            at: 11,
+            version,
+            bytes,
+            ..
+        } = step_reader(&mut readers, behind)
+        else {
+            panic!("the second reader must start frame 11");
+        };
+        post_playback(&mut readers, &[(&[12], &[13, 14])], F);
+        assert!(matches!(readers.admit(0), Admission::Ready { .. }));
+        assert_eq!(walk(&mut readers, ready, 0), [12, 13, 14]);
+        deliver_ok(&mut readers, behind, 0, (11, version, bytes));
+        assert!(walk(&mut readers, behind, 0).is_empty());
+    }
+
+    #[test]
+    fn playback_reserves_the_only_live_reader_for_the_cut() {
+        let (mut readers, detached) = detach(8, 20 * F, &[0, 1], &[0]);
+        let first = plan_regions(&[(0, vec![100], vec![101])], readers.limit()).unwrap();
+        assert!(!readers.detained(&detached, &first, F));
+        let issued = readers.post_planned(
+            first,
+            (HashMap::from([(0, F)]), 0),
+            &detached,
+            Duration::ZERO,
+            |_| false,
+        );
+        assert!(matches!(readers.admit(0), Admission::Ready { .. }));
+        let id = issued.spawn[0].0;
+        assert!(matches!(step_reader(&mut readers, id), Next::Open { .. }));
+        let Next::Decode {
+            at: 100,
+            version,
+            bytes,
+            ..
+        } = step_reader(&mut readers, id)
+        else {
+            panic!("the remaining reader must start frame 100");
+        };
+        let changed =
+            plan_regions(&[(0, vec![50], vec![51, 52, 100, 101])], readers.limit()).unwrap();
+        assert!(!readers.detained(&detached, &changed, F));
+        readers.post_planned(
+            changed,
+            (HashMap::from([(0, F)]), 0),
+            &detached,
+            Duration::ZERO,
+            |_| false,
+        );
+        assert!(matches!(readers.admit(0), Admission::Ready { .. }));
+        deliver_ok(&mut readers, id, 0, (100, version, bytes));
+        assert_eq!(walk(&mut readers, id, 0), [50, 51, 52]);
+    }
+
+    #[test]
+    fn playback_leaves_a_ready_reader_at_the_next_cut() {
+        let (mut readers, ready, other, decode) = open_two_playheads(99, 210);
+        deliver_ok(&mut readers, other, 0, decode);
+        post_playback(&mut readers, &[(&[50], &[51]), (&[], &[100, 101])], F);
+        assert!(matches!(readers.admit(0), Admission::Ready { .. }));
+        assert_eq!(walk(&mut readers, other, 0), [50, 51]);
+        assert_eq!(walk(&mut readers, ready, 0), [100, 101]);
+    }
+
+    #[test]
+    fn playback_finishes_a_backward_run_on_the_current_frame() {
+        let (mut readers, idle, busy, decode) = open_two_playheads(100, 10);
+        post_playback(&mut readers, &[(&[11], &[]), (&[], &[10])], F);
+        assert!(matches!(readers.admit(0), Admission::Ready { .. }));
+        deliver_ok(&mut readers, busy, 0, decode);
+        assert_eq!(walk(&mut readers, busy, 0), [11]);
+        assert!(walk(&mut readers, idle, 0).is_empty());
+    }
+
+    #[test]
+    fn playback_grows_a_partial_grant_after_the_other_reader_shrinks() {
+        let mut readers = Model::new(20).with_budget(20 * F);
+        let first = post_playback(&mut readers, &[(&[0], &[1])], F).spawn[0].0;
+        assert!(matches!(readers.admit(0), Admission::Ready { .. }));
+        assert_eq!(walk(&mut readers, first, 0), [0, 1]);
+        assert_eq!(readers.slot(first).unwrap().threads, 16);
+
+        let split = post_playback(&mut readers, &[(&[0], &[1]), (&[], &[10, 11])], F);
+        assert!(matches!(readers.admit(0), Admission::Ready { .. }));
+        let second = split.spawn[0].0;
+        assert_eq!(
+            readers.next(second, Duration::ZERO, false),
+            Next::Open { want: 10 }
+        );
+        readers.granted(second, Some(4), Duration::ZERO);
+        assert_eq!(walk(&mut readers, second, 0), [10, 11]);
+        assert_eq!(step_reader(&mut readers, first), Next::Close);
+        assert_eq!(step_reader(&mut readers, second), Next::Close);
+    }
+
+    #[test]
+    fn playback_keeps_a_warm_decoder_when_the_previous_cut_releases_threads() {
+        let mut world = World::new(8);
+        for (frame, ahead) in [(0, [1, 2]), (1, [2, 8]), (2, [8, 9]), (8, [9, 10])] {
+            world.post(&[(0, vec![frame], ahead.to_vec())], 0);
+            world.settle();
+        }
+        let reader = world
+            .readers
+            .slots
+            .iter()
+            .find(|s| s.cursor == Some(11))
+            .unwrap()
+            .id;
+        assert_eq!(world.slot(reader).threads, 4);
+        world.post(&[(0, vec![9], vec![10, 11])], 0);
+        world.settle();
+        assert_eq!(world.slot(reader).cursor, Some(12));
+
+        world.post(&[(0, vec![50], vec![])], 0);
+        world.settle();
+        world.post(&[(0, vec![51], vec![])], 0);
+        world.settle();
+        assert_eq!(world.decodes.last(), Some(&(0, 8)));
+    }
+
+    fn open_two_playheads(start: i64, next: i64) -> (Model, u64, u64, (i64, u64, usize)) {
+        let mut readers = Model::new(8).with_budget(20 * F);
+        let posted = post_playback(&mut readers, &[(&[start], &[]), (&[], &[next])], F);
+        assert!(matches!(readers.admit(0), Admission::Ready { .. }));
+        let (idle, busy) = (posted.spawn[0].0, posted.spawn[1].0);
+        assert_eq!(walk(&mut readers, idle, 0), [start]);
+        assert!(matches!(step_reader(&mut readers, busy), Next::Open { .. }));
+        let Next::Decode {
+            at, version, bytes, ..
+        } = step_reader(&mut readers, busy)
+        else {
+            panic!("the second reader must start decoding");
+        };
+        assert_eq!(at, next);
+        (readers, idle, busy, (at, version, bytes))
+    }
+
+    #[test]
+    fn playback_delivers_the_cut_while_a_different_region_prerolls() {
+        for (previous, started, remaining) in [
+            (199, 100, [101, 102]),
+            (199, 101, [100, 102]),
+            (99, 102, [100, 101]),
+        ] {
+            let (mut readers, idle, busy, decode) = open_two_playheads(previous, started);
+            post_playback(
+                &mut readers,
+                &[(&[50], &[51, 52]), (&[], &[100, 101, 102])],
+                F,
+            );
+            assert!(matches!(readers.admit(0), Admission::Ready { .. }));
+            assert_eq!(walk(&mut readers, idle, 0), [50, 51, 52], "at {started}");
+            deliver_ok(&mut readers, busy, 0, decode);
+            assert_eq!(walk(&mut readers, busy, 0), remaining);
+        }
+    }
+
+    #[test]
+    fn playback_keeps_the_next_decoder_when_the_first_region_is_cached() {
+        let (mut readers, idle, busy, decode) = open_two_playheads(2, 12);
+        deliver_ok(&mut readers, busy, 0, decode);
+        post_playback(&mut readers, &[(&[12], &[13, 14]), (&[], &[20, 21])], F);
+        assert!(matches!(readers.admit(0), Admission::Ready { .. }));
+        assert_eq!(walk(&mut readers, busy, 0), [13, 14]);
+        post_playback(&mut readers, &[(&[12], &[13, 14]), (&[], &[20, 21])], F);
+        assert!(matches!(readers.admit(0), Admission::Ready { .. }));
+        assert_eq!(walk(&mut readers, idle, 0), [20, 21]);
+        assert!(walk(&mut readers, busy, 0).is_empty());
+        post_playback(&mut readers, &[(&[13], &[14, 15]), (&[], &[21, 22])], F);
+        assert!(matches!(readers.admit(0), Admission::Ready { .. }));
+        assert_eq!(walk(&mut readers, busy, 0), [15]);
+        assert_eq!(walk(&mut readers, idle, 0), [22]);
+    }
+
+    #[test]
+    fn playback_continues_at_the_frame_after_the_decode_in_progress() {
+        let (mut readers, idle, busy, decode) = open_two_playheads(11, 10);
+        post_playback(&mut readers, &[(&[10], &[])], F);
+        post_playback(&mut readers, &[(&[11], &[]), (&[], &[8, 9, 10])], F);
+        assert!(matches!(readers.admit(0), Admission::Ready { .. }));
+        assert_eq!(walk(&mut readers, idle, 0), [8, 9]);
+        deliver_ok(&mut readers, busy, 0, decode);
+        assert_eq!(walk(&mut readers, busy, 0), [11]);
+    }
+
+    #[test]
+    fn playback_reissues_a_withdrawn_decode_on_the_ready_reader() {
+        let (mut readers, idle, busy, (_, _, bytes)) = open_two_playheads(18, 20);
+        post_playback(&mut readers, &[], F);
+        let post_while_stop_is_set = |readers: &mut Model, next| {
+            let planned = plan_regions(&[(0, vec![20], vec![next])], readers.limit()).unwrap();
+            let posted = readers.post_planned(
+                planned,
+                (HashMap::from([(0, F)]), 0),
+                &[],
+                Duration::ZERO,
+                |id| id == busy,
+            );
+            readers.release(posted.dropped.0.iter().map(Fr::bytes).sum());
+        };
+        post_while_stop_is_set(&mut readers, 21);
+        readers.stopped(busy, Duration::ZERO);
+        readers.release(bytes);
+        assert!(matches!(readers.admit(0), Admission::Ready { .. }));
+        assert_eq!(walk(&mut readers, idle, 0), [20, 21]);
+        assert!(walk(&mut readers, busy, 0).is_empty());
+
+        post_while_stop_is_set(&mut readers, 22);
+        assert!(matches!(readers.admit(0), Admission::Ready { .. }));
+        assert_eq!(walk(&mut readers, idle, 0), [22]);
+        assert!(walk(&mut readers, busy, 0).is_empty());
+    }
+
     /// Amendment R64 [S2c] (F8, keeper affinity; seed 16102's shape):
     /// source 0's reader keeps 36–38 decoded. Playback requires 25 and 37,
     /// two regions, 25's first. 37's region goes to the reader that keeps
@@ -5357,7 +5722,7 @@ mod tests {
         let planned = plan_regions(&demand, readers.limit()).expect("two readers");
         assert_eq!(planned.merged, 1, "A's playheads merge");
         let sizes = HashMap::from([(0, F), (1, F)]);
-        let posted = readers.post_planned(planned, (sizes, 0), &[], Duration::ZERO);
+        let posted = readers.post_planned(planned, (sizes, 0), &[], Duration::ZERO, |_| false);
         readers.release(posted.dropped.0.iter().map(|fr| fr.bytes).sum());
         assert!(matches!(readers.admit(0), Admission::Ready { .. }));
         let merged = readers.slots.iter().find(|slot| slot.id == near);
@@ -5431,7 +5796,7 @@ mod tests {
         let demand = [(0u8, vec![0, 14], vec![15, 16]), (1, vec![7], vec![])];
         let planned = plan_regions(&demand, readers.limit()).expect("two readers");
         let sizes = HashMap::from([(0, F), (1, F)]);
-        readers.post_planned(planned, (sizes, 0), &[], Duration::ZERO);
+        readers.post_planned(planned, (sizes, 0), &[], Duration::ZERO, |_| false);
         assert!(matches!(readers.admit(0), Admission::Ready { .. }));
         let merged = readers.slots.iter().find(|slot| slot.plan.merged);
         let id = merged.expect("A's merged reader").id;
@@ -5569,7 +5934,7 @@ mod tests {
             sources.iter().map(|key| (*key, vec![0], vec![])).collect();
         let planned = plan_regions(&demand, readers.limit()).expect("one reader each");
         let sizes = sources.iter().map(|key| (*key, F)).collect();
-        let posted = readers.post_planned(planned, (sizes, 0), &[], Duration::ZERO);
+        let posted = readers.post_planned(planned, (sizes, 0), &[], Duration::ZERO, |_| false);
         assert!(matches!(readers.admit(0), Admission::Ready { .. }));
         for (id, _) in &posted.spawn {
             assert!(matches!(step_reader(&mut readers, *id), Next::Open { .. }));

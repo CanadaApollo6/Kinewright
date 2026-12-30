@@ -946,7 +946,13 @@ impl World {
             .filter(|slot| slot.state != ReaderState::Retiring && !detached.contains(&slot.id))
             .map(|slot| (slot.id, slot.key, slot.retained.clone()))
             .collect();
-        let posted = (self.readers).post_planned(planned, (sizes, generated), &detached, now);
+        let stopping = |id| {
+            self.agents
+                .iter()
+                .any(|reader| reader.id == id && reader.stop)
+        };
+        let posted =
+            (self.readers).post_planned(planned, (sizes, generated), &detached, now, stopping);
         self.check_affinity(&keeping);
         let own: HashSet<(u8, i64)> = (per_source.iter())
             .flat_map(|(key, times, _)| times.iter().map(|at| (*key, *at)))
