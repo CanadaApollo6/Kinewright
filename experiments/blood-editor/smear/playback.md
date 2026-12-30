@@ -56,7 +56,9 @@ In the [short runs](playback.csv), the two medians differed by one picture in 12
 
 Every measured run’s longest gap spanned frame 222, where the “Helen Hill” composite starts. An initial FFmpeg pilot hit a 1,019 ms gap here. We changed the harness to report long gaps and restarted the comparison with both decoders.
 
-We removed only clip 13, the instance of composite 2 on track 2, in a temporary copy. In one 12-second control per decoder, the gap across frame 222 fell to 96 ms with Smear and 113 ms with FFmpeg. The worst gap moved to the title at frame 137, about 620 ms on each. That makes the graphics path worth profiling. This control alone cannot identify which stage caused the pause.
+We removed only clip 13, the instance of composite 2 on track 2, in a temporary copy. In one 12-second control per decoder, the gap across frame 222 fell to 96 ms with Smear and 113 ms with FFmpeg. The worst gap moved to the title at frame 137, about 620 ms on each.
+
+[Tracing the intact composite](stall.md) identified the largest cost. The development build spent hundreds of milliseconds converting the title and solid to working color on the CPU. The player dropped two late frames in succession and skipped the name’s entrance.
 
 ### Scope of the comparison
 
