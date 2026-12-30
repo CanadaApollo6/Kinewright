@@ -616,30 +616,91 @@ fn dialogue_frame_guard_checks_the_current_profile_and_exact_fraction() {
     );
 }
 
+#[test]
+fn dialogue_resolution_is_deterministic() {
+    let d = fixture();
+    for (from, to, expected) in [
+        (0, 0, Ok((0, 1_550_000))),
+        (0, 1, Ok((0, 3_150_000))),
+        (0, 2, Ok((0, 5_000_000))),
+        (1, 0, Err(RefusalReason::WordRange)),
+        (1, 1, Ok((1_590_000, 3_300_000))),
+        (1, 2, Ok((1_690_000, 5_000_000))),
+        (2, 0, Err(RefusalReason::WordRange)),
+        (2, 1, Err(RefusalReason::WordRange)),
+        (2, 2, Ok((2_510_000, 5_000_000))),
+    ] {
+        let request = CutRequest::RemoveWords {
+            from,
+            to,
+            leave_micros: Some(250_000),
+        };
+        let result = d.resolve(request);
+        assert_eq!(d.resolve(request), result);
+        assert_eq!(
+            result
+                .map(|cut| (cut.start.at_micros(), cut.end.at_micros()))
+                .map_err(|err| err.reason),
+            expected,
+            "{request:?}"
+        );
+    }
+}
+
+#[test]
+fn dialogue_every_returned_frame_passes_the_exact_guard() {
+    let d = fixture();
+    let gaps = [
+        (0, 0),
+        (1_440_000 + 30_000, 1_800_000 - 30_000),
+        (2_260_000 + 30_000, 3_400_000 - 30_000),
+        (5_000_000, 5_000_000),
+    ];
+    for (from, &before) in gaps[..3].iter().enumerate() {
+        for (to, &after) in gaps[1..].iter().enumerate().skip(from) {
+            let cut = d
+                .resolve(CutRequest::RemoveWords {
+                    from,
+                    to,
+                    leave_micros: Some(250_000),
+                })
+                .unwrap();
+            for (edge, gap) in [(cut.start, before), (cut.end, after)] {
+                assert_eq!((edge.support.start, edge.support.end), gap);
+                assert!(edge.support.inclusive_end);
+                for n in [24, 25, 30, 24_000, 30_000] {
+                    for den in [1, 1_001] {
+                        assert_guarded_frame(&d, edge, gap, Rational::new(n, den).unwrap());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn assert_guarded_frame(d: &Dialogue, edge: ResolvedEdge, (start, end): (u64, u64), fps: Rational) {
+    let rate = u128::from(fps.numerator());
+    let step = 1_000_000 * u128::from(fps.denominator());
+    let first = (u128::from(start) * rate).div_ceil(step);
+    let last = u128::from(end) * rate / step;
+    let result = d.frame_edge(edge, fps);
+    if first > last {
+        assert_eq!(result.unwrap_err().reason, RefusalReason::NoFrameInRun);
+        return;
+    }
+    let frame = result.unwrap();
+    let index = u128::try_from(frame.frame.0).unwrap();
+    assert!((first..=last).contains(&index));
+    assert_eq!(frame.instant_denominator, u64::from(fps.numerator()));
+    assert_eq!(frame.instant_numerator, index * step);
+}
+
 proptest! {
     #[test]
     fn dialogue_accepted_edges_never_bisect_sounding_words(at in 0_u64..5_000_001) {
         let d=fixture();
         let sounding_word=d.words().iter().any(|w|w.start_micros+20_000<at && at<w.end_micros-20_000);
         if d.guard(at,AudibleSide::In).is_ok() {prop_assert!(!sounding_word);}
-    }
-    #[test]
-    fn dialogue_resolution_is_deterministic(from in 0_usize..3,to in 0_usize..3) {
-        let d=fixture();let request=CutRequest::RemoveWords{from,to, leave_micros: Some(250_000)};
-        prop_assert_eq!(d.resolve(request),d.resolve(request));
-    }
-    #[test]
-    fn dialogue_every_returned_frame_passes_the_exact_guard(from in 0_usize..3,to in 0_usize..3,n in prop::sample::select(vec![24,25,30,24_000,30_000]),den in prop::sample::select(vec![1,1_001])) {
-        let d=fixture();
-        if let Ok(cut)=d.resolve(CutRequest::RemoveWords{from,to, leave_micros: Some(250_000)}) {for edge in [cut.start,cut.end] {
-            if let Ok(frame)=d.frame_edge(edge,Rational::new(n,den).unwrap()) {
-                let actual=frame.instant_numerator;let denominator=u128::from(frame.instant_denominator);
-                prop_assert!(actual>=u128::from(edge.support.start)*denominator);
-                if edge.support.inclusive_end {prop_assert!(actual<=u128::from(edge.support.end)*denominator);}
-                else {prop_assert!(actual<u128::from(edge.support.end)*denominator);}
-                prop_assert!(d.guard_ratio(actual,denominator,edge.side).is_ok());
-            }
-        }}
     }
     #[test]
     fn dialogue_no_quiet_anywhere_refuses_instead_of_guessing(level in -3_999_i16..=0,from in 0_usize..3,to in 0_usize..3,voice in any::<bool>()) {

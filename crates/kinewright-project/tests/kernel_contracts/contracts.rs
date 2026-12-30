@@ -2603,55 +2603,38 @@ fn primary_correction_descriptor_matches_cc1_contract() {
 }
 
 #[test]
-fn legacy_display_effects_are_explicitly_classified_for_compatibility() {
-    for name in ["brightness", "contrast", "saturation"] {
-        assert!(is_legacy_display_effect(name));
-    }
-    for name in ["primary_correction", "color_grade", "transform"] {
-        assert!(!is_legacy_display_effect(name));
-    }
-    for name in ["look_lut", "cube_lut"] {
-        let stage = effect_compatibility_stage(name).expect("LUT stage must be reported");
-        assert_eq!(stage.issue_code(), "legacy_lut_stage");
-        assert!(stage.inspector_warning().contains("Post-primary"));
-    }
-    assert!(effect_compatibility_stage("primary_correction").is_none());
-}
-
-#[test]
 fn compatibility_stage_classification_matches_the_published_effect_name_lists() {
-    for name in LEGACY_DISPLAY_EFFECT_NAMES {
+    let display = ["brightness", "contrast", "saturation"];
+    let luts = ["look_lut", "cube_lut"];
+    assert_eq!(LEGACY_DISPLAY_EFFECT_NAMES.len(), display.len());
+    assert_eq!(POST_PRIMARY_LUT_EFFECT_NAMES.len(), luts.len());
+    for name in display {
+        assert!(LEGACY_DISPLAY_EFFECT_NAMES.contains(&name), "{name}");
         assert_eq!(
             effect_compatibility_stage(name),
             Some(EffectCompatibilityStage::LegacyDisplayCoded),
-            "{name} is published as a legacy display-coded effect"
+            "{name}"
         );
         assert!(is_legacy_display_effect(name));
     }
-    for name in POST_PRIMARY_LUT_EFFECT_NAMES {
-        assert_eq!(
-            effect_compatibility_stage(name),
-            Some(EffectCompatibilityStage::PostPrimaryLut),
-            "{name} is published as a post-primary LUT stage"
-        );
+    for name in luts {
+        assert!(POST_PRIMARY_LUT_EFFECT_NAMES.contains(&name), "{name}");
+        let stage = effect_compatibility_stage(name).expect("LUT stage must be reported");
+        assert_eq!(stage, EffectCompatibilityStage::PostPrimaryLut, "{name}");
+        assert_eq!(stage.issue_code(), "legacy_lut_stage");
+        assert!(stage.inspector_warning().contains("Post-primary"));
     }
-    assert!(
-        LEGACY_DISPLAY_EFFECT_NAMES
-            .iter()
-            .all(|name| !POST_PRIMARY_LUT_EFFECT_NAMES.contains(name)),
-        "an effect must occupy at most one compatibility stage"
-    );
 
-    for descriptor in EFFECT_DESCRIPTORS {
-        let published = LEGACY_DISPLAY_EFFECT_NAMES.contains(&descriptor.name)
-            || POST_PRIMARY_LUT_EFFECT_NAMES.contains(&descriptor.name);
-        assert_eq!(
-            effect_compatibility_stage(descriptor.name).is_some(),
-            published,
-            "{} must be classified exactly as the published lists say",
-            descriptor.name
-        );
+    for name in ["primary_correction", "color_grade", "transform"] {
+        assert!(!is_legacy_display_effect(name));
     }
+    for descriptor in EFFECT_DESCRIPTORS {
+        let name = descriptor.name;
+        if !display.contains(&name) && !luts.contains(&name) {
+            assert_eq!(effect_compatibility_stage(name), None, "{name}");
+        }
+    }
+    assert!(effect_compatibility_stage("primary_correction").is_none());
     assert!(effect_compatibility_stage("chroma_key").is_none());
 }
 
