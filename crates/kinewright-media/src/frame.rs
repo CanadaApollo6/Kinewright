@@ -135,16 +135,20 @@ impl WorkingFrame {
                 "display source frame has invalid RGBA dimensions".to_owned(),
             ));
         }
-        let mut pixels = Vec::with_capacity(expected);
-        for rgba in frame.rgba.as_chunks::<4>().0 {
-            let rgb = [rgba[0], rgba[1], rgba[2]].map(|c| decode_srgb(f32::from(c) / 255.0));
-            pixels.extend(domain.insert_graphic(rgb)?.map(f16::from_f32));
-            pixels.push(f16::from_f32(f32::from(rgba[3]) / 255.0));
+        let linear = LazyLock::force(&SRGB8_TO_LINEAR);
+        let input = frame.rgba.as_chunks::<4>().0;
+        let mut pixels = Vec::<[f16; 4]>::with_capacity(input.len());
+        for run in input.chunk_by(|left, right| left == right) {
+            let rgba = run[0];
+            let rgb = [rgba[0], rgba[1], rgba[2]].map(|c| linear[usize::from(c)]);
+            let [r, g, b] = domain.insert_graphic(rgb)?.map(f16::from_f32);
+            let pixel = [r, g, b, f16::from_f32(f32::from(rgba[3]) / 255.0)];
+            pixels.resize(pixels.len() + run.len(), pixel);
         }
         Ok(Self {
             width: frame.width,
             height: frame.height,
-            pixels: Arc::new(pixels),
+            pixels: Arc::new(pixels.into_flattened()),
         })
     }
 
@@ -266,6 +270,14 @@ thread_local! {
     static WORKING_BUFFER_POOL: RefCell<Vec<Vec<f16>>> = const { RefCell::new(Vec::new()) };
 }
 
+static SRGB8_TO_LINEAR: LazyLock<[f32; 256]> = LazyLock::new(|| {
+    let mut table = [0.0; 256];
+    for code in 0..=u8::MAX {
+        table[usize::from(code)] = decode_srgb(f32::from(code) / 255.0);
+    }
+    table
+});
+
 static EMPTY_WORKING_PIXELS: LazyLock<Arc<Vec<f16>>> = LazyLock::new(|| Arc::new(Vec::new()));
 
 pub(crate) fn take_working_buffer(len: usize) -> Vec<f16> {
@@ -371,7 +383,7 @@ mod tests {
     use crate::color_pipeline::decode_bt709;
     use kinewright_core::{
         ColorBitDepth, ColorDescription, ColorMatrix, ColorPrimaries, ColorProvenance, ColorRange,
-        ColorTransfer, ColorWhitePoint,
+        ColorTransfer, ColorWhitePoint, WorkingReference, WorkingSpace,
     };
 
     fn rec709(depth: ColorBitDepth, range: ColorRange) -> ColorDescription {
@@ -717,5 +729,42 @@ mod tests {
                 .to_string()
                 .contains("unsupported source colour bit depth")
         );
+    }
+
+    #[test]
+    fn repeated_graphic_pixels_match_scalar_conversion_bit_for_bit() {
+        let mut input = vec![[0, 0, 0, 0]; 2_048];
+        input.extend([[12, 34, 56, 0], [12, 34, 56, 0], [12, 34, 56, 128]]);
+        input.extend((0..=u8::MAX).map(|c| [c, 255 - c, c, c]));
+        input.extend([[255, 255, 255, 255]; 2]);
+        let frame = FrameTexture {
+            width: u32::try_from(input.len()).unwrap(),
+            height: 1,
+            rgba: Arc::new(input.into_flattened()),
+        };
+        for space in [WorkingSpace::Sdr709, WorkingSpace::Hdr2020] {
+            let reference = WorkingReference {
+                space,
+                ..WorkingReference::default()
+            };
+            let converted = WorkingFrame::from_display_with_reference(&frame, reference).unwrap();
+            let domain = crate::color_pipeline::GradeDomain::new(reference).unwrap();
+            assert_eq!(converted.pixels.len(), frame.rgba.len());
+            for (rgba, actual) in frame
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(converted.pixels.as_chunks::<4>().0)
+            {
+                let rgb = [rgba[0], rgba[1], rgba[2]].map(|c| decode_srgb(f32::from(c) / 255.0));
+                let [r, g, b] = domain.insert_graphic(rgb).unwrap();
+                let expected = [r, g, b, f32::from(rgba[3]) / 255.0];
+                assert_eq!(
+                    actual.map(f16::to_bits),
+                    expected.map(|x| f16::from_f32(x).to_bits())
+                );
+            }
+        }
     }
 }
