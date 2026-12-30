@@ -1339,6 +1339,39 @@ mod tests {
     }
 
     #[test]
+    fn cueing_a_card_above_the_view_reveals_its_name_actions_and_marks() {
+        let mut panel = Panel::on(cameras());
+        panel.height = 280.0;
+        panel.settle();
+        panel.app.focused_mut().cue_source_asset(AssetId(2));
+        panel.settle();
+        let second = panel.settle();
+        assert!(
+            shows(&second, "camera2.mp4"),
+            "{:?}",
+            texts_in_view(&second)
+        );
+        assert!(!shows(&second, "camera1.mp4"));
+
+        panel.app.focused_mut().cue_source_asset(AssetId(1));
+        panel.settle();
+        let first = panel.settle();
+        for value in [
+            "Frame 0",
+            "A off",
+            "camera1.mp4",
+            "Relink…",
+            "Interpret footage",
+        ] {
+            assert!(
+                shows(&first, value),
+                "expected {value} after cueing up, got {:?}",
+                texts_in_view(&first)
+            );
+        }
+    }
+
+    #[test]
     fn offline_and_unknown_colour_warnings_stay_on_uncued_cards() {
         let mut document = cameras();
         document.media_pool[0].path = "missing.mp4".into();
