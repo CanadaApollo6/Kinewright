@@ -4,7 +4,7 @@ use eframe::egui;
 use kinewright_core::{
     Analysis, AssetId, ClipId, Effect, EffectId, IncidentId, IncidentOutcome, IncidentState,
     IncidentSubject, LabelIncident, MediaAsset, MediaKind, Operation, ParamValue, RecoveryKind,
-    TimeCode, Track, TrackKind,
+    TimeCode, Track, TrackId, TrackKind,
 };
 
 use crate::{
@@ -349,9 +349,14 @@ impl KinewrightApp {
                 self.model_cards(ui);
                 self.blender_cards(ui);
                 let source = self.focused().selected_asset;
+                let cue = (self.focused().id, source);
+                let last_cue = ui.make_persistent_id("media-cue");
+                let recued = ui.data(|data| data.get_temp(last_cue)) != Some(cue);
+                ui.data_mut(|data| data.insert_temp(last_cue, cue));
                 let media = self.focused().analysis();
                 for asset in &document.media_pool {
-                    self.media_card(ui, media.as_ref(), asset, source == Some(asset.id));
+                    let cued = source == Some(asset.id);
+                    self.media_card(ui, media.as_ref(), asset, cued, cued && recued);
                     ui.add_space(space::ONE);
                 }
             });
@@ -363,6 +368,7 @@ impl KinewrightApp {
         media: &dyn Analysis,
         asset: &MediaAsset,
         cued: bool,
+        reveal: bool,
     ) {
         let status = self.media_status_for_asset(asset);
         let state = source_display_state(status.as_ref());
@@ -371,11 +377,9 @@ impl KinewrightApp {
         let card = egui::UiBuilder::new().id(id).sense(egui::Sense::click());
         let response = ui
             .scope_builder(card, |ui| {
-                let card = ui.response();
-                let reveal_add = selected || card.contains_pointer() || card.has_focus();
                 theme::card_frame(selected).show(ui, |ui| {
                     self.media_thumbnail(ui, media, asset, state);
-                    self.media_caption(ui, asset, reveal_add);
+                    self.media_caption(ui, asset);
                     ui.horizontal_wrapped(|ui| {
                         ui.set_row_height(ui.text_style_height(&egui::TextStyle::Body));
                         paint_source_status(ui, state);
@@ -391,6 +395,10 @@ impl KinewrightApp {
                     }
                     if cued {
                         self.source_actions(ui, asset);
+                        let values = self.source_summary(ui);
+                        if reveal {
+                            values.scroll_to_me(None);
+                        }
                     }
                     if let Some(display) = source_color_display(
                         asset,
@@ -453,24 +461,23 @@ impl KinewrightApp {
         }
     }
 
-    fn media_caption(&mut self, ui: &mut egui::Ui, asset: &MediaAsset, reveal_add: bool) {
+    fn media_caption(&mut self, ui: &mut egui::Ui, asset: &MediaAsset) {
         ui.allocate_ui_with_layout(
             egui::vec2(ui.available_width(), size::CONTROL_HEIGHT),
             egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
-                let add = ui
-                    .scope(|ui| {
-                        if !reveal_add && !ui.memory(|memory| memory.has_focus(ui.next_auto_id())) {
-                            ui.set_opacity(0.0);
-                        }
-                        icons::button(ui, Icon::Add, "Add to timeline")
-                    })
-                    .inner;
-                ui.ctx()
-                    .accesskit_node_builder(add.id, |node| node.set_label("Add to timeline"));
+                let add = icons::button(ui, Icon::Add, "Add to timeline");
                 crate::mixer_ui::record_keyed_rect("media_add", asset.id.0, add.rect);
                 if add.gained_focus() {
                     add.scroll_to_me(None);
+                }
+                if add.has_focus() {
+                    ui.painter().rect_stroke(
+                        add.rect,
+                        radius::SM,
+                        egui::Stroke::new(2.0, color::FOCUS),
+                        egui::StrokeKind::Inside,
+                    );
                 }
                 if add.clicked() {
                     self.add_asset_to_timeline(asset.id);
@@ -556,6 +563,31 @@ impl KinewrightApp {
                 self.open_sound_cue_dialog(asset.id);
             }
         });
+    }
+
+    fn source_summary(&self, ui: &mut egui::Ui) -> egui::Response {
+        let session = self.focused();
+        let route = |lane: &str, target: Option<TrackId>| {
+            target.map_or_else(
+                || format!("{lane} off"),
+                |track| format!("{lane} → {track}"),
+            )
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = space::TWO;
+            ui.set_row_height(ui.text_style_height(&egui::TextStyle::Small));
+            for value in [
+                format!("Frame {}", session.source_position),
+                format!("In {}", session.source_in),
+                format!("Out {}", session.source_out),
+                route("V", session.source_video_target),
+                route("A", session.source_audio_target),
+            ] {
+                let value = egui::RichText::new(value).size(type_size::CAPTION);
+                ui.colored_label(color::TEXT_SECONDARY, value);
+            }
+        })
+        .response
     }
 
     fn assume_sdr_button(&mut self, ui: &mut egui::Ui, asset: &MediaAsset) {
@@ -911,9 +943,10 @@ pub(crate) fn tests_still_placement(
 mod tests {
     use std::path::PathBuf;
 
-    use kinewright_core::{Document, MediaAsset, Rational, TrackId};
+    use kinewright_core::{Command, Document, MediaAsset, Rational, TrackId};
 
     use super::*;
+    use crate::app::in1_tests::{in1_harness, in1_shutdown, in1_silence_media_events};
 
     #[test]
     fn audio_video_placement_creates_audio_track_and_links_both_clips() {
@@ -1031,6 +1064,301 @@ mod tests {
             hdr_source_metadata: Vec::new(),
             assumed_from: None,
         }
+    }
+
+    struct Panel {
+        app: KinewrightApp,
+        ctx: egui::Context,
+        time: f64,
+        height: f32,
+        modifiers: egui::Modifiers,
+        rects: Vec<(String, egui::Rect)>,
+        _engine: Arc<kinewright_media::FfmpegMediaEngine>,
+    }
+
+    impl Panel {
+        fn on(document: Document) -> Self {
+            let (mut app, engine) = in1_harness(document);
+            in1_silence_media_events(&mut app);
+            let ctx = egui::Context::default();
+            crate::theme::install(&ctx);
+            egui_extras::install_image_loaders(&ctx);
+            ctx.enable_accesskit();
+            Self {
+                app,
+                ctx,
+                time: 0.0,
+                height: 1400.0,
+                modifiers: egui::Modifiers::NONE,
+                rects: Vec::new(),
+                _engine: engine,
+            }
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            self.time += 0.05;
+            let _ = crate::mixer_ui::take_strip_rects();
+            let size = egui::vec2(295.0, self.height);
+            let app = &mut self.app;
+            let output = self.ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    time: Some(self.time),
+                    modifiers: self.modifiers,
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.media_bin(ui),
+            );
+            self.rects = crate::mixer_ui::take_strip_rects();
+            output
+        }
+
+        fn settle(&mut self) -> egui::FullOutput {
+            for _ in 0..3 {
+                self.frame(Vec::new());
+            }
+            self.frame(Vec::new())
+        }
+
+        fn add(&self, asset: u64) -> egui::Rect {
+            let name = format!("media_add:{asset}");
+            let found = self.rects.iter().find(|(held, _)| *held == name);
+            found.expect("every card lays out Add").1
+        }
+
+        fn click_name(&mut self, asset: u64, modifiers: egui::Modifiers) -> egui::FullOutput {
+            self.settle();
+            let add = self.add(asset);
+            let pos = egui::pos2(add.left() - 100.0, add.center().y);
+            self.modifiers = modifiers;
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers,
+            };
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            self.frame(vec![button(true)]);
+            self.frame(vec![button(false)]);
+            self.modifiers = egui::Modifiers::NONE;
+            self.frame(vec![egui::Event::PointerGone]);
+            self.settle()
+        }
+    }
+
+    impl Drop for Panel {
+        fn drop(&mut self) {
+            in1_shutdown(&mut self.app);
+        }
+    }
+
+    fn shapes(output: &egui::FullOutput) -> Vec<(egui::Rect, &egui::Shape)> {
+        fn flatten<'a>(
+            clip: egui::Rect,
+            shape: &'a egui::Shape,
+            into: &mut Vec<(egui::Rect, &'a egui::Shape)>,
+        ) {
+            match shape {
+                egui::Shape::Vec(nested) => {
+                    for shape in nested {
+                        flatten(clip, shape, into);
+                    }
+                }
+                _ => into.push((clip, shape)),
+            }
+        }
+        let mut flat = Vec::new();
+        for clipped in &output.shapes {
+            flatten(clipped.clip_rect, &clipped.shape, &mut flat);
+        }
+        flat
+    }
+
+    fn texts_in_view(output: &egui::FullOutput) -> Vec<String> {
+        shapes(output)
+            .into_iter()
+            .filter_map(|(clip, shape)| match shape {
+                egui::Shape::Text(text) if clip.contains_rect(shape.visual_bounding_rect()) => {
+                    Some(text.galley.text().to_owned())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn shows(output: &egui::FullOutput, expected: &str) -> bool {
+        texts_in_view(output)
+            .iter()
+            .any(|text| text.contains(expected))
+    }
+
+    fn cameras() -> Document {
+        let mut document = still_document(Rational::new(24, 1).unwrap(), (1280, 720));
+        document.tracks.push(Track {
+            id: TrackId(2),
+            kind: TrackKind::Audio,
+            name: None,
+            sync_lock: true,
+            clips: Vec::new(),
+        });
+        for (id, kind) in [(1, MediaKind::Video), (2, MediaKind::AudioVideo)] {
+            document.media_pool.push(MediaAsset {
+                path: format!("camera{id}.mp4").into(),
+                name: format!("camera{id}.mp4"),
+                kind,
+                duration: TimeCode(48),
+                color_description: document.color_context.delivery.clone(),
+                ..still_asset(id, document.resolution)
+            });
+        }
+        document.media_pool.push(MediaAsset {
+            color_description: document.color_context.delivery.clone(),
+            ..still_asset(3, document.resolution)
+        });
+        document
+    }
+
+    #[test]
+    fn resting_cards_paint_add_and_name_it_once() {
+        let mut panel = Panel::on(cameras());
+        panel.app.focused_mut().cue_source_asset(AssetId(2));
+        let output = panel.settle();
+        for asset in 1..=3 {
+            let add = panel.add(asset);
+            let icon = shapes(&output).into_iter().any(|(clip, shape)| {
+                matches!(shape, egui::Shape::Rect(icon)
+                    if icon.brush.is_some() && icon.fill.a() > 0
+                        && add.contains_rect(icon.rect) && clip.contains_rect(icon.rect))
+            });
+            assert!(
+                icon,
+                "card {asset} shows its Add at {add:?} without hover or focus"
+            );
+        }
+        let tree = output.platform_output.accesskit_update.unwrap();
+        let named: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.label() == Some("Add to timeline"))
+            .map(|(_, node)| node.role())
+            .collect();
+        assert_eq!(named, [egui::accesskit::Role::Button; 3]);
+    }
+
+    #[test]
+    fn keyboard_focus_rings_add_and_places_that_clip() {
+        let mut panel = Panel::on(cameras());
+        panel.app.focused_mut().cue_source_asset(AssetId(2));
+        panel.settle();
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let ringed = |output: &egui::FullOutput, add: egui::Rect| {
+            shapes(output).into_iter().any(|(_, shape)| {
+                matches!(shape, egui::Shape::Rect(ring)
+                    if ring.rect == add && ring.stroke.color == color::FOCUS
+                        && ring.stroke.width >= 2.0)
+            })
+        };
+        assert!(!ringed(&panel.frame(Vec::new()), panel.add(1)));
+        let mut focused = false;
+        for _ in 0..40 {
+            panel.frame(vec![key(egui::Key::Tab)]);
+            let output = panel.settle();
+            if ringed(&output, panel.add(1)) {
+                focused = true;
+                break;
+            }
+        }
+        assert!(focused, "Tab reaches the first card's Add");
+        panel.frame(vec![key(egui::Key::Enter)]);
+        panel
+            .app
+            .focused()
+            .core
+            .request(Command::Query(kinewright_core::Query::Document))
+            .unwrap();
+        panel.app.poll_background(&panel.ctx);
+        let placed = Arc::clone(&panel.app.focused().document);
+        assert_eq!(placed.tracks[0].clips.len(), 1);
+        assert_eq!(placed.tracks[0].clips[0].asset, AssetId(1));
+    }
+
+    #[test]
+    fn cued_card_keeps_source_position_marks_and_routes() {
+        let mut panel = Panel::on(cameras());
+        panel.app.focused_mut().cue_source_asset(AssetId(2));
+        let session = panel.app.focused_mut();
+        session.source_position = TimeCode(12);
+        session.source_in = TimeCode(4);
+        session.source_out = TimeCode(40);
+        let output = panel.settle();
+        for value in ["Frame 12", "In 4", "Out 40", "V → 1", "A → 2"] {
+            assert!(shows(&output, value), "cued card shows {value}");
+        }
+        panel.app.focused_mut().source_audio_target = None;
+        assert!(shows(&panel.settle(), "A off"));
+
+        let picked = panel.click_name(1, egui::Modifiers::CTRL);
+        assert_eq!(panel.app.focused().selected_asset, Some(AssetId(2)));
+        assert!(panel.app.multicam.picked(AssetId(1)));
+        assert!(shows(&picked, "Frame 12"));
+        assert_eq!(
+            texts_in_view(&picked)
+                .iter()
+                .filter(|text| text.starts_with("Frame "))
+                .count(),
+            1,
+            "a picked card gets no source values"
+        );
+
+        let cued = panel.click_name(1, egui::Modifiers::NONE);
+        assert_eq!(panel.app.focused().selected_asset, Some(AssetId(1)));
+        for value in ["Frame 0", "In 0", "Out 48", "V → 1", "A off"] {
+            assert!(shows(&cued, value), "newly cued card shows {value}");
+        }
+    }
+
+    #[test]
+    fn cueing_scrolls_the_source_values_into_view() {
+        let mut panel = Panel::on(cameras());
+        panel.settle();
+        panel.height = panel.add(1).bottom() + space::EIGHT;
+        assert!(!shows(&panel.settle(), "Frame "));
+        panel.click_name(1, egui::Modifiers::NONE);
+        let output = panel.settle();
+        for value in ["Frame 0", "In 0", "Out 48", "V → 1", "A off"] {
+            assert!(shows(&output, value), "{value} is in view after the cue");
+        }
+        assert!(panel.add(1).top() >= 0.0, "Add stays in view");
+    }
+
+    #[test]
+    fn offline_and_unknown_colour_warnings_stay_on_uncued_cards() {
+        let mut document = cameras();
+        document.media_pool[0].path = "missing.mp4".into();
+        document.media_pool[0].color_description = kinewright_core::ColorDescription::default();
+        let mut panel = Panel::on(document);
+        let offline = SourceDisplayState::Offline;
+        let started = std::time::Instant::now();
+        let mut output = panel.settle();
+        while !shows(&output, offline.description()) && started.elapsed().as_secs() < 30 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            panel.app.poll_background(&panel.ctx);
+            output = panel.frame(Vec::new());
+        }
+        for warning in [offline.label(), offline.description(), "P:unknown"] {
+            assert!(shows(&output, warning), "uncued card shows {warning}");
+        }
+        assert!(
+            !shows(&output, "Relink…"),
+            "actions belong to the cued card"
+        );
     }
 
     #[test]
