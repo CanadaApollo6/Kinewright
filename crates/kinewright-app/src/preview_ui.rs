@@ -2910,7 +2910,7 @@ pub(crate) mod mo2_tests {
     pub(super) const CLIP: ClipId = ClipId(10);
     const TRANSFORM: EffectId = EffectId(2);
 
-    pub(super) fn transform_document(enabled: bool) -> Document {
+    pub(crate) fn transform_document(enabled: bool) -> Document {
         let transform = Effect {
             enabled,
             enabled_curve: None,

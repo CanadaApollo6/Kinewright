@@ -64,7 +64,9 @@ impl KinewrightApp {
                     });
                     if recording {
                         self.record_control(ui);
-                        return;
+                        if ui.available_width() < 120.0 {
+                            return;
+                        }
                     }
                     ui.separator();
                     let name = egui::RichText::new(self.focused().display_name()).strong();
@@ -127,7 +129,6 @@ impl KinewrightApp {
                 if self.edit_loop.is_some() {
                     self.edit_loop_monitor(ui);
                 } else if source {
-                    ui.set_min_width(600.0);
                     self.preview(ui);
                 } else {
                     let controls = size::CONTROL_HEIGHT + ui.spacing().item_spacing.y;

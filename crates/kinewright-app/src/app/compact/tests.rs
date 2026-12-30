@@ -39,7 +39,7 @@ fn editor_opens_the_timeline_and_returns_to_the_same_edit() {
     let ctx = egui::Context::default();
     crate::theme::install(&ctx);
     app.focused_mut().studio.mode = Mode::Studio;
-    app.focused_mut().selected_clip = Some(ClipId(1));
+    app.focused_mut().select_clip(ClipId(1));
     "Keep this take".clone_into(&mut app.active_thread_mut().input);
     for width in [360.0, 600.0, 980.0, 999.0, 1000.0] {
         app.show_material_strip = width >= 1000.0;
@@ -83,7 +83,7 @@ fn editor_opens_the_timeline_and_returns_to_the_same_edit() {
                 .any(|line| line == "Keep this take")
         );
         assert_eq!(app.program_position(), TimeCode(100));
-        assert_eq!(app.focused().selected_clip, Some(ClipId(1)));
+        assert_eq!(app.focused().selection.main(), Some(ClipId(1)));
     }
 }
 
@@ -93,7 +93,7 @@ fn seek_split_undo_and_loop_in_the_compact_editor_then_resize() {
     let mut bench = Bench::new();
     bench.screen = egui::vec2(360.0, 700.0);
     bench.show_picture([160, 90]);
-    bench.app.focused_mut().selected_clip = Some(ClipId(1));
+    bench.app.focused_mut().select_clip(ClipId(1));
     bench.app.material_tab = crate::app::MaterialTab::Transcript;
     bench.app.show_material_strip = true;
     bench.frame(Vec::new(), draw);
@@ -162,6 +162,72 @@ fn play_and_the_timeline_share_a_short_window() {
             "{screen:?}: {monitor:?} {transport:?} {canvas:?}"
         );
     }
+}
+
+#[test]
+fn a_cued_source_fits_beside_program_and_closes() {
+    let mut document = crate::graphic_copy_ui::tests::project();
+    document.media_pool = crate::preview_ui::mo2_tests::transform_document(false).media_pool;
+    let source = document.media_pool[0].id;
+    let mut bench = Bench::on(document);
+    bench.show_picture([160, 90]);
+    bench.app.focused_mut().select_clip(ClipId(1));
+    bench.app.focused_mut().cue_source_asset(source);
+    bench.app.compact_dock = super::Dock::Media;
+    for width in [360.0, 980.0] {
+        bench.screen = egui::vec2(width, 700.0);
+        bench.frame(Vec::new(), draw);
+        let picture = bench.rect("program_picture").unwrap();
+        assert!(bench.shows("SOURCE") && bench.shows("PATCH DESTINATIONS"));
+        assert!(
+            picture.left() > width / 2.0 && picture.right() < width,
+            "{width}: {picture:?}"
+        );
+    }
+    let ctx = egui::Context::default();
+    crate::theme::install(&ctx);
+    click(&ctx, &mut bench.app, 360.0, "Close Source");
+    bench.screen.x = 360.0;
+    bench.frame(Vec::new(), draw);
+    assert!(!bench.shows("SOURCE"));
+    assert!(bench.rect("program_picture").unwrap().width() > 260.0);
+    let session = bench.app.focused();
+    assert_eq!(session.selection.main(), Some(ClipId(1)));
+    assert_eq!(session.selected_asset, None);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn recording_keeps_stop_in_reach_and_the_project_name_when_there_is_room() {
+    use crate::ix1_tests::layout_text_position;
+
+    let root = kinewright_media::test_support::TempDirectory::new("compact-recording");
+    let mut bench = Bench::new();
+    crate::recording::fake_recording(&mut bench.app, &root.path("take.wav"), false);
+    let app = &mut bench.app;
+    let name = app.focused().display_name();
+    let ctx = egui::Context::default();
+    crate::theme::install(&ctx);
+    for width in [980.0, 360.0] {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 700.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| draw(app, ui));
+        let stop = layout_text_position(&output, |text| text.starts_with("REC "));
+        if width > 900.0 {
+            assert!(crate::theme::painted_text(&output).contains(&name));
+        } else {
+            click_text(&ctx, stop, egui::PointerButton::Primary, |ui| draw(app, ui));
+        }
+    }
+    assert!(!matches!(
+        app.recording,
+        crate::recording::Recorder::Capturing { .. }
+    ));
 }
 
 #[test]
