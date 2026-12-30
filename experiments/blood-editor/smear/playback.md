@@ -37,6 +37,8 @@ The harness checks for a decoded Smear frame during the timed window on the prac
 
 ## Timeline results
 
+[Playback after the scheduler fix](steady.md) compares both decoders at two, four and six software rendering threads. Set `KINEWRIGHT_LAVAPIPE_THREADS` to change the thread count for the private display. It defaults to two.
+
 See [release playback before and after the graphics optimization](release.md) for the 20-run comparison. The measurements below used development builds of the editor.
 
 **FFmpeg delivered more pictures in five of six pairs.** Across six full runs per decoder, the median was 12.21 unique frames per second with FFmpeg and 11.65 with Smear. Both fell short of the 25 fps timeline on software Vulkan. FFmpeg stays the default.

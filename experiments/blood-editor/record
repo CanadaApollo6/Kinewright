@@ -3,6 +3,11 @@ set -euo pipefail
 here=$(dirname "$(realpath "$0")")
 root=$(realpath "$here/../..")
 build="$root/target/blood-editor"
+raster_threads=${KINEWRIGHT_LAVAPIPE_THREADS:-2}
+if [[ ! $raster_threads =~ ^[1-9][0-9]*$ ]]; then
+    echo "KINEWRIGHT_LAVAPIPE_THREADS must be a positive integer" >&2
+    exit 2
+fi
 flags=()
 profile=debug
 if [[ ${1:-} == --release ]]; then
@@ -58,7 +63,7 @@ exec timeout "$((120 + measure))" bwrap --die-with-parent --new-session --unshar
     --setenv PATH /usr/bin --setenv HOME /tmp/home --setenv XDG_RUNTIME_DIR /tmp/runtime \
     --setenv GIO_USE_VFS local --setenv FFMPEG_DIR /opt/ffmpeg --setenv KINEWRIGHT_TRACE 1 \
     --setenv KINEWRIGHT_DECODER "${KINEWRIGHT_DECODER:-ffmpeg}" \
-    --setenv VK_DRIVER_FILES "$gpu" --setenv VK_ICD_FILENAMES "$gpu" --setenv LP_NUM_THREADS 2 \
+    --setenv VK_DRIVER_FILES "$gpu" --setenv VK_ICD_FILENAMES "$gpu" --setenv LP_NUM_THREADS "$raster_threads" \
     --setenv __EGL_VENDOR_LIBRARY_FILENAMES "$egl" --setenv __GLX_VENDOR_LIBRARY_NAME mesa \
     --setenv LIBGL_ALWAYS_SOFTWARE 1 --setenv XDG_SESSION_TYPE x11 --setenv LANG C.UTF-8 \
     --chdir /out dbus-run-session -- bash -s -- "$here/run" "$project" "$verify" "$measure" "$out" "${flags[@]}" <<'SANDBOX'

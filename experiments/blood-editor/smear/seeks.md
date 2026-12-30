@@ -1,6 +1,8 @@
-# Why Blood seeks during continuous playback
+# Why Blood sought during continuous playback
 
-**Kinewright keeps giving the next frame to the reader that just fell behind.** This happens on both Smear and FFmpeg. Each reader then seeks to a keyframe and decodes forward to a picture the other reader could have supplied in sequence.
+This trace describes `3566c9a3`. See [playback after the scheduler fix](steady.md) for the new results.
+
+**Kinewright kept giving the next frame to the reader that just fell behind.** This happened with both Smear and FFmpeg. Each reader then sought to a keyframe and decoded forward to a picture the other reader could have supplied in sequence.
 
 The [20 earlier release runs](release.csv) split into two groups on the same Helen Hill edit. Nine Smear runs recorded 793–828 seeks and nine FFmpeg runs recorded 877–936. Each decoder also completed one run with three seeks.
 
@@ -8,11 +10,11 @@ The [20 earlier release runs](release.csv) split into two groups on the same Hel
 
 There is one jump in the video source. At timeline frame 151, the picture changes from source frame 413 to 1047. At the next clip boundary, frame 671, the source continues from 1566 to 1567.
 
-[Preview looks ahead 15 frames](../../../crates/kinewright-media/src/render.rs#L54). When it sees the jump, the [scheduler splits the work](../../../crates/kinewright-media/src/sched.rs#L626) into two ranges. In the traced Smear run, reader 0 finished frame 413, then closed its decoder to share its 16 threads. [Closing clears the cursor](../../../crates/kinewright-media/src/sched.rs#L1699).
+[Preview looks ahead 15 frames](../../../crates/kinewright-media/src/render.rs#L54). When it sees the jump, the [scheduler splits the work](https://github.com/CanadaApollo6/Kinewright/blob/3566c9a39ce87f9100df6c5249d8816c7d166238/crates/kinewright-media/src/sched.rs#L626) into two ranges. In the traced Smear run, reader 0 finished frame 413, then closed its decoder to share its 16 threads. [Closing clears the cursor](https://github.com/CanadaApollo6/Kinewright/blob/3566c9a39ce87f9100df6c5249d8816c7d166238/crates/kinewright-media/src/sched.rs#L1699).
 
 Reader 1 fetched frame 1047. On the next update, Kinewright assigned it the outgoing range because it was the only reader with a cursor. That entire range was cached. Reader 0 reopened to fetch 1048, leaving both readers on the incoming shot.
 
-Once the cut passes, [reader selection](../../../crates/kinewright-media/src/sched.rs#L1041) favors the cursor nearest the start of the range. Only afterward does [work selection](../../../crates/kinewright-media/src/sched.rs#L1837) skip cached pictures. These three consecutive assignments show the result. Each cursor is the next frame that reader can decode without a seek.
+Once the cut passes, [reader selection](https://github.com/CanadaApollo6/Kinewright/blob/3566c9a39ce87f9100df6c5249d8816c7d166238/crates/kinewright-media/src/sched.rs#L1041) favors the cursor nearest the start of the range. Only afterward does [work selection](https://github.com/CanadaApollo6/Kinewright/blob/3566c9a39ce87f9100df6c5249d8816c7d166238/crates/kinewright-media/src/sched.rs#L1837) skip cached pictures. These three consecutive assignments show the result. Each cursor is the next frame that reader can decode without a seek.
 
 | First frame in range | First missing | Reader 0 cursor | Reader 1 cursor | Reader chosen |
 | ---: | ---: | ---: | ---: | ---: |
@@ -27,9 +29,9 @@ Once the cut passes, [reader selection](../../../crates/kinewright-media/src/sch
 The order of two events at the cut matters. A temporary test drove the scheduler with source frames 397 through 412 already cached. It requested frame 399 with lookahead through 413 and 1047, then advanced two frames per update for 26 updates.
 
 * If reader 0 delivers 413 before reader 1 requests threads, both readers end up on the incoming shot. The test recorded 19 jumps between nonconsecutive frames on open decoders.
-* If reader 1 requests threads first, [reader 0 closes before decoding 413](../../../crates/kinewright-media/src/sched.rs#L1753). It reopens on the outgoing shot and stays behind at 414. Reader 1 continues alone. The same test recorded zero jumps.
+* If reader 1 requests threads first, [reader 0 closes before decoding 413](https://github.com/CanadaApollo6/Kinewright/blob/3566c9a39ce87f9100df6c5249d8816c7d166238/crates/kinewright-media/src/sched.rs#L1753). It reopens on the outgoing shot and stays behind at 414. Reader 1 continues alone. The same test recorded zero jumps.
 
-The archived three-seek Smear run opened its two eight-thread streams on different shots, then opened a 16-thread stream about five seconds later. That fits the [idle timeout](../../../crates/kinewright-media/src/sched.rs#L26). The archived logs lack reader assignments, so they cannot establish the exact event order in either three-seek run.
+The archived three-seek Smear run opened its two eight-thread streams on different shots, then opened a 16-thread stream about five seconds later. That fits the [idle timeout](https://github.com/CanadaApollo6/Kinewright/blob/3566c9a39ce87f9100df6c5249d8816c7d166238/crates/kinewright-media/src/sched.rs#L26). The archived logs lack reader assignments, so they cannot establish the exact event order in either three-seek run.
 
 ## What changed in the experiments
 
@@ -63,6 +65,6 @@ python3 experiments/blood-editor/smear/playback.py --release --full --pairs 1 --
 
 ## What belongs in Smear
 
-Fix reader selection in Kinewright first. These results give no reason to send Smear a patch yet. [Our adapter](stream.blood#L36) starts a new H.264 decoder and worker team per seek. Smear's [Crew.stop](https://github.com/alecharmon/smear/blob/0f0729894727d9a28d2c81bdee081d8c59e1f8c5/libs/h264/decoder.blood#L147) closes the queue. [Video.close](https://github.com/alecharmon/smear/blob/0f0729894727d9a28d2c81bdee081d8c59e1f8c5/libs/h264/decoder.blood#L182) releases buffered pictures without waiting for outstanding work. Keep the stop and join sequence until there is a safe way to drain a decoder.
+The alternating seeks came from Kinewright’s choice of reader. Fixing that choice works with the existing Smear API. [Our adapter](stream.blood#L36) starts a new H.264 decoder and worker team per seek. Smear's [Crew.stop](https://github.com/alecharmon/smear/blob/0f0729894727d9a28d2c81bdee081d8c59e1f8c5/libs/h264/decoder.blood#L147) closes the queue. [Video.close](https://github.com/alecharmon/smear/blob/0f0729894727d9a28d2c81bdee081d8c59e1f8c5/libs/h264/decoder.blood#L182) releases buffered pictures without waiting for outstanding work. Keep the stop and join sequence until there is a safe way to drain a decoder.
 
 Before proposing a reset API upstream, measure unavoidable jumps on a cut with frequent source changes. Separate worker startup from [our linear keyframe lookup](stream.blood#L57) and the cost of sending pictures before the requested timestamp. Check timestamps and pixels against FFmpeg after each jump.
