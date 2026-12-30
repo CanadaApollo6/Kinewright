@@ -60,4 +60,14 @@ This is a read-only playback experiment for standalone documents. Studio-owned p
 
 Zero-copy here means Blood samples the composited SDR texture directly from Kinewright's display pool. The counters cover full-frame readbacks and uploads on that path. They exclude source decoding, uploads into the compositor, startup checks, small validity flags, UI data, swapchain and window-system copies, and screen recording. CPU preview frames, including managed HDR output, use an upload. The trace prints the slot, readbacks and uploads so a fallback is visible.
 
-[Smear's decoder benchmark](smear/) runs separately. The player still uses Kinewright's FFmpeg decoder.
+## Try Smear on a timeline
+
+FFmpeg remains the default. To use [Smear](smear/) for H.264 pictures, set `SMEAR_SRC` to the pinned checkout described there. After the first build, run these commands from the repository root.
+
+```sh
+KINEWRIGHT_DECODER=smear ./experiments/blood-editor/run --build-only
+KINEWRIGHT_DECODER=smear ./experiments/blood-editor/record --verify path/to/project.kinewright
+python3 experiments/blood-editor/smear/playback.py path/to/project.kinewright
+```
+
+The second command records the private window. The third compares both decoders without a screen recorder. For interactive playback, set `KINEWRIGHT_DECODER=smear` when using the desktop launcher above. See the [timeline results and format limits](smear/playback.md).

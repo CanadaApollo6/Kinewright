@@ -1,0 +1,108 @@
+namespace h264.cli
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            stream(std.os.args())?
+            0
+        } catch {
+            h264.Bad { why } | mp4.Bad { why } => {
+                std.sys.Stdio.eprintln("Smear: $why")
+                1
+            }
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("Smear I/O: $kind")
+                1
+            }
+        }
+    }
+}
+
+priv fn stream(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { h264.Bad, mp4.Bad, std.sys.IoError } {
+    if args.len() != 2 { fail h264.Bad { why: "expected path and thread count" } }
+    let threads = std.num.parse_u64(args[1]) catch { _ => fail h264.Bad { why: "bad thread count" } }
+    if threads == 0 || threads > 16 { fail h264.Bad { why: "thread count outside 1..16" } }
+    let fd = std.sys.Fs.open(args[0], .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let movie = mp4.Movie.read(fd)?
+    let track = h264.track_of(movie)?
+    let scale = movie.tracks[track].timescale
+    let plan = mp4.plan(movie, track)?
+    if plan.parts.len() != 1 { fail h264.Bad { why: "multiple edits" } }
+    let map = std.sys.Fs.mmap_ro_fd(fd)?
+    defer std.ReadMap.close(move map) ?? ()
+    let next = request()?
+    while next is .Some(pos) {
+        let part = plan.parts[0]
+        part.first = key(movie, track, pos)?
+        let units = h264.Units.of_parts(movie.clone(), track, [part])
+        next = decode(move units, map.view_of(), scale, threads)?
+    }
+}
+
+priv const NEXT: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+priv fn request() -> Option<u64> needs { std.sys.Stdio } fails { h264.Bad } {
+    let b = std.bytes.Bytes.new()
+    while b.len() < 8 {
+        let got = std.sys.Stdio.read_in_max(mut b, 8 - b.len()) catch { _ => fail h264.Bad { why: "request read failed" } }
+        if got == 0 {
+            if b.len() == 0 { return .None }
+            fail h264.Bad { why: "truncated request" }
+        }
+    }
+    .Some(std.bytes.load_u64_le(b.view_of(), 0))
+}
+
+priv fn key(movie: mp4.Movie, track: u64, pos: u64) -> u64 fails { mp4.Bad, h264.Bad } {
+    let samples = mp4.Samples.new(track)
+    let index: u64 = 0
+    while samples.next(movie)? is .Some(packet) {
+        if packet.pos == pos && packet.key { return index }
+        index += 1
+    }
+    fail h264.Bad { why: "missing key frame" }
+}
+
+priv fn decode(move units: h264.Units, bytes: [u8], scale: u64, threads: u64) -> Option<u64> needs { std.sys.Stdio, std.tasks.Tasks } fails { h264.Bad } {
+    let crew = h264.Crew.new()
+    let video = h264.Video.new(move units, h264.Options { threads })
+    let result = scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if threads > 1 {
+            for _ in 0..threads { workers.push_linear(fork { crew.work(bytes) }) }
+        }
+        let result = try frames(mut video, crew, bytes, scale)
+        crew.stop()
+        workers.drain_with { move task => task.join_ok() }
+        result
+    }
+    video.close(crew)
+    crew.close()
+    result?
+}
+
+priv fn frames(mut video: h264.Video, crew: h264.Crew, data: [u8], scale: u64) -> Option<u64> needs { std.sys.Stdio } fails { h264.Bad } {
+    let pixels = std.bytes.Bytes.new()
+    while video.next(crew, data)? is .Some(frame) {
+        let result = try write(frame, mut pixels, scale)
+        crew.give_back(move frame)
+        result?
+        let .Some(pos) = request()? else { return .None }
+        if pos != NEXT { return .Some(pos) }
+    }
+    fail h264.Bad { why: "past the last picture" }
+}
+
+priv fn write(frame: h264.Frame, mut pixels: std.bytes.Bytes, scale: u64) needs { std.sys.Stdio } fails { h264.Bad } {
+    let .Some(pts) = frame.time else { fail h264.Bad { why: "missing timestamp" } }
+    let header: Vec<u8> = []
+    header.push_u64_le(scale)
+    header.push_u64_le(pts.to_u64())
+    header.push_u64_le(frame.width)
+    header.push_u64_le(frame.height)
+    frame.write(mut pixels)
+    std.sys.Stdio.write_out(header) catch { _ => fail h264.Bad { why: "header write failed" } }
+    std.sys.Stdio.write_out(pixels) catch { _ => fail h264.Bad { why: "pixel write failed" } }
+    pixels.clear()
+}

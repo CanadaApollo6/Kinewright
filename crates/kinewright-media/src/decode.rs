@@ -21,6 +21,8 @@ mod input;
 #[cfg(test)]
 mod input_tests;
 mod signal;
+#[cfg(feature = "blood-smear")]
+mod smear;
 pub(crate) use input::{InputCounts, InputTransform, ResolvedInput};
 
 const AV_TIME_BASE: i64 = 1_000_000;
@@ -2582,6 +2584,8 @@ mod s4_cpu {
 }
 
 pub(crate) struct VideoDecoder {
+    #[cfg(feature = "blood-smear")]
+    smear: Option<smear::Decoder>,
     legacy_media: Option<kinewright_core::LegacyMediaGrant>,
     path: std::path::PathBuf,
     decoder: ffmpeg::decoder::Video,
@@ -2923,6 +2927,8 @@ impl VideoDecoder {
         };
 
         Ok(Self {
+            #[cfg(feature = "blood-smear")]
+            smear: None,
             legacy_media: crate::locator::capture(),
             path: path.to_path_buf(),
             input,
@@ -3003,6 +3009,10 @@ impl VideoDecoder {
             }
             self.reset_continuation();
             return Err(media_error(&self.path, "video seek failed", error));
+        }
+        #[cfg(feature = "blood-smear")]
+        if let Some(smear) = &mut self.smear {
+            smear.reset();
         }
         self.decoder.flush();
         self.fallback_index = start.0;
@@ -3585,6 +3595,12 @@ impl VideoDecoder {
             match packet.read(&mut self.input) {
                 Ok(()) => {}
                 Err(ffmpeg::Error::Eof) if !self.stopped() => {
+                    #[cfg(feature = "blood-smear")]
+                    if let Some(smear) = &mut self.smear {
+                        smear.reset();
+                        self.eof_sent = true;
+                        continue;
+                    }
                     self.decoder.send_eof().map_err(|error| {
                         media_error(&self.path, "video decoder flush failed", error)
                     })?;
@@ -3605,6 +3621,11 @@ impl VideoDecoder {
             self.probe.on_packet(&packet);
             // S-2 rule 2: the run's real first packet (its anchor).
             self.s2.on_packet(&packet);
+            #[cfg(feature = "blood-smear")]
+            if let Some(smear) = &mut self.smear {
+                smear.send(&packet)?;
+                continue;
+            }
             self.decoder
                 .send_packet(&packet)
                 .map_err(|error| media_error(&self.path, "video decode failed", error))?;
@@ -3623,27 +3644,43 @@ impl VideoDecoder {
         self.accept_frame(next, start, end, cache)
     }
 
+    fn next_picture(&mut self) -> Result<Option<(ffmpeg::frame::Video, Option<i64>)>, MediaError> {
+        #[cfg(feature = "blood-smear")]
+        if let Some(smear) = &mut self.smear {
+            return Ok(smear
+                .receive(
+                    &self.path,
+                    &self.decoder,
+                    self.stream_time_base.denominator(),
+                    self.stop.as_deref(),
+                )?
+                .map(|frame| {
+                    let pts = frame.pts();
+                    (frame, pts)
+                }));
+        }
+        let mut decoded = ffmpeg::frame::Video::empty();
+        if self.decoder.receive_frame(&mut decoded).is_err() {
+            self.input.check()?;
+            return Ok(None);
+        }
+        let timestamp = decoded.timestamp();
+        Ok(Some((decoded, timestamp)))
+    }
+
     fn receive_frames<T: DecoderFrame>(
         &mut self,
         start: TimeCode,
         end: TimeCode,
         cache: &mut FrameCache<T>,
     ) -> Result<bool, MediaError> {
-        loop {
-            let mut decoded = ffmpeg::frame::Video::empty();
-            let received = self.decoder.receive_frame(&mut decoded);
-            if received.is_err() {
-                self.input.check()?;
-                break;
-            }
+        while let Some((decoded, timestamp)) = self.next_picture()? {
             self.input.video(&decoded)?;
             #[cfg(test)]
             crate::pf1_clock::add(crate::pf1_clock::DECODED, 1);
             // PF1 S2c C-4: test builds may inject a timestamp fault (`Tamper`).
             #[cfg(test)]
-            let timestamp = self.probe.tampered(decoded.timestamp());
-            #[cfg(not(test))]
-            let timestamp = decoded.timestamp();
+            let timestamp = self.probe.tampered(timestamp);
             let first_grid_frame = timestamp.map_or_else(
                 || {
                     let index = self.fallback_index;

@@ -74,5 +74,9 @@ if (( rebuild )); then
     "$here/build-ui"
     printf '%s\n' "$KINEWRIGHT_NEMO_DIR" "$KINEWRIGHT_COHERE_V2_DIR" > "$BUILD/speech-dirs"
 fi
+if [[ ${KINEWRIGHT_DECODER:-ffmpeg} == smear ]] && { (( rebuild )) || [[ ! -x "$bin/kinewright-smear" ]]; }; then
+    "$here/smear/build" stream "$BUILD/native-smear"
+    install -m 755 "$BUILD/native-smear/bin/bbstream" "$bin/kinewright-smear"
+fi
 if (( build_only )); then exit 0; fi
 exec "$bin/kinewright-blood"

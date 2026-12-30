@@ -1,6 +1,6 @@
 # Smear and FFmpeg on the same clip
 
-This experiment measures two Linux command-line jobs. One decodes an entire H.264 MP4 to raw YUV. The other requests six full-size frames. The Blood editor still plays the timeline through Kinewright's FFmpeg backend.
+For real-time playback in the Blood window, see the [timeline benchmark](playback.md). The two command-line jobs below isolate decoding an entire H.264 MP4 to raw YUV and requesting six full-size frames.
 
 ## Reproduce
 

@@ -38,6 +38,7 @@ struct Player {
     looping: bool,
     failed: bool,
     trace: bool,
+    opened: Instant,
     painted: usize,
     last_audio_retry: Option<Instant>,
 }
@@ -52,6 +53,12 @@ impl Drop for Player {
 
 impl Player {
     fn open() -> Result<Self, String> {
+        let opened = Instant::now();
+        let decoder = env::var("KINEWRIGHT_DECODER").unwrap_or_else(|_| "ffmpeg".into());
+        if !matches!(decoder.as_str(), "ffmpeg" | "smear") {
+            return Err("KINEWRIGHT_DECODER must be ffmpeg or smear".into());
+        }
+        eprintln!("Decoder {decoder}");
         let path = PathBuf::from(env::var_os("KINEWRIGHT_PROJECT").ok_or("Missing project path")?);
         let admission = BundleWriteAdmission::read(&path).map_err(|e| e.to_string())?;
         let document = Arc::new(admission.legacy_document().map_err(|e| e.to_string())?);
@@ -126,6 +133,7 @@ impl Player {
             looping: env::var_os("KINEWRIGHT_LOOP").is_some_and(|v| v == "1"),
             failed: false,
             trace: env::var_os("KINEWRIGHT_TRACE").is_some(),
+            opened,
             painted: 0,
             last_audio_retry: None,
         })
@@ -153,7 +161,11 @@ impl Player {
         self.media.play(TimeCode(self.position));
         self.playing = true;
         if self.trace {
-            eprintln!("Play {}", self.position);
+            eprintln!(
+                "Play {} elapsed_us={}",
+                self.position,
+                self.opened.elapsed().as_micros()
+            );
         }
     }
 
@@ -248,7 +260,7 @@ impl Player {
         if self.trace {
             let size = picture.view.texture().size();
             eprintln!(
-                "Submitted {} clock={} epoch={} size={}x{} slot={:?} readbacks={} uploads={}",
+                "Submitted {} clock={} epoch={} size={}x{} slot={:?} readbacks={} uploads={} elapsed_us={}",
                 picture.at.0,
                 clock.0,
                 picture.stamp.epoch,
@@ -256,7 +268,8 @@ impl Player {
                 size.height,
                 picture.slot(),
                 self.gpu.full_frame_readbacks(),
-                self.uploads
+                self.uploads,
+                self.opened.elapsed().as_micros()
             );
         }
     }
@@ -285,6 +298,13 @@ pub extern "C" fn kw_open() -> u64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn kw_close() {
     if let Some(p) = PLAYER.take() {
+        if p.trace {
+            let stats = p.media.stats();
+            eprintln!(
+                "Preview reader_seeks={} sync_fallback_frames={}",
+                stats.reader_seeks, stats.sync_fallback_frames
+            );
+        }
         p.media.pause();
         eprintln!(
             "Submitted {} frames, readbacks={} uploads={}",

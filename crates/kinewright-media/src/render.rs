@@ -571,14 +571,21 @@ impl SourceSpec {
                 .as_ref()
                 .ok_or(MediaError::MediaAdmissionRequired)?,
         )?;
-        open_managed(
+        let decoder = open_managed(
             self.asset,
             path,
             self.fps,
             self.max_width,
             &self.input,
             (threads, stop),
-        )
+        )?;
+        #[cfg(feature = "blood-smear")]
+        let decoder = if stop.is_some() {
+            decoder.with_preview_decoder(threads)?
+        } else {
+            decoder
+        };
+        Ok(decoder)
     }
 
     /// K-1 (review B F1): the size this source's frames convert to, read
