@@ -622,6 +622,7 @@ impl KinewrightApp {
         if frame.reset_loudness {
             self.playback.reset_loudness();
         }
+        self.mixer_drawn = true;
         self.playback
             .set_monitor_gain_tenth_db(frame.monitor_gain_tenth_db);
         // A request, not an edit: it starts a measurement and writes nothing.
@@ -634,7 +635,7 @@ impl KinewrightApp {
     /// Drop the monitor stage when the Mixer is not the painted tab, so a
     /// hold cannot linger after the control that owned it is gone.
     pub(crate) fn release_hidden_monitor_gain(&mut self) {
-        if self.material_tab != crate::app::MaterialTab::Mixer {
+        if !std::mem::take(&mut self.mixer_drawn) {
             self.playback.set_monitor_gain_tenth_db(0);
         }
     }

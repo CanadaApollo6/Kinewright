@@ -317,3 +317,283 @@ fn a_selected_version_stays_in_studio_even_in_editor_mode() {
         Some(&version.snapshot.descriptor.key)
     );
 }
+
+#[derive(Default)]
+struct Monitor(std::sync::atomic::AtomicI32);
+
+impl kinewright_core::Playback for Monitor {
+    fn set_document(&self, _: std::sync::Arc<kinewright_core::Document>) {}
+    fn request_frame(&self, _: TimeCode) {}
+    fn frames(&self) -> crossbeam_channel::Receiver<kinewright_core::PreviewFrame> {
+        crossbeam_channel::never()
+    }
+    fn events(&self) -> crossbeam_channel::Receiver<kinewright_core::MediaEvent> {
+        crossbeam_channel::never()
+    }
+    fn play(&self, _: TimeCode) {}
+    fn pause(&self) {}
+    fn seek(&self, _: TimeCode) {}
+    fn position(&self) -> TimeCode {
+        TimeCode::ZERO
+    }
+    fn output_peaks(&self) -> [f32; 2] {
+        [0.0; 2]
+    }
+    fn loudness(&self) -> kinewright_core::LoudnessSnapshot {
+        kinewright_core::LoudnessSnapshot {
+            integrated_lufs_hundredths: Some(-1_600),
+            ..Default::default()
+        }
+    }
+    fn set_monitor_gain_tenth_db(&self, gain: i32) {
+        self.0.store(gain, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Monitor {
+    fn gain(&self) -> i32 {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+fn hold_the_monitor(
+    width: f32,
+    prepare: fn(&mut KinewrightApp),
+) -> (Bench, std::sync::Arc<Monitor>) {
+    let mut bench = Bench::new();
+    let monitor = std::sync::Arc::new(Monitor::default());
+    bench.app.playback = std::sync::Arc::clone(&monitor) as _;
+    bench.app.mixer_selection = Some(crate::mixer_ui::MixerSelection::Master);
+    bench.app.compact_dock = super::Dock::Mixer;
+    bench.app.material_tab = crate::app::MaterialTab::Mixer;
+    prepare(&mut bench.app);
+    bench.screen = egui::vec2(width, 1000.0);
+    for _ in 0..8 {
+        bench.frame(Vec::new(), draw);
+    }
+    let hold = bench.rect("ab_hold").expect("the Mixer is drawn").center();
+    bench.frame(vec![egui::Event::PointerMoved(hold)], draw);
+    let press = egui::Event::PointerButton {
+        pos: hold,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    };
+    bench.frame(vec![press], draw);
+    assert_eq!(monitor.gain(), -70, "{hold:?} at {width}");
+    (bench, monitor)
+}
+
+fn assert_released(mut bench: Bench, monitor: &Monitor) {
+    for _ in 0..12 {
+        bench.frame(Vec::new(), draw);
+    }
+    assert!(bench.rect("ab_hold").is_none());
+    assert_eq!(monitor.gain(), 0);
+}
+
+#[test]
+fn widening_past_the_mixer_with_the_strip_closed_releases_the_monitor() {
+    let (mut bench, monitor) = hold_the_monitor(999.0, |_| {});
+    bench.screen.x = 1000.0;
+    assert_released(bench, &monitor);
+}
+
+#[test]
+fn closing_the_strip_releases_the_monitor() {
+    let (mut bench, monitor) = hold_the_monitor(1200.0, |app| app.show_material_strip = true);
+    bench.app.show_material_strip = false;
+    assert_released(bench, &monitor);
+}
+
+#[test]
+fn a_strip_held_open_by_a_confirmation_keeps_the_monitor_hold() {
+    let (mut bench, monitor) = hold_the_monitor(1200.0, |app| {
+        app.active_thread_mut().confirmations = None;
+        app.active_thread_mut()
+            .pending_confirmations
+            .push(kinewright_agent::ConfirmationRequest {
+                id: 1,
+                tool_name: "split".into(),
+                description: "Split".into(),
+                incident: None,
+            });
+    });
+    assert!(!bench.app.show_material_strip);
+    bench.frame(Vec::new(), draw);
+    assert_eq!(monitor.gain(), -70);
+    bench.app.active_thread_mut().pending_confirmations.clear();
+    assert_released(bench, &monitor);
+}
+
+#[test]
+fn entering_studio_releases_the_monitor_in_the_same_frame() {
+    let (mut bench, monitor) = hold_the_monitor(999.0, |_| {});
+    bench.app.focused_mut().studio.mode = Mode::Studio;
+    bench.frame(Vec::new(), draw);
+    assert_eq!(monitor.gain(), 0);
+    assert_released(bench, &monitor);
+}
+
+#[test]
+fn choosing_a_version_releases_the_monitor_in_the_same_frame() {
+    let (mut bench, monitor) = hold_the_monitor(999.0, |_| {});
+    let fixtures = crate::studio::tests::fixtures();
+    bench
+        .app
+        .install_studio_context(std::sync::Arc::clone(&fixtures.contexts[0]))
+        .unwrap();
+    assert_eq!(bench.app.focused().studio.mode, Mode::Editor);
+    bench.frame(Vec::new(), draw);
+    assert_eq!(monitor.gain(), 0);
+    assert_released(bench, &monitor);
+}
+
+#[test]
+fn opening_a_comparison_releases_the_monitor() {
+    let (mut bench, monitor) = hold_the_monitor(999.0, |_| {});
+    bench.frame(Vec::new(), |app, ui| {
+        let branch = app.focused().threads[0].branch.clone();
+        app.compare_branch(ui.ctx(), 0, &branch.compare().unwrap());
+        assert!(app.comparison.is_some());
+        draw(app, ui);
+    });
+    assert_eq!(monitor.gain(), 0);
+    assert_released(bench, &monitor);
+}
+
+#[test]
+fn the_mixer_shortcut_in_a_narrow_studio_leaves_the_desktop_strip_alone() {
+    let mut bench = Bench::new();
+    bench.app.focused_mut().studio.mode = Mode::Studio;
+    let press = egui::Event::Key {
+        key: egui::Key::M,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+    };
+    bench.screen = egui::vec2(999.0, 700.0);
+    bench.frame(vec![press.clone()], draw);
+    let state = |app: &KinewrightApp| (app.material_tab, app.show_material_strip);
+    assert_eq!(
+        state(&bench.app),
+        (crate::app::MaterialTab::Timeline, false)
+    );
+    bench.screen.x = 1000.0;
+    bench.frame(vec![press], draw);
+    assert_eq!(state(&bench.app), (crate::app::MaterialTab::Mixer, true));
+}
+
+fn editor(ctx: &egui::Context, app: &mut KinewrightApp, width: f32) -> egui::FullOutput {
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(width, 700.0),
+        )),
+        ..Default::default()
+    };
+    ctx.run_ui(input, |ui| app.compact_editor(ui))
+}
+
+fn header_text(output: &egui::FullOutput, prefix: &str) -> Vec<egui::Rect> {
+    output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text().starts_with(prefix) => {
+                let rect = text.galley.rect.translate(text.pos.to_vec2());
+                (rect.top() < 40.0 && shape.clip_rect.expand(1.0).contains_rect(rect))
+                    .then_some(rect)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn incidents_and_the_audit_log_open_from_the_narrow_editor_during_a_take() {
+    use kinewright_core::{IncidentSubject, LabelIncident};
+
+    let root = kinewright_media::test_support::TempDirectory::new("compact-incidents");
+    let mut bench = Bench::new();
+    let app = &mut bench.app;
+    let name = app.focused().display_name();
+    let ctx = egui::Context::default();
+    crate::theme::install(&ctx);
+    assert!(header_text(&editor(&ctx, app, 360.0), "0").is_empty());
+    app.note_label(
+        LabelIncident::Mixer,
+        IncidentSubject::Project,
+        "missing audio",
+    );
+    app.route_incidents();
+    let output = editor(&ctx, app, 360.0);
+    assert_eq!(header_text(&output, "1").len(), 1);
+    assert_eq!(header_text(&output, &name[..3]).len(), 1);
+    crate::recording::fake_recording(app, &root.path("take.wav"), false);
+    let output = editor(&ctx, app, 360.0);
+    let badge = header_text(&output, "1")[0];
+    let stop = header_text(&output, "REC ")[0];
+    assert!(!badge.intersects(stop));
+    click_text(&ctx, badge.center(), egui::PointerButton::Primary, |ui| {
+        app.compact_editor(ui);
+    });
+    assert!(app.incidents_open);
+    for (label, button) in [("Audit log", "Audit log"), ("Error log", "Clear")] {
+        let mut output = None;
+        for _ in 0..4 {
+            output = Some(ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.compact_editor(ui);
+                crate::incident_ui::show_incidents_panel(app, ui.ctx());
+                app.show_error_log(ui.ctx());
+            }));
+        }
+        let output = output.unwrap();
+        let at = layout_text_position(&output, |text| text == button);
+        assert!(at.x > 0.0 && at.x < 360.0, "{label}: {at:?}");
+        click_text(&ctx, at, egui::PointerButton::Primary, |ui| {
+            app.compact_editor(ui);
+            crate::incident_ui::show_incidents_panel(app, ui.ctx());
+            app.show_error_log(ui.ctx());
+        });
+        assert!(app.error_log_open);
+    }
+    assert_eq!(app.error_log.len(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn finishing_a_take_shows_its_path_once_beside_the_project_name() {
+    let root = kinewright_media::test_support::TempDirectory::new("compact-finalizing");
+    let mut bench = Bench::new();
+    let app = &mut bench.app;
+    let take = root.path(&format!("{}take.wav", "recording-".repeat(15)));
+    crate::recording::fake_recording(app, &take, false);
+    let name = app.focused().display_name();
+    let ctx = egui::Context::default();
+    crate::theme::install(&ctx);
+    for width in [360.0, 999.0] {
+        assert_eq!(header_text(&editor(&ctx, app, width), "REC ").len(), 1);
+    }
+    let stop = header_text(&editor(&ctx, app, 360.0), "REC ")[0].center();
+    click_text(&ctx, stop, egui::PointerButton::Primary, |ui| {
+        app.compact_editor(ui);
+    });
+    for width in [360.0, 600.0, 999.0] {
+        let output = editor(&ctx, app, width);
+        let text = crate::theme::painted_text(&output);
+        let path = header_text(&output, "Fin");
+        assert_eq!(path.len(), 1, "{width}: {text:?}");
+        let title = header_text(&output, &name[..3]);
+        assert_eq!(title.len(), 1, "{width}: {text:?}");
+        assert!(!title[0].intersects(path[0]), "{width}");
+    }
+    "Ready".clone_into(&mut app.status);
+    let output = editor(&ctx, app, 999.0);
+    let text = crate::theme::painted_text(&output);
+    let shown = ["Fin", &name[..3], "Ready"].map(|text| header_text(&output, text));
+    assert!(shown.iter().all(|found| found.len() == 1), "{text:?}");
+    assert!(shown[0][0].right() < shown[1][0].left() && shown[1][0].right() < shown[2][0].left());
+}

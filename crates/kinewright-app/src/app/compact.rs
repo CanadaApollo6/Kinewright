@@ -21,15 +21,8 @@ pub(super) enum Dock {
 }
 
 impl KinewrightApp {
-    pub(super) fn in_compact_editor(&self, ctx: &egui::Context) -> bool {
-        let studio = &self.focused().studio;
-        ctx.content_rect().width() < DESKTOP_WIDTH
-            && studio.mode == Mode::Editor
-            && studio.selection.is_none()
-    }
-
     pub(crate) fn open_mixer(&mut self, ctx: &egui::Context) {
-        if self.in_compact_editor(ctx) {
+        if ctx.content_rect().width() < DESKTOP_WIDTH {
             self.compact_dock = Dock::Mixer;
         } else {
             self.show_material_strip = true;
@@ -64,11 +57,10 @@ impl KinewrightApp {
                             self.record_control(ui);
                         }
                     });
-                    if recording {
-                        self.record_control(ui);
-                        if ui.available_width() < 120.0 {
-                            return;
-                        }
+                    self.incident_button(ui);
+                    if recording && self.recording_beside_status(ui) && ui.available_width() < 120.0
+                    {
+                        return;
                     }
                     ui.separator();
                     let name = egui::RichText::new(self.focused().display_name()).strong();

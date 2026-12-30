@@ -566,6 +566,7 @@ pub(crate) struct KinewrightApp {
     pub(crate) transcript_scope: TranscriptScope,
     pub(crate) material_tab: MaterialTab,
     compact_dock: compact::Dock,
+    pub(crate) mixer_drawn: bool,
     pub(crate) show_material_strip: bool,
     pub(crate) show_media_rail: bool,
     pending_project_action: Option<ProjectAction>,
@@ -820,6 +821,7 @@ impl KinewrightApp {
             stale_caption: None,
             transcript_scope: TranscriptScope::default(),
             compact_dock: compact::Dock::default(),
+            mixer_drawn: false,
             material_tab: match std::env::var("KINEWRIGHT_SCREENSHOT_SHOW").as_deref() {
                 Ok("transcript") => MaterialTab::Transcript,
                 Ok("mixer" | "mixer-chain") => MaterialTab::Mixer,
@@ -3974,13 +3976,6 @@ impl KinewrightApp {
         self.poll_transcript_failure();
         self.poll_speech_model(ctx);
         self.recover_stranded_ab_hold(ctx);
-        if self.in_compact_editor(ctx) {
-            if self.compact_dock != compact::Dock::Mixer {
-                self.playback.set_monitor_gain_tenth_db(0);
-            }
-        } else {
-            self.release_hidden_monitor_gain();
-        }
         // Appendix B row 20, the third aggregate: **one incident per asset**,
         // because a per-asset failure is per-asset by construction and the
         // dedup key collapses the repeats correctly (`IN1b` §5.1 rule 14).
@@ -4837,6 +4832,7 @@ impl eframe::App for KinewrightApp {
         }
         self.poll_background(ui.ctx());
         if self.show_comparison(ui) {
+            self.release_hidden_monitor_gain();
             self.show_blender(ui.ctx());
             return;
         }
@@ -4870,6 +4866,7 @@ impl eframe::App for KinewrightApp {
             self.app_top_bar(ui);
             self.panel_layout(ui);
         }
+        self.release_hidden_monitor_gain();
         self.comparison_cache.finish_frame();
         self.show_export_dialog(ui.ctx());
         self.show_record_dialog(ui.ctx());
@@ -4978,19 +4975,7 @@ impl KinewrightApp {
                         self.open_export_dialog();
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if let Some(open_incidents) = crate::incident_ui::incident_badge(
-                            self.open_incident_count(),
-                            self.error_log.len(),
-                        ) && ui
-                            .add(egui::Button::image_and_text(
-                                Icon::Alert.image(size::ICON_SM),
-                                format!("{open_incidents}"),
-                            ))
-                            .on_hover_text("Open the Incidents panel")
-                            .clicked()
-                        {
-                            self.incidents_open = true;
-                        }
+                        self.incident_button(ui);
                         ui.toggle_value(&mut self.show_material_strip, "Timeline")
                             .on_hover_text("Show the timeline and transcript strip");
                         ui.toggle_value(&mut self.show_media_rail, "Media")
@@ -5006,11 +4991,32 @@ impl KinewrightApp {
             });
     }
 
+    fn incident_button(&mut self, ui: &mut egui::Ui) {
+        if let Some(open_incidents) =
+            crate::incident_ui::incident_badge(self.open_incident_count(), self.error_log.len())
+            && ui
+                .add(egui::Button::image_and_text(
+                    Icon::Alert.image(size::ICON_SM),
+                    format!("{open_incidents}"),
+                ))
+                .on_hover_text("Open the Incidents panel")
+                .clicked()
+        {
+            self.incidents_open = true;
+        }
+    }
+
     fn toolbar_recording(&mut self, ui: &mut egui::Ui, gap: f32) {
+        if self.recording_beside_status(ui) {
+            ui.add_space(gap);
+        }
+        self.toolbar_status(ui);
+    }
+
+    fn recording_beside_status(&mut self, ui: &mut egui::Ui) -> bool {
         if let crate::recording::Recorder::Finalizing { path, .. } = &self.recording {
             if self.status == format!("Finalizing recording at {}", path.display()) {
-                self.toolbar_status(ui);
-                return;
+                return false;
             }
             ui.scope(|ui| {
                 ui.set_max_width(ui.available_width() * 0.5);
@@ -5019,8 +5025,7 @@ impl KinewrightApp {
         } else {
             self.record_control(ui);
         }
-        ui.add_space(gap);
-        self.toolbar_status(ui);
+        true
     }
 
     fn toolbar_project(&self, ui: &mut egui::Ui) {
@@ -7993,6 +7998,7 @@ pub(crate) mod in1_tests {
             stale_caption: None,
             transcript_scope: TranscriptScope::default(),
             compact_dock: compact::Dock::default(),
+            mixer_drawn: false,
             material_tab: MaterialTab::default(),
             show_material_strip: false,
             show_media_rail: false,
@@ -13399,6 +13405,7 @@ mod in2b_tests {
             stale_caption: None,
             transcript_scope: TranscriptScope::default(),
             compact_dock: compact::Dock::default(),
+            mixer_drawn: false,
             material_tab: MaterialTab::default(),
             show_material_strip: false,
             show_media_rail: false,
