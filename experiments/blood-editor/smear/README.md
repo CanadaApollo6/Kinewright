@@ -18,13 +18,16 @@ The script builds Smear's native tools offline in two small Blood workspaces. It
 
 The local practice project uses a 124-second, 960 × 640 H.264 High clip at 25 fps with no B-frames. Its SHA-256 is `99eda108defdcf3d101cacff65993df21d29ccb5fa9c2b383386b892a30c8099`. On a shared i7-13620H with 16 logical CPUs and an eight-CPU quota, we used `--cpus 0,2,4,6,8,10,12,13` to place both tools on the same processors for each pair. These CPU IDs are machine-specific.
 
-Each value is the median of [seven runs](timings.csv) with alternating order after a warm-up. The CPU limit applies to the whole process. The same number was passed as the decoder thread setting. FFmpeg 9.0.2 used software decode and one raw output thread. Blood built Smear in release mode with default LTO. Blood warned about loop vectorization in Clang 23.1.4. Set `BLOOD_CC` to a compatible compiler such as Clang 23.1.8 or later to avoid that warning.
+Each value is the median of [seven runs](timings.csv) with alternating order after a warm-up. For each fixed CPU limit, we restricted the whole process to that many CPUs and passed the same number as the decoder thread setting. For the default run, we restored the original CPU affinity and let each decoder choose its thread count. The eight-CPU quota still applied.
+
+FFmpeg 9.0.2 used software decode and one raw output thread throughout. Blood built Smear in release mode with default LTO. Blood warned about loop vectorization in Clang 23.1.4. Set `BLOOD_CC` to a compatible compiler such as Clang 23.1.8 or later to avoid that warning.
 
 | Job | CPU limit | Smear | FFmpeg |
 | --- | ---: | ---: | ---: |
 | Decode | 1 | 661 fps | 732 fps |
 | Decode | 4 | 1,501 fps | 1,221 fps |
 | Decode | 8 | 2,898 fps | 2,289 fps |
+| Decode | Default | 2,823 fps | 3,087 fps |
 | Six frames | 1 | 86.5 ms | 146.5 ms |
 | Six frames | 4 | 38.7 ms | 96.4 ms |
 
@@ -32,4 +35,4 @@ Sequential runs write to `/dev/null`. Before timing each setting, we checked the
 
 The frame requests include startup and file writes. Smear opens the MP4 once and can use twice the requested decoder workers plus image workers. FFmpeg opens six independently indexed inputs in one process, each with its own decoder. We sampled 14 Smear threads and 50 FFmpeg threads in the four-CPU warm-up. These timings compare the complete jobs. An application with a persistent decoder could behave differently.
 
-The separate default run restores the original CPU affinity. Smear's default varied substantially under shared load, from 536 fps in an earlier run to 2,823 fps here. The earlier run also allowed FFmpeg to choose its raw output thread count. Use the fixed CPU results to choose a starting point for further tests. These measurements exclude color conversion, audio, graphics, compositing, upload and presentation.
+FFmpeg led with default decoder settings and on one CPU. Smear led on four and eight CPUs and finished both six-frame jobs sooner. Smear's default throughput varied substantially under shared load in earlier trials, so use the fixed CPU results as a starting point for further tests. These measurements exclude color conversion, audio, graphics, compositing, upload and presentation.

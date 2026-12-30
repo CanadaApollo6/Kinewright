@@ -112,6 +112,7 @@ if not x.XQueryTree(display, c.c_ulong(x.XDefaultRootWindow(display)), c.byref(r
                     c.byref(parent), c.byref(children), c.byref(count)) or count.value != 1:
     raise SystemExit("Expected one editor on the private display")
 window = c.c_ulong(children[0])
+x.XFree(children)
 msg = ClientMessage(type=33, display=display, window=window,
                     message_type=x.XInternAtom(display, b"WM_PROTOCOLS", 0), format=32)
 msg.data[0] = x.XInternAtom(display, b"WM_DELETE_WINDOW", 0)
@@ -148,12 +149,17 @@ if (( $3 )); then
     log=/out/control.log
     export KINEWRIGHT_FORCE_UPLOAD=1
     start_player
+    advanced=0
     for i in {1..300}; do
-        if grep -q '^Submitted [1-9].* clock=' "$log"; then break; fi
+        if grep -q '^Submitted [1-9].* clock=' "$log"; then advanced=1; break; fi
         kill -0 "$pid"
         sleep .1
     done
     close_player
+    if (( !advanced )); then
+        echo "Timed out waiting for the forced upload to advance past the first frame" >&2
+        exit 1
+    fi
     grep -E '^Submitted [1-9].* slot=None readbacks=[1-9][0-9]* uploads=[1-9]' "$log" | tail -1
     grep -E '^Submitted [1-9][0-9]* frames, readbacks=[1-9][0-9]* uploads=[1-9][0-9]*$' "$log"
 fi

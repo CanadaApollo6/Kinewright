@@ -58,6 +58,6 @@ This is a read-only playback experiment for standalone documents. Studio-owned p
 
 [The painter](painter.rs) binds the current texture for each draw and submits Blood's drawing commands in layer order on that queue. The player retains the frame lease across paused redraws and resizing, returning it on replacement or close. Only a submitted picture with a current media stamp gets an acknowledgement. Submission does not prove physical scanout.
 
-Zero-copy here covers the composited SDR picture from the display pool to the monitor. Source decode, uploads into the compositor, startup checks, small validity flags, UI data and screen recording remain separate. CPU preview frames, including managed HDR output, use an upload. The trace prints the slot, readbacks and uploads so a fallback is visible.
+Zero-copy here means Blood samples the composited SDR texture directly from Kinewright's display pool. The counters cover full-frame readbacks and uploads on that path. They exclude source decoding, uploads into the compositor, startup checks, small validity flags, UI data, swapchain and window-system copies, and screen recording. CPU preview frames, including managed HDR output, use an upload. The trace prints the slot, readbacks and uploads so a fallback is visible.
 
 [Smear's decoder benchmark](smear/) runs separately. The player still uses Kinewright's FFmpeg decoder.

@@ -40,7 +40,15 @@ src=$(realpath "$src")
 sdk=$(realpath "$sdk")
 cc=$(realpath "$(command -v "${BLOOD_CC:-clang}")")
 compiler=()
-if [[ $cc != /usr/* ]]; then compiler=(--ro-bind "$cc" "$cc"); fi
+if [[ $cc != /usr/* ]]; then
+    compiler=(--ro-bind "$cc" "$cc")
+    bindir=${cc%/*}
+    if [[ $bindir == */bin && $bindir != /bin ]]; then
+        for dir in "${bindir%/bin}"/{lib,lib64,include}; do
+            if [[ -d "$dir" ]]; then compiler+=(--ro-bind "$dir" "$dir"); fi
+        done
+    fi
+fi
 mkdir -p "$out"
 dir=$(mktemp -d "$(realpath "$out")/smear-run.XXXXXXXX")
 echo "Benchmark directory $dir"
@@ -70,10 +78,10 @@ build() {
     local name="$1" lab="$dir/$1"
     mkdir -p "$lab/home/.cache"
     bwrap --die-with-parent --unshare-all --new-session --clearenv \
-        "${system[@]}" "${compiler[@]}" --ro-bind-try /etc/ld.so.cache /etc/ld.so.cache \
+        "${system[@]}" --ro-bind-try /etc/ld.so.cache /etc/ld.so.cache \
         --ro-bind "$sdk" /opt/blood --bind "$lab" /lab \
         --ro-bind "$src/libs" /src/libs --ro-bind "$here/$name.workspace.blood" /src/workspace.blood \
-        --proc /proc --dev /dev --tmpfs /tmp \
+        --proc /proc --dev /dev --tmpfs /tmp "${compiler[@]}" \
         --setenv HOME /lab/home --setenv XDG_CACHE_HOME /lab/home/.cache \
         --setenv BLOOD_TOOLCHAIN local --setenv BLOOD_JOBS 1 --setenv BLOOD_CC "$cc" \
         --setenv LANG C.UTF-8 --setenv PATH /opt/blood:/usr/bin --chdir /src \

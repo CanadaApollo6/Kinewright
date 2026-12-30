@@ -80,7 +80,11 @@ def execute(tool, command, diagnostic, verify_stream):
         try:
             if diagnostic:
                 while child.poll() is None:
-                    peak = max(peak, len(os.listdir(f"/proc/{child.pid}/task")))
+                    try:
+                        threads = os.listdir(f"/proc/{child.pid}/task")
+                    except (FileNotFoundError, ProcessLookupError):
+                        break
+                    peak = max(peak, len(threads))
                     time.sleep(0.001)
             if verify_stream:
                 while chunk := child.stdout.read(1024 * 1024):
