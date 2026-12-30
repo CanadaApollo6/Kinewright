@@ -1,0 +1,1 @@
+Workspace { members: ["libs/thumbs", "libs/mp4", "libs/h264", "libs/jpeg", "libs/frames"] }

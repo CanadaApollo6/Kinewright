@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+here=$(dirname "$(realpath "$0")")
+root=$(realpath "$here/../../..")
+src=${SMEAR_SRC:-"$root/target/blood-editor/smear"}
+sdk=${BLOOD_HOME:-"$root/target/swarm/wave7/blood/tool"}
+clip="$root/target/title-shots/moving/source.mp4"
+out="$root/target/blood-editor"
+args=()
+libs=(h264 mp4)
+thumbs=1
+usage() {
+    echo "Usage: $0 [--clip PATH] [--out PARENT] [--cpus 0,2,4,6] [--times 0,0.04,1.76] [--runs N] [--no-thumbs]"
+}
+while (( $# )); do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --no-thumbs) thumbs=0; args+=("$1"); shift ;;
+        --clip|--out|--cpus|--times|--runs)
+            if (( $# < 2 )); then usage >&2; exit 2; fi
+            case "$1" in
+                --clip) clip=$2 ;;
+                --out) out=$2 ;;
+                *) args+=("$1" "$2") ;;
+            esac
+            shift 2 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+done
+
+[[ -f "$clip" ]] || { echo "Pass --clip and an H.264 MP4." >&2; exit 1; }
+[[ -x "$sdk/blood" ]] || { echo "Set BLOOD_HOME to the Blood compiler directory." >&2; exit 1; }
+if (( thumbs )); then libs+=(thumbs jpeg frames); fi
+for name in "${libs[@]}"; do
+    [[ -d "$src/libs/$name" ]] || { echo "Missing $src/libs/$name. Set SMEAR_SRC." >&2; exit 1; }
+done
+
+src=$(realpath "$src")
+sdk=$(realpath "$sdk")
+cc=$(realpath "$(command -v "${BLOOD_CC:-clang}")")
+compiler=()
+if [[ $cc != /usr/* ]]; then compiler=(--ro-bind "$cc" "$cc"); fi
+mkdir -p "$out"
+dir=$(mktemp -d "$(realpath "$out")/smear-run.XXXXXXXX")
+echo "Benchmark directory $dir"
+mkdir "$dir/bin"
+{
+    if [[ $(git -C "$src" rev-parse --show-toplevel 2>/dev/null) == "$src" ]]; then
+        git -C "$src" rev-parse HEAD
+        git -C "$src" status --porcelain -- libs
+    else
+        echo "Unversioned Smear source"
+    fi
+    "$sdk/blood" --version
+    echo "release, default LTO, BLOOD_CC=$cc"
+    "$cc" --version
+} | tee "$dir/build.log"
+
+system=(--ro-bind /usr /usr)
+for d in bin lib lib64; do
+    if [[ -L "/$d" ]]; then
+        system+=(--symlink "$(readlink "/$d")" "/$d")
+    elif [[ -d "/$d" ]]; then
+        system+=(--ro-bind "/$d" "/$d")
+    fi
+done
+
+build() {
+    local name="$1" lab="$dir/$1"
+    mkdir -p "$lab/home/.cache"
+    bwrap --die-with-parent --unshare-all --new-session --clearenv \
+        "${system[@]}" "${compiler[@]}" --ro-bind-try /etc/ld.so.cache /etc/ld.so.cache \
+        --ro-bind "$sdk" /opt/blood --bind "$lab" /lab \
+        --ro-bind "$src/libs" /src/libs --ro-bind "$here/$name.workspace.blood" /src/workspace.blood \
+        --proc /proc --dev /dev --tmpfs /tmp \
+        --setenv HOME /lab/home --setenv XDG_CACHE_HOME /lab/home/.cache \
+        --setenv BLOOD_TOOLCHAIN local --setenv BLOOD_JOBS 1 --setenv BLOOD_CC "$cc" \
+        --setenv LANG C.UTF-8 --setenv PATH /opt/blood:/usr/bin --chdir /src \
+        blood build "$name.cli.main" --offline --release -o "/lab/bb$name" 2>&1 | tee -a "$dir/build.log"
+    mv "$lab/bb$name" "$dir/bin/"
+}
+build h264
+if (( thumbs )); then build thumbs; fi
+python3 "$here/bench.py" --clip "$clip" --out "$dir" "${args[@]}" 2>&1 | tee "$dir/bench.log"
