@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::sync::OnceLock;
 
 use ab_glyph::{Font, FontArc, FontRef, PxScale, PxScaleFont, ScaleFont, VariableFont};
@@ -670,14 +671,17 @@ pub fn title_layout(title: &Title, resolution: (u32, u32)) -> Option<TitleLayout
         .saturating_add(REFERENCE_SHORT_EDGE / 2)
         / REFERENCE_SHORT_EDGE;
     let base_font_pixels = base_font_pixels.max(MINIMUM_FONT_PIXELS);
-    let safe_bounds = safe_bounds(resolution);
-    let layout_bounds = if title.caption_preset.is_some() {
-        caption_motion_base_bounds(safe_bounds, resolution)
-    } else {
-        safe_bounds
-    };
     let font = title_font(descriptor.bold);
     let (tightest, widest) = title.letter_spacing_range();
+    let safe_bounds = safe_bounds(resolution);
+    let mut lines = Vec::new();
+    let (layout_bounds, metrics) = if title.caption_preset.is_some() {
+        (caption_motion_base_bounds(safe_bounds, resolution), None)
+    } else {
+        lines = title.text.split('\n').map(str::to_owned).collect();
+        let metrics = (tightest >= 0).then(|| LineMetrics::measure(font, &lines, widest != 0));
+        (safe_bounds, metrics)
+    };
 
     for font_pixels in (MINIMUM_FONT_PIXELS..=base_font_pixels).rev() {
         let scale = PxScale::from(font_pixels as f32);
@@ -685,31 +689,17 @@ pub fn title_layout(title: &Title, resolution: (u32, u32)) -> Option<TitleLayout
         let spacing = letter_spacing_pixels(widest, font_pixels);
         let tight = letter_spacing_pixels(tightest, font_pixels);
         let line_height = title_line_height(&scaled);
-        let horizontal_padding = if title.background_scrim {
-            (font_pixels as f32 * 0.55).ceil() as i32
-        } else {
-            (font_pixels as f32 * 0.08).ceil() as i32
-        };
-        let vertical_padding = if title.background_scrim {
-            (font_pixels as f32 * 0.28).ceil() as i32
-        } else {
-            (font_pixels as f32 * 0.08).ceil() as i32
-        };
-        let maximum_line_width = layout_bounds
-            .right
-            .saturating_sub(layout_bounds.left)
-            .saturating_sub(horizontal_padding.saturating_mul(2))
-            .max(1) as f32;
-        let lines = if title.caption_preset.is_some() {
-            wrap_title_text(&scaled, spacing, title, maximum_line_width)
-        } else {
-            explicit_title_lines(&title.text)
-        };
-        let line_widths = lines
-            .iter()
-            .map(|line| widest_line(&scaled, line, spacing, tight))
-            .collect::<Vec<_>>();
-        let block_width = line_widths.iter().copied().fold(0.0_f32, f32::max);
+        let padding = |fraction: f32| (scale.x * fraction).ceil() as i32;
+        let horizontal_padding = padding(if title.background_scrim { 0.55 } else { 0.08 });
+        let vertical_padding = padding(if title.background_scrim { 0.28 } else { 0.08 });
+        if title.caption_preset.is_some() {
+            let maximum_line_width = layout_bounds
+                .right
+                .saturating_sub(layout_bounds.left)
+                .saturating_sub(horizontal_padding.saturating_mul(2))
+                .max(1) as f32;
+            lines = wrap_title_text(&scaled, spacing, title, maximum_line_width);
+        }
         let line_count = u32::try_from(lines.len().max(1)).unwrap_or(u32::MAX);
         let block_height = line_height.saturating_mul(line_count);
         let visual_height = i32::try_from(block_height)
@@ -719,6 +709,14 @@ pub fn title_layout(title: &Title, resolution: (u32, u32)) -> Option<TitleLayout
             continue;
         }
 
+        let block_width = if let Some(metrics) = &metrics {
+            metrics.widest(scaled.h_scale_factor(), spacing)
+        } else {
+            lines
+                .iter()
+                .map(|line| widest_line(&scaled, line, spacing, tight))
+                .fold(0.0_f32, f32::max)
+        };
         let block_width_i32 = block_width.ceil() as i32;
         let block_height_i32 = i32::try_from(block_height).unwrap_or(i32::MAX);
         let desired_center_y = match title.position {
@@ -823,12 +821,73 @@ fn saturating_i32(value: i64) -> i32 {
     })
 }
 
-fn explicit_title_lines(text: &str) -> Vec<String> {
-    let lines = text.split('\n').map(str::to_owned).collect::<Vec<_>>();
-    if lines.is_empty() {
-        vec![String::new()]
+fn visit_unscaled_glyph_steps(font: &FontArc, text: &str, mut visit: impl FnMut(f32)) {
+    let mut previous = None;
+    for character in text.chars() {
+        let id = font.glyph_id(character);
+        if let Some(previous) = previous {
+            visit(font.kern_unscaled(previous, id));
+        }
+        visit(font.h_advance_unscaled(id));
+        previous = Some(id);
+    }
+}
+
+fn grapheme_gap_count(text: &str, spaced: bool) -> usize {
+    if spaced {
+        letter_starts(text).skip(1).count()
     } else {
-        lines
+        0
+    }
+}
+
+fn add_grapheme_gaps(mut width: f32, grapheme_gaps: usize, spacing: f32) -> f32 {
+    for _ in 0..grapheme_gaps {
+        width += spacing;
+    }
+    width
+}
+
+struct LineMetrics {
+    unscaled_steps: Vec<f32>,
+    lines: Vec<MeasuredLine>,
+}
+
+struct MeasuredLine {
+    step_indices: Range<usize>,
+    grapheme_gaps: usize,
+}
+
+impl LineMetrics {
+    fn measure(font: &FontArc, text: &[String], spaced: bool) -> Self {
+        let characters = text.iter().map(|line| line.chars().count()).sum::<usize>();
+        let mut unscaled_steps = Vec::with_capacity(2 * characters);
+        let mut lines = Vec::with_capacity(text.len());
+        for line in text {
+            let start = unscaled_steps.len();
+            visit_unscaled_glyph_steps(font, line, |step| unscaled_steps.push(step));
+            lines.push(MeasuredLine {
+                step_indices: start..unscaled_steps.len(),
+                grapheme_gaps: grapheme_gap_count(line, spaced),
+            });
+        }
+        Self {
+            unscaled_steps,
+            lines,
+        }
+    }
+
+    fn widest(&self, factor: f32, spacing: f32) -> f32 {
+        let mut widest = 0.0_f32;
+        for line in &self.lines {
+            let mut width = 0.0;
+            for step in &self.unscaled_steps[line.step_indices.clone()] {
+                width += factor * step;
+            }
+            let width = add_grapheme_gaps(width, line.grapheme_gaps, spacing);
+            widest = widest.max(width);
+        }
+        widest
     }
 }
 
@@ -939,21 +998,10 @@ pub(crate) fn title_line_span(
     text: &str,
     spacing: f32,
 ) -> (f32, f32) {
+    let factor = font.h_scale_factor();
     let mut width = 0.0;
-    let mut previous = None;
-    for character in text.chars() {
-        let id = font.glyph_id(character);
-        if let Some(previous) = previous {
-            width += font.kern(previous, id);
-        }
-        width += font.h_advance(id);
-        previous = Some(id);
-    }
-    if spacing != 0.0 {
-        for _ in letter_starts(text).skip(1) {
-            width += spacing;
-        }
-    }
+    visit_unscaled_glyph_steps(font.font, text, |step| width += factor * step);
+    let width = add_grapheme_gaps(width, grapheme_gap_count(text, spacing != 0.0), spacing);
     if spacing < 0.0 {
         let placed = place_line(font, text, 0.0, spacing);
         let left = placed.iter().map(|glyph| glyph.x).fold(0.0, f32::min);
@@ -1044,6 +1092,23 @@ mod tests {
         assert!(layout.lines.len() > 1);
         assert_eq!(layout.lines.concat(), "W".repeat(128));
         assert!(layout.safe_bounds.contains(layout.visual_bounds));
+    }
+
+    #[test]
+    fn a_spaced_title_keeps_the_last_pixel_at_the_safe_margin() {
+        let title = Title {
+            text: "x\u{301}y 😁".repeat(7).into(),
+            lettering: Some(Box::new(Lettering {
+                spacing: 125,
+                ..Lettering::default()
+            })),
+            ..Title::default()
+        };
+
+        let layout = title_layout(&title, (468, 1_080)).unwrap();
+        assert_eq!(layout.font_pixels, 24);
+        assert_eq!(layout.visual_bounds.left, layout.safe_bounds.left);
+        assert_eq!(layout.visual_bounds.right, layout.safe_bounds.right);
     }
 
     #[test]
