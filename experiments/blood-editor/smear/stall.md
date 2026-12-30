@@ -4,7 +4,7 @@ At frame 222 (8.88 seconds), the [Blood editor benchmark](playback.md#timeline-r
 
 ## Where the time went
 
-On a [cache miss](../../../crates/kinewright-media/src/render.rs#L2346), the preview thread prepares a full 960 × 640 image for each generated layer before compositing. The [conversion loop](../../../crates/kinewright-media/src/frame.rs#L125) decodes sRGB, applies the project's color transform and stores half-precision RGBA. It processes 614,400 pixels even for a single color or a fully transparent title.
+On a [cache miss](../../../crates/kinewright-media/src/render.rs#L2346), the preview thread prepares a full 960 × 640 image for each generated layer before compositing. The [conversion loop](../../../crates/kinewright-media/src/frame.rs#L125) decodes sRGB, applies the project's color transform and stores half-precision RGBA. The original loop converted 614,400 pixels individually even for a single color or a fully transparent title.
 
 In one instrumented run, frame 222 took 515 ms. Drawing the two layers took 0.58 ms combined. Converting the solid took 247 ms and converting the blank title took 206 ms. Scheduling took 5.5 ms and waiting for the compositor's validity flags took 40 ms.
 
@@ -26,4 +26,4 @@ The first two builds alternated order in pairs. The experimental loop converts t
 
 In a separate paused check, we fed each image to both loops in the same process, experimental first. The blank title took 4.4 ms versus 206 ms originally. The full name took 4.8 ms versus 208 ms. All half floats matched bit for bit on the solid, blank title, “Helen” and “Helen Hill”. The visible monitor pixels matched at frames 137, 221, 222, 228, 231, 236, 244 and 252. Every timed run reported zero synchronous fallback frames, monitor readbacks and monitor uploads.
 
-These measurements end at queue submission. The optimized media build still delivered only 154 distinct frames in 11 seconds at the median. Measure a full release build before choosing a production optimization or estimating hardware playback speed.
+These measurements end at queue submission. The optimized media build still delivered only 154 distinct frames in 11 seconds at the median. The [full release comparison](release.md) measures the same edit with both decoders before and after the conversion change.

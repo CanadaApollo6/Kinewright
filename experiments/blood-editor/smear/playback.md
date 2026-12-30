@@ -37,6 +37,8 @@ The harness checks for a decoded Smear frame during the timed window on the prac
 
 ## Timeline results
 
+See [release playback before and after the graphics optimization](release.md) for the 20-run comparison. The measurements below used development builds of the editor.
+
 **FFmpeg delivered more pictures in five of six pairs.** Across six full runs per decoder, the median was 12.21 unique frames per second with FFmpeg and 11.65 with Smear. Both fell short of the 25 fps timeline on software Vulkan. FFmpeg stays the default.
 
 The local Helen Hill edit has 1,642 frames, six tracks and 29 clips. Its three picture clips use the [same 960 × 640 source](README.md#what-we-measured). The project SHA-256 was `beb3ea94d6399f2900fc8edf8288d584b95178aa87d9667cc91831f278b2d053`.
