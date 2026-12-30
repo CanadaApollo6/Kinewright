@@ -13514,107 +13514,9 @@ mod tests {
         );
     }
 
-    /// MO1 R22: the add-row offers the missing motion effects and adds the
-    /// pressed one neutral.
-    #[test]
-    fn the_motion_add_row_adds_the_pressed_effect_neutral() {
-        let clip = media_clip(ClipId(2), kinewright_core::AssetId(1), None);
-        let ctx = egui::Context::default();
-        crate::theme::install(&ctx);
-        let mut painting = InspectorEdits::default();
-        let _ = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(400.0, 400.0),
-                )),
-                ..Default::default()
-            },
-            |ui| {
-                motion_section(
-                    ui,
-                    &clip,
-                    9,
-                    TimeCode(30),
-                    TimeCode(30),
-                    false,
-                    &mut painting,
-                );
-            },
-        );
-        assert!(painting.operations().is_empty());
-        let added = press_recorded("motion_add_effect", |events, time| {
-            let mut pending = InspectorEdits::default();
-            let _ = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(400.0, 400.0),
-                    )),
-                    time: Some(time),
-                    events,
-                    ..Default::default()
-                },
-                |ui| {
-                    let _ = crate::mixer_ui::take_strip_rects();
-                    motion_section(
-                        ui,
-                        &clip,
-                        9,
-                        TimeCode(30),
-                        TimeCode(30),
-                        false,
-                        &mut pending,
-                    );
-                },
-            );
-            (crate::mixer_ui::take_strip_rects(), pending)
-        });
-        // The first offered effect is `transform`, added neutral.
-        let Operation::AddEffect { clip, effect } = &added.operations()[0] else {
-            panic!("the add-row adds an effect: {:?}", added.operations());
-        };
-        assert_eq!(*clip, ClipId(2));
-        assert_eq!(effect.name, "transform");
-        assert_eq!(effect.id, EffectId(1));
-        assert!(effect.enabled);
-        assert_eq!(effect.parameters.len(), 11);
-    }
-
-    /// MO1 R25: pressing "Plan move…" requests the Apply-confirmation dialog
-    /// for this clip, and sends no operations itself.
     #[test]
     fn the_plan_move_button_requests_the_dialog() {
-        let clip = media_clip(ClipId(2), kinewright_core::AssetId(1), None);
-        let ctx = egui::Context::default();
-        crate::theme::install(&ctx);
-        let pressed = press_recorded("motion_plan_move", |events, time| {
-            let mut pending = InspectorEdits::default();
-            let _ = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(400.0, 400.0),
-                    )),
-                    time: Some(time),
-                    events,
-                    ..Default::default()
-                },
-                |ui| {
-                    let _ = crate::mixer_ui::take_strip_rects();
-                    motion_section(
-                        ui,
-                        &clip,
-                        9,
-                        TimeCode(30),
-                        TimeCode(30),
-                        false,
-                        &mut pending,
-                    );
-                },
-            );
-            (crate::mixer_ui::take_strip_rects(), pending)
-        });
+        let pressed = press_section_button("motion_plan_move");
         assert_eq!(pressed.motion_plan_request, Some(ClipId(2)));
         assert!(pressed.operations().is_empty());
     }
@@ -13954,10 +13856,12 @@ mod tests {
     }
 
     /// Press one recorded MOTION section add-row control.
-    fn press_section_button(clip: &Clip, button: &str) -> InspectorEdits {
+    fn press_section_button(button: &str) -> InspectorEdits {
+        let clip = media_clip(ClipId(2), AssetId(1), None);
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         press_recorded(button, |events, time| {
+            let painting = events.is_empty();
             let mut pending = InspectorEdits::default();
             let _ = ctx.run_ui(
                 egui::RawInput {
@@ -13971,9 +13875,20 @@ mod tests {
                 },
                 |ui| {
                     let _ = crate::mixer_ui::take_strip_rects();
-                    motion_section(ui, clip, 9, TimeCode(30), TimeCode(30), false, &mut pending);
+                    motion_section(
+                        ui,
+                        &clip,
+                        9,
+                        TimeCode(30),
+                        TimeCode(30),
+                        false,
+                        &mut pending,
+                    );
                 },
             );
+            if painting {
+                assert!(pending.operations().is_empty());
+            }
             (crate::mixer_ui::take_strip_rects(), pending)
         })
     }
@@ -14094,21 +14009,6 @@ mod tests {
             .collect()
     }
 
-    /// Assert every (variant, sender, produced) triple yields its variant.
-    fn assert_sender_drivers(drivers: &[(&str, &str, Vec<String>)]) {
-        for (variant, sender, produced) in drivers {
-            assert!(
-                produced.iter().any(|name| name == variant),
-                "{sender} yields {variant}: {produced:?}"
-            );
-        }
-    }
-
-    /// N5.1 L4: every §4 sender proven through the GUI side. Each driver
-    /// exercises the real widget — or the exact pure seam the widget calls
-    /// where the full timeline body is out of headless reach — and yields
-    /// its operation. Deleting a button, menu item, or wiring call fails
-    /// these tests (missing strip rect, empty ops, or wrong variant).
     fn editor_sender_drivers() -> Vec<(&'static str, &'static str, Vec<String>)> {
         let keyed_opacity = motion_opacity_effect();
         let static_opacity = Effect {
@@ -14265,78 +14165,123 @@ mod tests {
     }
 
     fn lane_band_menu_drivers() -> Vec<(&'static str, &'static str, Vec<String>)> {
-        let band = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 40.0));
-        let band_keys = vec![sender_key(0, 0), sender_key(15, 100)];
-        let mut lane_clip = media_clip(ClipId(2), AssetId(1), None);
-        lane_clip.effects = vec![motion_opacity_effect()];
-        lane_clip.effects[0].keyframes = BTreeMap::from([(
-            "x_basis_points".to_owned(),
-            AutomationCurve {
-                motion: None,
-                keyframes: vec![sender_key(15, 100)],
-            },
-        )]);
-        let lane_document = header_document(lane_clip);
+        use super::mo2_parity::{mo2_applied, mo2_document};
+        use crate::graphic_copy_ui::tests::Bench;
+        use crate::ix1_tests::{click_text, layout_text_position};
+
+        let mut clip = media_clip(ClipId(2), AssetId(1), None);
+        clip.effects.push(Effect {
+            parameters: BTreeMap::from([("percent".into(), ParamValue::Integer(0))]),
+            keyframes: BTreeMap::new(),
+            ..motion_opacity_effect()
+        });
+        let mut document = mo2_document(clip);
+        let mut target = media_clip(ClipId(3), AssetId(1), None);
+        target.timeline_start = TimeCode(30);
+        document.tracks[0].clips.push(target);
+        document.duration = TimeCode(60);
+
+        let mut bench = Bench::on(document);
+        bench.app.focused_mut().position = TimeCode::ZERO;
+        bench.app.focused_mut().show_envelopes = true;
+        let mut count = 0;
+        let mut take_edits = |bench: &mut Bench| {
+            bench.settle();
+            let mut applied = mo2_applied(&bench.app);
+            let new = applied.split_off(count);
+            count += new.len();
+            new
+        };
+
+        let timeline = KinewrightApp::timeline;
+        bench.frame(vec![], timeline);
+        let source = bench.rect("timeline_clip:2").unwrap();
+        let target = bench.rect("timeline_clip:3").unwrap();
+        let key_value = |bench: &Bench| {
+            let document = bench.document();
+            let effect = &document.clip(ClipId(2)).unwrap().effects[0];
+            let key = &effect.keyframes["percent"].keyframes[0];
+            assert_eq!(key.at, TimeCode(15));
+            key.value
+        };
+        let point = source.center_bottom() - egui::vec2(0.0, space::ONE + 1.0);
+        bench.drag(point, point, timeline);
+        let inserted = sender_variants(take_edits(&mut bench));
+        assert_eq!(key_value(&bench), 0);
+        bench.drag(point, point - egui::vec2(0.0, 7.0), timeline);
+        let moved = sender_variants(take_edits(&mut bench));
+        assert!(key_value(&bench) > 0);
+
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, bench.screen));
+        let mut edits = Vec::new();
+        for (clip, label) in [
+            (source, "Copy attributes"),
+            (target, "Paste attributes (values only)"),
+            (target, "Paste attributes (with keys)"),
+        ] {
+            let mut draw = |ui: &mut egui::Ui| bench.app.timeline(ui);
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect,
+                    ..Default::default()
+                },
+                &mut draw,
+            );
+            let at = clip.center_top() + egui::vec2(0.0, 10.0);
+            let _ = click_text(&ctx, at, egui::PointerButton::Secondary, &mut draw);
+            let menu = ctx.run_ui(egui::RawInput::default(), &mut draw);
+            let item = layout_text_position(&menu, |text| text == label);
+            let _ = click_text(&ctx, item, egui::PointerButton::Primary, &mut draw);
+            edits.extend(take_edits(&mut bench));
+        }
+        let copied = |include_keyframes| Operation::CopyClipAttributes {
+            from_clip: ClipId(2),
+            to_clip: ClipId(3),
+            names: None,
+            include_keyframes,
+        };
+        assert_eq!(edits, [copied(false), copied(true)]);
+        let paste = sender_variants(edits);
+
+        let diamond = source.center_top() + egui::vec2(0.0, 24.0);
+        bench.frame(vec![egui::Event::PointerMoved(diamond)], timeline);
+        let delete = egui::Event::Key {
+            key: egui::Key::Delete,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        bench.frame(vec![delete], |app, ui| app.keyboard_shortcuts(ui.ctx()));
+        let removed = sender_variants(take_edits(&mut bench));
         vec![
             (
                 "RemoveEffectKeyframe",
                 "timeline key lane hover+Delete",
-                sender_variants(crate::timeline_ui::key_lane_delete_operations(
-                    &crate::timeline_ui::key_lane_delete_action(
-                        &lane_document,
-                        Some(crate::timeline_ui::KeyLaneHover {
-                            clip: ClipId(2),
-                            frame: TimeCode(15),
-                        }),
-                    ),
-                )),
+                removed,
             ),
-            (
-                "SetEffectKeyframes",
-                "opacity band drag",
-                sender_variants(vec![crate::timeline_ui::opacity_operation(
-                    ClipId(2),
-                    EffectId(1),
-                    None,
-                    crate::timeline_ui::opacity_drag_keys(
-                        &band_keys,
-                        0,
-                        TimeCode(0),
-                        band,
-                        band.top(),
-                        TimeCode(30),
-                    ),
-                )]),
-            ),
-            (
-                "SetEffectKeyframes",
-                "opacity band insert",
-                sender_variants(vec![crate::timeline_ui::opacity_operation(
-                    ClipId(2),
-                    EffectId(1),
-                    None,
-                    crate::timeline_ui::opacity_insert_keys(None, TimeCode(9), 40),
-                )]),
-            ),
-            (
-                "CopyClipAttributes",
-                "clip context menu paste",
-                sender_variants(crate::timeline_ui::clip_attributes_paste_operations(
-                    Some(ClipId(9)),
-                    ClipId(2),
-                )),
-            ),
+            ("SetEffectKeyframes", "opacity band drag", moved),
+            ("SetEffectKeyframes", "opacity band insert", inserted),
+            ("CopyClipAttributes", "clip context menu paste", paste),
         ]
     }
 
     fn plan_sender_drivers() -> Vec<(&'static str, &'static str, Vec<String>)> {
         use kinewright_agent::MotionPreset;
+        let push_in = sender_variants(drive_plan(MotionPreset::PushIn, false, Vec::new()));
+        let added = press_section_button("motion_add_effect");
+        let [Operation::AddEffect { clip, effect }] = added.operations() else {
+            panic!("the add-row adds one effect: {:?}", added.operations());
+        };
+        assert_eq!(*clip, ClipId(2));
+        assert_eq!(effect.name, "transform");
+        assert_eq!(effect.id, EffectId(1));
+        assert!(effect.enabled);
+        assert_eq!(effect.parameters.len(), 11);
         vec![
-            (
-                "SetEffectKeyframes",
-                "plan Apply",
-                sender_variants(drive_plan(MotionPreset::PushIn, false, Vec::new())),
-            ),
+            ("SetEffectKeyframes", "plan Apply", push_in.clone()),
             (
                 "ClearEffectKeyframes",
                 "plan Apply",
@@ -14354,59 +14299,29 @@ mod tests {
                 "plan Apply",
                 sender_variants(drive_plan(MotionPreset::Pip, false, Vec::new())),
             ),
-            (
-                "AddEffect",
-                "plan Apply",
-                sender_variants(drive_plan(MotionPreset::PushIn, false, Vec::new())),
-            ),
+            ("AddEffect", "plan Apply", push_in),
             (
                 "AddEffect",
                 "MOTION + effect button",
-                sender_variants(
-                    press_section_button(
-                        &media_clip(ClipId(2), AssetId(1), None),
-                        "motion_add_effect",
-                    )
-                    .operations()
-                    .to_vec(),
-                ),
+                sender_variants(added.operations().to_vec()),
             ),
         ]
     }
 
     #[test]
-    fn editor_senders_are_exercised_through_widgets() {
-        assert_sender_drivers(&editor_sender_drivers());
-    }
-
-    #[test]
-    fn header_senders_are_exercised_through_widgets() {
-        assert_sender_drivers(&header_sender_drivers());
-    }
-
-    #[test]
-    fn lane_band_menu_senders_are_exercised() {
-        assert_sender_drivers(&lane_band_menu_drivers());
-    }
-
-    #[test]
-    fn plan_senders_are_exercised_through_the_planner() {
-        assert_sender_drivers(&plan_sender_drivers());
-        // The plan request itself: the Plan move… button opens the dialog.
-        let plan_clip = media_clip(ClipId(2), AssetId(1), None);
-        let requested = press_section_button(&plan_clip, "motion_plan_move");
-        assert!(
-            requested.motion_plan_request == Some(ClipId(2)),
-            "Plan move… requests the dialog (the plan_motion sender)"
-        );
-        // Coverage: every MOTION_OPERATIONS variant has a driver in one of
-        // the tables above — derived from the tables, not a mirror.
+    fn motion_senders_are_exercised() {
         let tables = [
             editor_sender_drivers(),
             header_sender_drivers(),
             lane_band_menu_drivers(),
             plan_sender_drivers(),
         ];
+        for (variant, sender, produced) in tables.iter().flatten() {
+            assert!(
+                produced.iter().any(|name| name == variant),
+                "{sender} yields {variant}: {produced:?}"
+            );
+        }
         for operation in MOTION_OPERATIONS {
             assert!(
                 tables
@@ -14414,32 +14329,6 @@ mod tests {
                     .flatten()
                     .any(|(variant, _, _)| variant == &operation),
                 "{operation} has a GUI-side driver"
-            );
-        }
-    }
-
-    /// N5.1 L4: the wiring the drivers cannot reach headlessly — the paste
-    /// menu's labels and offer call, the band's seam calls, the lane's seam
-    /// call — is referenced by the production code. Deleting the menu item
-    /// or unwiring the call fails here.
-    #[test]
-    fn motion_sender_wiring_is_referenced() {
-        let timeline = include_str!("timeline_ui.rs");
-        let production = timeline
-            .split_once("#[cfg(test)]")
-            .map_or(timeline, |(before, _)| before);
-        for needle in [
-            "\"Paste attributes (with keys)\"",
-            "\"Paste attributes (values only)\"",
-            "\"Copy attributes\"",
-            "clip_attributes_paste_operations(clipboard, clip.id)",
-            "opacity_drag_keys(",
-            "opacity_insert_keys(",
-            "key_lane_delete_operations(",
-        ] {
-            assert!(
-                production.contains(needle),
-                "production references {needle}"
             );
         }
     }
@@ -15158,6 +15047,12 @@ pub(crate) mod mo2_parity {
             crate::app::in1_tests::in1_shutdown(&mut app);
             applied
         };
+        let (values, drag) = crate::preview_ui::mo2_tests::mo2_program_viewer_drag(false);
+        assert_eq!(values, [10, 0, 100]);
+        assert!(
+            matches!(drag[..], [Operation::SetEffectParam { .. }, ..]),
+            "{drag:?}"
+        );
         let rows = [
             (
                 "SetClipBlendMode",
@@ -15184,11 +15079,7 @@ pub(crate) mod mo2_parity {
                 "+ Transition ▸ push/slide/wipe",
                 inspector(&["transition_add", "slide_up"]),
             ),
-            (
-                "SetEffectParam",
-                "Program viewer transform drag",
-                crate::preview_ui::mo2_tests::mo2_program_viewer_drag(false).1,
-            ),
+            ("SetEffectParam", "Program viewer transform drag", drag),
             (
                 "UpsertEffectKeyframe",
                 "Program viewer transform drag (keyed)",

@@ -3003,11 +3003,6 @@ pub(crate) mod mo2_tests {
         );
         show_clip(&mut app, transform_document(false), Some(CLIP), 25);
         assert!(app.transform_drag_target().is_none(), "transform disabled");
-        let production = include_str!("preview_ui.rs");
-        assert!(
-            production.contains("viewer_sense(overlay.is_some() || transform_target.is_some())"),
-            "the viewer senses drags while a transform target exists"
-        );
         in1_shutdown(&mut app);
     }
 
@@ -3372,16 +3367,6 @@ pub(crate) mod mo2_tests {
         let applied = crate::inspector_ui::mo2_parity::mo2_applied(&app);
         in1_shutdown(&mut app);
         (values, applied)
-    }
-
-    #[test]
-    fn reviewer2_mo2_real_program_viewer_dispatches_drag() {
-        let (values, applied) = mo2_program_viewer_drag(false);
-        assert_eq!(values, [10, 0, 100]);
-        assert!(
-            matches!(applied[..], [Operation::SetEffectParam { .. }, ..]),
-            "{applied:?}"
-        );
     }
 
     #[test]
