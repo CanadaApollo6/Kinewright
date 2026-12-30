@@ -46,6 +46,8 @@ impl KinewrightApp {
             .size_range(240.0..=(height - 240.0).max(240.0))
             .frame(theme::panel_frame().fill(color::CANVAS))
             .show(ui, |ui| {
+                // The panel keeps its content's height. Fill it, or each lost scroll bar shrinks it.
+                ui.set_min_height(ui.available_height());
                 ui.spacing_mut().item_spacing.x = space::ONE;
                 ui.horizontal(|ui| {
                     if ui.selectable_label(false, "Studio").clicked() {

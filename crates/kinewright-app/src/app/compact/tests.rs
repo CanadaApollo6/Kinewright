@@ -165,6 +165,25 @@ fn play_and_the_timeline_share_a_short_window() {
 }
 
 #[test]
+fn the_monitor_keeps_its_height_when_the_window_narrows_and_widens() {
+    let mut bench = Bench::new();
+    bench.show_picture([160, 90]);
+    let heights = [999.0, 360.0, 999.0, 360.0, 999.0].map(|width| {
+        bench.screen = egui::vec2(width, 700.0);
+        for _ in 0..4 {
+            bench.frame(Vec::new(), draw);
+        }
+        bench.rect("compact_monitor").unwrap().height()
+    });
+    assert!(
+        heights
+            .iter()
+            .all(|height| (height - heights[0]).abs() < 0.5),
+        "{heights:?}"
+    );
+}
+
+#[test]
 fn a_cued_source_fits_beside_program_and_closes() {
     let mut document = crate::graphic_copy_ui::tests::project();
     document.media_pool = crate::preview_ui::mo2_tests::transform_document(false).media_pool;
