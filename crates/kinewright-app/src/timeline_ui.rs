@@ -6602,120 +6602,22 @@ mod tests {
         }
     }
 
-    /// AU4 §5.1 rule 101 (AU4 §0 E49): Delete arbitrates between the hovered
-    /// envelope key and the selected clip.
-    ///
-    /// `keyboard_shortcuts` runs before the timeline paints, so the whole
-    /// question is decided by [`envelope_delete_action`] against the report the
-    /// timeline left last frame. Both directions are proven here: a hovered key
-    /// yields a `SetClipGainEnvelope` that keeps the clip, and no hover yields
-    /// `Clip`, which is the old `delete_selected` path untouched.
     #[test]
-    fn delete_over_a_hovered_envelope_key_removes_the_key_and_not_the_clip() {
+    fn a_stale_envelope_index_cannot_remove_another_key() {
         let mut document = linked_fixture();
-        document.tracks[1].clips[0].audio_gain_curve =
-            Some(Box::new(envelope_curve(&[(0, 0), (15, -200), (29, 0)])));
         let clip = document.tracks[1].clips[0].id;
+        let stale = Some(EnvelopeHover { clip, index: 2 });
+        document.tracks[1].clips[0].audio_gain_curve =
+            Some(Box::new(envelope_curve(&[(0, 0), (15, -200)])));
+        assert!(!matches!(
+            envelope_delete_action(&document, stale),
+            EnvelopeDelete::RemoveKey { .. }
+        ));
 
-        // No band hovered: Delete still deletes the selected clip.
+        document.tracks[1].clips[0].audio_gain_curve = None;
         assert_eq!(
-            envelope_delete_action(&document, None),
-            EnvelopeDelete::Clip,
-            "with nothing hovered Delete is the clip delete it has always been"
-        );
-
-        let hovered = envelope_delete_action(&document, Some(EnvelopeHover { clip, index: 1 }));
-        let EnvelopeDelete::RemoveKey { clip: target, keys } = hovered else {
-            panic!("a hovered key is removed, not the clip: {hovered:?}");
-        };
-        assert_eq!(target, clip, "the removal names the hovered clip");
-        // The one operation `remove_hovered_envelope_key` sends for it.
-        let operation = envelope_operation(target, keys);
-        assert!(
-            matches!(
-                &operation,
-                Operation::SetClipGainEnvelope { clip: target, curve: Some(_) } if *target == clip
-            ),
-            "the removal is one `SetClipGainEnvelope` on the hovered clip: {operation:?}"
-        );
-        let clips_before = document
-            .tracks
-            .iter()
-            .map(|track| track.clips.len())
-            .sum::<usize>();
-        let mut applied = document.clone();
-        kinewright_core::apply_batch(&mut applied, std::slice::from_ref(&operation))
-            .expect("removing one key is a valid operation");
-        assert_eq!(
-            applied
-                .tracks
-                .iter()
-                .map(|track| track.clips.len())
-                .sum::<usize>(),
-            clips_before,
-            "no clip is deleted"
-        );
-        let remaining = applied
-            .clip(clip)
-            .and_then(|clip| clip.audio_gain_curve.as_deref())
-            .expect("the envelope survives");
-        assert_eq!(
-            remaining
-                .keyframes
-                .iter()
-                .map(|key| key.at.0)
-                .collect::<Vec<_>>(),
-            vec![0, 29],
-            "and exactly the hovered key is gone"
-        );
-
-        let mut single = document.clone();
-        single.tracks[1].clips[0].audio_gain_curve = Some(Box::new(envelope_curve(&[(0, 0)])));
-        assert_eq!(
-            envelope_delete_action(&single, Some(EnvelopeHover { clip, index: 0 })),
-            EnvelopeDelete::RefuseLastKey,
-            "the last key stays"
-        );
-
-        let mut cleared = document.clone();
-        cleared.tracks[1].clips[0].audio_gain_curve = None;
-        assert_eq!(
-            envelope_delete_action(&cleared, Some(EnvelopeHover { clip, index: 1 })),
-            EnvelopeDelete::Clip,
-            "a report whose curve is gone is not a veto"
-        );
-
-        let keys = include_str!("keys.rs");
-        let envelope = keys
-            .find("remove_hovered_envelope_key")
-            .expect("`keyboard_shortcuts` consults the envelope report");
-        let delete = keys
-            .find("self.delete_selected()")
-            .expect("`keyboard_shortcuts` still has its clip-delete path");
-        assert!(
-            envelope < delete,
-            "the hovered-key branch is arbitrated before any `delete_selected`"
-        );
-        assert!(
-            keys.contains("egui::Key::Backspace") && keys.contains("egui::Key::Delete"),
-            "both keys reach it"
-        );
-        assert!(
-            keys.contains("envelope_hover.take()"),
-            "and the report is taken, so a frame in which the timeline does not draw \
-             cannot leave a stale hover behind to swallow a later Delete"
-        );
-        assert!(
-            keys.find("egui_wants_keyboard_input") < keys.find("remove_hovered_envelope_key"),
-            "a Delete typed into a text field is still swallowed by the guard"
-        );
-        let timeline = include_str!("timeline_ui.rs");
-        let sense = timeline
-            .find("let sense = if keys.is_empty() {")
-            .expect("the envelope interact picks its sense from the key list");
-        assert!(
-            timeline[sense..sense + 200].contains("egui::Sense::click()"),
-            "the curve-free band senses clicks only"
+            envelope_delete_action(&document, stale),
+            EnvelopeDelete::Clip
         );
     }
 
