@@ -1132,6 +1132,44 @@ fn screen_key(color: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(c.zxy, alpha);
 }
 
+fn unpremultiply(rgb: vec3<f32>, there: f32) -> vec3<f32> {
+    if non_finite(rgb) { return rgb; }
+    if !(there > 0.0) { return vec3<f32>(0.0); }
+    let straight = rgb / there;
+    if params.grade_max == 0.0 {
+        return clamp(straight, vec3<f32>(-65504.0), vec3<f32>(65504.0));
+    }
+    return straight;
+}
+
+fn normal_sdr(output_linear: vec3<f32>, alpha: f32, lit: bool, light: f32) -> vec4<f32> {
+    // MO2 R10 (ME11): every layer flags on write. Over a stored (finite,
+    // in-range) target, a finite in-range source stays in range, so a
+    // `Normal` layer flags a non-finite source or alpha, or an over-f16
+    // source the fixed-function over would blend (ME10).
+    if non_finite(output_linear) || non_finite(vec3<f32>(alpha))
+        || (alpha > 0.0 && any(abs(output_linear) > vec3<f32>(65504.0))) {
+        atomicStore(&validity[0], 1u);
+    }
+    if lit {
+        return vec4<f32>(output_linear * alpha, alpha * (1.0 - light));
+    }
+    return vec4<f32>(output_linear, alpha);
+}
+
+@fragment
+fn linear_over(input: VertexOutput) -> @location(0) vec4<f32> {
+    let sampled = textureSample(layer_texture, layer_sampler, input.uv);
+    if non_finite(vec3<f32>(sampled.a)) {
+        atomicStore(&validity[0], 1u);
+    }
+    var rgb = sampled.rgb;
+    if params.input_linear > 1.5 {
+        rgb = unpremultiply(rgb, sampled.a);
+    }
+    return normal_sdr(rgb, clamp(sampled.a * params.opacity, 0.0, 1.0), false, 0.0);
+}
+
 @fragment
 fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let word = u32(round(params.blend_mode));
@@ -1185,7 +1223,6 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
         // MO3: a composite shot's picture is premultiplied; grade its colour.
         // Dividing by a stored alpha can step past what a frame can hold even
         // though both numbers were fine. Only SDR bounds it before grading.
-        linear_rgb = vec3<f32>(0.0);
         if lit {
             there = presence(sampled);
             // A clear halo can contain only negative RGB after a grade.
@@ -1195,14 +1232,7 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
                 there = presence(vec4<f32>(-sampled.rgb, 0.0));
             }
         }
-        if there > 0.0 && !non_finite(sampled.rgb) {
-            linear_rgb = sampled.rgb / there;
-            if params.grade_max == 0.0 {
-                linear_rgb = clamp(linear_rgb, vec3<f32>(-65504.0), vec3<f32>(65504.0));
-            }
-        } else if non_finite(sampled.rgb) {
-            linear_rgb = sampled.rgb;
-        }
+        linear_rgb = unpremultiply(sampled.rgb, there);
     } else if params.input_linear <= 0.5 {
         linear_rgb = vec3<f32>(
             decode_bt709(sampled.r),
@@ -1456,18 +1486,7 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
             }
             return vec4<f32>(stored, f16_rte(vec3<f32>(coverage)).x);
         }
-        // MO2 R10 (ME11): every layer flags on write. Over a stored (finite,
-        // in-range) target, a finite in-range source stays in range, so a
-        // `Normal` layer flags a non-finite source or alpha, or an over-f16
-        // source the fixed-function over would blend (ME10).
-        if non_finite(output_linear) || non_finite(vec3<f32>(alpha))
-            || (alpha > 0.0 && any(abs(output_linear) > vec3<f32>(65504.0))) {
-            atomicStore(&validity[0], 1u);
-        }
-        if lit {
-            return vec4<f32>(output_linear * alpha, alpha * (1.0 - light));
-        }
-        return vec4<f32>(output_linear, alpha);
+        return normal_sdr(output_linear, alpha, lit, light);
     }
     // MO2 R9/R9b (ME10): composite the over here and emit it opaque, so the
     // fixed-function blend stores `stored` unchanged (8 blends `Normal`).

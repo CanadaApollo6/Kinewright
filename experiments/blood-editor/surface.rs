@@ -47,8 +47,9 @@ impl Window {
             .get_default_config(&adapter, 1, 1)
             .ok_or("No surface configuration")?;
         config.present_mode = wgpu::PresentMode::Fifo;
-        config.format = surface
-            .get_capabilities(&adapter)
+        let caps = surface.get_capabilities(&adapter);
+        config.usage |= caps.usages & wgpu::TextureUsages::COPY_DST;
+        config.format = caps
             .formats
             .into_iter()
             .find(|f| {

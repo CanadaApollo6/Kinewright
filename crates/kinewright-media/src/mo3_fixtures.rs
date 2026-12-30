@@ -272,10 +272,18 @@ fn mo3_a_see_through_shot_covers_as_its_layers_did() {
         half(3, BLUE, 10),
         title_clip(4, kinewright_core::TitlePosition::Center, vec![]),
     ]);
-    let shot = grouped(&flat, 1, &[2, 3, 4]);
-    let worst = difference(
-        &working(&mut renderer, &shot, 4),
-        &working(&mut renderer, &flat, 4),
+    let mut shot = grouped(&flat, 1, &[2, 3, 4]);
+    let composed = working(&mut renderer, &shot, 4);
+    let worst = difference(&composed, &working(&mut renderer, &flat, 4));
+    for track in shot.tracks.iter_mut().chain(&mut shot.composites[0].tracks) {
+        for clip in &mut track.clips {
+            clip.effects.push(effect(3, "crop", &[]));
+        }
+    }
+    let general = working(&mut renderer, &shot, 4);
+    assert!(
+        composed.pixels == general.pixels,
+        "a neutral crop changed the shot"
     );
     println!("MO3_SEE_THROUGH worst={worst:e}");
     assert!(worst <= 2.0 * ONE_STEP, "{worst}");

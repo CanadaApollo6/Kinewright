@@ -1,6 +1,6 @@
 use std::cell::OnceCell;
 
-use wgpu::{BindingResource, BufferUsages};
+use wgpu::{BindingResource, BufferUsages, TextureUsages};
 
 const ATLAS: u32 = 2048;
 const QUAD_BYTES: usize = 80;
@@ -28,6 +28,71 @@ pub(crate) struct Scene<'a> {
     pub atlas_rows: &'a [u8],
 }
 
+struct Panels {
+    view: wgpu::TextureView,
+    inputs: PanelInputs,
+}
+
+#[derive(Default)]
+struct PanelInputs {
+    viewport: (u32, u32, u32),
+    quads: Vec<u8>,
+    clips: Vec<u8>,
+}
+
+impl PanelInputs {
+    fn changed(&mut self, scene: &Scene<'_>, count: u32) -> bool {
+        let viewport = (scene.width, scene.height, scene.scale.to_bits());
+        let quads = &scene.quads[..count as usize * QUAD_BYTES];
+        if self.viewport == viewport && self.quads == quads && self.clips == scene.clips {
+            return false;
+        }
+        self.viewport = viewport;
+        quads.clone_into(&mut self.quads);
+        scene.clips.clone_into(&mut self.clips);
+        true
+    }
+}
+
+impl Panels {
+    fn new(device: &wgpu::Device, target: &wgpu::Texture) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Blood panels"),
+            size: target.size(),
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: target.format(),
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        Self {
+            view: texture.create_view(&Default::default()),
+            inputs: PanelInputs::default(),
+        }
+    }
+}
+
+fn render_pass<'a>(
+    encoder: &'a mut wgpu::CommandEncoder,
+    target: &wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
+) -> wgpu::RenderPass<'a> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("Blood UI"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: target,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        ..Default::default()
+    })
+}
+
 struct Bindings {
     quads: wgpu::BindGroup,
     image: wgpu::BindGroup,
@@ -50,6 +115,7 @@ pub(crate) struct Painter {
     nearest: wgpu::Sampler,
     linear: wgpu::Sampler,
     bindings: OnceCell<Bindings>,
+    panels: Option<Panels>,
 }
 
 fn buffer(device: &wgpu::Device, usage: BufferUsages, size: usize) -> wgpu::Buffer {
@@ -133,6 +199,7 @@ impl Painter {
                 ..Default::default()
             }),
             bindings: OnceCell::new(),
+            panels: None,
         }
     }
 
@@ -226,21 +293,43 @@ impl Painter {
             encoder.clear_buffer(&self.clips, clip_bytes, Some(self.clip_bytes - clip_bytes));
         }
         self.clip_bytes = clip_bytes;
+        let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
+        let mut q = 0;
+        if self
+            .panels
+            .as_ref()
+            .is_some_and(|p| p.view.texture().size() != size)
         {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Blood UI"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            let (mut q, mut g) = (0, 0);
+            self.panels = None;
+        }
+        let first = scene.bands.first().map_or(0, |band| band.quad_end);
+        if first > 0
+            && target.texture().usage().contains(TextureUsages::COPY_DST)
+            && size.width.saturating_mul(size.height) <= 4096 * 2160
+        {
+            let panels = self
+                .panels
+                .get_or_insert_with(|| Panels::new(device, target.texture()));
+            q = first;
+            if panels.inputs.changed(scene, first) {
+                let mut pass = render_pass(&mut encoder, &panels.view, clear);
+                pass.set_pipeline(&self.quad_pipeline);
+                pass.set_bind_group(0, &bindings.quads, &[]);
+                pass.draw(0..6, 0..q);
+            }
+            encoder.copy_texture_to_texture(
+                panels.view.texture().as_image_copy(),
+                target.texture().as_image_copy(),
+                size,
+            );
+        }
+        {
+            let mut pass = render_pass(
+                &mut encoder,
+                target,
+                if q == 0 { clear } else { wgpu::LoadOp::Load },
+            );
+            let mut g = 0;
             for band in scene.bands {
                 if band.quad_end > q {
                     pass.set_pipeline(&self.quad_pipeline);
@@ -272,4 +361,38 @@ impl Painter {
         }
         queue.submit([encoder.finish()]);
     }
+}
+
+#[test]
+fn panels_ignore_later_drawing_and_refresh_on_clip_or_view_changes() {
+    let mut inputs = PanelInputs::default();
+    let mut scene = Scene {
+        bands: &[],
+        width: 960,
+        height: 640,
+        scale: 1.0,
+        quads: &[0; 2 * QUAD_BYTES],
+        glyphs: &[],
+        clips: &[0; CLIP_BYTES],
+        images: &[],
+        atlas_y: 0,
+        atlas_rows: &[],
+    };
+    assert!(inputs.changed(&scene, 1));
+    let mut moved = [0; 2 * QUAD_BYTES];
+    moved[QUAD_BYTES] = 1;
+    scene.quads = &moved;
+    scene.glyphs = &[1; GLYPH_BYTES];
+    scene.images = &[1; IMAGE_BYTES];
+    assert!(!inputs.changed(&scene, 1));
+    scene.quads = &[1; 2 * QUAD_BYTES];
+    assert!(inputs.changed(&scene, 1));
+    assert!(inputs.changed(&scene, 2));
+    scene.clips = &[];
+    assert!(inputs.changed(&scene, 2));
+    scene.width /= 2;
+    assert!(inputs.changed(&scene, 2));
+    scene.scale = 2.0;
+    assert!(inputs.changed(&scene, 2));
+    assert!(!inputs.changed(&scene, 2));
 }

@@ -936,6 +936,7 @@ pub struct Compositor {
     /// [`Compositor::is_pixel_exact_blit`].
     point_sampler: wgpu::Sampler,
     pipeline: wgpu::RenderPipeline,
+    linear_pipeline: wgpu::RenderPipeline,
     /// Set only on the isolated pipelines for an instrumented working proof.
     domain_frame: Option<i64>,
     replace_pipeline: wgpu::RenderPipeline,
@@ -1300,6 +1301,7 @@ type LayerUpload = (
 );
 
 struct LayerResources {
+    plain_linear: bool,
     /// The uploaded source texture; `None` for an adjustment or a backdrop,
     /// which sample an accumulator snapshot instead.
     source: Option<(TexturePoolKey, Arc<HeldTexture>)>,
@@ -1466,6 +1468,22 @@ impl LayerBindings<'_> {
     fn step(&self, index: usize) -> Step {
         let blended = self.domain.is_hdr() || self.accumulator.is_some();
         draw_step(index, blended, self.below != Below::Opaque)
+    }
+
+    fn can_use_linear_over<F>(&self, layer: &CompositorLayer<'_, F>, params: &LayerParams) -> bool {
+        !self.domain.is_hdr()
+            && self.part.is_none()
+            && self.accumulator.is_none()
+            && self.matte.is_none()
+            && !self.lit
+            && params.input_linear >= 1.0
+            && params.fade_mix == 0.0
+            && params.coverage_on == 0.0
+            && layer.mode == LayerMode::NORMAL
+            && layer
+                .effects
+                .iter()
+                .all(|e| matches!(e.name.as_str(), "transform" | "opacity"))
     }
 
     fn input_mode<F: CompositorInput>(&self, effects: &[Effect]) -> Result<f32, MediaError> {
@@ -1666,6 +1684,7 @@ fn layer_pipeline(
     layout: &wgpu::PipelineLayout,
     shader: &wgpu::ShaderModule,
     label: &str,
+    fragment: &str,
     blend: Option<wgpu::BlendState>,
     measure_domains: bool,
 ) -> wgpu::RenderPipeline {
@@ -1680,7 +1699,7 @@ fn layer_pipeline(
         },
         fragment: Some(wgpu::FragmentState {
             module: shader,
-            entry_point: Some("fragment_main"),
+            entry_point: Some(fragment),
             targets: &[Some(wgpu::ColorTargetState {
                 format: OUTPUT_FORMAT,
                 blend,
@@ -1822,34 +1841,38 @@ impl Compositor {
             label: Some("Kinewright compositor shader"),
             source: wgpu::ShaderSource::Wgsl(COMPOSITOR_SHADER_SOURCE.into()),
         });
-        let build_pipeline = |label, blend| {
+        let build_pipeline = |label, fragment, blend| {
             layer_pipeline(
                 device,
                 &pipeline_layout,
                 &shader,
                 label,
+                fragment,
                 blend,
                 domain_frame.is_some(),
             )
         };
-        let pipeline = build_pipeline(
-            "Kinewright compositor pipeline",
-            Some(wgpu::BlendState {
-                color: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::SrcAlpha,
-                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                    operation: wgpu::BlendOperation::Add,
-                },
-                alpha: wgpu::BlendComponent {
-                    src_factor: wgpu::BlendFactor::One,
-                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                    operation: wgpu::BlendOperation::Add,
-                },
-            }),
-        );
+        let over = Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::SrcAlpha,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+        });
+        let pipeline = build_pipeline("Kinewright compositor pipeline", "fragment_main", over);
+        let linear_pipeline = build_pipeline("Kinewright linear SDR over", "linear_over", over);
         // MO3: inside a shot the shader blends against a backdrop that may be
         // transparent, and its result is stored as it is.
-        let replace_pipeline = build_pipeline("Kinewright compositor replace pipeline", None);
+        let replace_pipeline = build_pipeline(
+            "Kinewright compositor replace pipeline",
+            "fragment_main",
+            None,
+        );
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("Kinewright compositor sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -1901,6 +1924,7 @@ impl Compositor {
             point_sampler,
             domain_frame,
             pipeline,
+            linear_pipeline,
             replace_pipeline,
             picture_pipelines: picture_passes::PicturePipelines::default(),
             model_pipelines: model::Pipelines::default(),
@@ -2406,23 +2430,20 @@ impl Compositor {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                pass.set_pipeline(&self.pipeline);
                 while let Some(step) =
                     steps.next_if(|step| !matches!(step, Step::Snapshot(_) | Step::Picture(_)))
                 {
-                    match step {
-                        Step::Replace(index) => {
-                            pass.set_pipeline(&self.replace_pipeline);
-                            pass.set_bind_group(0, &frame.layers[index].bind_group, &[]);
-                            pass.draw(0..4, 0..1);
-                            pass.set_pipeline(&self.pipeline);
+                    let (index, pipeline) = match step {
+                        Step::Replace(index) => (index, &self.replace_pipeline),
+                        Step::Draw(index) if frame.layers[index].plain_linear => {
+                            (index, &self.linear_pipeline)
                         }
-                        Step::Draw(index) => {
-                            pass.set_bind_group(0, &frame.layers[index].bind_group, &[]);
-                            pass.draw(0..4, 0..1);
-                        }
-                        Step::Snapshot(_) | Step::Picture(_) => {}
-                    }
+                        Step::Draw(index) => (index, &self.pipeline),
+                        Step::Snapshot(_) | Step::Picture(_) => unreachable!(),
+                    };
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, &frame.layers[index].bind_group, &[]);
+                    pass.draw(0..4, 0..1);
                 }
             }
             load = wgpu::LoadOp::Load;
@@ -3106,6 +3127,9 @@ impl Compositor {
             &grade_bytes,
             bindings,
         );
+        resources.plain_linear = shape.is_none()
+            && coverage_view.is_none()
+            && bindings.can_use_linear_over(layer, &params);
         resources.upload = upload;
         resources.residency = residency;
         Ok(resources)
@@ -3439,6 +3463,7 @@ impl Compositor {
                 ],
             });
         LayerResources {
+            plain_linear: false,
             source,
             upload: None,
             residency: None,
@@ -6887,6 +6912,9 @@ mod tests {
             assert_eq!(staged.snapshots.capacity() > 0, scheduled);
             assert_eq!(staged.validity.is_some(), scheduled);
             assert_eq!(staged.layers.capacity(), 3, "one exact allocation");
+            for (draw, blend) in staged.layers.iter().zip(stack) {
+                assert_eq!(draw.plain_linear, blend == normal);
+            }
             compositor.release_layer_textures(staged);
         }
     }
