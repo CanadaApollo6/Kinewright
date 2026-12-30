@@ -300,7 +300,6 @@ pub struct Producer {
     state: StreamState,
     next_issuer: u64,
     next_key: CommandKey,
-    attached: bool,
     arena: Arc<Arena>,
     hold: Option<LeaseHold>,
     pending: VecDeque<Pending>,
@@ -397,7 +396,6 @@ impl Producer {
             state: lease.state.clone(),
             next_issuer: lease.next_issuer_sequence,
             next_key: lease.next_key,
-            attached: true,
             arena: Arc::new(Arena {
                 used: AtomicU64::new(0),
                 limit: PRODUCER_BUFFER_PEAK - PRODUCER_HEADER_BYTES,
@@ -454,7 +452,7 @@ impl Producer {
         mut context: CommandContext,
         certificate: Option<&crate::operation_inputs::ManualInputs>,
     ) -> Result<Effects, ProducerError> {
-        if !self.attached {
+        if self.hold.is_none() {
             return Err(Conflict::Detached.into());
         }
         // Core's Empty answer precedes every capacity and outbox admission.
@@ -494,7 +492,6 @@ impl Producer {
             return Err(Conflict::Backpressure.into());
         }
         owner.release_stream_buffer()?;
-        self.attached = false;
         self.hold.take();
         Ok(())
     }

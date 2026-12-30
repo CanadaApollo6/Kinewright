@@ -178,7 +178,7 @@ fn acknowledgement_is_atomic_idempotent_and_fenced_after_detach() {
             .execute(&mut owner, edit(index % 2 == 0), context(index + 2))
             .unwrap();
     }
-    let receipts: Vec<_> = producer.state().receipts().cloned().collect();
+    let mut receipts: Vec<_> = producer.state().receipts().cloned().collect();
     let bytes = producer.pending_bytes();
     let mut wrong = receipts[1].clone();
     wrong.command[0] ^= 1;
@@ -202,6 +202,10 @@ fn acknowledgement_is_atomic_idempotent_and_fenced_after_detach() {
         Err(ProducerError::Protocol(Conflict::Backpressure)),
         "DETACH_CANNOT_DROP_UNACKNOWLEDGED_WORK"
     );
+    producer
+        .execute(&mut owner, edit(true), context(6))
+        .expect("REFUSED_DETACH_KEEPS_PRODUCER_ATTACHED");
+    receipts.push(producer.state().receipts().last().unwrap().clone());
     producer.acknowledge(&receipts).unwrap();
     producer
         .acknowledge(&receipts)
@@ -213,9 +217,21 @@ fn acknowledgement_is_atomic_idempotent_and_fenced_after_detach() {
     );
     producer.detach(&mut owner).unwrap();
     assert_eq!(
-        producer.execute(&mut owner, edit(true), context(9)),
+        producer.execute(&mut owner, edit(false), context(9)),
         Err(ProducerError::Protocol(Conflict::Detached)),
         "DETACHED_PRODUCER_CANNOT_REUSE_RELEASED_BUFFER_ALLOWANCE"
+    );
+    assert_eq!(
+        producer.execute(
+            &mut owner,
+            Action::Do {
+                operations: vec![],
+                gesture: None
+            },
+            context(10)
+        ),
+        Err(ProducerError::Protocol(Conflict::Detached)),
+        "DETACHED_PRECEDES_EMPTY_BATCH"
     );
 }
 #[test]
