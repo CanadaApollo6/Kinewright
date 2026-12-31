@@ -50,6 +50,13 @@ fn segments(document: &Document) -> Vec<Segment> {
     result
 }
 
+fn editorial_markers(document: &Document) -> impl Iterator<Item = &Marker> {
+    document
+        .markers
+        .iter()
+        .filter(|m| !m.label.starts_with("__kinewright_"))
+}
+
 pub(super) struct Timeline {
     source: BundleWriteAdmission,
     saved: Arc<Document>,
@@ -57,6 +64,7 @@ pub(super) struct Timeline {
     selected: Option<ClipId>,
     clipboard: Option<Clipboard>,
     pub segments: Vec<Segment>,
+    pub markers: Vec<TimeCode>,
 }
 
 impl Timeline {
@@ -64,6 +72,7 @@ impl Timeline {
         Self {
             source,
             segments: segments(&document),
+            markers: editorial_markers(&document).map(|m| m.position).collect(),
             saved: document,
             history: None,
             selected: None,
@@ -164,11 +173,11 @@ impl Timeline {
     }
 
     pub fn add_marker(&mut self, position: TimeCode) -> Result<(), String> {
-        let markers = &self.editable()?.markers;
-        if markers.iter().any(|m| m.position == position) {
+        let doc = self.editable()?;
+        if editorial_markers(doc).any(|m| m.position == position) {
             return Err("Marker already here".into());
         }
-        let last = markers.iter().map(|m| m.id.0).max().unwrap_or(0);
+        let last = doc.markers.iter().map(|m| m.id.0).max().unwrap_or(0);
         let id = MarkerId(last.checked_add(1).ok_or("No marker IDs left")?);
         let marker = Marker {
             id,
@@ -180,11 +189,14 @@ impl Timeline {
     }
 
     pub fn remove_marker(&mut self, at: TimeCode) -> Result<(), String> {
-        let mut matches = self.editable()?.markers.iter().filter(|m| m.position == at);
-        let marker = matches.next().ok_or("No marker here")?.id;
-        if matches.next().is_some() {
-            return Err("Multiple markers here".into());
-        }
+        let marker = {
+            let mut matches = editorial_markers(self.editable()?).filter(|m| m.position == at);
+            let first = matches.next().ok_or("No marker here")?;
+            if matches.next().is_some() {
+                return Err("Multiple markers here".into());
+            }
+            first.id
+        };
         self.apply(vec![Operation::RemoveMarker { marker }], self.selected)
     }
 
@@ -221,6 +233,9 @@ impl Timeline {
         self.clipboard
             .take_if(|copy| !copy.clips.same_after(&before, history.document(), None));
         self.segments = segments(history.document());
+        self.markers = editorial_markers(history.document())
+            .map(|m| m.position)
+            .collect();
         self.selected = self
             .selected
             .filter(|id| history.document().clip(*id).is_some());
@@ -480,6 +495,28 @@ mod tests {
         assert_eq!(timeline.document(), &original);
         assert!(timeline.dirty());
         assert_eq!(timeline.selected(), 3);
+    }
+
+    #[test]
+    fn editorial_markers_can_share_a_frame_with_tracking_metadata() {
+        let mut doc = sequence();
+        doc.markers[3].label = "__kinewright_reframe_subject_v1:track".into();
+        let (_dir, mut timeline) = open(&doc);
+        let at = TimeCode(155);
+        assert!(!timeline.markers.contains(&at));
+        assert!(timeline.remove_marker(at).is_err());
+        timeline.add_marker(at).unwrap();
+        assert_eq!(timeline.markers.last(), Some(&at));
+        assert!(
+            timeline
+                .document()
+                .markers
+                .iter()
+                .any(|m| m.id == MarkerId(156))
+        );
+        timeline.remove_marker(at).unwrap();
+        assert_eq!(timeline.document().as_ref(), &doc);
+        assert!(!timeline.markers.contains(&at));
     }
 
     #[test]
