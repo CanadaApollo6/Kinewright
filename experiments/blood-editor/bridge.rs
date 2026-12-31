@@ -422,6 +422,8 @@ query!(kw_selected, p, p.timeline.selected());
 query!(kw_dirty, p, p.timeline.dirty());
 query!(kw_can_undo, p, p.timeline.can_undo());
 query!(kw_can_redo, p, p.timeline.can_redo());
+query!(kw_delete, p, p.change(|t| t.delete(false)));
+query!(kw_ripple_delete, p, p.change(|t| t.delete(true)));
 query!(kw_undo, p, p.change(|t| t.execute(Command::Undo)));
 query!(kw_redo, p, p.change(|t| t.execute(Command::Redo)));
 query!(kw_save_copy, p, p.save_copy());

@@ -1,4 +1,6 @@
-use kinewright_core::{BatchError, ClipId, Document, Operation, TimeCode};
+use std::collections::{HashMap, HashSet};
+
+use kinewright_core::{BatchError, Clip, ClipId, Document, Operation, TimeCode, Track};
 
 #[derive(Clone, Copy)]
 pub(super) enum Edit {
@@ -6,6 +8,74 @@ pub(super) enum Edit {
     TrimIn,
     TrimOut,
     Move,
+}
+
+fn linked_members<'a>(
+    doc: &'a Document,
+    primary: &Clip,
+    aligned_duration: Option<TimeCode>,
+) -> Result<Vec<(&'a Track, &'a Clip)>, String> {
+    let mut group = Vec::new();
+    for track in &doc.tracks {
+        let mut members = track.clips.iter().filter(|member| {
+            member.id == primary.id || (primary.link.is_some() && member.link == primary.link)
+        });
+        let Some(member) = members.next() else {
+            continue;
+        };
+        if members.next().is_some() {
+            return Err("Multiple linked clips on one track".into());
+        }
+        if member.sample_audio().is_some() {
+            return Err("This recording needs sample editing".into());
+        }
+        if let Some(length) = aligned_duration
+            && (member.timeline_start != primary.timeline_start
+                || doc.clip_duration(member).map_err(|e| e.to_string())? != length)
+        {
+            return Err("Linked clips have different spans".into());
+        }
+        group.push((track, member));
+    }
+    Ok(group)
+}
+
+fn ripple_delete(doc: &Document, clip: ClipId) -> Result<Operation, String> {
+    let ripple = Operation::RippleDeleteClip { clip };
+    let shifted: HashSet<_> = ripple.indirect_span_edits(doc).into_iter().collect();
+    let mut links = HashMap::new();
+    for member in doc.tracks.iter().flat_map(|track| &track.clips) {
+        let Some(link) = member.link else { continue };
+        let moves = shifted.contains(&member.id);
+        if links
+            .insert(link, moves)
+            .is_some_and(|other| other != moves)
+        {
+            return Err("Ripple would move linked clips apart".into());
+        }
+    }
+    Ok(ripple)
+}
+
+pub(super) fn delete(doc: &Document, clip: ClipId, ripple: bool) -> Result<Vec<Operation>, String> {
+    let primary = doc.clip(clip).ok_or("Missing clip")?;
+    let length = doc.clip_duration(primary).map_err(|e| e.to_string())?;
+    let group = linked_members(doc, primary, ripple.then_some(length))?;
+    let clip_count: usize = doc.tracks.iter().map(|track| track.clips.len()).sum();
+    if group.len() == clip_count {
+        return Err("The timeline needs at least one clip".into());
+    }
+    let mut operations = group
+        .into_iter()
+        .filter(|(_, member)| member.id != clip)
+        .map(|(_, member)| Operation::DeleteClip { clip: member.id })
+        .collect::<Vec<_>>();
+    operations.push(if ripple {
+        ripple_delete(doc, clip)?
+    } else {
+        Operation::DeleteClip { clip }
+    });
+    Ok(operations)
 }
 
 pub(super) fn plan(
@@ -29,19 +99,8 @@ pub(super) fn plan(
     let mut selected = clip;
     let mut scratch = None;
     let mut after = Vec::new();
-    for track in &doc.tracks {
-        let mut members = track.clips.iter().filter(|member| {
-            member.id == clip || (primary.link.is_some() && member.link == primary.link)
-        });
-        let Some(member) = members.next() else {
-            continue;
-        };
-        if members.next().is_some() {
-            return Err("Multiple linked clips on one track".into());
-        }
-        if member.sample_audio().is_some() {
-            return Err("This recording needs sample editing".into());
-        }
+    let span = (!matches!(edit, Edit::Move)).then_some(length);
+    for (track, member) in linked_members(doc, primary, span)? {
         if matches!(edit, Edit::Move) {
             let to = member
                 .timeline_start
@@ -56,9 +115,6 @@ pub(super) fn plan(
                 to,
             });
             continue;
-        }
-        if member.timeline_start != primary.timeline_start || duration(member)? != length {
-            return Err("Linked clips have different spans".into());
         }
         if member.time_remap.is_some() && matches!(edit, Edit::TrimIn | Edit::TrimOut) {
             return Err("Cannot trim a speed curve".into());

@@ -1,7 +1,7 @@
 use std::{collections::HashMap, fs, io::Write, path::PathBuf, sync::Arc};
 
 use kinewright_core::{
-    BatchError, ClipContent, ClipId, Command, Document, OpError, TimeCode,
+    BatchError, ClipContent, ClipId, Command, Document, OpError, Operation, TimeCode,
     undo::{Error, History, RetentionPolicy, RoleBounds},
 };
 use kinewright_project::{bundle::BundleWriteAdmission, serialize_project_document};
@@ -95,7 +95,7 @@ impl Timeline {
             .map_or(0, |i| i + 1)
     }
 
-    pub fn edit(&mut self, edit: Edit, at: TimeCode) -> Result<(), String> {
+    fn edit_target(&self) -> Result<ClipId, String> {
         let clip = self.selected.ok_or("Select a clip")?;
         let doc = self.document();
         if !doc.lut_assets.is_empty()
@@ -104,7 +104,22 @@ impl Timeline {
         {
             return Err("External project assets require the original editor".into());
         }
-        let (operations, selected) = cut::plan(doc, clip, at, edit)?;
+        Ok(clip)
+    }
+
+    pub fn edit(&mut self, edit: Edit, at: TimeCode) -> Result<(), String> {
+        let (operations, selected) = cut::plan(self.document(), self.edit_target()?, at, edit)?;
+        self.apply(operations)?;
+        self.selected = Some(selected);
+        Ok(())
+    }
+
+    pub fn delete(&mut self, ripple: bool) -> Result<(), String> {
+        let operations = cut::delete(self.document(), self.edit_target()?, ripple)?;
+        self.apply(operations)
+    }
+
+    fn apply(&mut self, operations: Vec<Operation>) -> Result<(), String> {
         if self.history.is_none() {
             self.history = Some(
                 History::new(
@@ -115,9 +130,7 @@ impl Timeline {
                 .map_err(|e| e.to_string())?,
             );
         }
-        self.execute(Command::DoBatch(operations))?;
-        self.selected = Some(selected);
-        Ok(())
+        self.execute(Command::DoBatch(operations))
     }
 
     pub fn execute(&mut self, command: Command) -> Result<(), String> {
@@ -185,17 +198,157 @@ impl Timeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kinewright_core::{LinkId, Marker, MarkerId, TrackId};
     use kinewright_project::load_document;
+
+    fn open(doc: &Document) -> (tempfile::TempDir, Timeline) {
+        doc.validate().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Rush.kinewright");
+        fs::write(&path, serialize_project_document(doc).unwrap()).unwrap();
+        let source = BundleWriteAdmission::read(&path).unwrap();
+        let document = source.legacy_document().unwrap();
+        (dir, Timeline::new(source, Arc::new(document)))
+    }
+
+    fn sequence() -> Document {
+        let mut doc = cut::tests::linked();
+        doc.tracks[1].sync_lock = false;
+        let mut bed = doc.tracks[1].clone();
+        bed.id = TrackId(3);
+        bed.clips[0].id = ClipId(5);
+        bed.clips[0].link = None;
+        bed.clips[0].timeline_start = TimeCode(150);
+        for track in &mut doc.tracks {
+            let mut next = track.clips[0].clone();
+            next.id = ClipId(next.id.0 + 2);
+            next.link = Some(LinkId(2));
+            next.timeline_start = TimeCode(70);
+            track.clips.push(next);
+        }
+        doc.tracks.push(bed);
+        doc.duration = TimeCode(210);
+        doc.markers = [5, 45, 70, 155]
+            .map(|at| Marker {
+                id: MarkerId(at),
+                position: TimeCode(at as i64),
+                label: "Cue".into(),
+                color_token: 0,
+            })
+            .into();
+        doc
+    }
+
+    #[test]
+    fn deleting_linked_sound_saves_the_gap_or_one_ripple_as_one_edit() {
+        for (ripple, start, cues) in [(false, 70, [5, 45, 70, 155]), (true, 10, [5, 10, 45, 95])] {
+            let (dir, mut timeline) = open(&sequence());
+            let original = timeline.document().clone();
+            let source = dir.path().join("Rush.kinewright");
+            let bytes = fs::read(&source).unwrap();
+            timeline.select(3);
+            timeline.delete(ripple).unwrap();
+            assert_eq!(timeline.selected(), 0);
+            assert!(timeline.dirty() && timeline.can_undo());
+            let saved = timeline.save_copy().unwrap();
+            let (cut, _, _) = load_document(&saved).unwrap();
+            assert_eq!(&cut, timeline.document().as_ref());
+            assert_eq!(fs::read(&source).unwrap(), bytes);
+            assert_eq!(cut.tracks[2], original.tracks[2]);
+            for (track, id) in cut.tracks.iter().zip([3, 4]) {
+                let [clip] = track.clips.as_slice() else {
+                    panic!()
+                };
+                assert_eq!(clip.id, ClipId(id));
+                assert_eq!(clip.link, Some(LinkId(2)));
+                assert_eq!(clip.timeline_start, TimeCode(start));
+            }
+            let markers: Vec<_> = cut.markers.iter().map(|m| m.position.0).collect();
+            assert_eq!(markers, cues);
+            assert!(!timeline.dirty());
+            timeline.execute(Command::Undo).unwrap();
+            assert_eq!(timeline.document(), &original);
+            assert!(timeline.dirty() && !timeline.can_undo() && timeline.can_redo());
+            assert_eq!(timeline.selected(), 0);
+            timeline.select(3);
+            timeline.execute(Command::Redo).unwrap();
+            assert_eq!(timeline.document().as_ref(), &cut);
+            assert_eq!(timeline.selected(), 0);
+            assert!(!timeline.dirty() && !timeline.can_redo());
+        }
+    }
+
+    #[test]
+    fn deleting_an_unlinked_tail_shortens_the_timeline_and_keeps_other_tracks() {
+        let (_dir, mut timeline) = open(&sequence());
+        let original = timeline.document().clone();
+        timeline.select(5);
+        timeline.delete(false).unwrap();
+        let cut = timeline.document();
+        assert_eq!(cut.duration, TimeCode(130));
+        assert_eq!(cut.tracks[..2], original.tracks[..2]);
+        assert!(cut.tracks[2].clips.is_empty());
+        assert_eq!(timeline.segments.len(), 4);
+        assert_eq!(timeline.selected(), 0);
+    }
+
+    #[test]
+    fn ripple_refuses_broken_links_or_overlap_without_losing_selection_or_redo() {
+        let mut unequal = sequence();
+        unequal.tracks[1].sync_lock = true;
+        unequal.tracks[1].clips[0].source_range.end = TimeCode(129);
+        let mut overlap = sequence();
+        overlap.tracks[1].sync_lock = true;
+        overlap.tracks[2].sync_lock = true;
+        let mut earlier = overlap.tracks[2].clips[0].clone();
+        earlier.id = ClipId(6);
+        earlier.timeline_start = TimeCode(60);
+        overlap.tracks[2].clips.insert(0, earlier);
+        let mut across_cut = sequence();
+        across_cut.tracks[1].sync_lock = true;
+        across_cut.tracks[2].sync_lock = true;
+        across_cut.tracks[2].clips[0].timeline_start = TimeCode(65);
+        across_cut.tracks[2].clips[0].link = Some(LinkId(2));
+        across_cut.duration = TimeCode(130);
+        for doc in [sequence(), across_cut, unequal, overlap] {
+            let (_dir, mut timeline) = open(&doc);
+            let original = timeline.document().clone();
+            timeline.select(1);
+            timeline.delete(false).unwrap();
+            let gap = timeline.document().clone();
+            timeline.execute(Command::Undo).unwrap();
+            timeline.select(1);
+            assert!(timeline.delete(true).is_err());
+            assert_eq!(timeline.document(), &original);
+            assert_eq!(timeline.selected(), 1);
+            assert!(!timeline.dirty() && !timeline.can_undo() && timeline.can_redo());
+            assert!(timeline.save_copy().is_err());
+            timeline.execute(Command::Redo).unwrap();
+            assert_eq!(timeline.document(), &gap);
+        }
+    }
+
+    #[test]
+    fn delete_refuses_ambiguous_links_and_an_empty_timeline() {
+        let mut ambiguous = sequence();
+        ambiguous.tracks[0].clips[1].link = Some(LinkId(1));
+        for doc in [ambiguous, cut::tests::linked()] {
+            let (_dir, mut timeline) = open(&doc);
+            assert!(timeline.delete(false).is_err());
+            timeline.select(1);
+            for ripple in [false, true] {
+                assert!(timeline.delete(ripple).is_err());
+                assert_eq!(timeline.selected(), 1);
+                assert!(!timeline.dirty() && !timeline.can_undo());
+            }
+        }
+    }
 
     #[test]
     fn copies_preserve_the_source_and_undo_tracks_the_last_saved_cut() {
-        let dir = tempfile::tempdir().unwrap();
+        let (dir, mut timeline) = open(&cut::tests::linked());
         let path = dir.path().join("Rush.kinewright");
-        let original = serialize_project_document(&cut::tests::linked()).unwrap();
-        fs::write(&path, &original).unwrap();
-        let source = BundleWriteAdmission::read(&path).unwrap();
-        let document = source.legacy_document().unwrap();
-        let mut timeline = Timeline::new(source, Arc::new(document));
+        let original = fs::read_to_string(&path).unwrap();
         assert!(timeline.save_copy().is_err());
         timeline.select(1);
         timeline.edit(Edit::Split, TimeCode(30)).unwrap();
