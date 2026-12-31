@@ -136,10 +136,6 @@ pub(super) fn delete(doc: &Document, clip: ClipId, ripple: bool) -> Result<Vec<O
     let primary = doc.clip(clip).ok_or("Missing clip")?;
     let length = doc.clip_duration(primary).map_err(|e| e.to_string())?;
     let group = linked_members(doc, primary, ripple.then_some(length))?;
-    let clip_count: usize = doc.tracks.iter().map(|track| track.clips.len()).sum();
-    if group.len() == clip_count {
-        return Err("The timeline needs at least one clip".into());
-    }
     let mut operations = group
         .into_iter()
         .filter(|(_, member)| member.id != clip)

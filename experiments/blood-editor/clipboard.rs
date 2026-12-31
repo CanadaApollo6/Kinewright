@@ -39,7 +39,7 @@ impl Clipboard {
     }
 
     pub fn plan(&self, doc: &Document, at: TimeCode) -> Result<(Vec<Operation>, ClipId), String> {
-        let start = if at.0 == doc.duration.0 - 1 {
+        let start = if doc.duration == TimeCode::ZERO || at.0 == doc.duration.0 - 1 {
             doc.duration
         } else {
             at.checked_sub(self.offset).ok_or("Invalid position")?
@@ -190,6 +190,21 @@ mod tests {
     }
 
     #[test]
+    fn cutting_the_only_pair_and_pasting_into_empty_tracks_keeps_sync() {
+        let mut timeline = Timeline::new(BundleWriteAdmission::default(), Arc::new(linked()));
+        timeline.select(2);
+        timeline.cut().unwrap();
+        assert!(timeline.segments.is_empty());
+        timeline.paste(TimeCode::ZERO).unwrap();
+        let cut = timeline.document();
+        assert_eq!(cut.tracks[0].clips[0].timeline_start, TimeCode::ZERO);
+        assert_eq!(cut.tracks[1].clips[0].timeline_start, TimeCode::ZERO);
+        assert_eq!(cut.duration, TimeCode(60));
+        assert_eq!(timeline.selected(), 2);
+        cut.validate().unwrap();
+    }
+
+    #[test]
     fn a_refused_cut_keeps_the_previous_pair_on_the_clipboard() {
         let mut timeline = Timeline::new(BundleWriteAdmission::default(), Arc::new(linked()));
         timeline.select(1);
@@ -197,9 +212,24 @@ mod tests {
         timeline.cut().unwrap();
         assert_eq!(timeline.selected(), 0);
         assert_eq!(timeline.document().duration, TimeCode(30));
-        timeline.select(2);
-        assert!(timeline.cut().is_err());
-        assert_eq!(timeline.selected(), 2);
+        timeline.select(1);
+        timeline.edit(Edit::Split, TimeCode(20)).unwrap();
+        let clips = timeline
+            .document()
+            .tracks
+            .iter()
+            .flat_map(|track| track.clips.iter().map(|clip| clip.id))
+            .collect();
+        timeline
+            .execute(Command::Do(Operation::LinkClips { clips }))
+            .unwrap();
+        timeline.select(1);
+        assert_eq!(
+            timeline.cut().unwrap_err(),
+            "Multiple linked clips on one track"
+        );
+        timeline.execute(Command::Undo).unwrap();
+        timeline.execute(Command::Undo).unwrap();
         timeline.paste(TimeCode(29)).unwrap();
         assert_eq!(timeline.document().duration, TimeCode(70));
         for track in &timeline.document().tracks {

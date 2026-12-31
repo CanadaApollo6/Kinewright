@@ -1,13 +1,19 @@
 mod append;
 mod clipboard;
 mod cut;
+mod import;
+mod ingest;
 mod painter;
 mod picture;
+mod placement;
+mod source;
 mod surface;
 mod timeline;
 
 use cut::Edit;
+use import::Import;
 use picture::Picture;
+use source::Source;
 use std::{
     cell::RefCell,
     env,
@@ -19,7 +25,8 @@ use timeline::Timeline;
 
 use crossbeam_channel::Receiver;
 use kinewright_core::{
-    Command, MediaError, MediaEvent, MediaKind, Playback, PreviewFrame, TimeCode, TrackKind,
+    Analysis, Command, Document, MediaError, MediaEvent, MediaKind, Playback, PreviewFrame,
+    TimeCode, TrackKind, VisualAssetResult,
 };
 use kinewright_media::{DisplaySession, FfmpegMediaEngine, GpuContext, SessionMedia};
 use kinewright_project::bundle::BundleWriteAdmission;
@@ -68,10 +75,13 @@ struct Player {
     gpu: GpuContext,
     uploads: usize,
     timeline: Timeline,
+    source: Option<Source>,
+    importing: Option<Import>,
     notice: String,
     media: Arc<SessionMedia>,
     frames: Receiver<PreviewFrame>,
     events: Receiver<MediaEvent>,
+    visuals: Receiver<VisualAssetResult>,
     name: String,
     position: i64,
     playing: bool,
@@ -88,7 +98,18 @@ impl Drop for Player {
         // Media shutdown waits for all display leases, including the last paused picture.
         self.picture.take();
         self.display.take();
+        if let Some(job) = self.importing.take() {
+            job.cancel();
+            job.finish();
+        }
     }
+}
+
+fn project_name(path: &std::path::Path) -> String {
+    path.file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
 }
 
 impl Player {
@@ -99,13 +120,21 @@ impl Player {
             return Err("KINEWRIGHT_DECODER must be ffmpeg or smear".into());
         }
         eprintln!("Decoder {decoder}");
-        let path = PathBuf::from(env::var_os("KINEWRIGHT_PROJECT").ok_or("Missing project path")?);
-        let admission = BundleWriteAdmission::read(&path).map_err(|e| e.to_string())?;
-        let document = Arc::new(admission.legacy_document().map_err(|e| e.to_string())?);
+        let (admission, document, name) = if env::var_os("KINEWRIGHT_NEW").is_some() {
+            (
+                BundleWriteAdmission::new_document(),
+                ingest::project(&[])?,
+                "Untitled".into(),
+            )
+        } else {
+            let path =
+                PathBuf::from(env::var_os("KINEWRIGHT_PROJECT").ok_or("Missing project path")?);
+            let admission = BundleWriteAdmission::read(&path).map_err(|e| e.to_string())?;
+            let document = admission.legacy_document().map_err(|e| e.to_string())?;
+            (admission, document, project_name(&path))
+        };
         document.validate().map_err(|e| e.to_string())?;
-        if document.duration.0 <= 0 {
-            return Err("The timeline is empty".into());
-        }
+        let document = Arc::new(document);
         let grant = admission
             .legacy_media()
             .ok_or("Local media access refused")?;
@@ -120,13 +149,26 @@ impl Player {
         let media = engine.legacy_media(grant, document.clone());
         let frames = media.frames();
         let events = media.events();
+        let visuals = media.visual_asset_results();
         media.set_document(document.clone());
         media.set_monitor_gain_tenth_db(MUTED_GAIN);
-        media.request_frame(TimeCode(0));
+        if document.duration > TimeCode::ZERO {
+            media.request_frame(TimeCode::ZERO);
+        }
+        let importing = if admission.source().is_none() {
+            let paths: Vec<_> = env::args_os().skip(1).map(PathBuf::from).collect();
+            if paths.is_empty() {
+                None
+            } else {
+                Some(Import::begin(media.clone(), document.clone(), paths)?)
+            }
+        } else {
+            None
+        };
         let timeline = Timeline::new(admission, document.clone());
         eprintln!(
             "Opened {} ({} frames, {} tracks, {} clips)",
-            path.display(),
+            name,
             document.duration.0,
             document.tracks.len(),
             timeline.segments.len()
@@ -136,19 +178,18 @@ impl Player {
                 .as_ref()
                 .map(|_| Cadence::new(document.fps, gpu.device.adapter_info().device_type)),
             timeline,
+            source: None,
             notice: String::new(),
             media,
             frames,
             events,
+            visuals,
             picture: None,
             display,
             gpu,
             uploads: 0,
-            name: path
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
+            name,
+            importing,
             position: 0,
             playing: false,
             looping: env::var_os("KINEWRIGHT_LOOP").is_some_and(|v| v == "1"),
@@ -171,7 +212,7 @@ impl Player {
     }
 
     fn change(&mut self, action: impl FnOnce(&mut Timeline) -> Result<(), String>) -> bool {
-        self.change_at(self.position, action)
+        self.change_at(self.program_position(), action)
     }
 
     fn change_at(
@@ -182,13 +223,8 @@ impl Player {
         if !self.attempt(action) {
             return false;
         }
-        if self.playing {
-            self.media.pause();
-            self.playing = false;
-        }
-        self.picture = None;
-        self.media.set_document(self.timeline.document().clone());
-        self.seek(at);
+        self.source = None;
+        self.switch_view(at);
         if self.trace {
             eprintln!(
                 "Edited clips={} selected={} duration={} dirty={}",
@@ -201,30 +237,218 @@ impl Player {
         true
     }
 
-    fn save_copy(&mut self) -> bool {
-        match self.timeline.save_copy() {
+    fn program_position(&self) -> i64 {
+        self.source
+            .as_ref()
+            .map_or(self.position, |s| s.destination)
+    }
+
+    fn active_document(&self) -> &Arc<Document> {
+        self.source
+            .as_ref()
+            .map_or_else(|| self.timeline.document(), |s| &s.view)
+    }
+
+    fn switch_view(&mut self, at: i64) {
+        if self.playing {
+            self.media.pause();
+            self.playing = false;
+        }
+        self.picture = None;
+        self.media.set_document(self.active_document().clone());
+        if self.cadence.is_some() {
+            self.cadence = Some(Cadence::new(
+                self.active_document().fps,
+                self.gpu.device.adapter_info().device_type,
+            ));
+        }
+        self.seek(at);
+    }
+
+    fn cue(&mut self, number: u64, frame: i64) -> Result<(), String> {
+        let destination = self.program_position();
+        let at = if number == 0 {
+            self.source = None;
+            destination
+        } else {
+            let asset = self
+                .timeline
+                .document()
+                .media_pool
+                .get(number as usize - 1)
+                .ok_or("Missing source")?;
+            self.source = Some(Source::cue(asset, destination)?);
+            frame
+        };
+        if self.trace {
+            if number == 0 {
+                eprintln!("Program");
+            } else {
+                eprintln!("Source {number}");
+            }
+        }
+        self.switch_view(at);
+        if let Some(source) = &mut self.source {
+            let asset = &source.view.media_pool[0];
+            let epoch = self.media.stamp().epoch;
+            if asset.kind == MediaKind::Audio
+                && asset.source_fingerprint.is_verified()
+                && self.media.request_waveform(asset.clone(), epoch)
+            {
+                source.request = Some(epoch);
+            }
+        }
+        self.notice.clear();
+        Ok(())
+    }
+
+    fn place(
+        &mut self,
+        mode: placement::Mode,
+        start: u64,
+        end: u64,
+        video: u64,
+        audio: u64,
+    ) -> bool {
+        let Some(source) = &self.source else {
+            self.notice = "Choose a source".into();
+            return false;
+        };
+        let asset = source.asset;
+        let at = match mode {
+            placement::Mode::Append => self.timeline.document().duration.0,
+            _ => source.destination,
+        };
+        let end = if let Some(still) = source
+            .view
+            .asset(asset)
+            .filter(|a| a.kind == MediaKind::Image)
+        {
+            still.duration
+        } else {
+            TimeCode(end as i64)
+        };
+        let marks = TimeCode(start as i64)..end;
+        self.change_at(at, |timeline| {
+            timeline.place(asset, marks, TimeCode(at), (video, audio), mode)
+        })
+    }
+
+    fn import(&mut self) -> u64 {
+        if self.importing.is_some() {
+            return 0;
+        }
+        if self.playing {
+            self.seek(self.position);
+        }
+        let paths = rfd::FileDialog::new()
+            .set_title("Import media")
+            .pick_files()
+            .unwrap_or_default();
+        if paths.is_empty() {
+            return 0;
+        }
+        match Import::begin(self.media.clone(), self.timeline.document().clone(), paths) {
+            Ok(job) => {
+                self.importing = Some(job);
+                1
+            }
+            Err(error) => {
+                self.notice = error;
+                2
+            }
+        }
+    }
+
+    fn poll_import(&mut self) -> u64 {
+        let Some(job) = self.importing.take_if(|job| job.finished()) else {
+            return 0;
+        };
+        let Some(result) = job.finish() else {
+            eprintln!("Import cancelled");
+            return 3;
+        };
+        let count = self.timeline.document().media_pool.len();
+        if self.change(|timeline| timeline.add_media(result?)) {
+            let mut video = false;
+            let mut image = false;
+            for asset in &self.timeline.document().media_pool[count..] {
+                if asset.assumed_from.is_some() {
+                    if asset.kind == kinewright_core::MediaKind::Image {
+                        image = true;
+                    } else {
+                        video = true;
+                    }
+                }
+            }
+            self.notice = match (video, image) {
+                (true, true) => "Assumed Rec.709 video and sRGB stills",
+                (true, false) => "Assumed Rec.709 video",
+                (false, true) => "Assumed sRGB stills",
+                _ => "",
+            }
+            .into();
+            if !self.notice.is_empty() {
+                eprintln!("{}", self.notice);
+            }
+            eprintln!(
+                "Imported media pool={}",
+                self.timeline.document().media_pool.len()
+            );
+            1
+        } else {
+            2
+        }
+    }
+
+    fn save_copy(&mut self) -> u64 {
+        let first = self.timeline.needs_path();
+        let result = if first {
+            let Some(mut path) = rfd::FileDialog::new()
+                .set_title("Save project")
+                .set_file_name("Untitled.kinewright")
+                .add_filter("Project", &["kinewright"])
+                .save_file()
+            else {
+                return 2;
+            };
+            if path.extension().is_none_or(|ext| ext != "kinewright") {
+                path.add_extension("kinewright");
+            }
+            self.timeline.save_first(&path).map(|()| path)
+        } else {
+            self.timeline.save_copy()
+        };
+        match result {
             Ok(path) => {
+                if first {
+                    self.name = project_name(&path);
+                }
                 eprintln!("Saved {}", path.display());
                 self.notice = format!(
                     "Saved {}",
                     path.file_name().unwrap_or_default().to_string_lossy()
                 );
-                true
+                1
             }
             Err(error) => {
                 eprintln!("Save failed: {error}");
                 self.notice = format!("Save failed: {error}");
-                false
+                0
             }
         }
     }
 
     fn seek(&mut self, at: i64) {
         self.failed = false;
-        self.position = at.clamp(0, self.timeline.document().duration.0 - 1);
+        let duration = self.active_document().duration.0;
+        self.position = at.clamp(0, (duration - 1).max(0));
         if self.playing {
             self.media.pause();
             self.playing = false;
+        }
+        if duration == 0 {
+            return;
         }
         self.media.seek(TimeCode(self.position));
         self.media.request_frame(TimeCode(self.position));
@@ -234,7 +458,10 @@ impl Player {
     }
 
     fn play(&mut self) {
-        if self.position >= self.timeline.document().duration.0 - 1 {
+        if self.active_document().duration == TimeCode::ZERO {
+            return;
+        }
+        if self.position >= self.active_document().duration.0 - 1 {
             self.position = 0;
         }
         self.failed = false;
@@ -258,12 +485,21 @@ impl Player {
 
     fn update(&mut self) -> bool {
         let stamp = self.media.stamp();
+        for result in self.visuals.try_iter() {
+            if let VisualAssetResult::Waveform(wave) = result
+                && let Some(source) = &mut self.source
+            {
+                source.receive_waveform(&wave);
+            }
+        }
         let mut restart_audio = false;
         for event in self.events.try_iter() {
             match event {
                 MediaEvent::StampedError(s, _) if !s.is_current(stamp) => (),
                 MediaEvent::Error(MediaError::Backend(message))
-                    if message == "audio output stream failed" && !self.playing =>
+                    if message == "audio output stream failed"
+                        && (!self.playing
+                            || self.media.position() >= self.active_document().duration) =>
                 {
                     eprintln!("Audio output stream failed after playback stopped");
                 }
@@ -286,7 +522,7 @@ impl Player {
                 _ => (),
             }
         }
-        if self.failed {
+        if self.failed || self.active_document().duration == TimeCode::ZERO {
             self.frames.try_iter().for_each(drop);
             drop(self.display.as_ref().and_then(DisplaySession::reserve));
             return false;
@@ -294,7 +530,7 @@ impl Player {
         if self.playing {
             let at = self.media.position().0;
             if !restart_audio
-                && at < self.timeline.document().duration.0 - 1
+                && at < self.active_document().duration.0 - 1
                 && let Some(cadence) = &mut self.cadence
                 && cadence.waiting(at, Instant::now())
                 && self.picture.as_ref().is_some_and(|p| {
@@ -305,11 +541,11 @@ impl Player {
             }
             self.position = at;
         }
-        if self.position >= self.timeline.document().duration.0 {
+        if self.position >= self.active_document().duration.0 {
             if self.looping && !self.failed {
                 self.play();
             } else {
-                self.seek(self.timeline.document().duration.0 - 1);
+                self.seek(self.active_document().duration.0 - 1);
             }
             return false;
         }
@@ -437,7 +673,31 @@ query!(kw_assets, p, p.timeline.document().media_pool.len());
 query!(kw_markers, p, p.timeline.markers.len());
 query!(kw_playing, p, p.playing);
 query!(kw_looping, p, p.looping);
-query!(kw_position, p, p.position);
+query!(kw_position, p, p.program_position());
+query!(kw_cursor, p, p.position);
+query!(kw_view_length, p, p.active_document().duration.0);
+query!(kw_view_width, p, p.active_document().resolution.0);
+query!(kw_view_height, p, p.active_document().resolution.1);
+query!(kw_view_num, p, p.active_document().fps.numerator());
+query!(kw_view_den, p, p.active_document().fps.denominator());
+query!(
+    kw_waveform_len,
+    p,
+    p.source.as_ref().map_or(0, |s| s.waveform.len())
+);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_amplitude(index: u64) -> u64 {
+    with_player(|p| {
+        p.source
+            .as_ref()
+            .and_then(|s| s.waveform.get(index as usize))
+            .copied()
+            .unwrap_or_default()
+            .into()
+    })
+}
+
 query!(kw_error, p, p.failed);
 query!(kw_update, p, p.update());
 query!(kw_painted, p, p.painted);
@@ -454,20 +714,33 @@ query!(kw_ripple_delete, p, p.change(|t| t.delete(true)));
 query!(kw_copy_clips, p, p.attempt(Timeline::copy));
 query!(kw_cut, p, p.change(Timeline::cut));
 query!(kw_paste, p, {
-    let at = TimeCode(p.position);
+    let at = TimeCode(p.program_position());
     p.change(|t| t.paste(at))
 });
 query!(kw_add_marker, p, {
-    let at = TimeCode(p.position);
+    let at = TimeCode(p.program_position());
     p.change(|t| t.add_marker(at))
 });
 query!(kw_remove_marker, p, {
-    let at = TimeCode(p.position);
+    let at = TimeCode(p.program_position());
     p.change(|t| t.remove_marker(at))
 });
 query!(kw_undo, p, p.change(|t| t.execute(Command::Undo)));
 query!(kw_redo, p, p.change(|t| t.execute(Command::Redo)));
 query!(kw_save_copy, p, p.save_copy());
+query!(kw_needs_path, p, p.timeline.needs_path());
+query!(kw_import, p, p.import());
+query!(kw_importing, p, p.importing.is_some());
+query!(kw_poll_import, p, p.poll_import());
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_cancel_import() {
+    with_player(|p| {
+        if let Some(job) = &p.importing {
+            job.cancel();
+        }
+    })
+}
 
 macro_rules! clip_edit {
     ($name:ident, $edit:expr) => {
@@ -604,6 +877,31 @@ pub extern "C" fn kw_asset_kind(index: u64) -> u64 {
             MediaKind::AudioVideo => 3,
             MediaKind::Image => 4,
         }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_cue(number: u64, at: u64) -> u64 {
+    with_player(|p| match p.cue(number, at as i64) {
+        Ok(()) => 1,
+        Err(error) => {
+            eprintln!("Preview refused: {error}");
+            p.notice = error;
+            0
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_place(mode: u64, start: u64, end: u64, video: u64, audio: u64) -> u64 {
+    with_player(|p| {
+        let mode = match mode {
+            0 => placement::Mode::Append,
+            1 => placement::Mode::Insert,
+            2 => placement::Mode::Overwrite,
+            _ => return 0,
+        };
+        p.place(mode, start, end, video, audio) as u64
     })
 }
 

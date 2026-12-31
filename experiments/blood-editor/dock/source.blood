@@ -1,0 +1,243 @@
+namespace dock
+
+@derive(Copy, Eq) enum Mark { In, Out, Clear }
+@derive(Copy, Eq) enum Placement { Append, Insert, Overwrite }
+
+@derive(Copy, Eq) struct Take {
+    cursor: u64 = 0
+    start: u64 = 0
+    end: u64 = 0
+    video: u64 = 0
+    audio: u64 = 0
+}
+
+struct Deck {
+    take: Take = Take {}
+    length: u64 = 0
+    rate: u64 = 1
+    width: u64 = 1
+    height: u64 = 1
+    peaks: Vec<u64> = []
+}
+
+fn marked(t: Take, length: u64, mark: Mark) -> Take {
+    let take = t
+    match mark {
+        .In => {
+            take.start = t.cursor
+            if t.cursor >= t.end { take.end = length }
+        }
+        .Out => {
+            take.end = t.cursor + 1
+            if t.cursor < t.start { take.start = 0 }
+        }
+        .Clear => { take.start = 0; take.end = length }
+    }
+    take
+}
+
+fn tracks(lanes: Vec<bool>, audio: bool) -> u64 {
+    let count = 0u64
+    for lane in lanes { if lane == audio { count += 1 } }
+    count
+}
+
+fn can_route(s: Editor, audio: bool) -> bool {
+    let kind = s.bin.assets[s.bin.current].kind
+    (if audio { kind == 2 || kind == 3 } else { kind == 1 || kind == 3 || kind == 4 }) && tracks(s.lanes, audio) > 0
+}
+
+fn route_next(mut s: Editor, audio: bool) {
+    if !can_route(s, audio) { return }
+    let count = tracks(s.lanes, audio)
+    let other = if audio { s.deck.take.video } else { s.deck.take.audio }
+    let current = if audio { s.deck.take.audio } else { s.deck.take.video }
+    let next = if current < count { current + 1 } else if other == 0 { 1u64 } else { 0u64 }
+    if audio { s.deck.take.audio = next } else { s.deck.take.video = next }
+}
+
+fn remember_source(mut s: Editor) {
+    if s.source {
+        s.bin.takes.set(s.bin.current, s.deck.take) ?? ()
+    }
+}
+
+fn show_program(mut s: Editor) needs { Media } {
+    if !s.source { return }
+    remember_source(mut s)
+    let _ = Media.cue(0, 0)
+    s.source = false
+    s.playing = false
+    s.failed = false
+    s.image = ui.ImageId.none()
+    s.notice = ""
+}
+
+fn cue(mut s: Editor, index: u64) needs { Media } {
+    if index >= s.bin.assets.len() { return }
+    remember_source(mut s)
+    let take = s.bin.takes[index]
+    if Media.cue(index + 1, take.cursor) == 0 {
+        s.refused = true
+        s.notice = label(Media.clips() + 1)
+        return
+    }
+    s.bin.current = index
+    s.bin.shown = true
+    s.source = true
+    s.image = ui.ImageId.none()
+    s.playing = false
+    s.failed = false
+    s.notice = ""
+    let length = Media.view_length()
+    let den = Media.view_den()
+    if take.end == 0 {
+        take.end = length
+        if can_route(s, false) { take.video = 1 }
+        if can_route(s, true) { take.audio = 1 }
+    }
+    s.deck = Deck {
+        length, take,
+        rate: std.num.max<u64>(1, (Media.view_num() + den / 2) / den),
+        width: Media.view_width(), height: Media.view_height()
+    }
+}
+
+fn browse_source(mut s: Editor, action: Browse) needs { Media } {
+    if action == .Toggle {
+        show_program(mut s)
+        browse(mut s.bin, action)
+        return
+    }
+    if !s.bin.shown { return }
+    let before = s.bin.current
+    browse(mut s.bin, action)
+    if action is .Pick(_) || (s.source && before != s.bin.current) {
+        let index = s.bin.current
+        s.bin.current = before
+        cue(mut s, index)
+    }
+}
+
+fn can_place(s: Editor, mode: Placement) -> bool {
+    s.source && can_append(s) && (s.deck.take.video != 0 || s.deck.take.audio != 0)
+        && (mode == .Append || s.bin.assets[s.bin.current].kind != 4)
+}
+
+fn place(mut s: Editor, mode: Placement) needs { Media, Editing, Library } {
+    if !can_place(s, mode) { return }
+    let tag = match mode { .Append => 0u64, .Insert => 1u64, .Overwrite => 2u64 }
+    let take = s.deck.take
+    if Editing.place(tag, take.start, take.end, s.deck.take.video, s.deck.take.audio) == 0 {
+        s.refused = true
+        s.notice = label(Media.clips() + 1)
+        return
+    }
+    s.notice = ""
+    refresh(mut s)
+    s.viewport = follow_view(s.viewport, s.duration, s.at)
+}
+
+fn cursor(s: Editor) -> u64 { if s.source { s.deck.take.cursor } else { s.at } }
+fn length(s: Editor) -> u64 { if s.source { s.deck.length } else { s.duration } }
+fn current_rate(s: Editor) -> u64 { if s.source { s.deck.rate } else { fps(s) } }
+
+fn source_tools(s: Editor, mut v: ui.View<Msg>, width: f32) {
+    let moving = s.bin.assets[s.bin.current].kind != 4
+    tool(mut v, "in", "In", moving, .Mark(.In))
+    tool(mut v, "out", "Out", moving, .Mark(.Out))
+    tool(mut v, "clear", "Clear", moving && (s.deck.take.start > 0 || s.deck.take.end < s.deck.length), .Mark(.Clear))
+    v.spacer("time-gap", .Fill, .Fixed(1.0))
+    if width >= 850.0 {
+        words(mut v, "target", "At  ${tc(s.at, fps(s))}", 12.0, ui.FACE_MONO, 0xFF9774)
+        v.spacer("target-gap", .Fill, .Fixed(1.0))
+    }
+    if can_route(s, false) {
+        button(mut v, "video", if s.deck.take.video == 0 { "V–" } else { "V${s.deck.take.video}" }, s.deck.take.video > 0, false, .Route(false))
+    }
+    if can_route(s, true) {
+        button(mut v, "audio", if s.deck.take.audio == 0 { "A–" } else { "A${s.deck.take.audio}" }, s.deck.take.audio > 0, false, .Route(true))
+    }
+    v.spacer("patch-gap", .Fill, .Fixed(1.0))
+    tool(mut v, "insert", "Insert", can_place(s, .Insert), .Place(.Insert))
+    tool(mut v, "overwrite", "Overwrite", can_place(s, .Overwrite), .Place(.Overwrite))
+    tool(mut v, "append", "Append", can_place(s, .Append), .Place(.Append))
+    if width >= 1080.0 {
+        v.spacer("save-gap", .Fixed(12.0), .Fixed(1.0))
+        tool(mut v, "save", if s.needs_path { "Save" } else { "Save copy" }, s.dirty, .Save)
+    }
+}
+
+fn scrub_source(mut v: ui.View<Msg>, gesture: Gesture) {
+    v.on_input { move e => match e.kind {
+        .Down { button: .Left, .. } => .Send(.SourceSeek(e.x, e.rect.w))
+        .Move if gesture is .Scrub(_) => .Send(.SourceSeek(e.x, e.rect.w))
+        .Up { button: .Left } => .Send(.Release(e.x, false))
+        .Cancel => .Send(.Abort)
+        _ => .Pass
+    } }
+}
+
+fn waveform(s: Editor, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let take = s.deck.take
+    let count = s.deck.peaks.len()
+    let scale = w / count.to_f32()
+    let span = visible(.Fit, s.deck.length)
+    let left = frame_x(span, take.start, w)
+    let right = frame_x(span, take.end, w)
+    v.stack("waveform", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        rect(mut v, left, 0.0, right - left, h, 0x122422, 0.0)
+        rect(mut v, 0.0, h * 0.5, w, 1.0, 0x38514F, 0.0)
+        for i in 0u64..count {
+            let x = i.to_f32() * scale
+            let amplitude = std.num.max<f32>(1.0, s.deck.peaks[i].to_f32() * h * 0.45 / 32768.0)
+            let color = if x < left || x >= right { 0x4B6264u32 } else { MINT }
+            rect(mut v, x, h * 0.5 - amplitude, std.num.max<f32>(1.0, scale - 0.8), amplitude * 2.0, color, 0.0)
+        }
+        rect(mut v, frame_x(span, take.cursor, w), 0.0, 2.0, h, 0xFF9774, 0.0)
+    }
+}
+
+fn source_monitor(s: Editor, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let take = s.deck.take
+    let rate = s.deck.rate
+    let style = v.style(ui.Style { bg: .Some(ink(WELL)), clip_children: true })
+    v.col("source", ui.Box { style, w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        let pad = v.style(ui.Style { pad: ui.Insets.xy(14.0, 0.0) })
+        v.row("details", ui.Box { style: pad, h: .Fixed(30.0), gap: 10.0, align: .Center }) { mut v =>
+            words(mut v, "source", "Source", 12.0, ui.FACE_SEMIBOLD, MINT)
+            let moving = s.bin.assets[s.bin.current].kind != 4
+            let show_length = moving && w >= 720.0
+            let reserved = if show_length { 440.0 } else if moving { 314.0 } else { 90.0 }
+            let name = ui.tokens.fit(s.bin.assets[s.bin.current].name, ((w - reserved) / 8.0).to_u64(), .Middle)
+            v.text_box("name", name, .Fill, .Hug, v.style(ui.Style {
+                color: .Some(ink(INK)), font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+            }))
+            if show_length {
+                words(mut v, "duration", tc(take.end - take.start, rate), 11.5, ui.FACE_MONO, MINT)
+            }
+            if moving {
+                words(mut v, "start", "In  ${tc(take.start, rate)}", 11.5, ui.FACE_MONO, DIM)
+                words(mut v, "end", "Out  ${tc(take.end - 1, rate)}", 11.5, ui.FACE_MONO, DIM)
+            }
+        }
+        if !s.failed && s.deck.peaks.len() > 0 {
+            waveform(s, mut v, w, h - 54.0)
+            scrub_source(mut v, s.gesture)
+        } else {
+            program(s, mut v, w, h - 54.0)
+        }
+        v.stack("scrub", ui.Box { w: .Fixed(w), h: .Fixed(24.0) }) { mut v =>
+            let span = visible(.Fit, s.deck.length)
+            let x = frame_x(span, take.start, w)
+            let y = frame_x(span, take.end, w)
+            let cursor = frame_x(span, take.cursor, w)
+            rect(mut v, 0.0, 6.0, w, 10.0, 0x383D49, 0.0)
+            rect(mut v, x, 6.0, y - x, 10.0, 0x326B60, 0.0)
+            rect(mut v, x, 4.0, 2.0, 14.0, MINT, 0.0)
+            rect(mut v, y - 2.0, 4.0, 2.0, 14.0, MINT, 0.0)
+            rect(mut v, cursor, 1.0, 2.0, 20.0, 0xFF9774, 0.0)
+        }
+        scrub_source(mut v, s.gesture)
+    }
+}

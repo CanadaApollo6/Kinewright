@@ -5,6 +5,7 @@ namespace dock
 @derive(Copy, Eq) struct FrameRange { first: u64, span: u64 }
 
 fn visible(view: Viewport, duration: u64) -> FrameRange {
+    if duration == 0 { return FrameRange { first: 0, span: 1 } }
     match view {
         .Fit => FrameRange { first: 0, span: duration }
         .Window(first, length) => {
@@ -61,7 +62,7 @@ fn pan_view(r: FrameRange, duration: u64, delta: f32) -> Viewport {
 }
 
 fn follow_view(view: Viewport, duration: u64, at: u64) -> Viewport {
-    if view == .Fit { return .Fit }
+    if view == .Fit || duration == 0 { return .Fit }
     let r = visible(view, duration)
     if at >= r.first && at < r.first + r.span { return view }
     let quarter = r.span / 4

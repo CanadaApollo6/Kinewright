@@ -2,6 +2,8 @@ namespace dock
 
 test "the visible window stays inside a shortened project" {
     let view: Viewport = .Window(80, 20)
+    assert visible(view, 0) == FrameRange { first: 0, span: 1 }
+    assert follow_view(view, 0, 0) == .Fit
     assert visible(view, 90) == FrameRange { first: 70, span: 20 }
     assert visible(view, 1) == FrameRange { first: 0, span: 1 }
     assert visible(view, 120) == FrameRange { first: 80, span: 20 }

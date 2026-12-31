@@ -1,0 +1,38 @@
+namespace dock
+
+test "source marks include the displayed frame and reset only a crossed mark" {
+    let t = Take { cursor: 8, start: 4, end: 10, video: 2, audio: 1 }
+    let one = marked(marked(t, 10, .In), 10, .Out)
+    assert one.start == 8 && one.end == 9
+    one.cursor = 9
+    let last = marked(one, 10, .In)
+    assert last.start == 9 && last.end == 10
+    last.cursor = 2
+    let earlier = marked(last, 10, .Out)
+    assert earlier.start == 0 && earlier.end == 3
+    assert marked(earlier, 10, .Clear) == Take { cursor: 2, end: 10, video: 2, audio: 1 }
+}
+
+test "source routing remembers a sound-only take without losing the destination" {
+    let s = Editor {
+        project: "", width: 1920, height: 1080, duration: 80, num: 25, den: 1,
+        lanes: [false, false, true, true], segments: [], image: ui.ImageId.none(),
+        source: true, at: 40
+    }
+    s.bin.shown = true
+    s.bin.assets.push(Asset { name: "Take", kind: 3 })
+    s.bin.takes.push(Take {})
+    s.deck.take = Take { cursor: 5, start: 3, end: 20, video: 1, audio: 1 }
+    route_next(mut s, false)
+    assert s.deck.take.video == 2
+    route_next(mut s, false)
+    route_next(mut s, true)
+    assert can_place(s, .Insert) && s.deck.take.video == 0 && s.deck.take.audio == 2
+    route_next(mut s, true)
+    assert s.deck.take.audio == 1
+    remember_source(mut s)
+    assert s.bin.takes[0] == s.deck.take
+    assert cursor(s) == 5 && s.at == 40
+    s.source = false
+    assert cursor(s) == 40 && !can_place(s, .Insert)
+}

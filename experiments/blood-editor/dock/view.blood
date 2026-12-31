@@ -54,6 +54,7 @@ fn tool(mut v: ui.View<Msg>, key: str, txt: str, enabled: bool, msg: Msg) {
 }
 
 fn zoom_controls(s: Editor, mut v: ui.View<Msg>, width: f32) {
+    if s.duration == 0 { return }
     let r = visible(s.viewport, s.duration)
     let zoomed = r.span < s.duration
     tool(mut v, "wider", "−", zoomed, .Zoom(false))
@@ -80,12 +81,19 @@ fn zoom_controls(s: Editor, mut v: ui.View<Msg>, width: f32) {
 fn tools(s: Editor, mut v: ui.View<Msg>, width: f32) {
     let style = v.style(ui.Style { bg: .Some(ink(0x15161B)), pad: ui.Insets.xy(18.0, 0.0) })
     v.row("tools", ui.Box { style, h: .Fixed(44.0), gap: 6.0, align: .Center }) { mut v =>
-        if s.closing {
+        let save = if s.needs_path { "Save" } else { "Save copy" }
+        if s.importing {
+            words(mut v, "busy", "Importing…", 13.0, ui.FACE_SEMIBOLD, MINT)
+            v.spacer("gap", .Fill, .Fixed(1.0))
+            button(mut v, "cancel", "Cancel", false, false, .CancelImport)
+        } else if s.closing {
             words(mut v, "prompt", "Unsaved changes", 13.0, ui.FACE_SEMIBOLD, INK)
             v.spacer("gap", .Fill, .Fixed(1.0))
             button(mut v, "cancel", "Cancel", false, false, .Cancel)
             button(mut v, "discard", "Discard", false, false, .Discard)
-            button(mut v, "keep", "Save copy", false, true, .Save)
+            button(mut v, "keep", save, false, true, .Save)
+        } else if s.source {
+            source_tools(s, mut v, width)
         } else {
             let picked = s.selected != 0
             let inside = if picked {
@@ -106,7 +114,7 @@ fn tools(s: Editor, mut v: ui.View<Msg>, width: f32) {
             }
             tool(mut v, "undo", "Undo", s.can_undo, .Apply(.Undo))
             tool(mut v, "redo", "Redo", s.can_redo, .Apply(.Redo))
-            tool(mut v, "save", "Save copy", s.dirty, .Save)
+            tool(mut v, "save", save, s.dirty, .Save)
         }
     }
 }
@@ -128,6 +136,7 @@ fn header(s: Editor, mut v: ui.View<Msg>) {
         v.row("project", ui.Box { w: .Fill, h: .Fill, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
             words(mut v, "name", message, 13.0, ui.FACE_MEDIUM, tone)
         }
+        tool(mut v, "import", "Import…", !s.closing && !s.importing, .Import)
         button(mut v, "media", "Media", s.bin.shown, false, .Browse(.Toggle))
         words(mut v, "res", "${s.width} × ${s.height}", 12.0, ui.FACE_MONO, DIM)
         let hz = (s.num * 100 + s.den / 2) / s.den
@@ -138,14 +147,26 @@ fn header(s: Editor, mut v: ui.View<Msg>) {
 
 fn program(s: Editor, mut v: ui.View<Msg>, w: f32, h: f32) {
     let style = v.style(ui.Style { bg: .Some(ink(WELL)), clip_children: true })
-    let scale = std.num.min<f32>(w / s.width.to_f32(), h / s.height.to_f32())
+    let width = if s.source { s.deck.width } else { s.width }
+    let height = if s.source { s.deck.height } else { s.height }
+    let scale = std.num.min<f32>(w / width.to_f32(), h / height.to_f32())
     v.col("monitor", ui.Box { style, h: .Fixed(h), align: .Center, justify: .Center }) { mut v =>
-        if s.failed {
+        if length(s) == 0 {
+            if s.importing {
+                words(mut v, "importing", "Importing…", 14.0, ui.FACE_MEDIUM, DIM)
+            } else if s.bin.assets.len() == 0 {
+                button(mut v, "add", "Import media", false, true, .Import)
+            } else if s.bin.shown {
+                button(mut v, "preview", "Open source", false, true, .Source)
+            } else {
+                button(mut v, "open", "Show media", false, true, .Browse(.Toggle))
+            }
+        } else if s.failed {
             words(mut v, "error", "Preview unavailable", 14.0, ui.FACE_MEDIUM, 0xFFB59E)
         } else if s.image.is_none() {
             words(mut v, "loading", "Opening…", 14.0, ui.FACE_MEDIUM, DIM)
         } else {
-            v.image("program", ui.Size { w: s.width.to_f32() * scale, h: s.height.to_f32() * scale }, s.image)
+            v.image("program", ui.Size { w: width.to_f32() * scale, h: height.to_f32() * scale }, s.image)
         }
     }
 }
@@ -154,17 +175,21 @@ fn transport(s: Editor, mut v: ui.View<Msg>, w: f32) {
     let style = v.style(ui.Style { bg: .Some(ink(SHELL)), pad: ui.Insets.xy(18.0, 0.0) })
     v.row("transport", ui.Box { style, h: .Fixed(56.0), gap: 6.0, align: .Center }) { mut v =>
         v.row("clock", ui.Box { w: .Fill, gap: 10.0, align: .Center }) { mut v =>
-            words(mut v, "time", tc(s.at, fps(s)), 14.0, ui.FACE_MONO, MINT)
+            words(mut v, "time", tc(cursor(s), current_rate(s)), 14.0, ui.FACE_MONO, MINT)
             if w > 805.0 {
                 words(mut v, "slash", "/", 11.0, ui.FACE_REGULAR, DIM)
-                words(mut v, "length", tc(s.duration, fps(s)), 12.0, ui.FACE_MONO, DIM)
+                words(mut v, "length", tc(length(s), current_rate(s)), 12.0, ui.FACE_MONO, DIM)
             }
         }
-        button(mut v, "first", "|‹", false, false, .First)
-        button(mut v, "back", "−1", false, false, .Back)
-        button(mut v, "play", if s.playing { "Pause" } else { "Play" }, false, true, .Toggle)
-        button(mut v, "forward", "+1", false, false, .Forward)
-        button(mut v, "last", "›|", false, false, .Last)
+        if length(s) == 0 {
+            words(mut v, "empty", "Empty sequence", 12.0, ui.FACE_MEDIUM, DIM)
+        } else {
+            button(mut v, "first", "|‹", false, false, .First)
+            button(mut v, "back", "−1", false, false, .Back)
+            button(mut v, "play", if s.playing { "Pause" } else { "Play" }, false, true, .Toggle)
+            button(mut v, "forward", "+1", false, false, .Forward)
+            button(mut v, "last", "›|", false, false, .Last)
+        }
         v.row("options", ui.Box { w: .Fill, gap: 6.0, align: .Center, justify: .End }) { mut v =>
             button(mut v, "loop", "Loop", s.looping, false, .Repeat)
             button(mut v, "audio", if s.muted { "Unmute" } else { "Mute" }, !s.muted, false, .Mute)
@@ -370,27 +395,40 @@ fn draw(s: Editor, mut v: ui.View<Msg>) {
         v.key(.Char { ch: 'm' }, ui.Mods { cmd: true }, .Apply(.AddMarker))
         v.key(.Char { ch: 'M' }, ui.Mods { shift: true }, .Apply(.RemoveMarker))
         v.key(.Char { ch: 'l' }, ui.Mods {}, .Repeat)
+        v.key(.Char { ch: 'i' }, ui.Mods { cmd: true }, .Import)
         v.key(.Char { ch: 'b' }, ui.Mods {}, .Browse(.Toggle))
         if s.bin.shown {
             v.key(.Char { ch: '[' }, ui.Mods {}, .Browse(.Previous))
             v.key(.Char { ch: ']' }, ui.Mods {}, .Browse(.Next))
-            v.key(.Char { ch: 'a' }, ui.Mods {}, .Apply(.Append))
+            v.key(.Enter, ui.Mods {}, .Source)
         }
-        v.key(.Char { ch: 's' }, ui.Mods {}, .Apply(.Split))
-        v.key(.Char { ch: 'i' }, ui.Mods {}, .Apply(.TrimIn))
-        v.key(.Char { ch: 'o' }, ui.Mods {}, .Apply(.TrimOut))
-        v.key(.Char { ch: 'g' }, ui.Mods {}, .Apply(.MoveTo))
-        v.key(.Char { ch: ',' }, ui.Mods {}, .Apply(.Slip(.Earlier)))
-        v.key(.Char { ch: '.' }, ui.Mods {}, .Apply(.Slip(.Later)))
-        v.key(.Char { ch: '<' }, ui.Mods { shift: true }, .Apply(.Roll(.Earlier)))
-        v.key(.Char { ch: '<' }, ui.Mods {}, .Apply(.Roll(.Earlier)))
-        v.key(.Char { ch: '>' }, ui.Mods { shift: true }, .Apply(.Roll(.Later)))
-        v.key(.Char { ch: '>' }, ui.Mods {}, .Apply(.Roll(.Later)))
-        v.key(.Delete, ui.Mods {}, .Apply(.Delete))
-        v.key(.Delete, ui.Mods { shift: true }, .Apply(.RippleDelete))
-        v.key(.Char { ch: 'x' }, ui.Mods { cmd: true }, .Apply(.Cut))
-        v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .Apply(.Copy))
-        v.key(.Char { ch: 'v' }, ui.Mods { cmd: true }, .Apply(.Paste))
+        if s.source {
+            v.key(.Char { ch: 'i' }, ui.Mods {}, .Mark(.In))
+            v.key(.Char { ch: 'o' }, ui.Mods {}, .Mark(.Out))
+            v.key(.Char { ch: 'x' }, ui.Mods {}, .Mark(.Clear))
+            v.key(.Char { ch: 'a' }, ui.Mods {}, .Place(.Append))
+            v.key(.Char { ch: ',' }, ui.Mods {}, .Place(.Insert))
+            v.key(.Char { ch: '.' }, ui.Mods {}, .Place(.Overwrite))
+            v.key(.Char { ch: 'v' }, ui.Mods {}, .Route(false))
+            v.key(.Char { ch: 'u' }, ui.Mods {}, .Route(true))
+        } else {
+            if s.bin.shown { v.key(.Char { ch: 'a' }, ui.Mods {}, .Apply(.Append)) }
+            v.key(.Char { ch: 's' }, ui.Mods {}, .Apply(.Split))
+            v.key(.Char { ch: 'i' }, ui.Mods {}, .Apply(.TrimIn))
+            v.key(.Char { ch: 'o' }, ui.Mods {}, .Apply(.TrimOut))
+            v.key(.Char { ch: 'g' }, ui.Mods {}, .Apply(.MoveTo))
+            v.key(.Char { ch: ',' }, ui.Mods {}, .Apply(.Slip(.Earlier)))
+            v.key(.Char { ch: '.' }, ui.Mods {}, .Apply(.Slip(.Later)))
+            v.key(.Char { ch: '<' }, ui.Mods { shift: true }, .Apply(.Roll(.Earlier)))
+            v.key(.Char { ch: '<' }, ui.Mods {}, .Apply(.Roll(.Earlier)))
+            v.key(.Char { ch: '>' }, ui.Mods { shift: true }, .Apply(.Roll(.Later)))
+            v.key(.Char { ch: '>' }, ui.Mods {}, .Apply(.Roll(.Later)))
+            v.key(.Delete, ui.Mods {}, .Apply(.Delete))
+            v.key(.Delete, ui.Mods { shift: true }, .Apply(.RippleDelete))
+            v.key(.Char { ch: 'x' }, ui.Mods { cmd: true }, .Apply(.Cut))
+            v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .Apply(.Copy))
+            v.key(.Char { ch: 'v' }, ui.Mods { cmd: true }, .Apply(.Paste))
+        }
         v.key(.Char { ch: 'z' }, ui.Mods { cmd: true }, .Apply(.Undo))
         v.key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, .Apply(.Redo))
         v.key(.Char { ch: 'y' }, ui.Mods { cmd: true }, .Apply(.Redo))
@@ -402,7 +440,7 @@ fn draw(s: Editor, mut v: ui.View<Msg>) {
         v.row("viewer", ui.Box { h: .Fixed(ph) }) { mut v =>
             let bw = if s.bin.shown { std.num.clamp<f32>(w * 0.25, 224.0, 288.0) } else { 0.0 }
             if s.bin.shown { media_bin(s, mut v, bw, ph) }
-            program(s, mut v, w - bw, ph)
+            if s.source { source_monitor(s, mut v, w - bw, ph) } else { program(s, mut v, w - bw, ph) }
         }
         transport(s, mut v, w)
         tools(s, mut v, w)

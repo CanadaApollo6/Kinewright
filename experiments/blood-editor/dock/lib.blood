@@ -22,6 +22,15 @@ extern service Media {
     fn update() -> u64 = "kw_update"
     fn looping() -> u64 = "kw_looping"
     fn playing() -> u64 = "kw_playing"
+    fn cue(number: u64, at: u64) -> u64 = "kw_cue"
+    fn cursor() -> u64 = "kw_cursor"
+    fn waveform_len() -> u64 = "kw_waveform_len"
+    fn amplitude(index: u64) -> u64 = "kw_amplitude"
+    fn view_length() -> u64 = "kw_view_length"
+    fn view_num() -> u64 = "kw_view_num"
+    fn view_den() -> u64 = "kw_view_den"
+    fn view_width() -> u64 = "kw_view_width"
+    fn view_height() -> u64 = "kw_view_height"
     fn position() -> u64 = "kw_position"
     fn failed() -> u64 = "kw_error"
     fn painted() -> u64 = "kw_painted"
@@ -47,6 +56,7 @@ extern service Editing {
     fn cut() -> u64 = "kw_cut"
     fn copy_clips() -> u64 = "kw_copy_clips"
     fn paste() -> u64 = "kw_paste"
+    fn place(mode: u64, start: u64, end: u64, video: u64, audio: u64) -> u64 = "kw_place"
     fn append(index: u64) -> u64 = "kw_append"
     fn add_marker() -> u64 = "kw_add_marker"
     fn remove_marker() -> u64 = "kw_remove_marker"
@@ -55,6 +65,7 @@ extern service Editing {
 }
 
 extern service Copies {
+    fn needs_path() -> u64 = "kw_needs_path"
     fn save() -> u64 = "kw_save_copy"
 }
 
@@ -67,6 +78,7 @@ extern service Copies {
     Zoom(bool), Scroll(f32, bool, f32, f32), Fit, Pan(f32), Overview(f32, f32),
     SeekBoundary(Direction), SeekMarker(Direction), Nudge(Direction),
     Press(f32, f32, f32), Drag(f32, f32, bool), Release(f32, bool), Abort,
+    Import, CancelImport, Source, Mark(Mark), Route(bool), Place(Placement), SourceSeek(f32, f32),
     Browse(Browse), Apply(Change), Deselect, Save, Cancel, Discard
 }
 struct Segment { lane: u64, start: u64, span: u64, label: str, group: u64 = 0 }
@@ -88,6 +100,10 @@ struct Editor {
     lanes: Vec<bool>
     segments: Vec<Segment>
     bin: Bin = Bin {}
+    importing: bool = false
+    needs_path: bool = false
+    source: bool = false
+    deck: Deck = Deck {}
     markers: Vec<u64> = []
     selected: u64 = 0
     can_undo: bool = false
@@ -131,12 +147,15 @@ fn read_markers() -> Vec<u64> needs { Media } {
     move markers
 }
 
-fn load() -> Editor needs { Media, Library } {
+fn load() -> Editor needs { Media, Library, Copies } {
     let lanes = Vec.new<bool>()
     for i in 0u64..Media.tracks() { lanes.push(Media.audio(i) == 1u64) }
+    let bin = read_bin()
+    bin.shown = Media.duration() == 0
     Editor {
+        importing: Library.importing() == 1, needs_path: Copies.needs_path() == 1,
         project: label(0), width: Media.width(), height: Media.height(),
-        duration: Media.duration(), num: Media.numerator(), den: Media.denominator(), bin: read_bin(),
+        duration: Media.duration(), num: Media.numerator(), den: Media.denominator(), bin: move bin,
         looping: Media.looping() == 1u64, lanes: move lanes, segments: read_segments(), markers: read_markers(), image: ui.ImageId.none()
     }
 }
@@ -160,7 +179,7 @@ fn can_move(s: Editor, at: u64) -> bool {
     s.selected != 0 && at != s.segments[s.selected - 1].start
 }
 
-fn apply(mut s: Editor, change: Change, at: u64) needs { Media, Editing } {
+fn apply(mut s: Editor, change: Change, at: u64) needs { Media, Editing, Library } {
     let ok = match change {
         .Split => Editing.split(at)
         .TrimIn => Editing.trim_in(at)
@@ -188,10 +207,32 @@ fn apply(mut s: Editor, change: Change, at: u64) needs { Media, Editing } {
     s.refused = ok == 0
     s.notice = if change == .Copy && !s.refused { "Copied" } else { label(Media.clips() + 1) }
     if s.refused || change == .Copy { return }
+    refresh(mut s)
+}
+
+fn refresh(mut s: Editor) needs { Media, Editing, Library } {
+    remember_source(mut s)
+    s.source = false
+    s.playing = false
+    s.failed = false
+    s.at = Media.position()
+    if s.bin.assets.len() != Library.count() {
+        let bin = read_bin()
+        bin.shown = s.bin.shown
+        let count = std.num.min(s.bin.assets.len(), bin.assets.len())
+        for i in 0u64..count { bin.takes.set(i, s.bin.takes[i]) ?? () }
+        if bin.assets.len() > 0 { bin.current = std.num.min(s.bin.current, bin.assets.len() - 1) }
+        s.bin = move bin
+    }
+    s.width = Media.width()
+    s.height = Media.height()
+    s.num = Media.numerator()
+    s.den = Media.denominator()
     s.segments = read_segments()
     s.markers = read_markers()
     s.selected = Editing.selected()
     s.duration = Media.duration()
+    if s.duration == 0 { s.viewport = .Fit }
     s.can_undo = Editing.can_undo() == 1
     s.can_redo = Editing.can_redo() == 1
     s.dirty = Editing.dirty() == 1
@@ -230,7 +271,7 @@ fn drag(mut s: Editor, x: f32, snap: bool) {
     s.gesture = .Moving(grab, target, x)
 }
 
-fn release(mut s: Editor, x: f32, snap: bool) needs { Editing, Media } {
+fn release(mut s: Editor, x: f32, snap: bool) needs { Editing, Media, Library } {
     drag(mut s, x, snap)
     let gesture = s.gesture
     s.gesture = .Idle
@@ -251,13 +292,18 @@ fn release(mut s: Editor, x: f32, snap: bool) needs { Editing, Media } {
     }
 }
 
-fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies } {
+fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies, Library } {
     let .Some(msg) = s.pending else { return true }
     s.pending = .None
+    if s.importing {
+        if msg is .CancelImport || msg is .Deselect { Library.cancel_import() }
+        return true
+    }
     if s.closing && !(msg is .Cancel || msg is .Discard || msg is .Save) { return true }
     if s.gesture != .Idle {
         match msg {
             .Drag(_, _, _) | .Release(_, _) => {}
+            .SourceSeek(_, _) if s.source => {}
             .Overview(_, _) if s.gesture is .Panning(_) => {}
             .Abort | .Deselect => { s.gesture = .Idle; return true }
             .Toggle => {
@@ -268,14 +314,50 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies } {
         }
     }
     if !(msg is .Scroll(_, _, _, _)) { s.wheel = WheelCarry {} }
+    if s.duration == 0 {
+        match msg {
+            .Zoom(_) | .Scroll(_, _, _, _) | .Pan(_) | .Overview(_, _) | .Press(_, _, _)
+            | .SeekBoundary(_) | .SeekMarker(_) | .Nudge(_) => return true
+            .Toggle | .First | .Last | .Back | .Forward if !s.source => return true
+            _ => {}
+        }
+    }
+    if s.source {
+        match msg {
+            .Press(_, _, _) | .SeekBoundary(_) | .SeekMarker(_) => show_program(mut s)
+            .Apply(.Undo) | .Apply(.Redo) => {}
+            .Apply(_) | .Nudge(_) => return true
+            _ => {}
+        }
+    }
     match msg {
-        .Toggle => if s.playing { Media.seek(s.at) } else { Media.play() }
+        .Import => {
+            let state = Library.pick()
+            s.importing = state == 1
+            s.refused = state == 2
+            s.notice = if s.refused { label(Media.clips() + 1) } else { "" }
+        }
+        .CancelImport => {}
+        .Source => if s.source { show_program(mut s) } else if can_append(s) {
+            let index = s.bin.current
+            cue(mut s, index)
+        }
+        .Mark(mark) => if s.source && s.bin.assets[s.bin.current].kind != 4 {
+            s.deck.take = marked(s.deck.take, s.deck.length, mark)
+        }
+        .Route(audio) => if s.source { route_next(mut s, audio) }
+        .Place(mode) => place(mut s, mode)
+        .SourceSeek(x, width) => if s.source {
+            if s.gesture == .Idle { s.gesture = .Scrub(s.playing) }
+            Media.seek(pick_frame(visible(.Fit, s.deck.length), x, width))
+        }
+        .Toggle => if s.playing { Media.seek(cursor(s)) } else { Media.play() }
         .Repeat => { s.looping = !s.looping; Media.repeat(if s.looping { 1u64 } else { 0u64 }) }
         .Mute => { s.muted = !s.muted; Media.mute(if s.muted { 1u64 } else { 0u64 }) }
         .First => Media.seek(0)
-        .Last => Media.seek(s.duration - 1)
-        .Back => Media.seek(if s.at > 0 { s.at - 1 } else { 0u64 })
-        .Forward => Media.seek(s.at + 1)
+        .Last => Media.seek(length(s) - 1)
+        .Back => Media.seek(if cursor(s) > 0 { cursor(s) - 1 } else { 0u64 })
+        .Forward => Media.seek(cursor(s) + 1)
         .Fit => s.viewport = .Fit
         .Zoom(closer) => {
             s.viewport = zoom_view(visible(s.viewport, s.duration), s.duration, closer, .Playhead(s.at))
@@ -318,23 +400,29 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies } {
         }
         .Release(x, snap) => release(mut s, x, snap)
         .Abort => {}
-        .Browse(action) => { browse(mut s.bin, action); return true }
+        .Browse(action) => browse_source(mut s, action)
         .Apply(.Append) if !can_append(s) => return true
         .Apply(change) => { let at = s.at; apply(mut s, change, at) }
+        .Deselect if s.source => show_program(mut s)
         .Deselect => { s.selected = 0; Editing.select(0); s.notice = "" }
         .Cancel => { s.closing = false; s.notice = "" }
         .Discard => return false
         .Save => {
             if !s.dirty { return true }
-            s.refused = Copies.save() == 0
+            let outcome = Copies.save()
+            if outcome == 2 { return true }
+            s.refused = outcome == 0
             s.notice = label(Media.clips() + 1)
             if !s.refused {
+                s.project = label(0)
+                s.needs_path = false
                 s.dirty = false
                 if s.closing { return false }
             }
         }
     }
     s.at = Media.position()
+    if s.source { s.deck.take.cursor = Media.cursor() }
     s.playing = Media.playing() == 1u64
     match msg {
         .First | .Last | .Back | .Forward | .SeekBoundary(_) | .SeekMarker(_) | .Toggle => s.viewport = follow_view(s.viewport, s.duration, s.at)
@@ -357,9 +445,9 @@ fn run() -> u8 needs { Media, Editing, Copies, Library, ui.WindowHost } {
     w.prefer(.Instant)
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     let text = ui.OutlineText {}
-    let start = true
+    let start = s.duration > 0
     while !w.quit {
-        let wait = if s.playing || s.image.is_none() || s.gesture != .Idle { 5u64 } else { 22u64 }
+        let wait = if s.playing || (length(s) > 0 && s.image.is_none() && !s.failed) || s.gesture != .Idle { 5u64 } else { 22u64 }
         let n = {
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0, 64)
             sh.poll_window(wait, mut into, mut w, text)
@@ -373,9 +461,10 @@ fn run() -> u8 needs { Media, Editing, Copies, Library, ui.WindowHost } {
                 drag(mut s, x, !ui.engine.mac_mods(ev.get(i).mods).shift)
                 w.invalidate()
             }
+            if ev.get(i).kind == ui.engine.EV_QUIT && s.importing { Library.cancel_import() }
             if ev.get(i).kind == ui.engine.EV_QUIT && s.dirty {
                 s.closing = true; s.gesture = .Idle
-                if s.playing { Media.seek(s.at) }
+                if s.playing { Media.seek(cursor(s)) }
                 w.invalidate()
                 continue
             }
@@ -383,7 +472,23 @@ fn run() -> u8 needs { Media, Editing, Copies, Library, ui.WindowHost } {
             if s.pending is .Some(msg) {
                 if !dispatch(mut s) { return 0u8 }
                 w.invalidate()
-                if !(msg is .Browse(_)) { start = false }
+                if msg is .Save { let _ = sh.set_title("Kinewright   /   ${s.project}   ·   Blood") }
+                if !(msg is .Browse(.Toggle)) { start = false }
+            }
+        }
+        if s.importing {
+            let result = Library.poll_import()
+            if result != 0 {
+                s.importing = false
+                s.refused = result == 2
+                s.notice = if result != 3 { label(Media.clips() + 1) } else { "" }
+                if result == 1 {
+                    let first = s.bin.assets.len()
+                    refresh(mut s)
+                    s.bin.shown = true
+                    s.bin.current = first
+                }
+                w.invalidate()
             }
         }
         if Media.update() == 1u64 {
@@ -392,6 +497,17 @@ fn run() -> u8 needs { Media, Editing, Copies, Library, ui.WindowHost } {
             w.invalidate()
         }
         let at = Media.position(); let playing = Media.playing() == 1u64; let failed = Media.failed() == 1u64
+        if s.source && s.bin.assets[s.bin.current].kind == 2 && s.deck.peaks.len() == 0 {
+            let count = Media.waveform_len()
+            if count > 0 {
+                for j in 0u64..count { s.deck.peaks.push(Media.amplitude(j)) }
+                w.invalidate()
+            }
+        }
+        if s.source && s.deck.take.cursor != Media.cursor() {
+            s.deck.take.cursor = Media.cursor()
+            w.invalidate()
+        }
         if s.at != at || s.playing != playing || s.failed != failed {
             if s.at != at && s.gesture == .Idle { s.viewport = follow_view(s.viewport, s.duration, at) }
             s.at = at; s.playing = playing; s.failed = failed

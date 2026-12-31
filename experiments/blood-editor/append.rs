@@ -1,6 +1,6 @@
 use kinewright_core::{
     AssetId, ClipId, Document, Effect, EffectId, MediaAsset, MediaKind, Operation, ParamValue,
-    TimeCode, TrackKind, effect_descriptor, scale_to_frame_fit,
+    TimeCode, TrackId, TrackKind, effect_descriptor, scale_to_frame_fit,
 };
 
 pub(super) fn plan(doc: &Document, asset: AssetId) -> Result<(Vec<Operation>, ClipId), String> {
@@ -40,24 +40,32 @@ pub(super) fn plan(doc: &Document, asset: AssetId) -> Result<(Vec<Operation>, Cl
                 },
             ]
         }
-        MediaKind::Image => {
-            let denominator = doc.fps.denominator().max(1);
-            let nominal = doc.fps.numerator().saturating_add(denominator / 2) / denominator;
-            vec![
-                Operation::AddFreezeFrame {
-                    track: track(TrackKind::Video)?,
-                    asset: asset.id,
-                    at,
-                    source_frame: TimeCode::ZERO,
-                    duration: TimeCode(5 * i64::from(nominal.max(1))),
-                },
-                Operation::AddEffect {
-                    clip: first,
-                    effect: fit(doc, asset)?,
-                },
-            ]
-        }
+        MediaKind::Image => return still(doc, asset, track(TrackKind::Video)?),
     };
+    Ok((operations, first))
+}
+
+pub(super) fn still(
+    doc: &Document,
+    asset: &MediaAsset,
+    track: TrackId,
+) -> Result<(Vec<Operation>, ClipId), String> {
+    let first = doc.next_clip_id().map_err(|e| e.to_string())?;
+    let denominator = doc.fps.denominator().max(1);
+    let nominal = doc.fps.numerator().saturating_add(denominator / 2) / denominator;
+    let operations = vec![
+        Operation::AddFreezeFrame {
+            track,
+            asset: asset.id,
+            at: doc.duration,
+            source_frame: TimeCode::ZERO,
+            duration: TimeCode(5 * i64::from(nominal.max(1))),
+        },
+        Operation::AddEffect {
+            clip: first,
+            effect: fit(doc, asset)?,
+        },
+    ];
     Ok((operations, first))
 }
 

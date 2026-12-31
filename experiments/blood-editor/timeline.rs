@@ -1,4 +1,10 @@
-use std::{collections::HashMap, fs, io::Write, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use kinewright_core::{
     AssetId, BatchError, ClipContent, ClipId, Command, Document, MARKER_COLOR_TOKEN_COUNT, Marker,
@@ -155,6 +161,22 @@ impl Timeline {
         self.apply(operations, Some(selected))
     }
 
+    pub fn place(
+        &mut self,
+        asset: AssetId,
+        marks: std::ops::Range<TimeCode>,
+        at: TimeCode,
+        targets: (u64, u64),
+        mode: crate::placement::Mode,
+    ) -> Result<(), String> {
+        let doc = self.editable()?;
+        let video = crate::source::route(doc, kinewright_core::TrackKind::Video, targets.0)?;
+        let audio = crate::source::route(doc, kinewright_core::TrackKind::Audio, targets.1)?;
+        let (operations, selected) =
+            crate::placement::plan(doc, asset, marks, at, video, audio, mode)?;
+        self.apply(operations, Some(selected))
+    }
+
     pub fn paste(&mut self, at: TimeCode) -> Result<(), String> {
         let clipboard = self.clipboard.as_ref().ok_or("No clips copied")?;
         let (operations, selected) = clipboard.plan(self.editable()?, at)?;
@@ -242,49 +264,98 @@ impl Timeline {
         Ok(())
     }
 
+    pub fn needs_path(&self) -> bool {
+        self.source.source().is_none()
+    }
+
+    pub fn add_media(&mut self, operations: Vec<Operation>) -> Result<(), String> {
+        let doc = self.editable()?;
+        if self.needs_path() && doc.media_pool.is_empty() && !self.can_undo() {
+            let mut timeline = Self::new(
+                self.source.clone(),
+                crate::ingest::project(&operations)?.into(),
+            );
+            timeline.apply(operations, None)?;
+            *self = timeline;
+            Ok(())
+        } else {
+            self.apply(operations, self.selected)
+        }
+    }
+
+    pub fn save_first(&mut self, path: &Path) -> Result<(), String> {
+        if !self.needs_path() || !self.dirty() {
+            return Err("No new project to save".into());
+        }
+        if !self.write_new(path)? {
+            return Err("That project name is taken".into());
+        }
+        Ok(())
+    }
+
     pub fn save_copy(&mut self) -> Result<PathBuf, String> {
         if !self.dirty() {
             return Err("No changes to save".into());
         }
-        let source = self.source.source().ok_or("Missing project path")?;
+        let source = self
+            .source
+            .source()
+            .ok_or("Missing project path")?
+            .to_owned();
         let parent = source.parent().ok_or("Missing project folder")?;
         let stem = source.file_stem().ok_or("Missing project name")?;
         for index in 1..=9999 {
             let mut name = stem.to_owned();
             name.push(format!(" - Edit {index}.kinewright"));
             let path = parent.join(name);
-            if [
-                "kinewright",
-                "kinewright-decisions.jsonl",
-                "kinewright-assets",
-                "kinewright-incidents",
-            ]
-            .iter()
-            .any(|ext| fs::symlink_metadata(path.with_extension(ext)).is_ok())
-            {
-                continue;
-            }
-            self.source
-                .authorize_legacy_write(&path)
-                .map_err(|_| "Project changed or unavailable")?;
-            let bytes = serialize_project_document(self.document()).map_err(|e| e.to_string())?;
-            let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
-            file.write_all(bytes.as_bytes())
-                .and_then(|()| file.as_file().sync_all())
-                .map_err(|e| e.to_string())?;
-            match file.persist_noclobber(&path) {
-                Ok(_) => {
-                    fs::File::open(parent)
-                        .and_then(|d| d.sync_all())
-                        .map_err(|e| e.to_string())?;
-                    self.saved = self.document().clone();
-                    return Ok(path);
-                }
-                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e.to_string()),
+            if self.write_new(&path)? {
+                return Ok(path);
             }
         }
         Err("No free copy name".into())
+    }
+
+    fn write_new(&mut self, path: &Path) -> Result<bool, String> {
+        let parent = path.parent().ok_or("Missing project folder")?;
+        if path.extension().is_none_or(|ext| ext != "kinewright") {
+            return Err("Choose a .kinewright file".into());
+        }
+        for ext in [
+            "kinewright",
+            "kinewright-decisions.jsonl",
+            "kinewright-assets",
+            "kinewright-incidents",
+        ] {
+            match fs::symlink_metadata(path.with_extension(ext)) {
+                Ok(_) => return Ok(false),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        self.source
+            .authorize_legacy_write(path)
+            .map_err(|_| "Project changed or unavailable")?;
+        let bytes = serialize_project_document(self.document()).map_err(|e| e.to_string())?;
+        let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+        file.write_all(bytes.as_bytes())
+            .and_then(|()| file.as_file().sync_all())
+            .map_err(|e| e.to_string())?;
+        if let Err(e) = file.persist_noclobber(path) {
+            return if e.error.kind() == std::io::ErrorKind::AlreadyExists {
+                Ok(false)
+            } else {
+                Err(e.to_string())
+            };
+        }
+        fs::File::open(parent)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| e.to_string())?;
+        if self.needs_path() {
+            self.source = BundleWriteAdmission::from_written_legacy(path, bytes.as_bytes())
+                .map_err(|e| e.to_string())?;
+        }
+        self.saved = self.document().clone();
+        Ok(true)
     }
 }
 
@@ -627,18 +698,78 @@ mod tests {
     }
 
     #[test]
-    fn delete_refuses_ambiguous_links_and_an_empty_timeline() {
+    fn the_first_save_uses_a_free_name_and_keeps_its_original_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut timeline = Timeline::new(
+            BundleWriteAdmission::new_document(),
+            cut::tests::linked().into(),
+        );
+        timeline.select(1);
+        timeline.edit(Edit::Split, TimeCode(30)).unwrap();
+        let path = dir.path().join("Day 1.kinewright");
+        let old = dir.path().join("old.kinewright");
+        fs::write(&old, b"leave alone").unwrap();
+        let link = dir.path().join("link.kinewright");
+        std::os::unix::fs::symlink(&old, &link).unwrap();
+        let reserved = dir.path().join("reserved.kinewright");
+        fs::create_dir(reserved.with_extension("kinewright-assets")).unwrap();
+        for busy in [old.clone(), link, reserved] {
+            assert!(timeline.save_first(&busy).is_err());
+            assert!(timeline.dirty() && timeline.needs_path());
+            assert_eq!(fs::read(&old).unwrap(), b"leave alone");
+        }
+        timeline.save_first(&path).unwrap();
+        assert!(!timeline.needs_path() && !timeline.dirty());
+        let first = fs::read(&path).unwrap();
+        assert_eq!(load_document(&path).unwrap().0, **timeline.document());
+        timeline.execute(Command::Undo).unwrap();
+        assert!(timeline.dirty());
+        assert!(
+            timeline
+                .save_first(&dir.path().join("second.kinewright"))
+                .is_err()
+        );
+        let copy = timeline.save_copy().unwrap();
+        assert_eq!(copy, dir.path().join("Day 1 - Edit 1.kinewright"));
+        assert_eq!(load_document(&copy).unwrap().0, **timeline.document());
+        assert_eq!(fs::read(&path).unwrap(), first);
+        fs::write(&path, "changed by another editor").unwrap();
+        timeline.execute(Command::Redo).unwrap();
+        assert!(timeline.save_copy().is_err() && timeline.dirty());
+    }
+
+    #[test]
+    fn clearing_the_last_linked_edit_leaves_a_reusable_project() {
+        let doc = cut::tests::linked();
+        for ripple in [false, true] {
+            let (_dir, mut timeline) = open(&doc);
+            timeline.select(1);
+            timeline.delete(ripple).unwrap();
+            assert_eq!(timeline.document().duration, TimeCode::ZERO);
+            assert_eq!(timeline.document().media_pool, doc.media_pool);
+            assert!(timeline.segments.is_empty());
+            assert_eq!(timeline.selected(), 0);
+            let path = timeline.save_copy().unwrap();
+            assert_eq!(load_document(&path).unwrap().0, **timeline.document());
+            timeline.execute(Command::Undo).unwrap();
+            assert_eq!(**timeline.document(), doc);
+            timeline.execute(Command::Redo).unwrap();
+            timeline.append(doc.media_pool[0].id).unwrap();
+            assert_eq!(timeline.segments.len(), 2);
+        }
+    }
+
+    #[test]
+    fn delete_refuses_ambiguous_links_and_missing_selection() {
         let mut ambiguous = sequence();
         ambiguous.tracks[0].clips[1].link = Some(LinkId(1));
-        for doc in [ambiguous, cut::tests::linked()] {
-            let (_dir, mut timeline) = open(&doc);
-            assert!(timeline.delete(false).is_err());
-            timeline.select(1);
-            for ripple in [false, true] {
-                assert!(timeline.delete(ripple).is_err());
-                assert_eq!(timeline.selected(), 1);
-                assert!(!timeline.dirty() && !timeline.can_undo());
-            }
+        let (_dir, mut timeline) = open(&ambiguous);
+        assert!(timeline.delete(false).is_err());
+        timeline.select(1);
+        for ripple in [false, true] {
+            assert!(timeline.delete(ripple).is_err());
+            assert_eq!(timeline.selected(), 1);
+            assert!(!timeline.dirty() && !timeline.can_undo());
         }
     }
 

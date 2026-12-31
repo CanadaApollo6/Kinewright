@@ -26,23 +26,37 @@ elif [[ ${1:-} == --build ]]; then
     rebuild=1
     shift
 fi
-if [[ ${1:-} == --help ]]; then
-    echo "Usage: $0 [--release] [--build|--build-only] [project.kinewright]"
-    exit 0
-fi
-if (( $# > 1 )) || [[ ${1:-} == -* ]]; then
-    echo "Usage: $0 [--release] [--build|--build-only] [project.kinewright]" >&2
-    exit 2
-fi
-project=${1:-"$root/target/title-shots/moving/captioned.kinewright"}
-if (( !build_only )) && [[ ! -f "$project" ]]; then
-    echo "Pass the path to a local .kinewright project. File missing: $project" >&2
-    exit 1
-fi
+usage() {
+    echo "Usage: $0 [--release] [--build|--build-only] [--new [FOOTAGE...] | --demo | PROJECT.kinewright]"
+}
+if [[ ${1:-} == --help ]]; then usage; exit 0; fi
+files=()
 if (( !build_only )); then
-    KINEWRIGHT_PROJECT=$(realpath "$project")
-    export KINEWRIGHT_PROJECT
-    if (( $# == 0 )); then export KINEWRIGHT_LOOP=1; fi
+    unset KINEWRIGHT_PROJECT KINEWRIGHT_NEW
+    case ${1:---new} in
+        --new)
+            export KINEWRIGHT_NEW=1
+            if (( $# )); then shift; fi
+            for path in "$@"; do
+                if [[ ! -f $path ]]; then echo "Cannot open source: $path" >&2; exit 1; fi
+                if [[ $path != /* ]]; then path=$PWD/$path; fi
+                files+=("$path")
+            done
+            ;;
+        *)
+            if (( $# != 1 )); then usage >&2; exit 2; fi
+            case $1 in
+                --demo) project="$root/target/title-shots/moving/captioned.kinewright"
+                        export KINEWRIGHT_LOOP=1 ;;
+                -*) usage >&2; exit 2 ;;
+                *) project=$1 ;;
+            esac
+            if [[ ! -f $project ]]; then echo "Cannot open project: $project" >&2; exit 1; fi
+            KINEWRIGHT_PROJECT=$(realpath -- "$project")
+            export KINEWRIGHT_PROJECT
+            ;;
+    esac
+elif (( $# )); then usage >&2; exit 2
 fi
 mkdir -p "$BUILD/tmp" "$KINEWRIGHT_CACHE"
 cd "$root"
@@ -85,4 +99,4 @@ if [[ ${KINEWRIGHT_DECODER:-ffmpeg} == smear ]] && { (( rebuild )) || [[ ! -x "$
     install -m 755 "$BUILD/native-smear/bin/bbstream" "$bin/kinewright-smear"
 fi
 if (( build_only )); then exit 0; fi
-exec "$bin/kinewright-blood"
+exec "$bin/kinewright-blood" "${files[@]}"
