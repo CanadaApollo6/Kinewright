@@ -40,6 +40,81 @@ fn linked_members<'a>(
     Ok(group)
 }
 
+fn frame_members<'a>(
+    doc: &'a Document,
+    primary: &Clip,
+) -> Result<Vec<(&'a Track, &'a Clip)>, String> {
+    let members = linked_members(doc, primary, None)?;
+    if members
+        .iter()
+        .any(|(_, clip)| !clip.content.is_media() || clip.time_remap.is_some())
+    {
+        return Err("This edit needs media without speed curves".into());
+    }
+    Ok(members)
+}
+
+pub(super) fn slip(
+    doc: &Document,
+    clip: ClipId,
+    delta: TimeCode,
+) -> Result<Vec<Operation>, String> {
+    let primary = doc.clip(clip).ok_or("Missing clip")?;
+    let fps = |clip: &Clip| doc.asset(clip.asset).map(|asset| asset.fps);
+    let shift = |at: TimeCode| at.checked_add(delta).ok_or("Invalid position");
+    let duration = |clip: &Clip| doc.clip_duration(clip).map_err(|e| e.to_string());
+    let mut operations = Vec::new();
+    for (_, member) in frame_members(doc, primary)? {
+        if fps(member) != fps(primary) || member.speed_percent != primary.speed_percent {
+            return Err("Linked clips have different playback rates".into());
+        }
+        let mut slipped = member.clone();
+        slipped.source_range = shift(member.source_range.start)?..shift(member.source_range.end)?;
+        if duration(&slipped)? != duration(member)? {
+            return Err("Slip would change clip duration".into());
+        }
+        operations.push(Operation::SlipClip {
+            clip: member.id,
+            new_source_in: slipped.source_range.start,
+        });
+    }
+    Ok(operations)
+}
+
+pub(super) fn roll(
+    doc: &Document,
+    clip: ClipId,
+    delta: TimeCode,
+) -> Result<Vec<Operation>, String> {
+    let pair = doc
+        .tracks
+        .iter()
+        .flat_map(|track| track.clips.windows(2))
+        .find(|pair| pair[0].id == clip)
+        .ok_or("No next clip")?;
+    let outgoing = frame_members(doc, &pair[0])?;
+    let incoming = frame_members(doc, &pair[1])?;
+    if outgoing
+        .iter()
+        .map(|(track, _)| track.id)
+        .ne(incoming.iter().map(|(track, _)| track.id))
+    {
+        return Err("Linked clips do not meet on every track".into());
+    }
+    let mut operations = Vec::new();
+    for ((_, left), (_, right)) in outgoing.into_iter().zip(incoming) {
+        operations.push(Operation::RollEdit {
+            left_clip: left.id,
+            right_clip: right.id,
+            to: right
+                .timeline_start
+                .checked_add(delta)
+                .ok_or("Invalid position")?,
+        });
+    }
+    Ok(operations)
+}
+
 fn ripple_delete(doc: &Document, clip: ClipId) -> Result<Operation, String> {
     let ripple = Operation::RippleDeleteClip { clip };
     let shifted: HashSet<_> = ripple.indirect_span_edits(doc).into_iter().collect();

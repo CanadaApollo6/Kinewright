@@ -36,6 +36,10 @@ extern service Editing {
     fn trim_in(at: u64) -> u64 = "kw_trim_in_at"
     fn trim_out(at: u64) -> u64 = "kw_trim_out_at"
     fn move_to(at: u64) -> u64 = "kw_move_at"
+    fn slip_earlier() -> u64 = "kw_slip_earlier"
+    fn slip_later() -> u64 = "kw_slip_later"
+    fn roll_earlier() -> u64 = "kw_roll_earlier"
+    fn roll_later() -> u64 = "kw_roll_later"
     fn delete() -> u64 = "kw_delete"
     fn ripple_delete() -> u64 = "kw_ripple_delete"
     fn cut() -> u64 = "kw_cut"
@@ -49,7 +53,10 @@ extern service Copies {
     fn save() -> u64 = "kw_save_copy"
 }
 
-@derive(Copy, Eq) enum Change { Split, TrimIn, TrimOut, MoveTo, Delete, RippleDelete, Cut, Copy, Paste, Undo, Redo }
+@derive(Copy, Eq) enum Change {
+    Split, TrimIn, TrimOut, MoveTo, Slip(Direction), Roll(Direction),
+    Delete, RippleDelete, Cut, Copy, Paste, Undo, Redo
+}
 @derive(Copy, Eq) enum Msg {
     Toggle, Mute, Repeat, First, Back, Forward, Last,
     Zoom(bool, ZoomAnchor), Fit, Pan(f32), Overview(f32, f32),
@@ -145,6 +152,14 @@ fn apply(mut s: Editor, change: Change, at: u64) needs { Media, Editing } {
         .TrimIn => Editing.trim_in(at)
         .TrimOut => Editing.trim_out(at)
         .MoveTo => if can_move(s, at) { Editing.move_to(at) } else { return }
+        .Slip(direction) => {
+            if s.selected == 0 { return }
+            if direction == .Earlier { Editing.slip_earlier() } else { Editing.slip_later() }
+        }
+        .Roll(direction) => {
+            if s.selected == 0 { return }
+            if direction == .Earlier { Editing.roll_earlier() } else { Editing.roll_later() }
+        }
         .Delete => if s.selected != 0 { Editing.delete() } else { return }
         .RippleDelete => if s.selected != 0 { Editing.ripple_delete() } else { return }
         .Cut => Editing.cut()

@@ -128,6 +128,18 @@ impl Timeline {
         Ok(())
     }
 
+    pub fn slip(&mut self, delta: TimeCode) -> Result<(), String> {
+        let clip = self.selected.ok_or("Select a clip")?;
+        let operations = cut::slip(self.editable()?, clip, delta)?;
+        self.apply(operations, Some(clip))
+    }
+
+    pub fn roll(&mut self, delta: TimeCode) -> Result<(), String> {
+        let clip = self.selected.ok_or("Select a clip")?;
+        let operations = cut::roll(self.editable()?, clip, delta)?;
+        self.apply(operations, Some(clip))
+    }
+
     pub fn append(&mut self, asset: AssetId) -> Result<(), String> {
         let (operations, selected) = crate::append::plan(self.editable()?, asset)?;
         self.apply(operations, Some(selected))
@@ -277,6 +289,146 @@ mod tests {
             })
             .into();
         doc
+    }
+
+    #[test]
+    fn frame_slip_moves_linked_sources_only_and_undo_restores_both() {
+        let mut doc = cut::tests::linked();
+        let audio = &mut doc.tracks[1].clips[0];
+        audio.timeline_start = TimeCode(6);
+        audio.source_range = TimeCode(94)..TimeCode(124);
+        let (_dir, mut timeline) = open(&doc);
+        timeline.select(2);
+        timeline.slip(TimeCode(-1)).unwrap();
+        let mut expected = doc.clone();
+        expected.tracks[0].clips[0].source_range = TimeCode(99)..TimeCode(129);
+        expected.tracks[1].clips[0].source_range = TimeCode(93)..TimeCode(123);
+        assert_eq!(timeline.selected(), 2);
+        assert_eq!(timeline.document().as_ref(), &expected);
+        let saved = timeline.save_copy().unwrap();
+        assert_eq!(load_document(&saved).unwrap().0, expected);
+        timeline.execute(Command::Undo).unwrap();
+        assert_eq!(timeline.document().as_ref(), &doc);
+        assert!(!timeline.can_undo());
+    }
+
+    fn adjoining() -> Document {
+        let mut doc = sequence();
+        doc.media_pool[0].fps = doc.fps;
+        for track in &mut doc.tracks {
+            for clip in &mut track.clips {
+                clip.source_range = TimeCode(100)..TimeCode(160);
+            }
+        }
+        doc
+    }
+
+    #[test]
+    fn frame_roll_moves_both_cuts_and_keeps_the_outer_edges_and_links() {
+        let mut doc = adjoining();
+        doc.tracks[1].clips[0].timeline_start = TimeCode(6);
+        doc.tracks[1].clips[1].timeline_start = TimeCode(66);
+        let (_dir, mut timeline) = open(&doc);
+        timeline.select(3);
+        timeline.roll(TimeCode(1)).unwrap();
+        let mut expected = doc.clone();
+        for (track, at) in expected.tracks.iter_mut().zip([71, 67]) {
+            track.clips[0].source_range.end = TimeCode(161);
+            track.clips[1].timeline_start = TimeCode(at);
+            track.clips[1].source_range.start = TimeCode(101);
+        }
+        assert_eq!(timeline.selected(), 3);
+        assert_eq!(timeline.document().as_ref(), &expected);
+        let saved = timeline.save_copy().unwrap();
+        assert_eq!(load_document(&saved).unwrap().0, expected);
+        timeline.execute(Command::Undo).unwrap();
+        assert_eq!(timeline.document().as_ref(), &doc);
+        assert!(!timeline.can_undo());
+    }
+
+    #[test]
+    fn frame_edits_roll_back_when_only_audio_runs_out_of_source() {
+        let mut doc = adjoining();
+        doc.tracks[1].clips[0].source_range = TimeCode(140)..TimeCode(200);
+        let (_dir, mut timeline) = open(&doc);
+        timeline.select(1);
+        timeline.roll(TimeCode(-1)).unwrap();
+        let earlier = timeline.document().clone();
+        timeline.execute(Command::Undo).unwrap();
+        assert!(timeline.slip(TimeCode(1)).is_err());
+        assert!(timeline.roll(TimeCode(1)).is_err());
+        assert_eq!(timeline.document().as_ref(), &doc);
+        assert_eq!(timeline.selected(), 1);
+        assert!(!timeline.dirty() && !timeline.can_undo() && timeline.can_redo());
+        timeline.execute(Command::Redo).unwrap();
+        assert_eq!(timeline.document(), &earlier);
+    }
+
+    #[test]
+    fn frame_roll_refuses_gaps_unpaired_links_and_inexact_cuts() {
+        let mut gap = adjoining();
+        gap.tracks[1].clips[1].timeline_start = TimeCode(71);
+        let mut missing = adjoining();
+        missing.tracks[1].clips[1].link = None;
+        let mut extra = adjoining();
+        extra.tracks[2].clips[0].link = Some(LinkId(2));
+        let mut last_frame = adjoining();
+        last_frame.tracks[1].clips[1].source_range.end = TimeCode(101);
+        let mut transition = adjoining();
+        transition.tracks[0].clips[1].transition_in = Some(kinewright_core::Transition {
+            name: "wipe_left".into(),
+            duration: TimeCode(60),
+        });
+        for doc in [gap, missing, extra, last_frame, transition, sequence()] {
+            let (_dir, mut timeline) = open(&doc);
+            timeline.select(1);
+            assert!(timeline.roll(TimeCode(1)).is_err());
+            assert_eq!(timeline.document().as_ref(), &doc);
+            assert!(!timeline.can_undo());
+        }
+    }
+
+    #[test]
+    fn frame_edits_refuse_sample_audio_and_speed_curves_on_a_linked_partner() {
+        let mut samples = adjoining();
+        Operation::EditSampleAudio {
+            clip: ClipId(2),
+            edit: kinewright_core::AudioEdit::Convert {
+                decoded_frames: 160_000,
+            },
+        }
+        .apply_to_unpublished(&mut samples)
+        .unwrap();
+        let mut curve = adjoining();
+        let line = kinewright_core::SpeedLine::of(&curve, &curve.tracks[1].clips[0]).unwrap();
+        curve.tracks[1].clips[0].time_remap = Some(Box::new(line.remap()));
+        for doc in [samples, curve] {
+            let (_dir, mut timeline) = open(&doc);
+            timeline.select(1);
+            assert!(timeline.slip(TimeCode(1)).is_err());
+            assert!(timeline.roll(TimeCode(1)).is_err());
+            assert_eq!(timeline.document().as_ref(), &doc);
+            assert!(!timeline.can_undo());
+        }
+    }
+
+    #[test]
+    fn frame_slip_refuses_duration_changes_and_mismatched_rates() {
+        let mut doc = cut::tests::linked();
+        doc.media_pool[0].fps = kinewright_core::Rational::new(24, 1).unwrap();
+        for track in &mut doc.tracks {
+            track.clips[0].source_range.end = TimeCode(129);
+        }
+        doc.duration = TimeCode(83);
+        let mut rates = adjoining();
+        rates.tracks[1].clips[0].speed_percent = 200;
+        for doc in [doc, rates] {
+            let (_dir, mut timeline) = open(&doc);
+            timeline.select(1);
+            assert!(timeline.slip(TimeCode(1)).is_err());
+            assert_eq!(timeline.document().as_ref(), &doc);
+            assert!(!timeline.can_undo());
+        }
     }
 
     #[test]
