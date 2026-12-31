@@ -1,7 +1,7 @@
 use std::{collections::HashMap, fs, io::Write, path::PathBuf, sync::Arc};
 
 use kinewright_core::{
-    BatchError, ClipContent, ClipId, Command, Document, OpError, Operation, TimeCode,
+    AssetId, BatchError, ClipContent, ClipId, Command, Document, OpError, Operation, TimeCode,
     undo::{Error, History, RetentionPolicy, RoleBounds},
 };
 use kinewright_project::{bundle::BundleWriteAdmission, serialize_project_document};
@@ -126,6 +126,11 @@ impl Timeline {
         self.delete(false)?;
         self.clipboard = Some(copied);
         Ok(())
+    }
+
+    pub fn append(&mut self, asset: AssetId) -> Result<(), String> {
+        let (operations, selected) = crate::append::plan(self.editable()?, asset)?;
+        self.apply(operations, Some(selected))
     }
 
     pub fn paste(&mut self, at: TimeCode) -> Result<(), String> {

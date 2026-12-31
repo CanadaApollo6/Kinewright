@@ -1,3 +1,4 @@
+mod append;
 mod clipboard;
 mod cut;
 mod painter;
@@ -18,7 +19,7 @@ use timeline::Timeline;
 
 use crossbeam_channel::Receiver;
 use kinewright_core::{
-    Command, MediaError, MediaEvent, Playback, PreviewFrame, TimeCode, TrackKind,
+    Command, MediaError, MediaEvent, MediaKind, Playback, PreviewFrame, TimeCode, TrackKind,
 };
 use kinewright_media::{DisplaySession, FfmpegMediaEngine, GpuContext, SessionMedia};
 use kinewright_project::bundle::BundleWriteAdmission;
@@ -170,6 +171,14 @@ impl Player {
     }
 
     fn change(&mut self, action: impl FnOnce(&mut Timeline) -> Result<(), String>) -> bool {
+        self.change_at(self.position, action)
+    }
+
+    fn change_at(
+        &mut self,
+        at: i64,
+        action: impl FnOnce(&mut Timeline) -> Result<(), String>,
+    ) -> bool {
         if !self.attempt(action) {
             return false;
         }
@@ -179,7 +188,7 @@ impl Player {
         }
         self.picture = None;
         self.media.set_document(self.timeline.document().clone());
-        self.seek(self.position);
+        self.seek(at);
         if self.trace {
             eprintln!(
                 "Edited clips={} selected={} duration={} dirty={}",
@@ -420,6 +429,7 @@ query!(kw_numerator, p, p.timeline.document().fps.numerator());
 query!(kw_denominator, p, p.timeline.document().fps.denominator());
 query!(kw_tracks, p, p.timeline.document().tracks.len());
 query!(kw_clips, p, p.timeline.segments.len());
+query!(kw_assets, p, p.timeline.document().media_pool.len());
 query!(kw_playing, p, p.playing);
 query!(kw_looping, p, p.looping);
 query!(kw_position, p, p.position);
@@ -532,12 +542,54 @@ unsafe extern "C" fn kw_label(index: u64, dst: *mut u8, len: u64) -> u64 {
             };
             &c.name
         };
-        let n = text.floor_char_boundary(text.len().min(len as usize));
-        if dst.is_null() {
+        unsafe { copy_text(text, dst, len) }
+    })
+}
+
+unsafe fn copy_text(text: &str, dst: *mut u8, len: u64) -> u64 {
+    if dst.is_null() {
+        return 0;
+    }
+    let n = text.floor_char_boundary(text.len().min(len as usize));
+    unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), dst, n) };
+    n as u64
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kw_asset_name(index: u64, dst: *mut u8, len: u64) -> u64 {
+    with_player(|p| {
+        let Some(asset) = p.timeline.document().media_pool.get(index as usize) else {
             return 0;
+        };
+        unsafe { copy_text(&asset.name, dst, len) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_asset_kind(index: u64) -> u64 {
+    with_player(|p| {
+        let Some(asset) = p.timeline.document().media_pool.get(index as usize) else {
+            return 0;
+        };
+        match asset.kind {
+            MediaKind::Video => 1,
+            MediaKind::Audio => 2,
+            MediaKind::AudioVideo => 3,
+            MediaKind::Image => 4,
         }
-        unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), dst, n) };
-        n as u64
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_append(index: u64) -> u64 {
+    with_player(|p| {
+        let doc = p.timeline.document();
+        let at = doc.duration.0;
+        let Some(id) = doc.media_pool.get(index as usize).map(|asset| asset.id) else {
+            p.notice = "Missing asset".into();
+            return 0;
+        };
+        p.change_at(at, |timeline| timeline.append(id)) as u64
     })
 }
 
