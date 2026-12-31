@@ -69,7 +69,9 @@ This is a read-only playback experiment for standalone documents. Studio-owned p
 
 [The window](surface.rs) creates a Vulkan device and queue that Kinewright also uses for compositing. For SDR, [the bridge](picture.rs) takes a display frame from Kinewright and creates an sRGB sampling view of the same texture. The program is composited over opaque black. Blood's shader handles premultiplication, so the display lookup table leaves the color bytes unchanged.
 
-[The painter](painter.rs) binds the current texture for each draw and submits Blood's drawing commands in layer order on that queue. The player retains the frame lease across paused redraws and resizing, returning it on replacement or close. Only a submitted picture with a current media stamp gets an acknowledgement. Submission does not prove physical scanout.
+[The painter](painter.rs) binds the current texture for each draw. It reuses unchanged panel rectangles when moving them into the background cannot cover earlier text or video. The player retains the frame lease across paused redraws and resizing, returning it on replacement or close. Only a submitted picture with a current media stamp gets an acknowledgement. Submission does not prove physical scanout.
+
+On software Vulkan, [frame deadlines](smear/deadlines.md) smooth out irregular audio ticks. A seek, restart or jump to a later picture can bypass the wait. Hardware adapters keep the original timing.
 
 Zero-copy here means Blood samples the composited SDR texture directly from Kinewright's display pool. The counters cover full-frame readbacks and uploads on that path. They exclude source decoding, uploads into the compositor, startup checks, small validity flags, UI data, swapchain and window-system copies, and screen recording. CPU preview frames, including managed HDR output, use an upload. The trace prints the slot, readbacks and uploads so a fallback is visible.
 

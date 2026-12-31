@@ -6,7 +6,7 @@ This explains the variation left when the window gets the queue first. [Contenti
 
 ## What the presentation call waits for
 
-Blood [submits the window](../painter.rs#L362) and [presents it](../surface.rs#L117). Under normal scheduling (`s6`), `present()` averaged 9.72 ms. To isolate the current window draw, all three trials below suppressed clock-only redraws and held the next render until Blood acknowledged the picture or 28 ms elapsed (`waitimage`).
+Blood [submits the window](../painter.rs#L468) and [presents it](../surface.rs#L117). Under normal scheduling (`s6`), `present()` averaged 9.72 ms. To isolate the current window draw, all three trials below suppressed clock-only redraws and held the next render until Blood acknowledged the picture or 28 ms elapsed (`waitimage`).
 
 In `s1`, the calling thread used just 0.042 ms of CPU during a 12.07 ms call. In `s2`, we used `device.poll` to wait for that window submission to finish. In `s5`, the calling thread slept for 6 ms between the return of `queue.submit()` and the call to `frame.present()`.
 
@@ -58,15 +58,17 @@ Across the [34 long intervals](present-gaps.csv) in `f1`, the queue interval ave
 
 Picture 655 finished just after audio reached 656. The [scheduler](../../../crates/kinewright-media/src/preview.rs#L2488) targeted 657 next. The same sequence skipped 1512 and 1513. Including those two jumps brings the count of long gaps to 36. For a row ending at frame `n`, `next_render_late_by_ms` measures completion of `n+1` relative to the audio crossing for `n+2`. A positive value means that the clock had already passed the picture.
 
-## What to try next
+## Follow-up
+
+The [deadline and panel cache experiment](deadlines.md) tests both proposals below on the same cut.
 
 Keep the audio clock authoritative and test scheduling the window against evenly spaced frame deadlines. Track end-to-end latency and skipped positions alongside gap percentiles. The added sleeps were diagnostic. A smoother rhythm that drops frames or drifts from audio would fail the test.
 
-The [draws after the panel copy](../painter.rs#L333) are another target. Skipping the remaining rectangular UI draws cut the mean instruction count per raster worker from 76.35 million to 24.53 million (`r5`). Omitting glyphs left 74.43 million (`r4`). Omitting the program image left 53.77 million (`r8`) and the phase pattern persisted. Skipping all draw bands after copying the panels left 1.29 ms in present (`s3`). These controls produced incomplete windows. Test caching the static rectangles in the transport and timeline with a pixel comparison before assuming the work can be removed.
+The [draws after the panel copy](../painter.rs#L439) are another target. Skipping the remaining rectangular UI draws cut the mean instruction count per raster worker from 76.35 million to 24.53 million (`r5`). Omitting glyphs left 74.43 million (`r4`). Omitting the program image left 53.77 million (`r8`) and the phase pattern persisted. Skipping all draw bands after copying the panels left 1.29 ms in present (`s3`). These controls produced incomplete windows. Test caching the static rectangles in the transport and timeline with a pixel comparison before assuming the work can be removed.
 
 ## Reading the measurements
 
 - [CSV](present.csv) rows group consecutive positions by ending phase. Both positions must be at least 25. All 26 launches recorded one reader seek, zero synchronous fallback frames and zero program texture readbacks or uploads. `positions` counts distinct new pictures reported from Play, including startup. `gt60` counts adjacent pairs over 60 ms in the phase. `trace_timeouts` counts the 28 ms handoff expirations in the entire trace. Positions, timeouts and log hashes repeat across a run’s four rows.
-- Step columns measure differences between successive audio crossings, queue returns and [Submitted reports](../bridge.rs#L244). `render_to_submit_ms` runs from completing that picture’s render to entering window submission. `before_present_ms` starts at queue return. `max_gap_error_us` compares the in-memory Submitted interval with the player log.
+- Step columns measure differences between successive audio crossings, queue returns and [Submitted reports](../bridge.rs#L305). `render_to_submit_ms` runs from completing that picture’s render to entering window submission. `before_present_ms` starts at queue return. `max_gap_error_us` compares the in-memory Submitted interval with the player log.
 - Temporary release builds used the Rust sources at `1e905780` and the [previous trace setup](pacing.md#measurement-notes). Probe 5 (`31e6d0881ddc`) added submission controls and caller CPU time. Probe 6 (`92f7e64e4b93`) sampled both llvmpipe workers from immediately before drawing until immediately after present. Per-worker means use both threads. The cycle and instruction counters exclude kernel and hypervisor activity. Effective GHz divides total user cycles by total thread CPU nanoseconds. This measures the rate during work. Linux perf counters covered both core types on an i7-13620H with intel_pstate in powersave mode. We left the power settings alone.
 - `base` uses normal scheduling. Other modes suppress clock-only redraws. `wait` holds the next render until presentation and `queue` until window submission returns, both with the timeout above. `rotate` and `even` apply the timing changes in the table. Probes ran in the order shown. The probes change how much work can overlap. In particular, worker counts under normal scheduling may include composite work.
