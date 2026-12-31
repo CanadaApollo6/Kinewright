@@ -49,7 +49,7 @@ The planner only trims a full odd window of at least three future requests. Two 
 
 We played each of three variations once per build and decoder at 1080p. These runs check which cuts still stall. They cannot establish a typical speedup.
 
-- **Backward inset cut.** Run the main shot continuously from source 263 through 933. At position 151 switch the inset from source 1950 to 1047. Smear skipped 151 and 152 on both builds. FFmpeg showed both on time.
+- [**Backward inset cut.**](inset-seek.md) Run the main shot continuously from source 263 through 933. At position 151 switch the inset from source 1950 to 1047. Smear skipped 151 and 152 on both builds. FFmpeg showed both on time.
 - **Half-speed main.** From position 137, play source frames 400–406 at half speed, then 1047–1306 at half speed from 151. Both decoders showed the whole card on time on both builds.
 - **Half-speed inset.** From position 138, play source frames 1938–2118 at half speed. Smear skipped 151 and 152 on both builds. FFmpeg skipped none, but 151 was late in the paired run.
 
