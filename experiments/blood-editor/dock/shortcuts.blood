@@ -15,6 +15,18 @@ fn edit_boundary(s: Editor, direction: Direction) -> u64 {
     target
 }
 
+fn marker_target(s: Editor, direction: Direction) -> Option<u64> {
+    let target: Option<u64> = .None
+    for frame in s.markers {
+        if frame >= s.duration { break }
+        match direction {
+            .Earlier => if frame < s.at { target = .Some(frame) } else { break }
+            .Later => if frame > s.at { return .Some(frame) }
+        }
+    }
+    target
+}
+
 fn nudge_target(s: Editor, direction: Direction) -> Option<u64> {
     if s.selected == 0 { return .None }
     let start = s.segments[s.selected - 1].start

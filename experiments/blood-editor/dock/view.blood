@@ -208,6 +208,12 @@ fn ruler(s: Editor, mut v: ui.View<Msg>, r: FrameRange, width: f32) {
         }
         frame += minor
     }
+    for at in s.markers {
+        if at < r.first { continue }
+        if at >= r.first + r.span { break }
+        let x = std.num.clamp<f32>(frame_x(r, at, width) - 2.5, 0.0, width - 5.0)
+        rect(mut v, x, 20.0, 5.0, 7.0, 0xFFD36A, 1.5)
+    }
 }
 
 fn moves_with_selection(s: Editor, i: u64, grip: Grip) -> bool {
@@ -347,6 +353,8 @@ fn draw(s: Editor, mut v: ui.View<Msg>) {
         v.key(.Right, ui.Mods {}, .Forward)
         v.key(.Up, ui.Mods {}, .SeekBoundary(.Earlier))
         v.key(.Down, ui.Mods {}, .SeekBoundary(.Later))
+        v.key(.Up, ui.Mods { cmd: true }, .SeekMarker(.Earlier))
+        v.key(.Down, ui.Mods { cmd: true }, .SeekMarker(.Later))
         v.key(.Left, ui.Mods { opt: true }, .Nudge(.Earlier))
         v.key(.Right, ui.Mods { opt: true }, .Nudge(.Later))
         v.key(.Home, ui.Mods {}, .First)
@@ -359,6 +367,8 @@ fn draw(s: Editor, mut v: ui.View<Msg>) {
         v.key(.PageUp, ui.Mods {}, .Pan(-0.8))
         v.key(.PageDown, ui.Mods {}, .Pan(0.8))
         v.key(.Char { ch: 'm' }, ui.Mods {}, .Mute)
+        v.key(.Char { ch: 'm' }, ui.Mods { cmd: true }, .Apply(.AddMarker))
+        v.key(.Char { ch: 'M' }, ui.Mods { shift: true }, .Apply(.RemoveMarker))
         v.key(.Char { ch: 'l' }, ui.Mods {}, .Repeat)
         v.key(.Char { ch: 'b' }, ui.Mods {}, .Browse(.Toggle))
         if s.bin.shown {

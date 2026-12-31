@@ -430,6 +430,7 @@ query!(kw_denominator, p, p.timeline.document().fps.denominator());
 query!(kw_tracks, p, p.timeline.document().tracks.len());
 query!(kw_clips, p, p.timeline.segments.len());
 query!(kw_assets, p, p.timeline.document().media_pool.len());
+query!(kw_markers, p, p.timeline.document().markers.len());
 query!(kw_playing, p, p.playing);
 query!(kw_looping, p, p.looping);
 query!(kw_position, p, p.position);
@@ -451,6 +452,14 @@ query!(kw_cut, p, p.change(Timeline::cut));
 query!(kw_paste, p, {
     let at = TimeCode(p.position);
     p.change(|t| t.paste(at))
+});
+query!(kw_add_marker, p, {
+    let at = TimeCode(p.position);
+    p.change(|t| t.add_marker(at))
+});
+query!(kw_remove_marker, p, {
+    let at = TimeCode(p.position);
+    p.change(|t| t.remove_marker(at))
 });
 query!(kw_undo, p, p.change(|t| t.execute(Command::Undo)));
 query!(kw_redo, p, p.change(|t| t.execute(Command::Redo)));
@@ -486,6 +495,17 @@ pub extern "C" fn kw_audio(track: u64) -> u64 {
             .tracks
             .get(track as usize)
             .is_some_and(|t| t.kind == TrackKind::Audio) as u64
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_marker(i: u64) -> u64 {
+    with_player(|p| {
+        p.timeline
+            .document()
+            .markers
+            .get(i as usize)
+            .map_or(0, |m| m.position.0 as u64)
     })
 }
 

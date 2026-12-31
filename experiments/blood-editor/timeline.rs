@@ -1,7 +1,8 @@
 use std::{collections::HashMap, fs, io::Write, path::PathBuf, sync::Arc};
 
 use kinewright_core::{
-    AssetId, BatchError, ClipContent, ClipId, Command, Document, OpError, Operation, TimeCode,
+    AssetId, BatchError, ClipContent, ClipId, Command, Document, MARKER_COLOR_TOKEN_COUNT, Marker,
+    MarkerId, OpError, Operation, TimeCode,
     undo::{Error, History, RetentionPolicy, RoleBounds},
 };
 use kinewright_project::{bundle::BundleWriteAdmission, serialize_project_document};
@@ -162,6 +163,31 @@ impl Timeline {
         self.apply(cut::delete(self.editable()?, clip, ripple)?, None)
     }
 
+    pub fn add_marker(&mut self, position: TimeCode) -> Result<(), String> {
+        let markers = &self.editable()?.markers;
+        if markers.iter().any(|m| m.position == position) {
+            return Err("Marker already here".into());
+        }
+        let last = markers.iter().map(|m| m.id.0).max().unwrap_or(0);
+        let id = MarkerId(last.checked_add(1).ok_or("No marker IDs left")?);
+        let marker = Marker {
+            id,
+            position,
+            label: format!("Marker {id}"),
+            color_token: (last % u64::from(MARKER_COLOR_TOKEN_COUNT)) as u8,
+        };
+        self.apply(vec![Operation::AddMarker { marker }], self.selected)
+    }
+
+    pub fn remove_marker(&mut self, at: TimeCode) -> Result<(), String> {
+        let mut matches = self.editable()?.markers.iter().filter(|m| m.position == at);
+        let marker = matches.next().ok_or("No marker here")?.id;
+        if matches.next().is_some() {
+            return Err("Multiple markers here".into());
+        }
+        self.apply(vec![Operation::RemoveMarker { marker }], self.selected)
+    }
+
     fn apply(
         &mut self,
         operations: Vec<Operation>,
@@ -250,7 +276,7 @@ impl Timeline {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kinewright_core::{LinkId, Marker, MarkerId, TrackId};
+    use kinewright_core::{LinkId, TrackId};
     use kinewright_project::load_document;
 
     fn open(doc: &Document) -> (tempfile::TempDir, Timeline) {
@@ -429,6 +455,49 @@ mod tests {
             assert_eq!(timeline.document().as_ref(), &doc);
             assert!(!timeline.can_undo());
         }
+    }
+
+    #[test]
+    fn marker_edits_share_clip_history_and_keep_the_selection() {
+        let (_dir, mut timeline) = open(&sequence());
+        let original = timeline.document().clone();
+        timeline.add_marker(TimeCode(35)).unwrap();
+        assert_eq!(timeline.selected(), 0);
+        let saved = timeline.save_copy().unwrap();
+        let marked = load_document(&saved).unwrap().0;
+        assert_eq!(marked.markers[1].position, TimeCode(35));
+        assert_eq!(marked.markers[1].id, MarkerId(156));
+        timeline.select(3);
+        timeline.remove_marker(TimeCode(35)).unwrap();
+        assert_eq!(timeline.document(), &original);
+        assert_eq!(timeline.selected(), 3);
+        timeline.execute(Command::Undo).unwrap();
+        assert_eq!(timeline.document().as_ref(), &marked);
+        assert!(!timeline.dirty());
+        assert!(timeline.add_marker(TimeCode(35)).is_err());
+        assert!(timeline.remove_marker(TimeCode(36)).is_err());
+        timeline.execute(Command::Redo).unwrap();
+        assert_eq!(timeline.document(), &original);
+        assert!(timeline.dirty());
+        assert_eq!(timeline.selected(), 3);
+    }
+
+    #[test]
+    fn a_ripple_can_stack_markers_and_removal_must_not_guess() {
+        let mut doc = sequence();
+        doc.markers[1].position = TimeCode(10);
+        let (_dir, mut timeline) = open(&doc);
+        timeline.select(3);
+        timeline.delete(true).unwrap();
+        let cut = timeline.document().clone();
+        assert_eq!(cut.markers[1].position, TimeCode(10));
+        assert_eq!(cut.markers[2].position, TimeCode(10));
+        assert!(timeline.remove_marker(TimeCode(10)).is_err());
+        assert_eq!(timeline.document(), &cut);
+        timeline.execute(Command::Undo).unwrap();
+        assert_eq!(timeline.document().as_ref(), &doc);
+        timeline.remove_marker(TimeCode(10)).unwrap();
+        assert_eq!(timeline.document().markers[1].position, TimeCode(70));
     }
 
     #[test]
