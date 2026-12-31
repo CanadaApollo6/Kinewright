@@ -150,7 +150,7 @@ In [24 more starts](caption-timing.csv) we changed just the start of the second 
 
 Moving the caption shortened the gap into 47 in 11 of 12 pairs. Its median fell from 60.2 to 38.2 ms. Five submissions of picture 47 missed their audio tick in the original project and none missed it in the copy. At 57 the median gap changed from 41.4 to 40.3 ms. No gap into 57 exceeded 60 ms.
 
-With the original caption timing the earlier build had four gaps over 60 ms at 47 and the new build had two. That reverses the direction seen in the startup trials. The results implicate the caption timing at 47. They leave open which rendering step stalls and whether preparing picture 1 changes the odds.
+With the original caption timing the earlier build had four gaps over 60 ms at 47 and the new build had two. That reverses the direction seen in the startup trials. The results implicate the caption timing at 47. The [caption traces](captions.md) measure the cost of preparing the new layer and the shorter audio tick at 47. Whether preparing picture 1 changes the odds remains open.
 
 ### What the preview keeps during a pause
 
