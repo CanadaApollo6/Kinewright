@@ -29,7 +29,7 @@ Adding a second position from the same source exposed the biggest remaining hitc
 
 The paced build missed eight pictures during startup and nine around the cut at 151. The longest gap across that cut was 225 ms, compared with 244 ms on the old build. With the normal 720p preview, the paced build missed six pictures, all at 151 and 152. Its longest gap was 151 ms.
 
-In all 15 inset traces the next Smear keyframe response appeared between submission of picture 150 and the next picture. The main video jumps from source frame 413 to 1,047 while the inset continues playing. The next useful trace would show when each reader receives the new range and when both layers are ready to draw.
+In all 15 inset traces the next Smear keyframe response appeared between submission of picture 150 and the next picture. The main video jumps from source frame 413 to 1,047 while the inset continues playing. The [two-layer scheduling traces](layers.md) show why the main reader waits and what happens when it starts the next shot earlier.
 
 ## Full 65.68-second cut
 
