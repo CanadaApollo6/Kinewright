@@ -19,6 +19,7 @@ bytemuck = "=1.25.2"
 pollster = "=0.4.0"
 raw-window-handle = "=0.6.2"
 wgpu = "=29.0.4"
+tempfile = "=3.27.0"
 
 [profile.dev]
 debug = 0

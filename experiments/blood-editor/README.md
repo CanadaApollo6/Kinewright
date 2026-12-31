@@ -1,6 +1,25 @@
-# Play a Kinewright cut in Blood
+# Edit a Kinewright cut in Blood
 
-Blood can play a saved cut. Use [the original editor](../../README.md) to change it. See [the migration overview](STATUS.md) for what works, what the playback tests cover and the proposed first editing workflow.
+Open a standalone project, edit its clips and save a new copy beside the original. See [the migration overview](STATUS.md) for playback results and the features that still need [the original editor](../../README.md).
+
+## Edit a clip
+
+In the [desktop window](#open-on-the-desktop), press Space to pause. Click a clip to select it. Click the ruler to move the playhead without changing the selection. Use Left and Right to step to the exact frame.
+
+| Key | Action |
+| --- | --- |
+| S | Split at the playhead and select the right piece. |
+| I | Trim the start. Keep the frame under the playhead. |
+| O | Trim the end. Stop just before the playhead. |
+| G | Move the start to the playhead on the same track. |
+| Ctrl+Z | Undo one edit, including linked clips. |
+| Ctrl+Shift+Z or Ctrl+Y | Redo. |
+| Ctrl+S | Save a numbered copy. |
+| Esc | Clear the selection or cancel closing. |
+
+Edits pause playback. A trim leaves a gap. A move keeps linked clips together and refuses overlaps. To split or trim a linked group, its clips must have the same start and duration, with one clip per track.
+
+A dot beside the project name marks unsaved changes. **Save copy** creates `Cut - Edit 1.kinewright`, then `Cut - Edit 2.kinewright` and so on. Each copy references the existing footage. The original stays open and unchanged. If it changes on disk, saving stops. When you close with unsaved changes, choose **Cancel**, **Discard** or **Save copy**.
 
 ## Record without opening a desktop window
 
@@ -61,7 +80,9 @@ Blood warns that Clang 23.1.4 can miscompile vectorized loops in optimized build
 
 ## Scope
 
-This is a read-only playback experiment for standalone documents. Studio-owned projects need a writer session. The window has no editing or save commands.
+The window accepts standalone projects with a nonempty timeline. Use the original editor for Studio projects, projects with LUT, model or Blender assets, sample-level audio edits and trims across speed curves.
+
+Blood separates the `Editing` and `Copies` services. Applying an edit requires no copy-writing effect. The [clip commands](cut.rs) use Kinewright's operations and [history](timeline.rs). Each UI build runs a [Blood property test](dock/cut_tests.blood) for selection at cut boundaries.
 
 [Blood](dock/lib.blood) owns the native window, input, transport, timeline and program monitor. The [Rust bridge](bridge.rs) opens and validates the document through Kinewright, then drives its media engine. The engine decodes the source clips, mixes audio and composites the timeline, including titles and captions. A failed audio stream gets one retry within ten seconds. The player can skip pictures when rendering falls behind the clock.
 

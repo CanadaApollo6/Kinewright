@@ -43,5 +43,5 @@ bwrap --die-with-parent --unshare-all --new-session --clearenv \
     --setenv XDG_CACHE_HOME /lab/home/.cache --setenv BLOOD_JOBS 1 \
     --setenv LANG C.UTF-8 --setenv PATH /opt/blood:/usr/bin \
     --chdir /lab/native \
-    blood build dock.main --offline "--$profile" -o /lab/editor
+    bash -ec 'blood test dock --offline --engine vm && blood build dock.main --offline "--$1" -o /lab/editor' _ "$profile"
 install -m 755 "$lab/editor" "$bin/kinewright-blood"

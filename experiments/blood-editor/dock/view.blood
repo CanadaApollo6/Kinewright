@@ -42,6 +42,49 @@ fn button(mut v: ui.View<Msg>, key: str, txt: str, accent: bool, primary: bool, 
     v.button_styled(key, txt, style, msg)
 }
 
+fn tool(mut v: ui.View<Msg>, key: str, txt: str, enabled: bool, msg: Msg) {
+    if enabled {
+        button(mut v, key, txt, false, false, msg)
+    } else {
+        v.text(key, txt, v.style(ui.Style {
+            color: .Some(ink(0x797E8B)), pad: ui.Insets.xy(11.0, 7.0),
+            font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+        }))
+    }
+}
+
+fn tools(s: Editor, mut v: ui.View<Msg>, width: f32) {
+    let style = v.style(ui.Style { bg: .Some(ink(0x15161B)), pad: ui.Insets.xy(18.0, 0.0) })
+    v.row("tools", ui.Box { style, h: .Fixed(44.0), gap: 6.0, align: .Center }) { mut v =>
+        if s.closing {
+            words(mut v, "prompt", "Unsaved changes", 13.0, ui.FACE_SEMIBOLD, INK)
+            v.spacer("gap", .Fill, .Fixed(1.0))
+            button(mut v, "cancel", "Cancel", false, false, .Cancel)
+            button(mut v, "discard", "Discard", false, false, .Discard)
+            button(mut v, "keep", "Save copy", false, true, .Save)
+        } else {
+            let picked = s.selected != 0
+            let inside = if picked {
+                let c = s.segments[s.selected - 1]
+                s.at > c.start && s.at < c.start + c.span
+            } else { false }
+            tool(mut v, "split", "Split", inside, .Apply(.Split))
+            tool(mut v, "trim-in", "Trim in", inside, .Apply(.TrimIn))
+            tool(mut v, "trim-out", "Trim out", inside, .Apply(.TrimOut))
+            tool(mut v, "move-to", "Move to playhead", can_move(s), .Apply(.MoveTo))
+            v.spacer("gap", .Fill, .Fixed(1.0))
+            if picked && width > 865.0 {
+                let c = s.segments[s.selected - 1]
+                words(mut v, "span", tc(c.span, fps(s)), 12.0, ui.FACE_MONO, MINT)
+                v.spacer("detail", .Fixed(12.0), .Fixed(1.0))
+            }
+            tool(mut v, "undo", "Undo", s.can_undo, .Apply(.Undo))
+            tool(mut v, "redo", "Redo", s.can_redo, .Apply(.Redo))
+            tool(mut v, "save", "Save copy", s.dirty, .Save)
+        }
+    }
+}
+
 fn header(s: Editor, mut v: ui.View<Msg>) {
     let style = v.style(ui.Style { bg: .Some(ink(SHELL)), pad: ui.Insets.xy(18.0, 0.0) })
     v.row("bar", ui.Box { style, h: .Fixed(45.0), gap: 13.0, align: .Center }) { mut v =>
@@ -53,8 +96,12 @@ fn header(s: Editor, mut v: ui.View<Msg>) {
         }
         words(mut v, "brand", "Kinewright", 14.0, ui.FACE_SEMIBOLD, INK)
         words(mut v, "sep", "/", 13.0, ui.FACE_REGULAR, 0x656A72)
-        words(mut v, "project", s.project, 13.0, ui.FACE_MEDIUM, INK)
-        v.spacer("space", .Fill, .Fixed(1.0))
+        if s.dirty { words(mut v, "changed", "●", 10.0, ui.FACE_MEDIUM, MINT) }
+        let message = if s.notice == "" { s.project } else { s.notice }
+        let tone = if s.notice == "" { INK } else if s.refused { 0xFFB59Eu32 } else { MINT }
+        v.row("project", ui.Box { w: .Fill, h: .Fill, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            words(mut v, "name", message, 13.0, ui.FACE_MEDIUM, tone)
+        }
         words(mut v, "res", "${s.width} × ${s.height}", 12.0, ui.FACE_MONO, DIM)
         let hz = (s.num * 100 + s.den / 2) / s.den
         let rate = if hz % 100 == 0 { "${hz / 100}" } else { "${hz / 100}.${two(hz % 100)}" }
@@ -150,7 +197,12 @@ fn timeline(s: Editor, mut v: ui.View<Msg>, width: f32, height: f32) {
                     else if c.lane == 0 { (0x324F7Fu32, 0x8DB6F3u32) }
                     else if c.lane % 2 == 1 { (0x594679u32, 0xB19AE7u32) }
                     else { (0x614559u32, 0xDE9BB8u32) }
-                rect(mut v, x, y, cw, lane - 2.0, color, 3.0)
+                if s.selected == i + 1 {
+                    rect(mut v, x, y, cw, lane - 2.0, MINT, 3.0)
+                    if cw > 4.0 && lane > 6.0 { rect(mut v, x + 2.0, y + 2.0, cw - 4.0, lane - 6.0, color, 2.0) }
+                } else {
+                    rect(mut v, x, y, cw, lane - 2.0, color, 3.0)
+                }
                 if cw > 4.0 && lane > 8.0 { rect(mut v, x + 1.0, y + 2.0, 2.0, lane - 6.0, stripe, 1.0) }
                 if lane >= 19.0 && cw > c.label.len.to_f32() * 7.0 + 14.0 {
                     write(mut v, c.label, x + 8.0, y + lane * 0.5 - 8.0, cw - 12.0, 15.0, 11.0, ui.FACE_MEDIUM, INK)
@@ -161,7 +213,7 @@ fn timeline(s: Editor, mut v: ui.View<Msg>, width: f32, height: f32) {
             rect(mut v, x - 5.0, 7.0, 10.0, 11.0, 0xFF9774, 2.5)
         }
         v.on_input { move e => match e.kind {
-            .Down { button: .Left, .. } => .Send(.Press(e.x / e.rect.w))
+            .Down { button: .Left, .. } => .Send(.Press(e.x / e.rect.w, (e.y - RULER) / lane))
             .Move if s.dragging => .Send(.Drag(e.x / e.rect.w))
             .Up { .. } | .Cancel => .Send(.Release)
             _ => .Pass
@@ -180,9 +232,19 @@ fn draw(s: Editor, mut v: ui.View<Msg>) {
         v.key(.End, ui.Mods {}, .Last)
         v.key(.Char { ch: 'm' }, ui.Mods {}, .Mute)
         v.key(.Char { ch: 'l' }, ui.Mods {}, .Repeat)
+        v.key(.Char { ch: 's' }, ui.Mods {}, .Apply(.Split))
+        v.key(.Char { ch: 'i' }, ui.Mods {}, .Apply(.TrimIn))
+        v.key(.Char { ch: 'o' }, ui.Mods {}, .Apply(.TrimOut))
+        v.key(.Char { ch: 'g' }, ui.Mods {}, .Apply(.MoveTo))
+        v.key(.Char { ch: 'z' }, ui.Mods { cmd: true }, .Apply(.Undo))
+        v.key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, .Apply(.Redo))
+        v.key(.Char { ch: 'y' }, ui.Mods { cmd: true }, .Apply(.Redo))
+        v.key(.Char { ch: 's' }, ui.Mods { cmd: true }, .Save)
+        v.key(.Escape, ui.Mods {}, if s.closing { .Cancel } else { .Deselect })
         header(s, mut v)
-        program(s, mut v, w, std.num.max<f32>(1.0, h - th - 101.0))
+        program(s, mut v, w, std.num.max<f32>(1.0, h - th - 145.0))
         transport(s, mut v, w)
+        tools(s, mut v, w)
         timeline(s, mut v, w, th)
     }
 }

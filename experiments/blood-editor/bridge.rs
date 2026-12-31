@@ -1,7 +1,10 @@
+mod cut;
 mod painter;
 mod picture;
 mod surface;
+mod timeline;
 
+use cut::Edit;
 use picture::Picture;
 use std::{
     cell::RefCell,
@@ -10,22 +13,16 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use timeline::Timeline;
 
 use crossbeam_channel::Receiver;
 use kinewright_core::{
-    ClipContent, Document, MediaError, MediaEvent, Playback, PreviewFrame, TimeCode, TrackKind,
+    Command, MediaError, MediaEvent, Playback, PreviewFrame, TimeCode, TrackKind,
 };
 use kinewright_media::{DisplaySession, FfmpegMediaEngine, GpuContext, SessionMedia};
 use kinewright_project::bundle::BundleWriteAdmission;
 
 const MUTED_GAIN: i32 = i32::MIN;
-
-struct Segment {
-    start: u64,
-    duration: u64,
-    lane: u64,
-    name: String,
-}
 
 struct Cadence {
     period: Duration,
@@ -68,13 +65,12 @@ struct Player {
     display: Option<DisplaySession>,
     gpu: GpuContext,
     uploads: usize,
-    _admission: BundleWriteAdmission,
+    timeline: Timeline,
+    notice: String,
     media: Arc<SessionMedia>,
     frames: Receiver<PreviewFrame>,
     events: Receiver<MediaEvent>,
-    document: Arc<Document>,
     name: String,
-    segments: Vec<Segment>,
     position: i64,
     playing: bool,
     looping: bool,
@@ -111,28 +107,6 @@ impl Player {
         let grant = admission
             .legacy_media()
             .ok_or("Local media access refused")?;
-        let mut segments = Vec::new();
-        for (lane, track) in document.tracks.iter().enumerate() {
-            for clip in &track.clips {
-                let name = match &clip.content {
-                    ClipContent::Title(title) => title.text.to_string(),
-                    ClipContent::Composite(_) => "Composite".into(),
-                    ClipContent::Solid(_) => "Solid".into(),
-                    _ => document
-                        .media_pool
-                        .iter()
-                        .find(|asset| asset.id == clip.asset)
-                        .map(|asset| asset.name.clone())
-                        .unwrap_or_else(|| format!("Clip {}", clip.id.0)),
-                };
-                segments.push(Segment {
-                    start: clip.timeline_start.0 as u64,
-                    duration: document.clip_duration(clip).map_err(|e| e.to_string())?.0 as u64,
-                    lane: lane as u64,
-                    name,
-                });
-            }
-        }
         let cache = PathBuf::from(env::var_os("KINEWRIGHT_CACHE").ok_or("Missing cache path")?);
         let gpu = surface::gpu()?;
         let engine = Arc::new(
@@ -147,18 +121,20 @@ impl Player {
         media.set_document(document.clone());
         media.set_monitor_gain_tenth_db(MUTED_GAIN);
         media.request_frame(TimeCode(0));
+        let timeline = Timeline::new(admission, document.clone());
         eprintln!(
             "Opened {} ({} frames, {} tracks, {} clips)",
             path.display(),
             document.duration.0,
             document.tracks.len(),
-            segments.len()
+            timeline.segments.len()
         );
         Ok(Self {
             cadence: display
                 .as_ref()
                 .map(|_| Cadence::new(document.fps, gpu.device.adapter_info().device_type)),
-            _admission: admission,
+            timeline,
+            notice: String::new(),
             media,
             frames,
             events,
@@ -166,13 +142,11 @@ impl Player {
             display,
             gpu,
             uploads: 0,
-            document,
             name: path
                 .file_stem()
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned(),
-            segments,
             position: 0,
             playing: false,
             looping: env::var_os("KINEWRIGHT_LOOP").is_some_and(|v| v == "1"),
@@ -184,9 +158,56 @@ impl Player {
         })
     }
 
+    fn change(
+        &mut self,
+        action: impl FnOnce(&mut Timeline, TimeCode) -> Result<(), String>,
+    ) -> bool {
+        if let Err(error) = action(&mut self.timeline, TimeCode(self.position)) {
+            eprintln!("Edit refused: {error}");
+            self.notice = error;
+            return false;
+        }
+        self.notice.clear();
+        if self.playing {
+            self.media.pause();
+            self.playing = false;
+        }
+        self.picture = None;
+        self.media.set_document(self.timeline.document().clone());
+        self.seek(self.position);
+        if self.trace {
+            eprintln!(
+                "Edited clips={} selected={} duration={} dirty={}",
+                self.timeline.segments.len(),
+                self.timeline.selected(),
+                self.timeline.document().duration.0,
+                self.timeline.dirty()
+            );
+        }
+        true
+    }
+
+    fn save_copy(&mut self) -> bool {
+        match self.timeline.save_copy() {
+            Ok(path) => {
+                eprintln!("Saved {}", path.display());
+                self.notice = format!(
+                    "Saved {}",
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                );
+                true
+            }
+            Err(error) => {
+                eprintln!("Save failed: {error}");
+                self.notice = format!("Save failed: {error}");
+                false
+            }
+        }
+    }
+
     fn seek(&mut self, at: i64) {
         self.failed = false;
-        self.position = at.clamp(0, self.document.duration.0 - 1);
+        self.position = at.clamp(0, self.timeline.document().duration.0 - 1);
         if self.playing {
             self.media.pause();
             self.playing = false;
@@ -199,7 +220,7 @@ impl Player {
     }
 
     fn play(&mut self) {
-        if self.position >= self.document.duration.0 - 1 {
+        if self.position >= self.timeline.document().duration.0 - 1 {
             self.position = 0;
         }
         self.failed = false;
@@ -256,7 +277,7 @@ impl Player {
         if self.playing {
             let at = self.media.position().0;
             if !restart_audio
-                && at < self.document.duration.0 - 1
+                && at < self.timeline.document().duration.0 - 1
                 && let Some(cadence) = &mut self.cadence
                 && cadence.waiting(at, Instant::now())
                 && self.picture.as_ref().is_some_and(|p| {
@@ -267,11 +288,11 @@ impl Player {
             }
             self.position = at;
         }
-        if self.position >= self.document.duration.0 {
+        if self.position >= self.timeline.document().duration.0 {
             if self.looping && !self.failed {
                 self.play();
             } else {
-                self.seek(self.document.duration.0 - 1);
+                self.seek(self.timeline.document().duration.0 - 1);
             }
             return false;
         }
@@ -387,24 +408,41 @@ macro_rules! query {
     };
 }
 
-query!(kw_duration, p, p.document.duration.0);
-query!(kw_width, p, p.document.resolution.0);
-query!(kw_height, p, p.document.resolution.1);
-query!(kw_numerator, p, p.document.fps.numerator());
-query!(kw_denominator, p, p.document.fps.denominator());
-query!(kw_tracks, p, p.document.tracks.len());
-query!(kw_clips, p, p.segments.len());
+query!(kw_duration, p, p.timeline.document().duration.0);
+query!(kw_width, p, p.timeline.document().resolution.0);
+query!(kw_height, p, p.timeline.document().resolution.1);
+query!(kw_numerator, p, p.timeline.document().fps.numerator());
+query!(kw_denominator, p, p.timeline.document().fps.denominator());
+query!(kw_tracks, p, p.timeline.document().tracks.len());
+query!(kw_clips, p, p.timeline.segments.len());
 query!(kw_playing, p, p.playing);
 query!(kw_looping, p, p.looping);
 query!(kw_position, p, p.position);
 query!(kw_error, p, p.failed);
 query!(kw_update, p, p.update());
 query!(kw_painted, p, p.painted);
+query!(kw_selected, p, p.timeline.selected());
+query!(kw_dirty, p, p.timeline.dirty());
+query!(kw_can_undo, p, p.timeline.can_undo());
+query!(kw_can_redo, p, p.timeline.can_redo());
+query!(kw_split, p, p.change(|t, at| t.edit(Edit::Split, at)));
+query!(kw_trim_in, p, p.change(|t, at| t.edit(Edit::TrimIn, at)));
+query!(kw_trim_out, p, p.change(|t, at| t.edit(Edit::TrimOut, at)));
+query!(kw_move, p, p.change(|t, at| t.edit(Edit::Move, at)));
+query!(kw_undo, p, p.change(|t, _| t.execute(Command::Undo)));
+query!(kw_redo, p, p.change(|t, _| t.execute(Command::Redo)));
+query!(kw_save_copy, p, p.save_copy());
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_select(index: u64) {
+    with_player(|p| p.timeline.select(index));
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kw_audio(track: u64) -> u64 {
     with_player(|p| {
-        p.document
+        p.timeline
+            .document()
             .tracks
             .get(track as usize)
             .is_some_and(|t| t.kind == TrackKind::Audio) as u64
@@ -414,11 +452,14 @@ pub extern "C" fn kw_audio(track: u64) -> u64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn kw_clip(i: u64, field: u64) -> u64 {
     with_player(|p| {
-        p.segments.get(i as usize).map_or(0, |c| match field {
-            0 => c.lane,
-            1 => c.start,
-            _ => c.duration,
-        })
+        p.timeline
+            .segments
+            .get(i as usize)
+            .map_or(0, |c| match field {
+                0 => c.lane,
+                1 => c.start,
+                _ => c.duration,
+            })
     })
 }
 
@@ -455,8 +496,10 @@ unsafe extern "C" fn kw_label(index: u64, dst: *mut u8, len: u64) -> u64 {
     with_player(|p| {
         let text = if index == 0 {
             &p.name
+        } else if index == p.timeline.segments.len() as u64 + 1 {
+            &p.notice
         } else {
-            let Some(c) = p.segments.get((index - 1) as usize) else {
+            let Some(c) = p.timeline.segments.get((index - 1) as usize) else {
                 return 0;
             };
             &c.name
