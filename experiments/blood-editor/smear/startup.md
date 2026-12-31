@@ -29,7 +29,7 @@ With normal scheduling, getting the inputs for 1 took a median 5.4 ms. Submittin
 
 In six alternating pairs, we also enabled [lookahead while paused](../../../crates/kinewright-media/src/preview.rs#L1731). The input wait fell to 0.14 ms. Render completion moved from a median 10.3 ms late to 10.6 ms early relative to the audio clock reaching 2. All six published 1, but Blood still submitted it after the clock reached 2 in four runs. This experiment moved some work before Play and also changed submission time.
 
-We then restored normal scheduling and measured the Vulkan call inside `wgpu-core` 29.0.4, in `Queue::submit`. We read the Intel driver's total and resident memory counters immediately before and after `self.raw().submit`, outside the timed interval. The [shared device](../surface.rs#L62) normally uses `MemoryHints::Performance`. In the paired runs we changed only that hint to `MemoryUsage`.
+We then restored normal scheduling and measured the Vulkan call inside `wgpu-core` 29.0.4, in `Queue::submit`. We read the Intel driver's total and resident memory counters immediately before and after `self.raw().submit`, outside the timed interval. The baseline used the default `MemoryHints::Performance`. In the paired runs we changed only that hint to `MemoryUsage`.
 
 | Smear at 1080p, six runs per hint | Performance | MemoryUsage |
 | --- | ---: | ---: |
@@ -54,4 +54,29 @@ We used `eb0a1183`, the [two-layer cut and scaled H.264 source](hardware.md#what
 * [Startup timings](startup.csv) use one monotonic timer with zero immediately before the playback request. Times are microseconds. The last cost column is a duration. `clock2_us` marks the first callback to cross 3,840 samples. `hold` records the preview decision. `next_target` is the next render attempt. `next_submit` is the first nonzero picture submitted by the editor. Build `detail` used library hash prefix `a1ec2ca04fa1`.
 * [Allocation and release trials](startup-memory.csv) give the time of the editor's Play log relative to opening and subsequent submission times relative to that log. `memory` (`3728b0b5b9b2`) includes the driver counters and preview decision. Memory columns use KiB. The previous total comes from the end of the preceding queue call. The 720p control has no attributed queue sample. `cleanlib` (`c057366bcbcb`) uses the ordinary release logs. Empty cells are unmeasured. Both tables include the SHA-256 of each local player log.
 
-These trials measure [editor submissions](../bridge.rs#L307). They do not measure scanout, sustained playback, physical audio latency or the RTX 3090. The allocator setting affects the entire shared device. We have left the production settings unchanged.
+These trials measure [editor submissions](../bridge.rs#L307). They do not measure scanout, sustained playback, physical audio latency or the RTX 3090.
+
+## Smaller allocations in Blood
+
+Blood now requests `wgpu::MemoryHints::MemoryUsage` when it opens the [shared Vulkan device](../surface.rs#L65). This asks wgpu to group allocations into smaller blocks for the editor panels and compositor. It imposes no memory cap. The preview dimensions, clock and decoder scheduling stay the same.
+
+We repeated the comparison in [48 release runs](allocation.csv) on the same two-layer project and isolated Intel display. Each decoder and preview size had six pairs of fresh processes, alternating which hint ran first. We used the ordinary release logs from `c94761b9` with only the hint changed within each pair. The normal preview is 720p. Only the 1080p stress builds raised the width limit. The launcher reported eight available CPUs. The one-minute host load average ranged from 1.95 to 6.03 at launch.
+
+Times are medians in milliseconds. Open starts inside [the player](../bridge.rs#L98). First change measures from the Play log to the first submission past picture 0, with the full range in brackets. The two counts show how often Blood submitted both opening pictures and how often the clock still read 1 at submission of picture 1. Resident memory is the median Intel driver reading for the editor just before closing. Peak usage was unmeasured.
+
+| Preview | Decoder | Hint | Open to Play | First change | Both 1 and 2 | 1 on time | Resident MiB |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1080p | Smear | Default | 1430.6 | 150.7 [138.4, 172.9] | 0/6 | 0/6 | 553.5 |
+| 1080p | Smear | Smaller | 1463.6 | 87.2 [72.6, 101.1] | 6/6 | 3/6 | 331.7 |
+| 1080p | FFmpeg | Default | 1430.2 | 146.2 [90.1, 166.1] | 2/6 | 1/6 | 551.5 |
+| 1080p | FFmpeg | Smaller | 1420.1 | 77.6 [57.7, 85.0] | 6/6 | 6/6 | 330.7 |
+| 720p | Smear | Default | 1404.6 | 64.4 [59.4, 65.4] | 6/6 | 6/6 | 553.5 |
+| 720p | Smear | Smaller | 1419.7 | 72.0 [62.3, 100.5] | 6/6 | 4/6 | 244.9 |
+| 720p | FFmpeg | Default | 1424.9 | 64.5 [59.5, 87.6] | 6/6 | 6/6 | 295.0 |
+| 720p | FFmpeg | Smaller | 1427.8 | 65.5 [59.4, 69.3] | 6/6 | 6/6 | 242.9 |
+
+At 1080p the first change came sooner in every pair. For Smear the median time from opening the player through that change fell from 1581.3 to 1551.7 ms. The opening pictures still came close together. With smaller blocks, the gap from 1 to 2 was 14.7–30.9 ms against a 40 ms target.
+
+At 720p both settings kept both pictures. Smear took longer after Play in five of six pairs with smaller blocks, and picture 1 arrived late twice. The clearest benefit here was the lower resident memory.
+
+We scored eight seconds for Smear and two for FFmpeg, with one extra second to catch late submissions. Six runs each submitted one expected picture after the cutoff (`after_window`). No run skipped a position after picture 2 within the tested range. All 24 Smear runs crossed the cut at 151. All 48 runs used shared textures with zero full-frame readbacks or uploads. These short tests leave sustained playback and other GPUs, including the RTX 3090, unmeasured.

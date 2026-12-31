@@ -62,6 +62,7 @@ impl Window {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             required_limits: compositor_required_limits(wgpu::Limits::default()),
             required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
         }))
         .map_err(|e| e.to_string())?;
