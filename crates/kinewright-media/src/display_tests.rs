@@ -20,6 +20,10 @@ pub(crate) fn config() -> DisplayConfig {
         repaint: Arc::new(|| {}),
     }
 }
+#[cfg(feature = "blood-smear")]
+pub(crate) fn pixels(gpu: &GpuContext, frame: &DisplayFrame) -> Vec<u8> {
+    read_texture(gpu, &frame.texture).unwrap()
+}
 fn gpu() -> GpuContext {
     let hardware = std::env::var("S3A_HARDWARE").ok().as_deref() == Some("1");
     let gpu = GpuContext::headless(!hardware).expect("a real device is required");
@@ -372,6 +376,8 @@ fn i5_production_workload_matches_ten_frames_exactly(name: &str) {
                     at,
                     dims,
                     (scale, None, DecodeStrategy::Seek),
+                    #[cfg(feature = "blood-smear")]
+                    None,
                     pool.slot(id),
                 )
                 .unwrap();

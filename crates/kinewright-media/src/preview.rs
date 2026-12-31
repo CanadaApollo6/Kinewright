@@ -1422,6 +1422,8 @@ pub(crate) struct Preview {
     /// another path (a thumbnail, K-3's synchronous render) is adopted into
     /// it with its charge, or dropped, before anything else runs.
     charged: HashSet<TitleCacheKey>,
+    #[cfg(feature = "blood-smear")]
+    upcoming_title: Option<(TimeCode, TitleCacheKey)>,
     /// K-1 (review B F1): each source's measured frame size.
     sizes: FrameSizes,
     #[cfg(test)]
@@ -1492,6 +1494,8 @@ impl Preview {
             detached: Vec::new(),
             titles: None,
             charged: HashSet::new(),
+            #[cfg(feature = "blood-smear")]
+            upcoming_title: None,
             sizes: FrameSizes::default(),
             #[cfg(test)]
             faults: Arc::default(),
@@ -1847,6 +1851,12 @@ impl Preview {
         } else {
             None
         };
+        #[cfg(feature = "blood-smear")]
+        {
+            self.upcoming_title = demand
+                .upcoming_title
+                .filter(|_| id.is_some() && frames.is_some() && wait.playback.is_some());
+        }
         let frame = if let Some((frames, pins, generated)) = frames {
             let frame = if let (Some(pool), Some(id)) = (&mut display, id) {
                 self.renderer
@@ -1855,6 +1865,8 @@ impl Preview {
                         at,
                         resolution,
                         (scale, Some(&frames), DecodeStrategy::Seek),
+                        #[cfg(feature = "blood-smear")]
+                        self.upcoming_title.as_ref().map(|(_, key)| key),
                         pool.slot(id),
                     )
                     .map(|()| Image::Gpu(pool.candidate(id, at, wait.paused.unwrap_or_default())))
@@ -1902,6 +1914,8 @@ impl Preview {
                         at,
                         resolution,
                         (scale, None, strategy),
+                        #[cfg(feature = "blood-smear")]
+                        None,
                         pool.slot(id),
                     )
                     .map(|()| Image::Gpu(pool.candidate(id, at, wait.paused.unwrap_or_default())))
@@ -2611,6 +2625,43 @@ impl Preview {
             .map(|opening| Image::Gpu(opening.picture))
     }
 
+    #[cfg(feature = "blood-smear")]
+    fn prepare_title(&mut self, job: &TransportJob, version: u64, at: TimeCode) {
+        let Some((cue, key)) = self.upcoming_title.take() else {
+            return;
+        };
+        if at.0 < 2
+            || cue.0 <= at.0 + 1
+            || self.render_ewma_ms >= frame_ms(job.scene.document.fps) * 0.75
+            || self.clock.position() != at
+        {
+            return;
+        }
+        let bytes = if self.charged.contains(&key) {
+            0
+        } else {
+            crate::render::working_bytes(key.1)
+        };
+        {
+            let mut state = self.lane.lock();
+            if state.shutdown
+                || state.version != version
+                || !state.agent.is_empty()
+                || state.display.is_some()
+                || !state.readers.adopt(bytes)
+            {
+                return;
+            }
+        }
+        let mut reserved = Hold::adopt(&self.lane, bytes);
+        if self.renderer.prepare_title(&key) && bytes != 0 {
+            self.charged.insert(key);
+            self.titles
+                .get_or_insert_with(|| Hold::adopt(&self.lane, 0))
+                .bytes += std::mem::take(&mut reserved.bytes);
+        }
+    }
+
     /// R-3: one playback attempt. Render at clock + lead, hold until the
     /// clock reaches it (never early), drop it once the clock passes it.
     pub(crate) fn run_playback(&mut self, job: &TransportJob, version: u64) -> Attempt {
@@ -2627,8 +2678,11 @@ impl Preview {
         let attempt = self.hold(&held);
         match attempt {
             Attempt::Published => {
-                self.published = Some((held.frame.stamp.epoch, held.frame.at.0));
+                let at = held.frame.at;
+                self.published = Some((held.frame.stamp.epoch, at.0));
                 self.publish(held.frame);
+                #[cfg(feature = "blood-smear")]
+                self.prepare_title(job, version, at);
             }
             #[cfg(test)]
             Attempt::Pending => self.held = Some(held),
@@ -3243,6 +3297,77 @@ pub(crate) mod tests {
         let (session, shared) = crate::display::DisplayPool::session(&config);
         preview.lane.lock().display = Some((config, shared));
         (preview, session)
+    }
+
+    #[cfg(feature = "blood-smear")]
+    #[test]
+    fn playback_prepares_the_next_caption_and_a_seek_renders_edited_text() {
+        use crate::compositor::s3b_tests::uploaded_bytes;
+
+        let clock = Arc::new(SharedClock::new());
+        let (mut preview, session) = opening_preview(&clock);
+        let mut cut = title_card((320, 180), 30);
+        let clip = &mut cut.tracks[0].clips[0];
+        clip.timeline_start = TimeCode(16);
+        clip.source_range.end = TimeCode(14);
+        let mut document = Arc::new(cut);
+        clock.set_fps(document.fps);
+        let gpu = preview.renderer.display_gpu();
+        let seek = |preview: &mut Preview, document: &Arc<Document>, seq| {
+            let paused = job(document, JobKind::Paused(TimeCode(16)), stamp(seq, seq));
+            preview.lane.post(Some(paused));
+            let work = preview.next_work(false).unwrap();
+            preview.execute(work);
+            crate::display::tests::pixels(&gpu, &session.reserve().unwrap())
+        };
+        let expected = seek(&mut preview, &document, 1);
+        preview.renderer.clear();
+        preview.settle_titles();
+        let play = job(
+            &document,
+            JobKind::Playback {
+                from: TimeCode::ZERO,
+            },
+            stamp(2, 2),
+        );
+        preview.lane.post(Some(play));
+        let Some(Work::Playback(play, version)) = preview.next_work(false) else {
+            panic!()
+        };
+        assert!(preview.lane.lock().readers.adopt(FRAME_CACHE_BYTE_BUDGET));
+        let mut pressure = Hold::adopt(&preview.lane, FRAME_CACHE_BYTE_BUDGET);
+        preview.faults.step_hold.store(true, Ordering::Release);
+        for i in 0..=16 {
+            preview.render_ewma_ms = 1.0;
+            let ((), bytes) = uploaded_bytes(|| {
+                if i != 0 {
+                    assert_eq!(preview.run_playback(&play, version), Attempt::Pending);
+                    clock.set_frame(TimeCode(i));
+                }
+                assert_eq!(preview.run_playback(&play, version), Attempt::Published);
+            });
+            let picture = session.reserve().unwrap();
+            assert_eq!(picture.at, TimeCode(i));
+            if i == 5 {
+                assert_eq!(preview.renderer.title_bytes(), 0);
+                pressure.shrink_to(0);
+            }
+            if i == 15 {
+                assert_eq!(preview.lane.lock().readers.live().0, 320 * 180 * 8);
+                let (textures, resident, _) = preview.renderer.s3b_residents();
+                assert_eq!((textures, resident), (1, 320 * 180 * 8));
+            }
+            if i == 16 {
+                assert_eq!(crate::display::tests::pixels(&gpu, &picture), expected);
+                assert_eq!(bytes, 0, "the cue must not upload its title");
+            }
+        }
+        let clip = &mut Arc::make_mut(&mut document).tracks[0].clips[0];
+        let kinewright_core::ClipContent::Title(title) = &mut clip.content else {
+            panic!()
+        };
+        title.text = "Revised".into();
+        assert_ne!(seek(&mut preview, &document, 3), expected);
     }
 
     #[cfg(feature = "blood-smear")]

@@ -697,11 +697,12 @@ fn s3b_u2_an_unsubmitted_pin_prevents_recycling() {
     assert_eq!(gpu.ledger().live_bytes(), 0);
 }
 
-fn resident_upload(c: &Compositor, input: &ResidentInput) {
+fn resident_upload_layers(c: &Compositor, inputs: &[&ResidentInput]) {
+    let layers: Vec<_> = inputs.iter().map(|input| resident_layer(input)).collect();
     let mut frame = FrameResources::default();
     c.stage_frame(
-        Raster::frame(input.width(), input.height()),
-        &[resident_layer(input)],
+        Raster::frame(inputs[0].width(), inputs[0].height()),
+        &layers,
         None,
         None,
         &mut frame,
@@ -727,6 +728,10 @@ fn resident_upload(c: &Compositor, input: &ResidentInput) {
     }
     c.sweep_retired();
     c.upload_ring.lock().unwrap().advance();
+}
+
+fn resident_upload(c: &Compositor, input: &ResidentInput) {
+    resident_upload_layers(c, &[input]);
 }
 
 #[test]
@@ -772,6 +777,169 @@ fn s3b_u2_resident_and_retiring_bytes_share_the_budget() {
     c.texture_pool.lock().unwrap().maintain(false);
     assert_eq!(residents(&c).1, 56 * 1024 * 1024);
     assert_eq!(gpu.ledger().live_bytes(), ledger_probes::inventory(&c));
+    drop(c);
+    assert_eq!(gpu.ledger().live_bytes(), 0);
+}
+
+#[cfg(feature = "blood-smear")]
+fn assert_hd_prefetch_churn(c: &mut Compositor, gpu: &GpuContext) {
+    use std::path::Path;
+
+    use kinewright_core::{AssetId, ColorDescription, MediaSourceFingerprint, Rational, Title};
+
+    let hd_bytes = 1920_u64 * 1080 * 8;
+    let hd_frame = |pixels| WorkingFrame {
+        width: 1920,
+        height: 1080,
+        pixels,
+    };
+    let title_key = |id, text: &str| {
+        (
+            ClipId(id),
+            (1920, 1080),
+            crate::render::Generated::Title(Title {
+                text: text.into(),
+                ..Title::default()
+            }),
+            WorkingReference::default(),
+        )
+    };
+    let (prev_key, next_key, temp_key) = (
+        title_key(14, "prev"),
+        title_key(15, "next"),
+        title_key(16, "temp"),
+    );
+    let prev_title = ResidentInput {
+        frame: hd_frame(Arc::new(vec![f16::ZERO; 1920 * 1080 * 4])),
+        content: ResidentContent::Generated(prev_key),
+        at: TimeCode::ZERO,
+    };
+    let next_title = ResidentInput {
+        frame: hd_frame(Arc::new(vec![f16::ZERO; 1920 * 1080 * 4])),
+        content: ResidentContent::Generated(next_key.clone()),
+        at: TimeCode::ZERO,
+    };
+    let temp_frame = hd_frame(Arc::new(vec![f16::ZERO; 1920 * 1080 * 4]));
+    let video_pixels = Arc::new(vec![f16::ZERO; 1920 * 1080 * 4]);
+    let video_source = |asset| {
+        Arc::new(crate::render::VideoSourceKey::new(
+            AssetId(asset),
+            Path::new("clip.mkv"),
+            &MediaSourceFingerprint::default(),
+            Rational::new(25, 1).unwrap(),
+            &ColorDescription::unknown(),
+            None,
+            Some(1920),
+        ))
+    };
+    let (track_a, track_b) = (video_source(1), video_source(2));
+    let video = |source: &Arc<crate::render::VideoSourceKey>, tick| ResidentInput {
+        frame: hd_frame(Arc::clone(&video_pixels)),
+        content: ResidentContent::Video(Arc::clone(source)),
+        at: TimeCode(tick),
+    };
+    let (v1, v2) = (video(&track_a, 0), video(&track_b, 0));
+    resident_upload_layers(c, &[&v1, &v2, &prev_title]);
+    assert!(c.prefetch_title(&next_key, &next_title.frame));
+    settled(c);
+    c.maintain();
+    assert_eq!(residents(c).1, 4 * hd_bytes);
+    for tick in 1..=6 {
+        let (a, b) = (video(&track_a, tick), video(&track_b, tick));
+        let ((), uploaded) = uploaded_bytes(|| {
+            if tick <= 4 {
+                resident_upload_layers(c, &[&a, &b, &prev_title]);
+            } else {
+                resident_upload_layers(c, &[&a, &b]);
+            }
+        });
+        assert_eq!(uploaded, 2 * hd_bytes);
+        assert!(residents(c).1 <= RESIDENT_MAX_BYTES);
+    }
+    let (cue_a, cue_b) = (video(&track_a, 7), video(&track_b, 7));
+    let ((), cue_uploaded) =
+        uploaded_bytes(|| resident_upload_layers(c, &[&cue_a, &cue_b, &next_title]));
+    assert_eq!(cue_uploaded, 2 * hd_bytes);
+    assert!(c.prefetch_title(&temp_key, &temp_frame));
+    settled(c);
+    c.maintain();
+    assert_eq!(residents(c).0, 4);
+    drop(temp_frame);
+    c.maintain();
+    assert_eq!(residents(c).0, 3);
+    assert_eq!(residents(c).1, 3 * hd_bytes);
+    c.clear_residency();
+    settled(c);
+    c.maintain();
+    assert_eq!((residents(c).0, residents(c).1), (0, 0));
+    assert_eq!(gpu.ledger().live_bytes(), ledger_probes::inventory(c));
+}
+
+#[cfg(feature = "blood-smear")]
+#[test]
+fn s3b_u2_prefetch_title_survives_churn_within_budget_and_ledger() {
+    let gpu = fixture_gpu_or_skip().expect("actual GPU required");
+    let mut c = Compositor::new(gpu.clone());
+    let small_frame = frame();
+    let expected = render(&c, &small_frame);
+    c.clear_residency();
+    c.maintain();
+    let small_key = (
+        ClipId(1),
+        (small_frame.width, small_frame.height),
+        crate::render::Generated::Title(kinewright_core::Title::default()),
+        WorkingReference::default(),
+    );
+    let bad = WorkingFrame {
+        width: 17,
+        height: 3,
+        pixels: Arc::new(Vec::new()),
+    };
+    assert!(!c.prefetch_title(&small_key, &bad));
+    let parked = parked_maps(&c);
+    assert!(!c.upload_available());
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    COMPLETE_HOLD.set(Some(tx));
+    let before_live = gpu.ledger().live_bytes();
+    assert!(c.prefetch_title(&small_key, &small_frame));
+    let staging_bytes = upload_row_layout(
+        small_frame.width,
+        small_frame.height,
+        WorkingFrame::BYTES_PER_PIXEL,
+    )
+    .unwrap()
+    .2;
+    assert_eq!(gpu.ledger().live_bytes(), before_live + staging_bytes);
+    assert_eq!(gpu.ledger().live_bytes(), ledger_probes::inventory(&c));
+    settled(&c);
+    let delivery = Deferred(Some(
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("prefetch completion"),
+    ));
+    c.maintain();
+    assert_eq!(gpu.ledger().live_bytes(), before_live + staging_bytes);
+    assert_eq!(gpu.ledger().live_bytes(), ledger_probes::inventory(&c));
+    delivery.deliver();
+    c.maintain();
+    assert_eq!(gpu.ledger().live_bytes(), ledger_probes::inventory(&c));
+    drop(parked);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !c.upload_available() {
+        c.maintain();
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let small_input = ResidentInput {
+        frame: small_frame,
+        content: ResidentContent::Generated(small_key),
+        at: TimeCode::ZERO,
+    };
+    let (actual, bytes) = uploaded_bytes(|| resident_draw(&c, &small_input));
+    assert_eq!(bytes, 0);
+    assert_eq!(actual, expected);
+    c.clear_residency();
+    c.maintain();
+    assert_hd_prefetch_churn(&mut c, &gpu);
     drop(c);
     assert_eq!(gpu.ledger().live_bytes(), 0);
 }

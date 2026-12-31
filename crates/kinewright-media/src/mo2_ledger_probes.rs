@@ -600,6 +600,10 @@ fn waits_for_completion(wait: &wgpu::PollType) -> bool {
 
 /// Every charge a retained frame still holds.
 fn owned(r: &FrameResources) -> u64 {
+    #[cfg(feature = "blood-smear")]
+    let staged = r._staging.as_ref().map_or(0, |b| b.1);
+    #[cfg(not(feature = "blood-smear"))]
+    let staged = 0;
     let layers = r.layers.iter().map(|l| {
         l.source.as_ref().map_or(0, |(_, t)| t.1)
             + l._uniform.1
@@ -608,6 +612,7 @@ fn owned(r: &FrameResources) -> u64 {
             + l._shape.as_ref().map_or(0, |b| b.1)
     });
     layers.sum::<u64>()
+        + staged
         + r.snapshots.iter().map(|(_, t)| t.1).sum::<u64>()
         + r.validity.as_ref().map_or(0, |b| b.1)
         + r.pooled_flags.as_ref().map_or(0, |b| b.1)

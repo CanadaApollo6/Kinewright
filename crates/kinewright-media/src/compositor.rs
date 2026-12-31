@@ -1067,6 +1067,22 @@ fn texture_pool_bytes(key: TexturePoolKey) -> u64 {
         .saturating_mul(bytes_per_pixel)
 }
 
+fn layer_pool_key<F: CompositorInput>(width: u32, height: u32) -> TexturePoolKey {
+    TexturePoolKey {
+        width,
+        height,
+        format: F::FORMAT,
+        drawn: false,
+    }
+}
+
+fn upload_row_layout(width: u32, height: u32, bytes_per_pixel: u32) -> Option<(u32, u32, u64)> {
+    let row = width.checked_mul(bytes_per_pixel)?;
+    let pitch = row.checked_next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)?;
+    let bytes = u64::from(pitch).checked_mul(u64::from(height))?;
+    Some((row, pitch, bytes))
+}
+
 /// Idle source textures kept for recycling, bounded by shape count, per-shape
 /// depth, and total bytes, and evicted least-recently-used shape first.
 #[derive(Default)]
@@ -1189,6 +1205,7 @@ struct Resident {
     shape: TexturePoolKey,
     used: std::time::Instant,
     done: Arc<AtomicBool>,
+    prefetched: bool,
 }
 
 impl TexturePool {
@@ -1196,6 +1213,11 @@ impl TexturePool {
         let entry = self.residents.get(key)?;
         entry.pixels.upgrade()?;
         Some(entry.texture.clone())
+    }
+
+    fn can_fit(&self, bytes: u64) -> bool {
+        self.resident_bytes.saturating_add(bytes) <= RESIDENT_MAX_BYTES
+            && self.residents.len() + self.retiring.len() < RESIDENT_MAX_ENTRIES
     }
 
     fn publish(&mut self, frame: &FrameResources, done: &Arc<AtomicBool>) {
@@ -1212,6 +1234,7 @@ impl TexturePool {
             {
                 entry.done = done.clone();
                 entry.used = std::time::Instant::now();
+                entry.prefetched = false;
             } else if let Some(entry) = self
                 .retiring
                 .iter_mut()
@@ -1222,10 +1245,7 @@ impl TexturePool {
                 && !self.residents.contains_key(key)
                 && texture_pool_bytes(*shape) <= RESIDENT_MAX_BYTES
             {
-                self.make_room(texture_pool_bytes(*shape));
-                if self.resident_bytes + texture_pool_bytes(*shape) > RESIDENT_MAX_BYTES
-                    || self.residents.len() + self.retiring.len() >= RESIDENT_MAX_ENTRIES
-                {
+                if !self.make_room(texture_pool_bytes(*shape)) {
                     continue;
                 }
                 self.resident_bytes += texture_pool_bytes(*shape);
@@ -1237,28 +1257,29 @@ impl TexturePool {
                         shape: *shape,
                         used: std::time::Instant::now(),
                         done: done.clone(),
+                        prefetched: false,
                     },
                 );
             }
         }
     }
 
-    fn make_room(&mut self, bytes: u64) {
-        while self.resident_bytes + bytes > RESIDENT_MAX_BYTES
-            || self.residents.len() + self.retiring.len() >= RESIDENT_MAX_ENTRIES
-        {
+    fn make_room(&mut self, bytes: u64) -> bool {
+        while !self.can_fit(bytes) {
             let Some(key) = self
                 .residents
                 .iter()
+                .filter(|(_, entry)| !entry.prefetched)
                 .min_by_key(|(_, entry)| entry.used)
                 .map(|(key, _)| key.clone())
             else {
-                break;
+                return false;
             };
             self.retiring
                 .push(self.residents.remove(&key).expect("selected resident"));
             self.maintain(false);
         }
+        true
     }
 
     fn maintain(&mut self, clear: bool) {
@@ -1267,7 +1288,11 @@ impl TexturePool {
         let expired: Vec<_> = self
             .residents
             .iter()
-            .filter(|(_, e)| clear || now.duration_since(e.used) >= RESIDENT_EXPIRY)
+            .filter(|(_, e)| {
+                clear
+                    || now.duration_since(e.used) >= RESIDENT_EXPIRY
+                    || (e.prefetched && e.pixels.strong_count() == 0)
+            })
             .map(|(key, _)| key.clone())
             .collect();
         for key in expired {
@@ -1345,6 +1370,8 @@ struct FrameResources {
     particles: Vec<particles::Draw>,
     models: Vec<model::Pass>,
     _pick: Option<model::PickResources>,
+    #[cfg(feature = "blood-smear")]
+    _staging: Option<Ledgered<()>>,
     /// MO2 R28 (ME16): set when the readback wait ended without completion
     /// (a poll error, device loss); true once the submission completes.
     pending: Option<Arc<AtomicBool>>,
@@ -3095,12 +3122,7 @@ impl Compositor {
                 .unwrap_or_else(PoisonError::into_inner)
                 .resident(key)
         }) {
-            let key = TexturePoolKey {
-                width: layer.frame.width(),
-                height: layer.frame.height(),
-                format: F::FORMAT,
-                drawn: false,
-            };
+            let key = layer_pool_key::<F>(layer.frame.width(), layer.frame.height());
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
             (Some((key, texture)), view, None)
         } else {
@@ -3148,15 +3170,11 @@ impl Compositor {
                 "invalid compositor input frame".to_owned(),
             ));
         }
-        let pool_key = TexturePoolKey {
-            width: layer.frame.width(),
-            height: layer.frame.height(),
-            format: F::FORMAT,
-            drawn: false,
-        };
-        let row = layer.frame.width().saturating_mul(F::BYTES_PER_PIXEL);
-        let pitch = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let buffer = batch.buffer(&self.gpu, u64::from(pitch) * u64::from(pool_key.height));
+        let pool_key = layer_pool_key::<F>(layer.frame.width(), layer.frame.height());
+        let (_, pitch, bytes) =
+            upload_row_layout(pool_key.width, pool_key.height, F::BYTES_PER_PIXEL)
+                .ok_or_else(|| MediaError::Backend("invalid compositor input frame".to_owned()))?;
+        let buffer = batch.buffer(&self.gpu, bytes);
         layer
             .frame
             .write_upload(&mut buffer.get_mapped_range_mut(..), pitch as usize)?;
@@ -3232,6 +3250,10 @@ impl Compositor {
             .chain(pool.models.expiry())
             .min();
         let pending = !pool.retiring.is_empty()
+            || pool
+                .residents
+                .values()
+                .any(|e| e.prefetched && e.pixels.strong_count() == 0)
             || !self
                 .retired
                 .lock()
@@ -3270,6 +3292,87 @@ impl Compositor {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .maintain(true);
+    }
+
+    #[cfg(feature = "blood-smear")]
+    pub(crate) fn prefetch_title(
+        &mut self,
+        key: &crate::render::TitleCacheKey,
+        frame: &WorkingFrame,
+    ) -> bool {
+        let shape = layer_pool_key::<WorkingFrame>(frame.width, frame.height);
+        let bytes = texture_pool_bytes(shape);
+        if bytes == 0
+            || bytes > RESIDENT_MAX_BYTES
+            || bytes != frame.byte_len() as u64
+            || self.gpu.device_lost()
+        {
+            return false;
+        }
+        let Some((row, _, staging_bytes)) =
+            upload_row_layout(frame.width, frame.height, WorkingFrame::BYTES_PER_PIXEL)
+        else {
+            return false;
+        };
+        let id = ResidencyKey::new(
+            ResidentContent::Generated(key.clone()),
+            TimeCode::ZERO,
+            frame,
+        );
+        let pool = self
+            .texture_pool
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = pool.residents.get_mut(&id) {
+            entry.used = std::time::Instant::now();
+            return true;
+        }
+        if !pool.make_room(bytes) {
+            return false;
+        }
+        let texture = self.acquire_layer_texture(shape);
+        let staging = self.gpu.ledger.charge((), staging_bytes);
+        #[cfg(target_endian = "little")]
+        let data: &[u8] = bytemuck::cast_slice(&frame.pixels);
+        #[cfg(target_endian = "big")]
+        let owned = frame.upload_bytes();
+        #[cfg(target_endian = "big")]
+        let data: &[u8] = &owned;
+        self.gpu.queue.write_texture(
+            texture.as_image_copy(),
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row),
+                rows_per_image: Some(frame.height),
+            },
+            texture.size(),
+        );
+        let (_, done) = self.submit_tracked([]);
+        let pool = self
+            .texture_pool
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        pool.resident_bytes += bytes;
+        pool.residents.insert(
+            id,
+            Resident {
+                pixels: Arc::downgrade(&frame.pixels),
+                texture: Arc::new(texture),
+                shape,
+                used: std::time::Instant::now(),
+                done: done.clone(),
+                prefetched: true,
+            },
+        );
+        self.retain(
+            done,
+            FrameResources {
+                _staging: Some(staging),
+                ..FrameResources::default()
+            },
+        );
+        true
     }
 
     /// MO2 R28 (ME16): submit, with a flag set once that work completes.

@@ -659,6 +659,8 @@ pub(crate) type Refill = (i64, BTreeSet<i64>);
 /// PF1 S2b-1: a transport job's demand on the readers.
 #[derive(Default)]
 pub(crate) struct ReaderDemand {
+    #[cfg(feature = "blood-smear")]
+    pub(crate) upcoming_title: Option<(TimeCode, TitleCacheKey)>,
     /// Each video layer's (source, time), in z-order.
     pub(crate) required: Vec<(VideoSourceKey, i64)>,
     /// Per source: what opens it, and its lookahead times, nearest first.
@@ -791,6 +793,25 @@ pub(crate) fn reader_demand_with_inputs(
                         .generated_keys
                         .push(generated_key(document, layer.clip, resolution, content));
                     generated = generated.saturating_add(working_bytes(resolution));
+                    continue;
+                }
+                #[cfg(feature = "blood-smear")]
+                TimelineVisualLayer::Title(layer)
+                    if demand.upcoming_title.is_none()
+                        && !demand.generated_keys.iter().any(|key| key.0 == layer.clip) =>
+                {
+                    if let Some(clip) = document.clip(layer.clip)
+                        && clip.timeline_start.0 == frame
+                        && let Some(title) = clip.content.title()
+                        && title.words_revealed_curve.is_none()
+                        && title.lettering.is_none()
+                    {
+                        let content = Generated::Title(layer.title.clone().settled(resolution));
+                        demand.upcoming_title = Some((
+                            TimeCode(frame),
+                            generated_key(document, layer.clip, resolution, content),
+                        ));
+                    }
                     continue;
                 }
                 TimelineVisualLayer::Solid(layer) if frame == at.0 => {
@@ -1504,6 +1525,7 @@ impl FrameRenderer {
         at: TimeCode,
         resolution: (u32, u32),
         (scale, supplied, strategy): (RenderScale, Option<&SuppliedFrames>, DecodeStrategy),
+        #[cfg(feature = "blood-smear")] upcoming: Option<&TitleCacheKey>,
         (encoder, slot): (
             &crate::display::DisplayEncoder,
             &mut crate::display::DisplaySlot,
@@ -1511,7 +1533,9 @@ impl FrameRenderer {
     ) -> Result<(), MediaError> {
         let scheduled = supplied.is_some();
         if scheduled {
-            self.used_titles = Some(HashSet::new());
+            #[cfg(not(feature = "blood-smear"))]
+            let upcoming: Option<&TitleCacheKey> = None;
+            self.used_titles = Some(upcoming.into_iter().cloned().collect());
         }
         let video = supplied.map_or(Video::Decode(strategy), Video::Supplied);
         let result = self
@@ -2339,6 +2363,21 @@ impl FrameRenderer {
             layer,
             self.export_stop.as_deref(),
         )
+    }
+
+    #[cfg(feature = "blood-smear")]
+    pub(crate) fn prepare_title(&mut self, key: &TitleCacheKey) -> bool {
+        if let Some(frame) = self.title_cache.get(key) {
+            return self.compositor.prefetch_title(key, frame);
+        }
+        if self
+            .total_cache_bytes()
+            .saturating_add(working_bytes(key.1))
+            > self.cache_budget
+        {
+            return false;
+        }
+        self.generated_frame(key.clone()).is_ok()
     }
 
     /// A title raster or (MO2 R3) an opaque solid fill, converted to working
@@ -3190,7 +3229,7 @@ fn rgba_bytes(resolution: (u32, u32)) -> usize {
         .saturating_mul(4)
 }
 
-fn working_bytes(resolution: (u32, u32)) -> usize {
+pub(crate) fn working_bytes(resolution: (u32, u32)) -> usize {
     rgba_bytes(resolution).saturating_mul(2)
 }
 
