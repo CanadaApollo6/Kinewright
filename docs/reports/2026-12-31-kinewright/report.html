@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kinewright roadmap and Blood</title>
+<style>
+html {background:var(--background, #fafbf9)}
+.rm {max-width:1024px;margin:auto;padding:clamp(12px,3vw,32px)}
+@media print {
+  section {break-inside:avoid}
+  section + section {break-before:page}
+}
+
+html,body{margin:0;color:var(--foreground, #1e2624);font:14px/1.45 var(--font-sans, system-ui, sans-serif)}
+.rm{display:grid;gap:34px}
+.hd{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 12px;margin-bottom:12px}
+.hd h2{margin:0;font-size:15px;font-weight:600}
+.hd span{color:var(--muted-foreground, #4c6057);font-size:12.5px}
+.mk{display:inline-block;flex:none;box-sizing:border-box;width:10px;height:10px}
+.ring{border:2px solid var(--chart-1, #2464bd);border-radius:50%}
+.sq{background:var(--chart-2, #b5650b);border-radius:2px}
+.legend{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px}
+.legend button{font:inherit;font-size:12.5px;color:var(--foreground, #1e2624);background:none;border:1px solid var(--border, #cad4ce);border-radius:var(--radius, 6px);padding:4px 10px;cursor:pointer;display:inline-flex;align-items:center;gap:7px}
+.legend button[aria-pressed="true"]{border-color:var(--foreground, #1e2624)}
+.th,.row{display:grid;grid-template-columns:150px minmax(0,1fr) minmax(0,1fr);column-gap:18px}
+.th{font-size:11.5px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted-foreground, #4c6057);padding-bottom:6px;border-bottom:1px solid var(--border, #cad4ce)}
+.grp{font-size:11.5px;font-weight:600;letter-spacing:.06em;text-transform:uppercase;color:var(--muted-foreground, #4c6057);padding:14px 0 4px}
+.row{padding:9px 0;border-bottom:1px solid var(--border, #cad4ce);transition:opacity .15s}
+.row b{font-weight:600}
+.row p{margin:0;color:var(--muted-foreground, #4c6057);font-size:13px}
+.row .open{color:var(--foreground, #1e2624)}
+.row .open .mk{margin-right:7px;vertical-align:-1px}
+.orig[data-f="proof"] .row[data-c="build"],.orig[data-f="build"] .row[data-c="proof"]{opacity:.3}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:16px}
+.pair>div{padding:12px 14px;border:1px solid var(--border, #cad4ce);border-radius:var(--radius, 6px)}
+.pair .on{border-left:3px solid var(--success, #147049)}
+.pair .off{border-style:dashed}
+.pair small{display:block;font-size:11.5px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted-foreground, #4c6057);margin-bottom:4px}
+.pair b{font-size:14.5px;font-weight:600}
+.pair span{display:block;color:var(--muted-foreground, #4c6057);font-size:12.5px;margin-top:3px}
+.board{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px}
+.col h3{display:flex;align-items:center;gap:7px;margin:0 0 10px;font-size:11.5px;letter-spacing:.06em;text-transform:uppercase;font-weight:600}
+.sub{font-size:12px;color:var(--muted-foreground, #4c6057);margin:0 0 5px}
+.chips{display:flex;flex-wrap:wrap;gap:6px;list-style:none;margin:0 0 12px;padding:0}
+.chips li{border:1px solid var(--border, #cad4ce);border-radius:var(--radius, 6px);padding:3px 8px;font-size:12.5px;line-height:1.35}
+.col.next .chips li{border-style:dashed;color:var(--muted-foreground, #4c6057)}
+.st{flex:none;box-sizing:border-box;width:10px;height:10px;border-radius:50%}
+.st-now{background:var(--success, #147049)}
+.st-today{border:2px solid var(--info, #2058b0)}
+.st-next{border:2px dashed var(--muted-foreground, #4c6057)}
+.proof{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:16px}
+.proof b{display:block;font-family:var(--font-mono, monospace);font-size:16px;font-weight:600}
+.proof span{display:block;color:var(--muted-foreground, #4c6057);font-size:12.5px}
+details{margin-top:10px;font-size:12.5px;color:var(--muted-foreground, #4c6057)}
+summary{cursor:pointer;width:max-content}
+details p{margin:6px 0 0}
+@media (max-width:560px){
+ .th{display:none}
+ .row{grid-template-columns:1fr;row-gap:3px}
+ .row p::before{content:attr(data-l);display:block;font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted-foreground, #4c6057)}
+ .pair,.board,.proof{grid-template-columns:1fr}
+}
+
+.rm{gap:26px}.grp{display:flex;align-items:center;gap:8px;color:var(--foreground, #1e2624);padding-top:16px}
+.grp:before{content:"";width:17px;height:4px;border-radius:9px;background:var(--chart-1, #2464bd)}
+.grp:nth-of-type(4):before{background:var(--chart-2, #b5650b)}.grp:nth-of-type(7):before{background:var(--chart-4, #21785c)}.grp:nth-of-type(12):before{background:var(--chart-3, #8f4f8f)}
+.row p:not(.open),.pair span,.proof span,.col.next .chips li{color:color-mix(in srgb,var(--foreground, #1e2624) 82%,var(--background, #fafbf9))}
+.row .open{display:flex;align-items:baseline}.hd h2{font-size:17px}.open i{transform:translateY(1px)}
+.flow{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:4px;font-size:12.5px;margin:2px 0 16px}
+.flow span{border-top:5px solid var(--border, #cad4ce);padding:6px 0;line-height:1.25}
+.flow small{display:block;color:var(--muted-foreground, #4c6057);font-size:11.5px;margin-top:2px}
+.flow span.done{border-color:var(--success, #147049)}.flow span.now{border-color:var(--chart-1, #2464bd)}
+.proof{padding-top:14px;border-top:1px solid var(--border, #cad4ce)}
+@media(max-width:560px){.flow{font-size:11px}.flow small{font-size:10px}.row p:before{display:none}.row .open{margin-top:2px; font-size:12px}.rm{gap:20px}.board{gap:8px}}
+</style>
+</head>
+<body>
+<main class="rm">
+
+<section>
+ <div class="hd"><h2>Kinewright · Original roadmap</h2><span>9 development goals  /  28 Dec 2026 checkpoint</span></div>
+ <div class="legend" role="group" aria-label="Highlight">
+  <button type="button" data-cat="proof" aria-pressed="false"><i class="mk ring"></i>Validate on real projects</button>
+  <button type="button" data-cat="build" aria-pressed="false"><i class="mk sq"></i>Extend coverage</button>
+ </div>
+ <div class="orig" id="orig">
+  <div class="th"><span>Goal</span><span>Working in the original</span><span>Still open</span></div>
+
+  <div class="grp">Premiere  /  Editorial</div>
+  <div class="row" data-c="proof">
+   <b>Editorial depth</b>
+   <p data-l="Working">Source marks, insert/overwrite, trims, multicam, ramps and reverse</p>
+   <p class="open" data-l="Still open"><i class="mk ring"></i>Sustain playback on long edits</p>
+  </div>
+
+  <div class="grp">Resolve  /  Finishing</div>
+  <div class="row" data-c="proof">
+   <b>Colour finishing</b>
+   <p data-l="Working">Scopes, matching, tracked windows, HDR grading, HLG export</p>
+   <p class="open" data-l="Still open"><i class="mk ring"></i>Verify hardware precision and YouTube HDR recognition</p>
+  </div>
+  <div class="row" data-c="proof">
+   <b>Audio post</b>
+   <p data-l="Working">Mixer, automation, loudness, sample edits, spectral repair, offline voice isolation</p>
+   <p class="open" data-l="Still open"><i class="mk ring"></i>Compare dialogue repair across location recordings</p>
+  </div>
+
+  <div class="grp">HitFilm  /  Motion & compositing</div>
+  <div class="row" data-c="proof">
+   <b>Motion graphics</b>
+   <p data-l="Working">Bézier animation, text reveals, templates, PNG sequences</p>
+   <p class="open" data-l="Still open"><i class="mk ring"></i>Finish a production with reusable titles</p>
+  </div>
+
+
+  <div class="row" data-c="proof">
+   <b>Motion tracking</b>
+   <p data-l="Working">Shared tracks, correction and reacquisition</p>
+   <p class="open" data-l="Still open"><i class="mk ring"></i>Test subject recovery on a real shot</p>
+  </div>
+  <div class="row" data-c="proof">
+   <b>Compositing</b>
+   <p data-l="Working">Nested shots, mask windows, mattes, keying, parenting, glow, shadows</p>
+   <p class="open" data-l="Still open"><i class="mk ring"></i>Finish a layered shot on the desktop</p>
+  </div>
+  <div class="row" data-c="build">
+   <b>3D and VFX</b>
+   <p data-l="Working">Particles, GLB, camera matching, Blender renders</p>
+   <p class="open" data-l="Still open"><i class="mk sq"></i>Evaluate Needle for compressed GLBs</p>
+  </div>
+  <div class="grp">Kinewright  /  Agents &amp; review</div>
+  <div class="row" data-c="build">
+   <b>Automated finishing</b>
+   <p data-l="Working">Export A/V checks, Studio review of captions and composite overlays</p>
+   <p class="open" data-l="Still open"><i class="mk sq"></i>Check matte sources, gaps and reframes</p>
+  </div>
+  <div class="row" data-c="proof">
+   <b>Agent intelligence</b>
+   <p data-l="Working">Editable plans, take comparison, continuity, story and style memory</p>
+   <p class="open" data-l="Still open"><i class="mk ring"></i>Apply real review notes selectively</p>
+  </div>
+ </div>
+</section>
+
+<section>
+ <div class="hd"><h2>Blood rewrite</h2><span>31 Dec 2026  /  Both editors use the same Rust engine, project format and Undo operations.</span></div>
+
+ <div class="flow"><span class="done">Open<small>Working</small></span><span class="done">Playback<small>Working</small></span><span class="now">Edit<small>Expanding</small></span><span>Finish<small>Original</small></span><span>Export<small>Original</small></span></div>
+ <div class="pair">
+  <div class="on"><small>Editorial depth</small><b>Direct timeline editing</b><span>Open a cut, change linked picture and sound, then save a new copy.</span></div>
+  <div class="off"><small>Other 8 goals</small><b>Still authored in the original</b><span>Blood plays existing titles and effects. Their controls still need to move over.</span></div>
+ </div>
+
+ <div class="board">
+  <div class="col">
+   <h3><i class="st st-now"></i>Open a project</h3>
+   <div class="sub">Playback</div>
+   <ul class="chips"><li>Standalone projects</li><li>Play</li><li>Scrub</li><li>Mute</li><li>Loop</li></ul>
+   <div class="sub">Editing</div>
+   <ul class="chips"><li>Split, trim, drag and snap linked clips</li><li>Undo and redo</li></ul>
+   <div class="sub">Saving</div>
+   <ul class="chips"><li>Numbered copies, original unchanged</li></ul>
+  </div>
+  <div class="col">
+   <h3><i class="st st-today"></i>Rough cut tools</h3>
+   <div class="sub">Navigation</div>
+   <ul class="chips"><li>Zoom and pan</li><li>Previous and next cut</li></ul>
+   <div class="sub">Editing</div>
+   <ul class="chips"><li>Nudge, slip and roll</li><li>Delete and Ripple Delete</li><li>Cut, Copy and Paste</li></ul>
+   <div class="sub">Project media and cues</div>
+   <ul class="chips"><li>Media bin and Append</li><li>Timeline markers</li></ul>
+  </div>
+  <div class="col next">
+   <h3><i class="st st-next"></i>Still to build</h3>
+   <ul class="chips"><li>File import</li><li>Source In/Out and track targeting</li><li>Inspector</li><li>Multicam and speed tools</li><li>Studio writer and agents</li><li>Finishing and export UI</li></ul>
+  </div>
+ </div>
+
+ <div class="proof">
+  <div><b>65.68 s at 25 fps</b><span>Both decoders submitted every picture in a caption-heavy edit.</span></div>
+  <div><b>31 of 31 frames</b><span>Sampled pictures matched after reopening a linked trim and move.</span></div>
+ </div>
+ <details>
+  <summary>Measurement conditions</summary>
+  <p>Intel GPU, 1080p preview limit, one run per decoder. Smear and FFmpeg each submitted 1,641 new pictures after the first, with 130 caption changes. Display timing remains unmeasured. The saved edit at c687f466 passed 205 audio checks and a full export through the original engine on software Vulkan. The later native check compares nine saved projects after clipboard, delete and marker edits.</p>
+ </details>
+</section>
+
+</main>
+<script>
+(function(){
+ var o=document.getElementById('orig');
+ var btns=document.querySelectorAll('.legend button');
+ btns.forEach(function(b){
+  b.addEventListener('click',function(){
+   var was=b.getAttribute('aria-pressed')==='true';
+   btns.forEach(function(x){x.setAttribute('aria-pressed','false');});
+   if(was){delete o.dataset.f;}else{b.setAttribute('aria-pressed','true');o.dataset.f=b.dataset.cat;}
+  });
+ });
+})();
+</script>
+</body>
+</html>
