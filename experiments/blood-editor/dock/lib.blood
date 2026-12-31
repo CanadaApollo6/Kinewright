@@ -64,7 +64,7 @@ extern service Copies {
 }
 @derive(Copy, Eq) enum Msg {
     Toggle, Mute, Repeat, First, Back, Forward, Last,
-    Zoom(bool, ZoomAnchor), Fit, Pan(f32), Overview(f32, f32),
+    Zoom(bool), Scroll(f32, bool, f32, f32), Fit, Pan(f32), Overview(f32, f32),
     SeekBoundary(Direction), SeekMarker(Direction), Nudge(Direction),
     Press(f32, f32, f32), Drag(f32, f32, bool), Release(f32, bool), Abort,
     Browse(Browse), Apply(Change), Deselect, Save, Cancel, Discard
@@ -103,6 +103,7 @@ struct Editor {
     looping: bool = false
     failed: bool = false
     viewport: Viewport = .Fit
+    wheel: WheelCarry = WheelCarry {}
     gesture: Gesture = .Idle
     pending: Option<Msg> = .None
 }
@@ -266,6 +267,7 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies } {
             _ => return true
         }
     }
+    if !(msg is .Scroll(_, _, _, _)) { s.wheel = WheelCarry {} }
     match msg {
         .Toggle => if s.playing { Media.seek(s.at) } else { Media.play() }
         .Repeat => { s.looping = !s.looping; Media.repeat(if s.looping { 1u64 } else { 0u64 }) }
@@ -275,8 +277,16 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies } {
         .Back => Media.seek(if s.at > 0 { s.at - 1 } else { 0u64 })
         .Forward => Media.seek(s.at + 1)
         .Fit => s.viewport = .Fit
-        .Zoom(closer, anchor) => {
-            s.viewport = zoom_view(visible(s.viewport, s.duration), s.duration, closer, anchor)
+        .Zoom(closer) => {
+            s.viewport = zoom_view(visible(s.viewport, s.duration), s.duration, closer, .Playhead(s.at))
+        }
+        .Scroll(delta, zoom, x, width) => {
+            let r = visible(s.viewport, s.duration)
+            let steps = wheel_steps(mut s.wheel, delta, zoom, r.span)
+            if steps != 0.0 {
+                s.viewport = if zoom { zoom_view(r, s.duration, steps < 0.0, .Pointer(x, width)) }
+                    else { pan_view(r, s.duration, steps) }
+            }
         }
         .Pan(pages) => {
             let r = visible(s.viewport, s.duration)

@@ -56,7 +56,7 @@ fn tool(mut v: ui.View<Msg>, key: str, txt: str, enabled: bool, msg: Msg) {
 fn zoom_controls(s: Editor, mut v: ui.View<Msg>, width: f32) {
     let r = visible(s.viewport, s.duration)
     let zoomed = r.span < s.duration
-    tool(mut v, "wider", "−", zoomed, .Zoom(false, .Playhead(s.at)))
+    tool(mut v, "wider", "−", zoomed, .Zoom(false))
     if width >= 820.0 {
         let w = 118.0
         v.stack("overview", ui.Box { w: .Fixed(w), h: .Fixed(28.0) }) { mut v =>
@@ -73,7 +73,7 @@ fn zoom_controls(s: Editor, mut v: ui.View<Msg>, width: f32) {
             _ => .Pass
         } }
     }
-    tool(mut v, "closer", "+", r.span > 16, .Zoom(true, .Playhead(s.at)))
+    tool(mut v, "closer", "+", r.span > 16, .Zoom(true))
     tool(mut v, "fit", "Fit", zoomed, .Fit)
 }
 
@@ -247,8 +247,9 @@ fn drag_preview(s: Editor, mut v: ui.View<Msg>, lane: f32, r: FrameRange, w: f32
         rect(mut v, left, y, span, h, MINT, 3.0)
         if span > 4.0 && h > 4.0 { rect(mut v, left + 2.0, y + 2.0, span - 4.0, h - 4.0, 0x214E48, 2.0) }
         let label = std.num.max<f32>(0.0, left)
-        if lane >= 19.0 && right - label > c.label.len.to_f32() * 7.0 + 14.0 {
-            write(mut v, c.label, label + 8.0, y + lane * 0.5 - 8.0, right - label - 12.0, 15.0, 11.0, ui.FACE_MEDIUM, INK)
+        let room = std.num.min<f32>(w, right) - label
+        if lane >= 19.0 && room > c.label.len.to_f32() * 7.0 + 14.0 {
+            write(mut v, c.label, label + 8.0, y + lane * 0.5 - 8.0, room - 12.0, 15.0, 11.0, ui.FACE_MEDIUM, INK)
         }
     }
     if target.snap is .Some(frame) && frame >= r.first && frame <= r.first + r.span {
@@ -333,8 +334,7 @@ fn timeline(s: Editor, mut v: ui.View<Msg>, width: f32, height: f32) {
             .Wheel { dx, dy, .. } => {
                 let delta = if dx.abs() > dy.abs() { dx } else { dy }
                 if delta == 0.0 { .Pass }
-                else if e.mods.cmd { .Send(.Zoom(delta < 0.0, .Pointer(e.x, e.rect.w))) }
-                else { .Send(.Pan(delta / 192.0)) }
+                else { .Send(.Scroll(delta, e.mods.cmd, e.x, e.rect.w)) }
             }
             .Move if s.gesture != .Idle => .Send(.Drag(e.x, e.rect.w, !e.mods.shift))
             .Up { button: .Left } => .Send(.Release(e.x, !e.mods.shift))
@@ -359,10 +359,10 @@ fn draw(s: Editor, mut v: ui.View<Msg>) {
         v.key(.Right, ui.Mods { opt: true }, .Nudge(.Later))
         v.key(.Home, ui.Mods {}, .First)
         v.key(.End, ui.Mods {}, .Last)
-        v.key(.Char { ch: '=' }, ui.Mods {}, .Zoom(true, .Playhead(s.at)))
-        v.key(.Char { ch: '+' }, ui.Mods { shift: true }, .Zoom(true, .Playhead(s.at)))
-        v.key(.Char { ch: '+' }, ui.Mods {}, .Zoom(true, .Playhead(s.at)))
-        v.key(.Char { ch: '-' }, ui.Mods {}, .Zoom(false, .Playhead(s.at)))
+        v.key(.Char { ch: '=' }, ui.Mods {}, .Zoom(true))
+        v.key(.Char { ch: '+' }, ui.Mods { shift: true }, .Zoom(true))
+        v.key(.Char { ch: '+' }, ui.Mods {}, .Zoom(true))
+        v.key(.Char { ch: '-' }, ui.Mods {}, .Zoom(false))
         v.key(.Char { ch: '0' }, ui.Mods {}, .Fit)
         v.key(.PageUp, ui.Mods {}, .Pan(-0.8))
         v.key(.PageDown, ui.Mods {}, .Pan(0.8))

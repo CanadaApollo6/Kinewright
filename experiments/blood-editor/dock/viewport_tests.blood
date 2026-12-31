@@ -64,3 +64,16 @@ test "wheel zoom retains the frame under the pointer on an odd span" {
     assert next.span == 821
     assert pick_frame(next, 580.0, 1160.0) == 821
 }
+
+test "fine wheel deltas accumulate without leaking across modes or direction" {
+    let carry = WheelCarry {}
+    for _ in 0u64..11 { assert wheel_steps(mut carry, 1.0, false, 16) == 0.0 }
+    assert wheel_steps(mut carry, 1.0, false, 16) == 1.0
+    for _ in 0u64..23 { assert wheel_steps(mut carry, -1.0, true, 16) == 0.0 }
+    assert wheel_steps(mut carry, -1.0, true, 16) == -1.0
+    assert wheel_steps(mut carry, -20.0, true, 16) == 0.0
+    assert wheel_steps(mut carry, 5.0, true, 16) == 0.0
+    assert wheel_steps(mut carry, 8.0, false, 16) == 0.0
+    assert wheel_steps(mut carry, 24.0, false, 16) == 2.0
+    assert wheel_steps(mut carry, 8.0, false, 16) == 0.0
+}

@@ -74,3 +74,21 @@ fn thumb(r: FrameRange, duration: u64, width: f32) -> (f32, f32) {
     let size = std.num.clamp<f32>(width * r.span.to_f32() / duration.to_f32(), 12.0, width - 1.0)
     ((width - size) * r.first.to_f32() / (duration - r.span).to_f32(), size)
 }
+
+struct WheelCarry { zoom: bool = false, delta: f32 = 0.0 }
+
+fn wheel_steps(mut carry: WheelCarry, delta: f32, zoom: bool, span: u64) -> f32 {
+    if carry.zoom != zoom || carry.delta * delta < 0.0 { carry.delta = 0.0 }
+    carry.zoom = zoom
+    let threshold = if zoom { 24.0 } else { 192.0 }
+    let distance = if zoom { delta } else { delta * span.to_f32() }
+    if delta.abs() >= 24.0 {
+        carry.delta = 0.0
+        return distance / threshold
+    }
+    carry.delta += distance
+    let magnitude = (carry.delta.abs() / threshold).to_u64().to_f32()
+    let steps = if delta < 0.0 { -magnitude } else { magnitude }
+    carry.delta -= steps * threshold
+    steps
+}
