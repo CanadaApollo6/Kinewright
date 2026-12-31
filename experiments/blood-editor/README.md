@@ -71,9 +71,7 @@ This is a read-only playback experiment for standalone documents. Studio-owned p
 
 [The painter](painter.rs) binds the current texture for each draw. It reuses unchanged panel rectangles when moving them into the background cannot cover earlier text or video. The player retains the frame lease across paused redraws and resizing, returning it on replacement or close. Only a submitted picture with a current media stamp gets an acknowledgement. Submission does not prove physical scanout.
 
-On software Vulkan, [frame deadlines](smear/deadlines.md) smooth out irregular audio ticks. A seek, restart or jump to a later picture can bypass the wait. Hardware adapters keep the original timing.
-
-In an [isolated Intel UHD playback test](smear/intel.md), the release editor submitted all 1,641 new pictures on a 25 fps cut with Smear.
+[Frame deadlines](smear/deadlines.md) smooth out irregular audio ticks during direct playback. At 25 fps the editor can wait up to 12 ms on hardware and 24 ms on software Vulkan. A seek, restart or jump to a later picture can bypass the wait. See the [hardware pacing and 1080p trials](smear/hardware.md) for the effect on picture timing and startup.
 
 Zero-copy here means Blood samples the composited SDR texture directly from Kinewright's display pool. The counters cover full-frame readbacks and uploads on that path. They exclude source decoding, uploads into the compositor, startup checks, small validity flags, UI data, swapchain and window-system copies, and screen recording. CPU preview frames, including managed HDR output, use an upload. The trace prints the slot, readbacks and uploads so a fallback is visible.
 

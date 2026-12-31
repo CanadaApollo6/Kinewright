@@ -34,13 +34,15 @@ struct Cadence {
 }
 
 impl Cadence {
-    fn new(fps: kinewright_core::Rational) -> Self {
+    fn new(fps: kinewright_core::Rational, device: wgpu::DeviceType) -> Self {
         let period =
             Duration::from_secs_f64(f64::from(fps.denominator()) / f64::from(fps.numerator()));
         let draw_budget = Duration::from_millis(16);
-        let max_wait = period
-            .saturating_sub(draw_budget)
-            .min(Duration::from_millis(24));
+        let wait_limit = match device {
+            wgpu::DeviceType::Cpu => Duration::from_millis(24),
+            _ => Duration::from_millis(12).min(period / 3),
+        };
+        let max_wait = period.saturating_sub(draw_budget).min(wait_limit);
         Self {
             period,
             max_wait,
@@ -153,9 +155,9 @@ impl Player {
             segments.len()
         );
         Ok(Self {
-            cadence: (gpu.device.adapter_info().device_type == wgpu::DeviceType::Cpu
-                && display.is_some())
-            .then(|| Cadence::new(document.fps)),
+            cadence: display
+                .as_ref()
+                .map(|_| Cadence::new(document.fps, gpu.device.adapter_info().device_type)),
             _admission: admission,
             media,
             frames,
@@ -470,30 +472,45 @@ unsafe extern "C" fn kw_label(index: u64, dst: *mut u8, len: u64) -> u64 {
 
 #[test]
 fn audio_steps_do_not_move_the_deadline_on_each_poll() {
-    let mut clock = Cadence::new(kinewright_core::Rational::new(25, 1).unwrap());
-    let start = Instant::now();
-    let mut waiting = |frame, ms| clock.waiting(frame, start + Duration::from_millis(ms));
-    for (frame, crossing) in [0, 43, 86, 128, 160].into_iter().enumerate() {
-        let frame = frame as i64;
-        let due = frame as u64 * 40 + 24;
-        assert!(waiting(frame, crossing));
-        assert!(waiting(frame, due - 1));
-        assert!(!waiting(frame, due));
+    let fps = kinewright_core::Rational::new(25, 1).unwrap();
+    for (device, budget) in [
+        (wgpu::DeviceType::Cpu, 24),
+        (wgpu::DeviceType::IntegratedGpu, 12),
+        (wgpu::DeviceType::DiscreteGpu, 12),
+    ] {
+        let mut clock = Cadence::new(fps, device);
+        let start = Instant::now();
+        let mut waiting = |frame, ms| clock.waiting(frame, start + Duration::from_millis(ms));
+        for (frame, crossing) in [0, 43, 86, 128, 160].into_iter().enumerate() {
+            let frame = frame as i64;
+            let due = frame as u64 * 40 + budget;
+            assert!(waiting(frame, crossing));
+            assert!(waiting(frame, due - 1));
+            assert!(!waiting(frame, due));
+        }
+        assert!(!waiting(5, 230));
+        assert!(!waiting(5, 232));
+        assert!(waiting(6, 242));
+        assert!(!waiting(6, 242 + budget));
     }
-    assert!(!waiting(5, 230));
-    assert!(!waiting(5, 232));
-    assert!(waiting(6, 242));
-    assert!(!waiting(6, 266));
 }
 
 #[test]
 fn deadlines_follow_fractional_rates_and_leave_room_to_draw() {
-    let mut clock = Cadence::new(kinewright_core::Rational::new(30_000, 1_001).unwrap());
+    let fps = kinewright_core::Rational::new(30_000, 1_001).unwrap();
+    let mut clock = Cadence::new(fps, wgpu::DeviceType::Cpu);
     let start = Instant::now();
     assert!(clock.waiting(0, start));
     assert!(clock.waiting(1, start + Duration::from_millis(37)));
     assert!(clock.waiting(1, start + Duration::from_micros(50_700)));
     assert!(!clock.waiting(1, start + Duration::from_micros(50_740)));
-    let mut fast = Cadence::new(kinewright_core::Rational::new(120, 1).unwrap());
+    let mut gpu = Cadence::new(fps, wgpu::DeviceType::DiscreteGpu);
+    assert!(gpu.waiting(0, start));
+    assert!(gpu.waiting(0, start + Duration::from_micros(11_100)));
+    assert!(!gpu.waiting(0, start + Duration::from_micros(11_130)));
+    let mut fast = Cadence::new(
+        kinewright_core::Rational::new(120, 1).unwrap(),
+        wgpu::DeviceType::Cpu,
+    );
     assert!(!fast.waiting(1, start));
 }
