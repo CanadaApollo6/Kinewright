@@ -72,8 +72,13 @@ test "fine wheel deltas accumulate without leaking across modes or direction" {
     for _ in 0u64..23 { assert wheel_steps(mut carry, -1.0, true, 16) == 0.0 }
     assert wheel_steps(mut carry, -1.0, true, 16) == -1.0
     assert wheel_steps(mut carry, -20.0, true, 16) == 0.0
-    assert wheel_steps(mut carry, 5.0, true, 16) == 0.0
-    assert wheel_steps(mut carry, 8.0, false, 16) == 0.0
-    assert wheel_steps(mut carry, 24.0, false, 16) == 2.0
-    assert wheel_steps(mut carry, 8.0, false, 16) == 0.0
+    assert wheel_steps(mut carry, 20.0, true, 16) == 0.0
+    assert wheel_steps(mut carry, 4.0, true, 16) == 1.0
+    assert wheel_steps(mut carry, 11.0, false, 16) == 0.0
+    assert wheel_steps(mut carry, 20.0, true, 16) == 0.0
+    assert wheel_steps(mut carry, -16.0, false, 16) == -1.0
+    assert wheel_steps(mut carry, -8.0, false, 16) == -1.0
+    assert wheel_steps(mut carry, -8.0, false, 16) == 0.0
+    assert wheel_steps(mut carry, -24.0, false, 16) == -2.0
+    assert wheel_steps(mut carry, -8.0, false, 16) == 0.0
 }
