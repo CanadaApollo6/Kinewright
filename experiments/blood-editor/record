@@ -15,10 +15,10 @@ if [[ ${1:-} == --release ]]; then
     profile=release
     shift
 fi
-verify=0
+verify=
 measure=0
-if [[ ${1:-} == --verify ]]; then
-    verify=1
+if [[ ${1:-} == --verify || ${1:-} == --verify-edits ]]; then
+    verify=$1
     shift
 elif [[ ${1:-} == --measure ]]; then
     if [[ ! ${2:-} =~ ^[1-9][0-9]*$ ]]; then
@@ -28,10 +28,18 @@ elif [[ ${1:-} == --measure ]]; then
     measure=$2
     shift 2
 fi
-project=$(realpath "${1:-"$root/target/title-shots/moving/captioned.kinewright"}")
-if (( $# > 1 )) || [[ ! -f "$project" || "$project" != "$root/"* ]]; then
-    echo "Pass a project inside $root" >&2
-    exit 1
+if [[ $verify == --verify-edits ]]; then
+    if (( $# )); then
+        echo "Usage: $0 [--release] --verify-edits" >&2
+        exit 2
+    fi
+    project=/out/Linked.kinewright
+else
+    project=$(realpath "${1:-"$root/target/title-shots/moving/captioned.kinewright"}")
+    if (( $# > 1 )) || [[ ! -f "$project" || "$project" != "$root/"* ]]; then
+        echo "Pass a project inside $root" >&2
+        exit 1
+    fi
 fi
 if [[ ${KINEWRIGHT_DECODER:-ffmpeg} == smear && ! -x "$build/cargo/$profile/kinewright-smear" ]]; then
     echo "Build Smear first with KINEWRIGHT_DECODER=smear $here/run ${flags[*]} --build-only" >&2
@@ -155,6 +163,15 @@ PY
 launcher=("$1" "${@:6}")
 project=$2
 log=player.log
+if [[ $3 == --verify-edits ]]; then
+    edits=$(dirname "$1")/verify_edits.py
+    python3 "$edits" prepare "$project"
+    start_player
+    python3 "$edits" edit "$project"
+    close_player
+    python3 "$edits" check "$project"
+    exit 0
+fi
 start_player
 if (( $4 )); then
     sleep "$4"
@@ -165,7 +182,7 @@ close_player
 grep -q '^Submitted [1-9].* clock=' "$log"
 if (( $4 )); then echo "$5/player.log"; exit 0; fi
 cp /tmp/playback.mp4 /out/playback.mp4
-if (( $3 )); then
+if [[ $3 == --verify ]]; then
     awk '
         /^Submitted .* clock=/ {
             if ($6 !~ /^slot=Some\([0-9]+\)$/ || $7 != "readbacks=0" || $8 != "uploads=0") exit 1

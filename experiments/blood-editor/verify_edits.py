@@ -1,0 +1,108 @@
+import ctypes as c
+import json
+import os
+import sys
+import time
+from difflib import unified_diff
+from pathlib import Path
+
+
+def project(*spans):
+    monitor = dict(primaries="bt709", transfer="bt709", matrix="rgb", range="full",
+                   white_point="d65", bit_depth="float16", confidence_basis_points=10000,
+                   provenance="application_default")
+    colors = dict(pipeline_state="managed_sdr_v1", monitoring=monitor,
+                  working=dict(monitor, transfer="linear"),
+                  delivery=dict(monitor, matrix="bt709", range="limited", bit_depth=8))
+    tracks = []
+    for lane, solid in enumerate([dict(r=255, g=0, b=0), dict(r=0, g=0, b=255)], 1):
+        clips = [
+            dict(id=lane + 2 * i, link=i + 1, asset=0, content=dict(solid=solid),
+                 timeline_start=start, source_range=dict(start=start, end=end),
+                 effects=[], transition_in=None)
+            for i, (start, end) in enumerate(spans)
+        ]
+        tracks.append(dict(id=lane, kind="Video", clips=clips))
+    return dict(format_version=4, tracks=tracks, media_pool=[], color_context=colors,
+                fps=dict(numerator=30, denominator=1), resolution=[160, 90], duration=spans[-1][1])
+
+
+def edit(copies):
+    x = c.CDLL("libX11.so.6")
+    xt = c.CDLL("libXtst.so.6")
+    x.XOpenDisplay.restype = c.c_void_p
+    x.XStringToKeysym.restype = c.c_ulong
+    x.XKeysymToKeycode.argtypes = [c.c_void_p, c.c_ulong]
+    x.XKeysymToKeycode.restype = c.c_ubyte
+    display = c.c_void_p(x.XOpenDisplay(None))
+    if not display:
+        raise SystemExit("Cannot open private display")
+
+    def send(*keys):
+        codes = [x.XKeysymToKeycode(display, x.XStringToKeysym(key.encode())) for key in keys]
+        for down, order in [(1, codes), (0, reversed(codes))]:
+            for code in order:
+                if not code or not xt.XTestFakeKeyEvent(display, code, down, 0):
+                    raise SystemExit(f"Cannot send {keys}")
+
+    def save(number):
+        path = copies[number - 1]
+        send("Control_L", "s")
+        x.XSync(display, 0)
+        deadline = time.monotonic() + 10
+        while not path.exists():
+            if time.monotonic() >= deadline:
+                raise SystemExit(f"Timed out waiting for {path}")
+            time.sleep(0.05)
+
+    send("Home")
+    if not (xt.XTestFakeMotionEvent(display, 0, 600, 760, 0)
+            and xt.XTestFakeButtonEvent(display, 1, 1, 0)
+            and xt.XTestFakeButtonEvent(display, 1, 0, 0)):
+        raise SystemExit("Cannot click the first video track")
+    send("Home")
+    send("Right")
+    send("s")
+    save(1)
+    send("End")
+    send("o")
+    save(2)
+    send("Control_L", "z")
+    save(3)
+    send("Control_L", "y")
+    save(4)
+    x.XCloseDisplay(display)
+
+
+def lines(doc):
+    return json.dumps(doc, sort_keys=True, indent=2).splitlines(keepends=True)
+
+
+if (os.environ.get("DISPLAY") != ":186" or Path("/dev/dri").exists()
+        or len(sys.argv) != 3 or Path(sys.argv[2]).parent != Path("/out")):
+    raise SystemExit("Use record --verify-edits")
+
+mode, name = sys.argv[1:]
+source = Path(name)
+original = json.dumps(project((0, 120))).encode()
+copies = [source.with_stem(f"{source.stem} - Edit {i}") for i in range(1, 5)]
+if mode == "prepare":
+    with source.open("xb") as file:
+        file.write(original)
+elif mode == "edit":
+    edit(copies)
+elif mode == "check":
+    if source.read_bytes() != original:
+        raise SystemExit(f"Original changed: {source}")
+    if set(source.parent.glob("*.kinewright")) != {source, *copies}:
+        raise SystemExit("Expected the original and four saved copies")
+    split = project((0, 1), (1, 120))
+    trimmed = project((0, 1), (1, 119))
+    for path, expected in zip(copies, [split, trimmed, split, trimmed]):
+        actual = json.loads(path.read_bytes())
+        diff = unified_diff(lines(expected), lines(actual), "expected", str(path))
+        if mismatch := "".join(diff):
+            raise SystemExit(mismatch)
+    print("PASS linked split, trim out, Undo, Redo, four saved copies, unchanged original and clean close")
+else:
+    raise SystemExit("Use record --verify-edits")
