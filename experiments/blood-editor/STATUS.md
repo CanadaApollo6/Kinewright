@@ -38,3 +38,7 @@ The original editor [places GLB models over footage](../../docs/BL1-3D-LAYERS.md
 First, try [Needle's Blood decoders](https://github.com/needle-tools/blood-3d-formats#compress-gltf-files) on self-contained GLBs with Draco or meshopt compression. Bound the memory used during decompression and pass the expanded GLB through [Kinewright's model checks](../../crates/kinewright-media/src/model/load/document.rs). Save a copy, reopen it in both editors and compare the camera, animation and video mapped onto a model screen in preview and export.
 
 Then measure whether Needle's packed scenes and KTX2 textures reduce GPU memory or frame time on the same shot. Evaluate MaterialX separately for editable materials.
+
+### Reconstructing a selected shot
+
+Try [SceneAnything's reconstruction method](https://arxiv.org/html/2611.25340v1) on one continuous shot of a room. Run it in the background and keep the footage intact. Compare the reconstructed camera and lighting with the original frames, then move one object and inspect the surfaces it reveals. Mark which surfaces the system inferred. The paper leaves human reconstruction and continuity across cuts open.
