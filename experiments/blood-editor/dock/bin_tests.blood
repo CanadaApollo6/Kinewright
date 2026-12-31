@@ -1,0 +1,58 @@
+namespace dock
+
+test "the picker retains a source through browsing and reopening" {
+    let bin = Bin {}
+    bin.assets.push(Asset { name: "Take", kind: 1 })
+    bin.assets.push(Asset { name: "Take", kind: 2 })
+    bin.assets.push(Asset { name: "Other", kind: 0 })
+    browse(mut bin, .Toggle)
+    browse(mut bin, .Previous)
+    assert bin.current == 0
+    browse(mut bin, .Pick(2))
+    browse(mut bin, .Next)
+    assert bin.current == 2
+    browse(mut bin, .Previous)
+    browse(mut bin, .Toggle)
+    browse(mut bin, .Next)
+    browse(mut bin, .Toggle)
+    assert bin.current == 1 && bin.assets[bin.current].kind == 2
+}
+
+test "Append requires an open bin, a supported source and an idle editor" {
+    let s = Editor {
+        project: "", width: 1920, height: 1080, duration: 80, num: 25, den: 1,
+        lanes: [false], segments: [], image: ui.ImageId.none()
+    }
+    browse(mut s.bin, .Toggle)
+    assert !can_append(s)
+    s.bin.assets.push(Asset { name: "Other", kind: 0 })
+    assert !can_append(s)
+    s.bin.assets.push(Asset { name: "Take", kind: 3 })
+    browse(mut s.bin, .Next)
+    assert can_append(s)
+    s.closing = true
+    assert !can_append(s)
+    s.closing = false
+    s.gesture = .Scrub(false)
+    assert !can_append(s)
+    s.gesture = .Idle
+    browse(mut s.bin, .Toggle)
+    assert !can_append(s)
+}
+
+test "paddles reach a partial final page and resizing keeps the source in view" {
+    let bin = Bin { shown: true }
+    for i in 0u64..50u64 { bin.assets.push(Asset { name: "Take $i", kind: 4 }) }
+    for page in 0u64..12u64 {
+        let (_, first, next) = bin_page(bin, 176.6)
+        assert first == page * 4 && next == first + 4
+        browse(mut bin, .Pick(next))
+    }
+    browse(mut bin, .Next)
+    assert bin.current == 49
+    assert bin_page(bin, 176.6) == (44, 48, 50)
+    let (previous, start, end) = bin_page(bin, 404.4)
+    assert start <= bin.current && bin.current < end
+    browse(mut bin, .Pick(previous))
+    assert bin_page(bin, 404.4) == (22, 33, 44)
+}

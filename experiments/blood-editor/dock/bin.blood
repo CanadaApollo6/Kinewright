@@ -1,0 +1,97 @@
+namespace dock
+
+extern service Library {
+    fn count() -> u64 = "kw_assets"
+    fn kind(index: u64) -> u64 = "kw_asset_kind"
+    fn name(index: u64, mut dst: [u8]) -> u64 = "kw_asset_name"
+}
+
+struct Asset { name: str, kind: u64 }
+struct Bin {
+    assets: Vec<Asset> = []
+    shown: bool = false
+    current: u64 = 0
+}
+
+@derive(Copy, Eq) enum Browse { Toggle, Previous, Next, Pick(u64) }
+
+fn read_bin() -> Bin needs { Library } {
+    let bin = Bin {}
+    let raw = std.bytes.Bytes.zeroed(512u64)
+    for i in 0u64..Library.count() {
+        let n = {
+            let dst: [u8] = raw.slice_mut(0u64, 512u64)
+            Library.name(i, mut dst)
+        }
+        let name = (try std.bytes.to_str(raw.view_of()[0u64..n])).ok() ?? ""
+        bin.assets.push(Asset { name: move name, kind: Library.kind(i) })
+    }
+    move bin
+}
+
+fn browse(mut bin: Bin, action: Browse) {
+    if !bin.shown && action != .Toggle { return }
+    match action {
+        .Toggle => bin.shown = !bin.shown
+        .Previous => if bin.current > 0 { bin.current -= 1 }
+        .Next => if bin.current + 1 < bin.assets.len() { bin.current += 1 }
+        .Pick(i) => if i < bin.assets.len() { bin.current = i }
+    }
+}
+
+fn can_append(s: Editor) -> bool {
+    let bin = s.bin
+    if s.closing || s.gesture != .Idle || !bin.shown || bin.current >= bin.assets.len() { return false }
+    let kind = bin.assets[bin.current].kind
+    kind >= 1 && kind <= 4
+}
+
+const ASSET_HEIGHT: f32 = 30.0
+
+fn bin_page(bin: Bin, h: f32) -> (u64, u64, u64) {
+    let rows = std.num.max<f32>(1.0, (h - 52.0) / ASSET_HEIGHT).to_u64()
+    let first = bin.current / rows * rows
+    (first - std.num.min(first, rows), first, std.num.min(first + rows, bin.assets.len()))
+}
+
+fn media_bin(s: Editor, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let bin = s.bin
+    let count = bin.assets.len()
+    let (previous, first, end) = bin_page(bin, h)
+    let style = v.style(ui.Style { bg: .Some(ink(RAIL)), pad: ui.Insets.xy(8.0, 8.0), clip_children: true })
+    v.col("bin", ui.Box { style, w: .Fixed(w), h: .Fill }) { mut v =>
+        if count == 0 { words(mut v, "empty", "No media", 12.0, ui.FACE_MEDIUM, DIM) }
+        for i in first..end {
+            let asset = bin.assets[i]
+            let picked = i == bin.current
+            let style = v.style(ui.Style {
+                bg: .Some(ink(if picked { 0x24413C } else { RAIL })), hover_bg: .Some(ink(0x31363F)),
+                pad: ui.Insets.xy(8.0, 0.0), radius: 5.0, clip_children: true
+            })
+            v.row("asset$i", ui.Box { style, h: .Fixed(ASSET_HEIGHT), gap: 6.0, align: .Center }) { mut v =>
+                v.on_click(.Browse(.Pick(i)))
+                let name = ui.tokens.fit("${i + 1}  ${asset.name}", ((w - 80.0) / 7.5).to_u64(), .Middle)
+                v.text_box("name", name, .Fill, .Hug, v.style(ui.Style {
+                    color: .Some(ink(if picked { MINT } else { INK })), font: ui.Font.sized(11.5, ui.FACE_MONO)
+                }))
+                let kind = match asset.kind {
+                    1 => "Video"
+                    2 => "Audio"
+                    3 => "A/V"
+                    4 => "Still"
+                    _ => "Other"
+                }
+                words(mut v, "kind", kind, 11.0, ui.FACE_MEDIUM, DIM)
+            }
+        }
+        v.spacer("gap", .Fill, .Fill)
+        v.row("actions", ui.Box { h: .Fixed(36.0), gap: 6.0, align: .Center }) { mut v =>
+            if first > 0 || end < count {
+                tool(mut v, "prev", "‹", first > 0, .Browse(.Pick(previous)))
+                tool(mut v, "next", "›", end < count, .Browse(.Pick(end)))
+            }
+            v.spacer("gap", .Fill, .Fixed(1.0))
+            tool(mut v, "append", "Append", can_append(s), .Apply(.Append))
+        }
+    }
+}

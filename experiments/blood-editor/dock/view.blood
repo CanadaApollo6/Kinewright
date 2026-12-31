@@ -128,6 +128,7 @@ fn header(s: Editor, mut v: ui.View<Msg>) {
         v.row("project", ui.Box { w: .Fill, h: .Fill, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
             words(mut v, "name", message, 13.0, ui.FACE_MEDIUM, tone)
         }
+        button(mut v, "media", "Media", s.bin.shown, false, .Browse(.Toggle))
         words(mut v, "res", "${s.width} × ${s.height}", 12.0, ui.FACE_MONO, DIM)
         let hz = (s.num * 100 + s.den / 2) / s.den
         let rate = if hz % 100 == 0 { "${hz / 100}" } else { "${hz / 100}.${two(hz % 100)}" }
@@ -359,6 +360,12 @@ fn draw(s: Editor, mut v: ui.View<Msg>) {
         v.key(.PageDown, ui.Mods {}, .Pan(0.8))
         v.key(.Char { ch: 'm' }, ui.Mods {}, .Mute)
         v.key(.Char { ch: 'l' }, ui.Mods {}, .Repeat)
+        v.key(.Char { ch: 'b' }, ui.Mods {}, .Browse(.Toggle))
+        if s.bin.shown {
+            v.key(.Char { ch: '[' }, ui.Mods {}, .Browse(.Previous))
+            v.key(.Char { ch: ']' }, ui.Mods {}, .Browse(.Next))
+            v.key(.Char { ch: 'a' }, ui.Mods {}, .Apply(.Append))
+        }
         v.key(.Char { ch: 's' }, ui.Mods {}, .Apply(.Split))
         v.key(.Char { ch: 'i' }, ui.Mods {}, .Apply(.TrimIn))
         v.key(.Char { ch: 'o' }, ui.Mods {}, .Apply(.TrimOut))
@@ -379,7 +386,12 @@ fn draw(s: Editor, mut v: ui.View<Msg>) {
         v.key(.Escape, ui.Mods {}, if s.closing { .Cancel } else { .Deselect })
         v.key(.Escape, ui.Mods { shift: true }, .Abort)
         header(s, mut v)
-        program(s, mut v, w, std.num.max<f32>(1.0, h - th - 145.0))
+        let ph = std.num.max<f32>(1.0, h - th - 145.0)
+        v.row("viewer", ui.Box { h: .Fixed(ph) }) { mut v =>
+            let bw = if s.bin.shown { std.num.clamp<f32>(w * 0.25, 224.0, 288.0) } else { 0.0 }
+            if s.bin.shown { media_bin(s, mut v, bw, ph) }
+            program(s, mut v, w - bw, ph)
+        }
         transport(s, mut v, w)
         tools(s, mut v, w)
         timeline(s, mut v, w, th)
