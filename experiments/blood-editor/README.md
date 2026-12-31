@@ -12,13 +12,23 @@ Drag the middle of the selected clip to move it along its track. Drag a mint han
 
 Either end of a moving clip can snap to a cut on another clip. Hold Shift to turn off snapping. Release to apply one edit or press Escape to cancel. If a clip is too narrow to show handles, zoom in or use **Trim in** and **Trim out** at the playhead.
 
+To change which frames play inside a clip, select it and press **,** or **.** to slip the source by one frame. To move a cut without changing the combined length of two clips, select the clip on the left and press **Shift+,** or **Shift+.** to roll the cut. Linked picture and sound move together. A roll needs adjacent clips with enough source material on every linked track.
+
+Open **Media** to append a source already in the project. Pick a row and click **Append**. The playhead jumps to the new clip. Blood uses the first matching video and audio tracks and links the pair for a source with sound. It fits a still to the frame for about five seconds. Use the original editor to import new files.
+
 | Key | Action |
 | --- | --- |
 | + or =, − | Zoom in or out. |
 | 0 | Fit the whole cut. |
 | Page Up, Page Down | Pan earlier or later without seeking. |
 | Up, Down | Jump to the previous or next clip edge across all tracks. |
+| Ctrl+M, Shift+M | Add or remove a marker at the playhead. |
+| Ctrl+Up, Ctrl+Down | Jump to the previous or next marker. |
+| B | Show or hide Media. |
+| [ and ], A | Choose the previous or next source, then append it while Media is open. |
 | Alt+Left, Alt+Right | Move the selected clip and its linked clips one frame earlier or later. |
+| Comma, Period | Slip the source one frame earlier or later. |
+| Shift+Comma, Shift+Period | Roll the cut at the end of the selection one frame earlier or later. |
 | S | Split at the playhead and select the right piece. |
 | I | Trim the start. Keep the frame under the playhead. |
 | O | Trim the end. Stop just before the playhead. |
@@ -52,7 +62,7 @@ The recording runs inside Bubblewrap with Xvfb, Mesa lavapipe and a virtual Pipe
 
 ### Verify editing
 
-Run `./experiments/blood-editor/record --release --verify-edits` after a release build. The check creates a two-track project in the sandbox and uses `libXtst` to click a clip, split and trim it, undo, redo, cut and paste. It checks all six saved copies and the unchanged original. The fixture uses solid colors and needs no footage.
+Run `./experiments/blood-editor/record --release --verify-edits` after a release build. The check creates a two-track project in the sandbox and uses `libXtst` to select, split, trim, undo, redo, cut, copy, paste and delete. It compares nine saved copies with the expected edits, including how ripple delete shifts a marker. It also checks that the original stayed unchanged. The fixture uses solid colors and needs no footage.
 
 ### Verify the display path
 

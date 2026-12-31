@@ -8,7 +8,8 @@ You can [edit a standalone Kinewright project](README.md#edit-a-clip) in the nat
 | --- | --- |
 | Projects and edits | The [original Linux editor](../../README.md#features) imports footage and edits timelines. Human and agent edits share the Rust operation history, validation and Undo. |
 | Finishing | The original editor has grading, audio mixing, motion, compositing, captions and export. It also has transcript editing, agent tools and Studio review. |
-| Blood window | [Blood](README.md#open-on-the-desktop) supports playback, scrubbing, stepping, looping and mute. You can [zoom in for a one-frame trim](README.md#edit-a-clip), pan, drag clips, snap to cuts, split clips, undo and redo edits, and save numbered copies. |
+| Blood window | [Blood](README.md#open-on-the-desktop) supports playback, scrubbing, stepping, looping and mute. You can append project media, jump between cuts and markers, zoom and pan. |
+| Timeline | [Edit linked clips](README.md#edit-a-clip) with split, trim, drag, snap, nudge, slip, roll, cut, copy, paste, delete and ripple delete. Undo and redo work across clip and marker changes. Save a numbered copy beside the original. |
 | Picture and sound | The Rust engine decodes and mixes the actual project. Blood [samples the finished SDR texture](README.md#how-the-window-draws-the-program) on the same GPU. Source frames can still need uploads. CPU and managed HDR previews use a copy. |
 | Decoders | FFmpeg is the default. [Smear](smear/playback.md) is optional for supported H.264 MP4 files. Footage with B-frames still needs FFmpeg. |
 
@@ -22,11 +23,15 @@ The [full 65.68-second test](smear/paired-scheduling.md#full-timeline) included 
 
 These measurements end when Blood submits the picture. They do not measure when a monitor displays it. The Intel runs use an isolated display and virtual audio. The default preview limit remains 1280 pixels wide.
 
-## Recommended build order
+## From a rough cut to a finished project
 
-1. **Compare the saved edit in both editors.** Check picture, sound and export around linked cuts and gaps. Connect the Studio writer session before allowing writes to Studio projects.
-2. **Extend timeline editing.** Add ripple edits to close gaps.
-3. **Build out the workspace.** Bring over import, the media bin, source marks and the Inspector. Then connect transcript and agent edits, versions, review, finishing controls and export.
+The [original roadmap](../../docs/ROADMAP-AND-WORKFLOWS.md#development-priorities) covers nine areas. Blood can already show the result of an existing grade, composite or mix through the shared renderer. Editing those effects and exporting a master still require the original editor.
+
+We reopened one linked trim and move saved by Blood at `c687f466`. The two preview paths matched byte for byte on 31 sampled pictures. The mix matched the source calculation within 0.01 dBFS across 205 windows. The original engine exported the full 65.68-second edit with sound. The [native editing check](README.md#record-without-opening-a-desktop-window) covers newer commands by comparing the saved project files.
+
+1. **Start from footage.** Create a sequence, import files, preview a source and set In and Out points. Choose the destination tracks for an insert or overwrite.
+2. **Refine the edit.** Add Inspector controls for picture and sound, speed changes and multicam tools.
+3. **Finish and review.** Connect the Studio writer before saving Studio projects. Bring over transcript and agent edits, versions, review, finishing controls and export.
 4. **Bring over [3D models](#3d-models-in-blood).** Start with a compressed model over footage and check that the saved project opens in both editors.
 
 Alongside that work, test longer cuts on the RTX 3090 desktop with real audio and display timing. Include half-speed layers, repeated frames, multiple source files and ordinary camera footage. Keep the Intel laptop as a second test machine. Use FFmpeg for broad format coverage while comparing Smear on supported clips.
