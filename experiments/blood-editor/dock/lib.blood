@@ -47,6 +47,7 @@ extern service Copies {
 @derive(Copy, Eq) enum Change { Split, TrimIn, TrimOut, MoveTo, Undo, Redo }
 @derive(Copy, Eq) enum Msg {
     Toggle, Mute, Repeat, First, Back, Forward, Last,
+    Zoom(bool, ZoomAnchor), Fit, Pan(f32), Overview(f32, f32),
     Press(f32, f32, f32), Drag(f32, f32, bool), Release(f32, bool), Abort,
     Apply(Change), Deselect, Save, Cancel, Discard
 }
@@ -55,6 +56,7 @@ struct Segment { lane: u64, start: u64, span: u64, label: str, group: u64 = 0 }
 @derive(Copy, Eq) enum Gesture {
     Idle
     Scrub(bool)
+    Panning(f32)
     Armed(Grab, bool)
     Moving(Grab, DropTarget, f32)
 }
@@ -80,6 +82,7 @@ struct Editor {
     muted: bool = true
     looping: bool = false
     failed: bool = false
+    viewport: Viewport = .Fit
     gesture: Gesture = .Idle
     pending: Option<Msg> = .None
 }
@@ -114,11 +117,6 @@ fn load() -> Editor needs { Media } {
 fn on(mut s: Editor, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     s.pending = .Some(msg)
     move cmds
-}
-
-fn frame_at(duration: u64, ratio: f32) -> u64 {
-    let x = std.num.clamp<f32>(ratio, 0.0, 1.0)
-    std.num.min<u64>(duration - 1, (x.to_f64() * duration.to_f64()).to_u64())
 }
 
 fn segment_at(segments: Vec<Segment>, lane: u64, at: u64) -> u64 {
@@ -157,13 +155,16 @@ fn apply(mut s: Editor, change: Change, at: u64) needs { Media, Editing } {
 }
 
 fn press(mut s: Editor, x: f32, width: f32, row: f32) needs { Media, Editing } {
-    let frame = frame_at(s.duration, x / width)
+    let r = visible(s.viewport, s.duration)
+    let frame = pick_frame(r, x, width)
     s.notice = ""
     if row >= 0.0 {
         let hit = segment_at(s.segments, row.to_u64(), frame)
         if hit != 0 && hit == s.selected {
-            let unit = width / s.duration.to_f32()
-            let grip = grip_at(s.segments[hit - 1], x, unit)
+            let unit = width / r.span.to_f32()
+            let c = s.segments[hit - 1]
+            let (left, right) = clip_edges(r, c.start, c.start + c.span, width)
+            let grip = grip_at(right - left, x - left)
             s.gesture = .Armed(Grab { grip, x, unit, frame }, s.playing)
             if s.playing { Media.seek(s.at) }
             return
@@ -202,7 +203,7 @@ fn release(mut s: Editor, x: f32, snap: bool) needs { Editing, Media } {
             if resume { Media.play() }
         }
         .Scrub(resume) => if resume { Media.play() }
-        .Idle => {}
+        .Idle | .Panning(_) => {}
     }
 }
 
@@ -213,6 +214,7 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies } {
     if s.gesture != .Idle {
         match msg {
             .Drag(_, _, _) | .Release(_, _) => {}
+            .Overview(_, _) if s.gesture is .Panning(_) => {}
             .Abort | .Deselect => { s.gesture = .Idle; return true }
             .Toggle => {
                 if s.gesture is .Scrub(resume) { s.gesture = .Scrub(!resume) }
@@ -229,9 +231,30 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies } {
         .Last => Media.seek(s.duration - 1)
         .Back => Media.seek(if s.at > 0 { s.at - 1 } else { 0u64 })
         .Forward => Media.seek(s.at + 1)
+        .Fit => s.viewport = .Fit
+        .Zoom(closer, anchor) => {
+            s.viewport = zoom_view(visible(s.viewport, s.duration), s.duration, closer, anchor)
+        }
+        .Pan(pages) => {
+            let r = visible(s.viewport, s.duration)
+            s.viewport = pan_view(r, s.duration, pages * r.span.to_f32())
+        }
+        .Overview(x, width) => {
+            let r = visible(s.viewport, s.duration)
+            if r.span == s.duration { return true }
+            let (left, size) = thumb(r, s.duration, width)
+            let offset = match s.gesture {
+                .Panning(grab) => grab
+                _ => if x >= left && x < left + size { x - left } else { size * 0.5 }
+            }
+            let ratio = std.num.clamp<f32>((x - offset) / (width - size), 0.0, 1.0)
+            let first = (ratio.to_f64() * (s.duration - r.span).to_f64()).round().to_u64()
+            s.viewport = .Window(first, r.span)
+            s.gesture = .Panning(offset)
+        }
         .Press(x, width, row) => press(mut s, x, width, row)
         .Drag(x, width, snap) => {
-            if s.gesture is .Scrub(_) { Media.seek(frame_at(s.duration, x / width)) }
+            if s.gesture is .Scrub(_) { Media.seek(pick_frame(visible(s.viewport, s.duration), x, width)) }
             else { drag(mut s, x, snap) }
         }
         .Release(x, snap) => release(mut s, x, snap)
@@ -252,6 +275,10 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies } {
     }
     s.at = Media.position()
     s.playing = Media.playing() == 1u64
+    match msg {
+        .First | .Last | .Back | .Forward | .Toggle => s.viewport = follow_view(s.viewport, s.duration, s.at)
+        _ => {}
+    }
     true
 }
 
@@ -276,6 +303,10 @@ fn run() -> u8 needs { Media, Editing, Copies, ui.WindowHost } {
             sh.poll_window(wait, mut into, mut w, text)
         }
         for i in 0..n {
+            if ev.get(i).kind == ui.engine.EV_RESIZE && s.gesture != .Idle {
+                s.gesture = .Idle
+                w.invalidate()
+            }
             if ev.get(i).kind == ui.engine.EV_MODS && s.gesture is .Moving(_, _, x) {
                 drag(mut s, x, !ui.engine.mac_mods(ev.get(i).mods).shift)
                 w.invalidate()
@@ -300,6 +331,7 @@ fn run() -> u8 needs { Media, Editing, Copies, ui.WindowHost } {
         }
         let at = Media.position(); let playing = Media.playing() == 1u64; let failed = Media.failed() == 1u64
         if s.at != at || s.playing != playing || s.failed != failed {
+            if s.at != at && s.gesture == .Idle { s.viewport = follow_view(s.viewport, s.duration, at) }
             s.at = at; s.playing = playing; s.failed = failed
             w.invalidate()
         }

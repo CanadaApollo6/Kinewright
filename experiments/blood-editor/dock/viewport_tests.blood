@@ -1,0 +1,66 @@
+namespace dock
+
+test "the visible window stays inside a shortened project" {
+    let view: Viewport = .Window(80, 20)
+    assert visible(view, 90) == FrameRange { first: 70, span: 20 }
+    assert visible(view, 1) == FrameRange { first: 0, span: 1 }
+    assert visible(view, 120) == FrameRange { first: 80, span: 20 }
+    assert visible(.Fit, 120) == FrameRange { first: 0, span: 120 }
+}
+
+test "a painted cut starts a selectable one-frame piece even at large offsets" {
+    let first = 72_057_594_037_927_936u64
+    let r = FrameRange { first, span: 19 }
+    let cut = frame_x(r, first + 3, 811.0)
+    assert frame_x(r, first - 1, 190.0) == -10.0
+    assert frame_x(r, first + 20, 190.0) == 200.0
+    assert pick_frame(r, -1.0, 811.0) == first
+    assert pick_frame(r, cut - 0.01, 811.0) == first + 2
+    assert pick_frame(r, cut, 811.0) == first + 3
+    assert pick_frame(r, cut + 42.0, 811.0) == first + 3
+    assert pick_frame(r, frame_x(r, first + 4, 811.0), 811.0) == first + 4
+    assert pick_frame(r, 811.0, 811.0) == first + 18
+    assert pick_frame(r, 900.0, 811.0) == first + 18
+    assert pick_frame(visible(.Fit, first + 7), 811.0, 811.0) == first + 6
+}
+
+test "zoom keeps the anchor in place until it hits an edge or fits" {
+    let r = FrameRange { first: 100, span: 80 }
+    let closer = zoom_view(r, 200, true, .Playhead(120))
+    assert closer == .Window(110, 40)
+    assert zoom_view(visible(closer, 200), 200, false, .Playhead(120)) == .Window(100, 80)
+    assert zoom_view(r, 200, false, .Playhead(100)) == .Window(40, 160)
+    assert zoom_view(visible(.Fit, 101), 101, true, .Playhead(100)) == .Window(50, 51)
+    assert zoom_view(visible(.Window(50, 51), 101), 101, false, .Playhead(100)) == .Fit
+    assert zoom_view(visible(.Fit, 19), 19, true, .Playhead(18)) == .Window(3, 16)
+    assert zoom_view(visible(.Fit, 9), 9, true, .Playhead(0)) == .Fit
+}
+
+test "panning rounds to the nearest frame and stops at either end" {
+    let r = FrameRange { first: 40, span: 20 }
+    assert pan_view(r, 80, 1.49) == .Window(41, 20)
+    assert pan_view(r, 80, -1.5) == .Window(38, 20)
+    assert pan_view(r, 80, 100.0) == .Window(60, 20)
+    assert pan_view(r, 80, -100.0) == .Window(0, 20)
+    assert pan_view(visible(.Fit, 80), 80, 7.0) == .Fit
+}
+
+test "following waits for the playhead to leave and gives it room to travel" {
+    let view: Viewport = .Window(40, 20)
+    assert follow_view(view, 100, 40) == view
+    assert follow_view(view, 100, 59) == view
+    assert follow_view(view, 100, 60) == .Window(55, 20)
+    assert follow_view(view, 100, 39) == .Window(24, 20)
+    assert follow_view(view, 100, 0) == .Window(0, 20)
+    assert follow_view(view, 100, 99) == .Window(80, 20)
+    assert follow_view(.Fit, 100, 99) == .Fit
+    assert follow_view(.Fit, 100, 100) == .Fit
+}
+
+test "wheel zoom retains the frame under the pointer on an odd span" {
+    let r = visible(.Fit, 1642)
+    let view = zoom_view(r, 1642, true, .Pointer(580.0, 1160.0))
+    let next = visible(view, 1642)
+    assert next.span == 821
+    assert pick_frame(next, 580.0, 1160.0) == 821
+}

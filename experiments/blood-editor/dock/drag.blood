@@ -3,14 +3,19 @@ namespace dock
 @derive(Copy, Eq) enum Grip { Body, Start, End }
 @derive(Copy, Eq) struct DropTarget { at: u64, snap: Option<u64> = .None }
 
-fn handle_width(width: f32) -> f32 {
-    if width < 24.0 { 0.0 } else { 8.0 }
+const HANDLE_MIN: f32 = 24.0
+
+fn clip_edges(r: FrameRange, start: u64, end: u64, width: f32) -> (f32, f32) {
+    (std.num.max<f32>(-HANDLE_MIN, frame_x(r, start, width)),
+     std.num.min<f32>(width + HANDLE_MIN, frame_x(r, end, width)))
 }
 
-fn grip_at(c: Segment, x: f32, unit: f32) -> Grip {
-    let width = c.span.to_f32() * unit
+fn handle_width(width: f32) -> f32 {
+    if width < HANDLE_MIN { 0.0 } else { 8.0 }
+}
+
+fn grip_at(width: f32, local: f32) -> Grip {
     let handle = handle_width(width)
-    let local = x - c.start.to_f32() * unit
     if handle == 0.0 { .Body }
     else if local < handle { .Start }
     else if local >= width - handle { .End }

@@ -19,16 +19,15 @@ test "a click tolerates jitter and a drag keeps its initial grab point" {
 }
 
 test "only wide enough clips have handles and keep a draggable middle" {
-    let c = Segment { lane: 0, start: 10, span: 12, label: "" }
     assert handle_width(23.9) == 0.0
-    assert grip_at(c, 10.0, 1.0) == .Body
-    assert grip_at(c, 21.9, 1.0) == .Body
+    assert grip_at(12.0, 0.0) == .Body
+    assert grip_at(12.0, 11.9) == .Body
     assert handle_width(24.0) == 8.0
     assert handle_width(200.0) == 8.0
-    assert grip_at(c, 27.9, 2.0) == .Start
-    assert grip_at(c, 28.0, 2.0) == .Body
-    assert grip_at(c, 35.9, 2.0) == .Body
-    assert grip_at(c, 36.0, 2.0) == .End
+    assert grip_at(24.0, 7.9) == .Start
+    assert grip_at(24.0, 8.0) == .Body
+    assert grip_at(24.0, 15.9) == .Body
+    assert grip_at(24.0, 16.0) == .End
 }
 
 test "drags round relative motion to the nearest frame in either direction" {
@@ -104,4 +103,14 @@ test "a closer guide wins and equal distances prefer the earlier guide" {
     clips.push(Segment { lane: 1, start: 13, span: 10, label: "" })
     assert drop_target(clips, 1, .Body, 30.0, 2.0, 60, true) == DropTarget { at: 23, snap: .Some(23) }
     assert drop_target(clips, 1, .Body, 32.0, 2.0, 60, true) == DropTarget { at: 27, snap: .Some(27) }
+}
+
+test "a zoomed clip crossing the window keeps only its actual grips" {
+    let r = FrameRange { first: 300, span: 40 }
+    let (left, right) = clip_edges(r, 20, 310, 800.0)
+    assert grip_at(right - left, 1.0 - left) == .Body
+    assert grip_at(right - left, 198.0 - left) == .End
+    let (start, end) = clip_edges(r, 310, 2000, 800.0)
+    assert grip_at(end - start, 201.0 - start) == .Start
+    assert grip_at(end - start, 799.0 - start) == .Body
 }

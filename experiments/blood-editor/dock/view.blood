@@ -53,6 +53,30 @@ fn tool(mut v: ui.View<Msg>, key: str, txt: str, enabled: bool, msg: Msg) {
     }
 }
 
+fn zoom_controls(s: Editor, mut v: ui.View<Msg>, width: f32) {
+    let r = visible(s.viewport, s.duration)
+    let zoomed = r.span < s.duration
+    tool(mut v, "wider", "−", zoomed, .Zoom(false, .Playhead(s.at)))
+    if width >= 820.0 {
+        let w = 118.0
+        v.stack("overview", ui.Box { w: .Fixed(w), h: .Fixed(28.0) }) { mut v =>
+            let (left, size) = thumb(r, s.duration, w)
+            rect(mut v, 0.0, 10.0, w, 8.0, WELL, 4.0)
+            rect(mut v, left, 10.0, size, 8.0, if zoomed { MINT } else { 0x525765 }, 4.0)
+            let at = s.at.to_f32() / s.duration.to_f32() * (w - 2.0)
+            rect(mut v, at, 6.0, 2.0, 16.0, 0xFF9774, 1.0)
+        }
+        v.on_input { move e => match e.kind {
+            .Down { button: .Left, .. } if zoomed => .Send(.Overview(e.x, e.rect.w))
+            .Move if s.gesture is .Panning(_) => .Send(.Overview(e.x, e.rect.w))
+            .Up { button: .Left } | .Cancel => .Send(.Abort)
+            _ => .Pass
+        } }
+    }
+    tool(mut v, "closer", "+", r.span > 16, .Zoom(true, .Playhead(s.at)))
+    tool(mut v, "fit", "Fit", zoomed, .Fit)
+}
+
 fn tools(s: Editor, mut v: ui.View<Msg>, width: f32) {
     let style = v.style(ui.Style { bg: .Some(ink(0x15161B)), pad: ui.Insets.xy(18.0, 0.0) })
     v.row("tools", ui.Box { style, h: .Fixed(44.0), gap: 6.0, align: .Center }) { mut v =>
@@ -71,9 +95,11 @@ fn tools(s: Editor, mut v: ui.View<Msg>, width: f32) {
             tool(mut v, "split", "Split", inside, .Apply(.Split))
             tool(mut v, "trim-in", "Trim in", inside, .Apply(.TrimIn))
             tool(mut v, "trim-out", "Trim out", inside, .Apply(.TrimOut))
-            tool(mut v, "move-to", "Move to playhead", can_move(s, s.at), .Apply(.MoveTo))
+            tool(mut v, "move-to", if width < 740.0 { "Move" } else { "Move to playhead" }, can_move(s, s.at), .Apply(.MoveTo))
             v.spacer("gap", .Fill, .Fixed(1.0))
-            if picked && width > 865.0 {
+            zoom_controls(s, mut v, width)
+            v.spacer("history-gap", .Fill, .Fixed(1.0))
+            if picked && width >= 960.0 {
                 let c = s.segments[s.selected - 1]
                 words(mut v, "span", tc(c.span, fps(s)), 12.0, ui.FACE_MONO, MINT)
                 v.spacer("detail", .Fixed(12.0), .Fixed(1.0))
@@ -145,32 +171,41 @@ fn transport(s: Editor, mut v: ui.View<Msg>, w: f32) {
     }
 }
 
-fn drag_clock_x(target: DropTarget, unit: f32, width: f32) -> f32 {
-    std.num.clamp<f32>(target.at.to_f32() * unit - 48.0, 0.0, width - 96.0)
+fn drag_clock_x(target: DropTarget, r: FrameRange, width: f32) -> f32 {
+    std.num.clamp<f32>(frame_x(r, target.at, width) - 48.0, 0.0, width - 96.0)
 }
 
-fn ruler(s: Editor, mut v: ui.View<Msg>, width: f32) {
+fn ruler(s: Editor, mut v: ui.View<Msg>, r: FrameRange, width: f32) {
     let rate = fps(s)
+    let unit = width / r.span.to_f32()
+    let frames = unit * rate.to_f32() >= 78.0
+    let base = if frames { 1u64 } else { rate }
     let step = 1u64
-    while width * (step * rate).to_f32() / s.duration.to_f32() < 78.0 {
+    while unit * (step * base).to_f32() < 78.0 {
         step = if step == 2 { 5u64 } else { step * 2 }
     }
-    let tick = width * (step * rate).to_f32() / s.duration.to_f32()
-    let count = (width / tick).to_u64() + 1
-    for i in 0u64..count {
-        let x = i.to_f32() * tick
-        let t = i * step
-        rect(mut v, x, 19.0, 1.0, 8.0, 0x747986, 0.0)
-        let covered = if s.gesture is .Moving(_, target, _) {
-            let clock = drag_clock_x(target, width / s.duration.to_f32(), width)
-            x + 52.0 >= clock && x < clock + 96.0
-        } else { false }
-        if x + 52.0 < width && !covered {
-            write(mut v, "${two(t / 60)}:${two(t % 60)}", x + 5.0, 5.0, 62.0, 14.0, 10.5, ui.FACE_MONO, DIM)
+    let major = step * base
+    let minor = if unit >= 6.0 { 1u64 } else if major % 5 == 0 { major / 5 }
+        else if major % 2 == 0 { major / 2 } else { major }
+    let frame = r.first - r.first % minor
+    while frame < r.first + r.span {
+        let x = frame_x(r, frame, width)
+        if frame % major == 0 {
+            rect(mut v, x, 19.0, 1.0, 8.0, 0x747986, 0.0)
+            let covered = if s.gesture is .Moving(_, target, _) {
+                let clock = drag_clock_x(target, r, width)
+                x + 68.0 >= clock && x < clock + 96.0
+            } else { false }
+            if x >= 0.0 && x + 68.0 < width && !covered {
+                let sec = frame / rate
+                let time = "${two(sec / 60)}:${two(sec % 60)}"
+                let label = if frames { "$time:${two(frame % rate)}" } else { time }
+                write(mut v, label, x + 5.0, 5.0, 66.0, 14.0, 10.5, ui.FACE_MONO, DIM)
+            }
+        } else {
+            rect(mut v, x, 23.0, 1.0, 4.0, 0x515361, 0.0)
         }
-        for j in 1u64..5u64 {
-            rect(mut v, x + tick * j.to_f32() / 5.0, 23.0, 1.0, 4.0, 0x515361, 0.0)
-        }
+        frame += minor
     }
 }
 
@@ -182,36 +217,37 @@ fn moves_with_selection(s: Editor, i: u64, grip: Grip) -> bool {
         (grip == .Body || (c.start == selected.start && c.span == selected.span))
 }
 
-fn drag_preview(s: Editor, mut v: ui.View<Msg>, lane: f32, unit: f32, w: f32, height: f32) {
+fn drag_preview(s: Editor, mut v: ui.View<Msg>, lane: f32, r: FrameRange, w: f32, height: f32) {
     let .Moving(grab, target, _) = s.gesture else { return }
     let primary = s.segments[s.selected - 1]
-    let at = target.at.to_f32() * unit
     for i in 0u64..s.segments.len() {
         let c = s.segments[i]
         if !moves_with_selection(s, i, grab.grip) { continue }
         let y = RULER + lane * c.lane.to_f32() + 1.0
-        let x = c.start.to_f32() * unit
-        let end = (c.start + c.span).to_f32() * unit
-        let (left, right) = match grab.grip {
-            .Start => (at, end)
-            .End => (x, at)
+        let (start, end) = match grab.grip {
+            .Start => (target.at, c.start + c.span)
+            .End => (c.start, target.at)
             .Body => {
-                let shift = at - primary.start.to_f32() * unit
-                (x + shift, end + shift)
+                let moved = if target.at >= primary.start { c.start + (target.at - primary.start) }
+                    else { c.start - (primary.start - target.at) }
+                (moved, moved + c.span)
             }
         }
+        if end <= r.first || start >= r.first + r.span { continue }
+        let (left, right) = clip_edges(r, start, end, w)
         let span = std.num.max<f32>(1.0, right - left - 1.5)
         let h = lane - 2.0
         rect(mut v, left, y, span, h, MINT, 3.0)
         if span > 4.0 && h > 4.0 { rect(mut v, left + 2.0, y + 2.0, span - 4.0, h - 4.0, 0x214E48, 2.0) }
-        if lane >= 19.0 && span > c.label.len.to_f32() * 7.0 + 14.0 {
-            write(mut v, c.label, left + 8.0, y + lane * 0.5 - 8.0, span - 12.0, 15.0, 11.0, ui.FACE_MEDIUM, INK)
+        let label = std.num.max<f32>(0.0, left)
+        if lane >= 19.0 && right - label > c.label.len.to_f32() * 7.0 + 14.0 {
+            write(mut v, c.label, label + 8.0, y + lane * 0.5 - 8.0, right - label - 12.0, 15.0, 11.0, ui.FACE_MEDIUM, INK)
         }
     }
-    if target.snap is .Some(frame) {
-        rect(mut v, frame.to_f32() * unit - 0.75, 0.0, 1.5, height - 6.0, MINT, 0.0)
+    if target.snap is .Some(frame) && frame >= r.first && frame <= r.first + r.span {
+        rect(mut v, frame_x(r, frame, w) - 0.75, 0.0, 1.5, height - 6.0, MINT, 0.0)
     }
-    let label_x = drag_clock_x(target, unit, w)
+    let label_x = drag_clock_x(target, r, w)
     rect(mut v, label_x, 2.0, 96.0, 22.0, MINT, 4.0)
     write(mut v, tc(target.at, fps(s)), label_x + 8.0, 6.0, 84.0, 16.0, 11.5, ui.FACE_MONO, WELL)
 }
@@ -220,7 +256,7 @@ fn timeline(s: Editor, mut v: ui.View<Msg>, width: f32, height: f32) {
     let lanes = std.num.max<u64>(1u64, s.lanes.len())
     let lane = (height - RULER - 7.0) / lanes.to_f32()
     let w = width - HEAD - 15.0
-    let unit = w / s.duration.to_f32()
+    let r = visible(s.viewport, s.duration)
     let style = v.style(ui.Style { bg: .Some(ink(RAIL)), clip_children: true })
     v.row("edit", ui.Box { style, h: .Fixed(height) }) { mut v =>
         v.stack("heads", ui.Box { w: .Fixed(HEAD), h: .Fill }) { mut v =>
@@ -234,15 +270,16 @@ fn timeline(s: Editor, mut v: ui.View<Msg>, width: f32, height: f32) {
             }
         }
         v.stack("tracks", ui.Box { w: .Fixed(w), h: .Fill, style }) { mut v =>
-            ruler(s, mut v, w)
+            ruler(s, mut v, r, w)
             for i in 0u64..s.lanes.len() {
                 rect(mut v, 0.0, RULER + lane * i.to_f32() + 1.0, w, lane - 2.0, 0x1F2027, 3.0)
             }
             for i in 0u64..s.segments.len() {
                 let c = s.segments[i]
-                let x = c.start.to_f32() * unit
+                if c.start + c.span <= r.first || c.start >= r.first + r.span { continue }
+                let (x, end) = clip_edges(r, c.start, c.start + c.span, w)
                 let y = RULER + lane * c.lane.to_f32() + 1.0
-                let width = c.span.to_f32() * unit
+                let width = end - x
                 if s.gesture is .Moving(grab, _, _) && moves_with_selection(s, i, grab.grip) {
                     rect(mut v, x, y, std.num.max<f32>(1.0, width - 1.5), lane - 2.0, 0x353943, 3.0)
                     continue
@@ -268,17 +305,27 @@ fn timeline(s: Editor, mut v: ui.View<Msg>, width: f32, height: f32) {
                     }
                 } else if cw > 4.0 && lane > 8.0 { rect(mut v, x + 1.0, y + 2.0, 2.0, lane - 6.0, stripe, 1.0) }
                 let pad = if handle > 0.0 { handle + 4.0 } else { 8.0 }
-                if lane >= 19.0 && cw > c.label.len.to_f32() * 7.0 + pad * 2.0 {
-                    write(mut v, c.label, x + pad, y + lane * 0.5 - 8.0, cw - pad * 2.0, 15.0, 11.0, ui.FACE_MEDIUM, INK)
+                let label = std.num.max<f32>(0.0, x)
+                let room = std.num.min<f32>(w, end) - label
+                if lane >= 19.0 && room > c.label.len.to_f32() * 7.0 + pad * 2.0 {
+                    write(mut v, c.label, label + pad, y + lane * 0.5 - 8.0, room - pad * 2.0, 15.0, 11.0, ui.FACE_MEDIUM, INK)
                 }
             }
-            let x = s.at.to_f32() * unit
-            rect(mut v, x - 0.8, 13.0, 1.6, height - 18.0, 0xFF9774, 0.0)
-            rect(mut v, x - 5.0, 7.0, 10.0, 11.0, 0xFF9774, 2.5)
-            drag_preview(s, mut v, lane, unit, w, height)
+            if s.at >= r.first && s.at < r.first + r.span {
+                let x = frame_x(r, s.at, w)
+                rect(mut v, x - 0.8, 13.0, 1.6, height - 18.0, 0xFF9774, 0.0)
+                rect(mut v, x - 5.0, 7.0, 10.0, 11.0, 0xFF9774, 2.5)
+            }
+            drag_preview(s, mut v, lane, r, w, height)
         }
         v.on_input { move e => match e.kind {
             .Down { button: .Left, .. } => .Send(.Press(e.x, e.rect.w, (e.y - RULER) / lane))
+            .Wheel { dx, dy, .. } => {
+                let delta = if dx.abs() > dy.abs() { dx } else { dy }
+                if delta == 0.0 { .Pass }
+                else if e.mods.cmd { .Send(.Zoom(delta < 0.0, .Pointer(e.x, e.rect.w))) }
+                else { .Send(.Pan(delta / 192.0)) }
+            }
             .Move if s.gesture != .Idle => .Send(.Drag(e.x, e.rect.w, !e.mods.shift))
             .Up { button: .Left } => .Send(.Release(e.x, !e.mods.shift))
             .Cancel => .Send(.Abort)
@@ -296,6 +343,13 @@ fn draw(s: Editor, mut v: ui.View<Msg>) {
         v.key(.Right, ui.Mods {}, .Forward)
         v.key(.Home, ui.Mods {}, .First)
         v.key(.End, ui.Mods {}, .Last)
+        v.key(.Char { ch: '=' }, ui.Mods {}, .Zoom(true, .Playhead(s.at)))
+        v.key(.Char { ch: '+' }, ui.Mods { shift: true }, .Zoom(true, .Playhead(s.at)))
+        v.key(.Char { ch: '+' }, ui.Mods {}, .Zoom(true, .Playhead(s.at)))
+        v.key(.Char { ch: '-' }, ui.Mods {}, .Zoom(false, .Playhead(s.at)))
+        v.key(.Char { ch: '0' }, ui.Mods {}, .Fit)
+        v.key(.PageUp, ui.Mods {}, .Pan(-0.8))
+        v.key(.PageDown, ui.Mods {}, .Pan(0.8))
         v.key(.Char { ch: 'm' }, ui.Mods {}, .Mute)
         v.key(.Char { ch: 'l' }, ui.Mods {}, .Repeat)
         v.key(.Char { ch: 's' }, ui.Mods {}, .Apply(.Split))

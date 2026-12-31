@@ -5,15 +5,16 @@ test "picking a frame at a cut selects the piece on its right" {
         let left = 1u64 + t.pick(10000u64)
         let right = 1u64 + t.pick(10000u64)
         let duration = left + right
+        let r = visible(.Fit, duration)
         let pieces = Vec.new<Segment>()
         pieces.push(Segment { lane: 0, start: 0, span: left, label: "Left" })
         pieces.push(Segment { lane: 0, start: left, span: right, label: "Right" })
         pieces.push(Segment { lane: 1, start: left, span: right, label: "Audio" })
-        let before = frame_at(duration, (left.to_f32() - 0.5) / duration.to_f32())
-        let after = frame_at(duration, (left.to_f32() + 0.5) / duration.to_f32())
+        let before = pick_frame(r, left.to_f32() - 0.5, duration.to_f32())
+        let after = pick_frame(r, left.to_f32() + 0.5, duration.to_f32())
         before == left - 1 && after == left &&
             segment_at(pieces, 0, before) == 1 && segment_at(pieces, 0, after) == 2 &&
             segment_at(pieces, 1, before) == 0 && segment_at(pieces, 1, after) == 3 &&
-            frame_at(duration, -0.5) == 0 && frame_at(duration, 1.0) == duration - 1
+            pick_frame(r, -0.5, 1.0) == 0 && pick_frame(r, 1.0, 1.0) == duration - 1
     }
 }

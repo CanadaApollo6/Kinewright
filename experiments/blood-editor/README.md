@@ -6,12 +6,17 @@ Open a standalone project, edit its clips and save a new copy beside the origina
 
 In the [desktop window](#open-on-the-desktop), press Space to pause. Click a clip to select it. Click the ruler to move the playhead without changing the selection. Use Left and Right to step to the exact frame.
 
+Use **+** or **−** to zoom around the playhead. Ctrl+scroll zooms around the pointer over the timeline. Scroll to pan, or drag the mint bar between the zoom buttons in a wide window. **Fit** shows the whole cut. The timeline follows playback when the playhead leaves the visible range.
+
 Drag the middle of the selected clip to move it along its track. Drag a mint handle inward to shorten the clip. The timeline previews the new position of linked clips together. The timecode above the tracks shows where the clip will start or where the trimmed edge will land.
 
-Either end of a moving clip can snap to a cut on another clip. Hold Shift to turn off snapping. Release to apply one edit or press Escape to cancel. For clips too narrow to show handles, use **Trim in** and **Trim out** at the playhead.
+Either end of a moving clip can snap to a cut on another clip. Hold Shift to turn off snapping. Release to apply one edit or press Escape to cancel. If a clip is too narrow to show handles, zoom in or use **Trim in** and **Trim out** at the playhead.
 
 | Key | Action |
 | --- | --- |
+| + or =, − | Zoom in or out. |
+| 0 | Fit the whole cut. |
+| Page Up, Page Down | Pan earlier or later without seeking. |
 | S | Split at the playhead and select the right piece. |
 | I | Trim the start. Keep the frame under the playhead. |
 | O | Trim the end. Stop just before the playhead. |

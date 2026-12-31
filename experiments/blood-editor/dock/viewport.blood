@@ -1,0 +1,76 @@
+namespace dock
+
+@derive(Copy, Eq) enum ZoomAnchor { Playhead(u64), Pointer(f32, f32) }
+@derive(Copy, Eq) enum Viewport { Fit, Window(u64, u64) }
+@derive(Copy, Eq) struct FrameRange { first: u64, span: u64 }
+
+fn visible(view: Viewport, duration: u64) -> FrameRange {
+    match view {
+        .Fit => FrameRange { first: 0, span: duration }
+        .Window(first, length) => {
+            let span = std.num.clamp<u64>(length, 1, duration)
+            FrameRange { first: std.num.min(first, duration - span), span }
+        }
+    }
+}
+
+fn frame_x(r: FrameRange, frame: u64, width: f32) -> f32 {
+    let offset = if frame < r.first { -(r.first - frame).to_f64() } else { (frame - r.first).to_f64() }
+    (offset * width.to_f64() / r.span.to_f64()).to_f32()
+}
+
+fn pick_frame(r: FrameRange, x: f32, width: f32) -> u64 {
+    let end = r.first + r.span
+    if x <= 0.0 { return r.first }
+    if x >= width { return end - 1 }
+    let frame = r.first + (x.to_f64() * r.span.to_f64() / width.to_f64()).to_u64()
+    if frame + 1 < end && frame_x(r, frame + 1, width) == x && frame_x(r, frame, width) < x {
+        return frame + 1
+    }
+    frame
+}
+
+fn place_view(duration: u64, span: u64, anchor: u64, offset: u64) -> Viewport {
+    let first = anchor - std.num.min(anchor, std.num.min(offset, span - 1))
+    .Window(std.num.min(first, duration - span), span)
+}
+
+fn zoom_view(r: FrameRange, duration: u64, closer: bool, anchor: ZoomAnchor) -> Viewport {
+    if !closer && r.span >= duration - r.span { return .Fit }
+    let span = if closer { std.num.max<u64>(16, r.span - r.span / 2) } else { r.span * 2 }
+    if span >= duration { return .Fit }
+    match anchor {
+        .Pointer(x, width) => {
+            let offset = pick_frame(FrameRange { first: 0, span }, x, width)
+            place_view(duration, span, pick_frame(r, x, width), offset)
+        }
+        .Playhead(at) => {
+            let frame = if at >= r.first && at < r.first + r.span { at } else { r.first + r.span / 2 }
+            let offset = ((frame - r.first).to_f64() * span.to_f64() / r.span.to_f64()).round().to_u64()
+            place_view(duration, span, frame, offset)
+        }
+    }
+}
+
+fn pan_view(r: FrameRange, duration: u64, delta: f32) -> Viewport {
+    if r.span >= duration { return .Fit }
+    let frames = delta.abs().round().to_u64()
+    let first = if delta < 0.0 { r.first - std.num.min(frames, r.first) }
+        else { r.first + std.num.min(frames, duration - r.span - r.first) }
+    .Window(first, r.span)
+}
+
+fn follow_view(view: Viewport, duration: u64, at: u64) -> Viewport {
+    if view == .Fit { return .Fit }
+    let r = visible(view, duration)
+    if at >= r.first && at < r.first + r.span { return view }
+    let quarter = r.span / 4
+    let offset = if at < r.first { r.span - quarter } else { quarter }
+    place_view(duration, r.span, at, offset)
+}
+
+fn thumb(r: FrameRange, duration: u64, width: f32) -> (f32, f32) {
+    if r.span == duration { return (0.0, width) }
+    let size = std.num.clamp<f32>(width * r.span.to_f32() / duration.to_f32(), 12.0, width - 1.0)
+    ((width - size) * r.first.to_f32() / (duration - r.span).to_f32(), size)
+}
