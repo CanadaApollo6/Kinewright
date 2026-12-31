@@ -36,7 +36,9 @@ The [earlier 15 inset runs](hardware.csv) show the same pattern across both prev
 
 We kept the path, file, timeline and transforms fixed. Giving only the inset [another asset ID](../../../crates/kinewright-media/src/render.rs#L273) gave the main shot its own window and room for a second reader. In all three traces with separate IDs, 1047 entered the request and the plan at picture 138. It returned 444–467 ms before submission of 150.
 
-In five pairs with the normal release build, the first keyframe response for the incoming shot moved from after picture 150 to after 137 or 138. The median gap across the cut fell from 47.0 to 41.7 ms. Neither configuration missed a picture nearby. The split also raised total Smear stream starts from two to six or seven and reader seeks from one to four or five per run. The traced runs showed [thread rebalancing](../../../crates/kinewright-media/src/sched.rs#L1843) closing decoders when the target fell from eight threads to five and again as it recovered. Splitting the asset changes both the cache and thread allocation.
+In five pairs with the normal release build, the first keyframe response for the incoming shot moved from after picture 150 to after 137 or 138. The median gap across the cut fell from 47.0 to 41.7 ms. Neither configuration missed a picture from 126 through 177. Over that range, the median of each run's worst gap rose from 56.6 to 64.6 ms. We counted two gaps over 60 ms with one ID and three with separate IDs. Both configurations had a 68 ms gap between pictures 135 and 136.
+
+With separate IDs, Smear started six or seven streams per run and the readers sought four or five times. With one ID, Smear started two streams and the readers sought once. Only the separate-ID traces showed [thread rebalancing](../../../crates/kinewright-media/src/sched.rs#L1843) closing decoders when the target fell from eight threads to five and again as it recovered. Splitting the asset changes both the cache and thread allocation.
 
 ## Reusing the outgoing reader
 
