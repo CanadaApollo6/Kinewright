@@ -6,6 +6,10 @@ Open a standalone project, edit its clips and save a new copy beside the origina
 
 In the [desktop window](#open-on-the-desktop), press Space to pause. Click a clip to select it. Click the ruler to move the playhead without changing the selection. Use Left and Right to step to the exact frame.
 
+Drag the middle of the selected clip to move it along its track. Drag a mint handle inward to shorten the clip. The timeline previews the new position of linked clips together. The timecode above the tracks shows where the clip will start or where the trimmed edge will land.
+
+Either end of a moving clip can snap to a cut on another clip. Hold Shift to turn off snapping. Release to apply one edit or press Escape to cancel. For clips too narrow to show handles, use **Trim in** and **Trim out** at the playhead.
+
 | Key | Action |
 | --- | --- |
 | S | Split at the playhead and select the right piece. |
@@ -15,7 +19,7 @@ In the [desktop window](#open-on-the-desktop), press Space to pause. Click a cli
 | Ctrl+Z | Undo one edit, including linked clips. |
 | Ctrl+Shift+Z or Ctrl+Y | Redo. |
 | Ctrl+S | Save a numbered copy. |
-| Esc | Clear the selection or cancel closing. |
+| Esc | Cancel a drag, clear the selection or cancel closing. |
 
 Edits pause playback. A trim leaves a gap. A move keeps linked clips together and refuses overlaps. To split or trim a linked group, its clips must have the same start and duration, with one clip per track.
 
@@ -45,7 +49,7 @@ Run from the Kinewright root on Linux with a Wayland or X11 display and Vulkan.
 ./experiments/blood-editor/run path/to/project.kinewright
 ```
 
-The window plays the saved timeline and starts muted. Space toggles playback. Click or drag across the tracks to seek. A drag resumes playback if the cut was playing. Left and Right step one frame. Home and End seek to the first and last frames. M toggles sound. L toggles looping.
+The window plays the saved timeline and starts muted. Space toggles playback. Drag the ruler to scrub without changing the selection. Starting a drag on an unselected clip selects it and scrubs. Scrubbing resumes playback if the cut was playing. Left and Right step one frame. Home and End seek to the first and last frames. M toggles sound. L toggles looping.
 
 Without an argument the launcher loops the local Helen Hill practice edit at `target/title-shots/moving/captioned.kinewright`. That project and its footage are local files. On a fresh checkout, pass a standalone project with accessible media. Use `KINEWRIGHT_LOOP=1` to loop a supplied project.
 
@@ -82,7 +86,7 @@ Blood warns that Clang 23.1.4 can miscompile vectorized loops in optimized build
 
 The window accepts standalone projects with a nonempty timeline. Use the original editor for Studio projects, projects with LUT, model or Blender assets, sample-level audio edits and trims across speed curves.
 
-Blood separates the `Editing` and `Copies` services. Applying an edit requires no copy-writing effect. The [clip commands](cut.rs) use Kinewright's operations and [history](timeline.rs). Each UI build runs a [Blood property test](dock/cut_tests.blood) for selection at cut boundaries.
+Blood separates the `Editing` and `Copies` services. Applying an edit requires no copy-writing effect. The [clip commands](cut.rs) use Kinewright's operations and [history](timeline.rs). Each UI build checks [selection at cut boundaries](dock/cut_tests.blood) and [dragging and snapping](dock/drag_tests.blood).
 
 [Blood](dock/lib.blood) owns the native window, input, transport, timeline and program monitor. The [Rust bridge](bridge.rs) opens and validates the document through Kinewright, then drives its media engine. The engine decodes the source clips, mixes audio and composites the timeline, including titles and captions. A failed audio stream gets one retry within ten seconds. The player can skip pictures when rendering falls behind the clock.
 

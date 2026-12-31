@@ -32,10 +32,10 @@ extern service Editing {
     fn dirty() -> u64 = "kw_dirty"
     fn can_undo() -> u64 = "kw_can_undo"
     fn can_redo() -> u64 = "kw_can_redo"
-    fn split() -> u64 = "kw_split"
-    fn trim_in() -> u64 = "kw_trim_in"
-    fn trim_out() -> u64 = "kw_trim_out"
-    fn move_to() -> u64 = "kw_move"
+    fn split(at: u64) -> u64 = "kw_split_at"
+    fn trim_in(at: u64) -> u64 = "kw_trim_in_at"
+    fn trim_out(at: u64) -> u64 = "kw_trim_out_at"
+    fn move_to(at: u64) -> u64 = "kw_move_at"
     fn undo() -> u64 = "kw_undo"
     fn redo() -> u64 = "kw_redo"
 }
@@ -46,10 +46,18 @@ extern service Copies {
 
 @derive(Copy, Eq) enum Change { Split, TrimIn, TrimOut, MoveTo, Undo, Redo }
 @derive(Copy, Eq) enum Msg {
-    Toggle, Mute, Repeat, First, Back, Forward, Last, Press(f32, f32), Drag(f32), Release,
+    Toggle, Mute, Repeat, First, Back, Forward, Last,
+    Press(f32, f32, f32), Drag(f32, f32, bool), Release(f32, bool), Abort,
     Apply(Change), Deselect, Save, Cancel, Discard
 }
-struct Segment { lane: u64, start: u64, span: u64, label: str }
+struct Segment { lane: u64, start: u64, span: u64, label: str, group: u64 = 0 }
+@derive(Copy, Eq) struct Grab { grip: Grip, x: f32, unit: f32, frame: u64 }
+@derive(Copy, Eq) enum Gesture {
+    Idle
+    Scrub(bool)
+    Armed(Grab, bool)
+    Moving(Grab, DropTarget, f32)
+}
 struct Editor {
     project: str
     width: u64
@@ -72,8 +80,7 @@ struct Editor {
     muted: bool = true
     looping: bool = false
     failed: bool = false
-    dragging: bool = false
-    resume: bool = false
+    gesture: Gesture = .Idle
     pending: Option<Msg> = .None
 }
 
@@ -89,7 +96,7 @@ fn label(index: u64) -> str needs { Media } {
 fn read_segments() -> Vec<Segment> needs { Media } {
     let segments = Vec.new<Segment>()
     for i in 0u64..Media.clips() {
-        segments.push(Segment { lane: Media.clip(i, 0), start: Media.clip(i, 1), span: Media.clip(i, 2), label: label(i + 1) })
+        segments.push(Segment { lane: Media.clip(i, 0), start: Media.clip(i, 1), span: Media.clip(i, 2), group: Media.clip(i, 3), label: label(i + 1) })
     }
     move segments
 }
@@ -124,17 +131,16 @@ fn segment_at(segments: Vec<Segment>, lane: u64, at: u64) -> u64 {
     0u64
 }
 
-fn can_move(s: Editor) -> bool {
-    s.selected != 0 && s.at != s.segments[s.selected - 1].start
+fn can_move(s: Editor, at: u64) -> bool {
+    s.selected != 0 && at != s.segments[s.selected - 1].start
 }
 
-fn apply(mut s: Editor, change: Change) needs { Media, Editing } {
-    if s.dragging { return }
+fn apply(mut s: Editor, change: Change, at: u64) needs { Media, Editing } {
     let ok = match change {
-        .Split => Editing.split()
-        .TrimIn => Editing.trim_in()
-        .TrimOut => Editing.trim_out()
-        .MoveTo => if can_move(s) { Editing.move_to() } else { return }
+        .Split => Editing.split(at)
+        .TrimIn => Editing.trim_in(at)
+        .TrimOut => Editing.trim_out(at)
+        .MoveTo => if can_move(s, at) { Editing.move_to(at) } else { return }
         .Undo => if s.can_undo { Editing.undo() } else { return }
         .Redo => if s.can_redo { Editing.redo() } else { return }
     }
@@ -150,34 +156,87 @@ fn apply(mut s: Editor, change: Change) needs { Media, Editing } {
     s.image = ui.ImageId.none()
 }
 
+fn press(mut s: Editor, x: f32, width: f32, row: f32) needs { Media, Editing } {
+    let frame = frame_at(s.duration, x / width)
+    s.notice = ""
+    if row >= 0.0 {
+        let hit = segment_at(s.segments, row.to_u64(), frame)
+        if hit != 0 && hit == s.selected {
+            let unit = width / s.duration.to_f32()
+            let grip = grip_at(s.segments[hit - 1], x, unit)
+            s.gesture = .Armed(Grab { grip, x, unit, frame }, s.playing)
+            if s.playing { Media.seek(s.at) }
+            return
+        }
+        s.selected = hit
+        Editing.select(hit)
+    }
+    s.gesture = .Scrub(s.playing)
+    Media.seek(frame)
+}
+
+fn drag(mut s: Editor, x: f32, snap: bool) {
+    let grab = match s.gesture {
+        .Armed(g, _) => if (x - g.x).abs() >= 4.0 { g } else { return }
+        .Moving(g, _, _) => g
+        _ => return
+    }
+    let target = drop_target(s.segments, s.selected, grab.grip, x - grab.x, grab.unit, s.duration, snap)
+    s.gesture = .Moving(grab, target, x)
+}
+
+fn release(mut s: Editor, x: f32, snap: bool) needs { Editing, Media } {
+    drag(mut s, x, snap)
+    let gesture = s.gesture
+    s.gesture = .Idle
+    match gesture {
+        .Moving(grab, target, _) => {
+            let c = s.segments[s.selected - 1]
+            let original = if grab.grip == .End { c.start + c.span } else { c.start }
+            if target.at == original { return }
+            let change: Change = match grab.grip { .Body => .MoveTo, .Start => .TrimIn, .End => .TrimOut }
+            apply(mut s, change, target.at)
+        }
+        .Armed(grab, resume) => {
+            Media.seek(grab.frame)
+            if resume { Media.play() }
+        }
+        .Scrub(resume) => if resume { Media.play() }
+        .Idle => {}
+    }
+}
+
 fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies } {
     let .Some(msg) = s.pending else { return true }
     s.pending = .None
     if s.closing && !(msg is .Cancel || msg is .Discard || msg is .Save) { return true }
-    match msg {
-        .Toggle => {
-            if s.dragging { s.resume = !s.resume }
-            else if s.playing { Media.seek(s.at) }
-            else { Media.play() }
+    if s.gesture != .Idle {
+        match msg {
+            .Drag(_, _, _) | .Release(_, _) => {}
+            .Abort | .Deselect => { s.gesture = .Idle; return true }
+            .Toggle => {
+                if s.gesture is .Scrub(resume) { s.gesture = .Scrub(!resume) }
+                return true
+            }
+            _ => return true
         }
+    }
+    match msg {
+        .Toggle => if s.playing { Media.seek(s.at) } else { Media.play() }
         .Repeat => { s.looping = !s.looping; Media.repeat(if s.looping { 1u64 } else { 0u64 }) }
         .Mute => { s.muted = !s.muted; Media.mute(if s.muted { 1u64 } else { 0u64 }) }
         .First => Media.seek(0)
         .Last => Media.seek(s.duration - 1)
         .Back => Media.seek(if s.at > 0 { s.at - 1 } else { 0u64 })
         .Forward => Media.seek(s.at + 1)
-        .Press(x, row) => {
-            let frame = frame_at(s.duration, x)
-            if row >= 0.0 {
-                s.selected = segment_at(s.segments, row.to_u64(), frame)
-                Editing.select(s.selected)
-            }
-            s.notice = ""
-            s.dragging = true; s.resume = s.playing
-            Media.seek(frame)
+        .Press(x, width, row) => press(mut s, x, width, row)
+        .Drag(x, width, snap) => {
+            if s.gesture is .Scrub(_) { Media.seek(frame_at(s.duration, x / width)) }
+            else { drag(mut s, x, snap) }
         }
-        .Drag(x) => { if s.dragging { Media.seek(frame_at(s.duration, x)) } }
-        .Apply(change) => apply(mut s, change)
+        .Release(x, snap) => release(mut s, x, snap)
+        .Abort => {}
+        .Apply(change) => { let at = s.at; apply(mut s, change, at) }
         .Deselect => { s.selected = 0; Editing.select(0); s.notice = "" }
         .Cancel => { s.closing = false; s.notice = "" }
         .Discard => return false
@@ -189,10 +248,6 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies } {
                 s.dirty = false
                 if s.closing { return false }
             }
-        }
-        .Release => {
-            if s.dragging && s.resume { Media.play() }
-            s.dragging = false; s.resume = false
         }
     }
     s.at = Media.position()
@@ -215,14 +270,18 @@ fn run() -> u8 needs { Media, Editing, Copies, ui.WindowHost } {
     let text = ui.OutlineText {}
     let start = true
     while !w.quit {
-        let wait = if s.playing || s.image.is_none() || s.dragging { 5u64 } else { 22u64 }
+        let wait = if s.playing || s.image.is_none() || s.gesture != .Idle { 5u64 } else { 22u64 }
         let n = {
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0, 64)
             sh.poll_window(wait, mut into, mut w, text)
         }
         for i in 0..n {
+            if ev.get(i).kind == ui.engine.EV_MODS && s.gesture is .Moving(_, _, x) {
+                drag(mut s, x, !ui.engine.mac_mods(ev.get(i).mods).shift)
+                w.invalidate()
+            }
             if ev.get(i).kind == ui.engine.EV_QUIT && s.dirty {
-                s.closing = true; s.dragging = false; s.resume = false
+                s.closing = true; s.gesture = .Idle
                 if s.playing { Media.seek(s.at) }
                 w.invalidate()
                 continue

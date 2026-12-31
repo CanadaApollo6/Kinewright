@@ -71,7 +71,7 @@ fn tools(s: Editor, mut v: ui.View<Msg>, width: f32) {
             tool(mut v, "split", "Split", inside, .Apply(.Split))
             tool(mut v, "trim-in", "Trim in", inside, .Apply(.TrimIn))
             tool(mut v, "trim-out", "Trim out", inside, .Apply(.TrimOut))
-            tool(mut v, "move-to", "Move to playhead", can_move(s), .Apply(.MoveTo))
+            tool(mut v, "move-to", "Move to playhead", can_move(s, s.at), .Apply(.MoveTo))
             v.spacer("gap", .Fill, .Fixed(1.0))
             if picked && width > 865.0 {
                 let c = s.segments[s.selected - 1]
@@ -145,6 +145,10 @@ fn transport(s: Editor, mut v: ui.View<Msg>, w: f32) {
     }
 }
 
+fn drag_clock_x(target: DropTarget, unit: f32, width: f32) -> f32 {
+    std.num.clamp<f32>(target.at.to_f32() * unit - 48.0, 0.0, width - 96.0)
+}
+
 fn ruler(s: Editor, mut v: ui.View<Msg>, width: f32) {
     let rate = fps(s)
     let step = 1u64
@@ -157,13 +161,56 @@ fn ruler(s: Editor, mut v: ui.View<Msg>, width: f32) {
         let x = i.to_f32() * tick
         let t = i * step
         rect(mut v, x, 19.0, 1.0, 8.0, 0x747986, 0.0)
-        if x + 52.0 < width {
+        let covered = if s.gesture is .Moving(_, target, _) {
+            let clock = drag_clock_x(target, width / s.duration.to_f32(), width)
+            x + 52.0 >= clock && x < clock + 96.0
+        } else { false }
+        if x + 52.0 < width && !covered {
             write(mut v, "${two(t / 60)}:${two(t % 60)}", x + 5.0, 5.0, 62.0, 14.0, 10.5, ui.FACE_MONO, DIM)
         }
         for j in 1u64..5u64 {
             rect(mut v, x + tick * j.to_f32() / 5.0, 23.0, 1.0, 4.0, 0x515361, 0.0)
         }
     }
+}
+
+fn moves_with_selection(s: Editor, i: u64) -> bool {
+    let group = s.segments[s.selected - 1].group
+    i + 1 == s.selected || (group != 0 && group == s.segments[i].group)
+}
+
+fn drag_preview(s: Editor, mut v: ui.View<Msg>, lane: f32, unit: f32, w: f32, height: f32) {
+    let .Moving(grab, target, _) = s.gesture else { return }
+    let primary = s.segments[s.selected - 1]
+    let at = target.at.to_f32() * unit
+    for i in 0u64..s.segments.len() {
+        let c = s.segments[i]
+        if !moves_with_selection(s, i) { continue }
+        let y = RULER + lane * c.lane.to_f32() + 1.0
+        let x = c.start.to_f32() * unit
+        let end = (c.start + c.span).to_f32() * unit
+        let (left, right) = match grab.grip {
+            .Start => (at, end)
+            .End => (x, at)
+            .Body => {
+                let shift = at - primary.start.to_f32() * unit
+                (x + shift, end + shift)
+            }
+        }
+        let span = std.num.max<f32>(1.0, right - left - 1.5)
+        let h = lane - 2.0
+        rect(mut v, left, y, span, h, MINT, 3.0)
+        if span > 4.0 && h > 4.0 { rect(mut v, left + 2.0, y + 2.0, span - 4.0, h - 4.0, 0x214E48, 2.0) }
+        if lane >= 19.0 && span > c.label.len.to_f32() * 7.0 + 14.0 {
+            write(mut v, c.label, left + 8.0, y + lane * 0.5 - 8.0, span - 12.0, 15.0, 11.0, ui.FACE_MEDIUM, INK)
+        }
+    }
+    if target.snap is .Some(frame) {
+        rect(mut v, frame.to_f32() * unit - 0.75, 0.0, 1.5, height - 6.0, MINT, 0.0)
+    }
+    let label_x = drag_clock_x(target, unit, w)
+    rect(mut v, label_x, 2.0, 96.0, 22.0, MINT, 4.0)
+    write(mut v, tc(target.at, fps(s)), label_x + 8.0, 6.0, 84.0, 16.0, 11.5, ui.FACE_MONO, WELL)
 }
 
 fn timeline(s: Editor, mut v: ui.View<Msg>, width: f32, height: f32) {
@@ -192,30 +239,46 @@ fn timeline(s: Editor, mut v: ui.View<Msg>, width: f32, height: f32) {
                 let c = s.segments[i]
                 let x = c.start.to_f32() * unit
                 let y = RULER + lane * c.lane.to_f32() + 1.0
-                let cw = std.num.max<f32>(1.0, c.span.to_f32() * unit - 1.5)
+                let width = c.span.to_f32() * unit
+                if s.gesture is .Moving(_, _, _) && moves_with_selection(s, i) {
+                    rect(mut v, x, y, std.num.max<f32>(1.0, width - 1.5), lane - 2.0, 0x353943, 3.0)
+                    continue
+                }
                 let (color, stripe) = if s.lanes[c.lane] { (0x20534Fu32, 0x5AB7A5u32) }
                     else if c.lane == 0 { (0x324F7Fu32, 0x8DB6F3u32) }
                     else if c.lane % 2 == 1 { (0x594679u32, 0xB19AE7u32) }
                     else { (0x614559u32, 0xDE9BB8u32) }
-                if s.selected == i + 1 {
+                let picked = s.selected == i + 1
+                let handle = if picked { handle_width(width) } else { 0.0 }
+                let cw = if handle > 0.0 { width } else { std.num.max<f32>(1.0, width - 1.5) }
+                if picked {
                     rect(mut v, x, y, cw, lane - 2.0, MINT, 3.0)
                     if cw > 4.0 && lane > 6.0 { rect(mut v, x + 2.0, y + 2.0, cw - 4.0, lane - 6.0, color, 2.0) }
                 } else {
                     rect(mut v, x, y, cw, lane - 2.0, color, 3.0)
                 }
-                if cw > 4.0 && lane > 8.0 { rect(mut v, x + 1.0, y + 2.0, 2.0, lane - 6.0, stripe, 1.0) }
-                if lane >= 19.0 && cw > c.label.len.to_f32() * 7.0 + 14.0 {
-                    write(mut v, c.label, x + 8.0, y + lane * 0.5 - 8.0, cw - 12.0, 15.0, 11.0, ui.FACE_MEDIUM, INK)
+                if handle > 0.0 && lane > 8.0 {
+                    rect(mut v, x, y, handle, lane - 2.0, MINT, 2.0)
+                    rect(mut v, x + cw - handle, y, handle, lane - 2.0, MINT, 2.0)
+                    for edge in [x, x + cw - handle] {
+                        rect(mut v, edge + 3.0, y + lane * 0.25, 2.0, lane * 0.5 - 2.0, WELL, 1.0)
+                    }
+                } else if cw > 4.0 && lane > 8.0 { rect(mut v, x + 1.0, y + 2.0, 2.0, lane - 6.0, stripe, 1.0) }
+                let pad = if handle > 0.0 { handle + 4.0 } else { 8.0 }
+                if lane >= 19.0 && cw > c.label.len.to_f32() * 7.0 + pad * 2.0 {
+                    write(mut v, c.label, x + pad, y + lane * 0.5 - 8.0, cw - pad * 2.0, 15.0, 11.0, ui.FACE_MEDIUM, INK)
                 }
             }
             let x = s.at.to_f32() * unit
             rect(mut v, x - 0.8, 13.0, 1.6, height - 18.0, 0xFF9774, 0.0)
             rect(mut v, x - 5.0, 7.0, 10.0, 11.0, 0xFF9774, 2.5)
+            drag_preview(s, mut v, lane, unit, w, height)
         }
         v.on_input { move e => match e.kind {
-            .Down { button: .Left, .. } => .Send(.Press(e.x / e.rect.w, (e.y - RULER) / lane))
-            .Move if s.dragging => .Send(.Drag(e.x / e.rect.w))
-            .Up { .. } | .Cancel => .Send(.Release)
+            .Down { button: .Left, .. } => .Send(.Press(e.x, e.rect.w, (e.y - RULER) / lane))
+            .Move if s.gesture != .Idle => .Send(.Drag(e.x, e.rect.w, !e.mods.shift))
+            .Up { button: .Left } => .Send(.Release(e.x, !e.mods.shift))
+            .Cancel => .Send(.Abort)
             _ => .Pass
         } }
     }

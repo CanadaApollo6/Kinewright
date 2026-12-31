@@ -158,11 +158,8 @@ impl Player {
         })
     }
 
-    fn change(
-        &mut self,
-        action: impl FnOnce(&mut Timeline, TimeCode) -> Result<(), String>,
-    ) -> bool {
-        if let Err(error) = action(&mut self.timeline, TimeCode(self.position)) {
+    fn change(&mut self, action: impl FnOnce(&mut Timeline) -> Result<(), String>) -> bool {
+        if let Err(error) = action(&mut self.timeline) {
             eprintln!("Edit refused: {error}");
             self.notice = error;
             return false;
@@ -425,13 +422,26 @@ query!(kw_selected, p, p.timeline.selected());
 query!(kw_dirty, p, p.timeline.dirty());
 query!(kw_can_undo, p, p.timeline.can_undo());
 query!(kw_can_redo, p, p.timeline.can_redo());
-query!(kw_split, p, p.change(|t, at| t.edit(Edit::Split, at)));
-query!(kw_trim_in, p, p.change(|t, at| t.edit(Edit::TrimIn, at)));
-query!(kw_trim_out, p, p.change(|t, at| t.edit(Edit::TrimOut, at)));
-query!(kw_move, p, p.change(|t, at| t.edit(Edit::Move, at)));
-query!(kw_undo, p, p.change(|t, _| t.execute(Command::Undo)));
-query!(kw_redo, p, p.change(|t, _| t.execute(Command::Redo)));
+query!(kw_undo, p, p.change(|t| t.execute(Command::Undo)));
+query!(kw_redo, p, p.change(|t| t.execute(Command::Redo)));
 query!(kw_save_copy, p, p.save_copy());
+
+macro_rules! clip_edit {
+    ($name:ident, $edit:expr) => {
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $name(frame: u64) -> u64 {
+            let Ok(at) = i64::try_from(frame) else {
+                return 0;
+            };
+            with_player(|p| p.change(|t| t.edit($edit, TimeCode(at))) as u64)
+        }
+    };
+}
+
+clip_edit!(kw_split_at, Edit::Split);
+clip_edit!(kw_trim_in_at, Edit::TrimIn);
+clip_edit!(kw_trim_out_at, Edit::TrimOut);
+clip_edit!(kw_move_at, Edit::Move);
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kw_select(index: u64) {
@@ -458,7 +468,9 @@ pub extern "C" fn kw_clip(i: u64, field: u64) -> u64 {
             .map_or(0, |c| match field {
                 0 => c.lane,
                 1 => c.start,
-                _ => c.duration,
+                2 => c.duration,
+                3 => c.group,
+                _ => 0,
             })
     })
 }

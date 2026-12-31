@@ -1,4 +1,4 @@
-use std::{fs, io::Write, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, fs, io::Write, path::PathBuf, sync::Arc};
 
 use kinewright_core::{
     BatchError, ClipContent, ClipId, Command, Document, OpError, TimeCode,
@@ -13,11 +13,13 @@ pub(super) struct Segment {
     pub start: u64,
     pub duration: u64,
     pub lane: u64,
+    pub group: u64,
     pub name: String,
 }
 
 fn segments(document: &Document) -> Vec<Segment> {
     let mut result = Vec::new();
+    let mut groups = HashMap::new();
     for (lane, track) in document.tracks.iter().enumerate() {
         for clip in &track.clips {
             let name = match &clip.content {
@@ -34,6 +36,9 @@ fn segments(document: &Document) -> Vec<Segment> {
                 start: clip.timeline_start.0 as u64,
                 duration: document.clip_duration(clip).expect("validated clip").0 as u64,
                 lane: lane as u64,
+                group: clip.link.map_or(0, |link| {
+                    *groups.entry(link).or_insert(result.len() as u64 + 1)
+                }),
                 name,
             });
         }
@@ -195,6 +200,12 @@ mod tests {
         timeline.select(1);
         timeline.edit(Edit::Split, TimeCode(30)).unwrap();
         assert_eq!(timeline.selected(), 2);
+        let groups = timeline
+            .segments
+            .iter()
+            .map(|s| s.group)
+            .collect::<Vec<_>>();
+        assert_eq!(groups, [1, 2, 1, 2]);
         assert!(timeline.dirty());
 
         let occupied = dir.path().join("Rush - Edit 1.kinewright");

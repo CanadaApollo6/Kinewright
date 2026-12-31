@@ -1,0 +1,63 @@
+namespace dock
+
+@derive(Copy, Eq) enum Grip { Body, Start, End }
+@derive(Copy, Eq) struct DropTarget { at: u64, snap: Option<u64> = .None }
+
+fn handle_width(width: f32) -> f32 {
+    if width < 24.0 { 0.0 } else { 8.0 }
+}
+
+fn grip_at(c: Segment, x: f32, unit: f32) -> Grip {
+    let width = c.span.to_f32() * unit
+    let handle = handle_width(width)
+    let local = x - c.start.to_f32() * unit
+    if handle == 0.0 { .Body }
+    else if local < handle { .Start }
+    else if local >= width - handle { .End }
+    else { .Body }
+}
+
+fn drop_target(segments: Vec<Segment>, selected: u64, grip: Grip, dx: f32, unit: f32, duration: u64, snap: bool) -> DropTarget {
+    let c = segments[selected - 1]
+    let end = c.start + c.span
+    let earliest = c.start
+    let shortest = c.span
+    if c.group != 0 {
+        for member in segments {
+            if member.group == c.group {
+                earliest = std.num.min(earliest, member.start)
+                shortest = std.num.min(shortest, member.span)
+            }
+        }
+    }
+    let (origin, low, high) = match grip {
+        .Body => (c.start, c.start - earliest, duration - 1)
+        .Start => (c.start, c.start, c.start + shortest - 1)
+        .End => (end, end - (shortest - 1), end)
+    }
+    let frames = (dx.to_f64().abs() / unit.to_f64()).round().to_u64()
+    let at = if dx < 0.0 { origin - std.num.min(frames, origin - low) }
+        else { origin + std.num.min(frames, high - origin) }
+    let best = DropTarget { at }
+    if !snap || at == origin { return best }
+
+    let distance = std.u64.MAX
+    for i in 0u64..segments.len() {
+        let other = segments[i]
+        if i == selected - 1 || (c.group != 0 && other.group == c.group) { continue }
+        for guide in [other.start, other.start + other.span] {
+            for offset in [0u64, c.span] {
+                if offset != 0 && grip != .Body { break }
+                if guide < offset { continue }
+                let candidate = guide - offset
+                if candidate < low || candidate > high { continue }
+                let gap = if candidate < at { at - candidate } else { candidate - at }
+                if gap.to_f32() * unit > 6.0 || gap > distance { continue }
+                if gap == distance && guide >= (best.snap ?? std.u64.MAX) { continue }
+                distance = gap
+                best = DropTarget { at: candidate, snap: .Some(guide) }
+            }
+        }
+    }
+    best
+}

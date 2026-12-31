@@ -8,7 +8,7 @@ You can [edit a standalone Kinewright project](README.md#edit-a-clip) in the nat
 | --- | --- |
 | Projects and edits | The [original Linux editor](../../README.md#features) imports footage and edits timelines. Human and agent edits share the Rust operation history, validation and Undo. |
 | Finishing | The original editor has grading, audio mixing, motion, compositing, captions and export. It also has transcript editing, agent tools and Studio review. |
-| Blood window | [Blood](README.md#open-on-the-desktop) supports playback, scrubbing, stepping, looping and mute. You can select, split, trim and move clips, undo and redo edits, and save numbered copies. |
+| Blood window | [Blood](README.md#open-on-the-desktop) supports playback, scrubbing, stepping, looping and mute. You can [drag clips and trim handles](README.md#edit-a-clip), snap to cuts, split clips, undo and redo edits, and save numbered copies. |
 | Picture and sound | The Rust engine decodes and mixes the actual project. Blood [samples the finished SDR texture](README.md#how-the-window-draws-the-program) on the same GPU. Source frames can still need uploads. CPU and managed HDR previews use a copy. |
 | Decoders | FFmpeg is the default. [Smear](smear/playback.md) is optional for supported H.264 MP4 files. Footage with B-frames still needs FFmpeg. |
 
@@ -25,7 +25,7 @@ These measurements end when Blood submits the picture. They do not measure when 
 ## Recommended build order
 
 1. **Compare the saved edit in both editors.** Check picture, sound and export around linked cuts and gaps. Connect the Studio writer session before allowing writes to Studio projects.
-2. **Add direct manipulation.** Drag clips and trim handles, snap to cuts, zoom the timeline and support ripple edits.
+2. **Extend timeline editing.** Add timeline zoom for precise edits on short clips and ripple edits to close gaps.
 3. **Build out the workspace.** Bring over import, the media bin, source marks and the Inspector. Then connect transcript and agent edits, versions, review, finishing controls and export.
 4. **Bring over [3D models](#3d-models-in-blood).** Start with a compressed model over footage and check that the saved project opens in both editors.
 
@@ -42,3 +42,5 @@ Then measure whether Needle's packed scenes and KTX2 textures reduce GPU memory 
 ### Reconstructing a selected shot
 
 Try [SceneAnything's reconstruction method](https://arxiv.org/html/2611.25340v1) on one continuous shot of a room. Run it in the background and keep the footage intact. Compare the reconstructed camera and lighting with the original frames, then move one object and inspect the surfaces it reveals. Mark which surfaces the system inferred. The paper leaves human reconstruction and continuity across cuts open.
+
+Start reconstruction only when the editor requests it. The authors [estimate a median cost of $47 per scene for output tokens](https://arxiv.org/html/2611.25340v1#S4.SS1), before running the vision models, fitting the scene or rendering it. Measure the cost and time for one shot before trying a longer sequence.
