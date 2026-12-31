@@ -21,6 +21,8 @@ We ran the original build once per decoder at two threads. We reversed decoder o
 
 ## Frame pacing
 
+See [the timing traces](pacing.md) for where the window waits between consecutive pictures.
+
 At 25 fps a picture is due every 40 ms. In the first optimized Smear run the only missing position was frame 1. From frame 25 on, all 67 gaps longer than 60 ms fell between consecutive pictures. A gap under 25 ms followed 44 of them. The editor kept up over the full cut but still submitted some pictures close together after a delay.
 
 Four rendering threads gave each decoder the same picture count as the first two-thread run. Gaps over 60 ms after the first second rose from 67 to 192 with Smear and from 62 to 161 with FFmpeg. The four-thread Smear run submitted the last frame after the timed window. The default stays at two threads.
