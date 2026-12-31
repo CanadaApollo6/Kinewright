@@ -23,12 +23,18 @@ Either end of a moving clip can snap to a cut on another clip. Hold Shift to tur
 | I | Trim the start. Keep the frame under the playhead. |
 | O | Trim the end. Stop just before the playhead. |
 | G | Move the start to the playhead on the same track. |
+| Delete | Remove the selection and leave a gap. |
+| Shift+Delete | Remove the selection and ripple later clips and markers earlier. |
+| Ctrl+C, Ctrl+X | Copy or cut the selection and its linked clips. |
+| Ctrl+V | Paste at the playhead. On the last frame, append to the end. |
 | Ctrl+Z | Undo one edit, including linked clips. |
 | Ctrl+Shift+Z or Ctrl+Y | Redo. |
 | Ctrl+S | Save a numbered copy. |
 | Esc | Cancel a drag, clear the selection or cancel closing. |
 
 Edits pause playback. A trim leaves a gap. A move keeps linked clips together and refuses overlaps. To split or trim a linked group, its clips must have the same start and duration, with one clip per track.
+
+The clipboard belongs to this window. Pasting keeps the original tracks and refuses to overwrite another clip. Ripple delete follows track sync locks and refuses a shift that would separate linked clips. It requires matching spans within the selection. Keep at least one clip in the project.
 
 A dot beside the project name marks unsaved changes. **Save copy** creates `Cut - Edit 1.kinewright`, then `Cut - Edit 2.kinewright` and so on. Each copy references the existing footage. The original stays open and unchanged. If it changes on disk, saving stops. When you close with unsaved changes, choose **Cancel**, **Discard** or **Save copy**.
 
@@ -43,6 +49,10 @@ After building, run this from the Kinewright root to record 16 seconds of the na
 The command prints the output directory under `target/blood-editor`. It saves a silent `playback.mp4` and the frame log in `player.log`. Use a standalone project and footage stored inside this checkout. With no argument it uses the local example below.
 
 The recording runs inside Bubblewrap with Xvfb, Mesa lavapipe and a virtual PipeWire sink. It has its own display sockets and no hardware GPU devices. This path needs Xvfb, Python 3, libX11, Mesa EGL and lavapipe, D-Bus, PipeWire, WirePlumber and a system FFmpeg with x11grab and libx264. The script uses the Arch Linux paths for the Mesa drivers.
+
+### Verify editing
+
+Run `./experiments/blood-editor/record --release --verify-edits` after a release build. The check creates a two-track project in the sandbox and uses `libXtst` to click a clip, split and trim it, undo, redo, cut and paste. It checks all six saved copies and the unchanged original. The fixture uses solid colors and needs no footage.
 
 ### Verify the display path
 

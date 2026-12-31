@@ -71,6 +71,10 @@ def edit(copies):
     save(3)
     send("Control_L", "y")
     save(4)
+    send("Control_L", "x")
+    save(5)
+    send("Control_L", "v")
+    save(6)
     x.XCloseDisplay(display)
 
 
@@ -85,7 +89,7 @@ if (os.environ.get("DISPLAY") != ":186" or Path("/dev/dri").exists()
 mode, name = sys.argv[1:]
 source = Path(name)
 original = json.dumps(project((0, 120))).encode()
-copies = [source.with_stem(f"{source.stem} - Edit {i}") for i in range(1, 5)]
+copies = [source.with_stem(f"{source.stem} - Edit {i}") for i in range(1, 7)]
 if mode == "prepare":
     with source.open("xb") as file:
         file.write(original)
@@ -95,14 +99,15 @@ elif mode == "check":
     if source.read_bytes() != original:
         raise SystemExit(f"Original changed: {source}")
     if set(source.parent.glob("*.kinewright")) != {source, *copies}:
-        raise SystemExit("Expected the original and four saved copies")
+        raise SystemExit("Expected the original and six saved copies")
     split = project((0, 1), (1, 120))
     trimmed = project((0, 1), (1, 119))
-    for path, expected in zip(copies, [split, trimmed, split, trimmed]):
+    expected_edits = [split, trimmed, split, trimmed, project((0, 1)), trimmed]
+    for path, expected in zip(copies, expected_edits, strict=True):
         actual = json.loads(path.read_bytes())
         diff = unified_diff(lines(expected), lines(actual), "expected", str(path))
         if mismatch := "".join(diff):
             raise SystemExit(mismatch)
-    print("PASS linked split, trim out, Undo, Redo, four saved copies, unchanged original and clean close")
+    print("PASS linked split, trim out, Undo, Redo, Cut, Paste, six saved copies, unchanged original and clean close")
 else:
     raise SystemExit("Use record --verify-edits")

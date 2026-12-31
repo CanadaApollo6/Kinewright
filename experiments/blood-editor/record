@@ -34,6 +34,7 @@ if [[ $verify == --verify-edits ]]; then
         exit 2
     fi
     project=/out/Linked.kinewright
+    export KINEWRIGHT_DECODER=ffmpeg
 else
     project=$(realpath "${1:-"$root/target/title-shots/moving/captioned.kinewright"}")
     if (( $# > 1 )) || [[ ! -f "$project" || "$project" != "$root/"* ]]; then
