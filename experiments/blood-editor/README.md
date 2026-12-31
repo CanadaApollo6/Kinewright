@@ -1,5 +1,7 @@
 # Play a Kinewright cut in Blood
 
+Blood can play a saved cut. Use [the original editor](../../README.md) to change it. See [the migration overview](STATUS.md) for what works, what the playback tests cover and the proposed first editing workflow.
+
 ## Record without opening a desktop window
 
 After building, run this from the Kinewright root to record 16 seconds of the native editor in a private X server.

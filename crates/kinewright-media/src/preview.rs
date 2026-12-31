@@ -40,7 +40,7 @@ use crate::{
     },
     sched::{
         Admission, Next, PausedView, PermitBook, Planned, Poll, Posted, Readers, WaitStep,
-        WaitView, Weighed, paused_superseded, plan_regions, wait_step,
+        WaitView, Weighed, paused_superseded, plan_playback, wait_step,
     },
     stats::{ACK_QUEUE, Ack, Counters},
 };
@@ -2093,7 +2093,7 @@ impl Preview {
         let paused = wait.playback.is_none();
         let job = (per_source.as_mut_slice(), &sizes, &mut set);
         let windows = backward_windows(paused && keep.is_none(), &state.readers, demand, job);
-        let planned = match self.plan(&state, &per_source, set) {
+        let planned = match self.plan(&state, &per_source, set, &demand.paired_sources) {
             Ok(planned) => planned,
             Err(_) if keep.is_some() => return Err(Halt::Held { agent: false }),
             Err(reason) => {
@@ -2347,10 +2347,11 @@ impl Preview {
         state: &LaneState,
         per_source: &[(VideoSourceKey, Vec<i64>, Vec<i64>)],
         set: usize,
+        paired_sources: &[VideoSourceKey],
     ) -> Result<Planned<VideoSourceKey>, usize> {
         let slots = &state.readers.slots;
         (self.detached).retain(|id| slots.iter().any(|slot| slot.id == *id));
-        match plan_regions(per_source, state.readers.limit()) {
+        match plan_playback(per_source, state.readers.limit(), paired_sources) {
             None => Err(0),
             Some(_) if !state.readers.fits(set) => Err(1),
             Some(planned) if state.readers.detained(&self.detached, &planned, set) => Err(2),
@@ -4133,7 +4134,8 @@ pub(crate) mod tests {
         let (later, earlier) = (demand(25), demand(20));
         let mut readers: Readers<VideoSourceKey, Pinned> = Readers::new(4);
         let (per_source, plan_sizes, _) = demand_plan(&later);
-        let regions = plan_regions(&per_source, readers.limit()).expect("a reader");
+        let regions =
+            plan_playback(&per_source, readers.limit(), &later.paired_sources).expect("a reader");
         let _posted = readers.post(regions.regions, (plan_sizes, 0), Duration::ZERO);
         for paused in [false, true] {
             let (mut per_source, sizes, mut set) = demand_plan(&earlier);

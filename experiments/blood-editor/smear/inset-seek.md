@@ -1,14 +1,16 @@
 # Why the inset stalls when it cuts backward
 
+This report describes the scheduler at `acf36b24`. See [the implementation and release results](backward-inset.md) for the follow-up.
+
 At picture 151 the inset jumps from frame 1950 to 1047 in the same file. The main shot keeps playing. With the preview limit raised to 1080p, Kinewright asks for 1047 four pictures early, but the scheduler discards that request until the cut. That leaves the decoder racing the audio clock.
 
-The 1080p experiment used the 66 pictures of the question card, from 137 through 202. The current scheduler skipped eight pictures and submitted two late in ten runs. In ten more runs we let the inset reader seek as soon as it cached the last outgoing frames. Every picture arrived on time. We tested that rule on this edit alone. The shipping scheduler is unchanged.
+The 1080p experiment used the 66 pictures of the question card, from 137 through 202. The current scheduler skipped eight pictures and submitted two late in ten runs. In ten more runs we let the inset reader seek as soon as it cached the last outgoing frames. Every picture arrived on time. We tested that rule on this edit alone. The temporary switch only ran in the experiment.
 
 ## The request disappears during reader assignment
 
 The [paired window](paired-scheduling.md) at picture 147 contains four future pictures for each layer. The main reader needs 410 through 414. The inset reader needs 1947 through 1950, then 1047.
 
-[Reader assignment](../../../crates/kinewright-media/src/sched.rs#L694) sorts those times into three ranges for two readers. The middle range contains 1047. Giving it to the main reader would interrupt the continuous shot. Giving it to the inset reader too soon would send that reader backward before it had finished 1950. The [fallback](../../../crates/kinewright-media/src/sched.rs#L740) removes requests below the inset's current position, even when all remaining frames before the cut are already in memory.
+[Reader assignment](https://github.com/CanadaApollo6/Kinewright/blob/acf36b2446d8a114ff53ce59d389dbe008136013/crates/kinewright-media/src/sched.rs#L694) sorts those times into three ranges for two readers. The middle range contains 1047. Giving it to the main reader would interrupt the continuous shot. Giving it to the inset reader too soon would send that reader backward before it had finished 1950. The [fallback](https://github.com/CanadaApollo6/Kinewright/blob/acf36b2446d8a114ff53ce59d389dbe008136013/crates/kinewright-media/src/sched.rs#L740) removes requests below the inset's current position, even when all remaining frames before the cut are already in memory.
 
 ## How a second seek starts
 
@@ -18,15 +20,15 @@ In the first Smear baseline run, the inset reader finished 1950 about 148 ms bef
 | ---: | --- |
 | +5.0 ms | The inset reader starts 1047. Its next sequential frame would be 1951. |
 | +51.9 ms | Smear returns keyframe 1038. The reader still has to reach 1047. |
-| +63.6 ms | The [wait for 151 expires](../../../crates/kinewright-media/src/sched.rs#L2825). The audio clock reads 152. |
-| +63.9 ms | [Playback aims ahead of the clock](../../../crates/kinewright-media/src/preview.rs#L2711) and requests 153, which needs 1049. |
+| +63.6 ms | The [wait for 151 expires](https://github.com/CanadaApollo6/Kinewright/blob/acf36b2446d8a114ff53ce59d389dbe008136013/crates/kinewright-media/src/sched.rs#L2825). The audio clock reads 152. |
+| +63.9 ms | [Playback aims ahead of the clock](https://github.com/CanadaApollo6/Kinewright/blob/acf36b2446d8a114ff53ce59d389dbe008136013/crates/kinewright-media/src/preview.rs#L2711) and requests 153, which needs 1049. |
 | +66.2 ms | Frame 1047 finishes. The new plan has no use for it. The same reader starts another seek for 1049. |
 | +106.4 ms | Frame 1049 finishes. |
 | +135.9 ms | Blood submits 153. Pictures 151 and 152 never reached the editor. |
 
-The cursor after 1047 points to 1048. [Sequential decoding](../../../crates/kinewright-media/src/decode.rs#L3033) seeks on any gap, even one frame. The two replies for keyframe 1038 came from the same reader. The second seek added work after the first miss.
+The cursor after 1047 points to 1048. [Sequential decoding](https://github.com/CanadaApollo6/Kinewright/blob/acf36b2446d8a114ff53ce59d389dbe008136013/crates/kinewright-media/src/decode.rs#L3033) seeks on any gap, even one frame. The two replies for keyframe 1038 came from the same reader. The second seek added work after the first miss.
 
-Smear repeated this sequence in round two. Only two of the four traced runs that skipped the cut issued a second seek. In Smear round four and FFmpeg round three, the inputs for 151 were ready when the clock already read 151. Neither run submitted 151. Both planned 153 next. The [clock check after rendering](../../../crates/kinewright-media/src/preview.rs#L2801) can drop a picture once its time has passed. We did not trace that check or the handoff to Blood, so we cannot tell which one lost 151 in those two runs.
+Smear repeated this sequence in round two. Only two of the four traced runs that skipped the cut issued a second seek. In Smear round four and FFmpeg round three, the inputs for 151 were ready when the clock already read 151. Neither run submitted 151. Both planned 153 next. The [clock check after rendering](https://github.com/CanadaApollo6/Kinewright/blob/acf36b2446d8a114ff53ce59d389dbe008136013/crates/kinewright-media/src/preview.rs#L2801) can drop a picture once its time has passed. We did not trace that check or the handoff to Blood, so we cannot tell which one lost 151 in those two runs.
 
 ## A cached inset can release its reader early
 
@@ -51,9 +53,9 @@ These runs establish that the stall can occur at either size without tracing. Ch
 
 ## What to change
 
-Keep the [guard for the continuing shot](../../../crates/kinewright-media/src/sched.rs#L5084). Give the inset reader its next range once it has every outgoing frame through the cut. The probe knew the edit in advance. A general implementation needs to identify which layer cuts, including when frames repeat or a clip plays at half speed.
+Keep the [guard for the continuing shot](https://github.com/CanadaApollo6/Kinewright/blob/acf36b2446d8a114ff53ce59d389dbe008136013/crates/kinewright-media/src/sched.rs#L5084). Give the inset reader its next range once it has every outgoing frame through the cut. The probe knew the edit in advance. A general implementation needs to identify which layer cuts, including when frames repeat or a clip plays at half speed.
 
-Recheck the outgoing frames when the reader takes the work. If memory pressure evicted one, defer the seek. The existing [eviction test](../../../crates/kinewright-media/src/sched.rs#L5097) covers a forward jump. The scheduler [sorts by source time](../../../crates/kinewright-media/src/sched.rs#L2730) and the [merged plan check](../../../crates/kinewright-media/src/sched.rs#L1985) only looks at earlier source times. It would miss an eviction of 1948–1950 before a backward seek to 1047. The probe checked residency when posting the plan and never exercised that eviction.
+Recheck the outgoing frames when the reader takes the work. If memory pressure evicted one, defer the seek. The existing [eviction test](https://github.com/CanadaApollo6/Kinewright/blob/acf36b2446d8a114ff53ce59d389dbe008136013/crates/kinewright-media/src/sched.rs#L5097) covers a forward jump. The scheduler [sorts by source time](https://github.com/CanadaApollo6/Kinewright/blob/acf36b2446d8a114ff53ce59d389dbe008136013/crates/kinewright-media/src/sched.rs#L2730) and the [merged plan check](https://github.com/CanadaApollo6/Kinewright/blob/acf36b2446d8a114ff53ce59d389dbe008136013/crates/kinewright-media/src/sched.rs#L1985) only looks at earlier source times. It would miss an eviction of 1948–1950 before a backward seek to 1047. The probe checked residency when posting the plan and never exercised that eviction.
 
 ## Measurement
 
@@ -61,7 +63,7 @@ Start from `acf36b24` and the [dense caption project](dense-captions.md#reproduc
 
 The [trials](inset-seek.csv) follow launch order. The first 20 used one instrumented library with `PREVIEW_MAX_WIDTH` raised from 1280 to 1920. In odd rounds we ran Smear first with the current scheduler, then with the early seek. We ran FFmpeg in the opposite order. In even rounds FFmpeg went first with the current scheduler and Smear started with the early seek. The laptop's one-minute load average ranged from 2.85 to 8.78 at launch.
 
-To reproduce the switch, after [planning](../../../crates/kinewright-media/src/preview.rs#L2096) and before posting, check the inset cache at 147–150. With every frame from the current inset position through 1950 present, append only the requested times in 1047–1050 to that reader's lookahead and mark its region merged.
+To reproduce the switch, after [planning](https://github.com/CanadaApollo6/Kinewright/blob/acf36b2446d8a114ff53ce59d389dbe008136013/crates/kinewright-media/src/preview.rs#L2096) and before posting, check the inset cache at 147–150. With every frame from the current inset position through 1950 present, append only the requested times in 1047–1050 to that reader's lookahead and mark its region merged.
 
 For the last ten runs we used the paired releases without added instrumentation or the early seek. Each odd round started at 720p and each even round at 1080p.
 

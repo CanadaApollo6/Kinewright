@@ -584,6 +584,12 @@ impl<K> Slot<K> {
             }
             _ => self.cursor,
         };
+        if region.merged
+            && region.required.first().is_some_and(|at| next < *at)
+            && self.follows(region.required.iter().chain(&region.lookahead).max())
+        {
+            return Some(Affinity::Cached);
+        }
         Some(if cursor != Some(next) {
             Affinity::Nearest(index, cursor.map_or(u64::MAX, |c| c.abs_diff(next)))
         } else if preroll {
@@ -691,7 +697,28 @@ pub(crate) enum Admission<F> {
     Wait { evicted: Vec<F>, stop: Vec<u64> },
 }
 
-fn regions(required: &[i64], lookahead: &[i64]) -> (Vec<Region>, u64) {
+fn paired_backward_cut(
+    continuing: &Region,
+    incoming: &Region,
+    outgoing: &Region,
+    continuing_first: bool,
+    lookahead: &[i64],
+) -> bool {
+    if continuing.required.len() != 1
+        || !incoming.required.is_empty()
+        || outgoing.required.len() != 1
+        || continuing.lookahead.len() != outgoing.lookahead.len() + incoming.lookahead.len()
+    {
+        return false;
+    }
+    let cutting = outgoing.lookahead.iter().chain(&incoming.lookahead);
+    let pairs = continuing.lookahead.iter().zip(cutting);
+    pairs
+        .flat_map(|(a, b)| if continuing_first { [a, b] } else { [b, a] })
+        .eq(lookahead)
+}
+
+fn regions(required: &[i64], lookahead: &[i64], paired: bool) -> (Vec<Region>, u64) {
     let mut times: Vec<(i64, bool)> = required.iter().map(|t| (*t, true)).collect();
     times.extend(lookahead.iter().map(|t| (*t, false)));
     times.sort_by_key(|(t, required)| (*t, !required));
@@ -725,6 +752,21 @@ fn regions(required: &[i64], lookahead: &[i64]) -> (Vec<Region>, u64) {
         runs.remove(1);
         return (runs, 1);
     }
+    if paired
+        && let [continuing, incoming, outgoing] = runs.as_mut_slice()
+        && paired_backward_cut(
+            continuing,
+            incoming,
+            outgoing,
+            required.first() == continuing.required.first(),
+            lookahead,
+        )
+    {
+        outgoing.lookahead.append(&mut incoming.lookahead);
+        outgoing.merged = true;
+        runs.remove(1);
+        return (runs, 1);
+    }
     runs.sort_by_key(|run| run.required.is_empty());
     let mut folds = 0;
     if runs.len() > READERS_PER_SOURCE {
@@ -744,7 +786,15 @@ fn regions(required: &[i64], lookahead: &[i64]) -> (Vec<Region>, u64) {
     (runs, folds)
 }
 
-/// What [`plan_regions`] planned: the regions, and the fallbacks taken to
+#[cfg(test)]
+pub(crate) fn plan_regions<K: Clone + Eq>(
+    demand: &[(K, Vec<i64>, Vec<i64>)],
+    limit: usize,
+) -> Option<Planned<K>> {
+    plan_playback(demand, limit, &[])
+}
+
+/// What [`plan_playback`] planned: the regions, and the fallbacks taken to
 /// fit them (each a merged region, Amendment R41).
 pub(crate) struct Planned<K> {
     pub(crate) regions: Vec<(K, Region)>,
@@ -763,9 +813,10 @@ pub(crate) struct Planned<K> {
 /// advance, so it may rewind once per job (Amendment R41: counted in
 /// `merged_rewinds`). `None` means more distinct required sources than
 /// readers: the frame renders synchronously (K-3).
-pub(crate) fn plan_regions<K: Clone>(
+pub(crate) fn plan_playback<K: Clone + Eq>(
     demand: &[(K, Vec<i64>, Vec<i64>)],
     limit: usize,
+    paired_sources: &[K],
 ) -> Option<Planned<K>> {
     let needed = demand
         .iter()
@@ -776,7 +827,7 @@ pub(crate) fn plan_regions<K: Clone>(
     let mut folded = 0u64;
     let mut per_source: Vec<(K, Vec<Region>)> = Vec::with_capacity(demand.len());
     for (key, required, lookahead) in demand {
-        let (runs, folds) = regions(required, lookahead);
+        let (runs, folds) = regions(required, lookahead, paired_sources.contains(key));
         folded += folds;
         per_source.push((key.clone(), runs));
     }
@@ -1982,7 +2033,7 @@ impl<K: Clone + Eq + Hash, F: Weighed> Readers<K, F> {
                 .plan
                 .lookahead
                 .iter()
-                .take_while(|t| **t < at)
+                .take_while(|t| **t != at)
                 .any(|t| !resolved(t))
         {
             return Err(false);
@@ -2727,7 +2778,9 @@ fn plan(
 ) -> Plan {
     // Amendment R43: a reader walks its plan in order.
     region.required.sort_unstable();
-    region.lookahead.sort_unstable();
+    if !region.merged {
+        region.lookahead.sort_unstable();
+    }
     // Amendment R54 [S2c]: a step inside a held window converts its own
     // times first, then the window's kept frames, descending (`kept`).
     if let Some(kept) = kept {
@@ -5017,7 +5070,7 @@ mod tests {
     #[test]
     fn two_playheads_fourteen_apart_read_forward_on_two_readers() {
         let shapes = |required: &[i64], lookahead: &[i64]| -> Vec<(Vec<i64>, Vec<i64>)> {
-            let runs = regions(required, lookahead).0.into_iter();
+            let runs = regions(required, lookahead, false).0.into_iter();
             runs.map(|run| (run.required, run.lookahead)).collect()
         };
         // Continuation: required then lookahead, each the exact next frame.
@@ -5088,9 +5141,36 @@ mod tests {
             ([11, 91, 12, 92, 13, 93, 14, 50], 14),
             ([11, 91, 12, 92, 51, 93, 50, 94], 12),
         ] {
-            let (runs, _) = regions(&[10, 90], &ahead);
+            let (runs, _) = regions(&[10, 90], &ahead, true);
             assert_eq!(runs[0].lookahead, (11..=end).collect::<Vec<_>>());
         }
+    }
+
+    #[test]
+    fn backward_inset_seek_waits_for_the_outgoing_frames() {
+        let mut readers = Model::new(8).with_budget(12 * F);
+        let demand = [(0, vec![10, 90], vec![11, 91, 12, 92, 13, 50, 14, 51])];
+        let unpaired = plan_regions(&demand, readers.limit()).unwrap();
+        assert_eq!(unpaired.regions[1].1.lookahead, [91, 92]);
+        let post = |readers: &mut Model| {
+            let plan = plan_playback(&demand, readers.limit(), &[0]).unwrap();
+            let posted = readers.post(plan.regions, (HashMap::from([(0, F)]), 0), Duration::ZERO);
+            readers.release(posted.dropped.0.iter().map(Fr::bytes).sum());
+            assert!(matches!(readers.admit(0), Admission::Ready { .. }));
+            posted.spawn
+        };
+        let slots = post(&mut readers);
+        let (main, inset) = (slots[0].0, slots[1].0);
+        assert_eq!(walk(&mut readers, inset, 0), [90, 91, 92]);
+        post(&mut readers);
+        let evicted = readers.evict(F);
+        assert_eq!(evicted[0].value, frame(0, 92));
+        readers.release(F);
+        assert_eq!(walk(&mut readers, inset, 0), [92]);
+        post(&mut readers);
+        assert_eq!(walk(&mut readers, inset, 0), [50, 51]);
+        assert_eq!(walk(&mut readers, main, 0), [10, 11, 12, 13, 14]);
+        assert_eq!(readers.merged_rewinds, 2);
     }
 
     #[test]
@@ -5298,7 +5378,7 @@ mod tests {
     /// jobs at P = 8 (no reader-limit merge) the fold keeps the same bound.
     #[test]
     fn the_h1_fold_reads_forward_within_a_job() {
-        let (runs, folds) = regions(&[0, 14, 28], &[1, 2, 15, 16, 29, 30]);
+        let (runs, folds) = regions(&[0, 14, 28], &[1, 2, 15, 16, 29, 30], false);
         let shapes: Vec<(Vec<i64>, Vec<i64>, bool)> = (runs.into_iter())
             .map(|run| (run.required, run.lookahead, run.merged))
             .collect();

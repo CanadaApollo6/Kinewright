@@ -665,6 +665,7 @@ pub(crate) struct ReaderDemand {
     pub(crate) required: Vec<(VideoSourceKey, i64)>,
     /// Per source: what opens it, and its lookahead times, nearest first.
     pub(crate) sources: HashMap<VideoSourceKey, (SourceSpec, Vec<i64>)>,
+    pub(crate) paired_sources: Vec<VideoSourceKey>,
     /// K-1: G, the job's generated raster bytes (titles and solids).
     pub(crate) generated: usize,
     /// The rasters G counts (review B S2: only those not resident are
@@ -902,10 +903,22 @@ pub(crate) fn reader_demand_with_inputs(
         let candidates = (ahead.iter())
             .filter(|(k, it)| k == key && !required.contains(&it.time))
             .map(|(_, it)| *it);
-        lookahead.extend(source_lookahead(at.0, &required, window, candidates));
+        let future = source_lookahead(at.0, &required, window, candidates);
+        if required.len() == 2 && consecutive_pairs(at.0, &future) {
+            demand.paired_sources.push(key.clone());
+        }
+        lookahead.extend(future.into_iter().map(|it| it.time));
     }
     demand.generated = generated;
     Ok(demand)
+}
+
+fn consecutive_pairs(at: i64, ahead: &[backwards::Ahead]) -> bool {
+    !ahead.is_empty()
+        && ahead.len().is_multiple_of(2)
+        && (at + 1..)
+            .zip(ahead.as_chunks::<2>().0)
+            .all(|(frame, pair)| pair[0].frame == frame && pair[1].frame == frame)
 }
 
 fn source_lookahead(
@@ -913,7 +926,7 @@ fn source_lookahead(
     required: &[i64],
     window: usize,
     mut candidates: impl Iterator<Item = backwards::Ahead>,
-) -> impl Iterator<Item = i64> {
+) -> Vec<backwards::Ahead> {
     let room = window.saturating_sub(required.len());
     let mut ahead: Vec<_> = candidates.by_ref().take(room).collect();
     if let [a, b] = required
@@ -930,7 +943,7 @@ fn source_lookahead(
         }
     }
     backwards::whole_runs(at, required, window, &mut ahead);
-    ahead.into_iter().map(|it| it.time)
+    ahead
 }
 
 /// The source frames a layer needs: the one it shows, and the one after it
@@ -4604,14 +4617,18 @@ mod tests {
             };
             [main, 1800 + frame].map(|time| backwards::Ahead { time, frame })
         });
-        let lookahead = source_lookahead(147, &required, 11, future).collect();
-        let plan = crate::sched::plan_regions(&[(0, required, lookahead)], 2).unwrap();
+        let ahead = source_lookahead(147, &required, 11, future);
+        assert!(consecutive_pairs(147, &ahead));
+        let lookahead = ahead.into_iter().map(|it| it.time).collect();
+        let plan = crate::sched::plan_playback(&[(0, required, lookahead)], 2, &[0]).unwrap();
         assert_eq!(plan.regions[0].1.lookahead, [411, 412, 413, 1047]);
         assert_eq!(plan.regions[1].1.lookahead, [1948, 1949, 1950, 1951]);
     }
 
     #[test]
     fn sparse_and_blended_frames_keep_the_last_slot() {
+        let repeated = [(1, 401), (2, 1047)].map(|(frame, time)| backwards::Ahead { time, frame });
+        assert!(!consecutive_pairs(0, &repeated));
         let sparse = [
             (146, 411),
             (146, 1946),
@@ -4626,7 +4643,9 @@ mod tests {
         ]
         .map(|(frame, time)| backwards::Ahead { time, frame });
         assert_eq!(
-            source_lookahead(145, &[410, 1945], 11, sparse.into_iter()).last(),
+            source_lookahead(145, &[410, 1945], 11, sparse.into_iter())
+                .last()
+                .map(|it| it.time),
             Some(1047)
         );
 
@@ -4635,7 +4654,9 @@ mod tests {
             frame: 138 + (time - 539) / 2,
         });
         assert_eq!(
-            source_lookahead(137, &[537, 538], 11, blended).last(),
+            source_lookahead(137, &[537, 538], 11, blended)
+                .last()
+                .map(|it| it.time),
             Some(547)
         );
     }
