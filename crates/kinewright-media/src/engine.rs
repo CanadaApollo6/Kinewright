@@ -4292,17 +4292,19 @@ impl Worker {
     /// R35 (re-review 3 D2): stop the outgoing stream (dropping it joins
     /// its callback thread), then read the frame its callbacks consumed
     /// through, at its own rate and the outgoing document's rate. `None`
-    /// without a runtime. The runtime's error on `pause` is reported, as
-    /// before.
-    fn quiesce(&mut self, pause: bool) -> Option<TimeCode> {
+    /// without a runtime.
+    fn quiesce(&mut self, report_failure: bool) -> Option<TimeCode> {
         let audio = self.audio.take()?;
         #[cfg(test)]
         Faults::run_once(&self.faults.on_quiesce);
-        if pause && let Err(error) = audio.pause() {
-            self.emit(MediaEvent::Error(error));
-        }
         let rate = audio.sample_rate();
+        let failure = Arc::clone(&audio.error_flag);
         drop(audio);
+        if report_failure && failure.load(Ordering::Acquire) {
+            self.emit(MediaEvent::Error(MediaError::Backend(
+                "audio output stream failed".to_owned(),
+            )));
+        }
         let samples = self.clock.position_samples.load(Ordering::Acquire);
         Some(samples_to_frame(samples, rate, self.document.fps))
     }
@@ -4358,9 +4360,9 @@ impl Worker {
         let audio_error = self
             .audio
             .as_ref()
-            .is_some_and(|audio| audio.error_flag.swap(false, Ordering::AcqRel));
+            .is_some_and(|audio| audio.error_flag.load(Ordering::Acquire));
         if audio_error {
-            self.fail(MediaError::Backend("audio output stream failed".to_owned()));
+            self.pause();
             return;
         }
         if let (Some(audio), Some(meter)) = (&mut self.audio, self.loudness.meter_mut())
@@ -6700,6 +6702,35 @@ mod tests {
             let outcomes = (stats.on_time, stats.acks_unmatched);
             assert_eq!(outcomes, (1, 0), "{transition}: {stats:?}");
             assert!(stats.max_av_offset_ms < 0.1, "{transition}: {stats:?}");
+        }
+    }
+
+    #[test]
+    fn stopping_before_the_first_sample_preserves_output_faults() {
+        let fps = Rational::new(30, 1).unwrap();
+        for stop in ["pause", "end", "tick"] {
+            for fault in [false, true] {
+                let (mut worker, audio, events) = stepped_worker(fps, TimeCode(120));
+                let flag = Arc::clone(&worker.audio.as_ref().unwrap().error_flag);
+                if stop == "tick" {
+                    flag.store(true, Ordering::Release);
+                }
+                if fault {
+                    *worker.faults.on_quiesce.lock().unwrap() =
+                        Some(Box::new(move || flag.store(true, Ordering::Release)));
+                }
+                match stop {
+                    "pause" => worker.pause(),
+                    "end" => worker.stop_at_end(),
+                    _ => worker.tick(),
+                }
+                assert!(!audio.advance(CALLBACK_FRAMES));
+                let failures = events
+                    .try_iter()
+                    .filter(|e| matches!(e, MediaEvent::Error(_)))
+                    .count();
+                assert_eq!(failures, usize::from(fault || stop == "tick"), "{stop}");
+            }
         }
     }
 

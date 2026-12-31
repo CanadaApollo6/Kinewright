@@ -5669,17 +5669,6 @@ impl AudioRuntime {
         }
     }
 
-    pub(crate) fn pause(&self) -> Result<(), MediaError> {
-        match &self.output {
-            AudioOutput::Cpal(stream) => stream.pause().map_err(backend),
-            #[cfg(any(test, feature = "test-util"))]
-            AudioOutput::Simulated(output) => {
-                output.set_playing(false);
-                Ok(())
-            }
-        }
-    }
-
     /// AU1 §5.3: top the ring up to the live target, metering as it goes
     /// (AU3 §3.9).
     pub(crate) fn fill(&mut self, meter: &mut LiveLoudnessMeter) -> Result<(), MediaError> {

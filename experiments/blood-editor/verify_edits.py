@@ -61,9 +61,6 @@ def edit(copies):
                 and xt.XTestFakeButtonEvent(display, 1, 0, 0)):
             raise SystemExit("Cannot click the first video track")
 
-    if not xt.XTestFakeMotionEvent(display, 0, 600, 760, 0):
-        raise SystemExit("Cannot enter editor")
-    send("Home")
     select(600)
     send("Home")
     send("Right")
