@@ -27,5 +27,14 @@ These measurements end when Blood submits the picture. They do not measure when 
 1. **Compare the saved edit in both editors.** Check picture, sound and export around linked cuts and gaps. Connect the Studio writer session before allowing writes to Studio projects.
 2. **Add direct manipulation.** Drag clips and trim handles, snap to cuts, zoom the timeline and support ripple edits.
 3. **Build out the workspace.** Bring over import, the media bin, source marks and the Inspector. Then connect transcript and agent edits, versions, review, finishing controls and export.
+4. **Bring over [3D models](#3d-models-in-blood).** Start with a compressed model over footage and check that the saved project opens in both editors.
 
 Alongside that work, test longer cuts on the RTX 3090 desktop with real audio and display timing. Include half-speed layers, repeated frames, multiple source files and ordinary camera footage. Keep the Intel laptop as a second test machine. Use FFmpeg for broad format coverage while comparing Smear on supported clips.
+
+## 3D models in Blood
+
+The original editor [places GLB models over footage](../../docs/BL1-3D-LAYERS.md#slice-1-a-model-on-footage). Blood still needs to copy the model files beside each saved project before it can edit these cuts.
+
+First, try [Needle's Blood decoders](https://github.com/needle-tools/blood-3d-formats#compress-gltf-files) on self-contained GLBs with Draco or meshopt compression. Bound the memory used during decompression and pass the expanded GLB through [Kinewright's model checks](../../crates/kinewright-media/src/model/load/document.rs). Save a copy, reopen it in both editors and compare the camera, animation and video mapped onto a model screen in preview and export.
+
+Then measure whether Needle's packed scenes and KTX2 textures reduce GPU memory or frame time on the same shot. Evaluate MaterialX separately for editable materials.
