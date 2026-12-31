@@ -55,11 +55,16 @@ def edit(copies):
                 raise SystemExit(f"Timed out waiting for {path}")
             time.sleep(0.05)
 
+    def select(left):
+        if not (xt.XTestFakeMotionEvent(display, 0, left, 760, 0)
+                and xt.XTestFakeButtonEvent(display, 1, 1, 0)
+                and xt.XTestFakeButtonEvent(display, 1, 0, 0)):
+            raise SystemExit("Cannot click the first video track")
+
+    if not xt.XTestFakeMotionEvent(display, 0, 600, 760, 0):
+        raise SystemExit("Cannot enter editor")
     send("Home")
-    if not (xt.XTestFakeMotionEvent(display, 0, 600, 760, 0)
-            and xt.XTestFakeButtonEvent(display, 1, 1, 0)
-            and xt.XTestFakeButtonEvent(display, 1, 0, 0)):
-        raise SystemExit("Cannot click the first video track")
+    select(600)
     send("Home")
     send("Right")
     send("s")
@@ -75,6 +80,19 @@ def edit(copies):
     save(5)
     send("Control_L", "v")
     save(6)
+    send("End")
+    send("Control_L", "m")
+    select(68)
+    send("Control_L", "c")
+    send("Delete")
+    save(7)
+    send("Control_L", "z")
+    select(68)
+    send("Shift_L", "Delete")
+    save(8)
+    send("End")
+    send("Control_L", "v")
+    save(9)
     x.XCloseDisplay(display)
 
 
@@ -89,7 +107,7 @@ if (os.environ.get("DISPLAY") != ":186" or Path("/dev/dri").exists()
 mode, name = sys.argv[1:]
 source = Path(name)
 original = json.dumps(project((0, 120))).encode()
-copies = [source.with_stem(f"{source.stem} - Edit {i}") for i in range(1, 7)]
+copies = [source.with_stem(f"{source.stem} - Edit {i}") for i in range(1, 10)]
 if mode == "prepare":
     with source.open("xb") as file:
         file.write(original)
@@ -99,15 +117,26 @@ elif mode == "check":
     if source.read_bytes() != original:
         raise SystemExit(f"Original changed: {source}")
     if set(source.parent.glob("*.kinewright")) != {source, *copies}:
-        raise SystemExit("Expected the original and six saved copies")
+        raise SystemExit("Expected the original and nine saved copies")
     split = project((0, 1), (1, 120))
     trimmed = project((0, 1), (1, 119))
     expected_edits = [split, trimmed, split, trimmed, project((0, 1)), trimmed]
+    for offset, pasted in [(0, False), (1, False), (1, True)]:
+        doc = project((0, 1), (1, 119))
+        doc["duration"] += int(pasted) - offset
+        for track in doc["tracks"]:
+            first, second = track["clips"]
+            second["timeline_start"] -= offset
+            track["clips"] = [second]
+            if pasted:
+                track["clips"].append(dict(first, id=second["id"] + 2, link=3, timeline_start=118))
+        doc["markers"] = [dict(id=1, position=118 - offset, label="Marker 1", color_token=0)]
+        expected_edits.append(doc)
     for path, expected in zip(copies, expected_edits, strict=True):
         actual = json.loads(path.read_bytes())
         diff = unified_diff(lines(expected), lines(actual), "expected", str(path))
         if mismatch := "".join(diff):
             raise SystemExit(mismatch)
-    print("PASS linked split, trim out, Undo, Redo, Cut, Paste, six saved copies, unchanged original and clean close")
+    print("PASS linked split, trim out, Undo, Redo, Cut, Copy, Paste, Delete, ripple and marker, nine saved copies, unchanged original and clean close")
 else:
     raise SystemExit("Use record --verify-edits")
