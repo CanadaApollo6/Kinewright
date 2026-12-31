@@ -75,7 +75,7 @@ The first three clock intervals are nearly equal. Their window intervals differ 
 | 3 | 42.71 | 42.82 | 13.80 | +1.54 | 44.36 |
 | 0 | 32.00 | 32.44 | 8.83 | −4.98 | 27.47 |
 
-The change in present time accounts for nearly all the difference between the queue and Submitted intervals in this control. The trace does not explain why the presentation call itself varies by phase.
+The change in present time accounts for nearly all the difference between the queue and Submitted intervals in this control. [Moving the short interval](present.md) moved the fastest draw with it. The software raster workers executed almost identical instruction counts at different effective CPU speeds.
 
 The six optimized, uninstrumented [full runs](panels.md) with Smear and FFmpeg show a similar pattern in Submitted intervals. Those logs lack internal presentation timings. Each thread group excludes one interval spanning a skipped position.
 

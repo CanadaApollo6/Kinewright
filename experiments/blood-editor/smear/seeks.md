@@ -65,6 +65,8 @@ python3 experiments/blood-editor/smear/playback.py --release --full --pairs 1 --
 
 ## What belongs in Smear
 
+Keep testing against [the documented Smear revision](README.md#reproduce) and send reusable decoder changes [upstream](https://github.com/alecharmon/smear/blob/main/CONTRIBUTING.md#send-a-pull-request). The [build](build#L55) uses Smear’s libraries read-only and substitutes our streaming entry point. The [window timing experiments](present.md) reproduced the four-frame rhythm with one reader seek per run. A long-lived fork would add maintenance without addressing the window draw.
+
 The alternating seeks came from Kinewright’s choice of reader. Fixing that choice works with the existing Smear API. [Our adapter](stream.blood#L36) starts a new H.264 decoder and worker team per seek. Smear's [Crew.stop](https://github.com/alecharmon/smear/blob/0f0729894727d9a28d2c81bdee081d8c59e1f8c5/libs/h264/decoder.blood#L147) closes the queue. [Video.close](https://github.com/alecharmon/smear/blob/0f0729894727d9a28d2c81bdee081d8c59e1f8c5/libs/h264/decoder.blood#L182) releases buffered pictures without waiting for outstanding work. Keep the stop and join sequence until there is a safe way to drain a decoder.
 
 Before proposing a reset API upstream, measure unavoidable jumps on a cut with frequent source changes. Separate worker startup from [our linear keyframe lookup](stream.blood#L57) and the cost of sending pictures before the requested timestamp. Check timestamps and pixels against FFmpeg after each jump.
