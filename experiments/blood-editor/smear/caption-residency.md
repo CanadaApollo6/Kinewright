@@ -2,7 +2,7 @@
 
 Blood skipped **8 of 660** pictures on the 1080p question card after the cache change, down from **265 of 660**. Each of the ten comparisons improved. The eight remaining skips were the first two positions of the incoming shot, 151 and 152, on four Smear plays.
 
-The scheduler can request the new shot before the cut if it gives both video layers the same number of future frames. We tested that change in a separate build. The experimental build showed all 660 pictures in the short trials. This patch changes only the cache.
+The scheduler can request the new shot before the cut if it gives both video layers the same number of future frames. We tested that change in a separate build. The experimental build showed all 660 pictures in the short trials. Commit `5f9c2919` changed only the cache. See [paired scheduling](paired-scheduling.md) for the follow-up.
 
 ## Five rounds at 1080p
 
@@ -73,13 +73,13 @@ The [two-reader rule](../../../crates/kinewright-media/src/sched.rs#L717) checks
 
 For the third build, we kept that check. We tried stopping after the last complete pair of requests. Four pairs let the main reader keep 1047 in its plan from picture 147, four frames or 160 ms before the cut. The 720p default already has room for seven pairs.
 
-To reproduce the experiment, start with the cache change. In the source loop in `render.rs`, collect one additional candidate before `backwards::whole_runs`. Remove it when it exceeds `room`. Leave the last slot empty only when all of these hold.
+To reproduce the prototype, start at `5f9c2919`. In the source loop in `render.rs`, collect one additional candidate before `backwards::whole_runs`. Remove it when it exceeds `room`. Leave the last slot empty only when all of these hold.
 
 - There are two required entries and the number of available future slots is odd and at least three.
 - The last candidate that fits shares its timeline position with the extra candidate.
 - The candidates through the last slot follow the sequence of timeline offsets 1, 1, 2, 2, 3, 3 and so on.
 
-The last condition matters at half speed. We replayed 14 window sizes from 3 through 16 with both layer orders and cuts one through eight frames ahead. Dropping split pairs without that condition lost three previously scheduled requests for 1047 across 224 half-speed main-shot cases. Requiring consecutive pairs preserved all three. At normal speed it added 1047 to 21 of 224 plans and kept all 77 that already included it. These counts cover planner decisions. We have yet to play through a backward inset cut or a speed change with paired requests. The editor keeps its existing scheduler until those cases have playback coverage.
+The last condition matters at half speed. We replayed 14 window sizes from 3 through 16 with both layer orders and cuts one through eight frames ahead. Dropping split pairs without that condition lost three previously scheduled requests for 1047 across 224 half-speed main-shot cases. Requiring consecutive pairs preserved all three. At normal speed it added 1047 to 21 of 224 plans and kept all 77 that already included it. These counts cover planner decisions. The [follow-up tests](paired-scheduling.md#controls) cover backward inset cuts, speed changes and single-layer blending.
 
 ## How to read the measurements
 

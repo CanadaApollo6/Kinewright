@@ -899,17 +899,38 @@ pub(crate) fn reader_demand_with_inputs(
         let required: Vec<i64> = (demand.required.iter())
             .filter_map(|(k, t)| (k == key).then_some(*t))
             .collect();
-        let room = window.saturating_sub(required.len());
-        let mut own: Vec<_> = (ahead.iter())
+        let candidates = (ahead.iter())
             .filter(|(k, it)| k == key && !required.contains(&it.time))
-            .map(|(_, it)| *it)
-            .take(room)
-            .collect();
-        backwards::whole_runs(at.0, &required, window, &mut own);
-        lookahead.extend(own.into_iter().map(|it| it.time));
+            .map(|(_, it)| *it);
+        lookahead.extend(source_lookahead(at.0, &required, window, candidates));
     }
     demand.generated = generated;
     Ok(demand)
+}
+
+fn source_lookahead(
+    at: i64,
+    required: &[i64],
+    window: usize,
+    mut candidates: impl Iterator<Item = backwards::Ahead>,
+) -> impl Iterator<Item = i64> {
+    let room = window.saturating_sub(required.len());
+    let mut ahead: Vec<_> = candidates.by_ref().take(room).collect();
+    if let [a, b] = required
+        && a.abs_diff(*b) > 1
+        && room >= 3
+        && !room.is_multiple_of(2)
+        && ahead.len() == room
+        && let Some(next) = candidates.next()
+    {
+        let pairs = (at + 1..=next.frame).flat_map(|frame| [frame, frame]);
+        let frames = ahead.iter().map(|it| it.frame).chain([next.frame]);
+        if frames.eq(pairs) {
+            ahead.pop();
+        }
+    }
+    backwards::whole_runs(at, required, window, &mut ahead);
+    ahead.into_iter().map(|it| it.time)
 }
 
 /// The source frames a layer needs: the one it shows, and the one after it
@@ -4569,6 +4590,53 @@ mod tests {
         assert!(
             seeks_after_warm_up(FrameRenderer::legacy_fixture(gpu)) > 0,
             "the control"
+        );
+    }
+
+    #[test]
+    fn the_inset_keeps_pace_so_the_main_reader_can_prefetch_the_cut() {
+        let required = vec![410, 1947];
+        let future = (148..=152).flat_map(|frame| {
+            let main = if frame < 151 {
+                263 + frame
+            } else {
+                1047 + frame - 151
+            };
+            [main, 1800 + frame].map(|time| backwards::Ahead { time, frame })
+        });
+        let lookahead = source_lookahead(147, &required, 11, future).collect();
+        let plan = crate::sched::plan_regions(&[(0, required, lookahead)], 2).unwrap();
+        assert_eq!(plan.regions[0].1.lookahead, [411, 412, 413, 1047]);
+        assert_eq!(plan.regions[1].1.lookahead, [1948, 1949, 1950, 1951]);
+    }
+
+    #[test]
+    fn sparse_and_blended_frames_keep_the_last_slot() {
+        let sparse = [
+            (146, 411),
+            (146, 1946),
+            (147, 1947),
+            (148, 412),
+            (148, 1948),
+            (149, 1949),
+            (150, 413),
+            (150, 1950),
+            (151, 1047),
+            (151, 1951),
+        ]
+        .map(|(frame, time)| backwards::Ahead { time, frame });
+        assert_eq!(
+            source_lookahead(145, &[410, 1945], 11, sparse.into_iter()).last(),
+            Some(1047)
+        );
+
+        let blended = (539..=548).map(|time| backwards::Ahead {
+            time,
+            frame: 138 + (time - 539) / 2,
+        });
+        assert_eq!(
+            source_lookahead(137, &[537, 538], 11, blended).last(),
+            Some(547)
         );
     }
 
