@@ -170,6 +170,7 @@ if [[ $3 == --verify-edits ]]; then
     start_player
     python3 "$edits" edit "$project"
     close_player
+    grep -q '^Play 55 ' "$log" || { echo 'Click did not resume playback at frame 55' >&2; exit 1; }
     python3 "$edits" check "$project"
     exit 0
 fi

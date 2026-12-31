@@ -4112,8 +4112,8 @@ impl Worker {
         // R34/R35 (re-review 2 D2, 3 D2): the outgoing stream stops first;
         // its epoch is then due through the frame its callbacks consumed,
         // so a paint of it acked later still matches.
-        let outgoing = self.quiesce(false).map(|at| at.0);
-        (self.lane.settle()).end(Instant::now(), outgoing);
+        let (outgoing, _) = self.quiesce();
+        (self.lane.settle()).end(Instant::now(), outgoing.map(|at| at.0));
         self.meter.clear();
         if let Ok(meters) = self.mix_meters.read() {
             meters.clear();
@@ -4270,7 +4270,7 @@ impl Worker {
         self.resume_after_eos = false;
         self.lane.post(None);
         let running = self.audio.is_some();
-        let through = self.quiesce(true).or(modelled);
+        let (through, failed) = self.quiesce();
         let position = self.clock.position();
         self.clock
             .fallback_frame
@@ -4282,31 +4282,38 @@ impl Worker {
         self.install_mix_meters(Arc::new(MixMeters::empty(Arc::clone(&self.meter))));
         self.clock.sample_rate.store(0, Ordering::Release);
         let now = Instant::now();
-        (self.lane.settle()).end(now, through.map(|at| at.0));
+        (self.lane.settle()).end(now, through.or(modelled).map(|at| at.0));
         if self.playing {
             self.playing = false;
             self.emit(MediaEvent::PlaybackStateChanged(PlaybackState::Paused));
         }
+        self.report_output_fault(failed);
     }
 
     /// R35 (re-review 3 D2): stop the outgoing stream (dropping it joins
     /// its callback thread), then read the frame its callbacks consumed
     /// through, at its own rate and the outgoing document's rate. `None`
     /// without a runtime.
-    fn quiesce(&mut self, report_failure: bool) -> Option<TimeCode> {
-        let audio = self.audio.take()?;
+    fn quiesce(&mut self) -> (Option<TimeCode>, bool) {
+        let Some(audio) = self.audio.take() else {
+            return (None, false);
+        };
         #[cfg(test)]
         Faults::run_once(&self.faults.on_quiesce);
         let rate = audio.sample_rate();
         let failure = Arc::clone(&audio.error_flag);
         drop(audio);
-        if report_failure && failure.load(Ordering::Acquire) {
+        let samples = self.clock.position_samples.load(Ordering::Acquire);
+        let through = samples_to_frame(samples, rate, self.document.fps);
+        (Some(through), failure.load(Ordering::Acquire))
+    }
+
+    fn report_output_fault(&self, failed: bool) {
+        if failed {
             self.emit(MediaEvent::Error(MediaError::Backend(
                 "audio output stream failed".to_owned(),
             )));
         }
-        let samples = self.clock.position_samples.load(Ordering::Acquire);
-        Some(samples_to_frame(samples, rate, self.document.fps))
     }
 
     /// PF1 V-2: the terminal stop. Unlike `pause()` it never reads the clock,
@@ -4328,7 +4335,8 @@ impl Worker {
         } else {
             self.applied_position()
         };
-        let through = self.quiesce(true).or(modelled).map(|at| at.0.min(end.0));
+        let (through, failed) = self.quiesce();
+        let through = through.or(modelled).map(|at| at.0.min(end.0));
         if running {
             self.loudness.pause_at(end, self.document.fps);
         }
@@ -4342,6 +4350,7 @@ impl Worker {
         self.lane.settle().end(Instant::now(), through);
         self.emit(MediaEvent::PlaybackStateChanged(PlaybackState::Paused));
         self.emit(MediaEvent::Position(end));
+        self.report_output_fault(failed);
     }
 
     fn tick(&mut self) {
@@ -6708,29 +6717,55 @@ mod tests {
     #[test]
     fn stopping_before_the_first_sample_preserves_output_faults() {
         let fps = Rational::new(30, 1).unwrap();
-        for stop in ["pause", "end", "tick"] {
-            for fault in [false, true] {
-                let (mut worker, audio, events) = stepped_worker(fps, TimeCode(120));
-                let flag = Arc::clone(&worker.audio.as_ref().unwrap().error_flag);
-                if stop == "tick" {
-                    flag.store(true, Ordering::Release);
-                }
-                if fault {
-                    *worker.faults.on_quiesce.lock().unwrap() =
-                        Some(Box::new(move || flag.store(true, Ordering::Release)));
-                }
-                match stop {
-                    "pause" => worker.pause(),
-                    "end" => worker.stop_at_end(),
-                    _ => worker.tick(),
-                }
-                assert!(!audio.advance(CALLBACK_FRAMES));
-                let failures = events
-                    .try_iter()
-                    .filter(|e| matches!(e, MediaEvent::Error(_)))
-                    .count();
-                assert_eq!(failures, usize::from(fault || stop == "tick"), "{stop}");
+        for (stop, fault) in [
+            ("pause", false),
+            ("pause", true),
+            ("end", false),
+            ("end", true),
+            ("tick", true),
+            ("restart", true),
+        ] {
+            let (mut worker, audio, events) = stepped_worker(fps, TimeCode(120));
+            events.try_iter().for_each(drop);
+            let flag = Arc::clone(&worker.audio.as_ref().unwrap().error_flag);
+            if stop == "tick" {
+                flag.store(true, Ordering::Release);
+            } else if fault {
+                *worker.faults.on_quiesce.lock().unwrap() =
+                    Some(Box::new(move || flag.store(true, Ordering::Release)));
             }
+            match stop {
+                "pause" => worker.pause(),
+                "end" => worker.stop_at_end(),
+                "tick" => worker.tick(),
+                _ => worker.start_playback(TimeCode(10), FrameStamp::default()),
+            }
+            let mut actual: Vec<_> = events.try_iter().collect();
+            if stop == "restart" {
+                assert!(worker.playing && audio.advance(CALLBACK_FRAMES));
+                assert!(!actual.iter().any(|e| matches!(e, MediaEvent::Error(_))));
+                continue;
+            }
+            assert!(!audio.advance(CALLBACK_FRAMES));
+            if fault {
+                assert!(
+                    matches!(actual.pop(), Some(MediaEvent::Error(MediaError::Backend(message))) if message == "audio output stream failed"),
+                    "{stop}"
+                );
+            }
+            if stop == "end" {
+                assert!(matches!(
+                    actual.pop(),
+                    Some(MediaEvent::Position(TimeCode(120)))
+                ));
+            }
+            assert!(
+                matches!(
+                    actual.as_slice(),
+                    [MediaEvent::PlaybackStateChanged(PlaybackState::Paused)]
+                ),
+                "{stop}: {actual:?}"
+            );
         }
     }
 

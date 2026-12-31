@@ -263,13 +263,16 @@ impl Player {
             match event {
                 MediaEvent::StampedError(s, _) if !s.is_current(stamp) => (),
                 MediaEvent::Error(MediaError::Backend(message))
+                    if message == "audio output stream failed" && !self.playing =>
+                {
+                    eprintln!("Audio output stream failed after playback stopped");
+                }
+                MediaEvent::Error(MediaError::Backend(message))
                     if message == "audio output stream failed"
-                        && self.playing
                         && self
                             .last_audio_retry
                             .is_none_or(|t| t.elapsed().as_secs() >= 10) =>
                 {
-                    self.last_audio_retry = Some(Instant::now());
                     restart_audio = true;
                 }
                 MediaEvent::Error(error) | MediaEvent::StampedError(_, error) => {
@@ -311,6 +314,7 @@ impl Player {
             return false;
         }
         if restart_audio && self.playing {
+            self.last_audio_retry = Some(Instant::now());
             eprintln!(
                 "Audio output stream failed. Reopening at frame {}",
                 self.position

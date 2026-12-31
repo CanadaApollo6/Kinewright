@@ -184,6 +184,9 @@ impl SimulatedAudio {
         let mut pacer = Pacer::new(Instant::now());
         while !stop.load(Ordering::Acquire) {
             thread::sleep(pacer.wait(Instant::now()));
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
             let now = Instant::now();
             let frozen = lock(&self.0.frozen_until).is_some_and(|until| now < until);
             if frozen {
@@ -279,6 +282,7 @@ impl SimulatedOutput {
 
 impl Drop for SimulatedOutput {
     fn drop(&mut self) {
+        self.set_playing(false);
         self.stop.store(true, Ordering::Release);
         if let Some(pacer) = self.pacer.take() {
             let _ = pacer.join();
