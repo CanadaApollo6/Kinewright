@@ -73,6 +73,8 @@ This is a read-only playback experiment for standalone documents. Studio-owned p
 
 On software Vulkan, [frame deadlines](smear/deadlines.md) smooth out irregular audio ticks. A seek, restart or jump to a later picture can bypass the wait. Hardware adapters keep the original timing.
 
+In an [isolated Intel UHD playback test](smear/intel.md), the release editor submitted all 1,641 new pictures on a 25 fps cut with Smear.
+
 Zero-copy here means Blood samples the composited SDR texture directly from Kinewright's display pool. The counters cover full-frame readbacks and uploads on that path. They exclude source decoding, uploads into the compositor, startup checks, small validity flags, UI data, swapchain and window-system copies, and screen recording. CPU preview frames, including managed HDR output, use an upload. The trace prints the slot, readbacks and uploads so a fallback is visible.
 
 ## Try Smear on a timeline
