@@ -1354,11 +1354,24 @@ enum Image {
     Cpu(FrameTexture),
     Gpu(crate::DisplayFrame),
 }
+struct MonitorFrame {
+    image: Image,
+    #[cfg(feature = "blood-smear")]
+    sources: Vec<(VideoSourceKey, i64)>,
+}
+
 struct Rendered {
     scene: Scene,
     at: TimeCode,
     stamp: FrameStamp,
     image: Image,
+}
+
+#[cfg(feature = "blood-smear")]
+pub(crate) struct PreparedOpening {
+    scene: Scene,
+    version: u64,
+    picture: crate::DisplayFrame,
 }
 
 /// A rendered playback frame waiting for its due time.
@@ -1544,6 +1557,24 @@ impl Preview {
                 .is_some_and(|job| matches!(job.kind, JobKind::Playback { .. }))
     }
 
+    fn runnable_transport(&self, state: &LaneState, upload_ready: bool) -> Option<JobKind> {
+        if !upload_ready {
+            return None;
+        }
+        let kind = state.transport.as_ref()?.kind;
+        let runnable = match kind {
+            JobKind::Paused(_) => {
+                self.paused_slot_wait != Some(state.version)
+                    || self
+                        .display
+                        .as_ref()
+                        .is_none_or(crate::display::DisplayPool::slot_available)
+            }
+            JobKind::Playback { .. } => self.parked != Some(state.version),
+        };
+        runnable.then_some(kind)
+    }
+
     /// The next piece of work, waiting for one if `wait`; `None` once the
     /// lane shuts down (or, without `wait`, when there is none).
     pub(crate) fn next_work(&mut self, wait: bool) -> Option<Work> {
@@ -1564,6 +1595,18 @@ impl Preview {
                 state = self.lane.lock();
                 continue;
             }
+            #[cfg(feature = "blood-smear")]
+            if let Some(pool) = &mut self.display
+                && let Some(opening) = &pool.opening
+                && (state.display.is_some()
+                    || self.parked == Some(state.version)
+                    || (state.transport.is_none() && state.version != opening.version))
+            {
+                drop(state);
+                pool.opening = None;
+                state = self.lane.lock();
+                continue;
+            }
             while let Some(job) = state.agent.pop_front() {
                 if !job.cancel.load(Ordering::Acquire) {
                     state.agent.push_front(job);
@@ -1580,21 +1623,7 @@ impl Preview {
                 superseded_jobs.extend(state.transport.take());
             }
             let upload_ready = self.renderer.upload_available();
-            let parked = self.parked == Some(state.version);
-            let runnable =
-                (state.transport.as_ref())
-                    .map(|job| job.kind)
-                    .filter(|kind| match kind {
-                        JobKind::Paused(_) => {
-                            upload_ready
-                                && (self.paused_slot_wait != Some(state.version)
-                                    || self
-                                        .display
-                                        .as_ref()
-                                        .is_none_or(crate::display::DisplayPool::slot_available))
-                        }
-                        JobKind::Playback { .. } => !parked && upload_ready,
-                    });
+            let runnable = self.runnable_transport(&state, upload_ready);
             let agent = state.agent.iter().position(|job| {
                 !job.cancel.load(Ordering::Acquire)
                     && (upload_ready || !matches!(job.work, AgentWork::Thumbnail { .. }))
@@ -1692,7 +1721,8 @@ impl Preview {
         scene: &Scene,
         at: TimeCode,
         wait: &FrameWait,
-    ) -> Result<Option<Image>, Halt> {
+        keep: Option<&[(VideoSourceKey, i64)]>,
+    ) -> Result<Option<MonitorFrame>, Halt> {
         self.renderer.set_inputs(scene.inputs.clone());
         self.renderer.set_legacy_media(scene.legacy_media.clone());
         if scene.inputs.is_none() && !scene.document.media_pool.is_empty() {
@@ -1717,13 +1747,21 @@ impl Preview {
             let duration = u32::try_from(document.duration.0).unwrap_or(u32::MAX);
             let rgba = Arc::new(duration.to_le_bytes().to_vec());
             let (width, height) = (1, 1);
-            return Ok(Some(Image::Cpu(FrameTexture {
-                width,
-                height,
-                rgba,
-            })));
+            return Ok(Some(MonitorFrame {
+                image: Image::Cpu(FrameTexture {
+                    width,
+                    height,
+                    rgba,
+                }),
+                #[cfg(feature = "blood-smear")]
+                sources: Vec::new(),
+            }));
         }
-        let configuration = self.lane.lock().display.take();
+        let configuration = if keep.is_none() {
+            self.lane.lock().display.take()
+        } else {
+            None
+        };
         if let Some((config, shared)) = configuration {
             self.display =
                 crate::display::DisplayPool::new(self.renderer.display_gpu(), &config, shared)
@@ -1767,7 +1805,7 @@ impl Preview {
             }
             Instant::now()
         };
-        let frames = self.schedule(&demand, at, wait)?;
+        let frames = self.schedule(&demand, at, wait, keep)?;
         #[cfg(test)]
         let ready = Instant::now();
         #[cfg(test)]
@@ -1891,7 +1929,11 @@ impl Preview {
         if !self.faults.publish_after_render() {
             return Ok(None);
         }
-        Ok(Some(frame))
+        Ok(Some(MonitorFrame {
+            image: frame,
+            #[cfg(feature = "blood-smear")]
+            sources: demand.required,
+        }))
     }
 
     #[cfg(test)]
@@ -1901,8 +1943,8 @@ impl Preview {
         at: TimeCode,
         wait: &FrameWait,
     ) -> Result<Option<FrameTexture>, Halt> {
-        self.render_transport(scene, at, wait).map(|image| {
-            image.map(|image| match image {
+        self.render_transport(scene, at, wait, None).map(|image| {
+            image.map(|frame| match frame.image {
                 Image::Cpu(frame) => frame,
                 Image::Gpu(_) => panic!("CPU witness opted into display"),
             })
@@ -2003,6 +2045,7 @@ impl Preview {
         demand: &ReaderDemand,
         at: TimeCode,
         wait: &FrameWait,
+        keep: Option<&[(VideoSourceKey, i64)]>,
     ) -> Result<Option<Scheduled>, Halt> {
         let (mut per_source, sizes, mut set) = demand_plan(demand);
         let lane = Arc::clone(&self.lane);
@@ -2015,11 +2058,30 @@ impl Preview {
         if state.shutdown || wait.superseded(&lane, &state) {
             return Err(Halt::Superseded);
         }
+        if let Some(still) = keep {
+            if !state.agent.is_empty()
+                || state.display.is_some()
+                || !state
+                    .readers
+                    .resolve(still)
+                    .is_some_and(|frames| frames.iter().all(Result::is_ok))
+            {
+                return Err(Halt::Superseded);
+            }
+            for (source, time) in still {
+                let Some((_, required, _)) = per_source.iter_mut().find(|(key, ..)| key == source)
+                else {
+                    return Err(Halt::Superseded);
+                };
+                required.push(*time);
+            }
+        }
         let paused = wait.playback.is_none();
         let job = (per_source.as_mut_slice(), &sizes, &mut set);
-        let windows = backward_windows(paused, &state.readers, demand, job);
+        let windows = backward_windows(paused && keep.is_none(), &state.readers, demand, job);
         let planned = match self.plan(&state, &per_source, set) {
             Ok(planned) => planned,
+            Err(_) if keep.is_some() => return Err(Halt::Held { agent: false }),
             Err(reason) => {
                 let posted = state.fall_back(reason, now);
                 drop(state);
@@ -2085,6 +2147,10 @@ impl Preview {
                 expired: self.clock.position().0 > at.0,
                 agent_due: wait.playback.is_some_and(|due| Instant::now() >= due),
             };
+            if keep.is_some() && view.agent_waiting {
+                drop(state);
+                return Err(Halt::Held { agent: true });
+            }
             match wait_step(view) {
                 // H-4: `granted` drops after unlock.
                 WaitStep::Shutdown | WaitStep::Superseded => {
@@ -2418,19 +2484,31 @@ impl Preview {
         let JobKind::Paused(at) = job.kind else {
             return;
         };
+        #[cfg(feature = "blood-smear")]
+        if let Some(pool) = &mut self.display {
+            pool.opening = None;
+        }
         let wait = FrameWait {
             version,
             playback: None,
             paused: Some(job.stamp),
             since: Instant::now(),
         };
-        match self.render_transport(&job.scene, at, &wait) {
-            Ok(Some(texture)) => self.publish(Rendered {
-                scene: job.scene.clone(),
-                at,
-                stamp: job.stamp,
-                image: texture,
-            }),
+        match self.render_transport(&job.scene, at, &wait, None) {
+            Ok(Some(frame)) => {
+                #[cfg(feature = "blood-smear")]
+                let prepare = at == TimeCode::ZERO && matches!(frame.image, Image::Gpu(_));
+                self.publish(Rendered {
+                    scene: job.scene.clone(),
+                    at,
+                    stamp: job.stamp,
+                    image: frame.image,
+                });
+                #[cfg(feature = "blood-smear")]
+                if prepare {
+                    self.prepare_opening(job, version, &frame.sources);
+                }
+            }
             Err(Halt::Superseded) => self.lane.counters().stats.paused_abandoned += 1,
             Err(Halt::Held { .. }) => {
                 let mut state = self.lane.lock();
@@ -2442,6 +2520,95 @@ impl Preview {
             Ok(None) => {}
             Err(Halt::Failed(error)) => self.fail(job.stamp, error),
         }
+    }
+
+    #[cfg(feature = "blood-smear")]
+    fn prepare_opening(
+        &mut self,
+        job: &TransportJob,
+        version: u64,
+        still: &[(VideoSourceKey, i64)],
+    ) {
+        if job.scene.document.duration.0 <= 1
+            || job.scene.legacy_media.is_none()
+            || job.scene.inputs.is_some()
+            || self.lane.superseded_by_play(job.stamp)
+            || !self.renderer.upload_available()
+            || !self
+                .display
+                .as_ref()
+                .is_some_and(|pool| !pool.terminal() && pool.slot_available())
+        {
+            return;
+        }
+        {
+            let state = self.lane.lock();
+            if state.shutdown
+                || state.version != version
+                || !state.agent.is_empty()
+                || state.display.is_some()
+            {
+                return;
+            }
+        }
+        let wait = FrameWait {
+            version,
+            playback: None,
+            paused: None,
+            since: Instant::now(),
+        };
+        if let Ok(Some(MonitorFrame {
+            image: Image::Gpu(mut picture),
+            ..
+        })) = self.render_transport(&job.scene, TimeCode(1), &wait, Some(still))
+            && let Some(pool) = &mut self.display
+        {
+            {
+                let state = self.lane.lock();
+                if state.shutdown
+                    || state.display.is_some()
+                    || state.version > version.saturating_add(1)
+                {
+                    return;
+                }
+            }
+            picture.stamp = job.stamp;
+            pool.opening = Some(PreparedOpening {
+                scene: job.scene.clone(),
+                version,
+                picture,
+            });
+        }
+    }
+
+    #[cfg(feature = "blood-smear")]
+    fn take_opening(&mut self, job: &TransportJob, version: u64, at: TimeCode) -> Option<Image> {
+        let pool = self.display.as_mut()?;
+        let opening = pool.opening.as_ref()?;
+        let display_pending = self.lane.lock().display.is_some();
+        if job.preroll.is_none()
+            || opening.version.checked_add(1) != Some(version)
+            || opening.picture.stamp.seq.checked_add(1) != Some(job.stamp.seq)
+            || opening.picture.stamp.epoch.checked_add(1) != Some(job.stamp.epoch)
+            || opening.scene.generation != job.scene.generation
+            || !Arc::ptr_eq(&opening.scene.document, &job.scene.document)
+            || !Arc::ptr_eq(&opening.scene.lut, &job.scene.lut)
+            || opening.scene.legacy_media != job.scene.legacy_media
+            || job.scene.inputs.is_some()
+            || pool.terminal()
+            || display_pending
+            || (at == TimeCode::ZERO && !pool.slot_available())
+            || !matches!(at.0, 0 | 1)
+        {
+            pool.opening = None;
+            return None;
+        }
+        if at == TimeCode::ZERO {
+            return None;
+        }
+        pool.opening
+            .take()
+            .map(|opening| Image::Gpu(opening.picture))
     }
 
     /// R-3: one playback attempt. Render at clock + lead, hold until the
@@ -2508,7 +2675,17 @@ impl Preview {
             paused: None,
             since: started,
         };
-        let rendered = self.render_transport(&job.scene, at, &terms);
+        #[cfg(feature = "blood-smear")]
+        let prepared = self.take_opening(job, version, at);
+        #[cfg(not(feature = "blood-smear"))]
+        let prepared: Option<Image> = None;
+        let reused = prepared.is_some();
+        let rendered = match prepared {
+            Some(image) => Ok(Some(image)),
+            None => self
+                .render_transport(&job.scene, at, &terms, None)
+                .map(|frame| frame.map(|frame| frame.image)),
+        };
         #[cfg(feature = "blood-smear")]
         if let Some(done) = &job.preroll
             && (target == 1 || matches!(rendered, Err(Halt::Failed(_) | Halt::Superseded)))
@@ -2516,11 +2693,13 @@ impl Preview {
             let _ = done.try_send(());
         }
         let took = started.elapsed().as_secs_f64() * 1_000.0;
-        self.render_ewma_ms = if self.render_ewma_ms == 0.0 {
-            took
-        } else {
-            0.8f64.mul_add(self.render_ewma_ms, 0.2 * took)
-        };
+        if !reused {
+            self.render_ewma_ms = if self.render_ewma_ms == 0.0 {
+                took
+            } else {
+                0.8f64.mul_add(self.render_ewma_ms, 0.2 * took)
+            };
+        }
         self.next_at = target + 1;
         let texture = match rendered {
             Ok(Some(texture)) => texture,
@@ -2528,6 +2707,10 @@ impl Preview {
             Err(Halt::Superseded) => return Err(Attempt::Superseded),
             Err(Halt::Held { agent }) => return Err(Attempt::Dropped { agent }),
             Err(Halt::Failed(error)) => {
+                #[cfg(feature = "blood-smear")]
+                if let Some(pool) = &mut self.display {
+                    pool.opening = None;
+                }
                 self.fail(job.stamp, error);
                 self.parked = Some(version);
                 return Err(Attempt::Parked);
@@ -2645,6 +2828,10 @@ impl Preview {
                     let _ = self.close(&retired, posted, None);
                 }
                 let mut stats = if clear {
+                    #[cfg(feature = "blood-smear")]
+                    if let Some(pool) = &mut self.display {
+                        pool.opening = None;
+                    }
                     self.titles = None;
                     self.charged.clear();
                     self.renderer.clear()
@@ -3047,6 +3234,138 @@ pub(crate) mod tests {
         assert!(frames.try_recv().is_err(), "nothing published");
         lane.shut_down();
         join_within(thread);
+    }
+
+    #[cfg(feature = "blood-smear")]
+    fn opening_preview(clock: &Arc<SharedClock>) -> (Preview, crate::DisplaySession) {
+        let (preview, _frames) = test_preview(Arc::clone(clock));
+        let config = crate::display::tests::config();
+        let (session, shared) = crate::display::DisplayPool::session(&config);
+        preview.lane.lock().display = Some((config, shared));
+        (preview, session)
+    }
+
+    #[cfg(feature = "blood-smear")]
+    #[test]
+    fn clearing_or_stopping_preview_releases_the_prepared_picture() {
+        let clock = Arc::new(SharedClock::new());
+        let (mut preview, session) = opening_preview(&clock);
+        let document = Arc::new(title_card((64, 64), 10));
+        clock.set_fps(document.fps);
+        let prepare = |preview: &mut Preview, seq| {
+            let paused = job(&document, JobKind::Paused(TimeCode::ZERO), stamp(1, seq));
+            preview.lane.post(Some(paused));
+            let work = preview.next_work(false).unwrap();
+            preview.execute(work);
+            drop(session.reserve().unwrap());
+            assert!(preview.display.as_ref().unwrap().opening.is_some());
+        };
+
+        prepare(&mut preview, 1);
+        let (clear, reply) = clear_job();
+        preview.execute(Work::Agent(clear));
+        one_reply(&reply).unwrap();
+        assert!(preview.display.as_ref().unwrap().opening.is_none());
+
+        prepare(&mut preview, 2);
+        preview.lane.post(None);
+        assert!(preview.next_work(false).is_none());
+        assert!(preview.display.as_ref().unwrap().opening.is_none());
+
+        prepare(&mut preview, 3);
+        drop(session);
+        assert!(preview.next_work(false).is_none());
+        assert!(preview.display.is_none());
+    }
+
+    #[cfg(feature = "blood-smear")]
+    #[test]
+    fn changing_the_look_between_playback_frames_invalidates_the_paused_picture() {
+        let clock = Arc::new(SharedClock::new());
+        let (mut preview, session) = opening_preview(&clock);
+        let document = Arc::new(title_card((64, 64), 10));
+        clock.set_fps(document.fps);
+        let mut job = job(&document, JobKind::Paused(TimeCode::ZERO), stamp(1, 2));
+        preview.lane.post(Some(job.clone()));
+        let work = preview.next_work(false).unwrap();
+        preview.execute(work);
+        drop(session.reserve().unwrap());
+        assert_eq!(session.timings().len(), 2);
+
+        job.kind = JobKind::Playback {
+            from: TimeCode::ZERO,
+        };
+        job.stamp = stamp(2, 3);
+        let (ready, _signal) = bounded(1);
+        job.preroll = Some(ready);
+        let generation = job.scene.generation;
+        preview.lane.post(Some(job));
+        let work = preview.next_work(false).unwrap();
+        preview.execute(work);
+        assert_eq!(session.reserve().unwrap().at, TimeCode::ZERO);
+        preview.lane.rebind(generation, &Arc::default());
+        clock.set_frame(TimeCode(1));
+        let work = preview.next_work(false).unwrap();
+        preview.execute(work);
+        assert_eq!(session.reserve().unwrap().at, TimeCode(1));
+        assert_eq!(
+            session.timings().len(),
+            2,
+            "rendered again with the new LUT"
+        );
+    }
+
+    #[cfg(feature = "blood-smear")]
+    #[test]
+    fn paused_zero_prepares_only_the_next_plays_first_moving_picture() {
+        let clock = Arc::new(SharedClock::new());
+        let (mut preview, session) = opening_preview(&clock);
+        preview.faults.step_hold.store(true, Ordering::Release);
+        let source = crate::perf_fixtures::cuts((160, 90), 30, 2, 2, 15);
+        let document = Arc::new(source.0.clone());
+        clock.set_fps(document.fps);
+        let paused = job(&document, JobKind::Paused(TimeCode::ZERO), stamp(1, 2));
+        preview.lane.post(Some(paused.clone()));
+        let work = preview.next_work(false).unwrap();
+        preview.execute(work);
+        let still = session.reserve().unwrap();
+        assert_eq!((still.at, still.stamp), (TimeCode::ZERO, paused.stamp));
+        assert_eq!(session.timings().len(), 2, "both opening pictures rendered");
+        assert!(session.reserve().is_none());
+
+        let seeks = preview.lane.counters().stats.reader_seeks;
+        let mut play = paused;
+        play.kind = JobKind::Playback {
+            from: TimeCode::ZERO,
+        };
+        play.stamp = stamp(2, 3);
+        let (ready, signal) = bounded(1);
+        play.preroll = Some(ready);
+        preview.lane.post(Some(play));
+        let Some(Work::Playback(play, version)) = preview.next_work(false) else {
+            panic!()
+        };
+        assert_eq!(preview.run_playback(&play, version), Attempt::Published);
+        assert_eq!(
+            preview.lane.counters().stats.reader_seeks,
+            seeks,
+            "Play reused the paused sources"
+        );
+        let zero = session.reserve().unwrap();
+        assert_eq!((zero.at, zero.stamp), (TimeCode::ZERO, play.stamp));
+        assert_eq!(session.timings().len(), 1);
+        let render_cost = preview.render_ewma_ms;
+        assert_eq!(preview.run_playback(&play, version), Attempt::Pending);
+        assert_eq!(preview.render_ewma_ms.to_bits(), render_cost.to_bits());
+        assert_eq!(signal.try_recv(), Ok(()));
+        assert!(session.timings().is_empty());
+        assert!(session.reserve().is_none());
+        clock.set_frame(TimeCode(1));
+        assert_eq!(preview.run_playback(&play, version), Attempt::Published);
+        session.defer(zero);
+        let first = session.reserve().unwrap();
+        assert_eq!((first.at, first.stamp), (TimeCode(1), play.stamp));
+        assert_ne!(first.allocation_id, still.allocation_id);
     }
 
     #[cfg(feature = "blood-smear")]

@@ -652,6 +652,8 @@ impl Drop for WritingLease {
 }
 pub(crate) struct DisplayPool {
     pub(crate) encoder: DisplayEncoder,
+    #[cfg(feature = "blood-smear")]
+    pub(crate) opening: Option<crate::preview::PreparedOpening>,
     slots: [Option<DisplaySlot>; 3],
     free: Vec<usize>,
     writing: [RefCell<Option<WritingLease>>; 3],
@@ -701,6 +703,8 @@ impl DisplayPool {
         (shared.repaint)();
         Ok(Self {
             encoder: result?,
+            #[cfg(feature = "blood-smear")]
+            opening: None,
             slots: Default::default(),
             free: vec![0, 1, 2],
             writing: Default::default(),
@@ -768,14 +772,12 @@ impl DisplayPool {
     pub(crate) fn candidate(&self, id: usize, at: TimeCode, stamp: FrameStamp) -> DisplayFrame {
         let texture = &self.slots[id].as_ref().expect("acquired").texture;
         let mut writing = self.writing[id].borrow_mut().take().expect("Writing lease");
-        let publication = self.publication.get() + 1;
-        self.publication.set(publication);
         #[cfg(test)]
         self.shared.writing_step("candidate");
         let frame = DisplayFrame {
             #[cfg(test)]
             published: Instant::now(),
-            publication,
+            publication: 0,
             at,
             stamp,
             dimensions: (texture.width(), texture.height()),
@@ -802,13 +804,13 @@ impl DisplayPool {
             state.timing.push_back(timing);
         }
     }
-    pub(crate) fn publish(&self, frame: DisplayFrame) {
+    pub(crate) fn publish(&self, mut frame: DisplayFrame) {
+        frame.publication = self.publication.get() + 1;
+        self.publication.set(frame.publication);
         #[cfg(test)]
-        let frame = {
-            let mut frame = frame;
+        {
             frame.published = Instant::now();
-            frame
-        };
+        }
         let old = {
             let mut state = self.shared.lock();
             if state.terminal || state.closing {
@@ -828,6 +830,8 @@ impl DisplayPool {
 }
 impl Drop for DisplayPool {
     fn drop(&mut self) {
+        #[cfg(feature = "blood-smear")]
+        drop(self.opening.take());
         let ready = {
             let mut state = self.shared.lock();
             state.closing = true;
