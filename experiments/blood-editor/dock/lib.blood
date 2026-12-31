@@ -154,7 +154,7 @@ fn apply(mut s: Editor, change: Change, at: u64) needs { Media, Editing } {
         .Redo => if s.can_redo { Editing.redo() } else { return }
     }
     s.refused = ok == 0
-    s.notice = label(Media.clips() + 1)
+    s.notice = if change == .Copy && !s.refused { "Copied" } else { label(Media.clips() + 1) }
     if s.refused || change == .Copy { return }
     s.segments = read_segments()
     s.selected = Editing.selected()

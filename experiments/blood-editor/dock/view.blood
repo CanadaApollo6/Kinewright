@@ -291,9 +291,12 @@ fn timeline(s: Editor, mut v: ui.View<Msg>, width: f32, height: f32) {
                 let picked = s.selected == i + 1
                 let handle = if picked { handle_width(width) } else { 0.0 }
                 let cw = if handle > 0.0 { width } else { std.num.max<f32>(1.0, width - 1.5) }
-                if picked {
+                if s.selected != 0 && moves_with_selection(s, i, .Body) {
+                    let border = if picked { 2.0 } else { 1.0 }
                     rect(mut v, x, y, cw, lane - 2.0, MINT, 3.0)
-                    if cw > 4.0 && lane > 6.0 { rect(mut v, x + 2.0, y + 2.0, cw - 4.0, lane - 6.0, color, 2.0) }
+                    if cw > 4.0 && lane > 6.0 {
+                        rect(mut v, x + border, y + border, cw - 2.0 * border, lane - 2.0 - 2.0 * border, color, 2.0)
+                    }
                 } else {
                     rect(mut v, x, y, cw, lane - 2.0, color, 3.0)
                 }
