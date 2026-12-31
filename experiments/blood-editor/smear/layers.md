@@ -75,7 +75,7 @@ We repeated the cut with [paired release builds](early.csv) on the same isolated
 
 Smear crossed the cut faster in all 12 pairs. Its first keyframe reply for the next shot followed picture 150 in every control. With early fetch it followed picture 143 or 144 at 720p and pictures 145 through 148 at 1080p. Each early run used two Smear streams and one reader seek.
 
-We counted missing pictures from 126 through 177 across all runs in each group. With Smear, the worst gap in that range fell from 138.7 to 63.5 ms at 720p and from 153.9 to 54.0 ms at 1080p. Three gaps over 60 ms remained at 720p. Every 1080p Smear run still missed pictures 1 and 2 at startup.
+We counted missing pictures from 126 through 177 across all runs in each group. With Smear, the worst gap in that range fell from 138.7 to 63.5 ms at 720p and from 153.9 to 54.0 ms at 1080p. Three gaps over 60 ms remained at 720p. Every 1080p Smear run still [missed pictures 1 and 2 at startup](startup.md).
 
 FFmpeg also crossed the cut faster in every pair. Its worst nearby gap fell from 129.0 to 54.8 ms. The two decoders ran in separate batches. The pairs compare scheduler versions within each batch.
 
