@@ -1,5 +1,7 @@
 # Frequent captions in Blood at 1080p
 
+[Follow-up measurements](caption-residency.md) cover the compositor change and a separate decoder scheduling experiment.
+
 **The question card lost a third of its pictures.** In ten complete plays of the same 65.68-second edit, Blood skipped 245 of 16,410 new pictures. All skips fell between pictures 143 and 209 (5.72–8.36 seconds). The card accounts for 220 skips across 660 positions. The other 25 occurred just after it. Neither the later Guest composite nor the rest of the edit skipped a picture.
 
 We changed captions every 12 or 13 frames. Blood submitted the opening picture at 1,283 of 1,300 changes. At the other 17 it submitted the next picture, so no cue lost its entire interval. This counts which timeline positions reached the editor. We did not inspect the pixels of every submission.

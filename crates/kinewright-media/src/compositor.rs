@@ -1208,6 +1208,12 @@ struct Resident {
     prefetched: bool,
 }
 
+impl Resident {
+    fn can_recycle(&self) -> bool {
+        self.done.load(Ordering::Acquire) && Arc::strong_count(&self.texture) == 1
+    }
+}
+
 impl TexturePool {
     fn resident(&mut self, key: &ResidencyKey) -> Option<Arc<HeldTexture>> {
         let entry = self.residents.get(key)?;
@@ -1222,7 +1228,10 @@ impl TexturePool {
 
     fn publish(&mut self, frame: &FrameResources, done: &Arc<AtomicBool>) {
         self.models.publish(&frame.models);
-        for layer in &frame.layers {
+        let layers = frame.layers.iter();
+        let graphics = layers.clone().filter(|layer| layer.is_graphic());
+        let rest = layers.filter(|layer| !layer.is_graphic());
+        for layer in graphics.chain(rest) {
             let (Some((key, pixels)), Some((shape, texture))) = (&layer.residency, &layer.source)
             else {
                 continue;
@@ -1245,7 +1254,7 @@ impl TexturePool {
                 && !self.residents.contains_key(key)
                 && texture_pool_bytes(*shape) <= RESIDENT_MAX_BYTES
             {
-                if !self.make_room(texture_pool_bytes(*shape)) {
+                if !self.make_room(texture_pool_bytes(*shape), Some(frame)) {
                     continue;
                 }
                 self.resident_bytes += texture_pool_bytes(*shape);
@@ -1264,17 +1273,29 @@ impl TexturePool {
         }
     }
 
-    fn make_room(&mut self, bytes: u64) -> bool {
+    fn make_room(&mut self, bytes: u64, frame: Option<&FrameResources>) -> bool {
+        if !self.can_fit(bytes) && !self.retiring.is_empty() {
+            self.maintain(false);
+        }
         while !self.can_fit(bytes) {
-            let Some(key) = self
+            let Some((key, entry)) = self
                 .residents
                 .iter()
                 .filter(|(_, entry)| !entry.prefetched)
-                .min_by_key(|(_, entry)| entry.used)
-                .map(|(key, _)| key.clone())
+                .filter(|(_, entry)| frame.is_none_or(|f| !f.samples(&entry.texture)))
+                .min_by_key(|(key, entry)| {
+                    (
+                        frame.is_none() && matches!(key.content, ResidentContent::Generated(_)),
+                        entry.used,
+                    )
+                })
             else {
                 return false;
             };
+            if frame.is_none() && !entry.can_recycle() {
+                return false;
+            }
+            let key = key.clone();
             self.retiring
                 .push(self.residents.remove(&key).expect("selected resident"));
             self.maintain(false);
@@ -1302,7 +1323,7 @@ impl TexturePool {
         let mut index = 0;
         while index < self.retiring.len() {
             let entry = &self.retiring[index];
-            if entry.done.load(Ordering::Acquire) && Arc::strong_count(&entry.texture) == 1 {
+            if entry.can_recycle() {
                 let entry = self.retiring.swap_remove(index);
                 self.resident_bytes -= texture_pool_bytes(entry.shape);
                 self.store(
@@ -1375,6 +1396,25 @@ struct FrameResources {
     /// MO2 R28 (ME16): set when the readback wait ended without completion
     /// (a poll error, device loss); true once the submission completes.
     pending: Option<Arc<AtomicBool>>,
+}
+
+impl LayerResources {
+    fn is_graphic(&self) -> bool {
+        self.residency
+            .as_ref()
+            .is_some_and(|(key, _)| matches!(key.content, ResidentContent::Generated(_)))
+    }
+}
+
+impl FrameResources {
+    fn samples(&self, texture: &Arc<HeldTexture>) -> bool {
+        self.layers.iter().any(|layer| {
+            layer
+                .source
+                .as_ref()
+                .is_some_and(|(_, sampled)| Arc::ptr_eq(sampled, texture))
+        })
+    }
 }
 
 /// Linear colour and coverage. A glow can contribute colour at zero coverage.
@@ -3327,7 +3367,7 @@ impl Compositor {
             entry.used = std::time::Instant::now();
             return true;
         }
-        if !pool.make_room(bytes) {
+        if !pool.make_room(bytes, None) {
             return false;
         }
         let texture = self.acquire_layer_texture(shape);

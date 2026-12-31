@@ -781,33 +781,44 @@ fn s3b_u2_resident_and_retiring_bytes_share_the_budget() {
     assert_eq!(gpu.ledger().live_bytes(), 0);
 }
 
+fn hd_video_source(asset: u64) -> Arc<crate::render::VideoSourceKey> {
+    use kinewright_core::{AssetId, MediaSourceFingerprint};
+    Arc::new(crate::render::VideoSourceKey::new(
+        AssetId(asset),
+        Path::new("clip.mkv"),
+        &MediaSourceFingerprint::default(),
+        Rational::new(25, 1).unwrap(),
+        &ColorDescription::unknown(),
+        None,
+        Some(1920),
+    ))
+}
+
+fn hd_title_key(id: u64, text: &str) -> crate::render::TitleCacheKey {
+    use kinewright_core::Title;
+    (
+        ClipId(id),
+        (1920, 1080),
+        crate::render::Generated::Title(Title {
+            text: text.into(),
+            ..Title::default()
+        }),
+        WorkingReference::default(),
+    )
+}
+
 #[cfg(feature = "blood-smear")]
 fn assert_hd_prefetch_churn(c: &mut Compositor, gpu: &GpuContext) {
-    use std::path::Path;
-
-    use kinewright_core::{AssetId, ColorDescription, MediaSourceFingerprint, Rational, Title};
-
     let hd_bytes = 1920_u64 * 1080 * 8;
     let hd_frame = |pixels| WorkingFrame {
         width: 1920,
         height: 1080,
         pixels,
     };
-    let title_key = |id, text: &str| {
-        (
-            ClipId(id),
-            (1920, 1080),
-            crate::render::Generated::Title(Title {
-                text: text.into(),
-                ..Title::default()
-            }),
-            WorkingReference::default(),
-        )
-    };
     let (prev_key, next_key, temp_key) = (
-        title_key(14, "prev"),
-        title_key(15, "next"),
-        title_key(16, "temp"),
+        hd_title_key(14, "prev"),
+        hd_title_key(15, "next"),
+        hd_title_key(16, "temp"),
     );
     let prev_title = ResidentInput {
         frame: hd_frame(Arc::new(vec![f16::ZERO; 1920 * 1080 * 4])),
@@ -821,18 +832,7 @@ fn assert_hd_prefetch_churn(c: &mut Compositor, gpu: &GpuContext) {
     };
     let temp_frame = hd_frame(Arc::new(vec![f16::ZERO; 1920 * 1080 * 4]));
     let video_pixels = Arc::new(vec![f16::ZERO; 1920 * 1080 * 4]);
-    let video_source = |asset| {
-        Arc::new(crate::render::VideoSourceKey::new(
-            AssetId(asset),
-            Path::new("clip.mkv"),
-            &MediaSourceFingerprint::default(),
-            Rational::new(25, 1).unwrap(),
-            &ColorDescription::unknown(),
-            None,
-            Some(1920),
-        ))
-    };
-    let (track_a, track_b) = (video_source(1), video_source(2));
+    let (track_a, track_b) = (hd_video_source(1), hd_video_source(2));
     let video = |source: &Arc<crate::render::VideoSourceKey>, tick| ResidentInput {
         frame: hd_frame(Arc::clone(&video_pixels)),
         content: ResidentContent::Video(Arc::clone(source)),
@@ -840,6 +840,8 @@ fn assert_hd_prefetch_churn(c: &mut Compositor, gpu: &GpuContext) {
     };
     let (v1, v2) = (video(&track_a, 0), video(&track_b, 0));
     resident_upload_layers(c, &[&v1, &v2, &prev_title]);
+    let ((), held) = uploaded_bytes(|| resident_upload_layers(c, &[&v1, &v2, &prev_title]));
+    assert_eq!(held, 0);
     assert!(c.prefetch_title(&next_key, &next_title.frame));
     settled(c);
     c.maintain();
@@ -873,6 +875,60 @@ fn assert_hd_prefetch_churn(c: &mut Compositor, gpu: &GpuContext) {
     c.maintain();
     assert_eq!((residents(c).0, residents(c).1), (0, 0));
     assert_eq!(gpu.ledger().live_bytes(), ledger_probes::inventory(c));
+}
+
+#[test]
+fn s3b_u2_two_moving_videos_keep_the_question_card_resident() {
+    let gpu = fixture_gpu_or_skip().expect("actual GPU required");
+    let c = &mut Compositor::new(gpu);
+    let pixels = Arc::new(vec![f16::ZERO; 1920 * 1080 * 4]);
+    let layer = |content, tick| ResidentInput {
+        frame: WorkingFrame {
+            width: 1920,
+            height: 1080,
+            pixels: Arc::clone(&pixels),
+        },
+        content,
+        at: TimeCode(tick),
+    };
+    let graphic = |id, text| layer(ResidentContent::Generated(hd_title_key(id, text)), 0);
+    let video = ResidentContent::Video(hd_video_source(1));
+    let background = graphic(1, "background");
+    let question = graphic(2, "question");
+    let first = graphic(3, "first");
+    let second = graphic(4, "second");
+    let final_key = hd_title_key(5, "last");
+    let last = layer(ResidentContent::Generated(final_key.clone()), 0);
+    let hd_bytes = background.frame.byte_len() as u64;
+    for tick in 0..=6 {
+        #[cfg(feature = "blood-smear")]
+        if tick == 4 {
+            assert!(c.prefetch_title(&final_key, &last.frame));
+            settled(c);
+            c.maintain();
+        }
+        let main = layer(video.clone(), tick);
+        let inset = layer(video.clone(), tick + 1800);
+        let caption = match tick {
+            0..=2 => &first,
+            3..=4 => &second,
+            _ => &last,
+        };
+        let layers = [&main, &inset, caption, &background, &question];
+        let ((), bytes) = uploaded_bytes(|| resident_upload_layers(c, &layers));
+        let uploads = match tick {
+            0 => 5,
+            3 => 3,
+            5 if !cfg!(feature = "blood-smear") => 3,
+            _ => 2,
+        };
+        assert_eq!(bytes, uploads * hd_bytes, "question card frame {tick}");
+        if tick == 6 {
+            let ((), repeat) = uploaded_bytes(|| resident_upload_layers(c, &layers));
+            assert_eq!(repeat, hd_bytes, "repeat the five-layer card");
+        }
+        assert!(residents(c).1 <= RESIDENT_MAX_BYTES);
+    }
 }
 
 #[cfg(feature = "blood-smear")]
