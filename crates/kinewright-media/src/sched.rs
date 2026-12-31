@@ -691,12 +691,6 @@ pub(crate) enum Admission<F> {
     Wait { evicted: Vec<F>, stop: Vec<u64> },
 }
 
-/// Split one source's demand into at most two regions (required ones
-/// first); an empty demand gives no region. H-1's cap (Amendment R41):
-/// runs beyond the second fold into it, a fallback region that keeps only
-/// the lookahead past its last required time, so its reader decodes
-/// forward within a job and may rewind once per job across jobs. Returns
-/// the regions and how many runs folded.
 fn regions(required: &[i64], lookahead: &[i64]) -> (Vec<Region>, u64) {
     let mut times: Vec<(i64, bool)> = required.iter().map(|t| (*t, true)).collect();
     times.extend(lookahead.iter().map(|t| (*t, false)));
@@ -718,6 +712,18 @@ fn regions(required: &[i64], lookahead: &[i64]) -> (Vec<Region>, u64) {
             run.lookahead.push(t);
         }
         last = Some((t, required));
+    }
+    if let [outgoing, incoming, inset] = runs.as_mut_slice()
+        && !outgoing.required.is_empty()
+        && incoming.required.is_empty()
+        && let Some(inset_start) = inset.required.first()
+        && inset.lookahead.len() >= outgoing.lookahead.len() + incoming.lookahead.len()
+        && lookahead.iter().filter(|t| *t < inset_start).is_sorted()
+    {
+        outgoing.lookahead.append(&mut incoming.lookahead);
+        outgoing.merged = true;
+        runs.remove(1);
+        return (runs, 1);
     }
     runs.sort_by_key(|run| run.required.is_empty());
     let mut folds = 0;
@@ -1971,6 +1977,16 @@ impl<K: Clone + Eq + Hash, F: Weighed> Readers<K, F> {
         let Some(at) = lookahead else {
             return Err(false);
         };
+        if slot.plan.merged
+            && slot
+                .plan
+                .lookahead
+                .iter()
+                .take_while(|t| **t < at)
+                .any(|t| !resolved(t))
+        {
+            return Err(false);
+        }
         if self.admissible(&key) {
             return Ok((at, false));
         }
@@ -5034,6 +5050,81 @@ mod tests {
             let seeks = 1 + times.windows(2).filter(|w| w[1] != w[0] + 1).count();
             assert_eq!(seeks, 1, "reader {id} seeks once (its open): {times:?}");
         }
+    }
+
+    #[test]
+    fn playback_fetches_the_next_shot_after_the_outgoing_tail_while_the_inset_continues() {
+        let mut readers = Model::new(8).with_budget(18 * F);
+        let mut decoded = BTreeMap::new();
+        let main = |t| if t < 151 { 263 + t } else { 1047 + (t - 151) };
+        for t in 144..=151 {
+            let inset = 1800 + t;
+            let ahead = (1..=7).flat_map(|i| [main(t + i), inset + i]).collect();
+            let demand = [(0, vec![main(t), inset], ahead)];
+            let plan = plan_regions(&demand, readers.limit()).unwrap();
+            let posted = readers.post(plan.regions, (HashMap::from([(0, F)]), 0), Duration::ZERO);
+            readers.release(posted.dropped.0.iter().map(Fr::bytes).sum());
+            assert!(matches!(readers.admit(0), Admission::Ready { .. }));
+            drive(&mut readers, &mut decoded);
+            assert!(readers.resolve(&[(0, main(t)), (0, inset)]).is_some());
+            assert!(readers.resolve(&[(0, 1047)]).is_some(), "not ready at {t}");
+        }
+        let mut streams: Vec<_> = decoded.into_values().collect();
+        streams.sort();
+        assert_eq!(
+            streams,
+            [
+                (407..=413).chain(1047..=1054).collect::<Vec<_>>(),
+                (1944..=1958).collect(),
+            ]
+        );
+    }
+
+    #[test]
+    fn playback_does_not_prefetch_a_backward_cut_on_the_continuing_reader() {
+        for (ahead, end) in [
+            ([11, 89, 12, 88, 13, 87, 14, 86], 14),
+            ([11, 91, 12, 92, 13, 50, 14, 51], 14),
+            ([11, 91, 12, 92, 13, 93, 14, 50], 14),
+            ([11, 91, 12, 92, 51, 93, 50, 94], 12),
+        ] {
+            let (runs, _) = regions(&[10, 90], &ahead);
+            assert_eq!(runs[0].lookahead, (11..=end).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn an_evicted_outgoing_frame_defers_the_seek_until_the_next_plan() {
+        let mut readers = Model::new(8).with_budget(8 * F);
+        let demand = [(0, vec![10, 90], vec![11, 91, 50, 92])];
+        let plan = plan_regions(&demand, readers.limit()).unwrap();
+        let posted = readers.post(plan.regions, (HashMap::from([(0, F)]), 0), Duration::ZERO);
+        let id = posted.spawn[0].0;
+        assert!(matches!(readers.admit(0), Admission::Ready { .. }));
+        assert!(matches!(step_reader(&mut readers, id), Next::Open { .. }));
+        for expected in [10, 11] {
+            let Next::Decode {
+                at, version, bytes, ..
+            } = step_reader(&mut readers, id)
+            else {
+                panic!("expected frame {expected}");
+            };
+            assert_eq!(at, expected);
+            deliver_ok(&mut readers, id, 0, (at, version, bytes));
+        }
+        let Admission::Wait { evicted, .. } = readers.admit(6 * F) else {
+            panic!("the outgoing tail must make room");
+        };
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].value, frame(0, 11));
+        readers.release(F);
+        assert!(matches!(readers.admit(0), Admission::Ready { .. }));
+        assert!(walk(&mut readers, id, 0).is_empty());
+
+        let next = plan_regions(&demand, readers.limit()).unwrap();
+        readers.post(next.regions, (HashMap::from([(0, F)]), 0), Duration::ZERO);
+        assert!(matches!(readers.admit(0), Admission::Ready { .. }));
+        assert_eq!(walk(&mut readers, id, 0), [11, 50]);
     }
 
     /// R38 (review B F3, the reader limit): at P = 2, A requires 0 and 14

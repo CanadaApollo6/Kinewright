@@ -1,8 +1,8 @@
 # The two-layer cut in Blood
 
-**The main shot loses its head start when the inset reads the same asset.** The outgoing shot and inset occupy both readers. The scheduler sees the next shot seven pictures early, then drops it from every plan until the cut. In the slowest traced example the main reader went back to the same keyframe twice. The inset was ready well before the cut.
+**Blood can fetch the next shot before the cut while the inset keeps playing.** With Smear, the [median gap across the cut](#early-fetch-in-the-scheduler) fell from 66.5 to 38.8 ms at 720p and from 109.9 to 40.6 ms in the 1080p stress build. At 25 fps the target is 40 ms.
 
-## Where the next shot disappears
+## Where the original planner lost the next shot
 
 The [two-layer project](hardware.md#two-simultaneous-video-layers) cuts at picture 151, 6.04 seconds into a 25 fps timeline. The main video jumps from source frame 413 to 1047. The inset advances from 1950 to 1951. Both use one H.264 file.
 
@@ -14,7 +14,7 @@ In all three traces with one asset ID and the normal 1280 × 720 preview, the [1
 | Incoming shot | | 1047 | None |
 | Inset | 1944 | 1945–1951 | 1945–1951 |
 
-[The planner](../../../crates/kinewright-media/src/sched.rs#L700) puts required ranges first. To stay within [two readers per source](../../../crates/kinewright-media/src/sched.rs#L29), it attaches the third range to the second. That reader must move forward from 1944, so the planner discards 1047. The same thing happens at pictures 145 through 150. The global reader limit did not force a merge.
+The original planner put required ranges first. To stay within [two readers per source](../../../crates/kinewright-media/src/sched.rs#L29), it attached the third range to the second. That reader had to move forward from 1944, so the planner discarded 1047 at pictures 144 through 150. The global reader limit did not force a merge.
 
 ## How one seek turned into two
 
@@ -23,7 +23,7 @@ In trial `ts1` the main reader finished 413 about 307 ms before Blood submitted 
 | Time from submission of 150 | Event |
 | ---: | --- |
 | −10.1 ms | The main reader starts 1047 for picture 151. |
-| +63.5 ms | The [wait for 151 expires](../../../crates/kinewright-media/src/sched.rs#L2809). Playback next requests picture 153. |
+| +63.5 ms | The [wait for 151 expires](../../../crates/kinewright-media/src/sched.rs#L2834). Playback next requests picture 153. |
 | +64.8 ms | The reader returns 1047. The new plan needs 1049. |
 | +112.2 ms | After seeking again, both inputs for 153 are ready. |
 | +122.5 ms | Blood submits 153. Pictures 151 and 152 never appeared. |
@@ -38,15 +38,15 @@ We kept the path, file, timeline and transforms fixed. Giving only the inset [an
 
 In five pairs with the normal release build, the first keyframe response for the incoming shot moved from after picture 150 to after 137 or 138. The median gap across the cut fell from 47.0 to 41.7 ms. Neither configuration missed a picture from 126 through 177. Over that range, the median of each run's worst gap rose from 56.6 to 64.6 ms. We counted two gaps over 60 ms with one ID and three with separate IDs. Both configurations had a 68 ms gap between pictures 135 and 136.
 
-With separate IDs, Smear started six or seven streams per run and the readers sought four or five times. With one ID, Smear started two streams and the readers sought once. Only the separate-ID traces showed [thread rebalancing](../../../crates/kinewright-media/src/sched.rs#L1843) closing decoders when the target fell from eight threads to five and again as it recovered. Splitting the asset changes both the cache and thread allocation.
+With separate IDs, Smear started six or seven streams per run and the readers sought four or five times. With one ID, Smear started two streams and the readers sought once. Only the separate-ID traces showed [thread rebalancing](../../../crates/kinewright-media/src/sched.rs#L1849) closing decoders when the target fell from eight threads to five and again as it recovered. Splitting the asset changes both the cache and thread allocation.
 
-## Reusing the outgoing reader
+## Prototype with the outgoing reader
 
 In a disposable build we changed only how the planner handles two required ranges with one optional range strictly between them. We appended the optional frames to the earlier reader's lookahead, after its outgoing tail, and marked that range merged. The inset reader kept its own range. Both builds used the same asset ID and the [raised 1920-pixel preview limit](hardware.md#what-we-measured).
 
-The experiment shortened the gap across the cut in all six pairs without starting a third decoder. The first keyframe reply followed picture 150 on the current build and pictures 145 to 149 in the experiment. At 25 fps the target interval is 40 ms.
+The experiment shortened the gap across the cut in all six pairs without starting a third decoder. The first keyframe reply followed picture 150 on the original build and pictures 145 to 149 in the experiment. At 25 fps the target interval is 40 ms.
 
-| Six runs each, 1920 × 1080 | Current | Early fetch |
+| Six runs each, 1920 × 1080 | Original | Prototype |
 | --- | ---: | ---: |
 | Median gap across the cut | 119.2 ms | 40.8 ms |
 | Longest gap anywhere from 126 to 177 | 218.2 ms | 56.8 ms |
@@ -57,9 +57,33 @@ The experiment shortened the gap across the cut in all six pairs without startin
 
 In trial `m3`, even a 94.5 ms keyframe reply finished before picture 150. The cut took 45.9 ms. The median of each run's worst nearby gap also fell, from 119.2 to 52.2 ms. That checks whether the new assignment just moved the stall earlier.
 
-**I recommend keeping the two-reader limit.** Give the outgoing reader the intervening range once the last frames of the outgoing shot are in the cache. Before shipping, check that evictions and incomplete tails cannot make the reader seek back to finish the old shot. Test other source orderings, reverse playback, shared memory pressure and FFmpeg as well. This experiment covers one forward cut with Smear. We did not change the production scheduler or check pixel parity in the experimental build.
+## Early fetch in the scheduler
 
-## Reading the trials
+The [planner](../../../crates/kinewright-media/src/sched.rs#L716) now gives the main reader frames 408 through 413 and then 1047. The inset reader keeps frames 1945 through 1951. The reader limit, cache size and thread budget stay the same.
+
+The scheduler infers the cut from source times. It needs exactly three ranges, with only the middle one optional. The requests below the highest range must move forward in timeline order. The highest range needs at least as many future frames as the other two combined. A split of six main frames and five inset frames keeps the original plan. Relaxing that rule could make the main reader seek away for a backward cut on the inset.
+
+[Before decoding](../../../crates/kinewright-media/src/sched.rs#L1980), a reader with a combined plan checks for earlier outstanding frames. If the cache evicts an outgoing frame, the reader can defer the seek until the next plan. This check also applies to ranges that share a reader because of the global limit.
+
+We repeated the cut with [paired release builds](early.csv) on the same isolated Intel display. Each launch played the same project for nine seconds. We alternated which build played first in each pair. Only the stress builds raised the preview cap from 1280 to 1920 pixels.
+
+| Decoder and preview | Pairs | Median gap before | Median gap after | Missing before | Missing after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Smear 720p | 6 | 66.5 ms | 38.8 ms | 4 | 0 |
+| Smear 1080p | 6 | 109.9 ms | 40.6 ms | 9 | 0 |
+| FFmpeg 1080p | 4 | 56.5 ms | 34.0 ms | 3 | 0 |
+
+Smear crossed the cut faster in all 12 pairs. Its first keyframe reply for the next shot followed picture 150 in every control. With early fetch it followed picture 143 or 144 at 720p and pictures 145 through 148 at 1080p. Each early run used two Smear streams and one reader seek.
+
+We counted missing pictures from 126 through 177 across all runs in each group. With Smear, the worst gap in that range fell from 138.7 to 63.5 ms at 720p and from 153.9 to 54.0 ms at 1080p. Three gaps over 60 ms remained at 720p. Every 1080p Smear run still missed pictures 1 and 2 at startup.
+
+FFmpeg also crossed the cut faster in every pair. Its worst nearby gap fell from 129.0 to 54.8 ms. The two decoders ran in separate batches. The pairs compare scheduler versions within each batch.
+
+In a separate software Vulkan check, we compared pictures 143 through 155 at 1280 × 720 with a fresh synchronous render of each picture. All 13 matched byte for byte with each decoder. Both runs used two readers with no synchronous fallback.
+
+The controls used the same release libraries as the prototype study. The new library hashes start with `139bb2c7a2cd` at 720p and `598e78fba9d3` at 1080p. All 32 launches used direct textures with zero full-frame readbacks, uploads or synchronous fallback frames. The times measure editor submissions on the Intel UHD laptop. We did not measure physical display timing or the RTX 3090.
+
+## Reading the original trials
 
 The [trial table](layers.csv) follows launch order. We ran the [isolated Intel UHD setup](intel.md#isolated-display) on the laptop with Smear on the CPU, a private Weston display and virtual audio. The [1080p input](hardware.md#what-we-measured) was scaled from the practice edit. The primary RTX 3090 desktop was not tested. Times measure editor submissions. A physical display can show a different cadence.
 
