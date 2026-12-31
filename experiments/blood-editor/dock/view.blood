@@ -174,9 +174,12 @@ fn ruler(s: Editor, mut v: ui.View<Msg>, width: f32) {
     }
 }
 
-fn moves_with_selection(s: Editor, i: u64) -> bool {
-    let group = s.segments[s.selected - 1].group
-    i + 1 == s.selected || (group != 0 && group == s.segments[i].group)
+fn moves_with_selection(s: Editor, i: u64, grip: Grip) -> bool {
+    if i + 1 == s.selected { return true }
+    let selected = s.segments[s.selected - 1]
+    let c = s.segments[i]
+    selected.group != 0 && selected.group == c.group &&
+        (grip == .Body || (c.start == selected.start && c.span == selected.span))
 }
 
 fn drag_preview(s: Editor, mut v: ui.View<Msg>, lane: f32, unit: f32, w: f32, height: f32) {
@@ -185,7 +188,7 @@ fn drag_preview(s: Editor, mut v: ui.View<Msg>, lane: f32, unit: f32, w: f32, he
     let at = target.at.to_f32() * unit
     for i in 0u64..s.segments.len() {
         let c = s.segments[i]
-        if !moves_with_selection(s, i) { continue }
+        if !moves_with_selection(s, i, grab.grip) { continue }
         let y = RULER + lane * c.lane.to_f32() + 1.0
         let x = c.start.to_f32() * unit
         let end = (c.start + c.span).to_f32() * unit
@@ -240,7 +243,7 @@ fn timeline(s: Editor, mut v: ui.View<Msg>, width: f32, height: f32) {
                 let x = c.start.to_f32() * unit
                 let y = RULER + lane * c.lane.to_f32() + 1.0
                 let width = c.span.to_f32() * unit
-                if s.gesture is .Moving(_, _, _) && moves_with_selection(s, i) {
+                if s.gesture is .Moving(grab, _, _) && moves_with_selection(s, i, grab.grip) {
                     rect(mut v, x, y, std.num.max<f32>(1.0, width - 1.5), lane - 2.0, 0x353943, 3.0)
                     continue
                 }
@@ -304,6 +307,7 @@ fn draw(s: Editor, mut v: ui.View<Msg>) {
         v.key(.Char { ch: 'y' }, ui.Mods { cmd: true }, .Apply(.Redo))
         v.key(.Char { ch: 's' }, ui.Mods { cmd: true }, .Save)
         v.key(.Escape, ui.Mods {}, if s.closing { .Cancel } else { .Deselect })
+        v.key(.Escape, ui.Mods { shift: true }, .Abort)
         header(s, mut v)
         program(s, mut v, w, std.num.max<f32>(1.0, h - th - 145.0))
         transport(s, mut v, w)

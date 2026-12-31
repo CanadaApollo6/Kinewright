@@ -47,11 +47,18 @@ test "long drags bound the start and trims can only shorten to one frame" {
     clips.push(Segment { lane: 0, start: 20, span: 12, label: "" })
     let far: f32 = 1.0e30
     assert drop_target(clips, 1, .Body, -far, 1.0, 60, false).at == 0
-    assert drop_target(clips, 1, .Body, far, 1.0, 60, false).at == 59
+    assert drop_target(clips, 1, .Body, far, 1.0, 60, false).at == 60
     assert drop_target(clips, 1, .Start, far, 1.0, 60, false).at == 31
     assert drop_target(clips, 1, .End, -far, 1.0, 60, false).at == 21
     assert drop_target(clips, 1, .Start, -far, 1.0, 60, false).at == 20
     assert drop_target(clips, 1, .End, far, 1.0, 60, false).at == 32
+}
+
+test "a clip can snap after the last frame" {
+    let clips = Vec.new<Segment>()
+    clips.push(Segment { lane: 0, start: 0, span: 30, label: "" })
+    clips.push(Segment { lane: 0, start: 30, span: 30, label: "" })
+    assert drop_target(clips, 1, .Body, 118.0, 2.0, 60, true) == DropTarget { at: 60, snap: .Some(60) }
 }
 
 test "linked clips stop at the earliest start and never attract their own group" {
@@ -62,8 +69,8 @@ test "linked clips stop at the earliest start and never attract their own group"
     clips.push(Segment { lane: 2, start: 0, span: 12, label: "" })
     assert drop_target(clips, 2, .Body, -100.0, 2.0, 60, true) == DropTarget { at: 13 }
     clips.push(Segment { lane: 3, start: 20, span: 1, label: "", group: 9 })
-    assert drop_target(clips, 2, .Start, 8.0, 2.0, 60, true) == DropTarget { at: 20 }
-    assert drop_target(clips, 2, .End, -8.0, 2.0, 60, true) == DropTarget { at: 32 }
+    assert drop_target(clips, 2, .Start, 8.0, 2.0, 60, true) == DropTarget { at: 24 }
+    assert drop_target(clips, 2, .End, -8.0, 2.0, 60, true) == DropTarget { at: 28 }
 }
 
 test "either body edge snaps within six points and reports the aligned guide" {

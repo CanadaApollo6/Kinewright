@@ -21,19 +21,17 @@ fn drop_target(segments: Vec<Segment>, selected: u64, grip: Grip, dx: f32, unit:
     let c = segments[selected - 1]
     let end = c.start + c.span
     let earliest = c.start
-    let shortest = c.span
-    if c.group != 0 {
+    if grip == .Body && c.group != 0 {
         for member in segments {
             if member.group == c.group {
                 earliest = std.num.min(earliest, member.start)
-                shortest = std.num.min(shortest, member.span)
             }
         }
     }
     let (origin, low, high) = match grip {
-        .Body => (c.start, c.start - earliest, duration - 1)
-        .Start => (c.start, c.start, c.start + shortest - 1)
-        .End => (end, end - (shortest - 1), end)
+        .Body => (c.start, c.start - earliest, duration)
+        .Start => (c.start, c.start, end - 1)
+        .End => (end, c.start + 1, end)
     }
     let frames = (dx.to_f64().abs() / unit.to_f64()).round().to_u64()
     let at = if dx < 0.0 { origin - std.num.min(frames, origin - low) }
