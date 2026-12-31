@@ -52,19 +52,32 @@ The four normal 18-second runs (`t1`, `u1`, `v1`, `v4`) yielded 1,695 intervals 
 
 Across all 1,695 intervals, the 985 texture-view calls longer than 5 ms ended within 1 ms of the next composite's completion wait returning. A separate diagnostic launch (`u0`) logged the 307 program views taking over 3 ms inside wgpu’s device code across the entire capture. Every one spent over 3 ms in the Vulkan backend’s view creation call alone. This locates a wait without identifying a particular driver lock.
 
-Queue order changed from picture to picture. For each picture we checked whether the next composite’s submission had returned when Blood began submitting the window job. When that answer changed from no to yes, 32 of 341 intervals exceeded 60 ms. The reverse transition had 4 long gaps in 342 intervals. Only 14 of the 51 long gaps included a repeat draw of the previous picture at the new clock position.
+Queue order changed from picture to picture. For each picture we checked whether the next composite’s submission had returned when Blood began submitting the window job. When that answer changed from no to yes, 32 of 341 intervals exceeded 60 ms. The reverse transition had 4 long gaps in 342 intervals. Excluding intervals with a repeat draw of the previous picture at the new clock position left 23 of 305 and 4 of 298 respectively. Queue order still tracked long gaps even without those redraws.
 
 ## What the controls changed
 
-- **Reuse the sRGB views.** In two runs (`v2`, `v3`) the cache hit on all 848 measured positions. View calls over 5 ms vanished. Replacing the previous picture now took over 5 ms on 517 occasions, 516 ending within 1 ms of the next composite wait. The cache runs had 31 long gaps, compared with 29 in the surrounding normal runs.
+The four normal short runs had 9 to 18 long gaps each. We ran each timing control below once and the sRGB cache twice. The counts locate waits and give little precision about the size of a performance change.
+
+- **Reuse the sRGB views.** In two runs (`v2`, `v3`) the cache hit on all 848 measured positions. View calls over 5 ms vanished. Replacing the previous picture now took over 5 ms on 517 occasions, 516 ending within 1 ms of the next composite wait. The cache runs had 31 long gaps, compared with 29 in the surrounding normal runs. Each [picture still held a frame lease](../picture.rs#L31) with its own [uncached default view](../../../crates/kinewright-media/src/display.rs#L782). Dropping that view could account for the wait. The timer covered the [entire replacement](../bridge.rs#L234), so it cannot isolate that cost.
 - **Change the polling strategy.** Using nonblocking device polls while still waiting for completion (`t2`) left 19 long gaps. Sleeping 6 ms after publication (`t3`) left 25.
 - **Give the window first use of the queue.** In `u3`, the renderer waited until the window submitted that picture and the displayed position followed the picture during playback. No interval between window queue returns exceeded 60 ms, yet nine did by the return from present. The presentation call can still vary even with orderly submissions.
 
-## Why the rhythm repeats every four frames
+## How presentation amplifies the four-frame rhythm
 
 [Audio output](../../../crates/kinewright-media/src/audio.rs#L5879) advanced in 512-sample steps at 48 kHz throughout the four short normal runs. Each video frame spans 1,920 samples. [Rounding down to a frame](../../../crates/kinewright-media/src/clock.rs#L8) gives intervals of four, four, four and three callbacks. That produces about 42.7, 42.7, 42.7 and 32.0 ms before window work. No clock interval in the four normal short traces exceeded 60 ms.
 
-The same rhythm appears in the six optimized, uninstrumented [full runs](panels.md) with Smear and FFmpeg. Grouping by the ending picture's frame number modulo four gives the following counts. One interval spanning a skipped position in each thread group is excluded.
+The first three clock intervals are nearly equal. Their window intervals differ substantially. In the short queue-first run (`u3`), the time spent in `present()` varied with the ending frame number modulo four. Each phase covers 106 intervals. All values below are means in milliseconds.
+
+| Phase | Audio interval | Window queue interval | Time in `present()` | Change from prior call | Submitted interval |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 42.65 | 42.20 | 14.74 | +5.91 | 48.12 |
+| 2 | 42.64 | 42.55 | 12.26 | −2.49 | 40.06 |
+| 3 | 42.71 | 42.82 | 13.80 | +1.54 | 44.36 |
+| 0 | 32.00 | 32.44 | 8.83 | −4.98 | 27.47 |
+
+The change in present time accounts for nearly all the difference between the queue and Submitted intervals in this control. The trace does not explain why the presentation call itself varies by phase.
+
+The six optimized, uninstrumented [full runs](panels.md) with Smear and FFmpeg show a similar pattern in Submitted intervals. Those logs lack internal presentation timings. Each thread group excludes one interval spanning a skipped position.
 
 | Rendering threads | Adjacent intervals | Mean gap by phase 1, 2, 3, 0 (ms) | Gaps over 60 ms by phase |
 | ---: | ---: | --- | --- |
