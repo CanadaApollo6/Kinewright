@@ -3,7 +3,13 @@ mod picture;
 mod surface;
 
 use picture::Picture;
-use std::{cell::RefCell, env, path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    cell::RefCell,
+    env,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use crossbeam_channel::Receiver;
 use kinewright_core::{
@@ -21,7 +27,41 @@ struct Segment {
     name: String,
 }
 
+struct Cadence {
+    period: Duration,
+    max_wait: Duration,
+    deadline: Option<(i64, Instant)>,
+}
+
+impl Cadence {
+    fn new(fps: kinewright_core::Rational) -> Self {
+        let period =
+            Duration::from_secs_f64(f64::from(fps.denominator()) / f64::from(fps.numerator()));
+        let draw_budget = Duration::from_millis(16);
+        let max_wait = period
+            .saturating_sub(draw_budget)
+            .min(Duration::from_millis(24));
+        Self {
+            period,
+            max_wait,
+            deadline: None,
+        }
+    }
+
+    fn waiting(&mut self, frame: i64, now: Instant) -> bool {
+        let latest = now + self.max_wait;
+        let due = match self.deadline {
+            Some((last, due)) if frame == last => due,
+            Some((last, due)) if frame == last + 1 => (due + self.period).clamp(now, latest),
+            _ => latest,
+        };
+        self.deadline = Some((frame, due));
+        now < due
+    }
+}
+
 struct Player {
+    cadence: Option<Cadence>,
     picture: Option<Picture>,
     display: Option<DisplaySession>,
     gpu: GpuContext,
@@ -113,6 +153,9 @@ impl Player {
             segments.len()
         );
         Ok(Self {
+            cadence: (gpu.device.adapter_info().device_type == wgpu::DeviceType::Cpu
+                && display.is_some())
+            .then(|| Cadence::new(document.fps)),
             _admission: admission,
             media,
             frames,
@@ -158,7 +201,7 @@ impl Player {
             self.position = 0;
         }
         self.failed = false;
-        self.media.play(TimeCode(self.position));
+        self.start_audio();
         self.playing = true;
         if self.trace {
             eprintln!(
@@ -167,6 +210,13 @@ impl Player {
                 self.opened.elapsed().as_micros()
             );
         }
+    }
+
+    fn start_audio(&mut self) {
+        if let Some(cadence) = &mut self.cadence {
+            cadence.deadline = None;
+        }
+        self.media.play(TimeCode(self.position));
     }
 
     fn update(&mut self) -> bool {
@@ -202,7 +252,18 @@ impl Player {
             return false;
         }
         if self.playing {
-            self.position = self.media.position().0;
+            let at = self.media.position().0;
+            if !restart_audio
+                && at < self.document.duration.0 - 1
+                && let Some(cadence) = &mut self.cadence
+                && cadence.waiting(at, Instant::now())
+                && self.picture.as_ref().is_some_and(|p| {
+                    p.at.0 + 1 == at && p.stamp.is_current(stamp) && p.slot().is_some()
+                })
+            {
+                return false;
+            }
+            self.position = at;
         }
         if self.position >= self.document.duration.0 {
             if self.looping && !self.failed {
@@ -217,7 +278,7 @@ impl Player {
                 "Audio output stream failed. Reopening at frame {}",
                 self.position
             );
-            self.media.play(TimeCode(self.position));
+            self.start_audio();
             return false;
         }
         let latest = self
@@ -405,4 +466,34 @@ unsafe extern "C" fn kw_label(index: u64, dst: *mut u8, len: u64) -> u64 {
         unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), dst, n) };
         n as u64
     })
+}
+
+#[test]
+fn audio_steps_do_not_move_the_deadline_on_each_poll() {
+    let mut clock = Cadence::new(kinewright_core::Rational::new(25, 1).unwrap());
+    let start = Instant::now();
+    let mut waiting = |frame, ms| clock.waiting(frame, start + Duration::from_millis(ms));
+    for (frame, crossing) in [0, 43, 86, 128, 160].into_iter().enumerate() {
+        let frame = frame as i64;
+        let due = frame as u64 * 40 + 24;
+        assert!(waiting(frame, crossing));
+        assert!(waiting(frame, due - 1));
+        assert!(!waiting(frame, due));
+    }
+    assert!(!waiting(5, 230));
+    assert!(!waiting(5, 232));
+    assert!(waiting(6, 242));
+    assert!(!waiting(6, 266));
+}
+
+#[test]
+fn deadlines_follow_fractional_rates_and_leave_room_to_draw() {
+    let mut clock = Cadence::new(kinewright_core::Rational::new(30_000, 1_001).unwrap());
+    let start = Instant::now();
+    assert!(clock.waiting(0, start));
+    assert!(clock.waiting(1, start + Duration::from_millis(37)));
+    assert!(clock.waiting(1, start + Duration::from_micros(50_700)));
+    assert!(!clock.waiting(1, start + Duration::from_micros(50_740)));
+    let mut fast = Cadence::new(kinewright_core::Rational::new(120, 1).unwrap());
+    assert!(!fast.waiting(1, start));
 }

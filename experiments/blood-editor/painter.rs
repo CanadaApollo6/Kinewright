@@ -7,6 +7,11 @@ const QUAD_BYTES: usize = 80;
 const GLYPH_BYTES: usize = 32;
 const CLIP_BYTES: usize = 32;
 const IMAGE_BYTES: usize = 64;
+const QUAD_SHADOW_OFFSET: usize = 72;
+const UNSHADOWED_PAD: f32 = 2.0;
+const IMAGE_FLAGS_OFFSET: usize = 60;
+const INDEXED_CLIP: u8 = 32;
+const GLYPH_CLIP_OFFSET: usize = 28;
 
 #[repr(C)]
 pub(crate) struct Band {
@@ -28,6 +33,84 @@ pub(crate) struct Scene<'a> {
     pub atlas_rows: &'a [u8],
 }
 
+#[derive(Clone, Copy)]
+struct Bounds {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+
+impl Bounds {
+    fn rect(data: &[u8]) -> Option<Self> {
+        let [x, y, w, h] = bytemuck::pod_read_unaligned::<[f32; 4]>(data.get(..16)?);
+        (w > 0.0
+            && h > 0.0
+            && x.is_finite()
+            && y.is_finite()
+            && (x + w).is_finite()
+            && (y + h).is_finite())
+        .then_some(Self {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        })
+    }
+
+    fn outside(self, clip: &[u8]) -> bool {
+        Self::rect(clip).is_some_and(|other| {
+            other.right < self.left
+                || other.bottom < self.top
+                || other.left > self.right
+                || other.top > self.bottom
+        })
+    }
+}
+
+impl Scene<'_> {
+    fn timeline_is_separate(&self, first: &Band, second: &Band) -> bool {
+        let mut region = Bounds {
+            left: f32::INFINITY,
+            top: f32::INFINITY,
+            right: f32::NEG_INFINITY,
+            bottom: f32::NEG_INFINITY,
+        };
+        let start = first.quad_end as usize * QUAD_BYTES;
+        let end = second.quad_end as usize * QUAD_BYTES;
+        for quad in self.quads[start..end].as_chunks::<QUAD_BYTES>().0 {
+            let Some(rect) = Bounds::rect(quad) else {
+                return false;
+            };
+            if quad[QUAD_SHADOW_OFFSET..] != [0; 8] {
+                return false;
+            }
+            region.left = region.left.min(rect.left - UNSHADOWED_PAD);
+            region.top = region.top.min(rect.top - UNSHADOWED_PAD);
+            region.right = region.right.max(rect.right + UNSHADOWED_PAD);
+            region.bottom = region.bottom.max(rect.bottom + UNSHADOWED_PAD);
+        }
+        if first.program != 0
+            && (self.images[IMAGE_FLAGS_OFFSET] & INDEXED_CLIP != 0
+                || !region.outside(&self.images[16..]))
+        {
+            return false;
+        }
+        self.glyphs[..first.glyph_end as usize * GLYPH_BYTES]
+            .as_chunks::<GLYPH_BYTES>()
+            .0
+            .iter()
+            .all(|glyph| {
+                let slot =
+                    u16::from_le_bytes([glyph[GLYPH_CLIP_OFFSET], glyph[GLYPH_CLIP_OFFSET + 1]])
+                        as usize;
+                self.clips
+                    .get(slot * CLIP_BYTES..)
+                    .is_some_and(|clip| region.outside(clip))
+            })
+    }
+}
+
 struct Panels {
     view: wgpu::TextureView,
     inputs: PanelInputs,
@@ -36,21 +119,43 @@ struct Panels {
 #[derive(Default)]
 struct PanelInputs {
     viewport: (u32, u32, u32),
+    cached: u32,
     quads: Vec<u8>,
     clips: Vec<u8>,
 }
 
 impl PanelInputs {
-    fn changed(&mut self, scene: &Scene<'_>, count: u32) -> bool {
+    fn changed(&mut self, scene: &Scene<'_>, first: u32) -> bool {
         let viewport = (scene.width, scene.height, scene.scale.to_bits());
-        let quads = &scene.quads[..count as usize * QUAD_BYTES];
-        if self.viewport == viewport && self.quads == quads && self.clips == scene.clips {
-            return false;
-        }
+        let limit = match scene.bands {
+            [a, b, ..] if b.quad_end > first && scene.timeline_is_separate(a, b) => b.quad_end,
+            _ => first,
+        };
+        let quads = &scene.quads[..limit as usize * QUAD_BYTES];
+        let common = self
+            .quads
+            .as_chunks::<QUAD_BYTES>()
+            .0
+            .iter()
+            .zip(quads.as_chunks::<QUAD_BYTES>().0)
+            .take_while(|(old, new)| old == new)
+            .count() as u32;
+        let count = if self.quads == quads {
+            self.cached.max(first)
+        } else {
+            common.max(first)
+        };
+        let redraw = self.viewport != viewport
+            || self.clips != scene.clips
+            || self.cached != count
+            || common < count;
+        self.cached = count;
         self.viewport = viewport;
         quads.clone_into(&mut self.quads);
-        scene.clips.clone_into(&mut self.clips);
-        true
+        if redraw {
+            scene.clips.clone_into(&mut self.clips);
+        }
+        redraw
     }
 }
 
@@ -310,8 +415,9 @@ impl Painter {
             let panels = self
                 .panels
                 .get_or_insert_with(|| Panels::new(device, target.texture()));
-            q = first;
-            if panels.inputs.changed(scene, first) {
+            let redraw = panels.inputs.changed(scene, first);
+            q = panels.inputs.cached;
+            if redraw {
                 let mut pass = render_pass(&mut encoder, &panels.view, clear);
                 pass.set_pipeline(&self.quad_pipeline);
                 pass.set_bind_group(0, &bindings.quads, &[]);
@@ -395,4 +501,71 @@ fn panels_ignore_later_drawing_and_refresh_on_clip_or_view_changes() {
     scene.scale = 2.0;
     assert!(inputs.changed(&scene, 2));
     assert!(!inputs.changed(&scene, 2));
+}
+
+#[test]
+fn timeline_cache_stops_at_motion_and_respects_earlier_draws() {
+    let first = Band {
+        quad_end: 1,
+        glyph_end: 1,
+        program: 1,
+    };
+    let second = Band {
+        quad_end: 3,
+        glyph_end: 1,
+        program: 0,
+    };
+    let mut quads = [0; 3 * QUAD_BYTES];
+    let track = [64.0_f32, 300.0, 500.0, 100.0];
+    for quad in &mut quads.as_chunks_mut::<QUAD_BYTES>().0[1..] {
+        quad[..16].copy_from_slice(bytemuck::bytes_of(&track));
+    }
+    let mut image = [0; IMAGE_BYTES];
+    image[16..32].copy_from_slice(bytemuck::bytes_of(&[0.0_f32, 0.0, 600.0, 280.0]));
+    let mut clips = [0; 2 * CLIP_BYTES];
+    clips[..16].copy_from_slice(bytemuck::bytes_of(&[10.0_f32, 300.0, 48.0, 12.0]));
+    clips[CLIP_BYTES..][..16].copy_from_slice(bytemuck::bytes_of(&track));
+    let mut scene = Scene {
+        bands: &[first, second],
+        width: 600,
+        height: 400,
+        scale: 1.25,
+        quads: &quads,
+        glyphs: &[0; GLYPH_BYTES],
+        clips: &clips,
+        images: &image,
+        atlas_y: 0,
+        atlas_rows: &[],
+    };
+    let mut cache = PanelInputs::default();
+    assert!(cache.changed(&scene, 1));
+    let mut moving = quads;
+    moving[2 * QUAD_BYTES..][..4].copy_from_slice(&80_f32.to_ne_bytes());
+    scene.quads = &moving;
+    assert!(cache.changed(&scene, 1));
+    assert_eq!(cache.cached, 2);
+    scene.quads = &quads;
+    assert!(!cache.changed(&scene, 1));
+    assert!(!cache.changed(&scene, 1));
+    let mut glyph = [0; GLYPH_BYTES];
+    glyph[GLYPH_CLIP_OFFSET] = 1;
+    scene.glyphs = &glyph;
+    assert!(cache.changed(&scene, 1));
+    assert_eq!(cache.cached, 1);
+    scene.glyphs = &[0; GLYPH_BYTES];
+    scene.quads = &moving;
+    assert!(!cache.changed(&scene, 1));
+    scene.quads = &quads;
+    assert!(cache.changed(&scene, 1));
+    assert_eq!(cache.cached, 2);
+    let mut overlapping = image;
+    overlapping[16..32].copy_from_slice(bytemuck::bytes_of(&track));
+    scene.images = &overlapping;
+    assert!(cache.changed(&scene, 1));
+    assert_eq!(cache.cached, 1);
+    scene.images = &image;
+    let mut shadow = quads;
+    shadow[QUAD_BYTES + QUAD_SHADOW_OFFSET] = 1;
+    scene.quads = &shadow;
+    assert!(!scene.timeline_is_separate(&scene.bands[0], &scene.bands[1]));
 }
