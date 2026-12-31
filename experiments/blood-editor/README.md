@@ -17,6 +17,8 @@ Either end of a moving clip can snap to a cut on another clip. Hold Shift to tur
 | + or =, − | Zoom in or out. |
 | 0 | Fit the whole cut. |
 | Page Up, Page Down | Pan earlier or later without seeking. |
+| Up, Down | Jump to the previous or next clip edge across all tracks. |
+| Alt+Left, Alt+Right | Move the selected clip and its linked clips one frame earlier or later. |
 | S | Split at the playhead and select the right piece. |
 | I | Trim the start. Keep the frame under the playhead. |
 | O | Trim the end. Stop just before the playhead. |

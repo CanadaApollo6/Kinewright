@@ -1,0 +1,25 @@
+namespace dock
+
+@derive(Copy, Eq) enum Direction { Earlier, Later }
+
+fn edit_boundary(s: Editor, direction: Direction) -> u64 {
+    let target = if direction == .Earlier { 0u64 } else { s.duration - 1 }
+    for c in s.segments {
+        for edge in [c.start, c.start + c.span] {
+            match direction {
+                .Earlier => if edge < s.at && edge > target { target = edge }
+                .Later => if edge > s.at && edge < target { target = edge }
+            }
+        }
+    }
+    target
+}
+
+fn nudge_target(s: Editor, direction: Direction) -> Option<u64> {
+    if s.selected == 0 { return .None }
+    let start = s.segments[s.selected - 1].start
+    match direction {
+        .Earlier => (try start.checked_sub(1)).ok()
+        .Later => (try start.checked_add(1)).ok()
+    }
+}

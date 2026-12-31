@@ -48,6 +48,7 @@ extern service Copies {
 @derive(Copy, Eq) enum Msg {
     Toggle, Mute, Repeat, First, Back, Forward, Last,
     Zoom(bool, ZoomAnchor), Fit, Pan(f32), Overview(f32, f32),
+    SeekBoundary(Direction), Nudge(Direction),
     Press(f32, f32, f32), Drag(f32, f32, bool), Release(f32, bool), Abort,
     Apply(Change), Deselect, Save, Cancel, Discard
 }
@@ -252,6 +253,8 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies } {
             s.viewport = .Window(first, r.span)
             s.gesture = .Panning(offset)
         }
+        .SeekBoundary(direction) => Media.seek(edit_boundary(s, direction))
+        .Nudge(direction) => if nudge_target(s, direction) is .Some(at) { apply(mut s, .MoveTo, at) }
         .Press(x, width, row) => press(mut s, x, width, row)
         .Drag(x, width, snap) => {
             if s.gesture is .Scrub(_) { Media.seek(pick_frame(visible(s.viewport, s.duration), x, width)) }
@@ -276,7 +279,7 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies } {
     s.at = Media.position()
     s.playing = Media.playing() == 1u64
     match msg {
-        .First | .Last | .Back | .Forward | .Toggle => s.viewport = follow_view(s.viewport, s.duration, s.at)
+        .First | .Last | .Back | .Forward | .SeekBoundary(_) | .Toggle => s.viewport = follow_view(s.viewport, s.duration, s.at)
         _ => {}
     }
     true

@@ -1,0 +1,56 @@
+namespace dock
+
+test "edit jumps skip shared cuts and visit starts and ends across lanes" {
+    let s = Editor {
+        project: "", width: 640, height: 360, duration: 60, num: 25, den: 1,
+        lanes: [false, true], image: ui.ImageId.none(), selected: 1, at: 30,
+        segments: [
+            Segment { lane: 0, start: 10, span: 20, label: "" },
+            Segment { lane: 0, start: 30, span: 30, label: "" },
+            Segment { lane: 1, start: 5, span: 15, label: "" },
+            Segment { lane: 1, start: 30, span: 12, label: "" }
+        ]
+    }
+    assert edit_boundary(s, .Earlier) == 20
+    assert edit_boundary(s, .Later) == 42
+    s.at = 20
+    assert edit_boundary(s, .Earlier) == 10
+    assert edit_boundary(s, .Later) == 30
+    s.at = 8
+    assert edit_boundary(s, .Earlier) == 5
+    assert edit_boundary(s, .Later) == 10
+    s.at = 5
+    assert edit_boundary(s, .Earlier) == 0
+    s.at = 42
+    assert edit_boundary(s, .Later) == 59
+    s.at = 59
+    assert edit_boundary(s, .Later) == 59
+}
+
+test "nudges target the selected start even when its link and the playhead are earlier" {
+    let s = Editor {
+        project: "", width: 640, height: 360, duration: 40, num: 25, den: 1,
+        lanes: [false, true], image: ui.ImageId.none(), at: 7,
+        segments: [
+            Segment { lane: 0, start: 10, span: 30, label: "", group: 1 },
+            Segment { lane: 1, start: 20, span: 20, label: "", group: 1 }
+        ]
+    }
+    assert nudge_target(s, .Earlier) == .None
+    assert nudge_target(s, .Later) == .None
+    s.selected = 2
+    assert nudge_target(s, .Earlier) == .Some(19)
+    assert nudge_target(s, .Later) == .Some(21)
+}
+
+test "a one-frame timeline clamps jumps and only nudges right" {
+    let s = Editor {
+        project: "", width: 640, height: 360, duration: 1, num: 25, den: 1,
+        lanes: [false], image: ui.ImageId.none(), selected: 1,
+        segments: [Segment { lane: 0, start: 0, span: 1, label: "" }]
+    }
+    assert edit_boundary(s, .Earlier) == 0
+    assert edit_boundary(s, .Later) == 0
+    assert nudge_target(s, .Earlier) == .None
+    assert nudge_target(s, .Later) == .Some(1)
+}
