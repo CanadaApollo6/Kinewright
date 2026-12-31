@@ -57,6 +57,8 @@ use crate::{
 };
 
 const WORKER_TICK: Duration = Duration::from_millis(5);
+#[cfg(feature = "blood-smear")]
+const PREROLL_LIMIT: Duration = Duration::from_millis(60);
 
 /// How often a waiting agent request checks its caller's `AgentCancel`.
 const AGENT_CANCEL_POLL: Duration = Duration::from_millis(10);
@@ -3840,15 +3842,20 @@ impl Worker {
     /// R-1: a job carries the stamp of the control or request that posts
     /// it, bound to the scene current at that stamp.
     fn post(&self, kind: JobKind, stamp: FrameStamp) {
-        if let Err(error) = self.started() {
-            self.lane.lock().failures.push((stamp, error));
-            return;
-        }
-        let job = TransportJob {
+        self.post_job(TransportJob {
             kind,
             stamp,
             scene: self.scene(),
-        };
+            #[cfg(feature = "blood-smear")]
+            preroll: None,
+        });
+    }
+
+    fn post_job(&self, job: TransportJob) {
+        if let Err(error) = self.started() {
+            self.lane.lock().failures.push((job.stamp, error));
+            return;
+        }
         self.lane.post(Some(job));
     }
 
@@ -4121,8 +4128,25 @@ impl Worker {
             &self.document,
             Arc::clone(&self.meter),
         ));
-        match self.open_audio(from, &mix_meters) {
+        match self.prepare_audio(from, &mix_meters) {
             Ok(runtime) => {
+                let preroll = cfg!(feature = "blood-smear")
+                    && runtime.is_some()
+                    && self.legacy_media.is_some()
+                    && !self.playing
+                    && from == TimeCode::ZERO
+                    && self.document.duration.0 > 1;
+                #[cfg(feature = "blood-smear")]
+                if preroll {
+                    self.preroll(stamp);
+                }
+                if let Some(audio) = &runtime
+                    && let Err(error) = audio.play()
+                {
+                    drop(runtime);
+                    self.fail(error);
+                    return;
+                }
                 self.install_mix_meters(mix_meters);
                 self.audio = runtime;
                 self.playing = true;
@@ -4131,7 +4155,9 @@ impl Worker {
                 let now = Instant::now();
                 (self.lane.settle()).begin(now, from.0, frame_ms, end, stamp.epoch);
                 self.emit(MediaEvent::PlaybackStateChanged(PlaybackState::Playing));
-                self.post(JobKind::Playback { from }, stamp);
+                if !preroll {
+                    self.post(JobKind::Playback { from }, stamp);
+                }
             }
             Err(MediaError::MediaReadTemporarilyUnavailable) => {
                 self.playing = false;
@@ -4141,9 +4167,9 @@ impl Worker {
         }
     }
 
-    /// The running audio for `from`; `None` only under the cheap I8 model's
+    /// The buffered audio for `from`; `None` only under the cheap I8 model's
     /// fake audio, whose clock the model advances itself.
-    fn open_audio(
+    fn prepare_audio(
         &mut self,
         from: TimeCode,
         mix_meters: &Arc<MixMeters>,
@@ -4165,8 +4191,30 @@ impl Worker {
         let mut runtime = self.audio_for_position(from, Arc::clone(mix_meters))?;
         let meter = (self.loudness).begin(from, runtime.sample_rate(), runtime.channels(), fps)?;
         runtime.fill(meter)?;
-        runtime.play()?;
         Ok(Some(runtime))
+    }
+
+    #[cfg(feature = "blood-smear")]
+    fn preroll(&self, stamp: FrameStamp) {
+        let (done, picture) = bounded(1);
+        self.post_job(TransportJob {
+            kind: JobKind::Playback {
+                from: TimeCode::ZERO,
+            },
+            stamp,
+            scene: self.scene(),
+            preroll: Some(done),
+        });
+        let mut wake = crossbeam_channel::Select::new();
+        wake.recv(&picture);
+        wake.recv(&self.control_rx);
+        let deadline = Instant::now() + PREROLL_LIMIT;
+        while stamp.is_current(self.lock_coalesced().latest) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || wake.ready_timeout(left.min(WORKER_TICK)).is_ok() {
+                break;
+            }
+        }
     }
 
     /// PF1 V-2 (review B F2): a pause that arrives once the programme has
@@ -5930,6 +5978,37 @@ mod tests {
             Arc::new(AtomicI32::new(0)),
         );
         (worker, events_rx)
+    }
+
+    #[cfg(feature = "blood-smear")]
+    #[test]
+    fn blood_starts_the_preview_and_times_out_before_audio_advances() {
+        let (mut worker, _events) = test_worker();
+        let audio = SimulatedAudio::stepped();
+        worker.output_device = OutputDevice::Simulated(audio.clone());
+        worker.document = Arc::new(crate::perf_fixtures::title_card((64, 64), 3));
+        worker.legacy_media = fixture_grant();
+        worker.clock.set_fps(worker.document.fps);
+        let (_controls, worker_rx) = unbounded();
+        worker.control_rx = worker_rx;
+        let (started, launch) = bounded(1);
+        let probe = audio.clone();
+        *worker.preview.get_mut() = PreviewThread::Unstarted(Box::new(move || {
+            assert!(!probe.advance(1), "audio started before the preview");
+            assert!(probe.buffered_frames() > 0);
+            started.send(Instant::now()).unwrap();
+            Ok(thread::spawn(|| {}))
+        }));
+
+        worker.start_playback(TimeCode::ZERO, FrameStamp::default());
+
+        assert!(launch.try_recv().unwrap().elapsed() >= PREROLL_LIMIT);
+        assert!(
+            audio.advance(1),
+            "audio must start even if no picture arrives"
+        );
+        assert_eq!(worker.lane.lock().version, 1);
+        worker.shut_down();
     }
 
     /// E-2 / H-7: the preview thread starts with the first job; a spawn

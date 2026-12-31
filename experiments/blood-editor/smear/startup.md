@@ -6,7 +6,7 @@ The logs from the [earlier release trials](early.csv) show the same jump before 
 
 ## One late render costs two pictures
 
-Picture 0 is already visible when Play starts. The [worker](../../../crates/kinewright-media/src/engine.rs#L4124) starts audio, then requests playback from 0. The preview renders 0 again for the new playback epoch. Here is the first [traced start](startup.csv) (`d1`), timed from the Play request.
+Picture 0 is already visible when Play starts. In the original build, the worker started audio before requesting playback from 0. The preview rendered 0 again for the new playback session. Here is the first [traced start](startup.csv) (`d1`), timed from the Play request.
 
 | Time | Event |
 | ---: | --- |
@@ -21,13 +21,13 @@ Picture 0 is already visible when Play starts. The [worker](../../../crates/kine
 
 The [audio callback](../../../crates/kinewright-media/src/audio.rs#L5879) counts samples handed to the output. At 48 kHz, [picture 2 begins](../../../crates/kinewright-media/src/clock.rs#L8) at 3,840 samples. The virtual device took two 512-sample chunks almost immediately and crossed the boundary on the eighth callback at 4,096. That left about 60 ms from audio startup. These timestamps cannot tell us when a listener heard the sound.
 
-The [preview](../../../crates/kinewright-media/src/preview.rs#L2549) discards a completed picture when the clock has passed it. Then the [scheduler](../../../crates/kinewright-media/src/preview.rs#L2488) takes the later of the next sequential picture and the clock plus its lead. In all six baseline traces, the clock was 2 and the lead was one picture. The scheduler went straight to 3. Blood never received 1, and the preview never tried to render 2.
+The [preview](../../../crates/kinewright-media/src/preview.rs#L2552) discards a completed picture when the clock has passed it. Then the [scheduler](../../../crates/kinewright-media/src/preview.rs#L2490) takes the later of the next sequential picture and the clock plus its lead. In all six baseline traces, the clock was 2 and the lead was one picture. The scheduler went straight to 3. Blood never received 1, and the preview never tried to render 2.
 
 ## Where the time went
 
 With normal scheduling, getting the inputs for 1 took a median 5.4 ms. Submitting the commands took 39.5 ms, followed by 9.0 ms [waiting for GPU completion and mapping the validity flags](../../../crates/kinewright-media/src/display.rs#L585). The next render spent just 0.16 ms submitting commands. These medians come from a separate build with compositor timestamps.
 
-In six alternating pairs, we also enabled [lookahead while paused](../../../crates/kinewright-media/src/preview.rs#L1731). The input wait fell to 0.14 ms. Render completion moved from a median 10.3 ms late to 10.6 ms early relative to the audio clock reaching 2. All six published 1, but Blood still submitted it after the clock reached 2 in four runs. This experiment moved some work before Play and also changed submission time.
+In six alternating pairs, we also enabled [lookahead while paused](../../../crates/kinewright-media/src/preview.rs#L1733). The input wait fell to 0.14 ms. Render completion moved from a median 10.3 ms late to 10.6 ms early relative to the audio clock reaching 2. All six published 1, but Blood still submitted it after the clock reached 2 in four runs. This experiment moved some work before Play and also changed submission time.
 
 We then restored normal scheduling and measured the Vulkan call inside `wgpu-core` 29.0.4, in `Queue::submit`. We read the Intel driver's total and resident memory counters immediately before and after `self.raw().submit`, outside the timed interval. The baseline used the default `MemoryHints::Performance`. In the paired runs we changed only that hint to `MemoryUsage`.
 
@@ -45,7 +45,7 @@ The large allocation already existed when the call began. The stall coincided wi
 
 We ran another six alternating pairs with Smear. With default allocation, the first new picture was 3 in all six runs, a median 143.7 ms after Play. With smaller blocks it was 1 in all six, a median 90.2 ms after Play. Both FFmpeg pairs showed the same change in picture order.
 
-There was still a visible timing risk. In three of the six Smear starts with smaller blocks, the clock already read 2 when the editor submitted 1. The gap from 1 to 2 was only 13.7–20.9 ms across the six starts. The next test should prepare the first changing picture before starting audio, then check both the time from Play and the spacing of the first few submissions. Moving a stall into the Play button would still cost the viewer time.
+There was still a visible timing risk. In three of the six Smear starts with smaller blocks, the clock already read 2 when the editor submitted 1. The gap from 1 to 2 was only 13.7–20.9 ms across the six starts. We next [prepared picture 1 before starting audio](#preparing-picture-1-before-audio-starts) and measured both the delay after Play and the opening gap.
 
 ## Reproducing the comparison
 
@@ -80,3 +80,38 @@ At 1080p the first change came sooner in every pair. For Smear the median time f
 At 720p both settings kept both pictures. Smear took longer after Play in five of six pairs with smaller blocks, and picture 1 arrived late twice. The clearest benefit here was the lower resident memory.
 
 We scored eight seconds for Smear and two for FFmpeg, with one extra second to catch late submissions. Six runs each submitted one expected picture after the cutoff (`after_window`). No run skipped a position after picture 2 within the tested range. All 24 Smear runs crossed the cut at 151. All 48 runs used shared textures with zero full-frame readbacks or uploads. These short tests leave sustained playback and other GPUs, including the RTX 3090, unmeasured.
+
+## Preparing picture 1 before audio starts
+
+When Blood starts from rest at picture 0, the [worker](../../../crates/kinewright-media/src/engine.rs#L4131) opens the audio stream and fills its buffer. It then posts one playback request. The [preview](../../../crates/kinewright-media/src/preview.rs#L2492) renders 0 again for the new playback session and targets picture 1 while the clock still reads 0 or 1. Once the clock passes 1, the scheduler can skip ahead again. The [clock check](../../../crates/kinewright-media/src/preview.rs#L2552) still keeps 1 off screen until the audio clock reaches it.
+
+The [worker waits](../../../crates/kinewright-media/src/engine.rs#L4198) for that render attempt to finish before it starts audio. The wait has a 60 ms limit. A pending control, a newer request or a failed renderer can end it sooner. The worker still handles controls in issue order. A Pause during the wait can therefore follow a brief audio start. Audio setup takes additional time before this wait begins. The ordinary editor build, starts away from zero and one-picture projects skip this step.
+
+We tried rendering while the audio buffer filled. In four 1080p diagnostic runs, the buffer took 55–93 ms to fill including opening the stream. Filling it first took 25–41 ms, followed by 37–44 ms to prepare the picture. Two of those renders exceeded the original 40 ms budget. These short trials helped choose the order and wait limit.
+
+In six separate 1080p timing runs, three per decoder, we logged the render signal just before calling Play on the audio stream. In all six the signal arrived with the clock at 0, and Blood submitted picture 1 at clock 1. The interval from filling the audio buffer to calling Play ranged from 31.9 to 40.3 ms. None reached the timeout.
+
+For the [paired release runs](preroll.csv), we kept the smaller allocations on both builds. We compared `dbdfde17` with the new startup order on the same [two-layer 25 fps cut](hardware.md#what-we-measured) and [isolated Intel display](intel.md#isolated-display) with virtual audio. Each pair used fresh processes and the same decoder, resolution and helper binaries. We alternated which build went first. Only the 1080p stress builds raised the normal 720p preview limit.
+
+Blood submitted picture 1 while the audio clock still read 1 in 19 of 24 starts before the change and 24 of 24 with it. Both builds submitted pictures 1 and 2 in every run. Preparing the picture delayed audio startup. Measured from Play, picture 1 arrived later in 19 pairs and picture 2 arrived later in all 24. The median increases across the paired differences were 21.3 ms and 27.0 ms respectively. At 1080p, the median delay for picture 2 reached 47.4 ms with Smear and 49.9 ms with FFmpeg.
+
+Each row compares six runs before and six after. Times are medians of editor submissions. The final column measures each gap's absolute distance from the 40 ms target before taking the median.
+
+| Preview | Decoder | 1 on time | Play to 1 (ms) | 1 to 2 (ms) | Absolute error (ms) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1080p | Smear | 4/6 → 6/6 | 84.9 → 109.6 | 27.0 → 42.8 | 13.0 → 2.8 |
+| 1080p | FFmpeg | 6/6 → 6/6 | 74.4 → 113.5 | 30.8 → 47.5 | 9.2 → 7.5 |
+| 720p | Smear | 5/6 → 6/6 | 65.7 → 90.7 | 38.7 → 38.9 | 2.4 → 6.6 |
+| 720p | FFmpeg | 4/6 → 6/6 | 79.8 → 74.3 | 29.4 → 40.2 | 10.6 → 3.7 |
+
+The clearest gain was at 1080p with Smear. Five of six opening gaps moved closer to 40 ms, though the longest gap between pictures 1 and 2 reached 57.8 ms. At 720p with Smear, the median gap barely changed and individual gaps varied more. At 1080p with FFmpeg, waiting cost time in all six pairs with no improvement in the on-time count.
+
+We scored eight seconds after Play for Smear and two for FFmpeg, then checked one extra second. With the later start, 32 expected pictures in 23 runs arrived beyond the cutoff, up from three pictures in three runs. Every position appeared in the extended logs. All 24 Smear runs crossed the cut at picture 151. From picture 25 onward, the median of per-run 95th-percentile gaps was 48.3 ms before and 48.0 ms after. These trials show no clear change in sustained pacing.
+
+All 48 runs used shared textures without full-frame readbacks or uploads. We used editor submission timestamps on the Intel laptop. The engine starts measuring clock stalls when it opens the stream, and it can count the time picture 0 stays visible before audio starts. Both counters can therefore include startup time. Physical display timing, audible output and the RTX 3090 remain untested.
+
+### Reading the trial logs
+
+Pair the rows in [preroll.csv](preroll.csv) by the trial name before the final `-before` or `-after`. Subtract the timestamp of `Play 0` from the first `Submitted` timestamp for each of pictures 1 and 2 in epoch 2. The CSV records those intervals in microseconds and the audio clock in picture numbers. Subtract `first_us` from `second_us` for the opening gap. Use [frame_pacing.py](frame_pacing.py) with `--seconds 8` for Smear or `--seconds 2` for FFmpeg to score the rest of each log. Each row includes the SHA-256 of its player log.
+
+The release libraries had SHA-256 prefixes `fd6bea84d665` and `3281f7dfca5d` before and after at 1080p, and `c768ec3a50a8` and `557229f9190b` at 720p.

@@ -216,6 +216,8 @@ pub(crate) struct TransportJob {
     pub(crate) kind: JobKind,
     pub(crate) stamp: FrameStamp,
     pub(crate) scene: Scene,
+    #[cfg(feature = "blood-smear")]
+    pub(crate) preroll: Option<Sender<()>>,
 }
 
 pub(crate) enum AgentWork {
@@ -2484,8 +2486,14 @@ impl Preview {
         let lead = lead_frames(self.render_ewma_ms, frame_ms);
         // Amendment R37: the first target is `from` (the clock's frame if it
         // already passed it), not clock + lead.
-        let ahead = if first { 0 } else { lead };
-        let target = (self.clock.position().0 + ahead).max(self.next_at);
+        let clock = self.clock.position().0;
+        let target = (clock + if first { 0 } else { lead }).max(self.next_at);
+        #[cfg(feature = "blood-smear")]
+        let target = if job.preroll.is_some() && self.next_at == 1 && clock <= 1 {
+            1
+        } else {
+            target
+        };
         if target >= document.duration.0 {
             self.parked = Some(version);
             return Err(Attempt::Parked);
@@ -2501,6 +2509,12 @@ impl Preview {
             since: started,
         };
         let rendered = self.render_transport(&job.scene, at, &terms);
+        #[cfg(feature = "blood-smear")]
+        if let Some(done) = &job.preroll
+            && (target == 1 || matches!(rendered, Err(Halt::Failed(_) | Halt::Superseded)))
+        {
+            let _ = done.try_send(());
+        }
         let took = started.elapsed().as_secs_f64() * 1_000.0;
         self.render_ewma_ms = if self.render_ewma_ms == 0.0 {
             took
@@ -2776,7 +2790,13 @@ pub(crate) mod tests {
             lut,
             generation: 1,
         };
-        TransportJob { kind, stamp, scene }
+        TransportJob {
+            kind,
+            stamp,
+            scene,
+            #[cfg(feature = "blood-smear")]
+            preroll: None,
+        }
     }
 
     type StatsReply = Receiver<Result<CacheStats, MediaError>>;
@@ -3027,6 +3047,58 @@ pub(crate) mod tests {
         assert!(frames.try_recv().is_err(), "nothing published");
         lane.shut_down();
         join_within(thread);
+    }
+
+    #[cfg(feature = "blood-smear")]
+    #[test]
+    fn preroll_prepares_picture_one_but_waits_for_its_clock() {
+        let clock = Arc::new(SharedClock::new());
+        let (mut preview, frames) = test_preview(Arc::clone(&clock));
+        preview.faults.fake_render.store(true, Ordering::Release);
+        preview.faults.step_hold.store(true, Ordering::Release);
+        let document = Arc::new(title_card((64, 64), 10));
+        clock.set_fps(document.fps);
+        let mut playback = job(
+            &document,
+            JobKind::Playback {
+                from: TimeCode::ZERO,
+            },
+            stamp(2, 1),
+        );
+        let (ready, receiver) = bounded(1);
+        playback.preroll = Some(ready);
+        preview.lane.post(Some(playback));
+        let Some(Work::Playback(playback, version)) = preview.next_work(false) else {
+            panic!()
+        };
+
+        assert_eq!(preview.run_playback(&playback, version), Attempt::Published);
+        assert_eq!(frames.try_recv().unwrap().at, TimeCode::ZERO);
+        assert!(receiver.is_empty());
+        preview.render_ewma_ms = 60.0;
+        assert_eq!(preview.run_playback(&playback, version), Attempt::Pending);
+        assert_eq!(receiver.try_recv(), Ok(()));
+        assert!(frames.is_empty());
+        clock.set_frame(TimeCode(1));
+        assert_eq!(preview.run_playback(&playback, version), Attempt::Published);
+        assert_eq!(frames.try_recv().unwrap().at, TimeCode(1));
+        assert!(receiver.is_empty());
+
+        clock.set_frame(TimeCode::ZERO);
+        preview.reset_cursor();
+        preview.faults.fake_render.store(false, Ordering::Release);
+        *preview.faults.unpublished_until.lock().unwrap() =
+            Some(Instant::now() + Duration::from_secs(60));
+        assert_eq!(
+            preview.run_playback(&playback, version),
+            Attempt::Dropped { agent: false }
+        );
+        assert!(receiver.is_empty());
+        preview.faults.fake_render.store(true, Ordering::Release);
+        preview.render_ewma_ms = 60.0;
+        clock.set_frame(TimeCode(5));
+        assert_eq!(preview.run_playback(&playback, version), Attempt::Pending);
+        assert_eq!(preview.held.as_ref().unwrap().frame.at, TimeCode(7));
     }
 
     /// Amendment R37 (start-up): playback's first target is its start
