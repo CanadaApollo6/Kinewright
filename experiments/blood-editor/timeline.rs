@@ -6,7 +6,10 @@ use kinewright_core::{
 };
 use kinewright_project::{bundle::BundleWriteAdmission, serialize_project_document};
 
-use crate::cut::{self, Edit};
+use crate::{
+    clipboard::Clipboard,
+    cut::{self, Edit},
+};
 
 pub(super) struct Segment {
     id: ClipId,
@@ -51,6 +54,7 @@ pub(super) struct Timeline {
     saved: Arc<Document>,
     history: Option<History>,
     selected: Option<ClipId>,
+    clipboard: Option<Clipboard>,
     pub segments: Vec<Segment>,
 }
 
@@ -62,6 +66,7 @@ impl Timeline {
             saved: document,
             history: None,
             selected: None,
+            clipboard: None,
         }
     }
 
@@ -95,8 +100,7 @@ impl Timeline {
             .map_or(0, |i| i + 1)
     }
 
-    fn edit_target(&self) -> Result<ClipId, String> {
-        let clip = self.selected.ok_or("Select a clip")?;
+    fn editable(&self) -> Result<&Document, String> {
         let doc = self.document();
         if !doc.lut_assets.is_empty()
             || !doc.model_assets.is_empty()
@@ -104,22 +108,37 @@ impl Timeline {
         {
             return Err("External project assets require the original editor".into());
         }
-        Ok(clip)
+        Ok(doc)
     }
 
-    pub fn edit(&mut self, edit: Edit, at: TimeCode) -> Result<(), String> {
-        let (operations, selected) = cut::plan(self.document(), self.edit_target()?, at, edit)?;
-        self.apply(operations)?;
-        self.selected = Some(selected);
+    pub fn copy(&mut self) -> Result<(), String> {
+        let clip = self.selected.ok_or("Select a clip")?;
+        self.clipboard = Some(Clipboard::copy(self.editable()?, clip)?);
         Ok(())
     }
 
-    pub fn delete(&mut self, ripple: bool) -> Result<(), String> {
-        let operations = cut::delete(self.document(), self.edit_target()?, ripple)?;
-        self.apply(operations)
+    pub fn paste(&mut self, at: TimeCode) -> Result<(), String> {
+        let clipboard = self.clipboard.as_ref().ok_or("No clips copied")?;
+        let (operations, selected) = clipboard.plan(self.editable()?, at)?;
+        self.apply(operations, Some(selected))
     }
 
-    fn apply(&mut self, operations: Vec<Operation>) -> Result<(), String> {
+    pub fn edit(&mut self, edit: Edit, at: TimeCode) -> Result<(), String> {
+        let clip = self.selected.ok_or("Select a clip")?;
+        let (operations, selected) = cut::plan(self.editable()?, clip, at, edit)?;
+        self.apply(operations, Some(selected))
+    }
+
+    pub fn delete(&mut self, ripple: bool) -> Result<(), String> {
+        let clip = self.selected.ok_or("Select a clip")?;
+        self.apply(cut::delete(self.editable()?, clip, ripple)?, None)
+    }
+
+    fn apply(
+        &mut self,
+        operations: Vec<Operation>,
+        selected: Option<ClipId>,
+    ) -> Result<(), String> {
         if self.history.is_none() {
             self.history = Some(
                 History::new(
@@ -130,11 +149,14 @@ impl Timeline {
                 .map_err(|e| e.to_string())?,
             );
         }
-        self.execute(Command::DoBatch(operations))
+        self.execute(Command::DoBatch(operations))?;
+        self.selected = selected;
+        Ok(())
     }
 
     pub fn execute(&mut self, command: Command) -> Result<(), String> {
         let history = self.history.as_mut().ok_or("No edits")?;
+        let before = history.document().clone();
         history.execute(command).map_err(|e| match e {
             Error::Batch(BatchError::OperationFailed { error, .. }) => match error {
                 OpError::ClipOverlap { .. } => "Clips would overlap".into(),
@@ -142,6 +164,8 @@ impl Timeline {
             },
             _ => e.to_string(),
         })?;
+        self.clipboard
+            .take_if(|copy| !copy.clips.same_after(&before, history.document(), None));
         self.segments = segments(history.document());
         self.selected = self
             .selected

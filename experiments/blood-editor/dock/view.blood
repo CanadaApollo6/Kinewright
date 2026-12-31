@@ -362,6 +362,8 @@ fn draw(s: Editor, mut v: ui.View<Msg>) {
         v.key(.Char { ch: 'g' }, ui.Mods {}, .Apply(.MoveTo))
         v.key(.Delete, ui.Mods {}, .Apply(.Delete))
         v.key(.Delete, ui.Mods { shift: true }, .Apply(.RippleDelete))
+        v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .Apply(.Copy))
+        v.key(.Char { ch: 'v' }, ui.Mods { cmd: true }, .Apply(.Paste))
         v.key(.Char { ch: 'z' }, ui.Mods { cmd: true }, .Apply(.Undo))
         v.key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, .Apply(.Redo))
         v.key(.Char { ch: 'y' }, ui.Mods { cmd: true }, .Apply(.Redo))
