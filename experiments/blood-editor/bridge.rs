@@ -433,6 +433,7 @@ query!(kw_can_redo, p, p.timeline.can_redo());
 query!(kw_delete, p, p.change(|t| t.delete(false)));
 query!(kw_ripple_delete, p, p.change(|t| t.delete(true)));
 query!(kw_copy_clips, p, p.attempt(Timeline::copy));
+query!(kw_cut, p, p.change(Timeline::cut));
 query!(kw_paste, p, {
     let at = TimeCode(p.position);
     p.change(|t| t.paste(at))

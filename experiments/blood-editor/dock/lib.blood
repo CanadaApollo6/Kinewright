@@ -38,6 +38,7 @@ extern service Editing {
     fn move_to(at: u64) -> u64 = "kw_move_at"
     fn delete() -> u64 = "kw_delete"
     fn ripple_delete() -> u64 = "kw_ripple_delete"
+    fn cut() -> u64 = "kw_cut"
     fn copy_clips() -> u64 = "kw_copy_clips"
     fn paste() -> u64 = "kw_paste"
     fn undo() -> u64 = "kw_undo"
@@ -48,7 +49,7 @@ extern service Copies {
     fn save() -> u64 = "kw_save_copy"
 }
 
-@derive(Copy, Eq) enum Change { Split, TrimIn, TrimOut, MoveTo, Delete, RippleDelete, Copy, Paste, Undo, Redo }
+@derive(Copy, Eq) enum Change { Split, TrimIn, TrimOut, MoveTo, Delete, RippleDelete, Cut, Copy, Paste, Undo, Redo }
 @derive(Copy, Eq) enum Msg {
     Toggle, Mute, Repeat, First, Back, Forward, Last,
     Zoom(bool, ZoomAnchor), Fit, Pan(f32), Overview(f32, f32),
@@ -146,6 +147,7 @@ fn apply(mut s: Editor, change: Change, at: u64) needs { Media, Editing } {
         .MoveTo => if can_move(s, at) { Editing.move_to(at) } else { return }
         .Delete => if s.selected != 0 { Editing.delete() } else { return }
         .RippleDelete => if s.selected != 0 { Editing.ripple_delete() } else { return }
+        .Cut => Editing.cut()
         .Copy => Editing.copy_clips()
         .Paste => Editing.paste()
         .Undo => if s.can_undo { Editing.undo() } else { return }

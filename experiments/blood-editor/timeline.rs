@@ -111,9 +111,20 @@ impl Timeline {
         Ok(doc)
     }
 
-    pub fn copy(&mut self) -> Result<(), String> {
+    fn snapshot(&self) -> Result<Clipboard, String> {
         let clip = self.selected.ok_or("Select a clip")?;
-        self.clipboard = Some(Clipboard::copy(self.editable()?, clip)?);
+        Clipboard::copy(self.editable()?, clip)
+    }
+
+    pub fn copy(&mut self) -> Result<(), String> {
+        self.clipboard = Some(self.snapshot()?);
+        Ok(())
+    }
+
+    pub fn cut(&mut self) -> Result<(), String> {
+        let copied = self.snapshot()?;
+        self.delete(false)?;
+        self.clipboard = Some(copied);
         Ok(())
     }
 

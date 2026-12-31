@@ -190,6 +190,28 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_cut_keeps_the_previous_pair_on_the_clipboard() {
+        let mut timeline = Timeline::new(BundleWriteAdmission::default(), Arc::new(linked()));
+        timeline.select(1);
+        timeline.edit(Edit::Split, TimeCode(30)).unwrap();
+        timeline.cut().unwrap();
+        assert_eq!(timeline.selected(), 0);
+        assert_eq!(timeline.document().duration, TimeCode(30));
+        timeline.select(2);
+        assert!(timeline.cut().is_err());
+        assert_eq!(timeline.selected(), 2);
+        timeline.paste(TimeCode(29)).unwrap();
+        assert_eq!(timeline.document().duration, TimeCode(70));
+        for track in &timeline.document().tracks {
+            assert_eq!(track.clips.len(), 2);
+            assert_eq!(track.clips[1].timeline_start, TimeCode(30));
+        }
+        timeline.execute(Command::Undo).unwrap();
+        timeline.execute(Command::Undo).unwrap();
+        assert_eq!(timeline.document().duration, TimeCode(70));
+    }
+
+    #[test]
     fn copy_refuses_a_linked_recording_that_needs_sample_edits() {
         let mut doc = linked();
         Operation::EditSampleAudio {
