@@ -2,6 +2,8 @@
 
 The second caption adds a full-screen layer at picture 47. Blood now [prepares that layer during playback](#preparing-the-next-caption-during-playback). On the Intel laptop, this cut median preview time at the cue from 48.4 to 24.1 ms across 12 traced pairs.
 
+For the full edit with a new caption every half second, see the [question card stress test](dense-captions.md).
+
 ## Where picture 47 spends its time
 
 In the original build the [reader plan](../../../crates/kinewright-media/src/render.rs#L788) looked ahead for video alone. The first request for clip 15 missed the [title cache](../../../crates/kinewright-media/src/render.rs#L2385). Blood receives the finished picture through a shared texture. Its zero upload count excludes the compositor's own layer uploads.

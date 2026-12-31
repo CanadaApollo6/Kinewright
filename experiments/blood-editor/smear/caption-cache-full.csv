@@ -1,0 +1,3 @@
+decoder,size,seconds,new,after_window,missing,first_ms,intervals,error_ms,p95_ms,max_ms,gap_from,gap_to,over60,median_offset_ms,audio_ahead,reader_seeks,card_missing,missing_cues,late_cues,card_generated_uploads,card_video_uploads,trace_sha256,cut_from,cut_to,cut_ms,schedule_151_ms
+smear,1920x1080,65.68,1639,0,2,64.539,1614,3.841,48.427,112.868,150,153,1,38.67,0,2,2,0,0,2,130,82dd3ca8316155d29e5e6d65c661c3bd94df2544bb2e2787ca38f9ff9d25e198,150,153,112.868,60.184
+ffmpeg,1920x1080,65.68,1641,0,0,64.263,1616,3.915,47.591,65.628,150,151,1,37.501,1,2,0,0,0,2,132,273c6261dfcb14753a491eebdb56bc0a79c2b1a7049d95657109ee34ed00ab9b,150,151,65.628,30.883
