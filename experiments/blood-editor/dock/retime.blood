@@ -41,10 +41,15 @@ fn commit_key(mut s: Editor, grab: KeyDrag) needs { Editing, Media } {
     finish_setting(mut s, ok)
 }
 
+fn hit_key(s: Editor, at: u64, x: f32) -> Option<KeyDrag> {
+    if (key_x(s.segments[s.selected - 1], at) - x).abs() > 7.0 { return .None }
+    grab_key(s, at, x)
+}
+
 fn press_key(mut s: Editor, x: f32) needs { Media } {
     if s.selected == 0 { return }
     let at = pick_key(s, x)
-    if grab_key(s, at, x) is .Some(grab) {
+    if hit_key(s, at, x) is .Some(grab) {
         if s.playing { Media.seek(s.at) }
         s.gesture = .Retiming(grab)
     } else { Media.seek(at) }

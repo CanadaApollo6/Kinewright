@@ -108,6 +108,10 @@ test "a key drag keeps its grab offset and stops one frame before its neighbors"
     assert move_key(early, -200).to == 30
     let .Some(late) = grab_key(s, 70, 0.0) else { assert false; return }
     assert move_key(late, 200).to == 146
+    s.segments = [Segment { start: 30, span: 4, lane: 0, label: "" }]
+    s.inspector.keys = [30u64, 33]
+    assert hit_key(s, pick_key(s, 40.0), 40.0) == .None
+    assert hit_key(s, pick_key(s, 16.0), 16.0) is .Some(_)
 }
 
 test "dragging either timing point changes only its coordinates and a round trip keeps the preset" {

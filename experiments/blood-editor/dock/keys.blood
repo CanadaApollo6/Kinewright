@@ -124,7 +124,7 @@ fn pick_key(s: Editor, x: f32) -> u64 {
     let current = std.num.min(s.at, s.duration - 1)
     let distance = 7.0
     let fraction = std.num.clamp<f32>((x - 12.0) / KEY_WIDTH, 0.0, 1.0)
-    let at = clip.start + (fraction * (clip.span - 1).to_f32()).round().to_u64()
+    let at = clip.start + std.num.min(clip.span - 1, (fraction * (clip.span - 1).to_f32()).round().to_u64())
     for frame in s.inspector.keys {
         let dx = (key_x(clip, frame) - x).abs()
         if dx < distance || (dx == distance && frame == current) { distance = dx; at = frame }
@@ -138,6 +138,11 @@ fn key_strip(s: Editor, mut v: ui.View<Msg>) {
     let style = v.style(ui.Style { bg: .Some(ink(WELL)), radius: 5.0 })
     v.stack("keys", ui.Box { w: .Fill, h: .Fixed(32.0), style }) { mut v =>
         rect(mut v, 12.0, 15.0, KEY_WIDTH, 2.0, 0x414653, 0.0)
+        if s.inspector.curve is .Some(c) {
+            let x = key_x(clip, c.start)
+            rect(mut v, x, 6.0, key_x(clip, c.end) - x, 20.0, 0x1C3833, 3.0)
+            rect(mut v, x, 15.0, key_x(clip, c.end) - x, 2.0, 0x499480, 0.0)
+        }
         if at >= clip.start && at < clip.start + clip.span {
             rect(mut v, key_x(clip, at) - 1.0, 3.0, 2.0, 26.0, 0xFF9774, 0.0)
         }
