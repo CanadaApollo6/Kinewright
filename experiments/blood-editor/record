@@ -17,7 +17,7 @@ if [[ ${1:-} == --release ]]; then
 fi
 verify=
 measure=0
-if [[ ${1:-} == --verify || ${1:-} == --verify-edits ]]; then
+if [[ ${1:-} == --verify || ${1:-} == --verify-edits || ${1:-} == --verify-rough-cut ]]; then
     verify=$1
     shift
 elif [[ ${1:-} == --measure ]]; then
@@ -28,12 +28,13 @@ elif [[ ${1:-} == --measure ]]; then
     measure=$2
     shift 2
 fi
-if [[ $verify == --verify-edits ]]; then
+if [[ $verify == --verify-edits || $verify == --verify-rough-cut ]]; then
     if (( $# )); then
-        echo "Usage: $0 [--release] --verify-edits" >&2
+        echo "Usage: $0 [--release] $verify" >&2
         exit 2
     fi
     project=/out/Linked.kinewright
+    if [[ $verify == --verify-rough-cut ]]; then project=/out/rough.kinewright; fi
     export KINEWRIGHT_DECODER=ffmpeg
 else
     project=$(realpath "${1:-"$root/target/title-shots/moving/captioned.kinewright"}")
@@ -77,7 +78,7 @@ exec timeout "$((120 + measure))" bwrap --die-with-parent --new-session --unshar
     --setenv LIBGL_ALWAYS_SOFTWARE 1 --setenv XDG_SESSION_TYPE x11 --setenv LANG C.UTF-8 \
     --chdir /out dbus-run-session -- bash -s -- "$here/run" "$project" "$verify" "$measure" "$out" "${flags[@]}" <<'SANDBOX'
 set -euo pipefail
-[[ -z ${WAYLAND_DISPLAY:-} && -z ${DISPLAY:-} && ! -e /dev/dri ]]
+[[ -z ${WAYLAND_DISPLAY:-} && -z ${DISPLAY:-} && ! -e /dev/dri && ! -e /dev/snd ]]
 ulimit -c 0
 mkdir -m 1777 /tmp/.X11-unix
 mkdir -m 700 "$HOME"
@@ -100,7 +101,7 @@ for i in {1..100}; do
     if [[ -s /tmp/display ]] && wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | grep -F 'virtual-monitor' >/dev/null; then break; fi
     sleep .1
 done
-[[ $(cat /tmp/display) == 186 ]]
+[[ -s /tmp/display && $(cat /tmp/display) == 186 ]]
 wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | grep -F 'virtual-monitor' >/dev/null
 export DISPLAY=:186
 capture() {
@@ -108,54 +109,31 @@ capture() {
         -t "$1" -an -c:v libx264 -threads 2 -preset ultrafast -crf 17 -pix_fmt yuv420p -movflags +faststart "$2"
 }
 cd /tmp
-trap 'cp player.log /out/player.log' EXIT
+trap 'if [[ -f player.log ]]; then cp player.log /out/player.log; fi' EXIT
 
 start_player() {
-    "${launcher[@]}" "$project" >"$log" 2>&1 &
+    local ready='^Submitted .* clock='
+    if (( ! $# )); then set -- "$project"; fi
+    if [[ $1 == --new ]]; then ready='^Imported media pool=2$'; fi
+    "${launcher[@]}" "$@" >"$log" 2>&1 &
     pid=$!
     for i in {1..550}; do
-        if grep -q '^Submitted .* clock=' "$log"; then break; fi
+        if grep -q "$ready" "$log"; then break; fi
         kill -0 "$pid"
         sleep .1
     done
-    grep -q '^Submitted .* clock=' "$log"
+    grep -q "$ready" "$log"
     grep -q 'libvulkan_lvp' "/proc/$pid/maps"
     if grep -Eq 'libnvidia|libvulkan_(intel|radeon)' "/proc/$pid/maps"; then exit 1; fi
 }
 
 close_player() {
-    python3 - <<'PY'
-import ctypes as c
-
-class ClientMessage(c.Structure):
-    _fields_ = [
-        ("type", c.c_int), ("serial", c.c_ulong), ("send_event", c.c_int),
-        ("display", c.c_void_p), ("window", c.c_ulong), ("message_type", c.c_ulong),
-        ("format", c.c_int), ("data", c.c_long * 5), ("padding", c.c_long * 24),
-    ]
-
-x = c.CDLL("libX11.so.6")
-x.XOpenDisplay.restype = c.c_void_p
-x.XDefaultRootWindow.restype = x.XInternAtom.restype = c.c_ulong
-display = c.c_void_p(x.XOpenDisplay(None))
-if not display:
-    raise SystemExit("Cannot open private display")
-root, parent, count = c.c_ulong(), c.c_ulong(), c.c_uint()
-children = c.POINTER(c.c_ulong)()
-if not x.XQueryTree(display, c.c_ulong(x.XDefaultRootWindow(display)), c.byref(root),
-                    c.byref(parent), c.byref(children), c.byref(count)) or count.value != 1:
-    raise SystemExit("Expected one editor on the private display")
-window = c.c_ulong(children[0])
-x.XFree(children)
-msg = ClientMessage(type=33, display=display, window=window,
-                    message_type=x.XInternAtom(display, b"WM_PROTOCOLS", 0), format=32)
-msg.data[0] = x.XInternAtom(display, b"WM_DELETE_WINDOW", 0)
-if not x.XSendEvent(display, window, 0, 0, c.byref(msg)):
-    raise SystemExit("Cannot close editor")
-x.XCloseDisplay(display)
-PY
+    python3 "$rough" close
     wait "$pid"
     if grep -q 'Playback error:' "$log"; then exit 1; fi
+    if [[ $verify == --verify-rough-cut || $verify == --verify-edits ]]; then
+        if grep -F 'Audio output stream failed. Reopening at frame ' "$log" >&2; then exit 1; fi
+    fi
     if [[ "$KINEWRIGHT_DECODER" == smear ]]; then
         grep -q '^Smear frame ' "$log" || { echo 'No frames from Smear' >&2; exit 1; }
     fi
@@ -164,6 +142,27 @@ PY
 launcher=("$1" "${@:6}")
 project=$2
 log=player.log
+rough=$(dirname "$1")/verify_rough_cut.py
+verify=$3
+if [[ $3 == --verify-rough-cut ]]; then
+    python3 "$rough" prepare
+    sha256sum /out/{A,B}.mp4 > originals
+    export XDG_CURRENT_DESKTOP=gtk GDK_BACKEND=x11 NO_AT_BRIDGE=1 GSETTINGS_BACKEND=memory
+    dbus-update-activation-environment DISPLAY XDG_CURRENT_DESKTOP GDK_BACKEND NO_AT_BRIDGE GSETTINGS_BACKEND
+    start_player --new /out/A.mp4 /out/B.mp4
+    python3 "$rough" edit
+    sha256sum "$project" >> originals
+    close_player
+    log=/out/reopen.log
+    start_player
+    close_player
+    grep -Eq '^Opened .* \(155 frames, [0-9]+ tracks, 6 clips\)$' "$log"
+    grep -q '^Submitted 0 clock=.* size=640x360 ' "$log"
+    sha256sum --quiet -c originals
+    python3 "$rough" check
+    echo 'PASS two imports, marked append, overwrite and insert, Undo, Redo, native save, three linked pairs and reload'
+    exit 0
+fi
 if [[ $3 == --verify-edits ]]; then
     edits=$(dirname "$1")/verify_edits.py
     python3 "$edits" prepare "$project"

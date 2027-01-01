@@ -1,10 +1,31 @@
 # Edit a Kinewright cut in Blood
 
-Open a standalone project, edit its clips and save a new copy beside the original. See [the migration overview](STATUS.md) for playback results and the features that still need [the original editor](../../README.md).
+Start with footage or open a standalone project. You can build a sequence, watch it back and save it for either editor. See [the migration overview](STATUS.md) for playback results and what still needs [the original editor](../../README.md).
+
+## Make a rough cut
+
+After the [first build](#first-build), run one of these commands from the Kinewright root.
+
+```sh
+./experiments/blood-editor/run
+./experiments/blood-editor/run --new interview.mp4 "cutaway 2.mov" voice.wav
+./experiments/blood-editor/run path/to/project.kinewright
+```
+
+1. **Import** files with Ctrl+I or pass them to `--new`. A new project has two video and two audio tracks. A batch imports as one undoable edit. Cancel with Esc. A cancelled or failed batch adds nothing.
+2. Click a row in **Media** to open **Source**. Press Space to play, M to unmute, or drag along the source ruler. Step with Left and Right. Audio files have a waveform.
+3. Mark the first frame with **I** and the last frame to include with **O**. Press **X** to clear the range. Each source keeps its own marks, position and track choices while you work.
+4. Click the video and audio track buttons, or press **V** and **U** to cycle through the available tracks. Turn off one stream to place just the other. Placing both links picture and sound.
+5. Choose **Append** (A) to add the marked range at the end. For a cut elsewhere, position the playhead in **Program** before opening the source. **Insert** (comma) shifts later material. **Overwrite** (period) replaces material on the destination tracks. Both advance to the end of the new shot. Use End to target the last frame itself.
+6. Press Ctrl+S to choose a new project filename. Keep the original media accessible. Reopen the `.kinewright` file in either editor. Use the original editor to export.
+
+Enter switches between Source and Program with Media open. Esc returns from Source. In Program, **Append full** (A) takes the entire selected file on the first matching tracks. Append a still for about five seconds. Stills have no In or Out marks.
+
+New sequences start at 1920×1080 and 30 fps. The first video sets the size and frame rate of an empty, unsaved sequence. Blood rounds odd dimensions up to even numbers. An existing project's format stays fixed. Where a compatible video lacks color tags, Blood can assume Rec. 709. For untagged full-range 8-bit RGB stills it can assume sRGB. The import notice identifies these assumptions and the project keeps the original metadata.
 
 ## Edit a clip
 
-In the [desktop window](#open-on-the-desktop), press Space to pause. Click a clip to select it. Click the ruler to move the playhead without changing the selection. Use Left and Right to step to the exact frame.
+In Program, press Space to pause playback. Click a clip to select it. Click the ruler to move the playhead without changing the selection. Use Left and Right to step to the exact frame.
 
 Use **+** or **−** to zoom around the playhead. Ctrl+scroll zooms around the pointer over the timeline. Scroll to pan, or drag the mint bar between the zoom buttons in a wide window. **Fit** shows the whole cut. The timeline follows playback when the playhead leaves the visible range.
 
@@ -14,18 +35,16 @@ Either end of a moving clip can snap to a cut on another clip. Hold Shift to tur
 
 To change which frames play inside a clip, select it and press **,** or **.** to slip the source by one frame. To move a cut without changing the combined length of two clips, select the clip on the left and press **Shift+,** or **Shift+.** to roll the cut. Linked picture and sound move together. A roll needs adjacent clips with enough source material on every linked track.
 
-Open **Media** to append a source already in the project. Pick a row and click **Append**. The playhead jumps to the new clip. Blood uses the first matching video and audio tracks and links the pair for a source with sound. It fits a still to the frame for about five seconds. Use the original editor to import new files.
-
 | Key | Action |
 | --- | --- |
 | + or =, − | Zoom in or out. |
 | 0 | Fit the whole cut. |
 | Page Up, Page Down | Pan earlier or later without seeking. |
 | Up, Down | Jump to the previous or next clip edge across all tracks. |
-| Ctrl+M, Shift+M | Add or remove a marker at the playhead. |
+| Ctrl+M, Shift+M | Add or remove a marker on the displayed frame. |
 | Ctrl+Up, Ctrl+Down | Jump to the previous or next marker. |
 | B | Show or hide Media. |
-| [ and ], A | Choose the previous or next source, then append it while Media is open. |
+| [ and ], A | Select the previous or next file, then append the full file with Media open. |
 | Alt+Left, Alt+Right | Move the selected clip and its linked clips one frame earlier or later. |
 | Comma, Period | Slip the source one frame earlier or later. |
 | Shift+Comma, Shift+Period | Roll the cut at the end of the selection one frame earlier or later. |
@@ -39,14 +58,14 @@ Open **Media** to append a source already in the project. Pick a row and click *
 | Ctrl+V | Paste at the playhead. On the last frame, append to the end. |
 | Ctrl+Z | Undo one edit, including linked clips. |
 | Ctrl+Shift+Z or Ctrl+Y | Redo. |
-| Ctrl+S | Save a numbered copy. |
+| Ctrl+S | Save the new project or write the next numbered copy. |
 | Esc | Cancel a drag, clear the selection or cancel closing. |
 
 Edits pause playback. A trim leaves a gap. A move keeps linked clips together and refuses overlaps. To split or trim a linked group, its clips must have the same start and duration, with one clip per track.
 
-The clipboard belongs to this window. Pasting keeps the original tracks and refuses to overwrite another clip. Ripple delete follows track sync locks and refuses a shift that would separate linked clips. It requires matching spans within the selection. Keep at least one clip in the project.
+The clipboard belongs to this window. Pasting keeps the original tracks and refuses to overwrite another clip. Ripple delete follows track sync locks and refuses a shift that would separate linked clips. It requires matching spans within the selection. Deleting the last clip keeps the media available for another cut.
 
-A dot beside the project name marks unsaved changes. **Save copy** creates `Cut - Edit 1.kinewright`, then `Cut - Edit 2.kinewright` and so on. Each copy references the existing footage. The original stays open and unchanged. If it changes on disk, saving stops. When you close with unsaved changes, choose **Cancel**, **Discard** or **Save copy**.
+A dot beside the project name marks unsaved changes. After the first save, **Save copy** creates `Cut - Edit 1.kinewright`, then `Cut - Edit 2.kinewright` and so on. Each copy references the existing footage. The original stays open and unchanged. If it changes on disk, saving stops. When you close with unsaved changes, choose **Cancel**, **Discard** or **Save copy**.
 
 ## Record without opening a desktop window
 
@@ -59,6 +78,16 @@ After building, run this from the Kinewright root to record 16 seconds of the na
 The command prints the output directory under `target/blood-editor`. It saves a silent `playback.mp4` and the frame log in `player.log`. Use a standalone project and footage stored inside this checkout. With no argument it uses the local example below.
 
 The recording runs inside Bubblewrap with Xvfb, Mesa lavapipe and a virtual PipeWire sink. It has its own display sockets and no hardware GPU devices. This path needs Xvfb, Python 3, libX11, Mesa EGL and lavapipe, D-Bus, PipeWire, WirePlumber and a system FFmpeg with x11grab and libx264. The script uses the Arch Linux paths for the Mesa drivers.
+
+### Verify a rough cut
+
+Build the fixture tools with `python3 scripts/build-ffmpeg.py --profile testgen`. Install Python 3, `libXtst`, `xdg-desktop-portal` and its GTK backend alongside the recording dependencies. After the [release build](#release-build), run the following check.
+
+```sh
+./experiments/blood-editor/record --release --verify-rough-cut
+```
+
+The check generates two H.264 sources with sound. It imports them with `--new`, appends one range, places another with Overwrite, inserts the middle shot, undoes and redoes the insert, and saves through the GTK file chooser. It verifies the media fingerprints, frame ranges and linked tracks in the saved file and reopens it in Blood. The test's paths under `/out` belong to its private filesystem.
 
 ### Verify editing
 
@@ -76,9 +105,9 @@ Run from the Kinewright root on Linux with a Wayland or X11 display and Vulkan.
 ./experiments/blood-editor/run path/to/project.kinewright
 ```
 
-The window plays the saved timeline and starts muted. Space toggles playback. Drag the ruler to scrub without changing the selection. Starting a drag on an unselected clip selects it and scrubs. Scrubbing resumes playback if the cut was playing. Left and Right step one frame. Home and End seek to the first and last frames. M toggles sound. L toggles looping.
+An existing cut opens playing and muted. An empty project waits for footage. Space toggles playback. Drag the ruler to scrub without changing the selection. Starting a drag on an unselected clip selects it and scrubs. Scrubbing resumes playback if the cut was playing. Left and Right step one frame. Home and End seek to the first and last frames. M toggles sound. L toggles looping.
 
-Without an argument the launcher loops the local Helen Hill practice edit at `target/title-shots/moving/captioned.kinewright`. That project and its footage are local files. On a fresh checkout, pass a standalone project with accessible media. Use `KINEWRIGHT_LOOP=1` to loop a supplied project.
+Use `--demo` to loop the local Helen Hill practice edit at `target/title-shots/moving/captioned.kinewright`. That project and its footage are local files. Use `KINEWRIGHT_LOOP=1` to loop a supplied project.
 
 ## First build
 
@@ -111,9 +140,9 @@ Blood warns that Clang 23.1.4 can miscompile vectorized loops in optimized build
 
 ## Scope
 
-The window accepts standalone projects with a nonempty timeline. Use the original editor for Studio projects, projects with LUT, model or Blender assets, sample-level audio edits and trims across speed curves.
+The window creates and opens standalone projects, including empty sequences. Use the original editor for Studio projects, projects with LUT, model or Blender assets, sample-level audio edits and trims across speed curves.
 
-Blood separates the `Editing` and `Copies` services. Applying an edit requires no copy-writing effect. The [clip commands](cut.rs) use Kinewright's operations and [history](timeline.rs). Each UI build checks [selection at cut boundaries](dock/cut_tests.blood) and [dragging and snapping](dock/drag_tests.blood).
+Blood separates the `Library`, `Media`, `Editing` and `Copies` services. Applying an edit needs no file-writing effect. The [clip commands](cut.rs) use Kinewright's operations and [history](timeline.rs). Each UI build checks [selection at cut boundaries](dock/cut_tests.blood) and [dragging and snapping](dock/drag_tests.blood).
 
 [Blood](dock/lib.blood) owns the native window, input, transport, timeline and program monitor. The [Rust bridge](bridge.rs) opens and validates the document through Kinewright, then drives its media engine. The engine decodes the source clips, mixes audio and composites the timeline, including titles and captions. A failed audio stream gets one retry within ten seconds. The player can skip pictures when rendering falls behind the clock.
 
