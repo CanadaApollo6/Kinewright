@@ -1,13 +1,16 @@
 namespace dock
 
 @derive(Copy, Eq) enum Destination { Exit, New, Open }
+@derive(Copy, Eq) enum RecoveryChoice { Later, Restore, Discard }
 
 fn project_tools(s: Editor, mut v: ui.View<Msg>) {
     if s.recovery {
-        words(mut v, "prompt", "Unsaved project found", 13.0, ui.FACE_SEMIBOLD, INK)
+        let prompt = if s.earlier_draft { "Earlier draft available" } else { "Unsaved project found" }
+        words(mut v, "prompt", prompt, 13.0, ui.FACE_SEMIBOLD, INK)
         v.spacer("gap", .Fill, .Fixed(1.0))
-        button(mut v, "dismiss", "Discard", false, false, .Recovery(false))
-        button(mut v, "restore", "Recover", false, true, .Recovery(true))
+        button(mut v, "later", "Later", false, false, .Recovery(.Later))
+        button(mut v, "dismiss", "Discard", false, false, .Recovery(.Discard))
+        button(mut v, "restore", "Recover", false, true, .Recovery(.Restore))
     } else {
         button(mut v, "new", "New", false, false, .Switch(.New))
         button(mut v, "open", "Open…", false, false, .Switch(.Open))

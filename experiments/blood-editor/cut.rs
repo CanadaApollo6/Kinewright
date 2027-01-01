@@ -99,7 +99,7 @@ fn check_linked_spans(doc: &Document, members: &[(&Track, &Clip)]) -> Result<(),
     Ok(())
 }
 
-fn batch_error(error: BatchError) -> String {
+pub(super) fn batch_error(error: BatchError) -> String {
     match error {
         BatchError::OperationFailed {
             error: OpError::ClipOverlap { .. },
@@ -270,7 +270,8 @@ pub(super) fn delete_selection(
                 unlocked.insert(track_id);
             }
         }
-        if unlocked.len() > 1
+        if !single_linked_slot
+            && unlocked.len() > 1
             && working.tracks.iter().any(|track| {
                 unlocked.contains(&track.id)
                     && track.id != driver_track

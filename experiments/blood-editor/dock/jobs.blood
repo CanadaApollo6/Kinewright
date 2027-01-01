@@ -10,7 +10,7 @@ extern service Jobs {
 @derive(Copy, Eq) enum Job { Idle, Importing, Exporting(u64), Stopping(u64) }
 
 fn can_export(s: Editor) -> bool {
-    s.duration > 0 && s.job == .Idle && s.gesture == .Idle && !s.closing
+    s.duration > 0 && s.job == .Idle && s.gesture == .Idle && !s.closing && !s.recovery
 }
 
 fn poll_job(mut s: Editor) -> bool needs { Jobs, Media, Editing, Library } {
@@ -65,7 +65,7 @@ fn export_view(s: Editor, mut v: ui.View<Msg>) {
                 words(mut v, "pct", "$percent%", 15.0, ui.FACE_MONO, MINT)
             }
             v.row("output", ui.Box { h: .Fixed(20.0), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-                words(mut v, "file", s.notice, 14.0, ui.FACE_MEDIUM, INK)
+                words(mut v, "file", s.export_name, 14.0, ui.FACE_MEDIUM, INK)
             }
             v.stack("progress", ui.Box { w: .Fixed(444.0), h: .Fixed(6.0) }) { mut v =>
                 rect(mut v, 0.0, 0.0, 444.0, 6.0, WELL, 3.0)

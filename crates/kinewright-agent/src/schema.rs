@@ -158,7 +158,7 @@ pub const INSPECTOR_TOOL_NAMES: [&str; 111] = [
 ///   node whose asset is already registered; nothing new is blocked.
 /// - `import_model` owns GLB registration. Catalog updates and removal stay local.
 /// - `inspect_blender_scene` owns Blender scene registration.
-/// - `OverwriteMove` is the timeline drag gesture. Agents use explicit edits.
+/// - `OverwriteMove` and `SwapTracks` are reserved for timeline gestures in the editor.
 /// - `SetMotionTrack` records samples and link ownership through `motion_track`.
 /// - `PasteClips` carries whole clips, which `plan_paste_clips` copies exactly.
 /// - Sample edits require a measured recording length.

@@ -117,6 +117,9 @@ pub fn pending(directory: &Path, project: Option<&Path>) -> Result<Vec<Pending>,
 impl Pending {
     fn claim(path: PathBuf, wanted: Option<&Path>) -> Result<Option<Self>, String> {
         let mut file = File::open(&path).map_err(|e| e.to_string())?;
+        if file.try_lock().is_err() {
+            return Ok(None);
+        }
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
         let written = file
@@ -133,7 +136,7 @@ impl Pending {
             (Some(project), None) => !project.exists(),
             (None, wanted) => wanted.is_none(),
         };
-        if !matches || file.try_lock().is_err() {
+        if !matches {
             return Ok(None);
         }
         if let Some(path) = &project

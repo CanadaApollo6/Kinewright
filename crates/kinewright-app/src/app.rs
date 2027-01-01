@@ -5502,7 +5502,7 @@ pub(crate) fn operation_status(operation: &Operation) -> String {
         ),
         Operation::AddTrack { track } => format!("Added {:?} track {}", track.kind, track.id),
         Operation::RemoveTrack { track } => format!("Removed track {track}"),
-        Operation::SwapTracks { track, other } => format!("Swap tracks {track} and {other}"),
+        Operation::SwapTracks { track, other } => format!("Swapped tracks {track} and {other}"),
         Operation::SetTrackSyncLock { track, locked } => format!(
             "Turned sync lock {} for track {track}",
             if *locked { "on" } else { "off" }

@@ -32,8 +32,8 @@ use timeline::Timeline;
 
 use crossbeam_channel::Receiver;
 use kinewright_core::{
-    Analysis, Command, Document, KeyframeInterpolation, MediaError, MediaEvent, MediaKind,
-    Playback, PreviewFrame, TimeCode, TrackKind, VisualAssetResult,
+    Analysis, Command, Document, KeyframeInterpolation, LegacyMediaGrant, MediaError, MediaEvent,
+    MediaKind, Playback, PreviewFrame, TimeCode, TrackKind, VisualAssetResult,
 };
 use kinewright_media::{DisplaySession, FfmpegMediaEngine, GpuContext, SessionMedia};
 
@@ -87,6 +87,7 @@ struct Player {
     notice: String,
     draft: projects::Draft,
     engine: Arc<FfmpegMediaEngine>,
+    media_grant: LegacyMediaGrant,
     media: Arc<SessionMedia>,
     frames: Receiver<PreviewFrame>,
     events: Receiver<MediaEvent>,
@@ -146,7 +147,7 @@ impl Player {
         );
         let display = (!env::var_os("KINEWRIGHT_FORCE_UPLOAD").is_some_and(|v| v == "1"))
             .then(|| engine.enable_display(picture::display_config()));
-        let media = engine.legacy_media(grant, document.clone());
+        let media = engine.legacy_media(grant.clone(), document.clone());
         let frames = media.frames();
         let events = media.events();
         let visuals = media.visual_asset_results();
@@ -182,6 +183,7 @@ impl Player {
             source: None,
             waves: waveforms::Waveforms::default(),
             notice: String::new(),
+            media_grant: grant,
             media,
             frames,
             events,
@@ -732,13 +734,23 @@ pub extern "C" fn kw_amplitude(index: u64) -> u64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn kw_audio_view(first: u64, span: u64) -> u64 {
     with_player(|p| {
-        p.waves.refresh(
+        let changed = p.waves.refresh(
             p.timeline.document(),
             p.source.as_ref().map(|s| &s.view.media_pool[0]),
             first,
             span,
             |asset, token| p.media.request_waveform(asset, token),
-        )
+        );
+        if changed && p.trace {
+            let audible = p
+                .waves
+                .strips
+                .iter()
+                .filter(|strip| strip.bars.iter().any(|(peak, _)| *peak != 0))
+                .count();
+            eprintln!("Timeline clips with peaks={audible}");
+        }
+        changed
     }) as u64
 }
 
@@ -1157,8 +1169,8 @@ pub extern "C" fn kw_switch_project(new: u64) -> u64 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn kw_recover(restore: u64) -> u64 {
-    with_player(|p| p.recover(restore != 0))
+pub extern "C" fn kw_recover(choice: u64) -> u64 {
+    with_player(|p| p.recover(choice))
 }
 
 query!(kw_discard, p, p.discard());

@@ -229,15 +229,24 @@ def edit(ui, path, mode):
         ui.wait(lambda ws: chooser not in ws and not ui.save_dialogs(ws, title), "Dialog remained open")
 
     after = path.with_name("after.kinewright")
+
     def drafts():
         return list(Path("/out/state").rglob("*.recovery"))
 
+    def expect_peaks(count):
+        marker = f"Timeline clips with peaks={count}"
+        ui.wait(lambda ws: marker in log.read_text().rsplit("Opened ", 1)[-1].splitlines(), marker)
+
     if mode == "recover":
-        assert len(drafts()) == 1
+        assert len(drafts()) == 2
+        damaged = next(f for f in drafts() if f.name == "damaged.recovery")
+        damaged_bytes = damaged.read_bytes()
+        expect("Recovery failed: .*", "Return")
         expect("Opened after .*155 frames, 4 tracks, 6 clips.*", "Return")
+        expect_peaks(3)
         assert path.read_bytes() != after.read_bytes()
         expect(f"Saved {re.escape(str(after))}", "Control_L", "s")
-        assert not drafts()
+        assert drafts() == [damaged] and damaged.read_bytes() == damaged_bytes
         return
 
     def mark(source, first, last):
@@ -273,7 +282,9 @@ def edit(ui, path, mode):
         moved = path.with_name("moved.mp4")
         path.with_name("B.mp4").rename(moved)
         choose(["o"], b"Open project", path, "Opened rough .*")
+        expect_peaks(2)
         choose(["r"], b"Relink media", moved, "Relinked asset [0-9]+")
+        expect_peaks(3)
         expect(f"Saved {re.escape(str(path))}", "Control_L", "s")
         before = path.read_bytes()
         assert json.loads(before)["media_pool"][1]["path"] == str(moved)
@@ -285,6 +296,11 @@ def edit(ui, path, mode):
         assert sorted(c["timeline_start"] for t in edited["tracks"] for c in t["clips"]) == [1, 1, 46, 46, 121, 121]
         placed(6, 155, "Control_L", "z")
         ui.wait(lambda ws: any(f.read_bytes().endswith(before) for f in drafts()), "Undo was not autosaved")
+        good, = drafts()
+        damaged = good.with_name("damaged.recovery")
+        damaged.write_bytes(good.read_bytes()[:-20])
+        newer = good.stat().st_mtime_ns + 1_000_000_000
+        os.utime(damaged, ns=(newer, newer))
         return
 
     expect("Source 2", "Return")

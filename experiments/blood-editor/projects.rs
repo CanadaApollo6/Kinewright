@@ -8,7 +8,7 @@ use crate::{
     MUTED_GAIN, Player, Timeline, ingest, project_name,
     timeline::{self, Pending},
 };
-use kinewright_core::{Document, Playback};
+use kinewright_core::{Analysis, Document, Playback};
 use kinewright_project::bundle::BundleWriteAdmission;
 
 pub(super) fn fresh() -> Timeline {
@@ -25,7 +25,7 @@ pub(super) fn name(timeline: &Timeline) -> String {
 }
 
 pub(super) struct Draft {
-    pending: Option<Pending>,
+    pending: Option<std::vec::IntoIter<Pending>>,
     directory: Result<PathBuf, String>,
     current: Arc<Document>,
     next_check: Instant,
@@ -47,21 +47,23 @@ impl Player {
         if self.job.is_some() || self.timeline.dirty() {
             return false;
         }
-        if self.draft.pending.is_none() {
-            let Ok(dir) = &self.draft.directory else {
-                return false;
-            };
-            match timeline::pending(dir, self.timeline.path()) {
-                Ok(work) => self.draft.pending = work.into_iter().next(),
-                Err(error) => eprintln!("Recovery failed: {error}"),
-            }
-        }
-        self.draft.pending.is_some()
+        let Ok(dir) = &self.draft.directory else {
+            return false;
+        };
+        let drafts = self.draft.pending.get_or_insert_with(|| {
+            timeline::pending(dir, self.timeline.path())
+                .unwrap_or_else(|error| {
+                    eprintln!("Recovery failed: {error}");
+                    Vec::new()
+                })
+                .into_iter()
+        });
+        drafts.len() > 0
     }
 
     pub fn autosave(&mut self) -> u64 {
         let now = Instant::now();
-        if now < self.draft.next_check || self.draft.pending.is_some() {
+        if now < self.draft.next_check || self.draft.pending.as_ref().is_some_and(|d| d.len() > 0) {
             return 0;
         }
         self.draft.next_check = now + Duration::from_secs(2);
@@ -91,20 +93,33 @@ impl Player {
         }
     }
 
-    pub fn recover(&mut self, restore: bool) -> u64 {
-        let Some(work) = self.draft.pending.take() else {
+    pub fn recover(&mut self, choice: u64) -> u64 {
+        let Some(drafts) = self.draft.pending.as_mut() else {
             return 0;
         };
-        let result = if restore {
-            work.restore().and_then(|next| self.replace_project(next))
-        } else {
-            work.discard()
+        if choice == 0 {
+            *drafts = Default::default();
+            return 1;
+        }
+        let Some(work) = drafts.next() else {
+            return 0;
+        };
+        let result = match choice {
+            1 => work.restore().and_then(|next| self.replace_project(next)),
+            2 => work.discard(),
+            _ => return 0,
         };
         match result {
             Ok(()) => 1,
             Err(error) => {
-                self.has_recovery();
-                self.file_error("Recovery failed", error)
+                eprintln!("Recovery failed: {error}");
+                self.notice = if choice == 1 {
+                    "Could not open the draft"
+                } else {
+                    "Could not discard the draft"
+                }
+                .into();
+                0
             }
         }
     }
@@ -205,7 +220,14 @@ impl Player {
     fn replace_project(&mut self, next: Timeline) -> Result<(), String> {
         let grant = next.media_grant()?;
         self.timeline.discard_recovery()?;
-        self.media = self.engine.legacy_media(grant, next.document().clone());
+        self.engine.retire_media(&self.media_grant);
+        self.media = self
+            .engine
+            .legacy_media(grant.clone(), next.document().clone());
+        self.media_grant = grant;
+        self.frames = self.media.frames();
+        self.events = self.media.events();
+        self.visuals = self.media.visual_asset_results();
         self.timeline = next;
         self.reset_project();
         Ok(())

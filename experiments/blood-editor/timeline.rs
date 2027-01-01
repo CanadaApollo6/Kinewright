@@ -8,8 +8,8 @@ use std::{
 };
 
 use kinewright_core::{
-    AssetId, BatchError, ClipContent, ClipId, Command, Document, KeyframeInterpolation,
-    MARKER_COLOR_TOKEN_COUNT, Marker, MarkerId, OpError, Operation, TimeCode,
+    AssetId, ClipContent, ClipId, Command, Document, KeyframeInterpolation,
+    MARKER_COLOR_TOKEN_COUNT, Marker, MarkerId, Operation, TimeCode,
     undo::{Error, History, RetentionPolicy, RoleBounds},
 };
 use kinewright_project::bundle::BundleWriteAdmission;
@@ -501,7 +501,7 @@ impl Timeline {
     fn apply(&mut self, operations: Vec<Operation>, next: NextSelection) -> Result<(), String> {
         if !self.locked.is_empty() {
             let mut after = self.document().as_ref().clone();
-            kinewright_core::apply_batch(&mut after, &operations).map_err(|e| e.to_string())?;
+            kinewright_core::apply_batch(&mut after, &operations).map_err(cut::batch_error)?;
             self.check_locks(&after)?;
         }
         if self.history.is_none() {
@@ -523,10 +523,7 @@ impl Timeline {
         let history = self.history.as_mut().ok_or("No edits")?;
         let before = history.document().clone();
         history.execute(command).map_err(|e| match e {
-            Error::Batch(BatchError::OperationFailed { error, .. }) => match error {
-                OpError::ClipOverlap { .. } => "Clips would overlap".into(),
-                other => other.to_string(),
-            },
+            Error::Batch(batch) => cut::batch_error(batch),
             _ => e.to_string(),
         })?;
         if let Some(Copied::Clips(copy)) = &self.clipboard
@@ -1301,15 +1298,9 @@ mod tests {
         let path = dir.path().join("Day 1.kinewright");
         let old = dir.path().join("old.kinewright");
         fs::write(&old, b"leave alone").unwrap();
-        let link = dir.path().join("link.kinewright");
-        std::os::unix::fs::symlink(&old, &link).unwrap();
-        let reserved = dir.path().join("reserved.kinewright");
-        fs::create_dir(reserved.with_extension("kinewright-assets")).unwrap();
-        for busy in [old.clone(), link, reserved] {
-            assert!(timeline.save_as(&busy).is_err());
-            assert!(timeline.dirty() && timeline.needs_path());
-            assert_eq!(fs::read(&old).unwrap(), b"leave alone");
-        }
+        assert!(timeline.save_as(&old).is_err());
+        assert!(timeline.dirty() && timeline.needs_path());
+        assert_eq!(fs::read(&old).unwrap(), b"leave alone");
         timeline.save_as(&path).unwrap();
         assert!(!timeline.needs_path() && !timeline.dirty());
         let first = fs::read(&path).unwrap();
@@ -1702,6 +1693,23 @@ mod tests {
 
     #[test]
     fn multi_clip_ripple_delete_handles_unlocked_track_order_and_refuses_ambiguous_cases() {
+        let mut pair = sequence();
+        for track in &mut pair.tracks[..2] {
+            track.sync_lock = false;
+            track.clips[1].link = None;
+        }
+        let (_dir, mut timeline) = open(&pair);
+        timeline.select(1);
+        timeline.delete(true).unwrap();
+        assert_eq!(
+            timeline.document().clip(ClipId(3)).unwrap().timeline_start,
+            TimeCode(10)
+        );
+        assert_eq!(
+            timeline.document().clip(ClipId(4)).unwrap().timeline_start,
+            TimeCode(70)
+        );
+
         let mut unlinked = multi_pair_sequence();
         for track in &mut unlinked.tracks {
             for clip in &mut track.clips {

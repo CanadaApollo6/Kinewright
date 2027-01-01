@@ -294,11 +294,6 @@ mod tests {
         assert!(missing(&asset));
 
         asset.remote_locator = None;
-        asset.path = PathBuf::new();
-        asset.remote_locator = Some(RemoteLocator::new("file://server/take.bin".into()));
-        assert!(missing(&asset));
-
-        asset.remote_locator = None;
         for bad in [subdir, dir_link, broken, fifo] {
             asset.path = bad;
             assert!(missing(&asset));

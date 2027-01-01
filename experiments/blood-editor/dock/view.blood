@@ -91,6 +91,7 @@ fn tools(s: Editor, mut v: ui.View<Msg>, width: f32) {
             v.spacer("gap", .Fill, .Fixed(1.0))
             button(mut v, "cancel", "Cancel", false, false, .Cancel)
             button(mut v, "discard", "Discard", false, false, .Discard)
+            button(mut v, "save-as", "Save as…", false, false, .SaveAs)
             button(mut v, "keep", save, false, true, .Save)
         } else if s.files || s.recovery {
             project_tools(s, mut v)
@@ -136,22 +137,25 @@ fn header(s: Editor, mut v: ui.View<Msg>, width: f32) {
             rect(mut v, 12.0, 13.0, 4.0, 6.0, MINT, 1.5)
         }
         if width >= 810.0 { words(mut v, "brand", "Kinewright", 14.0, ui.FACE_SEMIBOLD, INK) }
-        button(mut v, "files", "File", s.files, false, .Files)
+        let available = !s.closing && !s.recovery && s.job == .Idle
+        if available { button(mut v, "files", "File", s.files, false, .Files) }
         if s.dirty { words(mut v, "changed", "●", 10.0, ui.FACE_MEDIUM, MINT) }
         let message = if s.notice == "" { s.project } else { s.notice }
         let tone = if s.notice == "" { INK } else if s.refused { 0xFFB59Eu32 } else { MINT }
         v.row("project", ui.Box { w: .Fill, h: .Fill, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
             words(mut v, "name", message, 13.0, ui.FACE_MEDIUM, tone)
         }
-        button(mut v, "mix", "Tracks", s.mixer, false, .Tracks)
-        button(mut v, "inspector", "Inspector", s.inspector.shown, false, .Inspect)
-        tool(mut v, "import", "Import…", !s.closing && s.job == .Idle, .Import)
-        button(mut v, "media", "Media", s.bin.shown, false, .Browse(.Toggle))
+        if available {
+            button(mut v, "mix", "Tracks", s.mixer, false, .Tracks)
+            button(mut v, "inspector", "Inspector", s.inspector.shown, false, .Inspect)
+            button(mut v, "import", "Import…", false, false, .Import)
+            button(mut v, "media", "Media", s.bin.shown, false, .Browse(.Toggle))
+        }
         if width >= 960.0 {
             words(mut v, "res", "${s.width} × ${s.height}", 12.0, ui.FACE_MONO, DIM)
             words(mut v, "fps", rate_label(s), 12.0, ui.FACE_MEDIUM, DIM)
         }
-        tool(mut v, "export", "Export…", can_export(s), .Export)
+        if available { tool(mut v, "export", "Export…", can_export(s), .Export) }
     }
 }
 
@@ -455,7 +459,7 @@ fn draw(s: Editor, mut v: ui.View<Msg>) {
         v.key(.Char { ch: 'p' }, ui.Mods {}, .Inspect)
         v.key(.Char { ch: 'b' }, ui.Mods {}, .Browse(.Toggle))
         if s.recovery {
-            v.key(.Enter, ui.Mods {}, .Recovery(true))
+            v.key(.Enter, ui.Mods {}, .Recovery(.Restore))
         } else if s.bin.shown {
             v.key(.Char { ch: '[' }, ui.Mods {}, .Browse(.Previous))
             v.key(.Char { ch: ']' }, ui.Mods {}, .Browse(.Next))
@@ -491,6 +495,7 @@ fn draw(s: Editor, mut v: ui.View<Msg>) {
         }
         v.key(.Char { ch: 'z' }, ui.Mods { cmd: true }, .Apply(.Undo))
         v.key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, .Apply(.Redo))
+        v.key(.Char { ch: 'Z' }, ui.Mods { cmd: true, shift: true }, .Apply(.Redo))
         v.key(.Char { ch: 'y' }, ui.Mods { cmd: true }, .Apply(.Redo))
         v.key(.Char { ch: 's' }, ui.Mods { cmd: true }, .Save)
         v.key(.Char { ch: 's' }, ui.Mods { cmd: true, shift: true }, .SaveAs)
@@ -498,7 +503,7 @@ fn draw(s: Editor, mut v: ui.View<Msg>) {
         v.key(.Char { ch: 'o' }, ui.Mods { cmd: true }, .Switch(.Open))
         v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, .Switch(.New))
         v.key(.Char { ch: 'r' }, ui.Mods { cmd: true }, .Relink)
-        v.key(.Escape, ui.Mods {}, if s.closing { .Cancel } else { .Deselect })
+        v.key(.Escape, ui.Mods {}, if s.recovery { .Recovery(.Later) } else if s.closing { .Cancel } else { .Deselect })
         v.key(.Escape, ui.Mods { shift: true }, .Abort)
         v.key(.Escape, ui.Mods { cmd: true }, .Abort)
         v.key(.Escape, ui.Mods { cmd: true, shift: true }, .Abort)

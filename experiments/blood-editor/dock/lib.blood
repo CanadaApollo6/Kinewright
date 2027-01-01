@@ -92,7 +92,7 @@ extern service Projects {
     fn save(choose: u64) -> u64 = "kw_save"
     fn switch_project(fresh: u64) -> u64 = "kw_switch_project"
     fn recovery() -> u64 = "kw_recovery"
-    fn recover(restore: u64) -> u64 = "kw_recover"
+    fn recover(choice: u64) -> u64 = "kw_recover"
     fn autosave() -> u64 = "kw_autosave"
     fn discard() -> u64 = "kw_discard"
 }
@@ -111,7 +111,7 @@ extern service Projects {
     SeekBoundary(Direction), SeekMarker(Direction), Nudge(Direction),
     Press(f32, f32, f32), Drag(f32, f32, bool), Release(f32, bool), Abort,
     Import, Export, StopJob, Source, Mark(Mark), Route(bool), Place(Placement), SourceSeek(f32, f32),
-    Files, Switch(Destination), SaveAs, Recovery(bool),
+    Files, Switch(Destination), SaveAs, Recovery(RecoveryChoice),
     Tracks, Track(u64, u64), TrackPage(u64), ToggleClip(u64), AllClips, Relink,
     Browse(Browse), Apply(Change), Deselect, Save, Cancel, Discard
 }
@@ -145,6 +145,7 @@ struct Editor {
     bin: Bin = Bin {}
     inspector: Inspector = Inspector {}
     job: Job = .Idle
+    export_name: str = ""
     source: bool = false
     deck: Deck = Deck {}
     markers: Vec<u64> = []
@@ -154,6 +155,7 @@ struct Editor {
     dirty: bool = false
     files: bool = false
     recovery: bool = false
+    earlier_draft: bool = false
     destination: Destination = .Exit
     closing: bool = false
     notice: str = ""
@@ -388,7 +390,7 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Projects, Library, Jo
         return true
     }
     if s.recovery && !(msg is .Recovery(_)) { return true }
-    if s.closing && !(msg is .Cancel || msg is .Discard || msg is .Save) { return true }
+    if s.closing && !(msg is .Cancel || msg is .Discard || msg is .Save || msg is .SaveAs) { return true }
     if s.gesture != .Idle {
         match msg {
             .Drag(_, _, _) | .Release(_, _) => {}
@@ -535,9 +537,11 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Projects, Library, Jo
         }
         .Export => if can_export(s) {
             let state = Jobs.export_mp4()
-            if state == 1 { s.job = .Exporting(0) }
-            if state != 0 {
-                s.refused = state == 2
+            if state == 1 {
+                s.job = .Exporting(0)
+                s.export_name = label(Media.clips() + 1)
+            } else if state == 2 {
+                s.refused = true
                 s.notice = label(Media.clips() + 1)
             }
         }
@@ -628,10 +632,15 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Projects, Library, Jo
             if s.playing { Media.seek(cursor(s)) }
             s.closing = true
         }
-        .Recovery(restore) => {
-            let result = Projects.recover(if restore { 1 } else { 0 })
-            switched(mut s, result)
-            if result == 0 { s.recovery = Projects.recovery() == 1 }
+        .Recovery(choice) => {
+            let result = Projects.recover(match choice { .Later => 0u64, .Restore => 1u64, .Discard => 2u64 })
+            if result == 1 && choice == .Restore { switched(mut s, result) }
+            else {
+                s.refused = result == 0
+                s.notice = if s.refused { label(Media.clips() + 1) } else { "" }
+                s.recovery = Projects.recovery() == 1
+                s.earlier_draft = s.recovery
+            }
         }
         .Discard => return continue_switch(mut s)
         .Save => return save_project(mut s, false)
