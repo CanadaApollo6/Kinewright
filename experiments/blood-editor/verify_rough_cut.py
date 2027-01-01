@@ -222,6 +222,7 @@ def edit(ui, path):
 
     mark(1, 10, 54)
     placed(2, 45, "a")
+    expect("Seek 44", "space")
     mark(1, 65, 99)
     placed(4, 80, "period")
     placed(2, 45, "Control_L", "z")

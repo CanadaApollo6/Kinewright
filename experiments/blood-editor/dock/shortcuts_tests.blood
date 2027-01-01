@@ -38,9 +38,10 @@ test "edit jumps skip shared cuts and visit starts and ends across lanes" {
     s.at = 5
     assert edit_boundary(s, .Earlier) == 0
     s.at = 42
-    assert edit_boundary(s, .Later) == 59
-    s.at = 59
-    assert edit_boundary(s, .Later) == 59
+    assert edit_boundary(s, .Later) == 60
+    s.at = 60
+    assert edit_boundary(s, .Later) == 60
+    assert edit_boundary(s, .Earlier) == 42
 }
 
 test "nudges target the selected start even when its link and the playhead are earlier" {
@@ -59,14 +60,14 @@ test "nudges target the selected start even when its link and the playhead are e
     assert nudge_target(s, .Later) == .Some(21)
 }
 
-test "a one-frame timeline clamps jumps and only nudges right" {
+test "a one-frame timeline has two edit points and only nudges right" {
     let s = Editor {
         project: "", width: 640, height: 360, duration: 1, num: 25, den: 1,
         lanes: [false], image: ui.ImageId.none(), selected: 1,
         segments: [Segment { lane: 0, start: 0, span: 1, label: "" }]
     }
     assert edit_boundary(s, .Earlier) == 0
-    assert edit_boundary(s, .Later) == 0
+    assert edit_boundary(s, .Later) == 1
     assert nudge_target(s, .Earlier) == .None
     assert nudge_target(s, .Later) == .Some(1)
 }

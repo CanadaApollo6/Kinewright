@@ -16,12 +16,14 @@ After the [first build](#first-build), run one of these commands from the Kinewr
 2. Click a row in **Media** to open **Source**. Press Space to play, M to unmute, or drag along the source ruler. Step with Left and Right. Audio files have a waveform.
 3. Mark the first frame with **I** and the last frame to include with **O**. Press **X** to clear the range. Each source keeps its own marks, position and track choices while you work.
 4. Click the video and audio track buttons, or press **V** and **U** to cycle through the available tracks. Turn off one stream to place just the other. Placing both links picture and sound.
-5. Choose **Append** (A) to add the marked range at the end. For a cut elsewhere, position the playhead in **Program** before opening the source. **Insert** (comma) shifts later material. **Overwrite** (period) replaces material on the destination tracks. Both advance to the end of the new shot. At the end of the sequence, the monitor holds the last picture and the next shot goes after it. Press End to replace the last frame itself.
+5. Choose **Append** (A) to add the marked range at the end. For a cut elsewhere, position the playhead in **Program** before opening the source. **Insert** (comma) shifts later material. **Overwrite** (period) replaces material on the destination tracks. Both advance to the end of the new shot.
 6. Press Ctrl+S to choose a new project filename. Keep the original media accessible. Reopen the `.kinewright` file in either editor. Use the original editor to export.
 
 Enter switches between Source and Program with Media open. Esc returns from Source. In Program, **Append full** (A) takes the entire selected file on the first matching tracks. Append a still for about five seconds. Stills have no In or Out marks.
 
-New sequences start at 1920×1080 and 30 fps. The first video sets the size and frame rate of an empty, unsaved sequence. Blood rounds odd dimensions up to even numbers. If a source exceeds the sequence size limit or falls outside 1–240 fps, the affected setting keeps its default. For example, a 300 fps clip keeps its original frame rate in Media and plays at 30 fps in the sequence. An existing project's format stays fixed.
+When playback finishes or you jump to the final cut with Down, Program holds the last picture. The next shot goes after it. Press End to place the playhead on the last frame itself, where Overwrite can replace it.
+
+New sequences start at 1920×1080 and 30 fps. The first video sets the size and frame rate of an empty, unsaved sequence. Blood rounds odd dimensions up to even numbers. If a source exceeds the sequence size limit or falls outside 1–240 fps, the affected setting keeps its default. For example, a 300 fps clip keeps its original frame rate in Source and plays at 30 fps in the sequence. An existing project's format stays fixed.
 
 Where a compatible video lacks color tags, Blood can assume Rec. 709. For untagged full-range 8-bit RGB stills it can assume sRGB. The import notice identifies these assumptions and the project keeps the original metadata.
 
@@ -89,7 +91,7 @@ Build the fixture tools with `python3 scripts/build-ffmpeg.py --profile testgen`
 ./experiments/blood-editor/record --release --verify-rough-cut
 ```
 
-The check generates two H.264 sources with sound. It imports them with `--new`, appends one range, repeats an Overwrite after Undo, inserts the middle shot, undoes and redoes the insert, and saves through the GTK file chooser. It verifies the media fingerprints, frame ranges and linked tracks in the saved file and reopens it in Blood. The test's paths under `/out` belong to its private filesystem.
+The check generates two H.264 sources with sound. It imports them with `--new`, plays the first shot through to the end, places the next shot with Overwrite, repeats the edit after Undo and inserts a middle shot. It then undoes and redoes the insert and saves through the GTK file chooser. It verifies the media fingerprints, frame ranges and linked tracks in the saved file and reopens it in Blood. The test's paths under `/out` belong to its private filesystem.
 
 ### Verify editing
 

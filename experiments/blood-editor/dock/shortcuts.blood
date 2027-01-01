@@ -3,7 +3,7 @@ namespace dock
 @derive(Copy, Eq) enum Direction { Earlier, Later }
 
 fn edit_boundary(s: Editor, direction: Direction) -> u64 {
-    let target = if direction == .Earlier { 0u64 } else { s.duration - 1 }
+    let target = if direction == .Earlier { 0u64 } else { s.duration }
     for c in s.segments {
         for edge in [c.start, c.start + c.span] {
             match direction {

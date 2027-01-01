@@ -212,12 +212,12 @@ impl Player {
     }
 
     fn change(&mut self, action: impl FnOnce(&mut Timeline) -> Result<(), String>) -> bool {
-        let at = self.program_position();
-        if at == self.timeline.document().duration.0 {
-            self.change_at(|p| p.timeline.document().duration.0, action)
+        let position = if self.program_position() == self.program_end() {
+            Self::program_end
         } else {
-            self.change_at(|_| at, action)
-        }
+            Self::program_position
+        };
+        self.change_at(position, action)
     }
 
     fn change_at(
@@ -253,8 +253,12 @@ impl Player {
             .map_or(self.position, |s| s.destination)
     }
 
+    fn program_end(&self) -> i64 {
+        self.timeline.document().duration.0
+    }
+
     fn marker_frame(&self) -> TimeCode {
-        let last = (self.timeline.document().duration.0 - 1).max(0);
+        let last = (self.program_end() - 1).max(0);
         TimeCode(self.program_position().min(last))
     }
 
@@ -278,10 +282,6 @@ impl Player {
             ));
         }
         self.seek(at);
-        let end = self.timeline.document().duration.0;
-        if self.source.is_none() && at >= end {
-            self.position = end;
-        }
     }
 
     fn cue(&mut self, number: u64, frame: i64) -> Result<(), String> {
@@ -464,7 +464,9 @@ impl Player {
     fn seek(&mut self, at: i64) {
         self.failed = false;
         let duration = self.active_document().duration.0;
-        self.position = at.clamp(0, (duration - 1).max(0));
+        let at = at.clamp(0, duration);
+        let frame = at.min((duration - 1).max(0));
+        self.position = if self.source.is_some() { frame } else { at };
         if self.playing {
             self.media.pause();
             self.playing = false;
@@ -472,10 +474,10 @@ impl Player {
         if duration == 0 {
             return;
         }
-        self.media.seek(TimeCode(self.position));
-        self.media.request_frame(TimeCode(self.position));
+        self.media.seek(TimeCode(frame));
+        self.media.request_frame(TimeCode(frame));
         if self.trace {
-            eprintln!("Seek {}", self.position);
+            eprintln!("Seek {frame}");
         }
     }
 
@@ -565,7 +567,7 @@ impl Player {
             if self.looping && !self.failed {
                 self.play();
             } else {
-                self.seek(self.active_document().duration.0 - 1);
+                self.seek(self.active_document().duration.0);
             }
             return false;
         }
@@ -744,7 +746,12 @@ query!(kw_copy_clips, p, p.attempt(Timeline::copy));
 query!(kw_cut, p, p.change(Timeline::cut));
 query!(kw_paste, p, {
     let at = TimeCode(p.program_position());
-    p.change(|t| t.paste(at))
+    let position = if clipboard::appends_at(p.timeline.document(), at) {
+        Player::program_end
+    } else {
+        Player::program_position
+    };
+    p.change_at(position, |t| t.paste(at))
 });
 query!(kw_add_marker, p, {
     let at = p.marker_frame();
@@ -778,7 +785,9 @@ macro_rules! clip_edit {
             let Ok(at) = i64::try_from(frame) else {
                 return 0;
             };
-            with_player(|p| p.change(|t| t.edit($edit, TimeCode(at))) as u64)
+            with_player(|p| {
+                p.change_at(Player::program_position, |t| t.edit($edit, TimeCode(at))) as u64
+            })
         }
     };
 }

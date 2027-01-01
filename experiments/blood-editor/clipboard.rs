@@ -10,6 +10,10 @@ pub(super) struct Clipboard {
     offset: TimeCode,
 }
 
+pub(super) fn appends_at(doc: &Document, at: TimeCode) -> bool {
+    at == doc.duration || (doc.duration > TimeCode::ZERO && at.0 == doc.duration.0 - 1)
+}
+
 impl Clipboard {
     pub fn copy(doc: &Document, selected: ClipId) -> Result<Self, String> {
         let clip = doc.clip(selected).ok_or("Missing clip")?;
@@ -39,7 +43,7 @@ impl Clipboard {
     }
 
     pub fn plan(&self, doc: &Document, at: TimeCode) -> Result<(Vec<Operation>, ClipId), String> {
-        let start = if at == doc.duration || at.0 == doc.duration.0 - 1 {
+        let start = if appends_at(doc, at) {
             doc.duration
         } else {
             at.checked_sub(self.offset).ok_or("Invalid position")?
@@ -199,6 +203,7 @@ mod tests {
         timeline.select(2);
         timeline.cut().unwrap();
         assert!(timeline.segments.is_empty());
+        assert!(timeline.paste(TimeCode(-1)).is_err());
         timeline.paste(TimeCode::ZERO).unwrap();
         let cut = timeline.document();
         assert_eq!(cut.tracks[0].clips[0].timeline_start, TimeCode::ZERO);

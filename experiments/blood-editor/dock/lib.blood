@@ -323,7 +323,6 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies, Library } {
             _ => {}
         }
     }
-    if s.at >= s.duration && msg is .SeekBoundary(.Later) { return true }
     if s.source {
         match msg {
             .Press(_, _, _) | .SeekBoundary(_) => show_program(mut s)
@@ -389,7 +388,10 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies, Library } {
             s.viewport = .Window(first, r.span)
             s.gesture = .Panning(offset)
         }
-        .SeekBoundary(direction) => Media.seek(edit_boundary(s, direction))
+        .SeekBoundary(direction) => {
+            let at = edit_boundary(s, direction)
+            if at != s.at || s.playing { Media.seek(at) }
+        }
         .SeekMarker(direction) => {
             let .Some(at) = marker_target(s, direction) else { return true }
             show_program(mut s)
