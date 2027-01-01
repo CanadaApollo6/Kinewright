@@ -136,6 +136,16 @@ def edit(copies):
     pointer((1214, 366))
     pointer((983, 150))
     save(18)
+    send("Control_L", "z")
+    pointer((1024, 403), (1044, 403), (1064, 403))
+    send("Shift_L", "Left")
+    pointer((1123, 109))
+    pointer((1063, 517), (1077, 470), (1091, 405))
+    save(19)
+    send("Control_L", "z")
+    save(20)
+    send("Control_L", "y")
+    save(21)
     x.XCloseDisplay(display)
 
 
@@ -150,7 +160,7 @@ if (os.environ.get("DISPLAY") != ":186" or Path("/dev/dri").exists()
 mode, name = sys.argv[1:]
 source = Path(name)
 original = json.dumps(project((0, 120))).encode()
-copies = [source.with_stem(f"{source.stem} - Edit {i}") for i in range(1, 19)]
+copies = [source.with_stem(f"{source.stem} - Edit {i}") for i in range(1, 22)]
 if mode == "prepare":
     with source.open("xb") as file:
         file.write(original)
@@ -213,12 +223,16 @@ elif mode == "check":
     x_keys(eased)[0]["interpolation"] = "ease_in"
     removed = deepcopy(eased)
     x_keys(removed).pop()
-    expected_edits.extend([eased, removed])
+    retimed = deepcopy(eased)
+    x_keys(retimed)[1]["at"] = 39
+    shaped = deepcopy(retimed)
+    x_keys(shaped)[0]["interpolation"] = dict(bezier=dict(x1=117, y1=128, x2=170, y2=85))
+    expected_edits.extend([eased, removed, shaped, retimed, shaped])
     for path, expected in zip(copies, expected_edits, strict=True):
         actual = json.loads(path.read_bytes())
         diff = unified_diff(lines(expected), lines(actual), "expected", str(path))
         if mismatch := "".join(diff):
             raise SystemExit(mismatch)
-    print("PASS linked split, trim out, Undo, Redo, Cut, Copy, Paste, Delete, ripple, marker, canvas move, Inspector crop, fine rotation, repeated steps, keyed position, key navigation, easing, key removal, eighteen saved copies, unchanged original and clean close")
+    print("PASS linked split, trim out, Undo, Redo, Cut, Copy, Paste, Delete, ripple, marker, canvas move, Inspector crop, fine rotation, repeated steps, keyed position, key navigation, easing, key removal, retime, frame nudge, curve drag, twenty-one saved copies, unchanged original and clean close")
 else:
     raise SystemExit("Use record --verify-edits")

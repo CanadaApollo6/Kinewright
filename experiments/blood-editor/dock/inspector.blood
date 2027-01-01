@@ -101,11 +101,13 @@ fn inspector(s: Editor, mut v: ui.View<Msg>, h: f32) {
                 if available(s, .Motion) { button(mut v, "motion", "Motion", page == .Motion, false, .Page(.Motion)) }
                 if available(s, .Crop) { button(mut v, "crop", "Crop", page == .Crop, false, .Page(.Crop)) }
                 if available(s, .Sound) { button(mut v, "sound", "Audio", page == .Sound, false, .Page(.Sound)) }
+                if available(s, .Curve) { button(mut v, "curve", "Curve", page == .Curve, false, .Page(.Curve)) }
                 if !available(s, page) { words(mut v, "none", "No controls available", 12.0, ui.FACE_MEDIUM, DIM) }
             }
             let room = h - heading - tabs
             let row = std.num.min<f32>(43.0, (room - 28.0) / 5.0)
             match page {
+                .Curve => curve_editor(s, mut v, room)
                 .Motion => {
                     for field in [Property.X, Property.Y, Property.Scale, Property.Rotation, Property.Opacity] {
                         property_row(s, mut v, field, row)

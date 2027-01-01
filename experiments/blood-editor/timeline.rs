@@ -148,7 +148,26 @@ impl Timeline {
         y: i64,
         at: TimeCode,
     ) -> Result<Arc<Document>, String> {
-        let operations = self.adjustment(field, value, y, at)?;
+        self.preview_ops(self.adjustment(field, value, y, at)?)
+    }
+
+    pub fn preview_timing(
+        &self,
+        field: Field,
+        at: TimeCode,
+        timing: KeyframeInterpolation,
+    ) -> Result<Arc<Document>, String> {
+        let id = self.selected.ok_or("Select a clip")?;
+        self.preview_ops(inspector::key_edit(
+            self.editable()?,
+            id,
+            field,
+            at,
+            Some(timing),
+        )?)
+    }
+
+    fn preview_ops(&self, operations: Vec<Operation>) -> Result<Arc<Document>, String> {
         let mut preview = self.document().clone();
         if !operations.is_empty() {
             kinewright_core::apply_batch(Arc::make_mut(&mut preview), &operations)
@@ -173,6 +192,15 @@ impl Timeline {
     ) -> Result<(), String> {
         let id = self.selected.ok_or("Select a clip")?;
         let operations = inspector::key_edit(self.editable()?, id, field, at, timing)?;
+        if !operations.is_empty() {
+            self.apply(operations, Some(id))?;
+        }
+        Ok(())
+    }
+
+    pub fn retime(&mut self, field: Field, from: TimeCode, to: TimeCode) -> Result<(), String> {
+        let id = self.selected.ok_or("Select a clip")?;
+        let operations = inspector::retime(self.editable()?, id, field, from, to)?;
         if !operations.is_empty() {
             self.apply(operations, Some(id))?;
         }
@@ -497,6 +525,53 @@ mod tests {
         let lane = inspector::keys(&saved, id, Field::Opacity, TimeCode(80)).unwrap();
         assert_eq!(lane.keys[1].at, TimeCode(20));
         assert_eq!(lane.keys[1].value, 20);
+    }
+
+    #[test]
+    fn retiming_is_one_undo_step_and_preserves_the_segment_on_disk() {
+        let (_dir, mut timeline) = open(&sequence());
+        timeline.select(2);
+        let id = timeline.inspected().unwrap();
+        let field = Field::Opacity;
+        let timing = KeyframeInterpolation::Bezier {
+            x1: 91,
+            y1: 12,
+            x2: 170,
+            y2: 200,
+        };
+        timeline.edit_key(field, TimeCode(70), None).unwrap();
+        timeline.adjust(field, 0, 0, TimeCode(90)).unwrap();
+        let before = timeline.document().clone();
+        let preview = timeline
+            .preview_timing(field, TimeCode(70), timing)
+            .unwrap();
+        assert_eq!(*timeline.document(), before);
+        assert_ne!(before, preview);
+        timeline
+            .edit_key(field, TimeCode(70), Some(timing))
+            .unwrap();
+        let old = timeline.document().clone();
+        assert_eq!(preview, old);
+        timeline.retime(field, TimeCode(70), TimeCode(80)).unwrap();
+        let moved = timeline.document().clone();
+        assert_ne!(old, moved);
+        assert!(timeline.retime(field, TimeCode(80), TimeCode(90)).is_err());
+        timeline.retime(field, TimeCode(80), TimeCode(80)).unwrap();
+        timeline.execute(Command::Undo).unwrap();
+        assert_eq!(*timeline.document(), old);
+        timeline.execute(Command::Redo).unwrap();
+        assert_eq!(*timeline.document(), moved);
+        let saved = load_document(&timeline.save_copy().unwrap()).unwrap().0;
+        assert_eq!(
+            inspector::segment(&saved, id, field, TimeCode(85)),
+            Some((TimeCode(80), TimeCode(90), timing))
+        );
+        for at in 0..=10 {
+            assert_eq!(
+                inspector::read(&saved, id, field, TimeCode(80 + at)),
+                inspector::read(&old, id, field, TimeCode(70 + 2 * at))
+            );
+        }
     }
 
     #[test]

@@ -41,7 +41,11 @@ extern service Media {
 extern service Editing {
     fn key_state(index: u64) -> i64 = "kw_key_state"
     fn key_frame(index: u64, ordinal: u64) -> i64 = "kw_key_frame"
-    fn edit_key(index: u64, mode: u64) -> u64 = "kw_edit_key"
+    fn segment(index: u64, at: u64, part: u64) -> i64 = "kw_segment"
+    fn progress(code: u64, time: u64) -> u64 = "kw_progress"
+    fn preview_timing(index: u64, frame: u64, code: u64) -> i64 = "kw_preview_timing"
+    fn retime(index: u64, from: u64, to: u64) -> u64 = "kw_retime"
+    fn edit_key(index: u64, at: u64, mode: u64) -> u64 = "kw_edit_key"
     fn inspect(index: u64) -> i64 = "kw_inspect"
     fn preview(index: u64, value: i64, y: i64) -> u64 = "kw_preview"
     fn adjust(index: u64, value: i64, y: i64) -> u64 = "kw_adjust"
@@ -82,7 +86,8 @@ extern service Copies {
     Delete, RippleDelete, Cut, Copy, Paste, Append, AddMarker, RemoveMarker, Undo, Redo
 }
 @derive(Copy, Eq) enum Msg {
-    FocusKeys(Property), ToggleKey(Property), Timing, JumpKey(u64), PickKey(f32),
+    FocusKeys(Property), ToggleKey(Property), Timing, JumpKey(u64), PickKey(f32), SlideKey(f32, bool), NudgeKey(i64),
+    GrabPoint(CurveDrag), Bend(ui.canvas.Pt, bool),
     Inspect, Page(Section), Step(Property, i64), Reset(Property), Begin(Handle, ui.canvas.Pt), Adjust(ui.canvas.Pt, bool, bool),
     Toggle, Mute, Repeat, First, Back, Forward, Last,
     Zoom(bool), Scroll(f32, bool, f32, f32), Fit, Pan(f32), Overview(f32, f32),
@@ -97,6 +102,8 @@ struct Segment { lane: u64, start: u64, span: u64, label: str, group: u64 = 0 }
     Idle
     Scrub(bool)
     Adjusting(Adjustment)
+    Retiming(KeyDrag)
+    Bending(CurveDrag)
     Panning(f32)
     Armed(Grab, bool)
     Moving(Grab, DropTarget, f32)
@@ -289,7 +296,7 @@ fn drag(mut s: Editor, x: f32, snap: bool) {
 
 fn release(mut s: Editor, x: f32, snap: bool) needs { Editing, Media, Library } {
     drag(mut s, x, snap)
-    if s.gesture is .Adjusting(_) { return }
+    if s.gesture is .Adjusting(_) || s.gesture is .Retiming(_) || s.gesture is .Bending(_) { return }
     let gesture = s.gesture
     s.gesture = .Idle
     match gesture {
@@ -305,7 +312,7 @@ fn release(mut s: Editor, x: f32, snap: bool) needs { Editing, Media, Library } 
             if resume { Media.play() }
         }
         .Scrub(resume) => if resume { Media.play() }
-        .Idle | .Panning(_) | .Adjusting(_) => {}
+        .Idle | .Panning(_) | .Adjusting(_) | .Retiming(_) | .Bending(_) => {}
     }
 }
 
@@ -327,6 +334,8 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies, Library, Jobs
             .Drag(_, _, _) | .Release(_, _) => {}
             .SourceSeek(_, _) if s.source => {}
             .Overview(_, _) if s.gesture is .Panning(_) => {}
+            .SlideKey(_, _) if s.gesture is .Retiming(_) => {}
+            .Bend(_, _) if s.gesture is .Bending(_) => {}
             .Adjust(_, _, _) if s.gesture is .Adjusting(_) => {}
             .Abort | .Deselect => { abort_gesture(mut s); return true }
             .Toggle => {
@@ -361,16 +370,25 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies, Library, Jobs
             read_inspector(mut s)
         }
         .FocusKeys(field) => focus_keys(mut s, field)
-        .ToggleKey(field) => edit_key(mut s, field, 0)
-        .Timing => {
-            let field = s.inspector.focus
-            if key_state(s, field) is .Exact(mode) {
-                edit_key(mut s, field, if mode >= 6 { 2u64 } else { mode + 1 })
-            }
-        }
+        .ToggleKey(field) => { let frame = std.num.min(s.at, s.duration - 1); edit_key(mut s, field, frame, 0) }
+        .Timing => cycle_timing(mut s)
         .JumpKey(at) => Media.seek(at)
-        .PickKey(x) => if s.selected != 0 { Media.seek(pick_key(s, x)) }
-        .Page(section) => s.inspector.section = section
+        .PickKey(x) => press_key(mut s, x)
+        .SlideKey(x, done) => if s.gesture is .Retiming(grab) {
+            let next = slide_key(grab, x, s.segments[s.selected - 1].span)
+            if done { commit_key(mut s, next) }
+            else { s.gesture = .Retiming(next) }
+        }
+        .NudgeKey(delta) => nudge_key(mut s, delta)
+        .GrabPoint(grab) => {
+            if s.playing { Media.seek(s.at) }
+            s.gesture = .Bending(grab)
+        }
+        .Bend(p, done) => bend(mut s, p, done)
+        .Page(section) => {
+            s.inspector.section = section
+            read_curve(mut s)
+        }
         .Step(field, delta) => {
             let current = stored(s, field)
             if current == std.i64.MIN { return true }
@@ -505,7 +523,7 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies, Library, Jobs
     if s.source { s.deck.take.cursor = Media.cursor() }
     s.playing = Media.playing() == 1u64
     match msg {
-        .First | .Last | .Back | .Forward | .SeekBoundary(_) | .SeekMarker(_) | .JumpKey(_) | .PickKey(_) | .Toggle if !s.source => s.viewport = follow_view(s.viewport, s.duration, s.at)
+        .First | .Last | .Back | .Forward | .SeekBoundary(_) | .SeekMarker(_) | .JumpKey(_) | .PickKey(_) | .SlideKey(_, true) | .NudgeKey(_) | .Toggle if !s.source => s.viewport = follow_view(s.viewport, s.duration, s.at)
         _ => {}
     }
     true
@@ -575,6 +593,7 @@ fn run() -> u8 needs { Media, Editing, Copies, Library, Jobs, ui.WindowHost } {
                 if inspecting && (s.at != at || s.playing != playing || s.selected != selected
                     || msg is .Apply(_) || msg is .Nudge(_) || msg is .Release(_, _) || msg is .Page(_)
                     || msg is .ToggleKey(_) || msg is .FocusKeys(_) || msg is .Timing
+                    || msg is .Bend(_, true) || msg is .SlideKey(_, true) || msg is .NudgeKey(_)
                     || msg is .Step(_, _) || msg is .Reset(_) || msg is .Adjust(_, _, true)) { break }
             }
             if ev.get(i).kind == ui.engine.EV_RESIZE { break }
@@ -586,6 +605,7 @@ fn run() -> u8 needs { Media, Editing, Copies, Library, Jobs, ui.WindowHost } {
             w.invalidate()
         }
         if s.gesture is .Adjusting(_) { preview(mut s) }
+        if s.gesture is .Bending(_) && preview_curve(mut s) { w.invalidate() }
         let at = Media.position(); let playing = Media.playing() == 1u64; let failed = Media.failed() == 1u64
         if s.source && s.bin.assets[s.bin.current].kind == 2 && s.deck.peaks.len() == 0 && !s.deck.missing {
             let peaks = Media.waveform_len()

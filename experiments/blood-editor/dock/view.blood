@@ -394,6 +394,8 @@ fn draw(s: Editor, mut v: ui.View<Msg>) {
         v.key(.Down, ui.Mods {}, .SeekBoundary(.Later))
         v.key(.Up, ui.Mods { cmd: true }, .SeekMarker(.Earlier))
         v.key(.Down, ui.Mods { cmd: true }, .SeekMarker(.Later))
+        v.key(.Left, ui.Mods { shift: true }, .NudgeKey(-1))
+        v.key(.Right, ui.Mods { shift: true }, .NudgeKey(1))
         v.key(.Left, ui.Mods { opt: true }, .Nudge(.Earlier))
         v.key(.Right, ui.Mods { opt: true }, .Nudge(.Later))
         v.key(.Home, ui.Mods {}, .First)

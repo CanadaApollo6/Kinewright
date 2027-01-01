@@ -1,0 +1,60 @@
+namespace dock
+
+@derive(Copy, Eq) struct KeyDrag {
+    origin: f32
+    from: u64
+    to: u64
+    first: u64
+    last: u64
+}
+
+fn grab_key(s: Editor, from: u64, origin: f32) -> Option<KeyDrag> {
+    let clip = s.segments[s.selected - 1]
+    let first = clip.start
+    let last = clip.start + clip.span - 1
+    let found = false
+    for k in s.inspector.keys {
+        if k < from { first = k + 1 }
+        else if k == from { found = true }
+        else { last = k - 1; break }
+    }
+    if !found { return .None }
+    .Some(KeyDrag { origin, from, to: from, first, last })
+}
+
+fn move_key(grab: KeyDrag, delta: i64) -> KeyDrag {
+    let next = grab
+    next.to = std.num.clamp<i64>(grab.from.to_i64() + delta, grab.first.to_i64(), grab.last.to_i64()).to_u64()
+    next
+}
+
+fn slide_key(grab: KeyDrag, x: f32, span: u64) -> KeyDrag {
+    let dx = x - grab.origin
+    let frames = if dx.abs() < 2.0 { 0i64 } else { (dx * (span - 1).to_f32() / KEY_WIDTH).round().to_i64() }
+    move_key(grab, frames)
+}
+
+fn commit_key(mut s: Editor, grab: KeyDrag) needs { Editing, Media } {
+    s.gesture = .Idle
+    if grab.from == grab.to { Media.seek(grab.from); return }
+    let ok = Editing.retime(slot(s.inspector.focus), grab.from, grab.to) == 1
+    finish_setting(mut s, ok)
+}
+
+fn press_key(mut s: Editor, x: f32) needs { Media } {
+    if s.selected == 0 { return }
+    let at = pick_key(s, x)
+    if grab_key(s, at, x) is .Some(grab) {
+        if s.playing { Media.seek(s.at) }
+        s.gesture = .Retiming(grab)
+    } else { Media.seek(at) }
+}
+
+fn nudge_key(mut s: Editor, delta: i64) needs { Editing, Media } {
+    if s.selected == 0 || !s.inspector.shown || s.playing || s.source { return }
+    if s.inspector.section != .Motion && s.inspector.section != .Curve { return }
+    if grab_key(s, std.num.min(s.at, s.duration - 1), 0.0) is .Some(grab) {
+        let moved = move_key(grab, delta)
+        if moved.to != moved.from { commit_key(mut s, moved) }
+    }
+}

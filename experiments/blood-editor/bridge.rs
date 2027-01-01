@@ -271,6 +271,16 @@ impl Player {
             .map_or_else(|| self.timeline.document(), |s| &s.view)
     }
 
+    fn can_preview(&self) -> bool {
+        self.source.is_none()
+            && self.job.is_none()
+            && (self.failed
+                || self
+                    .picture
+                    .as_ref()
+                    .is_some_and(|picture| picture.stamp.is_current(self.media.stamp())))
+    }
+
     fn show_adjustment(&mut self, doc: Arc<Document>) {
         self.media.set_document(doc);
         self.seek(self.position);
@@ -803,6 +813,66 @@ const TIMINGS: [KeyframeInterpolation; 5] = [
     KeyframeInterpolation::Hold,
 ];
 
+const CUSTOM: u64 = 8;
+
+fn timing_code(timing: KeyframeInterpolation) -> u64 {
+    if let KeyframeInterpolation::Bezier { x1, y1, x2, y2 } = timing {
+        return CUSTOM + u64::from(u32::from_be_bytes([x1, y1, x2, y2]));
+    }
+    2 + TIMINGS.iter().position(|&t| t == timing).unwrap() as u64
+}
+
+fn interpolation(code: u64) -> Option<KeyframeInterpolation> {
+    if code < CUSTOM {
+        return TIMINGS.get(code.checked_sub(2)? as usize).copied();
+    }
+    let [x1, y1, x2, y2] = u32::try_from(code - CUSTOM).ok()?.to_be_bytes();
+    Some(KeyframeInterpolation::Bezier { x1, y1, x2, y2 })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_segment(index: u64, at: u64, part: u64) -> i64 {
+    with_player(|p| {
+        let (start, end, timing) = inspector::segment(
+            p.timeline.document(),
+            p.timeline.inspected()?,
+            field(index)?,
+            TimeCode(at.try_into().ok()?),
+        )?;
+        match part {
+            0 => Some(start.0),
+            1 => Some(end.0),
+            2 => Some(timing_code(timing) as i64),
+            _ => None,
+        }
+    })
+    .unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_progress(code: u64, time: u64) -> u64 {
+    use kinewright_core::{CURVE_SCALE, ease_kernel};
+    if time >= CURVE_SCALE as u64 {
+        return CURVE_SCALE as u64;
+    }
+    interpolation(code).map_or(0, |timing| ease_kernel(time as i64, timing) as u64)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_retime(index: u64, from: u64, to: u64) -> u64 {
+    with_player(|p| {
+        let (Some(field), Ok(from), Ok(to)) =
+            (field(index), i64::try_from(from), i64::try_from(to))
+        else {
+            return false;
+        };
+        if p.source.is_some() || p.job.is_some() {
+            return false;
+        }
+        p.change_at(|_| to, |t| t.retime(field, TimeCode(from), TimeCode(to)))
+    }) as u64
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn kw_key_state(index: u64) -> i64 {
     with_player(|p| {
@@ -820,11 +890,7 @@ pub extern "C" fn kw_key_state(index: u64) -> i64 {
         let Ok(i) = lane.keys.binary_search_by_key(&lane.at, |key| key.at) else {
             return Some(1);
         };
-        let mode = TIMINGS
-            .iter()
-            .position(|&t| t == lane.keys[i].interpolation)
-            .unwrap_or(TIMINGS.len());
-        Some(2 + mode as i64)
+        Some(timing_code(lane.keys[i].interpolation) as i64)
     })
     .unwrap_or(-1)
 }
@@ -844,7 +910,7 @@ pub extern "C" fn kw_key_frame(index: u64, ordinal: u64) -> i64 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn kw_edit_key(index: u64, mode: u64) -> u64 {
+pub extern "C" fn kw_edit_key(index: u64, frame: u64, mode: u64) -> u64 {
     with_player(|p| {
         let Some(field) = field(index) else {
             return false;
@@ -852,38 +918,53 @@ pub extern "C" fn kw_edit_key(index: u64, mode: u64) -> u64 {
         if p.source.is_some() || p.job.is_some() {
             return false;
         }
-        let timing = match mode {
-            0 => None,
-            2.. => {
-                let Some(&timing) = TIMINGS.get((mode - 2) as usize) else {
-                    return false;
-                };
-                Some(timing)
-            }
-            _ => return false,
+        let timing = if mode == 0 {
+            None
+        } else {
+            let Some(timing) = interpolation(mode) else {
+                return false;
+            };
+            Some(timing)
         };
-        let at = p.playhead_frame();
+        let Ok(frame) = i64::try_from(frame) else {
+            return false;
+        };
+        let at = TimeCode(frame);
         let ok = p.attempt(|t| t.edit_key(field, at, timing));
-        if ok {
-            if p.trace {
-                eprintln!("Key {field:?} {} {timing:?}", at.0);
-            }
-            p.show_adjustment(p.timeline.document().clone());
+        if ok && p.trace {
+            eprintln!("Key {field:?} {} {timing:?}", at.0);
         }
+        p.show_adjustment(p.timeline.document().clone());
         ok
     }) as u64
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn kw_preview_timing(index: u64, frame: u64, code: u64) -> i64 {
+    with_player(|p| {
+        if !p.can_preview() {
+            return None;
+        }
+        let field = field(index)?;
+        let doc = p
+            .timeline
+            .preview_timing(
+                field,
+                TimeCode(frame.try_into().ok()?),
+                interpolation(code)?,
+            )
+            .ok()?;
+        let value = inspector::read(&doc, p.timeline.inspected()?, field, p.playhead_frame())?;
+        p.show_adjustment(doc);
+        Some(value)
+    })
+    .unwrap_or(i64::MIN)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn kw_preview(index: u64, value: i64, y: i64) -> u64 {
     with_player(|p| {
-        if p.source.is_some()
-            || p.job.is_some()
-            || !(p.failed
-                || p.picture
-                    .as_ref()
-                    .is_some_and(|picture| picture.stamp.is_current(p.media.stamp())))
-        {
+        if !p.can_preview() {
             return false;
         }
         if let Some(field) = field(index)
@@ -1163,4 +1244,35 @@ fn deadlines_follow_fractional_rates_and_leave_room_to_draw() {
         wgpu::DeviceType::Cpu,
     );
     assert!(!fast.waiting(1, start));
+}
+
+#[test]
+fn timing_codes_match_the_core_including_crossed_handles_and_hold_endpoints() {
+    for timing in TIMINGS.into_iter().chain([
+        KeyframeInterpolation::Bezier {
+            x1: 255,
+            y1: 0,
+            x2: 0,
+            y2: 231,
+        },
+        KeyframeInterpolation::Bezier {
+            x1: 255,
+            y1: 255,
+            x2: 255,
+            y2: 255,
+        },
+    ]) {
+        let code = timing_code(timing);
+        assert_eq!(interpolation(code), Some(timing));
+        for t in [0, 125000, 500000, 999999] {
+            assert_eq!(
+                kw_progress(code, t),
+                kinewright_core::ease_kernel(t as i64, timing) as u64
+            );
+        }
+        assert_eq!(kw_progress(code, 1000000), 1000000);
+    }
+    for code in [0, 1, 7, u64::MAX] {
+        assert_eq!(interpolation(code), None);
+    }
 }

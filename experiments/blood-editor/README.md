@@ -60,6 +60,7 @@ To change which frames play inside a clip, select it and press **,** or **.** to
 | Ctrl+Up, Ctrl+Down | Jump to the previous or next marker. |
 | B | Show or hide Media. |
 | P | Show or hide the Inspector. |
+| Shift+Left, Shift+Right | Move the focused property’s key at the playhead one frame earlier or later while paused in Motion or Curve. |
 | [ and ], A | Select the previous or next file, then append the full file with Media open. |
 | Alt+Left, Alt+Right | Move the selected clip and its linked clips one frame earlier or later. |
 | Comma, Period | Slip the source one frame earlier or later. |
@@ -103,6 +104,14 @@ Drag a number horizontally, hold Shift as you drag for finer control, or use **�
 3. Click a property name to show its keys. Use **‹** and **›** to jump between them. In taller windows, click the strip below the controls to seek within the shot.
 4. At a filled diamond, click the timing button to cycle through **Linear**, **Ease in**, **Ease out**, **Ease in/out** and **Hold**. The setting controls the move from that key to the next. Click the filled diamond to remove a key.
 
+### Retime a key or shape a move
+
+In **Motion**, click the property name, then open **Curve**. The tab appears when the property has a visible key. Drag a diamond along the strip to move it. It stops at the edge of the shot or one frame short of the next key. For close spacing, jump to the key with **‹** or **›** and use **Shift+Left** or **Shift+Right**. The playhead follows the key.
+
+With two or more visible keys, the graph shows one move. Time runs left to right. Height shows progress toward the second value, even for a fade out. At a middle key the graph shows the move that starts there. At the last key it shows the final move.
+
+Pause between the keys to preview the change in Program. Drag the orange circle to shape the start or the blue circle to shape the finish. Click **Bezier** to return to **Linear**. Press **Escape** during a drag to cancel, or release to make a single edit.
+
 Adding a key inside an eased move samples the value at that frame. The new key inherits the previous key’s timing, so the easing starts over and the motion on either side can change. **Reset** changes the value at the playhead for an animated property. One Undo reverses both axes of a drag.
 
 Splitting or trimming hides keys outside the shot. If all keys lie before or all lie after the shot, the property holds its nearest value. Changing that value or starting a new animation replaces those hidden keys on this clip.
@@ -135,7 +144,7 @@ The check generates two H.264 sources with sound. It imports them with `--new`, 
 
 ### Verify editing
 
-Run `./experiments/blood-editor/record --release --verify-edits` after a release build. The check creates a two-track project in the sandbox and uses `libXtst` to select, split, trim, undo, redo, cut, copy, paste and delete. It compares eighteen saved copies with the expected edits and checks that the original stayed unchanged. It covers a marker shifted by ripple delete, a two-axis canvas drag reversed with one Undo, cropping after a tab switch, Shift-dragging Rotation, repeated clicks on **+**, a keyed drag with Undo and Redo, navigation between keys, easing and key removal. The fixture uses solid colors and needs no footage.
+Run `./experiments/blood-editor/record --release --verify-edits` after a release build. The check creates a two-track project in the sandbox and uses `libXtst` to select, split, trim, undo, redo, cut, copy, paste and delete. It compares 21 saved copies with the expected edits and checks that the original stayed unchanged. It covers a marker shifted by ripple delete, a two-axis canvas drag reversed with one Undo, cropping after a tab switch, Shift-dragging Rotation, repeated clicks on **+**, a keyed drag with Undo and Redo, navigation between keys, easing, key removal, dragging a key, nudging it one frame and undoing and redoing a Bézier handle drag. The fixture uses solid colors and needs no footage.
 
 ### Verify the display path
 

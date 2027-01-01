@@ -1,0 +1,207 @@
+namespace dock
+
+@derive(Copy, Eq) struct TimingSegment { start: u64, end: u64, code: u64 }
+@derive(Copy, Eq) struct Handles { x1: u64, y1: u64, x2: u64, y2: u64 }
+@derive(Copy, Eq) struct CurveDrag {
+    second: bool
+    origin: ui.canvas.Pt
+    height: f32
+    initial: u64
+    code: u64
+    submitted: u64 = 0
+    value: i64 = 0
+}
+
+const BEZIER: u64 = 8
+const PLOT_WIDTH: u64 = 224
+const INSET: f32 = 16.0
+
+fn controls(code: u64) -> Handles {
+    match code {
+        2 => Handles { x1: 85, y1: 85, x2: 170, y2: 170 }
+        3 => Handles { x1: 85, y1: 0, x2: 170, y2: 85 }
+        4 => Handles { x1: 85, y1: 170, x2: 170, y2: 255 }
+        5 => Handles { x1: 85, y1: 0, x2: 170, y2: 255 }
+        6 => Handles { x1: 85, y1: 0, x2: 170, y2: 0 }
+        _ => {
+            let bits = code - BEZIER
+            Handles { x1: bits / 16777216, y1: bits / 65536 % 256, x2: bits / 256 % 256, y2: bits % 256 }
+        }
+    }
+}
+
+fn custom(h: Handles) -> u64 {
+    BEZIER + ((h.x1 * 256 + h.y1) * 256 + h.x2) * 256 + h.y2
+}
+
+fn selected_timing(s: Editor) -> Option<u64> {
+    if s.gesture is .Bending(g) { return .Some(g.code) }
+    if s.inspector.section == .Curve && s.inspector.curve is .Some(c) { return .Some(c.code) }
+    if key_state(s, s.inspector.focus) is .Exact(code) { return .Some(code) }
+    .None
+}
+
+fn cycle_timing(mut s: Editor) needs { Editing, Media } {
+    let .Some(code) = selected_timing(s) else { return }
+    let field = s.inspector.focus
+    let frame = if s.inspector.section == .Curve && s.inspector.curve is .Some(c) {
+        c.start
+    } else { std.num.min(s.at, s.duration - 1) }
+    edit_key(mut s, field, frame, if code >= 6 { 2u64 } else { code + 1 })
+}
+
+fn sample_curve(mut s: Editor, code: u64) needs { Editing } {
+    if s.inspector.plotted == code { return }
+    s.inspector.plotted = code
+    s.inspector.plot = []
+    for i in 0u64..(PLOT_WIDTH + 1) {
+        let progress = Editing.progress(code, i * 1000000 / PLOT_WIDTH)
+        s.inspector.plot.push(progress.to_f32() / 1000000.0)
+    }
+}
+
+fn read_curve(mut s: Editor) needs { Editing } {
+    s.inspector.curve = .None
+    let count = s.inspector.keys.len()
+    if s.inspector.section != .Curve || count < 2 { return }
+    let index = slot(s.inspector.focus)
+    let at = std.num.clamp<u64>(s.at, s.inspector.keys[0], s.inspector.keys[count - 1])
+    let start = Editing.segment(index, at, 0)
+    let end = Editing.segment(index, at, 1)
+    let code = Editing.segment(index, at, 2)
+    if start < 0 || end <= start || code < 2 { return }
+    s.inspector.curve = .Some(TimingSegment { start: start.to_u64(), end: end.to_u64(), code: code.to_u64() })
+    sample_curve(mut s, code.to_u64())
+}
+
+fn plot_point(height: f32, x: u64, y: u64) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(INSET + PLOT_WIDTH.to_f32() * x.to_f32() / 255.0, INSET + height * (1.0 - y.to_f32() / 255.0))
+}
+
+fn grab_point(code: u64, height: f32, p: ui.canvas.Pt) -> Option<CurveDrag> {
+    let h = controls(code)
+    let a = ui.canvas.Pt.dist(p, plot_point(height, h.x1, h.y1))
+    let b = ui.canvas.Pt.dist(p, plot_point(height, h.x2, h.y2))
+    if a > 11.0 && b > 11.0 { return .None }
+    .Some(CurveDrag { second: b < a, origin: p, height, initial: code, code })
+}
+
+fn offset_control(value: u64, pixels: f32, extent: f32) -> u64 {
+    std.num.clamp<f32>(value.to_f32() + pixels * 255.0 / extent, 0.0, 255.0).round().to_u64()
+}
+
+fn bent_code(g: CurveDrag, p: ui.canvas.Pt) -> u64 {
+    let h = controls(g.initial)
+    let dx = p.x - g.origin.x
+    let dy = g.origin.y - p.y
+    if g.second {
+        h.x2 = offset_control(h.x2, dx, PLOT_WIDTH.to_f32())
+        h.y2 = offset_control(h.y2, dy, g.height)
+    } else {
+        h.x1 = offset_control(h.x1, dx, PLOT_WIDTH.to_f32())
+        h.y1 = offset_control(h.y1, dy, g.height)
+    }
+    if h == controls(g.initial) { g.initial } else { custom(h) }
+}
+
+fn bend(mut s: Editor, p: ui.canvas.Pt, done: bool) needs { Editing, Media } {
+    let .Bending(grab) = s.gesture else { return }
+    let field = s.inspector.focus
+    let .Some(c) = s.inspector.curve else { s.gesture = .Idle; return }
+    let g = grab
+    g.code = bent_code(grab, p)
+    if done {
+        if g.code == c.code { abort_gesture(mut s); return }
+        s.gesture = .Idle
+        edit_key(mut s, field, c.start, g.code)
+    } else {
+        s.gesture = .Bending(g)
+        sample_curve(mut s, g.code)
+    }
+}
+
+fn preview_curve(mut s: Editor) -> bool needs { Editing } {
+    let .Bending(grab) = s.gesture else { return false }
+    let .Some(c) = s.inspector.curve else { return false }
+    if s.at <= c.start || s.at >= c.end || grab.code == grab.submitted { return false }
+    if grab.submitted == 0 && grab.code == grab.initial { return false }
+    let value = Editing.preview_timing(slot(s.inspector.focus), c.start, grab.code)
+    if value == std.i64.MIN { return false }
+    let g = grab
+    g.submitted = g.code
+    g.value = value
+    s.gesture = .Bending(g)
+    true
+}
+
+fn control_arm(mut v: ui.View<Msg>, a: ui.canvas.Pt, b: ui.canvas.Pt, color: u32) {
+    let steps = (ui.canvas.Pt.dist(a, b) / 4.0).to_u64()
+    for i in 0u64..steps {
+        let f = i.to_f32() / steps.to_f32()
+        rect(mut v, a.x + (b.x - a.x) * f - 1.0, a.y + (b.y - a.y) * f - 1.0, 2.0, 2.0, color, 1.0)
+    }
+    rect(mut v, b.x - 6.0, b.y - 6.0, 12.0, 12.0, color, 6.0)
+    rect(mut v, b.x - 3.0, b.y - 3.0, 6.0, 6.0, WELL, 3.0)
+}
+
+fn timing_plot(s: Editor, mut v: ui.View<Msg>, c: TimingSegment, height: f32) {
+    let code = s.inspector.plotted
+    let w = PLOT_WIDTH.to_f32()
+    let style = v.style(ui.Style { bg: .Some(ink(WELL)), radius: 6.0 })
+    v.stack("plot", ui.Box { w: .Fill, h: .Fixed(height + INSET * 2.0), style }) { mut v =>
+        for i in 0u64..5u64 {
+            let f = i.to_f32() / 4.0
+            let line = if i == 2 { 0x343842 } else { 0x24262D }
+            rect(mut v, INSET, INSET + f * height, w, 1.0, line, 0.0)
+            rect(mut v, INSET + f * w, INSET, 1.0, height, line, 0.0)
+        }
+        if s.at >= c.start && s.at <= c.end {
+            let f = (s.at - c.start).to_f32() / (c.end - c.start).to_f32()
+            rect(mut v, INSET + w * f - 0.75, INSET - 6.0, 1.5, height + 12.0, 0xFF9774, 0.0)
+        }
+        let prev = INSET + height
+        for i in 0u64..(PLOT_WIDTH + 1) {
+            let y = INSET + height * (1.0 - s.inspector.plot[i])
+            rect(mut v, INSET + i.to_f32() - 1.0, std.num.min(y, prev) - 1.0, 2.0, (prev - y).abs() + 2.0, MINT, 1.0)
+            prev = y
+        }
+        let h = controls(code)
+        let start = plot_point(height, 0, 0)
+        let end = plot_point(height, 255, 255)
+        diamond(mut v, start.x, start.y, INK, true)
+        diamond(mut v, end.x, end.y, INK, true)
+        control_arm(mut v, start, plot_point(height, h.x1, h.y1), 0xFFB192)
+        control_arm(mut v, end, plot_point(height, h.x2, h.y2), 0x95BBFF)
+    }
+    v.on_input { move e => match e.kind {
+        .Down { button: .Left, .. } => {
+            let point = ui.canvas.Pt.new(e.x, e.y)
+            if grab_point(code, height, point) is .Some(g) { .Send(.GrabPoint(g)) } else { .Pass }
+        }
+        .Move if s.gesture is .Bending(_) => .Send(.Bend(ui.canvas.Pt.new(e.x, e.y), false))
+        .Up { button: .Left } => .Send(.Bend(ui.canvas.Pt.new(e.x, e.y), true))
+        .Cancel => .Send(.Abort)
+        _ => .Pass
+    } }
+    v.describe_label("Timing curve for frames ${c.start} to ${c.end}")
+}
+
+fn curve_editor(s: Editor, mut v: ui.View<Msg>, room: f32) {
+    let row: f32 = if room >= 216.0 || s.inspector.keys.len() == 1 { 40.0 } else { 0.0 }
+    if row > 0.0 { property_row(s, mut v, s.inspector.focus, row) }
+    let bar = if room >= 176.0 { 44.0 } else { 32.0 }
+    key_bar(s, mut v, bar)
+    let .Some(c) = s.inspector.curve else { return }
+    let caption: f32 = if room >= 176.0 { 32.0 } else { 0.0 }
+    if caption > 0.0 {
+        v.row("interval", ui.Box { h: .Fixed(caption), align: .Center }) { mut v =>
+            words(mut v, "from", "${c.start} f", 11.0, ui.FACE_MONO, DIM)
+            v.spacer("left", .Fill, .Fixed(1.0))
+            words(mut v, "interval", "${c.end - c.start} frames", 11.0, ui.FACE_MEDIUM, INK)
+            v.spacer("right", .Fill, .Fixed(1.0))
+            words(mut v, "to", "${c.end} f", 11.0, ui.FACE_MONO, DIM)
+        }
+    }
+    let height = std.num.clamp<f32>(room - row - bar - 32.0 - caption - INSET * 2.0 - 6.0, 24.0, PLOT_WIDTH.to_f32())
+    timing_plot(s, mut v, c, height)
+}

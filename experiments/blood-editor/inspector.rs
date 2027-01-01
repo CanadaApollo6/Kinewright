@@ -333,6 +333,27 @@ pub(super) fn key_frame(
     clip.timeline_start.checked_add(key.at)
 }
 
+pub(super) fn segment(
+    doc: &Document,
+    selected: ClipId,
+    field: Field,
+    at: TimeCode,
+) -> Option<(TimeCode, TimeCode, KeyframeInterpolation)> {
+    let clip = doc.clip(selected)?;
+    let found = keys(doc, selected, field, at)?;
+    let visible = visible_keys(found.keys, doc.clip_duration(clip).ok()?);
+    let last = visible.len().checked_sub(1).filter(|last| *last > 0)?;
+    let end = visible
+        .partition_point(|key| key.at <= found.at)
+        .clamp(1, last);
+    let (from, to) = (visible[end - 1], visible[end]);
+    Some((
+        clip.timeline_start.checked_add(from.at)?,
+        clip.timeline_start.checked_add(to.at)?,
+        from.interpolation,
+    ))
+}
+
 pub(super) fn plan(
     doc: &Document,
     selected: ClipId,
@@ -437,6 +458,46 @@ pub(super) fn key_edit(
         .and_then(|value| look.key(parameter, value))
         .ok_or(UNAVAILABLE)?;
     store(doc, selected, &look, writes, vec![(parameter, key)])
+}
+
+pub(super) fn retime(
+    doc: &Document,
+    selected: ClipId,
+    field: Field,
+    from: TimeCode,
+    to: TimeCode,
+) -> Result<Vec<Operation>, String> {
+    let (_, parameter) = field
+        .parameter()
+        .filter(|_| KEYABLE.contains(&field))
+        .ok_or(UNAVAILABLE)?;
+    let clip = doc.clip(selected).ok_or("Missing clip")?;
+    let look = look(doc, clip, field, Some(from)).ok_or(UNAVAILABLE)?;
+    let keys = look.keys(parameter);
+    let at = look.at.ok_or("Move the playhead over the clip")?;
+    let index = keys
+        .binary_search_by_key(&at, |key| key.at)
+        .map_err(|_| "No keyframe here")?;
+    if from == to {
+        return Ok(Vec::new());
+    }
+    let to = to
+        .checked_sub(clip.timeline_start)
+        .filter(|to| (TimeCode::ZERO..look.length).contains(to))
+        .ok_or("Keyframes must stay inside the clip")?;
+    if keys[..index].last().is_some_and(|key| key.at >= to)
+        || keys.get(index + 1).is_some_and(|key| key.at <= to)
+    {
+        return Err("Another keyframe is in the way".into());
+    }
+    let mut curve = look.curve(parameter).ok_or(UNAVAILABLE)?.clone();
+    curve.keyframes[index].at = to;
+    Ok(vec![Operation::SetEffectKeyframes {
+        clip: selected,
+        effect: look.effect.ok_or(UNAVAILABLE)?.id,
+        name: parameter.into(),
+        curve,
+    }])
 }
 
 fn store(
@@ -627,6 +688,8 @@ mod tests {
             assert!(plan(doc, clip, field, 0, 0, NOW).is_err(), "{field:?}");
             assert!(keys(doc, clip, field, NOW).is_none(), "{field:?}");
             assert!(key_edit(doc, clip, field, NOW, None).is_err(), "{field:?}");
+            assert!(retime(doc, clip, field, NOW, NOW).is_err(), "{field:?}");
+            assert_eq!(segment(doc, clip, field, NOW), None, "{field:?}");
         }
     }
 
@@ -1198,6 +1261,134 @@ mod tests {
         let keys = &mut curves.get_mut("rotation_centidegrees").unwrap().keyframes;
         keys[2].interpolation = KeyframeInterpolation::EaseOut;
         assert_eq!(eased, expected);
+    }
+
+    fn shaped() -> Document {
+        let curve = AutomationCurve {
+            keyframes: [(-5, -900), (0, 0), (30, 900), (45, 300), (80, 1_800)]
+                .map(|(at, value)| Keyframe {
+                    at: TimeCode(at),
+                    value,
+                    interpolation: BEZIER,
+                    tangent_in: at + 1,
+                    tangent_out: at + 2,
+                })
+                .into(),
+            motion: None,
+        };
+        let mut turning = effect(7, "transform", &[]);
+        for name in ["rotation_centidegrees", "y_basis_points"] {
+            turning.keyframes.insert(name.into(), curve.clone());
+        }
+        with(vec![effect(3, "brightness", &[("percent", 10)]), turning])
+    }
+
+    const BEZIER: KeyframeInterpolation = KeyframeInterpolation::Bezier {
+        x1: 100,
+        y1: 0,
+        x2: 155,
+        y2: 255,
+    };
+
+    #[test]
+    fn retiming_a_key_moves_only_its_frame_and_the_motion_follows() {
+        let doc = shaped();
+        let shown = |doc: &Document, at| read(doc, VIDEO, Rotation, TimeCode(at)).unwrap();
+        let operations = retime(&doc, VIDEO, Rotation, TimeCode(40), TimeCode(30));
+        assert!(matches!(
+            operations.as_deref(),
+            Ok([Operation::SetEffectKeyframes {
+                clip: VIDEO,
+                effect: EffectId(7),
+                ..
+            }])
+        ));
+        let moved = saved(&doc, operations);
+        let mut expected = doc.clone();
+        let curves = &mut expected.tracks[0].clips[0].effects[1].keyframes;
+        let keys = &mut curves.get_mut("rotation_centidegrees").unwrap().keyframes;
+        keys[2].at = TimeCode(20);
+        assert_eq!(moved, expected);
+        assert_eq!((shown(&doc, 25), shown(&doc, 40)), (450, 900));
+        assert_eq!((shown(&moved, 20), shown(&moved, 30)), (450, 900));
+        assert!(shown(&moved, 15) < 225 && shown(&moved, 25) > 675);
+        for at in 55..70 {
+            assert_eq!(shown(&moved, at), shown(&doc, at));
+        }
+        assert_eq!(values(&moved, Y), values(&doc, Y));
+        for (from, to) in [(40, 11), (40, 54), (10, 39), (55, 69)] {
+            let moved = retime(&doc, VIDEO, Rotation, TimeCode(from), TimeCode(to));
+            assert_eq!(shown(&saved(&doc, moved), to), shown(&doc, from));
+        }
+        for field in KEYABLE {
+            let other = if field == X { 0 } else { i64::MAX };
+            let value = if field == Scale { 200 } else { 50 };
+            let doc = set(&toggle(&linked(), field, 20), field, value, other, 40);
+            let doc = set(&doc, field, 100, other, 60);
+            let moved = saved(&doc, retime(&doc, VIDEO, field, TimeCode(60), TimeCode(50)));
+            assert_eq!(
+                read(&moved, VIDEO, field, TimeCode(45)),
+                Some(i64::midpoint(value, 100))
+            );
+            assert_eq!(read(&moved, VIDEO, field, TimeCode(50)), Some(100));
+        }
+    }
+
+    #[test]
+    fn retiming_needs_a_visible_key_and_a_free_frame_in_the_clip() {
+        let doc = shaped();
+        let go = |from, to| retime(&doc, VIDEO, Rotation, TimeCode(from), TimeCode(to));
+        for at in [10, 40, 55] {
+            assert_eq!(go(at, at), Ok(vec![]));
+            for to in [i64::MIN, 5, 9, 70, 90, i64::MAX] {
+                assert!(go(at, to).is_err(), "{at} {to}");
+            }
+        }
+        for (from, to) in [(40, 10), (40, 55), (40, 56), (10, 40), (10, 41), (55, 39)] {
+            assert!(go(from, to).is_err(), "{from} {to}");
+        }
+        for from in [i64::MIN, 5, 9, 11, 39, 70, 90, i64::MAX] {
+            assert!(go(from, from).is_err(), "{from}");
+            assert!(go(from, 30).is_err(), "{from}");
+        }
+        for field in [X, Opacity, Left, Gain] {
+            assert!(retime(&doc, VIDEO, field, TimeCode(40), TimeCode(30)).is_err());
+        }
+    }
+
+    #[test]
+    fn a_segment_joins_the_two_visible_keys_around_a_frame() {
+        let mut doc = shaped();
+        let curves = &mut doc.tracks[0].clips[0].effects[1].keyframes;
+        let keys = &mut curves.get_mut("rotation_centidegrees").unwrap().keyframes;
+        keys[1].at = TimeCode(2);
+        keys[2].interpolation = KeyframeInterpolation::Hold;
+        doc.validate().unwrap();
+        let first = Some((TimeCode(12), TimeCode(40), BEZIER));
+        let second = Some((TimeCode(40), TimeCode(55), KeyframeInterpolation::Hold));
+        for (at, expected) in [
+            (i64::MIN, None),
+            (9, None),
+            (10, first),
+            (12, first),
+            (39, first),
+            (40, second),
+            (54, second),
+            (55, second),
+            (69, second),
+            (70, None),
+            (i64::MAX, None),
+        ] {
+            assert_eq!(segment(&doc, VIDEO, Rotation, TimeCode(at)), expected);
+        }
+        assert_eq!(segment(&doc, VIDEO, X, NOW), None);
+        for visible in [1, 0] {
+            let curves = &mut doc.tracks[0].clips[0].effects[1].keyframes;
+            let keys = &mut curves.get_mut("rotation_centidegrees").unwrap().keyframes;
+            keys.drain(1..keys.len() - 1 - visible);
+            doc.validate().unwrap();
+            assert_eq!(segment(&doc, VIDEO, Rotation, NOW), None, "{visible}");
+        }
     }
 
     #[test]
