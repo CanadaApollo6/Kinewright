@@ -354,7 +354,12 @@ fn mo4_a_changing_speed_is_silent() {
     assert!(audible(&document(&asset, 100, None)));
     let line = [(0, 0), (10, 10_000)].map(|(at, to)| key(at, to, KeyframeInterpolation::Linear));
     let ramped = document(&asset, 100, Some(remap(line.to_vec(), 10)));
-    assert!(!audible(&ramped), "even where the curve is at real time");
+    // The `blood-audio` feature stretches it instead.
+    assert_eq!(
+        audible(&ramped),
+        cfg!(feature = "blood-audio"),
+        "even where the curve is at real time"
+    );
 }
 
 /// Frame `at` as an export renders it.

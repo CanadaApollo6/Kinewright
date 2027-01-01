@@ -401,7 +401,7 @@ impl super::AudioMixSource {
     ) -> Result<Option<Box<Self>>, MediaError> {
         let span = segment.samples(timeline.fps, AUDIO_EDIT_RATE);
         let clock = EditClock::default();
-        if segment.clip.sample_audio().is_none() {
+        if segment.clip.sample_audio().is_none() && !super::stretch::supported(segment.clip) {
             return Ok(None);
         }
         let selection = Selection::for_run(segment.clip, span, clock, AUDIO_EDIT_RATE);

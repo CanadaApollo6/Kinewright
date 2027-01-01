@@ -68,6 +68,7 @@ pub(crate) use positioned::{MAX_SEEK_FRAME, read_positioned_stereo};
 mod sample_clock;
 mod sample_gain;
 mod spectral_mix;
+pub(crate) mod stretch;
 use edge_mix::EdgeMix;
 use edit_clock::{EditClock, Input, MixRun};
 use packet_index::{
@@ -4078,6 +4079,7 @@ pub(crate) const fn recording_bytes(direct: bool, repair: bool) -> u64 {
 
 pub(crate) struct AudioMixSource {
     recording: Option<Box<spectral_mix::Recording>>,
+    stretch: Option<Box<stretch::Stretch>>,
     input: Input,
     exact: bool,
     legacy_media: Option<kinewright_core::LegacyMediaGrant>,
@@ -4168,6 +4170,29 @@ impl AudioMixSource {
     /// More samples: whatever the decoder has next, or from a shot no more
     /// than are wanted, so nothing mixed before a live edit is left waiting.
     fn fill_pending(&mut self, wanted: usize) -> Result<bool, MediaError> {
+        if let Some(stretch) = &mut self.stretch
+            && let SoundFeed::Media {
+                path,
+                certified,
+                cancel,
+                live,
+                ..
+            } = &self.feed
+        {
+            let options = ReadOptions {
+                source: certified.as_ref(),
+                cancel: cancel.clone(),
+                live: live.as_deref(),
+                ..ReadOptions::default()
+            };
+            self.pending = stretch.render(
+                path,
+                &options,
+                self.next_project_sample,
+                self.output_channels,
+            )?;
+            return Ok(!self.pending.is_empty());
+        }
         if let Some(recording) = &mut self.recording
             && let SoundFeed::Media {
                 path,
@@ -4264,6 +4289,9 @@ impl AudioMixSource {
         if let Some(recording) = &mut self.recording {
             recording.reset();
         }
+        if let Some(stretch) = &mut self.stretch {
+            stretch.reset();
+        }
     }
 
     fn play_into(&mut self, destination: &mut [f32]) -> Result<(), MediaError> {
@@ -4324,6 +4352,10 @@ impl AudioMixSource {
         if let Some(recording) = &mut self.recording {
             self.pending = Vec::new();
             recording.reset();
+        }
+        if let Some(stretch) = &mut self.stretch {
+            self.pending = Vec::new();
+            stretch.retire();
         }
         match &mut self.feed {
             SoundFeed::Media { decoder, .. } => *decoder = None,
@@ -4645,8 +4677,11 @@ impl MixRun<'_> {
         let clip_duration = timeline
             .clip_duration(segment.clip)
             .map_err(|error| MediaError::Backend(error.to_string()))?;
+        let stretch = stretch::TimeMap::new(timeline, &segment, clock.frame_offset(), output_rate)?
+            .map(stretch::Stretch::new);
         Ok(AudioMixSource {
             input: self.input,
+            stretch,
             recording: segment
                 .clip
                 .sample_audio()
@@ -5084,8 +5119,19 @@ impl AudioMixer {
             };
             let selection =
                 spectral_mix::Selection::for_run(segment.clip, samples, self.clock, output_rate);
+            let Ok(map) =
+                stretch::TimeMap::new(timeline, segment, self.clock.frame_offset(), output_rate)
+            else {
+                return false;
+            };
+            let same_speed = match (&source.stretch, &map) {
+                (Some(stretch), Some(map)) => stretch.plays(map),
+                (None, None) => true,
+                _ => false,
+            };
             if samples != playing
                 || !plays_the_same
+                || !same_speed
                 || source.recording.is_some() != segment.clip.sample_audio().is_some()
                 || source.recording.as_ref().and_then(|r| r.selection.as_ref())
                     != selection.as_ref()

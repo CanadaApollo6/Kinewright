@@ -680,6 +680,8 @@ impl SoundSegment<'_> {
             && next.clip.sample_audio().is_none()
             && self.source == next.source
             && self.project.end == next.project.start
+            && self.clip.plays_in_real_time()
+            && next.clip.plays_in_real_time()
             && self.clip.source_range.end == next.clip.source_range.start
     }
 
@@ -700,6 +702,31 @@ impl SoundSegment<'_> {
             .checked_add(offset)
             .ok_or_else(|| MediaError::Backend("source position overflowed".to_owned()))?;
         Ok(frame.min(self.source_range.end))
+    }
+
+    /// The source frames a retimed clip passes, whichever way it plays them.
+    fn retimed_source(&self, project_rate: Rational) -> Result<Range<TimeCode>, MediaError> {
+        let error =
+            |error: kinewright_core::TimeMappingError| MediaError::Backend(error.to_string());
+        let clip = self.clip;
+        let map = clip_time_map(self.source_fps, clip).map_err(error)?;
+        let first = self.project.start.0 - clip.timeline_start.0;
+        let end = self.project.end.0 - clip.timeline_start.0;
+        // A curve only turns at a point, and a hold ends the frame before one.
+        let turns = (clip.time_remap.iter())
+            .flat_map(|remap| &remap.curve.keyframes)
+            .flat_map(|key| [key.at.0 - 1, key.at.0])
+            .filter(|at| (first..end).contains(at));
+        let mut source = clip.source_range.end..clip.source_range.start;
+        for local in turns.chain([first, end]) {
+            let frame = map
+                .moment(&clip.source_range, TimeCode(local), project_rate)
+                .map_err(error)?
+                .frame;
+            source.start = source.start.min(frame);
+            source.end = source.end.max(TimeCode(frame.0 + 1));
+        }
+        Ok(source)
     }
 
     pub(crate) fn samples(
@@ -753,7 +780,7 @@ fn clip_sound(
         }
         _ => None,
     };
-    Ok(sound.filter(|_| clip.plays_in_real_time()))
+    Ok(sound.filter(|_| clip.plays_in_real_time() || crate::audio::stretch::supported(clip)))
 }
 
 pub(crate) fn sound_segments(
@@ -842,7 +869,9 @@ pub(crate) fn sound_segments(
         }
         segment.project.start = segment.project.start.max(project.start);
         segment.project.end = segment.project.end.min(requested_end);
-        if segment.recording_start.is_none() && segment.clip.sample_audio().is_none() {
+        if !segment.clip.plays_in_real_time() {
+            segment.source_range = segment.retimed_source(timeline.fps)?;
+        } else if segment.recording_start.is_none() && segment.clip.sample_audio().is_none() {
             segment.source_range =
                 segment.source_at(segment.project.start, timeline.fps, FrameRounding::Floor)?
                     ..segment.source_at(segment.project.end, timeline.fps, FrameRounding::Ceil)?;
@@ -1761,6 +1790,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "blood-audio"))]
     fn speeded_clips_are_muted_in_audio_segments() {
         let mut document = fixture();
         document.tracks[0].clips[0].speed_percent = 200;

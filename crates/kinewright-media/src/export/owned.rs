@@ -425,6 +425,9 @@ fn sample_processing_bytes(
                     bytes
                 }
             }
+            _ if crate::audio::stretch::supported(clip) => {
+                crate::audio::stretch::working_bytes(AUDIO_RATE, 2)
+            }
             _ => continue,
         };
         if bytes == 0 {

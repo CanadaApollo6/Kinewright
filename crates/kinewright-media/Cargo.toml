@@ -8,6 +8,8 @@ repository.workspace = true
 
 [features]
 blood-smear = []
+# Retimed media clips keep their sound, at its own pitch.
+blood-audio = []
 # Enabling media's generators requires core's scenario data: `cc7_sources` and
 # `au6_sources` author every buffer from a `cc7_scenarios` / `au6_scenarios`
 # constant.
