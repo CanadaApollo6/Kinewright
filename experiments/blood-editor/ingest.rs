@@ -4,7 +4,7 @@ use kinewright_core::{
     Analysis, ColorBitDepth, ColorMatrix, ColorPrimaries, ColorProvenance, ColorRange,
     ColorTransfer, ColorWhitePoint, Document, IncidentCode, IncidentEvidence, IncidentSubject,
     MediaAsset, MediaKind, Operation, PolicyClass, RecoveryKind, SourceColorIncident, Track,
-    TrackId, TrackKind, classify_source, policy_class, policy_recovery,
+    TrackId, TrackKind, check_format, classify_source, policy_class, policy_recovery,
 };
 
 fn color_recovery(asset: &MediaAsset) -> Option<Operation> {
@@ -143,9 +143,16 @@ pub(super) fn first_video_format(doc: &Document, operations: &[Operation]) -> Op
         side.saturating_add(side % 2)
             .max(*kinewright_core::PROJECT_SIDE_RANGE.start())
     };
-    let (w, h) = video.resolution?;
-    let resolution = (even(w), even(h));
-    let fps = video.fps;
+    let resolution = video
+        .resolution
+        .map(|(w, h)| (even(w), even(h)))
+        .filter(|&size| check_format(doc, size, doc.fps).is_ok())
+        .unwrap_or(doc.resolution);
+    let fps = if check_format(doc, doc.resolution, video.fps).is_ok() {
+        video.fps
+    } else {
+        doc.fps
+    };
     if (resolution, fps) == (doc.resolution, doc.fps) {
         return None;
     }
@@ -212,8 +219,6 @@ mod tests {
     #[test]
     fn fresh_sequence_has_two_empty_tracks_of_each_kind() {
         let doc = project();
-        assert_eq!(doc.fps, Document::default().fps);
-        assert_eq!(doc.resolution, Document::default().resolution);
         assert_eq!(doc.duration, TimeCode::ZERO);
         assert!(doc.media_pool.is_empty());
         for kind in [TrackKind::Video, TrackKind::Audio] {

@@ -39,7 +39,7 @@ impl Clipboard {
     }
 
     pub fn plan(&self, doc: &Document, at: TimeCode) -> Result<(Vec<Operation>, ClipId), String> {
-        let start = if doc.duration == TimeCode::ZERO || at.0 == doc.duration.0 - 1 {
+        let start = if at == doc.duration || at.0 == doc.duration.0 - 1 {
             doc.duration
         } else {
             at.checked_sub(self.offset).ok_or("Invalid position")?
@@ -163,6 +163,10 @@ mod tests {
         assert!(timeline.can_redo());
         timeline.execute(Command::Redo).unwrap();
         assert_eq!(timeline.document(), &pasted);
+        timeline.paste(pasted.duration).unwrap();
+        let appended = timeline.document();
+        assert_eq!(appended.tracks[1].clips[3].timeline_start, TimeCode(190));
+        assert_eq!(appended.tracks[0].clips[2].timeline_start, TimeCode(195));
     }
 
     #[test]

@@ -323,6 +323,7 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies, Library } {
             _ => {}
         }
     }
+    if s.at >= s.duration && msg is .SeekBoundary(.Later) { return true }
     if s.source {
         match msg {
             .Press(_, _, _) | .SeekBoundary(_) => show_program(mut s)
@@ -358,7 +359,7 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies, Library } {
         .First => Media.seek(0)
         .Last => Media.seek(length(s) - 1)
         .Back => Media.seek(if cursor(s) > 0 { cursor(s) - 1 } else { 0u64 })
-        .Forward => Media.seek(cursor(s) + 1)
+        .Forward => if cursor(s) < length(s) { Media.seek(cursor(s) + 1) }
         .Fit => s.viewport = .Fit
         .Zoom(closer) => {
             s.viewport = zoom_view(visible(s.viewport, s.duration), s.duration, closer, .Playhead(s.at))

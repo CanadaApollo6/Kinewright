@@ -212,7 +212,12 @@ impl Player {
     }
 
     fn change(&mut self, action: impl FnOnce(&mut Timeline) -> Result<(), String>) -> bool {
-        self.change_at(Self::program_position, action)
+        let at = self.program_position();
+        if at == self.timeline.document().duration.0 {
+            self.change_at(|p| p.timeline.document().duration.0, action)
+        } else {
+            self.change_at(|_| at, action)
+        }
     }
 
     fn change_at(
@@ -273,8 +278,9 @@ impl Player {
             ));
         }
         self.seek(at);
-        if self.source.is_none() && at == self.timeline.document().duration.0 {
-            self.position = at;
+        let end = self.timeline.document().duration.0;
+        if self.source.is_none() && at >= end {
+            self.position = end;
         }
     }
 

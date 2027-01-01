@@ -702,6 +702,33 @@ mod tests {
     }
 
     #[test]
+    fn first_import_keeps_source_metadata_outside_the_sequence_limits() {
+        use kinewright_core::Rational;
+
+        let doc = crate::ingest::project();
+        let fast = Rational::new(300, 1).unwrap();
+        let film = Rational::new(24, 1).unwrap();
+        for (size, rate, expected) in [
+            ((320, 180), fast, ((320, 180), doc.fps)),
+            ((8193, 1080), film, (doc.resolution, film)),
+            ((8193, 1080), fast, (doc.resolution, doc.fps)),
+        ] {
+            let mut timeline =
+                Timeline::new(BundleWriteAdmission::new_document(), doc.clone().into());
+            let mut asset = cut::tests::linked().media_pool.remove(0);
+            asset.resolution = Some(size);
+            asset.fps = rate;
+            timeline
+                .add_media(vec![Operation::AddAsset { asset }])
+                .unwrap();
+            let imported = timeline.document();
+            assert_eq!((imported.resolution, imported.fps), expected);
+            let source = &imported.media_pool[0];
+            assert_eq!((source.resolution, source.fps), (Some(size), rate));
+        }
+    }
+
+    #[test]
     fn the_first_video_sets_the_new_sequence_format_in_the_same_undo_step() {
         use kinewright_core::{MediaKind, Rational};
 
