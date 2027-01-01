@@ -303,7 +303,7 @@ impl Timeline {
 
     pub fn paste(&mut self, at: TimeCode) -> Result<(), String> {
         let Some(Copied::Clips(clipboard)) = &self.clipboard else {
-            return Err("No clips copied".into());
+            return Err("Nothing copied".into());
         };
         let (operations, selected) = clipboard.plan(self.editable()?, at)?;
         self.apply(operations, Some(selected))

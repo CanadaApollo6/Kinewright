@@ -35,6 +35,7 @@ fn custom(h: Handles) -> u64 {
 }
 
 fn selected_timing(s: Editor) -> Option<u64> {
+    if s.inspector.picked.frames.len() > 1 || s.gesture is .Retiming(_) { return .None }
     if s.gesture is .Bending(g) { return .Some(g.code) }
     if s.inspector.section == .Curve && s.inspector.curve is .Some(c) { return .Some(c.code) }
     if key_state(s, s.inspector.focus) is .Exact(code) { return .Some(code) }
@@ -148,6 +149,7 @@ fn control_arm(mut v: ui.View<Msg>, a: ui.canvas.Pt, b: ui.canvas.Pt, color: u32
 
 fn timing_plot(s: Editor, mut v: ui.View<Msg>, c: TimingSegment, height: f32) {
     let code = s.inspector.plotted
+    let editable = code != HOLD && selected_timing(s) is .Some(_)
     let w = PLOT_WIDTH.to_f32()
     let style = v.style(ui.Style { bg: .Some(ink(WELL)), radius: 6.0 })
     v.stack("plot", ui.Box { w: .Fill, h: .Fixed(height + INSET * 2.0), style }) { mut v =>
@@ -172,14 +174,14 @@ fn timing_plot(s: Editor, mut v: ui.View<Msg>, c: TimingSegment, height: f32) {
         let end = plot_point(height, 255, 255)
         diamond(mut v, start.x, start.y, INK, true)
         diamond(mut v, end.x, end.y, INK, true)
-        if code != HOLD {
+        if editable {
             let h = controls(code)
             control_arm(mut v, start, plot_point(height, h.x1, h.y1), 0xFFB192)
             control_arm(mut v, end, plot_point(height, h.x2, h.y2), 0x95BBFF)
         }
     }
     v.on_input { move e => match e.kind {
-        .Down { button: .Left, .. } => {
+        .Down { button: .Left, .. } if editable => {
             let point = ui.canvas.Pt.new(e.x, e.y)
             if grab_point(c.code, height, point) is .Some(g) { .Send(.GrabPoint(g)) } else { .Pass }
         }

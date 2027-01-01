@@ -60,7 +60,7 @@ fn commit_key(mut s: Editor, grab: KeyDrag) needs { Editing, Media } {
     let moved = KeySelection { anchor: grab.to }
     for frame in s.inspector.picked.frames { moved.frames.push(shifted_frame(frame, grab)) }
     finish_setting(mut s, true)
-    s.inspector.picked = move moved
+    if moved.frames.len() > 0 { s.inspector.picked = move moved }
 }
 
 fn shifted_frame(frame: u64, grab: KeyDrag) -> u64 {

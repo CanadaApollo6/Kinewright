@@ -116,6 +116,20 @@ test "a key drag keeps its grab offset and stops one frame before its neighbors"
     assert hit_key(s, pick_key(s, 16.0), 16.0) is .Some(_)
 }
 
+test "group selection leaves no single timing target in Motion or Curve" {
+    let s = example_inspector()
+    s.inspector.keys = [0u64, 20]
+    s.inspector.states = [.Exact(3)]
+    assert selected_timing(s) == .Some(3)
+    s.inspector.picked = KeySelection { frames: [0u64, 20] }
+    assert selected_timing(s) == .None
+    s.inspector.section = .Curve
+    s.inspector.curve = .Some(TimingSegment { start: 0, end: 20, code: 3 })
+    assert selected_timing(s) == .None
+    s.inspector.picked = single_key(0)
+    assert selected_timing(s) == .Some(3)
+}
+
 test "dragging either timing point changes only its coordinates and a round trip keeps the preset" {
     let start = ui.canvas.Pt.new(92.0, 217.0)
     let .Some(first) = grab_point(5, 200.0, start) else { assert false; return }
@@ -160,6 +174,8 @@ test "extending keeps the anchor and toggling it off leaves a selected pivot" {
     let sparse = pick_modified(s.inspector, 11, false)
     assert sparse.frames.len() == 1 && sparse.anchor == 20
     s.inspector.picked = move sparse
+    let empty = pick_modified(s.inspector, 20, false)
+    assert empty.frames.len() == 0 && empty.anchor == 0
     let area = KeyBox { origin: 65.0, edge: 12.0, additive: true }
     let union = boxed_keys(s, area)
     assert union.frames.len() == 3 && union.frames[0] == 1 && union.frames[1] == 9 && union.frames[2] == 20

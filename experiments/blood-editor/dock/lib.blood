@@ -609,12 +609,14 @@ fn run() -> u8 needs { Media, Editing, Copies, Library, Jobs, ui.WindowHost } {
                 let playing = s.playing
                 let selected = s.selected
                 let inspecting = s.inspector.shown
+                let picked = s.inspector.picked.frames.len()
                 if !dispatch(mut s) { return 0u8 }
                 w.invalidate()
                 if msg is .Save { let _ = sh.set_title("Kinewright   /   ${s.project}   ·   Blood") }
                 if !(msg is .Browse(.Toggle)) { start = false }
                 if inspecting != s.inspector.shown { break }
                 if inspecting && (s.at != at || s.playing != playing || s.selected != selected
+                    || s.inspector.picked.frames.len() != picked
                     || msg is .Apply(_) || msg is .Nudge(_) || msg is .Release(_, _) || msg is .Page(_)
                     || msg is .ToggleKey(_) || msg is .FocusKeys(_) || msg is .Timing
                     || msg is .Bend(_, true) || msg is .SlideKey(_, true) || msg is .NudgeKey(_)

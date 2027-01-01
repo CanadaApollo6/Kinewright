@@ -219,9 +219,10 @@ fn key_bar(s: Editor, mut v: ui.View<Msg>, space: f32) {
     let next = key_target(s, .Later)
     v.row("animation", ui.Box { h: .Fixed(std.num.min<f32>(space, 44.0)), align: .Center, gap: 4.0 }) { mut v =>
         let count = s.inspector.picked.frames.len()
-        let title = if s.gesture is .Retiming(g) { "${g.to} f" }
+        let name = property_label(field)
+        let title = if s.gesture is .Retiming(g) { "$name · ${g.to} f" }
             else if count == 1 && !strip { "1 key" }
-            else if count > 1 { "$count keys" } else { property_label(field) }
+            else if count > 1 { "$name · $count keys" } else { name }
         words(mut v, "property", title, 12.0, ui.FACE_SEMIBOLD, INK)
         v.spacer("space", .Fill, .Fixed(1.0))
         if selected_timing(s) is .Some(mode) {

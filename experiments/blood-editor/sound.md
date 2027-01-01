@@ -22,7 +22,7 @@ The offline build writes to `target/blood-sound`. It uses optimization level 1 b
 ./experiments/blood-editor/sound clean interview.wav interview-sound
 ```
 
-The new `interview-sound` folder contains the following files.
+The output names follow the filename you supply, even when it’s a symbolic link. For `interview.wav`, the new `interview-sound` folder contains these files.
 
 - `interview-clean.wav` is the cleaned take.
 - `interview-removed-clicks.wav`, `interview-removed-ess.wav` and `interview-removed-breaths.wav` hold what those stages took out. If you hear words in one, the cleanup is too strong. A file is left out when its stage found nothing.

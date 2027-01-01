@@ -150,6 +150,8 @@ def edit(copies):
     send("Control_L", "y")
     save(21)
     pointer((1080, 228), (1024, 228), (975, 228))
+    pointer((1091, 405), (1077, 470))
+    pointer((1123, 190))
     pointer((984, 228), (994, 228), (1004, 228))
     send("Shift_L", "Left")
     save(22)

@@ -13,7 +13,7 @@ struct KeySelection {
 
 fn on_key_lane(s: Editor) -> bool {
     s.inspector.shown && s.selected != 0 && !s.source &&
-        (s.inspector.section == .Motion || s.inspector.section == .Curve)
+        (s.inspector.section == .Motion || s.inspector.section == .Curve) && available(s, s.inspector.section)
 }
 
 fn includes(frames: Vec<u64>, at: u64) -> bool {
@@ -40,7 +40,8 @@ fn pick_modified(inspector: Inspector, at: u64, extend: bool) -> KeySelection {
         } else { (frame == at) != includes(inspector.picked.frames, frame) }
         if chosen { next.frames.push(frame) }
     }
-    if next.frames.len() > 0 && !includes(next.frames, next.anchor) { next.anchor = next.frames[0] }
+    if next.frames.len() == 0 { return KeySelection {} }
+    if !includes(next.frames, next.anchor) { next.anchor = next.frames[0] }
     move next
 }
 

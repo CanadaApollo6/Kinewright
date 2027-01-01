@@ -59,13 +59,13 @@ case $command in
         (( $# >= 2 )) || usage
         ready
         input=$(realpath -e -- "$1")
+        name=${1##*/}
+        name=${name%.*}
         stage_new_output "$2"
         shift 2
         for flag in "$@"; do
             [[ $flag != --removed && $flag != --json ]] || die "$flag is set by this command"
         done
-        name=$(basename -- "$input")
-        name=${name%.*}
         mkdir "$work/result" "$work/removed"
         "$lab" clean "$input" "$work/result/$name-clean.wav" "$@" --removed "$work/removed" --json > "$work/result/$name-report.json"
         python3 -I - "$work" "$name" <<'PYTHON'
