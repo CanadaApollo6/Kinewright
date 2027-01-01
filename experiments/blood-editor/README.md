@@ -101,9 +101,11 @@ Drag a number horizontally, hold Shift as you drag for finer control, or use **�
 1. In **Motion**, park the playhead inside the clip. Click the diamond beside **Pos X**, **Pos Y**, **Scale**, **Rotation** or **Opacity** to set the first key at the current value.
 2. Move to a different frame. Drag the number or adjust the picture in Program. Each animated property you change gets a key at that frame. To animate a diagonal move, turn on both position diamonds first. Properties without keys change across the whole clip.
 3. Click a property name to show its keys. Use **‹** and **›** to jump between them. In taller windows, click the strip below the controls to seek within the shot.
-4. At a filled diamond, click the timing button to cycle through **Linear**, **Ease in**, **Ease out**, **Ease in/out** and **Hold**. The setting controls the move from that key to the next. Click the filled diamond to remove a key. Removing the last one leaves its value on the whole clip.
+4. At a filled diamond, click the timing button to cycle through **Linear**, **Ease in**, **Ease out**, **Ease in/out** and **Hold**. The setting controls the move from that key to the next. Click the filled diamond to remove a key.
 
-**Reset** changes the value at the playhead for an animated property. A single Undo reverses both axes of a drag. Keys outside a trimmed shot stay in the project and disappear from the strip.
+Adding a key inside an eased move samples the value at that frame. The new key inherits the previous key’s timing, so the easing starts over and the motion on either side can change. **Reset** changes the value at the playhead for an animated property. One Undo reverses both axes of a drag.
+
+Splitting or trimming hides keys outside the shot. Keys on opposite sides of a shot still animate it. If all keys lie before or all lie after the shot, the property holds its nearest value. Changing that value or starting a new animation replaces those hidden keys on this clip. Removing the last visible key also clears hidden keys for that property and holds the removed key’s value across the clip. Undo restores the curve.
 
 Crop, gain and fades are static here. Blood hides unsupported controls, including tracked transforms, motion presets, and gain or fades on clips edited in audio samples.
 

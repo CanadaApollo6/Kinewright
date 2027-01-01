@@ -37,7 +37,8 @@ fn readout(field: Property, value: i64) -> str {
 fn stepper(mut v: ui.View<Msg>, key: str, text: str, enabled: bool, msg: Msg) {
     let style = v.style(ui.Style {
         color: .Some(ink(if enabled { INK } else { 0x555966 })), radius: 4.0,
-        hover_bg: .Some(ink(0x384047)), pressed_bg: .Some(ink(0x245047)),
+        hover_bg: if enabled { .Some(ink(0x384047)) } else { .None },
+        pressed_bg: if enabled { .Some(ink(0x245047)) } else { .None },
         pad: ui.Insets.xy(6.0, 3.0), font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
     })
     if enabled { v.button_styled(key, text, style, msg) }
@@ -58,11 +59,11 @@ fn property_row(s: Editor, mut v: ui.View<Msg>, field: Property, height: f32) {
             words(mut v, "label", property_label(field), 12.0, ui.FACE_MEDIUM, DIM)
             v.spacer("gap", .Fill, .Fixed(1.0))
         }
-        let editable = value != std.i64.MIN && (field != .X || stored(s, .Y) != std.i64.MIN)
+        let editable = value != std.i64.MIN
         stepper(mut v, "less", "−", editable && value > lo, .Step(field, -amount(field)))
         let style = v.style(ui.Style {
             bg: .Some(ink(if active { 0x24413C } else { WELL })), radius: 5.0,
-            hover_bg: .Some(ink(0x273136))
+            hover_bg: if editable { .Some(ink(0x273136)) } else { .None }
         })
         v.row("value", ui.Box { w: .Fixed(87.0), h: .Fixed(std.num.min<f32>(height - 3.0, 29.0)), style, align: .Center, justify: .Center }) { mut v =>
             let text = if editable { readout(field, value) } else { "—" }

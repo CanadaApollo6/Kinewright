@@ -52,8 +52,8 @@ fn set_frame(mut s: Editor, at: u64) needs { Editing } {
 fn edit_key(mut s: Editor, field: Property, mode: u64) needs { Editing, Media } {
     if !s.inspector.shown || s.selected == 0 { return }
     if s.playing { Media.seek(s.at) }
-    s.inspector.focus = field
     let ok = Editing.edit_key(slot(field), mode) == 1
+    if ok { s.inspector.focus = field }
     finish_setting(mut s, ok)
 }
 
@@ -90,7 +90,8 @@ fn key_control(s: Editor, mut v: ui.View<Msg>, field: Property) {
     let exact = state is .Exact(_)
     let color = if !enabled { 0x5B6070 } else if state == .Static { DIM } else { MINT }
     let style = v.style(ui.Style { hover_bg: .Some(ink(0x323940)), radius: 4.0 })
-    v.stack("diamond", ui.Box { w: .Fixed(21.0), h: .Fixed(21.0), style }) { mut v =>
+    let button = if enabled { style } else { v.style(ui.Style {}) }
+    v.stack("diamond", ui.Box { w: .Fixed(21.0), h: .Fixed(21.0), style: button }) { mut v =>
         diamond(mut v, 10.5, 10.0, color, exact)
     }
     let name = property_label(field)
@@ -151,13 +152,15 @@ fn key_strip(s: Editor, mut v: ui.View<Msg>) {
         .Down { button: .Left, .. } => .Send(.PickKey(e.x))
         _ => .Pass
     } }
+    v.describe_label("Seek within clip")
 }
 
 fn key_arrow(mut v: ui.View<Msg>, id: str, name: str, symbol: str, target: Option<u64>) {
     let enabled = target is .Some(_)
     let style = v.style(ui.Style {
         bg: .Some(ink(if enabled { 0x30343C } else { SHELL })), radius: 5.0,
-        hover_bg: .Some(ink(0x39414A)), color: .Some(ink(if enabled { INK } else { 0x676D7B })),
+        hover_bg: if enabled { .Some(ink(0x39414A)) } else { .None },
+        color: .Some(ink(if enabled { INK } else { 0x676D7B })),
         font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD)
     })
     if target is .Some(at) {

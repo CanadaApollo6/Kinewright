@@ -499,6 +499,66 @@ mod tests {
         assert_eq!(lane.keys[1].value, 20);
     }
 
+    #[test]
+    fn removing_the_last_visible_key_after_a_split_holds_its_value() {
+        let (_dir, mut timeline) = open(&cut::tests::linked());
+        timeline.select(1);
+        let left = timeline.inspected().unwrap();
+        timeline
+            .edit_key(Field::Opacity, TimeCode(10), None)
+            .unwrap();
+        timeline.adjust(Field::Opacity, 0, 0, TimeCode(50)).unwrap();
+        timeline.edit(Edit::Split, TimeCode(30)).unwrap();
+        let split = timeline.document().clone();
+        let opacity = |doc: &Document| inspector::read(doc, left, Field::Opacity, TimeCode(28));
+        assert_eq!(opacity(&split), Some(55));
+        timeline.select(1);
+        timeline
+            .edit_key(Field::Opacity, TimeCode(10), None)
+            .unwrap();
+        assert_eq!(opacity(timeline.document()), Some(100));
+        assert!(
+            timeline.document().clip(left).unwrap().effects[0]
+                .keyframes
+                .is_empty()
+        );
+        timeline.execute(Command::Undo).unwrap();
+        assert_eq!(*timeline.document(), split);
+        timeline.execute(Command::Redo).unwrap();
+        assert_eq!(opacity(timeline.document()), Some(100));
+    }
+
+    #[test]
+    fn a_finished_zoom_on_the_other_side_of_a_cut_does_not_drive_new_edits() {
+        let (_dir, mut timeline) = open(&cut::tests::linked());
+        timeline.select(1);
+        timeline.edit_key(Field::Scale, TimeCode(10), None).unwrap();
+        timeline
+            .adjust(Field::Scale, 20_000, 0, TimeCode(30))
+            .unwrap();
+        timeline.edit(Edit::Split, TimeCode(50)).unwrap();
+        let right = timeline.inspected().unwrap();
+        let split = timeline.document().clone();
+        let scale = |doc: &Document| inspector::read(doc, right, Field::Scale, TimeCode(50));
+        assert_eq!(scale(&split), Some(20_000));
+        timeline
+            .adjust(Field::Scale, 5_000, 0, TimeCode(60))
+            .unwrap();
+        assert_eq!(scale(timeline.document()), Some(5_000));
+        assert!(
+            timeline.document().clip(right).unwrap().effects[0]
+                .keyframes
+                .is_empty()
+        );
+        timeline.execute(Command::Undo).unwrap();
+        assert_eq!(*timeline.document(), split);
+        timeline.edit_key(Field::Scale, TimeCode(60), None).unwrap();
+        timeline
+            .adjust(Field::Scale, 5_000, 0, TimeCode(60))
+            .unwrap();
+        assert_eq!(scale(timeline.document()), Some(5_000));
+    }
+
     fn sequence() -> Document {
         let mut doc = cut::tests::linked();
         doc.tracks[1].sync_lock = false;

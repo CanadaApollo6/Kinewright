@@ -565,6 +565,7 @@ fn run() -> u8 needs { Media, Editing, Copies, Library, Jobs, ui.WindowHost } {
             }
             if !sh.route_event_with(ev.get(i), mut w, mut s, draw, on) { return 0u8 }
             if s.pending is .Some(msg) {
+                let at = s.at
                 let selected = s.selected
                 let inspecting = s.inspector.shown
                 if !dispatch(mut s) { return 0u8 }
@@ -572,9 +573,9 @@ fn run() -> u8 needs { Media, Editing, Copies, Library, Jobs, ui.WindowHost } {
                 if msg is .Save { let _ = sh.set_title("Kinewright   /   ${s.project}   ·   Blood") }
                 if !(msg is .Browse(.Toggle)) { start = false }
                 if inspecting != s.inspector.shown { break }
-                if inspecting && (s.selected != selected || msg is .Apply(_) || msg is .Page(_)
+                if inspecting && (s.at != at || s.selected != selected || msg is .Apply(_) || msg is .Page(_)
                     || msg is .ToggleKey(_) || msg is .FocusKeys(_) || msg is .Timing
-                    || msg is .JumpKey(_) || msg is .PickKey(_) || msg is .Step(_, _) || msg is .Reset(_) || msg is .Adjust(_, _, true)) { break }
+                    || msg is .Step(_, _) || msg is .Reset(_) || msg is .Adjust(_, _, true)) { break }
             }
             if ev.get(i).kind == ui.engine.EV_RESIZE { break }
         }

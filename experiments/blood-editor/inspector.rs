@@ -66,6 +66,7 @@ struct Look<'a> {
     name: &'static str,
     effect: Option<&'a Effect>,
     at: Option<TimeCode>,
+    length: TimeCode,
 }
 
 impl<'a> Look<'a> {
@@ -88,15 +89,29 @@ impl<'a> Look<'a> {
             .is_some_and(|(min, max, _)| (min..=max).contains(&value))
     }
 
+    fn curve(&self, parameter: &str) -> Option<&'a AutomationCurve> {
+        self.effect?.keyframes.get(parameter)
+    }
+
+    fn held_outside_clip(&self, parameter: &str) -> Option<i64> {
+        let keys = &self.curve(parameter)?.keyframes;
+        let first = keys.first()?;
+        if first.at >= self.length {
+            return Some(first.value);
+        }
+        let last = keys.last()?;
+        (last.at < TimeCode::ZERO).then_some(last.value)
+    }
+
     fn keys(&self, parameter: &str) -> &'a [Keyframe] {
-        self.effect
-            .and_then(|effect| effect.keyframes.get(parameter))
+        self.curve(parameter)
+            .filter(|_| self.held_outside_clip(parameter).is_none())
             .map_or(&[], |curve| &curve.keyframes)
     }
 
     fn own(&self, parameter: &str) -> Option<i64> {
-        let curve = self.effect.and_then(|e| e.keyframes.get(parameter));
-        match curve {
+        match self.curve(parameter) {
+            Some(_) if self.at.is_none() => self.held_outside_clip(parameter),
             Some(curve) => curve.value_at(self.at?),
             None => self.stored(parameter),
         }
@@ -166,10 +181,10 @@ impl<'a> Look<'a> {
     }
 }
 
-fn local(doc: &Document, clip: &Clip, at: TimeCode) -> Option<TimeCode> {
-    let at = at.checked_sub(clip.timeline_start)?;
-    let length = doc.clip_duration(clip).ok()?;
-    (TimeCode::ZERO..length).contains(&at).then_some(at)
+fn visible_keys(keys: &[Keyframe], length: TimeCode) -> &[Keyframe] {
+    let first = keys.partition_point(|key| key.at < TimeCode::ZERO);
+    let end = keys.partition_point(|key| key.at < length);
+    &keys[first..end]
 }
 
 fn supported(name: &str, parameter: &str, curve: &AutomationCurve) -> bool {
@@ -183,7 +198,7 @@ fn look<'a>(
     doc: &'a Document,
     clip: &'a Clip,
     field: Field,
-    at: Option<TimeCode>,
+    playhead: Option<TimeCode>,
 ) -> Option<Look<'a>> {
     let (name, _) = field.parameter()?;
     let on_video = doc
@@ -209,7 +224,16 @@ fn look<'a>(
     {
         return None;
     }
-    let look = Look { name, effect, at };
+    let length = doc.clip_duration(clip).ok()?;
+    let at = playhead
+        .and_then(|frame| frame.checked_sub(clip.timeline_start))
+        .filter(|frame| (TimeCode::ZERO..length).contains(frame));
+    let look = Look {
+        name,
+        effect,
+        at,
+        length,
+    };
     if name == "transform" {
         let tracked = effect.is_some_and(|effect| {
             doc.motion_tracks
@@ -275,7 +299,7 @@ fn sound(doc: &Document, clip: &Clip, field: Field) -> Option<i64> {
 pub(super) fn read(doc: &Document, selected: ClipId, field: Field, at: TimeCode) -> Option<i64> {
     let clip = doc.clip(selected)?;
     match field.parameter() {
-        Some(_) => look(doc, clip, field, local(doc, clip, at))?.value(field),
+        Some(_) => look(doc, clip, field, Some(at))?.value(field),
         None => sound(doc, clip, field),
     }
 }
@@ -288,9 +312,11 @@ pub(super) fn keys(
 ) -> Option<Keys<'_>> {
     let (_, parameter) = field.parameter().filter(|_| KEYABLE.contains(&field))?;
     let clip = doc.clip(selected)?;
-    let at = local(doc, clip, at)?;
-    let keys = look(doc, clip, field, Some(at))?.keys(parameter);
-    Some(Keys { at, keys })
+    let look = look(doc, clip, field, Some(at))?;
+    Some(Keys {
+        at: look.at?,
+        keys: look.keys(parameter),
+    })
 }
 
 pub(super) fn key_frame(
@@ -303,9 +329,8 @@ pub(super) fn key_frame(
     let (name, parameter) = field.parameter()?;
     let effect = clip.effects.iter().find(|e| e.name == name)?;
     let keys = &effect.keyframes.get(parameter)?.keyframes;
-    let first = keys.partition_point(|key| key.at < TimeCode::ZERO);
-    let key = keys.get(first.checked_add(ordinal)?)?;
-    (key.at < doc.clip_duration(clip).ok()?).then(|| TimeCode(clip.timeline_start.0 + key.at.0))
+    let key = visible_keys(keys, doc.clip_duration(clip).ok()?).get(ordinal)?;
+    clip.timeline_start.checked_add(key.at)
 }
 
 pub(super) fn plan(
@@ -320,9 +345,9 @@ pub(super) fn plan(
     if field.parameter().is_none() {
         return shape(doc, clip, field, value);
     }
-    let look = look(doc, clip, field, local(doc, clip, at)).ok_or(UNAVAILABLE)?;
+    let look = look(doc, clip, field, Some(at)).ok_or(UNAVAILABLE)?;
     let pair = [(field, value), (Field::Y, other)];
-    let edits = if field == Field::X {
+    let edits = if field == Field::X && (other != i64::MIN || look.value(Field::Y).is_some()) {
         &pair[..]
     } else {
         &pair[..1]
@@ -364,8 +389,8 @@ pub(super) fn key_edit(
         .filter(|_| KEYABLE.contains(&field))
         .ok_or(UNAVAILABLE)?;
     let clip = doc.clip(selected).ok_or("Missing clip")?;
-    let at = local(doc, clip, at).ok_or("Move the playhead over the clip")?;
     let look = look(doc, clip, field, Some(at)).ok_or(UNAVAILABLE)?;
+    let at = look.at.ok_or("Move the playhead over the clip")?;
     let keys = look.keys(parameter);
     let existing = keys.iter().find(|key| key.at == at);
     if let Some(interpolation) = interpolation {
@@ -379,7 +404,16 @@ pub(super) fn key_edit(
         };
         return store(doc, selected, &look, Vec::new(), vec![(parameter, key)]);
     }
-    if existing.is_some() {
+    if let Some(key) = existing {
+        if keys.len() > 1 && visible_keys(keys, look.length).len() == 1 {
+            return store(
+                doc,
+                selected,
+                &look,
+                vec![(parameter, key.value)],
+                Vec::new(),
+            );
+        }
         return Ok(vec![Operation::RemoveEffectKeyframe {
             clip: selected,
             effect: look.effect.ok_or(UNAVAILABLE)?.id,
@@ -417,16 +451,21 @@ fn store(
     }
     let mut operations = Vec::new();
     let effect = if let Some(effect) = look.effect {
-        operations.extend(
-            writes
-                .into_iter()
-                .map(|(name, value)| Operation::SetEffectParam {
+        for (name, value) in writes {
+            if effect.keyframes.contains_key(name) {
+                operations.push(Operation::ClearEffectKeyframes {
                     clip,
                     effect: effect.id,
                     name: name.into(),
-                    value: ParamValue::Integer(value),
-                }),
-        );
+                });
+            }
+            operations.push(Operation::SetEffectParam {
+                clip,
+                effect: effect.id,
+                name: name.into(),
+                value: ParamValue::Integer(value),
+            });
+        }
         effect.id
     } else {
         let last = doc
@@ -457,16 +496,21 @@ fn store(
         });
         id
     };
-    operations.extend(
-        keyed
-            .into_iter()
-            .map(|(name, key)| Operation::UpsertEffectKeyframe {
+    for (name, key) in keyed {
+        if look.held_outside_clip(name).is_some() {
+            operations.push(Operation::ClearEffectKeyframes {
                 clip,
                 effect,
                 name: name.into(),
-                key,
-            }),
-    );
+            });
+        }
+        operations.push(Operation::UpsertEffectKeyframe {
+            clip,
+            effect,
+            name: name.into(),
+            key,
+        });
+    }
     Ok(operations)
 }
 
@@ -1083,6 +1127,11 @@ mod tests {
 
     #[test]
     fn position_keys_only_the_changed_animated_axis() {
+        let vertical = toggle(&linked(), Y, 20);
+        let offset = set(&vertical, X, 100, i64::MIN, 0);
+        assert_eq!(stored(&offset, Y), stored(&vertical, Y));
+        assert_eq!(read(&offset, VIDEO, X, TimeCode(0)), Some(100));
+
         let doc = toggle(&linked(), X, 20);
         let moved = set(&doc, X, 500, 700, 50);
         assert_eq!(stored(&moved, X).len(), 2);
