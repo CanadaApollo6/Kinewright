@@ -454,6 +454,8 @@ fn draw(s: Editor, mut v: ui.View<Msg>) {
         v.key(.Char { ch: 's' }, ui.Mods { cmd: true }, .Save)
         v.key(.Escape, ui.Mods {}, if s.closing { .Cancel } else { .Deselect })
         v.key(.Escape, ui.Mods { shift: true }, .Abort)
+        v.key(.Escape, ui.Mods { cmd: true }, .Abort)
+        v.key(.Escape, ui.Mods { cmd: true, shift: true }, .Abort)
         header(s, mut v, w)
         let ph = std.num.max<f32>(1.0, h - th - 145.0)
         v.row("viewer", ui.Box { h: .Fixed(ph) }) { mut v =>

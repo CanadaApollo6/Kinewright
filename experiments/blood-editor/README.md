@@ -71,7 +71,7 @@ To change which frames play inside a clip, select it and press **,** or **.** to
 | G | Move the start to the playhead on the same track. |
 | Delete | Remove the selection and leave a gap. |
 | Shift+Delete | Remove the selection and ripple later clips and markers earlier. |
-| Ctrl+C, Ctrl+X | Copy or cut the selected clip and its linked clips. With keys selected, Ctrl+C copies keys and Ctrl+X does nothing. |
+| Ctrl+C, Ctrl+X | Copy or cut the selected clip and its linked clips. With keys selected, Ctrl+C copies keys and Cut is unavailable. |
 | Ctrl+V | Paste keys or clips at the playhead. Pasting clips on or just after the last frame appends the entire linked group. |
 | Ctrl+Z | Undo one edit, including linked clips. |
 | Ctrl+Shift+Z or Ctrl+Y | Redo. |
@@ -108,7 +108,9 @@ For dialogue cleanup, auditioning removed sounds and making Foley, use the [opti
 
 ### Retime a key or shape a move
 
-In **Motion**, click the property name, then open **Curve**. The tab appears when the property has a visible key. Drag a diamond along the strip to move it. It stops at the edge of the shot or one frame short of the next key. For close spacing, jump to the key with **‹** or **›** and use **Shift+Left** or **Shift+Right**. The playhead follows the key.
+In **Motion**, click the property name, then open **Curve**. The tab appears when the property has a visible key. Drag a diamond along the strip to move it. It stops at the edge of the shot or one frame short of the next key.
+
+For close spacing, use **‹** or **›** to clear the key selection and jump to a key. **Shift+Left** or **Shift+Right** nudges the key at the playhead. The playhead follows it. Step to another key to nudge that one.
 
 #### Select and reuse keys
 
@@ -119,7 +121,7 @@ In **Motion**, click the property name, then open **Curve**. The tab appears whe
 
 When two shots use different whole percentages for scale, Blood matches the copied key values exactly or refuses the paste. Rounding between keys can differ slightly.
 
-Esc clears the key selection before it clears the clip. Cut and Delete leave the clip alone while keys are selected. To return to copying clips, clear the key selection and copy a clip. The key clipboard lasts until you copy or cut a clip or close the editor.
+Esc clears the key selection before it clears the clip. Cut and Delete leave the clip alone while keys are selected. Ctrl+V uses the last thing you copied or cut. A copied clip still pastes when keys are selected. To paste keyframes, open Motion or Curve on the destination shot and choose the matching property.
 
 #### Shape the timing
 
@@ -159,7 +161,9 @@ The check generates two H.264 sources with sound. It imports them with `--new`, 
 
 ### Verify editing
 
-Run `./experiments/blood-editor/record --release --verify-edits` after a release build. The check creates a two-track project in the sandbox and uses `libXtst` to select, split, trim, undo, redo, cut, copy, paste and delete. It compares 26 saved copies with the expected edits and checks that the original stayed unchanged. It covers a marker shifted by ripple delete, a two-axis canvas drag reversed with one Undo, cropping after a tab switch, Shift-dragging Rotation, repeated clicks on **+**, a keyed drag with Undo and Redo, navigation between keys, easing, key removal, dragging a key, nudging it one frame and undoing and redoing a Bézier handle drag. It also box-selects two keys, moves the pair, pastes their values and timing, undoes and redoes the paste, then nudges two nonadjacent keys and a range. The fixture uses solid colors and needs no footage.
+Run `./experiments/blood-editor/record --release --verify-edits` after a release build. The check uses `libXtst` to edit a two-track project of solid colors in the sandbox. It compares 28 saved copies with the expected edits and checks that the original stayed unchanged.
+
+It exercises linked edits, ripple delete with a marker, canvas moves, crop, rotation and Bézier handles. It also box-selects two keys, moves the pair, pastes their values and timing, undoes and redoes the paste, then nudges two nonadjacent keys and a range. Finally it nudges two keys independently at the playhead and pastes a linked clip while keys are selected.
 
 ### Verify the display path
 

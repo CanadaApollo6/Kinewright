@@ -48,6 +48,10 @@ fn in_box(area: KeyBox, x: f32) -> bool {
     x >= std.num.min(area.origin, area.edge) && x <= std.num.max(area.origin, area.edge)
 }
 
+fn dragging_box(area: KeyBox) -> bool {
+    (area.origin - area.edge).abs() >= 4.0
+}
+
 fn boxed_keys(s: Editor, area: KeyBox) -> KeySelection {
     let clip = s.segments[s.selected - 1]
     let picked = KeySelection {}
@@ -62,7 +66,7 @@ fn boxed_keys(s: Editor, area: KeyBox) -> KeySelection {
 
 fn finish_box(mut s: Editor, area: KeyBox) needs { Media } {
     s.gesture = .Idle
-    if (area.origin - area.edge).abs() < 4.0 {
+    if !dragging_box(area) {
         if !area.additive { s.inspector.picked = KeySelection {} }
         Media.seek(pick_key(s, area.origin))
     } else {
@@ -73,11 +77,15 @@ fn finish_box(mut s: Editor, area: KeyBox) needs { Media } {
 
 fn copy_keys(mut s: Editor) needs { Editing, Media } {
     s.refused = Editing.copy_keys(slot(s.inspector.focus), s.inspector.picked.frames.view_of()) == 0
-    s.notice = if s.refused { label(Media.clips() + 1) } else { "Copied" }
+    s.notice = if s.refused { label(Media.clips() + 1) } else { "Keyframes copied" }
 }
 
 fn paste_keys(mut s: Editor) needs { Editing, Media } {
-    if !on_key_lane(s) { return }
+    if !on_key_lane(s) {
+        s.refused = true
+        s.notice = if s.selected == 0 { "Select a clip" } else { "No motion property selected" }
+        return
+    }
     if s.playing { Media.seek(s.at) }
     let at = std.num.min(s.at, s.duration - 1)
     if Editing.paste_keys(slot(s.inspector.focus), at) == 0 {

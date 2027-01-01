@@ -168,6 +168,20 @@ def edit(copies):
     pointer((1200, 228), modifier=b"Shift_L")
     send("Shift_L", "Left")
     save(26)
+    send("Escape")
+    send("Home")
+    for _ in range(10):
+        send("Right")
+    send("Shift_L", "Right")
+    for _ in range(36):
+        send("Right")
+    send("Shift_L", "Left")
+    save(27)
+    send("Control_L", "c")
+    send("Control_L", "a")
+    send("End")
+    send("Control_L", "v")
+    save(28)
     x.XCloseDisplay(display)
 
 
@@ -182,7 +196,7 @@ if (os.environ.get("DISPLAY") != ":186" or Path("/dev/dri").exists()
 mode, name = sys.argv[1:]
 source = Path(name)
 original = json.dumps(project((0, 120))).encode()
-copies = [source.with_stem(f"{source.stem} - Edit {i}") for i in range(1, 27)]
+copies = [source.with_stem(f"{source.stem} - Edit {i}") for i in range(1, 29)]
 if mode == "prepare":
     with source.open("xb") as file:
         file.write(original)
@@ -250,15 +264,21 @@ elif mode == "check":
     shaped = deepcopy(retimed)
     x_keys(shaped)[0]["interpolation"] = dict(bezier=dict(x1=117, y1=128, x2=170, y2=85))
     expected_edits.extend([eased, removed, shaped, retimed, shaped])
-    for frames in [(9, 48), (9, 48, 70, 109), (9, 48), (10, 48, 71, 109), (10, 47, 70, 108)]:
+    for frames in [(9, 48), (9, 48, 70, 109), (9, 48), (10, 48, 71, 109),
+                   (10, 47, 70, 108), (11, 46, 70, 108)]:
         group = deepcopy(shaped)
         x_keys(group)[:] = [dict(x_keys(shaped)[i % 2], at=at) for i, at in enumerate(frames)]
         expected_edits.append(group)
+    appended = deepcopy(expected_edits[-1])
+    for track in appended["tracks"]:
+        track["clips"].append(dict(track["clips"][0], id=track["id"] + 6, link=4, timeline_start=119))
+    appended["duration"] = 237
+    expected_edits.append(appended)
     for path, expected in zip(copies, expected_edits, strict=True):
         actual = json.loads(path.read_bytes())
         diff = unified_diff(lines(expected), lines(actual), "expected", str(path))
         if mismatch := "".join(diff):
             raise SystemExit(mismatch)
-    print("PASS linked split, trim out, Undo, Redo, Cut, Copy, Paste, Delete, ripple, marker, canvas move, Inspector crop, fine rotation, repeated steps, keyed position, key navigation, easing, key removal, retime, frame nudge, curve drag, box, sparse and range selection, group moves, key copy and paste, 26 saved copies, unchanged original and clean close")
+    print("PASS linked split, trim out, Undo, Redo, Cut, Copy, Paste, Delete, ripple, marker, canvas move, Inspector crop, fine rotation, repeated steps, keyed position, key navigation, easing, key removal, retime, frame nudge, curve drag, box, sparse and range selection, group moves, key copy and paste, playhead nudges, clip paste with selected keys, 28 saved copies, unchanged original and clean close")
 else:
     raise SystemExit("Use record --verify-edits")

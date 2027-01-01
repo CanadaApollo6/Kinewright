@@ -205,8 +205,12 @@ fn can_move(s: Editor, at: u64) -> bool {
 fn apply(mut s: Editor, change: Change, at: u64) needs { Media, Editing, Library } {
     let keys = on_key_lane(s) && s.inspector.picked.frames.len() > 0
     if change == .Copy && keys { copy_keys(mut s); return }
-    if change == .Paste && (keys || Editing.copied_offset(0) >= 0) { paste_keys(mut s); return }
-    if keys && (change == .Cut || change == .Delete || change == .RippleDelete) { return }
+    if change == .Paste && Editing.copied_offset(0) >= 0 { paste_keys(mut s); return }
+    if keys && (change == .Cut || change == .Delete || change == .RippleDelete) {
+        s.refused = true
+        s.notice = "Keyframes selected"
+        return
+    }
     let ok = match change {
         .Split => Editing.split(at)
         .TrimIn => Editing.trim_in(at)
@@ -381,7 +385,7 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies, Library, Jobs
         .FocusKeys(field) => focus_keys(mut s, field)
         .ToggleKey(field) => { let frame = std.num.min(s.at, s.duration - 1); edit_key(mut s, field, frame, 0) }
         .Timing => cycle_timing(mut s)
-        .JumpKey(at) => { s.inspector.picked = single_key(at); Media.seek(at) }
+        .JumpKey(at) => { s.inspector.picked = KeySelection {}; Media.seek(at) }
         .PickKey(x, toggle, extend) => press_key(mut s, x, toggle, extend)
         .SelectKeys => if on_key_lane(s) && s.inspector.keys.len() > 0 {
             let picked = boxed_keys(s, KeyBox { origin: 0.0, edge: PANEL, additive: false })

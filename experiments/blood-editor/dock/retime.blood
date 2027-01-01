@@ -54,7 +54,8 @@ fn commit_key(mut s: Editor, grab: KeyDrag) needs { Editing, Media } {
         Media.seek(grab.from)
         return
     }
-    let ok = Editing.retime(slot(s.inspector.focus), grab.from, grab.to, s.inspector.picked.frames.view_of()) == 1
+    let frames: [u64] = if s.inspector.picked.frames.len() == 0 { [grab.from] } else { s.inspector.picked.frames.view_of() }
+    let ok = Editing.retime(slot(s.inspector.focus), grab.from, grab.to, frames) == 1
     if !ok { s.refused = true; s.notice = label(Media.clips() + 1); return }
     let moved = KeySelection { anchor: grab.to }
     for frame in s.inspector.picked.frames { moved.frames.push(shifted_frame(frame, grab)) }
@@ -97,9 +98,6 @@ fn nudge_key(mut s: Editor, delta: i64) needs { Editing, Media } {
     let at = if picked && !includes(s.inspector.picked.frames, current) { s.inspector.picked.anchor } else { current }
     if grab_key(s, at, 0.0) is .Some(grab) {
         let moved = move_key(grab, delta)
-        if moved.to != moved.from {
-            if !picked { s.inspector.picked = single_key(at) }
-            commit_key(mut s, moved)
-        }
+        if moved.to != moved.from { commit_key(mut s, moved) }
     }
 }
