@@ -320,7 +320,7 @@ impl Timeline {
         let mut preview = self.document().clone();
         if !operations.is_empty() {
             kinewright_core::apply_batch(Arc::make_mut(&mut preview), &operations)
-                .map_err(|e| e.to_string())?;
+                .map_err(cut::batch_error)?;
         }
         self.check_locks(&preview)?;
         Ok(preview)
