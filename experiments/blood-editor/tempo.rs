@@ -1,5 +1,11 @@
-use crate::{Timeline, cut, timeline::SpeedEdit, with_player};
-use kinewright_core::{FrameSampling, TimeCode, angles_at};
+use crate::{
+    Timeline, cut,
+    monitors::{CAMERA_COUNT, Monitors},
+    picture::upload_rgba,
+    timeline::SpeedEdit,
+    with_player,
+};
+use kinewright_core::{FrameSampling, Playback, TimeCode, angles_at};
 
 unsafe fn write_values<T: Copy>(dst: *mut T, len: u64, values: &[T]) -> u64 {
     if dst.is_null() || !dst.is_aligned() || len < values.len() as u64 {
@@ -86,6 +92,72 @@ extern "C" fn kw_speed_edit(action: u64, key: u64, delta: i64, value: i64) -> u6
     }) as u64
 }
 
+struct CameraImage {
+    generation: u64,
+    view: wgpu::TextureView,
+}
+
+#[derive(Default)]
+pub(super) struct CameraViews {
+    pub(super) monitors: Monitors,
+    images: [Option<CameraImage>; CAMERA_COUNT],
+    active: bool,
+}
+
+impl CameraViews {
+    pub(super) fn reset(&mut self) {
+        self.monitors.reset();
+        self.images.fill_with(|| None);
+        self.active = false;
+    }
+
+    pub(super) fn view(&self, index: usize) -> Option<&wgpu::TextureView> {
+        self.images.get(index)?.as_ref().map(|cam| &cam.view)
+    }
+
+    fn upload(&mut self, gpu: &kinewright_media::GpuContext) -> u64 {
+        let mut changed = 0;
+        for (i, image) in self.images.iter_mut().enumerate() {
+            let frame = self.monitors.frame(i);
+            if frame.map(|f| f.request_generation) == image.as_ref().map(|cam| cam.generation) {
+                continue;
+            }
+            changed |= 1 << i;
+            *image = frame.map(|f| CameraImage {
+                generation: f.request_generation,
+                view: upload_rgba(
+                    gpu,
+                    f.image.width,
+                    f.image.height,
+                    &f.image.pixels,
+                    image.take().map(|cam| cam.view),
+                ),
+            });
+        }
+        changed
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn kw_camera_views(visible: u64) -> u64 {
+    with_player(|p| {
+        if visible == 0 || p.source.is_some() {
+            if p.cameras.active {
+                p.cameras.reset();
+            }
+            return 0;
+        }
+        p.cameras.active = true;
+        p.cameras.monitors.update(
+            p.media.as_ref(),
+            p.timeline.document(),
+            TimeCode(p.position),
+            p.playing,
+        );
+        p.cameras.upload(&p.gpu)
+    })
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn kw_camera_choices(at: u64, dst: *mut u64, len: u64) -> u64 {
     with_player(|p| {
@@ -107,7 +179,7 @@ unsafe extern "C" fn kw_camera_choices(at: u64, dst: *mut u64, len: u64) -> u64 
                             .clip_duration(clip)
                             .is_ok_and(|duration| at.0 - clip.timeline_start.0 < duration.0)
                 });
-        let mut values = Vec::with_capacity(set.angles.len() * 3);
+        let mut values = Vec::with_capacity(set.angles.len() * 5);
         for angle in set.angles {
             let Some(index) = doc.media_pool.iter().position(|a| a.id == angle.asset) else {
                 return 0;
@@ -119,7 +191,20 @@ unsafe extern "C" fn kw_camera_choices(at: u64, dst: *mut u64, len: u64) -> u64 
             } else {
                 u64::from(angle.source_at.is_some())
             };
-            values.extend([angle.number as u64, index as u64, state]);
+            let (width, height) = p
+                .cameras
+                .view(angle.number - 1)
+                .filter(|_| angle.source_at.is_some())
+                .map_or((0, 0), |view| {
+                    (view.texture().width(), view.texture().height())
+                });
+            values.extend([
+                angle.number as u64,
+                index as u64,
+                state,
+                u64::from(width),
+                u64::from(height),
+            ]);
         }
         unsafe { write_values(dst, len, &values) }
     })
@@ -155,12 +240,28 @@ unsafe extern "C" fn kw_sync_cameras(picture: u64, sound: u64, ptr: *const i64, 
 extern "C" fn kw_switch_camera(at: u64, number: u64, whole: u64) -> u64 {
     with_player(|p| {
         p.notice.clear();
-        p.job.is_none()
-            && p.source.is_none()
-            && at < p.program_end() as u64
-            && p.change_at(
-                |_| at as i64,
-                |t| t.switch_camera(TimeCode(at as i64), number as usize, whole != 0),
-            )
+        if p.job.is_some() || p.source.is_some() || at >= p.program_end() as u64 {
+            return false;
+        }
+        let shown = TimeCode(at as i64);
+        if !p.playing || whole != 0 {
+            return p.change_at(
+                |_| shown.0,
+                |t| t.switch_camera(shown, number as usize, whole != 0),
+            );
+        }
+        let now = p.media.position();
+        if !p.attempt(|t| t.live_cut(shown, now, number as usize)) {
+            return false;
+        }
+        p.media.switch_picture(p.timeline.document().clone());
+        if p.trace {
+            eprintln!(
+                "Live cut angle={number} at={} epoch={}",
+                now.0,
+                p.media.stamp().epoch
+            );
+        }
+        true
     }) as u64
 }

@@ -5,7 +5,7 @@ use kinewright_core::{
     VisualRequestKind, angles_at,
 };
 
-const SLOTS: usize = 9;
+pub(crate) const CAMERA_COUNT: usize = 9;
 const WIDTH: u32 = 240;
 const OUTSTANDING: usize = 2;
 const PAUSED_ATTEMPTS: u32 = 3;
@@ -19,7 +19,7 @@ pub(crate) struct Monitors {
     next: u64,
     playing: bool,
     group: Option<SyncGroupId>,
-    slots: [Slot; SLOTS],
+    slots: [Slot; CAMERA_COUNT],
     pending: Vec<Pending>,
     refused: Option<Instant>,
 }
@@ -86,10 +86,11 @@ impl Slot {
 
 impl Monitors {
     pub(crate) fn reset(&mut self) {
-        *self = Self {
-            next: self.next,
-            ..Self::default()
-        };
+        self.group = None;
+        self.slots = Default::default();
+        for pending in &mut self.pending {
+            pending.slot = None;
+        }
     }
 
     pub(crate) fn receive(&mut self, result: &VisualAssetResult) {
@@ -481,10 +482,11 @@ mod tests {
         assert_eq!((shown(&m, 0), shown(&m, 1)), (None, None));
 
         m.reset();
-        let fresh = step(&mut m, &doc, 70, false, now);
-        assert!(fresh[0].2 > regrouped[1].2);
+        assert!(step(&mut m, &doc, 70, false, now).is_empty());
         answer(&mut m, &doc, &regrouped);
         assert_eq!((shown(&m, 0), shown(&m, 1)), (None, None));
+        let fresh = step(&mut m, &doc, 70, false, now);
+        assert!(fresh[0].2 > regrouped[1].2);
         answer(&mut m, &doc, &fresh);
         assert_eq!((shown(&m, 0), shown(&m, 1)), (Some(70), Some(60)));
 
@@ -590,12 +592,12 @@ mod tests {
             seen.extend(cameras(&asked));
         }
         assert_eq!(seen, [1, 2, 4, 5, 6, 7, 8, 9]);
-        for slot in 0..SLOTS {
+        for slot in 0..CAMERA_COUNT {
             assert_eq!(
                 m.frame(slot).map(|frame| frame.key.asset.0),
                 (slot != 2).then_some(slot as u64 + 1)
             );
         }
-        assert!(m.frame(SLOTS).is_none());
+        assert!(m.frame(CAMERA_COUNT).is_none());
     }
 }

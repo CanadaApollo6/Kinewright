@@ -6,7 +6,7 @@ use raw_window_handle::{
 };
 use wgpu::{CurrentSurfaceTexture, SurfaceTargetUnsafe, TextureFormat};
 
-use crate::painter::{Band, Painter, Scene};
+use crate::painter::{Band, Painter, Scene, Views};
 
 struct Window {
     surface: wgpu::Surface<'static>,
@@ -83,7 +83,7 @@ impl Window {
         })
     }
 
-    fn present(&mut self, scene: &Scene<'_>, program: Option<&wgpu::TextureView>) -> bool {
+    fn present(&mut self, scene: &Scene<'_>, views: &Views<'_>) -> bool {
         let device = &self.gpu.device;
         let pixels = |pt: u32| {
             ((pt as f32 * scene.scale).round() as u32)
@@ -114,7 +114,7 @@ impl Window {
         };
         let target = frame.texture.create_view(&Default::default());
         self.painter
-            .draw(device, &self.gpu.queue, &target, scene, program);
+            .draw(device, &self.gpu.queue, &target, scene, views);
         frame.present();
         let _ = device.poll(wgpu::PollType::Poll);
         true
@@ -243,18 +243,18 @@ unsafe extern "C" fn kw_surface_draw(draw: &Draw) -> u64 {
     WINDOW.with_borrow_mut(|slot| {
         let Some(window) = slot else { return 0 };
         crate::with_player(|player| {
-            let picture = if scene.images.is_empty() {
-                None
-            } else {
-                player.picture.as_ref()
-            };
-            if !scene.images.is_empty() && picture.is_none() {
+            let views: Views<'_> = std::array::from_fn(|i| {
+                if i == 0 {
+                    player.picture.as_ref().map(|p| &p.view)
+                } else {
+                    player.cameras.view(i - 1)
+                }
+            });
+            let program = scene.has_program();
+            if program && views[0].is_none() || !window.present(&scene, &views) {
                 return 0;
             }
-            if !window.present(&scene, picture.map(|p| &p.view)) {
-                return 0;
-            }
-            if picture.is_some() {
+            if program {
                 player.submitted()
             }
             start.elapsed().as_micros().max(1) as u64

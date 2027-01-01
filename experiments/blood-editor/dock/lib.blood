@@ -21,6 +21,7 @@ extern service Media {
     fn mute(muted: u64) = "kw_mute"
     fn repeat(enabled: u64) = "kw_loop"
     fn update() -> u64 = "kw_update"
+    fn camera_views(visible: u64) -> u64 = "kw_camera_views"
     fn looping() -> u64 = "kw_looping"
     fn playing() -> u64 = "kw_playing"
     fn cue(number: u64, at: u64) -> u64 = "kw_cue"
@@ -844,6 +845,18 @@ fn run() -> u8 needs { Media, Editing, Projects, Library, Jobs, ui.WindowHost } 
         if s.at != at || s.playing != playing || s.failed != failed {
             if s.at != at && s.gesture == .Idle { s.viewport = follow_view(s.viewport, s.duration, at) }
             set_frame(mut s, at); s.playing = playing; s.failed = failed
+            w.invalidate()
+        }
+        let views = Media.camera_views(if s.finish.tab == .Cameras && !s.cameras.retimed { 1u64 } else { 0u64 })
+        if views != 0 {
+            for i in 0u64..9u64 {
+                if views % 2 == 1 {
+                    let .Some(slot) = ui.ExternalSlot.new(2u32 + i.to_u32()) else { return 3u8 }
+                    if !sh.bind_program(slot) { return 4u8 }
+                }
+                views /= 2
+            }
+            read_cameras(mut s)
             w.invalidate()
         }
         if load_audio(mut s) { w.invalidate() }

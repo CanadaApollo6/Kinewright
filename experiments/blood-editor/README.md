@@ -119,9 +119,10 @@ To build a ramp, click the graph and choose **Add point** at the start and end o
 1. Open each source in **Media**. Press **I** on a common event, such as a clap. Without a mark, Blood uses frame zero.
 2. Press **C** and open **Sync by In**. Pick at least two cameras with **+**. Choose one opening **Picture** and one **Sound** source. Sound can come from a camera or a separate recording.
 3. Click **Add to end**. The marks align the recordings. The first video and audio tracks get the opening angle and continuous sound, including footage before the marks.
-4. Put the playhead on the cut. In **Cameras**, click an angle or press **1–9**. **Cut here** switches from this frame on. **Whole shot** replaces the entire shot, including frames before and after the playhead. Both pause playback and leave the sound alone.
+4. In **Cameras**, choose **Cut here**. Press **Space** to play, then click a preview or press **1–9** to switch pictures. The sound keeps playing. The editor uses the playback clock for the cut, even if a preview is a few frames behind. At mixed frame rates, the cut can snap to the nearest shared frame boundary. Undo removes one cut at a time.
+5. For an exact frame, pause and step to it before switching. **Whole shot** pauses playback and replaces the entire shot, including frames before and after the playhead.
 
-**Gap** means that camera has no picture at this time. Switch angles before retiming a shot. An existing set can be reused with the same sources and relative offsets. To correct a new set, undo its placement and change the marks before adding it again.
+The highlighted tile shows the selected angle. Up to nine previews refresh at about six frames per second or slower, depending on decoding speed. **Gap** means that camera has no picture at this time. Switch angles before retiming a shot. An existing set can be reused with the same sources and relative offsets. To correct a new set, undo its placement and change the marks before adding it again.
 
 ## Finish a cut
 

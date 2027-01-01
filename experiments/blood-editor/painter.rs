@@ -2,6 +2,10 @@ use std::cell::OnceCell;
 
 use wgpu::{BindingResource, BufferUsages, TextureUsages};
 
+use crate::monitors::CAMERA_COUNT;
+
+pub(crate) type Views<'a> = [Option<&'a wgpu::TextureView>; 1 + CAMERA_COUNT];
+
 const ATLAS: u32 = 2048;
 const QUAD_BYTES: usize = 80;
 const GLYPH_BYTES: usize = 32;
@@ -17,7 +21,8 @@ const GLYPH_CLIP_OFFSET: usize = 28;
 pub(crate) struct Band {
     quad_end: u32,
     glyph_end: u32,
-    program: u32,
+    slot: u32,
+    instance: u32,
 }
 
 pub(crate) struct Scene<'a> {
@@ -69,6 +74,10 @@ impl Bounds {
 }
 
 impl Scene<'_> {
+    pub(crate) fn has_program(&self) -> bool {
+        self.bands.iter().any(|band| band.slot == 1)
+    }
+
     fn timeline_is_separate(&self, first: &Band, second: &Band) -> bool {
         let mut region = Bounds {
             left: f32::INFINITY,
@@ -90,11 +99,11 @@ impl Scene<'_> {
             region.right = region.right.max(rect.right + UNSHADOWED_PAD);
             region.bottom = region.bottom.max(rect.bottom + UNSHADOWED_PAD);
         }
-        if first.program != 0
-            && (self.images[IMAGE_FLAGS_OFFSET] & INDEXED_CLIP != 0
-                || !region.outside(&self.images[16..]))
-        {
-            return false;
+        if first.slot != 0 {
+            let image = &self.images[first.instance as usize * IMAGE_BYTES..];
+            if image[IMAGE_FLAGS_OFFSET] & INDEXED_CLIP != 0 || !region.outside(&image[16..]) {
+                return false;
+            }
         }
         self.glyphs[..first.glyph_end as usize * GLYPH_BYTES]
             .as_chunks::<GLYPH_BYTES>()
@@ -295,7 +304,11 @@ impl Painter {
             glyphs: buffer(device, BufferUsages::STORAGE, GLYPH_BYTES * 1024),
             clips: buffer(device, BufferUsages::STORAGE, CLIP_BYTES * 64),
             clip_bytes: 0,
-            image: buffer(device, BufferUsages::STORAGE, IMAGE_BYTES),
+            image: buffer(
+                device,
+                BufferUsages::STORAGE,
+                IMAGE_BYTES * (1 + CAMERA_COUNT),
+            ),
             atlas: atlas.create_view(&Default::default()),
             nearest: device.create_sampler(&Default::default()),
             linear: device.create_sampler(&wgpu::SamplerDescriptor {
@@ -349,7 +362,7 @@ impl Painter {
         queue: &wgpu::Queue,
         target: &wgpu::TextureView,
         scene: &Scene<'_>,
-        program: Option<&wgpu::TextureView>,
+        views: &Views<'_>,
     ) {
         let uniforms = [scene.width as f32, scene.height as f32, scene.scale, 0.0];
         let size = target.texture().size();
@@ -443,9 +456,11 @@ impl Painter {
                     pass.draw(0..6, q..band.quad_end);
                     q = band.quad_end;
                 }
-                if let Some(view) = program.filter(|_| band.program != 0) {
+                if band.slot != 0
+                    && let Some(view) = views[(band.slot - 1) as usize]
+                {
                     let image = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("Blood program"),
+                        label: Some("Blood image"),
                         layout: &self.image_layout,
                         entries: &[
                             entry(0, BindingResource::TextureView(view)),
@@ -455,7 +470,7 @@ impl Painter {
                     pass.set_pipeline(&self.image_pipeline);
                     pass.set_bind_group(0, &bindings.image, &[]);
                     pass.set_bind_group(1, &image, &[]);
-                    pass.draw(0..6, 0..1);
+                    pass.draw(0..6, band.instance..band.instance + 1);
                 }
                 if band.glyph_end > g {
                     pass.set_pipeline(&self.glyph_pipeline);
@@ -508,12 +523,14 @@ fn timeline_cache_stops_at_motion_and_respects_earlier_draws() {
     let first = Band {
         quad_end: 1,
         glyph_end: 1,
-        program: 1,
+        slot: 1,
+        instance: 0,
     };
     let second = Band {
         quad_end: 3,
         glyph_end: 1,
-        program: 0,
+        slot: 0,
+        instance: 0,
     };
     let mut quads = [0; 3 * QUAD_BYTES];
     let track = [64.0_f32, 300.0, 500.0, 100.0];

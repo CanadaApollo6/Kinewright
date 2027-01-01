@@ -6,6 +6,7 @@ mod import;
 mod ingest;
 mod inspector;
 mod jobs;
+mod monitors;
 mod movie;
 mod painter;
 mod picture;
@@ -85,6 +86,7 @@ struct Player {
     timeline: Timeline,
     source: Option<Source>,
     waves: waveforms::Waveforms,
+    cameras: tempo::CameraViews,
     job: Option<Job>,
     notice: String,
     draft: projects::Draft,
@@ -184,6 +186,7 @@ impl Player {
             timeline,
             source: None,
             waves: waveforms::Waveforms::default(),
+            cameras: tempo::CameraViews::default(),
             notice: String::new(),
             media_grant: grant,
             media,
@@ -438,6 +441,7 @@ impl Player {
             if !self.change(|timeline| timeline.add_media(result?)) {
                 return 2;
             }
+            self.cameras.reset();
             self.waves.cue(Some(id));
             self.notice = "Media relinked".into();
             eprintln!("Relinked asset {}", id.0);
@@ -525,6 +529,7 @@ impl Player {
     fn update(&mut self) -> bool {
         let stamp = self.media.stamp();
         for result in self.visuals.try_iter() {
+            self.cameras.monitors.receive(&result);
             self.waves.receive(result);
         }
         let mut restart_audio = false;

@@ -2,8 +2,8 @@ use std::collections::HashSet;
 
 use kinewright_core::{
     AngleChange, AngleError, ClipId, MAIN_TIMELINE, MediaAsset, MediaKind, Operation, SyncGroup,
-    SyncGroupId, SyncGroupMember, TimeCode, TrackKind, apply_batch, map_frames, place_synced_set,
-    plan_angle_switch,
+    SyncGroupId, SyncGroupMember, TimeCode, TrackKind, angles_at, apply_batch, map_frames,
+    place_synced_set, plan_angle_switch,
 };
 
 use super::{NextSelection, Timeline};
@@ -197,6 +197,24 @@ impl Timeline {
         self.apply(operations, NextSelection::Single(opening))
     }
 
+    pub fn live_cut(
+        &mut self,
+        shown: TimeCode,
+        now: TimeCode,
+        number: usize,
+    ) -> Result<(), String> {
+        let doc = self.editable()?;
+        let target = |at| {
+            let set = angles_at(doc, at)?;
+            let angle = set.angles.iter().find(|angle| angle.number == number)?;
+            Some((set.group, set.track, angle.asset, angle.covers.start))
+        };
+        if now < shown || now >= doc.duration || target(shown) != target(now) {
+            return Err("Camera set changed".into());
+        }
+        self.switch_camera(now, number, false)
+    }
+
     pub fn switch_camera(
         &mut self,
         at: TimeCode,
@@ -344,6 +362,30 @@ mod tests {
         assert_eq!(audio.timeline_start, TimeCode::ZERO);
         assert!(opening.picture_only && opening.link.is_none() && audio.link.is_none());
         assert_eq!(fresh.inspected(), Some(opening.id));
+    }
+
+    #[test]
+    fn live_switch_uses_the_audio_clock_and_refuses_a_different_take() {
+        let mut t = timeline(rig());
+        let sources = [(0, TimeCode::ZERO), (4, TimeCode::ZERO)];
+        t.append_cameras(&sources, 0, 0).unwrap();
+        let first = t.document().duration;
+        t.append_cameras(&sources, 0, 0).unwrap();
+        let before = t.document().clone();
+        assert!(t.live_cut(TimeCode(first.0 - 2), first, 2).is_err());
+        assert!(t.live_cut(first, TimeCode(80), 2).is_err());
+        assert!(t.live_cut(first, before.duration, 2).is_err());
+        assert_eq!(t.document(), &before);
+        t.live_cut(TimeCode(80), TimeCode(86), 2).unwrap();
+        let doc = t.document();
+        assert_eq!(doc.duration, before.duration);
+        assert_eq!(doc.tracks[1], before.tracks[1]);
+        let shot = doc.clip(t.inspected().unwrap()).unwrap();
+        assert_eq!(shot.timeline_start, TimeCode(86));
+        assert_eq!(shot.asset, AssetId(5));
+        assert!(shot.picture_only);
+        t.execute(Command::Undo).unwrap();
+        assert_eq!(t.document(), &before);
     }
 
     #[test]

@@ -12,8 +12,10 @@ typedef struct {
 static_assert(sizeof(QuadInst) == 80 && sizeof(GlyphInst) == 32);
 static_assert(sizeof(ClipRect) == 32 && sizeof(ImageInst) == 64 && UI_ATLAS_DIM == 2048);
 
+enum { MAX_PICTURES = 10 };
+
 typedef struct {
-    uint32_t quad_end, glyph_end, program;
+    uint32_t quad_end, glyph_end, slot, instance;
 } Band;
 
 typedef struct {
@@ -97,9 +99,7 @@ uint64_t ui_gpu_render_scene(
     const StrokeInst *strokes, uint32_t sn, const ImageInst *images, uint32_t im,
     const ClipRect *clips, uint32_t cn, float sidebar
 ) {
-    if (!g || tn || sn || sidebar > 0 || cn > UI_CLIP_CAP || im > 1 ||
-        (im && (images->image != (UI_IMAGE_EXTERNAL | 1u) ||
-                (images->flags & UI_FLAG_OVERLAY) || !inst_clip_ok(images->flags, cn)))) {
+    if (!g || tn || sn || sidebar > 0 || cn > UI_CLIP_CAP || im > MAX_PICTURES) {
         fprintf(stderr, "Unsupported Blood scene (%u triangles, %u strokes, %u images)\n", tn, sn, im);
         return 0;
     }
@@ -115,7 +115,12 @@ uint64_t ui_gpu_render_scene(
         fprintf(stderr, "Unsupported Blood quad or clip\n");
         return 0;
     }
-    if (im) ui_band_mask_set(mask, ui_draw_band(images->flags));
+    for (uint32_t i = 0; i < im; i++) {
+        uint32_t slot = images[i].image ^ UI_IMAGE_EXTERNAL;
+        if (!slot || slot > MAX_PICTURES || (images[i].flags & UI_FLAG_OVERLAY) ||
+            !inst_clip_ok(images[i].flags, cn)) return 0;
+        ui_band_mask_set(mask, ui_draw_band(images[i].flags));
+    }
     for (uint32_t i = 0; i < rn; i++) {
         if (runs[i].align & UI_RUN_OVERLAY) {
             fprintf(stderr, "Unsupported Blood text overlay\n");
@@ -124,7 +129,7 @@ uint64_t ui_gpu_render_scene(
         ui_band_mask_set(mask, ui_run_band(runs + i));
     }
     if (cn) memcpy(g->clips, clips, cn * sizeof *clips);
-    Band bands[UI_MAX_DRAW_BAND + 1];
+    Band bands[UI_MAX_DRAW_BAND + 1 + MAX_PICTURES];
     uint32_t glyphs, count, n;
     bool fresh = ui_text_begin_frame(g->text);
     do {
@@ -137,8 +142,16 @@ uint64_t ui_gpu_render_scene(
             uint32_t added = ui_text_shape_band(g->text, runs, rn, text, len, false, g->glyphs, glyphs,
                 capacity, g->clips, &count, UI_CLIP_CAP, cn, (int32_t)b);
             if (added > capacity - glyphs || count > UI_CLIP_CAP) return 0;
+            Band band = {q, glyphs, 0, 0};
+            for (uint32_t i = 0; i < im; i++) {
+                if (ui_draw_band(images[i].flags) != b) continue;
+                if (band.slot) bands[n++] = band;
+                band.slot = images[i].image ^ UI_IMAGE_EXTERNAL;
+                band.instance = i;
+            }
             glyphs += added;
-            bands[n++] = (Band){q, glyphs, im && ui_draw_band(images->flags) == b};
+            band.glyph_end = glyphs;
+            bands[n++] = band;
         }
     } while (!fresh && (fresh = ui_text_begin_frame(g->text)));
 

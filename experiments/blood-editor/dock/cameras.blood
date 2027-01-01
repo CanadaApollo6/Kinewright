@@ -1,7 +1,7 @@
 namespace dock
 
 @derive(Copy, Eq) enum CameraAction { Pick(u64), Picture(u64), Sound(u64), Append, Mode(bool), Switch(u64) }
-@derive(Copy, Eq) struct Angle { number: u64, asset: u64, ready: bool, showing: bool }
+@derive(Copy, Eq) struct Angle { number: u64, asset: u64, ready: bool, showing: bool, width: u64, height: u64 }
 
 struct Cameras {
     angles: Vec<Angle> = []
@@ -14,16 +14,16 @@ struct Cameras {
 fn read_cameras(mut s: Editor) needs { Editing } {
     s.cameras.angles = []
     s.cameras.retimed = false
-    let size = s.bin.assets.len() * 3
+    let size = s.bin.assets.len() * 5
     if size == 0 { return }
     let data = std.buf.filled<u64>(size, 0)
     let out = std.buf.slice_mut<u64>(mut data, 0, size)
     let used = Editing.camera_choices(s.at, mut out)
-    if used >= 3 && out[2] == 3 { s.cameras.retimed = true; return }
-    for i in 0u64..(used / 3) {
-        let n = i * 3
+    if used >= 5 && out[2] == 3 { s.cameras.retimed = true; return }
+    for i in 0u64..(used / 5) {
+        let n = i * 5
         let state = out[n + 2]
-        s.cameras.angles.push(Angle { number: out[n], asset: out[n + 1], ready: state == 1, showing: state == 2 })
+        s.cameras.angles.push(Angle { number: out[n], asset: out[n + 1], ready: state == 1, showing: state == 2, width: out[n + 3], height: out[n + 4] })
     }
 }
 
@@ -66,7 +66,13 @@ fn camera_input(mut s: Editor, action: CameraAction) needs { Editing, Media, Lib
             for angle in s.cameras.angles {
                 if angle.number == number && angle.ready {
                     let result = Editing.switch_camera(s.at, number, if s.cameras.whole { 1u64 } else { 0u64 })
-                    finish_edit(mut s, result)
+                    if result == 1 && s.playing && !s.cameras.whole {
+                        sync_selection(mut s)
+                        s.can_undo = Editing.can_undo() == 1
+                        s.can_redo = Editing.can_redo() == 1
+                        s.dirty = Editing.dirty() == 1
+                        s.refused = false
+                    } else { finish_edit(mut s, result) }
                     return
                 }
             }
@@ -103,14 +109,47 @@ fn camera_panel(s: Editor, mut v: ui.View<Msg>) {
         button(mut v, "cut", "Cut here", !s.cameras.whole, false, .Camera(.Mode(false)))
         button(mut v, "whole", "Whole shot", s.cameras.whole, false, .Camera(.Mode(true)))
     }
-    for angle in s.cameras.angles {
-        let n = angle.number
-        let name = ui.tokens.fit(s.bin.assets[angle.asset].name, 23, .Middle)
-        v.row("cam$n", ui.Box { h: .Fixed(34.0), gap: 5.0, align: .Center }) { mut v =>
-            tool(mut v, "switch", "$n   $name", angle.ready, .Camera(.Switch(n)))
-            v.spacer("gap", .Fill, .Fixed(1.0))
-            if angle.showing { words(mut v, "live", "On air", 12.0, ui.FACE_SEMIBOLD, MINT) }
-            else if !angle.ready { words(mut v, "gap-label", "Gap", 12.0, ui.FACE_MEDIUM, DIM) }
+    let count = s.cameras.angles.len()
+    for row in 0u64..((count + 1) / 2) {
+        v.row("pair$row", ui.Box { h: .Fixed(108.0), gap: 6.0 }) { mut v =>
+            let i = row * 2
+            camera_tile(s, mut v, s.cameras.angles[i])
+            if i + 1 < count { camera_tile(s, mut v, s.cameras.angles[i + 1]) }
+        }
+    }
+}
+
+fn camera_tile(s: Editor, mut v: ui.View<Msg>, angle: Angle) {
+    let n = angle.number
+    let live = angle.showing
+    let gap = !live && !angle.ready
+    let name = ui.tokens.fit(s.bin.assets[angle.asset].name, if live { 10u64 } else { 16u64 }, .Middle)
+    let style = v.style(ui.Style {
+        bg: .Some(ink(if live { MINT } else { 0x25272F })),
+        hover_bg: .Some(ink(if live { MINT } else if gap { 0x25272F } else { 0x41464F })),
+        pad: ui.Insets.xy(2.0, 2.0), radius: 5.0, clip_children: true
+    })
+    v.col("cam$n", ui.Box { style, w: .Fixed(144.0), h: .Fixed(108.0) }) { mut v =>
+        if angle.ready { v.on_click(.Camera(.Switch(n))) }
+        let dark = v.style(ui.Style { bg: .Some(ink(WELL)), clip_children: true })
+        v.col("frame", ui.Box { style: dark, w: .Fixed(140.0), h: .Fixed(80.0), align: .Center, justify: .Center }) { mut v =>
+            if gap { words(mut v, "gap", "Gap", 12.0, ui.FACE_MEDIUM, DIM) }
+            else if angle.width > 0 && angle.height > 0 {
+                if ui.ExternalSlot.new(n.to_u32() + 1u32) is .Some(slot) {
+                    v.image("picture", program_size(angle.width, angle.height, 140.0, 80.0), ui.ImageId.external(slot))
+                }
+            } else { words(mut v, "angle", "$n", 18.0, ui.FACE_MONO, DIM) }
+        }
+        v.row("label", ui.Box { h: .Fixed(24.0), w: .Fill, align: .Center, gap: 5.0 }) { mut v =>
+            let color = if live { 0x0A241F } else if gap { DIM } else { INK }
+            v.spacer("left", .Fixed(1.0), .Fixed(1.0))
+            words(mut v, "number", "$n", 12.0, ui.FACE_MONO, color)
+            words(mut v, "name", name, 11.5, ui.FACE_MEDIUM, color)
+            if live {
+                v.spacer("pad", .Fill, .Fixed(1.0))
+                words(mut v, "live", "On air", 11.0, ui.FACE_SEMIBOLD, color)
+                v.spacer("right", .Fixed(1.0), .Fixed(1.0))
+            }
         }
     }
 }
