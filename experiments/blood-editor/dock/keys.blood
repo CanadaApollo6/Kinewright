@@ -64,10 +64,10 @@ fn set_frame(mut s: Editor, at: u64) needs { Editing } {
 }
 
 fn edit_key(mut s: Editor, field: Property, at: u64, mode: u64) needs { Editing, Media } {
-    if !s.inspector.shown || s.selected == 0 { return }
+    if s.selected == 0 { return }
     if s.playing { Media.seek(s.at) }
     let ok = Editing.edit_key(slot(field), at, mode) == 1
-    if ok { s.inspector.focus = field }
+    if ok && s.inspector.shown { s.inspector.focus = field }
     finish_setting(mut s, ok)
 }
 

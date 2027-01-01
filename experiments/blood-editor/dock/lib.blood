@@ -620,21 +620,25 @@ fn run() -> u8 needs { Media, Editing, Copies, Library, Jobs, ui.WindowHost } {
                 let at = s.at
                 let playing = s.playing
                 let selected = s.selected
+                let viewport = s.viewport
+                let source = s.source
                 let inspecting = s.inspector.shown
                 let picked = s.inspector.picked.frames.len()
                 if !dispatch(mut s) { return 0u8 }
                 w.invalidate()
                 if msg is .Save { let _ = sh.set_title("Kinewright   /   ${s.project}   ·   Blood") }
                 if !(msg is .Browse(.Toggle)) { start = false }
-                if inspecting != s.inspector.shown || msg is .ChangeGain(_, _, true) || msg is .GrabGain(_, _) { break }
-                if inspecting && (s.at != at || s.playing != playing || s.selected != selected
+                if inspecting != s.inspector.shown || s.selected != selected || source != s.source || viewport != s.viewport
+                    || msg is .ChangeGain(_, _, true) || msg is .GrabGain(_, _) || msg is .Abort || msg is .Deselect
+                    || msg is .Apply(_) || msg is .Nudge(_) || msg is .Release(_, _) { break }
+                if inspecting && (s.at != at || s.playing != playing
                     || s.inspector.picked.frames.len() != picked
-                    || msg is .Apply(_) || msg is .Nudge(_) || msg is .Release(_, _) || msg is .Page(_)
+                    || msg is .Page(_)
                     || msg is .ToggleKey(_) || msg is .FocusKeys(_) || msg is .Timing
                     || msg is .Bend(_, true) || msg is .SlideKey(_, true) || msg is .NudgeKey(_)
                     || msg is .Step(_, _) || msg is .Reset(_) || msg is .Adjust(_, _, true)) { break }
             }
-            if ev.get(i).kind == ui.engine.EV_RESIZE { break }
+            if ev.get(i).kind == ui.engine.EV_RESIZE || ev.get(i).kind == ui.engine.EV_BLUR { break }
         }
         if s.job != .Idle && poll_job(mut s) { w.invalidate() }
         if Media.update() == 1u64 {
@@ -642,10 +646,15 @@ fn run() -> u8 needs { Media, Editing, Copies, Library, Jobs, ui.WindowHost } {
             s.image = ui.ImageId.external(program)
             w.invalidate()
         }
-        if load_audio(mut s) { w.invalidate() }
         if s.gesture is .Adjusting(_) { preview(mut s) }
         if s.gesture is .Bending(_) && preview_curve(mut s) { w.invalidate() }
         let at = Media.position(); let playing = Media.playing() == 1u64; let failed = Media.failed() == 1u64
+        if s.at != at || s.playing != playing || s.failed != failed {
+            if s.at != at && s.gesture == .Idle { s.viewport = follow_view(s.viewport, s.duration, at) }
+            set_frame(mut s, at); s.playing = playing; s.failed = failed
+            w.invalidate()
+        }
+        if load_audio(mut s) { w.invalidate() }
         if s.source && s.bin.assets[s.bin.current].kind == 2 && s.deck.peaks.len() == 0 && !s.deck.missing {
             let peaks = Media.waveform_len()
             if Media.waveform_missing() == 1 {
@@ -658,11 +667,6 @@ fn run() -> u8 needs { Media, Editing, Copies, Library, Jobs, ui.WindowHost } {
         }
         if s.source && s.deck.take.cursor != Media.cursor() {
             s.deck.take.cursor = Media.cursor()
-            w.invalidate()
-        }
-        if s.at != at || s.playing != playing || s.failed != failed {
-            if s.at != at && s.gesture == .Idle { s.viewport = follow_view(s.viewport, s.duration, at) }
-            set_frame(mut s, at); s.playing = playing; s.failed = failed
             w.invalidate()
         }
         let kind = w.step_host_with(s, mut sh, draw)

@@ -101,7 +101,9 @@ For dialogue cleanup, auditioning removed sounds and making Foley, use the [opti
 
 ### Mix on the timeline
 
-Select a clip with sound. On linked footage, select its audio clip. The waveform shows the source before gain and fades. A long recording can show broad peaks even when zoomed in. The gold line shows clip gain, from −60 to +12 dB.
+Select a clip with sound. On linked footage, select its audio clip. The gold line shows clip gain from −60 to +12 dB. You can edit it with the Inspector closed, even while the waveform loads.
+
+The waveform shows the original recording before gain and fades. Blood draws peaks only when it can verify the recording. Long recordings can show broad peaks even when zoomed in. Zoom in to see closely spaced gain changes.
 
 - Click the line to add a key. Drag up or down to adjust the level, or sideways to change its time. Hold Shift for 0.1 dB steps. The ruler shows the time and level during a drag.
 - Click a point to seek to it. Ctrl+click removes it. Removing the last point holds its level across the clip.

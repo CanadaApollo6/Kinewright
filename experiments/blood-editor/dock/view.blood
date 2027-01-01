@@ -231,6 +231,9 @@ fn ruler(s: Editor, mut v: ui.View<Msg>, r: FrameRange, width: f32) {
             let covered = if s.gesture is .Moving(_, target, _) {
                 let clock = drag_clock_x(target, r, width)
                 x + 68.0 >= clock && x < clock + 96.0
+            } else if s.gesture is .Mixing(f) {
+                let clock = gain_clock_x(f, r, width)
+                x + 68.0 >= clock && x < clock + 150.0
             } else { false }
             if x >= 0.0 && x + 68.0 < width && !covered {
                 let sec = frame / rate

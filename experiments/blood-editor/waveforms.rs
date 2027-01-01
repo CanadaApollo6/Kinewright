@@ -11,7 +11,7 @@ use kinewright_core::{
 
 #[derive(Default)]
 pub(super) struct Waveforms {
-    pub preview: Option<(ClipId, AutomationCurve)>,
+    preview: Option<(ClipId, AutomationCurve)>,
     next: u64,
     retry: Option<Instant>,
     pending: Option<(u64, MediaAsset)>,
@@ -48,6 +48,26 @@ fn overview(wave: &WaveformData) -> Vec<u16> {
 impl Waveforms {
     pub fn invalidate(&mut self) {
         self.view = None;
+    }
+
+    pub fn cue(&mut self, source: Option<AssetId>) {
+        if let Some(id) = source
+            && matches!(self.cache.get(&id), Some((_, None)))
+        {
+            self.cache.remove(&id);
+        }
+        self.invalidate();
+    }
+
+    pub fn preview(&mut self, clip: ClipId, curve: AutomationCurve) {
+        self.preview = Some((clip, curve));
+        self.invalidate();
+    }
+
+    pub fn clear_preview(&mut self) {
+        if self.preview.take().is_some() {
+            self.invalidate();
+        }
     }
 
     pub fn receive(&mut self, result: VisualAssetResult) {
@@ -362,5 +382,16 @@ mod tests {
         refresh(&mut w, &doc);
         assert!(w.pending.is_none());
         assert_eq!(w.next, 2);
+        w.cue(Some(doc.media_pool[0].id));
+        refresh(&mut w, &doc);
+        assert_eq!(w.next, 3);
+        w.receive(VisualAssetResult::Waveform(Arc::new(result(
+            &doc.media_pool[0],
+            3,
+        ))));
+        w.cue(Some(doc.media_pool[0].id));
+        refresh(&mut w, &doc);
+        assert_eq!(w.strips[1].bars.iter().map(|b| b.0).max(), Some(9000));
+        assert_eq!(w.next, 3);
     }
 }

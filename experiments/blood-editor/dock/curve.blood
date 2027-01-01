@@ -126,7 +126,10 @@ fn bend(mut s: Editor, p: ui.canvas.Pt, done: bool) needs { Editing, Media } {
 fn preview_curve(mut s: Editor) -> bool needs { Editing } {
     let .Bending(grab) = s.gesture else { return false }
     let .Some(c) = s.inspector.curve else { return false }
-    if s.at <= c.start || s.at >= c.end || grab.code == grab.submitted { return false }
+    if grab.code == grab.submitted { return false }
+    if s.inspector.focus == .Gain {
+        if stored(s, .Gain) == std.i64.MIN { return false }
+    } else if s.at <= c.start || s.at >= c.end { return false }
     if grab.submitted == 0 && grab.code == grab.initial { return false }
     let value = Editing.preview_timing(slot(s.inspector.focus), c.start, grab.code)
     if value == std.i64.MIN { return false }

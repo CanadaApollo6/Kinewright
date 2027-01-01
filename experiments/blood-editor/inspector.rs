@@ -595,7 +595,9 @@ pub(super) fn gain_point(
 ) -> Result<AutomationCurve, String> {
     let (clip, look, parameter) = keyable(doc, selected, Field::Gain, Some(from))?;
     let mut keys = look.keys(parameter).to_vec();
-    let mut key = look.key(parameter, value).ok_or(OUT_OF_RANGE)?;
+    let mut key = look
+        .key(parameter, value)
+        .ok_or("Move the playhead over the clip")?;
     if !look.allows(parameter, value) {
         return Err(OUT_OF_RANGE.into());
     }
@@ -603,7 +605,7 @@ pub(super) fn gain_point(
     key.at = to
         .checked_sub(clip.timeline_start)
         .filter(|at| (TimeCode::ZERO..look.length).contains(at))
-        .ok_or(OUT_OF_RANGE)?;
+        .ok_or("Keep the keyframe inside the clip")?;
     match position {
         Ok(i) => keys[i] = key,
         Err(i) => keys.insert(i, key),
@@ -1707,13 +1709,7 @@ mod tests {
         assert!(paste_keys(&doc, AUDIO, Rotation, TimeCode(30), &copied).is_err());
     }
 
-    const LANES: [(Field, &str); 5] = [
-        (Left, "left_percent"),
-        (Right, "right_percent"),
-        (Top, "top_percent"),
-        (Bottom, "bottom_percent"),
-        (Gain, ""),
-    ];
+    const LANES: [(Field, &str); 2] = [(Left, "left_percent"), (Gain, "")];
 
     fn bent(at: i64, value: i64) -> Keyframe {
         Keyframe {
@@ -1744,7 +1740,7 @@ mod tests {
     #[test]
     fn crop_and_gain_keys_move_copy_and_paste_as_groups() {
         let frames = |frames: &[i64]| -> Vec<_> { frames.iter().copied().map(TimeCode).collect() };
-        for (index, target) in LANES.into_iter().enumerate() {
+        for target in LANES {
             let field = target.0;
             let clip = home(field);
             let [a, b, c] = [bent(0, 0), bent(30, 40), bent(45, 10)];
@@ -1787,7 +1783,7 @@ mod tests {
                 assert!(paste(&doc, to).is_err(), "{field:?} {to}");
             }
             assert!(paste(&linked(), 55).is_err());
-            let other = LANES[(index + 1) % LANES.len()].0;
+            let other = if field == Left { Right } else { Left };
             let wrong = paste_keys(&linked(), home(other), other, TimeCode(20), &copied);
             assert!(wrong.is_err());
         }

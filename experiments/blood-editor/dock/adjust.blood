@@ -206,7 +206,10 @@ fn changed(s: Editor, target: Setting) -> bool {
 fn abort_gesture(mut s: Editor) needs { Editing } {
     if s.gesture is .Mixing(_) { Editing.clear_gain_preview() }
     if s.gesture is .Bending(g) {
-        if g.submitted != 0 { Editing.restore_clip() }
+        if g.submitted != 0 {
+            if s.inspector.focus == .Gain { Editing.clear_gain_preview() }
+            else { Editing.restore_clip() }
+        }
         read_curve(mut s)
     }
     if s.gesture is .Adjusting(a) && a.submitted is .Some(_) { Editing.restore_clip() }

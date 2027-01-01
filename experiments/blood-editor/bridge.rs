@@ -329,7 +329,7 @@ impl Player {
             }
         }
         self.switch_view(at);
-        self.waves.invalidate();
+        self.waves.cue(self.source.as_ref().map(|s| s.asset));
         self.notice.clear();
         Ok(())
     }
@@ -994,6 +994,7 @@ pub extern "C" fn kw_key_frame(index: u64, ordinal: u64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn kw_edit_key(index: u64, frame: u64, mode: u64) -> u64 {
     with_player(|p| {
+        p.waves.clear_preview();
         let Some(field) = field(index) else {
             return false;
         };
@@ -1024,10 +1025,14 @@ pub extern "C" fn kw_edit_key(index: u64, frame: u64, mode: u64) -> u64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn kw_preview_timing(index: u64, frame: u64, code: u64) -> i64 {
     with_player(|p| {
-        if !p.can_preview() {
+        let field = field(index)?;
+        if p.source.is_some()
+            || p.job.is_some()
+            || (field != inspector::Field::Gain && !p.can_preview())
+        {
             return None;
         }
-        let field = field(index)?;
+        let clip = p.timeline.inspected()?;
         let doc = p
             .timeline
             .preview_timing(
@@ -1036,8 +1041,13 @@ pub extern "C" fn kw_preview_timing(index: u64, frame: u64, code: u64) -> i64 {
                 interpolation(code)?,
             )
             .ok()?;
-        let value = inspector::read(&doc, p.timeline.inspected()?, field, p.playhead_frame())?;
-        p.show_adjustment(doc);
+        let value = inspector::read(&doc, clip, field, p.playhead_frame())?;
+        if field == inspector::Field::Gain {
+            p.waves
+                .preview(clip, doc.clip(clip)?.audio_gain_curve.as_deref()?.clone());
+        } else {
+            p.show_adjustment(doc);
+        }
         Some(value)
     })
     .unwrap_or(i64::MIN)
@@ -1073,18 +1083,13 @@ pub extern "C" fn kw_gain_at(frame: u64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kw_clear_gain_preview() {
-    with_player(|p| {
-        if p.waves.preview.take().is_some() {
-            p.waves.invalidate()
-        }
-    });
+    with_player(|p| p.waves.clear_preview());
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kw_gain_point(from: u64, to: u64, level: i64, commit: u64) -> u64 {
     with_player(|p| {
-        p.waves.preview = None;
-        p.waves.invalidate();
+        p.waves.clear_preview();
         if p.source.is_some() || p.job.is_some() {
             return false;
         }
@@ -1102,8 +1107,9 @@ pub extern "C" fn kw_gain_point(from: u64, to: u64, level: i64, commit: u64) -> 
             level,
         );
         if commit == 0 {
-            p.waves.preview = curve.ok().map(|curve| (clip, curve));
-            return p.waves.preview.is_some();
+            let Ok(curve) = curve else { return false };
+            p.waves.preview(clip, curve);
+            return true;
         }
         p.change_at(|_| to, |t| t.set_envelope(curve?))
     }) as u64
