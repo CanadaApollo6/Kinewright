@@ -110,33 +110,40 @@ fn camera_panel(s: Editor, mut v: ui.View<Msg>) {
         button(mut v, "whole", "Whole shot", s.cameras.whole, false, .Camera(.Mode(true)))
     }
     let count = s.cameras.angles.len()
-    for row in 0u64..((count + 1) / 2) {
-        v.row("pair$row", ui.Box { h: .Fixed(108.0), gap: 6.0 }) { mut v =>
-            let i = row * 2
-            camera_tile(s, mut v, s.cameras.angles[i])
-            if i + 1 < count { camera_tile(s, mut v, s.cameras.angles[i + 1]) }
+    let columns = if count > 6 { 3u64 } else { 2u64 }
+    let width = if columns == 3 { 94.0 } else { 144.0 }
+    let height = if columns == 3 { 79.0 } else { 108.0 }
+    for row in 0u64..((count + columns - 1) / columns) {
+        v.row("angles$row", ui.Box { h: .Fixed(height), gap: 6.0 }) { mut v =>
+            for col in 0u64..columns {
+                let i = row * columns + col
+                if i < count { camera_tile(s, mut v, s.cameras.angles[i], width, height) }
+            }
         }
     }
 }
 
-fn camera_tile(s: Editor, mut v: ui.View<Msg>, angle: Angle) {
+fn camera_tile(s: Editor, mut v: ui.View<Msg>, angle: Angle, width: f32, height: f32) {
     let n = angle.number
     let live = angle.showing
     let gap = !live && !angle.ready
-    let name = ui.tokens.fit(s.bin.assets[angle.asset].name, if live { 10u64 } else { 16u64 }, .Middle)
+    let badge = live && width >= 120.0
+    let name = ui.tokens.fit(s.bin.assets[angle.asset].name, if width < 120.0 { 8u64 } else if live { 10u64 } else { 16u64 }, .Middle)
+    let w = width - 4.0
+    let h = height - 28.0
     let style = v.style(ui.Style {
         bg: .Some(ink(if live { MINT } else { 0x25272F })),
         hover_bg: .Some(ink(if live { MINT } else if gap { 0x25272F } else { 0x41464F })),
         pad: ui.Insets.xy(2.0, 2.0), radius: 5.0, clip_children: true
     })
-    v.col("cam$n", ui.Box { style, w: .Fixed(144.0), h: .Fixed(108.0) }) { mut v =>
+    v.col("cam$n", ui.Box { style, w: .Fixed(width), h: .Fixed(height) }) { mut v =>
         if angle.ready { v.on_click(.Camera(.Switch(n))) }
         let dark = v.style(ui.Style { bg: .Some(ink(WELL)), clip_children: true })
-        v.col("frame", ui.Box { style: dark, w: .Fixed(140.0), h: .Fixed(80.0), align: .Center, justify: .Center }) { mut v =>
+        v.col("frame", ui.Box { style: dark, w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center }) { mut v =>
             if gap { words(mut v, "gap", "Gap", 12.0, ui.FACE_MEDIUM, DIM) }
             else if angle.width > 0 && angle.height > 0 {
                 if ui.ExternalSlot.new(n.to_u32() + 1u32) is .Some(slot) {
-                    v.image("picture", program_size(angle.width, angle.height, 140.0, 80.0), ui.ImageId.external(slot))
+                    v.image("picture", program_size(angle.width, angle.height, w, h), ui.ImageId.external(slot))
                 }
             } else { words(mut v, "angle", "$n", 18.0, ui.FACE_MONO, DIM) }
         }
@@ -145,7 +152,7 @@ fn camera_tile(s: Editor, mut v: ui.View<Msg>, angle: Angle) {
             v.spacer("left", .Fixed(1.0), .Fixed(1.0))
             words(mut v, "number", "$n", 12.0, ui.FACE_MONO, color)
             words(mut v, "name", name, 11.5, ui.FACE_MEDIUM, color)
-            if live {
+            if badge {
                 v.spacer("pad", .Fill, .Fixed(1.0))
                 words(mut v, "live", "On air", 11.0, ui.FACE_SEMIBOLD, color)
                 v.spacer("right", .Fixed(1.0), .Fixed(1.0))
