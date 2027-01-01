@@ -13,7 +13,7 @@ struct KeySelection {
 
 fn on_key_lane(s: Editor) -> bool {
     s.inspector.shown && s.selected != 0 && !s.source &&
-        (s.inspector.section == .Motion || s.inspector.section == .Curve) && available(s, s.inspector.section)
+        available(s, s.inspector.section) && has_row(s, s.inspector.focus)
 }
 
 fn includes(frames: Vec<u64>, at: u64) -> bool {
@@ -84,7 +84,7 @@ fn copy_keys(mut s: Editor) needs { Editing, Media } {
 fn paste_keys(mut s: Editor) needs { Editing, Media } {
     if !on_key_lane(s) {
         s.refused = true
-        s.notice = if s.selected == 0 { "Select a clip" } else { "No motion property selected" }
+        s.notice = if s.selected == 0 { "Select a clip" } else { "Select an animated property" }
         return
     }
     if s.playing { Media.seek(s.at) }

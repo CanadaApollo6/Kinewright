@@ -180,3 +180,47 @@ test "extending keeps the anchor and toggling it off leaves a selected pivot" {
     let union = boxed_keys(s, area)
     assert union.frames.len() == 3 && union.frames[0] == 1 && union.frames[1] == 9 && union.frames[2] == 20
 }
+
+test "switching key lanes keeps the chosen crop edge through Curve and clears cross-property picks" {
+    let s = example_inspector()
+    s.inspector.picked.frames.push(3)
+    s.inspector.section = .Crop
+    choose_lane(mut s)
+    assert s.inspector.focus == .Left && s.inspector.picked.frames.len() == 0
+    s.inspector.focus = .Bottom
+    s.inspector.picked.frames.push(5)
+    s.inspector.section = .Curve
+    choose_lane(mut s)
+    assert s.inspector.focus == .Bottom && s.inspector.picked.frames.len() == 1
+    s.inspector.section = .Sound
+    choose_lane(mut s)
+    assert s.inspector.focus == .Gain && s.inspector.picked.frames.len() == 0
+    assert keyable(.Gain) && !keyable(.FadeIn) && !keyable(.FadeOut)
+    assert on_key_lane(s)
+    s.inspector.section = .Curve
+    s.inspector.values = []
+    choose_lane(mut s)
+    assert s.inspector.section == .Curve && s.inspector.focus == .Gain
+    assert !on_key_lane(s)
+}
+
+test "the gain line leaves the handles and clip body free and clips a drag at the next key" {
+    let s = example_inspector()
+    let keys: Vec<Level> = [Level { at: 12, value: 0 }, Level { at: 22, value: -55 }]
+    s.bands.push(Band { bars: [Bar { peak: 0.5, gain: 0 }], keys: move keys, editable: true })
+    let line = RULER + gain_y(35.0, 0)
+    assert hit_gain(s, ui.canvas.Pt.new(7.0, line), 500.0, 35.0) == .None
+    assert hit_gain(s, ui.canvas.Pt.new(120.0, line + 10.0), 500.0, 35.0) == .None
+    let .Some(f) = hit_gain(s, ui.canvas.Pt.new(122.0, line), 500.0, 35.0) else { assert false; return }
+    assert f.keyed && f.start.at == 12
+    let moved = slide_gain(f, ui.canvas.Pt.new(244.0, line + 12.0), false)
+    assert moved.point == Level { at: 21, value: -60 }
+    let fine = slide_gain(moved, ui.canvas.Pt.new(124.0, line + 14.0), true)
+    assert fine.point == Level { at: 12, value: -62 }
+    let .Some(blank) = hit_gain(s, ui.canvas.Pt.new(180.0, line), 500.0, 35.0) else { assert false; return }
+    assert !blank.keyed && blank.first == 13 && blank.last == 21
+    assert slide_gain(blank, ui.canvas.Pt.new(-80.0, -200.0), false).point == Level { at: 13, value: 120 }
+    assert slide_gain(blank, ui.canvas.Pt.new(500.0, 260.0), false).point == Level { at: 21, value: -600 }
+    s.source = true
+    assert hit_gain(s, ui.canvas.Pt.new(122.0, line), 500.0, 35.0) == .None
+}

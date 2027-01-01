@@ -1,0 +1,211 @@
+namespace dock
+
+@derive(Copy, Eq) struct Level { at: u64, value: i64 }
+@derive(Copy, Eq) struct Bar { peak: f32, gain: i64 }
+
+struct Band {
+    bars: Vec<Bar> = []
+    keys: Vec<Level> = []
+    editable: bool = false
+}
+
+@derive(Copy, Eq) struct Fader {
+    origin: ui.canvas.Pt
+    unit: f32
+    first: u64
+    last: u64
+    keyed: bool
+    start: Level
+    point: Level
+    dy: i64 = 0
+}
+
+fn load_audio(mut s: Editor) -> bool needs { Media } {
+    let r = visible(s.viewport, s.duration)
+    if Media.audio_view(r.first, r.span) == 0 { return false }
+    s.bands = []
+    for i in 0u64..s.segments.len() {
+        let band = Band {}
+        let count = Media.band(i, 0, 0)
+        if count > 0 {
+            band.editable = Media.band(i, 0, 5) == 1
+            for j in 0u64..count.to_u64() {
+                let peak = Media.band(i, j, 1).to_f32() / 32768.0
+                band.bars.push(Bar { peak, gain: Media.band(i, j, 2) })
+            }
+            loop {
+                let j = band.keys.len()
+                let at = Media.band(i, j, 3)
+                if at < 0 { break }
+                band.keys.push(Level { at: at.to_u64(), value: Media.band(i, j, 4) })
+            }
+        }
+        s.bands.push(move band)
+    }
+    true
+}
+
+fn gain_y(lane: f32, gain: i64) -> f32 {
+    let fraction = if gain >= -120 { (120.0 - gain.to_f32()) / 480.0 }
+        else { 0.5 + (-120.0 - gain.to_f32()) / 960.0 }
+    7.0 + fraction * (lane - 14.0)
+}
+
+fn gain_x(r: FrameRange, width: f32, at: u64, left: f32, right: f32) -> f32 {
+    std.num.clamp<f32>(frame_x(r, at, width), left + 5.0, right - 5.0)
+}
+
+fn audio_area(c: Segment, r: FrameRange, width: f32, picked: bool) -> (f32, f32) {
+    let (x, end) = clip_edges(r, c.start, c.start + c.span, width)
+    let pad = if picked { std.num.max<f32>(2.0, handle_width(end - x)) } else { 3.0 }
+    (std.num.max<f32>(0.0, x + pad), std.num.min<f32>(width, end - pad))
+}
+
+fn hit_gain(s: Editor, p: ui.canvas.Pt, width: f32, lane: f32) -> Option<Fader> {
+    if s.source || s.selected == 0 || s.selected > s.bands.len() || lane < 24.0 { return .None }
+    let i = s.selected - 1
+    let band = s.bands[i]
+    if !band.editable || band.bars.len() == 0 { return .None }
+    let c = s.segments[i]
+    let r = visible(s.viewport, s.duration)
+    let (left, right) = audio_area(c, r, width, true)
+    if right - left < 14.0 || p.x < left || p.x >= right { return .None }
+    let y = p.y - RULER - c.lane.to_f32() * lane
+    if y < 1.0 || y >= lane - 1.0 { return .None }
+    let at = pick_frame(r, p.x, width)
+    if segment_at(s.segments, c.lane, at) != s.selected { return .None }
+    let low = std.num.max(c.start, r.first)
+    let high = std.num.min(c.start + c.span, r.first + r.span)
+    let index = ((p.x - frame_x(r, low, width)) * band.bars.len().to_f32() / (frame_x(r, high, width) - frame_x(r, low, width))).to_u64()
+    let bar = band.bars[std.num.min(index, band.bars.len() - 1)]
+    let point = Level { at, value: bar.gain }
+    let keyed = false
+    let best = 6.5
+    for k in band.keys {
+        let dx = (p.x - gain_x(r, width, k.at, left, right)).abs()
+        let dy = (y - gain_y(lane, k.value)).abs()
+        if dx + dy < best {
+            best = dx + dy
+            keyed = true
+            point = k
+        }
+    }
+    if !keyed && (y - gain_y(lane, point.value)).abs() > 3.5 { return .None }
+    for k in band.keys {
+        if k.at < point.at { low = k.at + 1 }
+        else if k.at > point.at { high = k.at; break }
+        else { keyed = true; point = k }
+    }
+    .Some(Fader { origin: p, unit: width / r.span.to_f32(), first: low, last: high - 1, keyed, start: point, point })
+}
+
+fn slide_gain(f: Fader, p: ui.canvas.Pt, fine: bool) -> Fader {
+    let next = f
+    let dx = p.x - f.origin.x
+    let frames = if dx.abs() < 3.0 { 0i64 } else { (dx / f.unit).round().to_i64() }
+    next.point.at = std.num.clamp<i64>(f.start.at.to_i64() + frames, f.first.to_i64(), f.last.to_i64()).to_u64()
+    next.dy = (f.origin.y - p.y).round().to_i64()
+    let step = if fine { 1i64 } else { 5i64 }
+    next.point.value = std.num.clamp<i64>(f.point.value + (next.dy - f.dy) * step, -600, 120)
+    next
+}
+
+fn press_gain(mut s: Editor, grab: Fader, remove: bool) needs { Editing, Media } {
+    let f = grab
+    let exact = Editing.gain_at(f.start.at)
+    if exact == std.i64.MIN { return }
+    f.start.value = exact
+    f.point.value = exact
+    s.inspector.picked = KeySelection {}
+    s.notice = ""
+    s.refused = false
+    if s.inspector.shown {
+        s.inspector.section = .Sound
+        s.inspector.focus = .Gain
+        read_keys(mut s)
+    }
+    if remove && f.keyed {
+        edit_key(mut s, .Gain, f.start.at, 0)
+        return
+    }
+    if s.playing { Media.seek(s.at) }
+    s.gesture = .Mixing(f)
+}
+
+fn change_gain(mut s: Editor, p: ui.canvas.Pt, fine: bool, done: bool) needs { Media, Editing } {
+    let .Mixing(grab) = s.gesture else { return }
+    let f = slide_gain(grab, p, fine)
+    if done {
+        s.gesture = .Idle
+        if f.keyed && f.start == f.point {
+            Editing.clear_gain_preview()
+            Media.seek(f.point.at)
+            return
+        }
+        let ok = Editing.gain_point(f.start.at, f.point.at, f.point.value, 1) == 1
+        finish_setting(mut s, ok)
+    } else {
+        if f.point != grab.point {
+            let _ = Editing.gain_point(f.start.at, f.point.at, f.point.value, 0)
+        }
+        s.gesture = .Mixing(f)
+    }
+}
+
+fn paint_band(s: Editor, mut v: ui.View<Msg>, i: u64, r: FrameRange, width: f32, y: f32, lane: f32) {
+    let c = s.segments[i]
+    let band = s.bands[i]
+    let picked = s.selected == i + 1
+    let (left, right) = audio_area(c, r, width, picked)
+    if right - left < 2.0 || lane < 10.0 { return }
+    let start = frame_x(r, std.num.max(c.start, r.first), width)
+    let end = frame_x(r, std.num.min(c.start + c.span, r.first + r.span), width)
+    let count = band.bars.len()
+    let dx = (end - start) / count.to_f32()
+    let color = if s.lanes[c.lane] { 0x4DA392u32 } else { 0x729BD1u32 }
+    let mid = y + lane * 0.5
+    let active = picked && band.editable && lane >= 24.0 && right - left >= 14.0
+    let line = if active { 0xFFDE92u32 } else { 0xABE0D6u32 }
+    let run = left
+    let last = gain_y(lane, band.bars[0].gain).round()
+    for j in 0u64..count {
+        let x = std.num.max<f32>(left, start + dx * j.to_f32())
+        let bar = band.bars[j]
+        let stop = std.num.min<f32>(right, start + dx * (j + 1).to_f32())
+        if stop <= x { continue }
+        if bar.peak > 0.0 {
+            let half = std.num.max<f32>(0.65, bar.peak * (lane * 0.5 - 4.0) * 3.0 / (1.0 + 2.0 * bar.peak))
+            rect(mut v, x, mid - half, stop - x, half * 2.0, color, 0.0)
+        }
+    }
+    if !band.editable || lane < 19.0 { return }
+    for k in 0u64..count {
+        let x = start + dx * k.to_f32()
+        if x >= right { break }
+        let h = gain_y(lane, band.bars[k].gain).round()
+        if h == last { continue }
+        if x > left {
+            rect(mut v, run, y + last - 0.75, x - run, 1.5, line, 0.0)
+            rect(mut v, x - 0.5, y + std.num.min(h, last) - 0.5, 1.0, (last - h).abs() + 1.0, line, 0.0)
+            run = x
+        }
+        last = h
+    }
+    rect(mut v, run, y + last - 0.75, right - run, 1.5, line, 0.0)
+    if !active { return }
+    for key in band.keys {
+        let x = gain_x(r, width, key.at, left, right)
+        let h = y + gain_y(lane, key.value)
+        let current = if s.gesture is .Mixing(f) { f.point.at == key.at } else { s.at == key.at }
+        rect(mut v, x - 5.0, h - 5.0, 10.0, 10.0, WELL, 5.0)
+        rect(mut v, x - 3.5, h - 3.5, 7.0, 7.0, if current { INK } else { line }, 3.5)
+    }
+}
+
+fn gain_readout(s: Editor, mut v: ui.View<Msg>, r: FrameRange, width: f32) {
+    let .Mixing(f) = s.gesture else { return }
+    let x = std.num.clamp<f32>(frame_x(r, f.point.at, width) - 75.0, 0.0, width - 150.0)
+    rect(mut v, x, 2.0, 150.0, 22.0, 0xFFDE92, 4.0)
+    let value = readout(.Gain, f.point.value)
+    write(mut v, "${tc(f.point.at, fps(s))}  $value", x + 6.0, 6.0, 140.0, 16.0, 11.0, ui.FACE_MONO, WELL)
+}

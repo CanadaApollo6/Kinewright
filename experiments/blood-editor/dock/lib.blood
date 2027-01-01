@@ -24,6 +24,8 @@ extern service Media {
     fn playing() -> u64 = "kw_playing"
     fn cue(number: u64, at: u64) -> u64 = "kw_cue"
     fn cursor() -> u64 = "kw_cursor"
+    fn audio_view(first: u64, span: u64) -> u64 = "kw_audio_view"
+    fn band(i: u64, index: u64, part: u64) -> i64 = "kw_band"
     fn waveform_missing() -> u64 = "kw_waveform_missing"
     fn waveform_len() -> u64 = "kw_waveform_len"
     fn amplitude(index: u64) -> u64 = "kw_amplitude"
@@ -39,6 +41,9 @@ extern service Media {
 }
 
 extern service Editing {
+    fn gain_at(frame: u64) -> i64 = "kw_gain_at"
+    fn gain_point(from: u64, at: u64, value: i64, commit: u64) -> u64 = "kw_gain_point"
+    fn clear_gain_preview() = "kw_clear_gain_preview"
     fn key_state(index: u64) -> i64 = "kw_key_state"
     fn key_frame(index: u64, ordinal: u64) -> i64 = "kw_key_frame"
     fn segment(index: u64, at: u64, part: u64) -> i64 = "kw_segment"
@@ -90,6 +95,7 @@ extern service Copies {
 }
 @derive(Copy, Eq) enum Msg {
     FocusKeys(Property), ToggleKey(Property), Timing, JumpKey(u64), PickKey(f32, bool, bool), SelectKeys, SlideKey(f32, bool), NudgeKey(i64),
+    GrabGain(Fader, bool), ChangeGain(ui.canvas.Pt, bool, bool),
     GrabPoint(CurveDrag), Bend(ui.canvas.Pt, bool),
     Inspect, Page(Section), Step(Property, i64), Reset(Property), Begin(Handle, ui.canvas.Pt), Adjust(ui.canvas.Pt, bool, bool),
     Toggle, Mute, Repeat, First, Back, Forward, Last,
@@ -108,6 +114,7 @@ struct Segment { lane: u64, start: u64, span: u64, label: str, group: u64 = 0 }
     Retiming(KeyDrag)
     Boxing(KeyBox)
     Bending(CurveDrag)
+    Mixing(Fader)
     Panning(f32)
     Armed(Grab, bool)
     Moving(Grab, DropTarget, f32)
@@ -121,6 +128,7 @@ struct Editor {
     den: u64
     lanes: Vec<bool>
     segments: Vec<Segment>
+    bands: Vec<Band> = []
     bin: Bin = Bin {}
     inspector: Inspector = Inspector {}
     job: Job = .Idle
@@ -261,6 +269,7 @@ fn refresh(mut s: Editor) needs { Media, Editing, Library } {
     s.height = Media.height()
     s.num = Media.numerator()
     s.den = Media.denominator()
+    s.bands = []
     s.segments = read_segments()
     s.markers = read_markers()
     s.selected = Editing.selected()
@@ -309,7 +318,7 @@ fn drag(mut s: Editor, x: f32, snap: bool) {
 
 fn release(mut s: Editor, x: f32, snap: bool) needs { Editing, Media, Library } {
     drag(mut s, x, snap)
-    if s.gesture is .Adjusting(_) || s.gesture is .Retiming(_) || s.gesture is .Boxing(_) || s.gesture is .Bending(_) { return }
+    if s.gesture is .Adjusting(_) || s.gesture is .Retiming(_) || s.gesture is .Boxing(_) || s.gesture is .Bending(_) || s.gesture is .Mixing(_) { return }
     let gesture = s.gesture
     s.gesture = .Idle
     match gesture {
@@ -325,7 +334,7 @@ fn release(mut s: Editor, x: f32, snap: bool) needs { Editing, Media, Library } 
             if resume { Media.play() }
         }
         .Scrub(resume) => if resume { Media.play() }
-        .Idle | .Panning(_) | .Adjusting(_) | .Retiming(_) | .Boxing(_) | .Bending(_) => {}
+        .Idle | .Panning(_) | .Adjusting(_) | .Retiming(_) | .Boxing(_) | .Bending(_) | .Mixing(_) => {}
     }
 }
 
@@ -348,6 +357,7 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies, Library, Jobs
             .SourceSeek(_, _) if s.source => {}
             .Overview(_, _) if s.gesture is .Panning(_) => {}
             .SlideKey(_, _) if s.gesture is .Retiming(_) || s.gesture is .Boxing(_) => {}
+            .ChangeGain(_, _, _) if s.gesture is .Mixing(_) => {}
             .Bend(_, _) if s.gesture is .Bending(_) => {}
             .Adjust(_, _, _) if s.gesture is .Adjusting(_) => {}
             .Abort | .Deselect => { abort_gesture(mut s); return true }
@@ -402,6 +412,8 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies, Library, Jobs
             else { s.gesture = .Boxing(next) }
         }
         .NudgeKey(delta) => nudge_key(mut s, delta)
+        .GrabGain(grab, remove) => press_gain(mut s, grab, remove)
+        .ChangeGain(p, fine, done) => change_gain(mut s, p, fine, done)
         .GrabPoint(grab) => {
             if s.playing { Media.seek(s.at) }
             s.gesture = .Bending(grab)
@@ -409,8 +421,8 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies, Library, Jobs
         .Bend(p, done) => bend(mut s, p, done)
         .Page(section) => {
             s.inspector.section = section
-            if !on_key_lane(s) { s.inspector.picked = KeySelection {} }
-            read_curve(mut s)
+            choose_lane(mut s)
+            read_keys(mut s)
         }
         .Step(field, delta) => {
             let current = stored(s, field)
@@ -614,7 +626,7 @@ fn run() -> u8 needs { Media, Editing, Copies, Library, Jobs, ui.WindowHost } {
                 w.invalidate()
                 if msg is .Save { let _ = sh.set_title("Kinewright   /   ${s.project}   ·   Blood") }
                 if !(msg is .Browse(.Toggle)) { start = false }
-                if inspecting != s.inspector.shown { break }
+                if inspecting != s.inspector.shown || msg is .ChangeGain(_, _, true) || msg is .GrabGain(_, _) { break }
                 if inspecting && (s.at != at || s.playing != playing || s.selected != selected
                     || s.inspector.picked.frames.len() != picked
                     || msg is .Apply(_) || msg is .Nudge(_) || msg is .Release(_, _) || msg is .Page(_)
@@ -630,6 +642,7 @@ fn run() -> u8 needs { Media, Editing, Copies, Library, Jobs, ui.WindowHost } {
             s.image = ui.ImageId.external(program)
             w.invalidate()
         }
+        if load_audio(mut s) { w.invalidate() }
         if s.gesture is .Adjusting(_) { preview(mut s) }
         if s.gesture is .Bending(_) && preview_curve(mut s) { w.invalidate() }
         let at = Media.position(); let playing = Media.playing() == 1u64; let failed = Media.failed() == 1u64

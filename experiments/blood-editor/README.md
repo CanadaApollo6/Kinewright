@@ -60,7 +60,7 @@ To change which frames play inside a clip, select it and press **,** or **.** to
 | Ctrl+Up, Ctrl+Down | Jump to the previous or next marker. |
 | B | Show or hide Media. |
 | P | Show or hide the Inspector. |
-| Shift+Left, Shift+Right | Nudge the selected keys one frame while paused in Motion or Curve. With no keys selected, nudge the key at the playhead. |
+| Shift+Left, Shift+Right | Nudge the selected keys one frame while paused in Motion, Crop, Audio or Curve. With no keys selected, nudge the key at the playhead. |
 | [ and ], A | Select the previous or next file, then append the full file with Media open. |
 | Alt+Left, Alt+Right | Move the selected clip and its linked clips one frame earlier or later. |
 | Comma, Period | Slip the source one frame earlier or later. |
@@ -99,16 +99,27 @@ Drag a number horizontally, hold Shift as you drag for finer control, or use **�
 
 For dialogue cleanup, auditioning removed sounds and making Foley, use the [optional offline audio tool](sound.md). Import the new WAVs with Ctrl+I.
 
+### Mix on the timeline
+
+Select a clip with sound. On linked footage, select its audio clip. The waveform shows the source before gain and fades. A long recording can show broad peaks even when zoomed in. The gold line shows clip gain, from −60 to +12 dB.
+
+- Click the line to add a key. Drag up or down to adjust the level, or sideways to change its time. Hold Shift for 0.1 dB steps. The ruler shows the time and level during a drag.
+- Click a point to seek to it. Ctrl+click removes it. Removing the last point holds its level across the clip.
+- Press Esc to cancel a drag. Release to commit both changes in one Undo step. Play back to hear the mix.
+- Drag away from the line to move the clip. The mint handles still trim it. If the clip is too small to show points, zoom in or use **Audio** in the Inspector.
+
+The first gain key sets the level across the whole clip. To lower one passage, place keys at the original level on either side, then drag the line down between them. The clip fades still apply.
+
 ### Animate a shot
 
-1. In **Motion**, park the playhead inside the clip. Click the diamond beside **Pos X**, **Pos Y**, **Scale**, **Rotation** or **Opacity** to set the first key at the current value.
+1. Park the playhead inside the selected clip. Click the diamond beside a **Motion** property, a **Crop** edge or **Gain** in **Audio**. The first key uses the current value.
 2. Move to a different frame. Drag the number or adjust the picture in Program. Each animated property you change gets a key at that frame. To animate a diagonal move, turn on both position diamonds first. Properties without keys change across the whole clip.
 3. Click a property name to show its keys. Use **‹** and **›** to jump between them. In taller windows, click the strip below the controls to seek within the shot.
 4. At a filled diamond, click the timing button to cycle through **Linear**, **Ease in**, **Ease out**, **Ease in/out** and **Hold**. The setting controls the move from that key to the next. Click the filled diamond to remove a key.
 
 ### Retime a key or shape a move
 
-In **Motion**, click the property name, then open **Curve**. The tab appears when the property has a visible key. Drag a diamond along the strip to move it. It stops at the edge of the shot or one frame short of the next key.
+Click the property name in **Motion**, **Crop** or **Audio**, then open **Curve**. The tab appears when the property has a visible key. Drag a diamond along the strip to move it. It stops at the edge of the shot or one frame short of the next key.
 
 For close spacing, use **‹** or **›** to clear the key selection and jump to a key. **Shift+Left** or **Shift+Right** nudges the key at the playhead. The playhead follows it. Step to another key to nudge that one.
 
@@ -121,7 +132,7 @@ For close spacing, use **‹** or **›** to clear the key selection and jump to
 
 When two shots use different whole percentages for scale, Blood matches the copied key values exactly or refuses the paste. Rounding between keys can differ slightly.
 
-Esc clears the key selection before it clears the clip. Cut and Delete leave the clip alone while keys are selected. Ctrl+V uses the last thing you copied or cut. A copied clip still pastes when keys are selected. To paste keyframes, open Motion or Curve on the destination shot and choose the matching property.
+Esc clears the key selection before it clears the clip. Cut and Delete leave the clip alone while keys are selected. Ctrl+V uses the last thing you copied or cut. A copied clip still pastes when keys are selected. To paste keyframes, select the matching property in the Inspector on the destination clip.
 
 #### Shape the timing
 
@@ -133,11 +144,11 @@ Pause between the keys to preview the change in Program. Drag the orange circle 
 
 Adding a key inside an eased move samples the value at that frame. The new key inherits the previous key’s timing, so the easing starts over and the motion on either side can change. **Reset** changes the value at the playhead for an animated property. One Undo reverses both axes of a drag.
 
-Splitting or trimming hides keys outside the shot. If all keys lie before or all lie after the shot, the property holds its nearest value. Changing that value or starting a new animation replaces those hidden keys on this clip.
+Splitting or trimming hides Motion and Crop keys outside the shot. If all keys lie before or all lie after the shot, the property holds its nearest value. Changing that value or starting a new animation replaces those hidden keys on this clip.
 
 Keys on opposite sides of a shot still animate it, even if the strip is empty. To freeze the property at its current value in that case, click its diamond twice. The first click adds a key. The second removes it, clears the hidden keys for that property and holds the value across the clip. Choose **Undo** twice to restore the original curve.
 
-Crop, gain and fades are static here. Blood hides unsupported controls, including tracked transforms, motion presets, and gain or fades on clips edited in audio samples.
+Trimming or splitting an animated audio clip drops gain keys outside each new clip and sets keys at its boundaries. This can change the shape of an eased ramp. Use Undo to recover the original envelope. Fade lengths stay static. Blood hides unsupported controls, including tracked transforms, motion presets, and gain or fades on clips edited in audio samples.
 
 ## Record without opening a desktop window
 

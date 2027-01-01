@@ -2,6 +2,10 @@ namespace dock
 
 @derive(Copy, Eq) enum KeyState { Disabled, Outside, Static, Between, Exact(u64) }
 
+const LANES: u64 = 10
+
+fn keyable(field: Property) -> bool { slot(field) < LANES }
+
 fn key_state(s: Editor, field: Property) -> KeyState {
     let index = slot(field)
     if index >= s.inspector.states.len() { return .Disabled }
@@ -10,7 +14,7 @@ fn key_state(s: Editor, field: Property) -> KeyState {
 
 fn read_states(mut s: Editor) needs { Editing } {
     s.inspector.states = []
-    for index in 0u64..5u64 {
+    for index in 0u64..LANES {
         let code = Editing.key_state(index)
         let state: KeyState = match code {
             -2 => .Outside
@@ -25,18 +29,23 @@ fn read_states(mut s: Editor) needs { Editing } {
 fn read_keys(mut s: Editor) needs { Editing } {
     s.inspector.keys = []
     let field = s.inspector.focus
-    if key_state(s, field) == .Disabled { s.inspector.curve = .None; return }
+    if key_state(s, field) == .Disabled {
+        s.inspector.curve = .None
+        if s.inspector.section == .Curve && available(s, home(field)) { s.inspector.section = home(field) }
+        return
+    }
     loop {
         let at = Editing.key_frame(slot(field), s.inspector.keys.len())
         if at < 0 { break }
         s.inspector.keys.push(at.to_u64())
     }
-    if s.inspector.section == .Curve && s.inspector.keys.len() == 0 { s.inspector.section = .Motion }
+    if s.inspector.section == .Curve && s.inspector.keys.len() == 0 { s.inspector.section = home(field) }
     read_curve(mut s)
 }
 
 fn focus_keys(mut s: Editor, field: Property) needs { Editing } {
-    if slot(field) >= 5 || s.inspector.focus == field { return }
+    if !keyable(field) || s.inspector.focus == field { return }
+    if s.inspector.section != .Curve { s.inspector.section = home(field) }
     s.inspector.picked = KeySelection {}
     s.inspector.focus = field
     read_keys(mut s)
@@ -46,7 +55,7 @@ fn set_frame(mut s: Editor, at: u64) needs { Editing } {
     if s.at == at { return }
     s.at = at
     if !s.inspector.shown || s.inspector.values.len() == 0 { return }
-    for index in 0u64..5u64 {
+    for index in 0u64..LANES {
         s.inspector.values.set(index, Editing.inspect(index)) ?? ()
     }
     read_states(mut s)

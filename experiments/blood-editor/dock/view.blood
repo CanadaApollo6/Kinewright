@@ -350,11 +350,20 @@ fn timeline(s: Editor, mut v: ui.View<Msg>, width: f32, height: f32) {
                         rect(mut v, edge + 3.0, y + lane * 0.25, 2.0, lane * 0.5 - 2.0, WELL, 1.0)
                     }
                 } else if cw > 4.0 && lane > 8.0 { rect(mut v, x + 1.0, y + 2.0, 2.0, lane - 6.0, stripe, 1.0) }
+                let band = i < s.bands.len() && s.bands[i].bars.len() > 0 && lane >= 19.0
+                if band {
+                    paint_band(s, mut v, i, r, w, y - 1.0, lane)
+                    if picked && s.bands[i].editable && lane >= 24.0 { continue }
+                }
                 let pad = if handle > 0.0 { handle + 4.0 } else { 8.0 }
                 let label = std.num.max<f32>(0.0, x)
                 let room = std.num.min<f32>(w, end) - label
                 if lane >= 19.0 && room > c.label.len.to_f32() * 7.0 + pad * 2.0 {
-                    write(mut v, c.label, label + pad, y + lane * 0.5 - 8.0, room - pad * 2.0, 15.0, 11.0, ui.FACE_MEDIUM, INK)
+                    let top = if band { y + lane - 18.0 } else { y + lane * 0.5 - 8.0 }
+                    if band {
+                        rect(mut v, label + pad - 3.0, top, c.label.len.to_f32() * 7.0 + 6.0, 14.0, 0x173739, 3.0)
+                    }
+                    write(mut v, c.label, label + pad, top, room - pad * 2.0, 15.0, 11.0, ui.FACE_MEDIUM, INK)
                 }
             }
             if playhead_in_view(r, s.duration, s.at) {
@@ -363,9 +372,16 @@ fn timeline(s: Editor, mut v: ui.View<Msg>, width: f32, height: f32) {
                 rect(mut v, std.num.clamp<f32>(x - 5.0, 0.0, w - 10.0), 7.0, 10.0, 11.0, 0xFF9774, 2.5)
             }
             drag_preview(s, mut v, lane, r, w, height)
+            gain_readout(s, mut v, r, w)
         }
         v.on_input { move e => match e.kind {
-            .Down { button: .Left, .. } => .Send(.Press(e.x, e.rect.w, (e.y - RULER) / lane))
+            .Down { button: .Left, .. } => {
+                let p = ui.canvas.Pt.new(e.x, e.y)
+                if hit_gain(s, p, e.rect.w, lane) is .Some(grab) { .Send(.GrabGain(grab, e.mods.cmd)) }
+                else { .Send(.Press(e.x, e.rect.w, (e.y - RULER) / lane)) }
+            }
+            .Move if s.gesture is .Mixing(_) => .Send(.ChangeGain(ui.canvas.Pt.new(e.x, e.y), e.mods.shift, false))
+            .Up { button: .Left } if s.gesture is .Mixing(_) => .Send(.ChangeGain(ui.canvas.Pt.new(e.x, e.y), e.mods.shift, true))
             .Wheel { dx, dy, .. } => {
                 let delta = if dx.abs() > dy.abs() { dx } else { dy }
                 if delta == 0.0 { .Pass }

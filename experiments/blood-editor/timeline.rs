@@ -131,6 +131,10 @@ impl Timeline {
             .map_or(0, |i| i + 1)
     }
 
+    pub fn can_adjust(&self) -> bool {
+        self.editable().is_ok()
+    }
+
     pub fn inspected(&self) -> Option<ClipId> {
         self.selected.filter(|_| self.editable().is_ok())
     }
@@ -187,6 +191,21 @@ impl Timeline {
             self.apply(operations, self.selected)?;
         }
         Ok(())
+    }
+
+    pub fn set_envelope(&mut self, curve: kinewright_core::AutomationCurve) -> Result<(), String> {
+        let clip = self.inspected().ok_or("Select a clip")?;
+        let current = self.document().clip(clip).ok_or("Missing clip")?;
+        if current.audio_gain_curve.as_deref() == Some(&curve) {
+            return Ok(());
+        }
+        self.apply(
+            vec![Operation::SetClipGainEnvelope {
+                clip,
+                curve: Some(curve),
+            }],
+            Some(clip),
+        )
     }
 
     pub fn edit_key(
@@ -497,6 +516,49 @@ mod tests {
         let source = BundleWriteAdmission::read(&path).unwrap();
         let document = source.legacy_document().unwrap();
         (dir, Timeline::new(source, Arc::new(document)))
+    }
+
+    #[test]
+    fn a_gain_drag_retimes_and_changes_level_as_one_edit() {
+        let doc = cut::tests::linked();
+        let (_dir, mut timeline) = open(&doc);
+        timeline.select(2);
+        let clip = timeline.inspected().unwrap();
+        let point = |t: &Timeline, from, to, value| {
+            inspector::gain_point(t.document(), clip, TimeCode(from), TimeCode(to), value)
+        };
+        let first = point(&timeline, 20, 20, -37).unwrap();
+        assert!(!timeline.can_undo());
+        timeline.set_envelope(first).unwrap();
+        timeline
+            .edit_key(
+                Field::Gain,
+                TimeCode(20),
+                Some(KeyframeInterpolation::EaseOut),
+            )
+            .unwrap();
+        timeline.edit_key(Field::Gain, TimeCode(30), None).unwrap();
+        let before = timeline.document().clone();
+        assert!(point(&timeline, 20, 9, 0).is_err());
+        assert!(point(&timeline, 20, 31, 0).is_err());
+        assert!(point(&timeline, 26, 30, 0).is_err());
+        assert!(point(&timeline, 9, 25, 0).is_err());
+        assert!(point(&timeline, 20, 25, 121).is_err());
+        let moved = point(&timeline, 20, 25, -153).unwrap();
+        assert_eq!(
+            moved.keyframes[0].interpolation,
+            KeyframeInterpolation::EaseOut
+        );
+        assert_eq!(moved.keyframes[0].at, TimeCode(15));
+        assert_eq!(moved.keyframes[0].value, -153);
+        assert_eq!(moved.keyframes[1].value, -37);
+        timeline.set_envelope(moved.clone()).unwrap();
+        timeline.set_envelope(moved).unwrap();
+        let after = timeline.document().clone();
+        timeline.execute(Command::Undo).unwrap();
+        assert_eq!(timeline.document(), &before);
+        timeline.execute(Command::Redo).unwrap();
+        assert_eq!(timeline.document(), &after);
     }
 
     #[test]

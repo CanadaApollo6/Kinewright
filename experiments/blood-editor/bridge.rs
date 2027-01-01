@@ -12,6 +12,7 @@ mod placement;
 mod source;
 mod surface;
 mod timeline;
+mod waveforms;
 
 use cut::Edit;
 use import::Import;
@@ -80,6 +81,7 @@ struct Player {
     uploads: usize,
     timeline: Timeline,
     source: Option<Source>,
+    waves: waveforms::Waveforms,
     job: Option<Job>,
     notice: String,
     media: Arc<SessionMedia>,
@@ -182,6 +184,7 @@ impl Player {
                 .map(|_| Cadence::new(document.fps, gpu.device.adapter_info().device_type)),
             timeline,
             source: None,
+            waves: waveforms::Waveforms::default(),
             notice: String::new(),
             media,
             frames,
@@ -210,6 +213,7 @@ impl Player {
             self.notice = error;
             return false;
         }
+        self.waves.invalidate();
         self.notice.clear();
         true
     }
@@ -325,16 +329,7 @@ impl Player {
             }
         }
         self.switch_view(at);
-        if let Some(source) = &mut self.source {
-            let asset = &source.view.media_pool[0];
-            let epoch = self.media.stamp().epoch;
-            if asset.kind == MediaKind::Audio
-                && asset.source_fingerprint.is_verified()
-                && self.media.request_waveform(asset.clone(), epoch)
-            {
-                source.request = Some(epoch);
-            }
-        }
+        self.waves.invalidate();
         self.notice.clear();
         Ok(())
     }
@@ -525,9 +520,7 @@ impl Player {
     fn update(&mut self) -> bool {
         let stamp = self.media.stamp();
         for result in self.visuals.try_iter() {
-            if let Some(source) = &mut self.source {
-                source.receive(result);
-            }
+            self.waves.receive(result);
         }
         let mut restart_audio = false;
         for event in self.events.try_iter() {
@@ -717,31 +710,50 @@ query!(kw_view_width, p, p.active_document().resolution.0);
 query!(kw_view_height, p, p.active_document().resolution.1);
 query!(kw_view_num, p, p.active_document().fps.numerator());
 query!(kw_view_den, p, p.active_document().fps.denominator());
-query!(
-    kw_waveform_missing,
-    p,
-    p.source
-        .as_ref()
-        .is_some_and(|s| s.view.media_pool[0].kind == MediaKind::Audio
-            && s.request.is_none()
-            && s.waveform.is_empty())
-);
-query!(
-    kw_waveform_len,
-    p,
-    p.source.as_ref().map_or(0, |s| s.waveform.len())
-);
+query!(kw_waveform_missing, p, p.waves.missing);
+query!(kw_waveform_len, p, p.waves.source.len());
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kw_amplitude(index: u64) -> u64 {
     with_player(|p| {
-        p.source
-            .as_ref()
-            .and_then(|s| s.waveform.get(index as usize))
+        p.waves
+            .source
+            .get(index as usize)
             .copied()
             .unwrap_or_default()
             .into()
     })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_audio_view(first: u64, span: u64) -> u64 {
+    with_player(|p| {
+        p.waves.refresh(
+            p.timeline.document(),
+            p.source.as_ref().map(|s| &s.view.media_pool[0]),
+            first,
+            span,
+            |asset, token| p.media.request_waveform(asset, token),
+        )
+    }) as u64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_band(clip: u64, index: u64, part: u64) -> i64 {
+    with_player(|p| {
+        let strip = p.waves.strips.get(clip as usize)?;
+        let i = index as usize;
+        Some(match part {
+            0 => strip.bars.len() as i64,
+            1 => i64::from(strip.bars.get(i)?.0),
+            2 => strip.bars.get(i)?.1,
+            3 => strip.keys.get(i)?.0,
+            4 => strip.keys.get(i)?.1,
+            5 => i64::from(strip.editable && p.timeline.can_adjust()),
+            _ => return None,
+        })
+    })
+    .unwrap_or(-1)
 }
 
 query!(kw_error, p, p.failed);
@@ -1043,6 +1055,57 @@ pub extern "C" fn kw_preview(index: u64, value: i64, y: i64) -> u64 {
             p.show_adjustment(doc);
         }
         true
+    }) as u64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_gain_at(frame: u64) -> i64 {
+    with_player(|p| {
+        inspector::read(
+            p.timeline.document(),
+            p.timeline.inspected()?,
+            inspector::Field::Gain,
+            TimeCode(frame.try_into().ok()?),
+        )
+    })
+    .unwrap_or(i64::MIN)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_clear_gain_preview() {
+    with_player(|p| {
+        if p.waves.preview.take().is_some() {
+            p.waves.invalidate()
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_gain_point(from: u64, to: u64, level: i64, commit: u64) -> u64 {
+    with_player(|p| {
+        p.waves.preview = None;
+        p.waves.invalidate();
+        if p.source.is_some() || p.job.is_some() {
+            return false;
+        }
+        let Some(clip) = p.timeline.inspected() else {
+            return false;
+        };
+        let (Ok(from), Ok(to)) = (i64::try_from(from), i64::try_from(to)) else {
+            return false;
+        };
+        let curve = inspector::gain_point(
+            p.timeline.document(),
+            clip,
+            TimeCode(from),
+            TimeCode(to),
+            level,
+        );
+        if commit == 0 {
+            p.waves.preview = curve.ok().map(|curve| (clip, curve));
+            return p.waves.preview.is_some();
+        }
+        p.change_at(|_| to, |t| t.set_envelope(curve?))
     }) as u64
 }
 

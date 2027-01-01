@@ -586,6 +586,37 @@ fn animate(
     Ok(operations)
 }
 
+pub(super) fn gain_point(
+    doc: &Document,
+    selected: ClipId,
+    from: TimeCode,
+    to: TimeCode,
+    value: i64,
+) -> Result<AutomationCurve, String> {
+    let (clip, look, parameter) = keyable(doc, selected, Field::Gain, Some(from))?;
+    let mut keys = look.keys(parameter).to_vec();
+    let mut key = look.key(parameter, value).ok_or(OUT_OF_RANGE)?;
+    if !look.allows(parameter, value) {
+        return Err(OUT_OF_RANGE.into());
+    }
+    let position = keys.binary_search_by_key(&key.at, |k| k.at);
+    key.at = to
+        .checked_sub(clip.timeline_start)
+        .filter(|at| (TimeCode::ZERO..look.length).contains(at))
+        .ok_or(OUT_OF_RANGE)?;
+    match position {
+        Ok(i) => keys[i] = key,
+        Err(i) => keys.insert(i, key),
+    }
+    if !keys.is_sorted_by(|a, b| a.at < b.at) {
+        return Err("Another keyframe is in the way".into());
+    }
+    Ok(AutomationCurve {
+        keyframes: keys,
+        motion: None,
+    })
+}
+
 pub(super) fn move_keys(
     doc: &Document,
     selected: ClipId,

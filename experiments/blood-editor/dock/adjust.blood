@@ -67,8 +67,8 @@ fn available(s: Editor, section: Section) -> bool {
     match section {
         .Curve => s.inspector.keys.len() > 0
         .Motion => has_row(s, .X) || has_row(s, .Opacity)
-        .Crop => stored(s, .Left) != std.i64.MIN
-        .Sound => stored(s, .FadeIn) != std.i64.MIN
+        .Crop => has_row(s, .Left)
+        .Sound => has_row(s, .Gain) || has_row(s, .FadeIn)
     }
 }
 
@@ -81,19 +81,40 @@ fn read_inspector(mut s: Editor) needs { Editing } {
     if !s.inspector.shown || s.selected == 0 { return }
     for index in 0u64..12u64 { s.inspector.values.push(Editing.inspect(index)) }
     read_states(mut s)
-    if !has_row(s, s.inspector.focus) && available(s, .Motion) {
-        s.inspector.focus = if has_row(s, .X) { .X } else { .Opacity }
-    }
+    choose_lane(mut s)
     read_keys(mut s)
     if has_row(s, .Scale) {
         s.inspector.scale_x = Editing.inspect(12)
         s.inspector.scale_y = Editing.inspect(13)
         s.inspector.fit = Editing.inspect(14)
     }
-    if !available(s, s.inspector.section) {
+}
+
+fn home(field: Property) -> Section {
+    match field {
+        .Left | .Right | .Top | .Bottom => .Crop
+        .Gain | .FadeIn | .FadeOut => .Sound
+        _ => .Motion
+    }
+}
+
+fn choose_lane(mut s: Editor) {
+    let lane = s.inspector.focus
+    let page = if s.inspector.section == .Curve { home(lane) } else { s.inspector.section }
+    if !available(s, page) {
         for section in [Section.Motion, Section.Crop, Section.Sound] {
-            if available(s, section) { s.inspector.section = section; break }
+            if available(s, section) { page = section; break }
         }
+        if !available(s, page) { return }
+        s.inspector.section = page
+    }
+    if home(lane) == page && has_row(s, lane) { return }
+    s.inspector.picked = KeySelection {}
+    s.inspector.focus = match page {
+        .Motion => if has_row(s, .X) { .X } else { .Opacity }
+        .Crop => .Left
+        .Sound => .Gain
+        .Curve => lane
     }
 }
 
@@ -183,6 +204,7 @@ fn changed(s: Editor, target: Setting) -> bool {
 }
 
 fn abort_gesture(mut s: Editor) needs { Editing } {
+    if s.gesture is .Mixing(_) { Editing.clear_gain_preview() }
     if s.gesture is .Bending(g) {
         if g.submitted != 0 { Editing.restore_clip() }
         read_curve(mut s)
@@ -207,7 +229,7 @@ fn commit_setting(mut s: Editor, t: Setting) needs { Editing, Media } {
     s.gesture = .Idle
     if s.playing { Media.seek(s.at) }
     let ok = Editing.adjust(slot(t.field), t.value, t.y) == 1
-    if ok && slot(t.field) < 5 { s.inspector.focus = t.field }
+    if ok && keyable(t.field) { s.inspector.focus = t.field }
     finish_setting(mut s, ok)
 }
 
