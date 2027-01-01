@@ -2,7 +2,7 @@ use std::{
     cmp::Reverse,
     ffi::OsStr,
     fs::{self, File},
-    io::{self, ErrorKind, Read, Write},
+    io::{self, BufRead, BufReader, ErrorKind, Read, Write},
     os::unix::{
         ffi::OsStrExt,
         fs::{DirBuilderExt, MetadataExt},
@@ -27,6 +27,18 @@ use super::{Timeline, files::sync_folder};
 // this line, the project path, the project bytes the edits started from, the edited project.
 const FORMAT: &[u8] = b"kinewright-blood-recovery-1";
 const EXTENSION: &str = "recovery";
+const LINUX_PATH_MAX: u64 = 4096;
+
+fn field(mut reader: impl BufRead) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    reader
+        .read_until(0, &mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.pop() != Some(0) {
+        return Err("Incomplete recovery file".into());
+    }
+    Ok(bytes)
+}
 
 struct Held {
     path: PathBuf,
@@ -116,21 +128,16 @@ pub fn pending(directory: &Path, project: Option<&Path>) -> Result<Vec<Pending>,
 
 impl Pending {
     fn claim(path: PathBuf, wanted: Option<&Path>) -> Result<Option<Self>, String> {
-        let mut file = File::open(&path).map_err(|e| e.to_string())?;
+        let file = File::open(&path).map_err(|e| e.to_string())?;
         if file.try_lock().is_err() {
             return Ok(None);
         }
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-        let written = file
-            .metadata()
-            .and_then(|m| m.modified())
-            .map_err(|e| e.to_string())?;
-        let fields: Vec<&[u8]> = bytes.split(|byte| *byte == 0).collect();
-        let [FORMAT, project, base, edited] = fields[..] else {
+        let mut reader = BufReader::new(&file);
+        if field(reader.by_ref().take(FORMAT.len() as u64 + 1))? != FORMAT {
             return Err("Not a recovery file this version can read".into());
-        };
-        let project = (!project.is_empty()).then(|| PathBuf::from(OsStr::from_bytes(project)));
+        }
+        let project = field(reader.by_ref().take(LINUX_PATH_MAX))?;
+        let project = (!project.is_empty()).then(|| PathBuf::from(OsStr::from_bytes(&project)));
         let matches = match (&project, wanted) {
             (Some(project), Some(wanted)) => project == wanted,
             (Some(project), None) => !project.exists(),
@@ -138,6 +145,18 @@ impl Pending {
         };
         if !matches {
             return Ok(None);
+        }
+        let written = file
+            .metadata()
+            .and_then(|m| m.modified())
+            .map_err(|e| e.to_string())?;
+        let base = field(&mut reader)?;
+        let mut edited = Vec::new();
+        reader
+            .read_until(0, &mut edited)
+            .map_err(|e| e.to_string())?;
+        if edited.last() == Some(&0) {
+            return Err("Unexpected field in recovery file".into());
         }
         if let Some(path) = &project
             && path.is_file()
@@ -148,8 +167,8 @@ impl Pending {
         let work = Self {
             held: Held { path, file },
             project,
-            base: base.into(),
-            edited: edited.into(),
+            base,
+            edited,
             written,
         };
         Ok(work
