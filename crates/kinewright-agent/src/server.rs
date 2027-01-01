@@ -2654,10 +2654,10 @@ impl KinewrightMcp {
                 if let Some(refusal) = written_by_a_planner(&revisioned.operation) {
                     return Ok(error_text(refusal));
                 }
+                if let Some(reason) = crate::runtime::editor_only_refusal(&revisioned.operation) {
+                    return Ok(error_text(reason));
+                }
                 match revisioned.operation.edit() {
-                    Operation::OverwriteMove { .. } => {
-                        return Ok(error_text("OverwriteMove requires a timeline drop"));
-                    }
                     Operation::RelinkAsset { .. } => {
                         return Ok(error_text(
                             "relink_asset cannot be applied through in_composite; use relink_media so the replacement is probed and hashed first",
@@ -3374,11 +3374,11 @@ impl KinewrightMcp {
         if let Err(error) = self.ensure_verified_patched_sources(&before, operations) {
             return Ok(error_text(error));
         }
-        if operations
+        if let Some(reason) = operations
             .iter()
-            .any(|operation| matches!(operation.edit(), Operation::OverwriteMove { .. }))
+            .find_map(crate::runtime::editor_only_refusal)
         {
-            return Ok(error_text("OverwriteMove requires a timeline drop"));
+            return Ok(error_text(reason));
         }
         if operations
             .iter()
@@ -17223,6 +17223,7 @@ mod tests {
         }
         for blocked in [
             "OverwriteMove",
+            "SwapTracks",
             "AddLutAsset",
             "AddModelAsset",
             "UpdateModelAsset",
@@ -21684,22 +21685,20 @@ mod tests {
     }
 
     #[test]
-    fn overwrite_drops_are_editor_only_even_inside_a_shot() {
+    fn timeline_gestures_are_editor_only_even_inside_a_shot() {
         let operations = operation_tools().unwrap();
-        assert!(
-            !operations
-                .iter()
-                .any(|tool| tool.tool.name == "overwrite_move")
-        );
         let shot = operations
             .iter()
             .find(|tool| tool.tool.name == "in_composite")
             .unwrap();
-        assert!(
-            !serde_json::to_string(&shot.tool.input_schema)
-                .unwrap()
-                .contains("OverwriteMove")
-        );
+        let schema = serde_json::to_string(&shot.tool.input_schema).unwrap();
+        for (tool, variant) in [
+            ("overwrite_move", "OverwriteMove"),
+            ("swap_tracks", "SwapTracks"),
+        ] {
+            assert!(!operations.iter().any(|op| op.tool.name == tool));
+            assert!(!schema.contains(variant));
+        }
         let (core, playback, analysis) = fixture();
         let service = KinewrightMcp::new(core, playback, analysis, ConfirmationBroker::default());
         let (revision, document) = service.snapshot().unwrap();
@@ -21710,27 +21709,27 @@ mod tests {
                 to: TimeCode(1),
             }],
         };
-        for operation in [
-            drop.clone(),
-            Operation::InComposite {
-                composite: kinewright_core::CompositeId(1),
-                operation: Box::new(drop),
-            },
-        ] {
-            let operations = vec![operation];
-            let applied = service.apply_edit_plan(revision, &operations).unwrap();
-            assert_eq!(applied.is_error, Some(true));
-            assert!(
-                applied.content[0]
-                    .as_text()
-                    .unwrap()
-                    .text
-                    .contains("timeline drop")
-            );
-            let err = PreparedPlanStore::default()
-                .prepare_operations(revision, revision, &document, operations)
-                .unwrap_err();
-            assert!(err.to_string().contains("timeline drop"));
+        let swap = Operation::SwapTracks {
+            track: TrackId(1),
+            other: TrackId(2),
+        };
+        for (edit, reason) in [(drop, "timeline drop"), (swap, "track order")] {
+            for operation in [
+                edit.clone(),
+                Operation::InComposite {
+                    composite: kinewright_core::CompositeId(1),
+                    operation: Box::new(edit),
+                },
+            ] {
+                let operations = vec![operation];
+                let applied = service.apply_edit_plan(revision, &operations).unwrap();
+                assert_eq!(applied.is_error, Some(true));
+                assert!(applied.content[0].as_text().unwrap().text.contains(reason));
+                let err = PreparedPlanStore::default()
+                    .prepare_operations(revision, revision, &document, operations)
+                    .unwrap_err();
+                assert!(err.to_string().contains(reason));
+            }
         }
         assert_eq!(service.snapshot().unwrap().0, revision);
     }

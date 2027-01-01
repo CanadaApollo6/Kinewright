@@ -358,13 +358,8 @@ impl PreparedPlanStore {
                 actual: actual_revision,
             });
         }
-        if operations
-            .iter()
-            .any(|operation| matches!(operation.edit(), Operation::OverwriteMove { .. }))
-        {
-            return Err(PreparePlanError::UnsupportedOperation(
-                "OverwriteMove requires a timeline drop".into(),
-            ));
+        if let Some(reason) = operations.iter().find_map(editor_only_refusal) {
+            return Err(PreparePlanError::UnsupportedOperation(reason.into()));
         }
         if operations
             .iter()
@@ -573,6 +568,14 @@ pub(crate) const MODEL_CATALOG_REFUSAL: &str =
 
 pub(crate) const BLENDER_SCENE_REFUSAL: &str =
     "Blender scene edits are unavailable. Use inspect_blender_scene to register a checked scene.";
+
+pub(crate) fn editor_only_refusal(operation: &Operation) -> Option<&'static str> {
+    match operation.edit() {
+        Operation::OverwriteMove { .. } => Some("OverwriteMove requires a timeline drop"),
+        Operation::SwapTracks { .. } => Some("Change track order in the editor"),
+        _ => None,
+    }
+}
 
 /// Models and Blender scenes name stored files, so only the tool that checked
 /// and copied a file may record it.
