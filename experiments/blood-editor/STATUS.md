@@ -1,6 +1,6 @@
 # Kinewright and the Blood editor
 
-You can [make a rough cut from fresh footage](README.md#make-a-rough-cut) in the native Blood window and open the saved project in either editor. Both editors use Kinewright's Rust operations and history.
+You can [make a rough cut from fresh footage](README.md#make-a-rough-cut) in the native Blood window, [export an MP4](README.md#export-a-movie) and open the saved project in either editor. Both editors use Kinewright's Rust operations and history.
 
 ## What works today
 
@@ -25,14 +25,14 @@ These measurements end when Blood submits the picture. They do not measure when 
 
 ## From a rough cut to a finished project
 
-The [December comparison](../../docs/reports/2026-12-31-kinewright/report.html) shows which controls have moved to Blood. The [original roadmap](../../docs/ROADMAP-AND-WORKFLOWS.md#development-priorities) covers nine areas. Blood can already show the result of an existing grade, composite or mix through the shared renderer. Editing those effects and exporting a master still require the original editor.
+The [December comparison](../../docs/reports/2026-12-31-kinewright/report.html) shows which controls have moved to Blood. The [original roadmap](../../docs/ROADMAP-AND-WORKFLOWS.md#development-priorities) covers nine areas. Blood can already show the result of an existing grade, composite or mix through the shared renderer. Blood can export the full timeline as H.264 SDR with AAC sound. Use the original editor to change those effects or choose other delivery settings.
 
 We reopened one linked trim and move saved by Blood at `c687f466`. The two preview paths matched byte for byte on 31 sampled pictures. The mix matched the source calculation within 0.01 dBFS across 205 windows. The original engine exported the full 65.68-second edit with sound. The [native editing check](README.md#record-without-opening-a-desktop-window) covers newer commands by comparing the saved project files.
 
-The [fresh-footage check](README.md#verify-a-rough-cut) saves a 155-frame cut made from two sources. In a separate test, we made a 20-second cut from three ranges of the Helen Hill practice footage. The original editor opened it and showed both ends of all three shots. The shared engine exported 500 frames and 20 seconds of stereo audio at 48 kHz. We checked the decoded pictures and sound against the selected ranges on an isolated software display.
+The [fresh-footage check](README.md#verify-a-rough-cut) exports a 155-frame cut made from two sources before saving the project. In a separate test, we made a 20-second cut from three ranges of the Helen Hill practice footage. The original editor opened it and showed both ends of all three shots. The Blood window exported 500 frames and 20 seconds of stereo audio at 48 kHz. We checked the decoded pictures and sound against the selected ranges on an isolated software display.
 
 1. **Refine the edit.** Add Inspector controls for picture and sound, speed changes and multicam tools.
-2. **Finish and review.** Connect the Studio writer before saving Studio projects. Bring over transcript and agent edits, versions, review, finishing controls and export.
+2. **Finish and review.** Connect the Studio writer before saving Studio projects. Bring over transcript and agent edits, versions, review, finishing controls and more delivery options.
 3. **Bring over [3D models](#3d-models-in-blood).** Start with a compressed model over footage and check that the saved project opens in both editors.
 
 Alongside that work, test longer cuts on the RTX 3090 desktop with real audio and display timing. Include half-speed layers, repeated frames, multiple source files and ordinary camera footage. Keep the Intel laptop as a second test machine. Use FFmpeg for broad format coverage while comparing Smear on supported clips.

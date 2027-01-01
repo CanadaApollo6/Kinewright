@@ -3,6 +3,8 @@ mod clipboard;
 mod cut;
 mod import;
 mod ingest;
+mod jobs;
+mod movie;
 mod painter;
 mod picture;
 mod placement;
@@ -12,6 +14,7 @@ mod timeline;
 
 use cut::Edit;
 use import::Import;
+use jobs::Job;
 use picture::Picture;
 use source::Source;
 use std::{
@@ -76,7 +79,7 @@ struct Player {
     uploads: usize,
     timeline: Timeline,
     source: Option<Source>,
-    importing: Option<Import>,
+    job: Option<Job>,
     notice: String,
     media: Arc<SessionMedia>,
     frames: Receiver<PreviewFrame>,
@@ -98,9 +101,8 @@ impl Drop for Player {
         // Media shutdown waits for all display leases, including the last paused picture.
         self.picture.take();
         self.display.take();
-        if let Some(job) = self.importing.take() {
-            job.cancel();
-            job.finish();
+        if let Some(job) = self.job.take() {
+            job.stop();
         }
     }
 }
@@ -189,7 +191,7 @@ impl Player {
             gpu,
             uploads: 0,
             name,
-            importing,
+            job: importing.map(Job::Import),
             position: 0,
             playing: false,
             looping: env::var_os("KINEWRIGHT_LOOP").is_some_and(|v| v == "1"),
@@ -354,7 +356,7 @@ impl Player {
     }
 
     fn import(&mut self) -> u64 {
-        if self.importing.is_some() {
+        if self.job.is_some() {
             return 0;
         }
         if self.playing {
@@ -369,7 +371,7 @@ impl Player {
         }
         match Import::begin(self.media.clone(), self.timeline.document().clone(), paths) {
             Ok(job) => {
-                self.importing = Some(job);
+                self.job = Some(Job::Import(job));
                 1
             }
             Err(error) => {
@@ -379,10 +381,7 @@ impl Player {
         }
     }
 
-    fn poll_import(&mut self) -> u64 {
-        let Some(job) = self.importing.take_if(|job| job.finished()) else {
-            return 0;
-        };
+    fn finish_import(&mut self, job: Import) -> u64 {
         let Some(result) = job.finish() else {
             eprintln!("Import cancelled");
             return 3;
@@ -766,13 +765,22 @@ query!(kw_redo, p, p.change(|t| t.execute(Command::Redo)));
 query!(kw_save_copy, p, p.save_copy());
 query!(kw_needs_path, p, p.timeline.needs_path());
 query!(kw_import, p, p.import());
-query!(kw_importing, p, p.importing.is_some());
-query!(kw_poll_import, p, p.poll_import());
+query!(kw_importing, p, matches!(p.job, Some(Job::Import(_))));
+query!(kw_export, p, p.export());
+query!(
+    kw_export_percent,
+    p,
+    match &p.job {
+        Some(Job::Export(job)) => job.percent(),
+        _ => 0,
+    }
+);
+query!(kw_poll_job, p, p.poll_job());
 
 #[unsafe(no_mangle)]
-pub extern "C" fn kw_cancel_import() {
+pub extern "C" fn kw_cancel_job() {
     with_player(|p| {
-        if let Some(job) = &p.importing {
+        if let Some(job) = &p.job {
             job.cancel();
         }
     })

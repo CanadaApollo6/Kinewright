@@ -79,7 +79,7 @@ extern service Copies {
     Zoom(bool), Scroll(f32, bool, f32, f32), Fit, Pan(f32), Overview(f32, f32),
     SeekBoundary(Direction), SeekMarker(Direction), Nudge(Direction),
     Press(f32, f32, f32), Drag(f32, f32, bool), Release(f32, bool), Abort,
-    Import, CancelImport, Source, Mark(Mark), Route(bool), Place(Placement), SourceSeek(f32, f32),
+    Import, Export, StopJob, Source, Mark(Mark), Route(bool), Place(Placement), SourceSeek(f32, f32),
     Browse(Browse), Apply(Change), Deselect, Save, Cancel, Discard
 }
 struct Segment { lane: u64, start: u64, span: u64, label: str, group: u64 = 0 }
@@ -101,7 +101,7 @@ struct Editor {
     lanes: Vec<bool>
     segments: Vec<Segment>
     bin: Bin = Bin {}
-    importing: bool = false
+    job: Job = .Idle
     needs_path: bool = false
     source: bool = false
     deck: Deck = Deck {}
@@ -154,7 +154,7 @@ fn load() -> Editor needs { Media, Library, Copies } {
     let bin = read_bin()
     bin.shown = Media.duration() == 0
     Editor {
-        importing: Library.importing() == 1, needs_path: Copies.needs_path() == 1,
+        job: if Library.importing() == 1 { .Importing } else { .Idle }, needs_path: Copies.needs_path() == 1,
         project: label(0), width: Media.width(), height: Media.height(),
         duration: Media.duration(), num: Media.numerator(), den: Media.denominator(), bin: move bin,
         looping: Media.looping() == 1u64, lanes: move lanes, segments: read_segments(), markers: read_markers(), image: ui.ImageId.none()
@@ -295,11 +295,15 @@ fn release(mut s: Editor, x: f32, snap: bool) needs { Editing, Media, Library } 
     }
 }
 
-fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies, Library } {
+fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies, Library, Jobs } {
     let .Some(msg) = s.pending else { return true }
     s.pending = .None
-    if s.importing {
-        if msg is .CancelImport || msg is .Deselect { Library.cancel_import() }
+    if s.job != .Idle {
+        if msg is .StopJob || msg is .Deselect {
+            Jobs.cancel()
+            if s.job is .Exporting(_) { s.job = .Stopping }
+        }
+        if msg is .Cancel { s.closing = false }
         return true
     }
     if s.closing && !(msg is .Cancel || msg is .Discard || msg is .Save) { return true }
@@ -336,11 +340,19 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies, Library } {
     match msg {
         .Import => {
             let state = Library.pick()
-            s.importing = state == 1
+            if state == 1 { s.job = .Importing }
             s.refused = state == 2
             s.notice = if s.refused { label(Media.clips() + 1) } else { "" }
         }
-        .CancelImport => {}
+        .Export => if can_export(s) {
+            let state = Jobs.export_mp4()
+            if state == 1 { s.job = .Exporting(0) }
+            if state != 0 {
+                s.refused = state == 2
+                s.notice = label(Media.clips() + 1)
+            }
+        }
+        .StopJob => {}
         .Source => if s.source { show_program(mut s) } else if can_append(s) {
             let index = s.bin.current
             cue(mut s, index)
@@ -439,7 +451,7 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies, Library } {
     true
 }
 
-fn run() -> u8 needs { Media, Editing, Copies, Library, ui.WindowHost } {
+fn run() -> u8 needs { Media, Editing, Copies, Library, Jobs, ui.WindowHost } {
     let sh = ui.Window.open(1240.0, 820.0, "Kinewright   ·   Blood", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard { min_w_pt: 680.0, min_h_pt: 480.0 })
     if !sh.is_open() { return 2u8 }
     defer sh.close()
@@ -469,7 +481,14 @@ fn run() -> u8 needs { Media, Editing, Copies, Library, ui.WindowHost } {
                 drag(mut s, x, !ui.engine.mac_mods(ev.get(i).mods).shift)
                 w.invalidate()
             }
-            if ev.get(i).kind == ui.engine.EV_QUIT && s.importing { Library.cancel_import() }
+            if ev.get(i).kind == ui.engine.EV_QUIT && s.job != .Idle {
+                if s.job == .Importing { Jobs.cancel() }
+                else {
+                    s.closing = true
+                    w.invalidate()
+                    continue
+                }
+            }
             if ev.get(i).kind == ui.engine.EV_QUIT && s.dirty {
                 s.closing = true; s.gesture = .Idle
                 if s.playing { Media.seek(cursor(s)) }
@@ -484,21 +503,7 @@ fn run() -> u8 needs { Media, Editing, Copies, Library, ui.WindowHost } {
                 if !(msg is .Browse(.Toggle)) { start = false }
             }
         }
-        if s.importing {
-            let result = Library.poll_import()
-            if result != 0 {
-                s.importing = false
-                s.refused = result == 2
-                s.notice = if result != 3 { label(Media.clips() + 1) } else { "" }
-                if result == 1 {
-                    let first = s.bin.assets.len()
-                    refresh(mut s)
-                    s.bin.shown = true
-                    s.bin.current = first
-                }
-                w.invalidate()
-            }
-        }
+        if s.job != .Idle && poll_job(mut s) { w.invalidate() }
         if Media.update() == 1u64 {
             if !sh.bind_program(program) { return 4u8 }
             s.image = ui.ImageId.external(program)
@@ -536,4 +541,4 @@ fn run() -> u8 needs { Media, Editing, Copies, Library, ui.WindowHost } {
     0u8
 }
 
-pub fn main() -> u8 { provide { ui.WindowHost, Media, Editing, Copies, Library } { run() } }
+pub fn main() -> u8 { provide { ui.WindowHost, Media, Editing, Copies, Library, Jobs } { run() } }

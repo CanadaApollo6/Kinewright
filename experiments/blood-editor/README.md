@@ -1,6 +1,6 @@
 # Edit a Kinewright cut in Blood
 
-Start with footage or open a standalone project. You can build a sequence, watch it back and save it for either editor. See [the migration overview](STATUS.md) for playback results and what still needs [the original editor](../../README.md).
+Start with footage or open a standalone project. You can build a sequence, watch it back, export an MP4 and save the project for either editor. See [the migration overview](STATUS.md) for playback results and what still needs [the original editor](../../README.md).
 
 ## Make a rough cut
 
@@ -17,7 +17,8 @@ After the [first build](#first-build), run one of these commands from the Kinewr
 3. Mark the first frame with **I** and the last frame to include with **O**. Press **X** to clear the range. Each source keeps its own marks, position and track choices while you work.
 4. Click the video and audio track buttons, or press **V** and **U** to cycle through the available tracks. Turn off one stream to place just the other. Placing both links picture and sound.
 5. Choose **Append** (A) to add the marked range at the end. For a cut elsewhere, position the playhead in **Program** before opening the source. **Insert** (comma) shifts later material. **Overwrite** (period) replaces material on the destination tracks. Both advance to the end of the new shot.
-6. Press Ctrl+S to choose a new project filename. Keep the original media accessible. Reopen the `.kinewright` file in either editor. Use the original editor to export.
+6. Press Ctrl+S to choose a new project filename. Keep the original media accessible. Reopen the `.kinewright` file in either editor.
+7. Click **Export** or press Ctrl+E and choose a new MP4 filename. You can also [export the cut](#export-a-movie) before saving.
 
 Enter switches between Source and Program with Media open. Esc returns from Source. In Program, **Append full** (A) takes the entire selected file on the first matching tracks. Append a still for about five seconds. Stills have no In or Out marks.
 
@@ -26,6 +27,16 @@ When playback finishes or you jump to the final cut with Down, Program holds the
 New sequences start at 1920×1080 and 30 fps. The first video sets the size and frame rate of an empty, unsaved sequence. Blood rounds odd dimensions up to even numbers. If a source exceeds the sequence size limit or falls outside 1–240 fps, the affected setting keeps its default. For example, a 300 fps clip keeps its original frame rate in Source and plays at 30 fps in the sequence. An existing project's format stays fixed.
 
 Where a compatible video lacks color tags, Blood can assume Rec. 709. For untagged full-range 8-bit RGB stills it can assume sRGB. The import notice identifies these assumptions and the project keeps the original metadata.
+
+## Export a movie
+
+Click **Export** or press Ctrl+E and choose an unused filename. Blood adds `.mp4` if you leave off the extension. Export includes all unsaved edits and renders the entire timeline, even when Source is open. The monitor mute button only affects playback.
+
+The movie uses the project's size and frame rate, 8-bit SDR H.264 video and stereo AAC audio at 48 kHz. Use the original editor for other delivery settings.
+
+Editing pauses during export. Press Esc or click **Cancel** to stop. If Blood is checking a large file, cancellation can take until that check finishes. You can try again in the same window.
+
+Blood checks the media used in the cut before and after rendering. Missing, changed or unverified footage blocks export. The finished movie appears under the chosen name only if that name is still free.
 
 ## Edit a clip
 
@@ -63,7 +74,8 @@ To change which frames play inside a clip, select it and press **,** or **.** to
 | Ctrl+Z | Undo one edit, including linked clips. |
 | Ctrl+Shift+Z or Ctrl+Y | Redo. |
 | Ctrl+S | Save the new project or write the next numbered copy. |
-| Esc | Cancel a drag, clear the selection or cancel closing. |
+| Ctrl+E | Export the whole timeline as MP4. |
+| Esc | Cancel an export or drag, clear the selection or cancel closing. |
 
 Edits pause playback. A trim leaves a gap. A move keeps linked clips together and refuses overlaps. To split or trim a linked group, its clips must have the same start and duration, with one clip per track.
 
@@ -85,13 +97,13 @@ The recording runs inside Bubblewrap with Xvfb, Mesa lavapipe and a virtual Pipe
 
 ### Verify a rough cut
 
-Build the fixture tools with `python3 scripts/build-ffmpeg.py --profile testgen`. Install Python 3, `libXtst`, `xdg-desktop-portal` and its GTK backend alongside the recording dependencies. After the [release build](#release-build), run the following check.
+Build the fixture tools with `python3 scripts/build-ffmpeg.py --profile testgen`. Install Python 3.12 or later, `ffprobe`, `libXtst`, `xdg-desktop-portal` and its GTK backend alongside the recording dependencies. After the [release build](#release-build), run the following check.
 
 ```sh
 ./experiments/blood-editor/record --release --verify-rough-cut
 ```
 
-The check generates two H.264 sources with sound. It imports them with `--new`, plays the first shot through to the end, places the next shot with Overwrite, repeats the edit after Undo and inserts a middle shot. It then undoes and redoes the insert and saves through the GTK file chooser. It verifies the media fingerprints, frame ranges and linked tracks in the saved file and reopens it in Blood. The test's paths under `/out` belong to its private filesystem.
+The check generates two H.264 sources with sound. It imports them with `--new`, plays the first shot through to the end, places the next shot with Overwrite, repeats the edit after Undo and inserts a middle shot. After Undo and Redo, it opens Source and exports the unsaved timeline through the GTK file chooser. It saves and reopens the project in Blood, then verifies the media fingerprints, frame ranges and linked tracks. It decodes `master.mp4` and checks the pictures and sound against the three selected source ranges. The test's paths under `/out` belong to its private filesystem.
 
 ### Verify editing
 

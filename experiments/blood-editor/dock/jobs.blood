@@ -1,0 +1,80 @@
+namespace dock
+
+extern service Jobs {
+    fn export_mp4() -> u64 = "kw_export"
+    fn percent() -> u64 = "kw_export_percent"
+    fn cancel() = "kw_cancel_job"
+    fn poll() -> u64 = "kw_poll_job"
+}
+
+@derive(Copy, Eq) enum Job { Idle, Importing, Exporting(u64), Stopping }
+
+fn can_export(s: Editor) -> bool {
+    s.duration > 0 && s.job == .Idle && s.gesture == .Idle && !s.closing
+}
+
+fn poll_job(mut s: Editor) -> bool needs { Jobs, Media, Editing, Library } {
+    let result = Jobs.poll()
+    if result == 0 {
+        if s.job is .Exporting(last) {
+            let percent = Jobs.percent()
+            if percent != last {
+                s.job = .Exporting(percent)
+                return true
+            }
+        }
+        return false
+    }
+    let imported = s.job == .Importing
+    s.job = .Idle
+    s.refused = result == 2
+    s.notice = if imported && result == 3 { "" } else { label(Media.clips() + 1) }
+    if !imported { s.closing = false }
+    if imported && result == 1 {
+        let first = s.bin.assets.len()
+        refresh(mut s)
+        s.bin.shown = true
+        s.bin.current = first
+    }
+    true
+}
+
+fn rate_label(s: Editor) -> str {
+    let hz = (s.num * 100 + s.den / 2) / s.den
+    let rate = if hz % 100 == 0 { "${hz / 100}" } else { "${hz / 100}.${two(hz % 100)}" }
+    "$rate fps"
+}
+
+fn export_view(s: Editor, mut v: ui.View<Msg>) {
+    let bg = v.style(ui.Style { bg: .Some(ink(RAIL)) })
+    let card = v.style(ui.Style { bg: .Some(ink(SHELL)), radius: 12.0, pad: ui.Insets.xy(28.0, 26.0) })
+    v.col("delivery", ui.Box { w: .Fill, h: .Fill, style: bg, align: .Center, justify: .Center }) { mut v =>
+        v.key(.Escape, ui.Mods {}, if s.closing { .Cancel } else { .StopJob })
+        v.col("movie", ui.Box { w: .Fixed(500.0), style: card, gap: 15.0 }) { mut v =>
+            v.row("heading", ui.Box { align: .Center }) { mut v =>
+                let heading = if s.job == .Stopping { "Cancelling…" } else if s.closing { "Cancel export?" } else { "Exporting" }
+                words(mut v, "title", heading, 18.0, ui.FACE_SEMIBOLD, INK)
+                v.spacer("gap", .Fill, .Fixed(1.0))
+                if s.job is .Exporting(percent) { words(mut v, "pct", "$percent%", 15.0, ui.FACE_MONO, MINT) }
+            }
+            v.row("output", ui.Box { h: .Fixed(20.0), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                words(mut v, "file", s.notice, 14.0, ui.FACE_MEDIUM, INK)
+            }
+            v.stack("progress", ui.Box { w: .Fixed(444.0), h: .Fixed(6.0) }) { mut v =>
+                rect(mut v, 0.0, 0.0, 444.0, 6.0, WELL, 3.0)
+                if s.job is .Exporting(percent) && percent > 0 {
+                    rect(mut v, 0.0, 0.0, 444.0 * percent.to_f32() / 100.0, 6.0, MINT, 3.0)
+                }
+            }
+            let details = "${s.width} × ${s.height}    ·    ${rate_label(s)}    ·    H.264 SDR    ·    AAC"
+            words(mut v, "format", details, 12.0, ui.FACE_MEDIUM, DIM)
+            v.row("actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.spacer("gap", .Fill, .Fixed(1.0))
+                if s.closing && s.job != .Stopping {
+                    button(mut v, "keep", "Keep exporting", true, false, .Cancel)
+                }
+                tool(mut v, "stop", if s.closing { "Cancel export" } else { "Cancel" }, s.job != .Stopping, .StopJob)
+            }
+        }
+    }
+}

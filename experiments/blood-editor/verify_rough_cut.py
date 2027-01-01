@@ -154,12 +154,12 @@ class Display:
             time.sleep(.05)
         raise SystemExit(f"{failure}. Visible windows {windows}")
 
-    def save_dialogs(self, windows):
-        return [wid for wid, (title, hints) in windows.items()
-                if title == b"Save project" and b"xdg-desktop-portal-gtk" in hints]
+    def save_dialogs(self, windows, title):
+        return [wid for wid, (name, hints) in windows.items()
+                if name == title and b"xdg-desktop-portal-gtk" in hints]
 
-    def focus_save(self, windows):
-        ids = self.save_dialogs(windows)
+    def focus_save(self, windows, title):
+        ids = self.save_dialogs(windows, title)
         if len(ids) == 1:
             window = c.c_ulong(ids[0])
             self.x.XRaiseWindow(self.d, window)
@@ -197,13 +197,13 @@ def edit(ui, path):
 
     log = Path("player.log")
 
-    def expect(pattern, *names, steps=0):
+    def expect(pattern, *names, steps=0, timeout=12):
         offset = log.stat().st_size
         key(*names)
         for _ in range(steps):
             key("Right")
             time.sleep(.004)
-        deadline = time.monotonic() + 12
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             text = log.read_bytes()[offset:].decode(errors="replace")
             if re.search(f"^{pattern}$", text, re.MULTILINE):
@@ -236,17 +236,23 @@ def edit(ui, path):
     placed(6, 155, "comma")
     placed(4, 80, "Control_L", "z")
     placed(6, 155, "Control_L", "y")
-    key("Control_L", "s")
-    chooser = ui.wait(ui.focus_save, "Cannot focus the GTK save dialog")
-    time.sleep(.12)
-    key("Control_L", "a")
-    time.sleep(.12)
-    for char in str(path):
-        key({"/": "slash", ".": "period"}.get(char, char))
-        time.sleep(.012)
-    time.sleep(.3)
-    expect(f"Saved {re.escape(str(path))}", "Return")
-    ui.wait(lambda ws: chooser not in ws and not ui.save_dialogs(ws), "Save dialog remained open")
+
+    def choose(shortcut, title, filename, result):
+        key("Control_L", shortcut)
+        chooser = ui.wait(lambda ws: ui.focus_save(ws, title), f"Cannot focus {title!r}")
+        time.sleep(.12)
+        key("Control_L", "a")
+        time.sleep(.12)
+        for char in str(filename):
+            key({"/": "slash", ".": "period"}.get(char, char))
+            time.sleep(.012)
+        time.sleep(.3)
+        expect(f"{result} {re.escape(str(filename))}", "Return", timeout=60)
+        ui.wait(lambda ws: chooser not in ws and not ui.save_dialogs(ws, title), "Dialog remained open")
+
+    expect("Source 2", "Return")
+    choose("e", b"Export MP4", path.with_name("master.mp4"), "Exported")
+    choose("s", b"Save project", path, "Saved")
 
 
 if __name__ == "__main__":

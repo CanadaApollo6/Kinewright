@@ -151,7 +151,7 @@ if [[ $3 == --verify-rough-cut ]]; then
     dbus-update-activation-environment DISPLAY XDG_CURRENT_DESKTOP GDK_BACKEND NO_AT_BRIDGE GSETTINGS_BACKEND
     start_player --new /out/A.mp4 /out/B.mp4
     python3 "$rough" edit
-    sha256sum "$project" >> originals
+    sha256sum "$project" /out/master.mp4 >> originals
     close_player
     log=/out/reopen.log
     start_player
@@ -160,7 +160,8 @@ if [[ $3 == --verify-rough-cut ]]; then
     grep -q '^Submitted 0 clock=.* size=640x360 ' "$log"
     sha256sum --quiet -c originals
     python3 "$rough" check
-    echo 'PASS two imports, marked append, overwrite and insert, Undo, Redo, native save, three linked pairs and reload'
+    python3 "$(dirname "$1")/verify_movie.py" /out
+    echo 'PASS two imports, marked append, overwrite and insert, Undo, Redo, unsaved timeline export from Source, native save, three linked pairs and reload'
     exit 0
 fi
 if [[ $3 == --verify-edits ]]; then

@@ -3,8 +3,6 @@ namespace dock
 extern service Library {
     fn pick() -> u64 = "kw_import"
     fn importing() -> u64 = "kw_importing"
-    fn cancel_import() = "kw_cancel_import"
-    fn poll_import() -> u64 = "kw_poll_import"
     fn count() -> u64 = "kw_assets"
     fn kind(index: u64) -> u64 = "kw_asset_kind"
     fn name(index: u64, mut dst: [u8]) -> u64 = "kw_asset_name"
@@ -50,7 +48,7 @@ fn browse(mut bin: Bin, action: Browse) {
 
 fn can_append(s: Editor) -> bool {
     let bin = s.bin
-    if s.importing || s.closing || s.gesture != .Idle || !bin.shown || bin.current >= bin.assets.len() { return false }
+    if s.job != .Idle || s.closing || s.gesture != .Idle || !bin.shown || bin.current >= bin.assets.len() { return false }
     let kind = bin.assets[bin.current].kind
     kind >= 1 && kind <= 4
 }
