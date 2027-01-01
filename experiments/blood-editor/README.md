@@ -107,7 +107,7 @@ Adding a key inside an eased move samples the value at that frame. The new key i
 
 Splitting or trimming hides keys outside the shot. If all keys lie before or all lie after the shot, the property holds its nearest value. Changing that value or starting a new animation replaces those hidden keys on this clip.
 
-Keys on opposite sides of a shot still animate it, even if the strip is empty. To freeze the property at the current value when the strip is empty, click its diamond twice. The first click adds a key. Removing that last visible key clears the hidden keys for that property and holds the removed key’s value across the clip. Undo restores the curve.
+Keys on opposite sides of a shot still animate it, even if the strip is empty. To freeze the property at its current value in that case, click its diamond twice. The first click adds a key. The second removes it, clears the hidden keys for that property and holds the value across the clip. Choose **Undo** twice to restore the original curve.
 
 Crop, gain and fades are static here. Blood hides unsupported controls, including tracked transforms, motion presets, and gain or fades on clips edited in audio samples.
 
