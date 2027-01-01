@@ -107,7 +107,7 @@ fn inspector(s: Editor, mut v: ui.View<Msg>, h: f32) {
             let room = h - heading - tabs
             let row = std.num.min<f32>(43.0, (room - 28.0) / 5.0)
             match page {
-                .Curve => curve_editor(s, mut v, room)
+                .Curve => if available(s, page) { curve_editor(s, mut v, room) }
                 .Motion => {
                     for field in [Property.X, Property.Y, Property.Scale, Property.Rotation, Property.Opacity] {
                         property_row(s, mut v, field, row)
