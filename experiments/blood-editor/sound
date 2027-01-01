@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+set -euo pipefail
+pin=d3fc09dfab26c4670f48fbea5712dce90874d855
+here=$(dirname "$(realpath "$0")")
+build="$(realpath "$here/../..")/target/blood-sound"
+lab="$build/lab"
+
+usage() {
+    cat >&2 <<USAGE
+Usage: $0 build
+       $0 clean DIALOGUE.wav NEW_FOLDER [--preset NAME] [blood-sound clean flags]
+       $0 foley --list [--category NAME]
+       $0 foley PRESET NEW.wav [--seed N] [blood-sound sfx flags]
+USAGE
+    exit 2
+}
+die() { echo "sound: $*" >&2; exit 1; }
+ready() { [[ -x $lab ]] || die "build first with '$0 build'"; }
+stage_new_output() {
+    [[ -n $1 ]] || usage
+    [[ ! -e $1 && ! -L $1 ]] || die "$1 already exists"
+    [[ -d $(dirname -- "$1") ]] || die "no folder $(dirname -- "$1")"
+    out="$(realpath -- "$(dirname -- "$1")")/$(basename -- "$1")"
+    work=$(mktemp -d "$(dirname -- "$out")/.sound.XXXXXX")
+    trap 'rm -rf -- "$work"' EXIT
+}
+publish() {
+    mv -nT -- "$1" "$out"
+    [[ ! -e $1 ]] || die "$out already exists"
+}
+
+command=${1:-}
+[[ $command ]] && shift
+case $command in
+    build)
+        (( $# == 0 )) || usage
+        sdk=$(realpath -e -- "${BLOOD_SOUND_SDK:?set it to the unpacked Blood 0.0.29 SDK}")
+        src=$(realpath -e -- "${BLOOD_SOUND_SRC:?set it to a blood-sound checkout}")
+        version=$("$sdk/blood" --version)
+        [[ $version == "blood 0.0.29 "* ]] || die "needs Blood 0.0.29, found $version"
+        [[ $(git -C "$src" rev-parse HEAD) == "$pin" ]] || die "$src is not at $pin"
+        [[ -z $(git -C "$src" status --porcelain) ]] || die "$src has local changes"
+        mkdir -p "$build/home"
+        exec 9>"$build/build.lock"
+        flock 9
+        bwrap --die-with-parent --unshare-all --new-session --clearenv \
+            --ro-bind /usr /usr \
+            --symlink usr/lib /lib --symlink usr/bin /bin --symlink usr/lib /lib64 \
+            --ro-bind "$sdk" /opt/blood --ro-bind "$src" /src --bind "$build" /out \
+            --proc /proc --dev /dev --tmpfs /tmp --dir /etc \
+            --ro-bind /etc/ld.so.cache /etc/ld.so.cache \
+            --setenv HOME /out/home --setenv XDG_CACHE_HOME /out/home/.cache \
+            --setenv BLOOD_DB /out/db --setenv BLOOD_TOOLCHAIN local --setenv BLOOD_JOBS 2 \
+            --setenv LANG C.UTF-8 --setenv PATH /opt/blood:/usr/bin \
+            --chdir /src blood build sounds_cli.lab.main --offline --opt 1 -o /out/lab.new
+        mv -fT "$build/lab.new" "$lab"
+        ;;
+    clean)
+        (( $# >= 2 )) || usage
+        ready
+        input=$(realpath -e -- "$1")
+        stage_new_output "$2"
+        shift 2
+        for flag in "$@"; do
+            [[ $flag != --removed && $flag != --json ]] || die "$flag is set by this command"
+        done
+        name=$(basename -- "$input")
+        name=${name%.*}
+        mkdir "$work/result" "$work/removed"
+        "$lab" clean "$input" "$work/result/$name-clean.wav" "$@" --removed "$work/removed" --json > "$work/result/$name-report.json"
+        python3 -I - "$work" "$name" <<'PYTHON'
+import json
+from pathlib import Path
+import sys
+import wave
+
+root = Path(sys.argv[1])
+name = sys.argv[2]
+output = root / "result"
+report = json.loads((output / f"{name}-report.json").read_bytes())
+
+def check_take(path):
+    with wave.open(str(path)) as wav:
+        if (wav.getnframes(), wav.getframerate(), wav.getnchannels()) != (report["frames"], report["sample_rate"], 1):
+            raise SystemExit(f"Unexpected audio length or format in {path.name}")
+
+check_take(output / f"{name}-clean.wav")
+for part, measure in (("clicks", "clicks"), ("ess", "ess_peak"), ("breaths", "breaths")):
+    if report[measure] > 0:
+        take = root / "removed" / f"{part}.wav"
+        check_take(take)
+        take.rename(output / f"{name}-removed-{part}.wav")
+PYTHON
+        publish "$work/result"
+        printf '%s\n' "$out"
+        ;;
+    foley)
+        (( $# >= 1 )) || usage
+        ready
+        if [[ $1 == --list ]]; then exec "$lab" sfx "$@"; fi
+        (( $# >= 2 )) || usage
+        [[ $2 == *.[wW][aA][vV] ]] || die "choose a .wav file"
+        preset=$1
+        stage_new_output "$2"
+        shift 2
+        "$lab" sfx "$preset" "$work/foley.wav" "$@" > "$work/log" || { cat "$work/log" >&2; exit 1; }
+        publish "$work/foley.wav"
+        printf '%s\n' "$out"
+        ;;
+    *) usage ;;
+esac

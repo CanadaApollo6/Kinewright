@@ -97,6 +97,8 @@ Drag a number horizontally, hold Shift as you drag for finer control, or use **â
 - **Crop** trims up to 45% from each edge of the picture before rotation.
 - **Audio** sets gain in dB and fades in frames. The two fades together can cover at most the length of the clip.
 
+For dialogue cleanup, auditioning removed sounds and making Foley, use the [optional offline audio tool](sound.md). Import the new WAVs with Ctrl+I.
+
 ### Animate a shot
 
 1. In **Motion**, park the playhead inside the clip. Click the diamond beside **Pos X**, **Pos Y**, **Scale**, **Rotation** or **Opacity** to set the first key at the current value.
