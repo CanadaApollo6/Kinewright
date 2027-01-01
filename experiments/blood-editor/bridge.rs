@@ -1,6 +1,7 @@
 mod append;
 mod clipboard;
 mod cut;
+mod finish;
 mod import;
 mod ingest;
 mod inspector;
@@ -1281,6 +1282,7 @@ pub extern "C" fn kw_clip(i: u64, field: u64) -> u64 {
                 2 => c.duration,
                 3 => c.group,
                 4 => p.timeline.is_selected(i + 1) as u64,
+                5 => c.transition,
                 _ => 0,
             })
     })

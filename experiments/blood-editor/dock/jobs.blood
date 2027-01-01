@@ -36,6 +36,7 @@ fn poll_job(mut s: Editor) -> bool needs { Jobs, Media, Editing, Library } {
         s.inspector.shown = false
         s.bin.shown = true
         s.mixer = false
+        s.finish.tab = .Closed
         if first < s.bin.assets.len() { s.bin.current = first }
     }
     true

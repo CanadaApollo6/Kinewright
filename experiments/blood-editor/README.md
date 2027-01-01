@@ -94,12 +94,38 @@ To change which frames play inside a clip, select it and press **,** or **.** to
 | Ctrl+N / Ctrl+O | New project / Open project. |
 | Ctrl+S / Ctrl+Shift+S | Save / Save As. |
 | Ctrl+E | Export the whole timeline as MP4. |
+| F | Open or close Finish. |
+| Ctrl+T / Ctrl+Shift+T | Add a title / caption at the playhead. |
 | Esc | Cancel an export or drag, clear the selection or cancel closing. |
 
 Edits pause playback. A trim leaves a gap. A move keeps linked clips together and refuses overlaps. To split or trim a linked group, its clips must have the same start and duration, with one clip per track.
 
 The clipboard belongs to the open project. Pasting keeps the original tracks and refuses to overwrite another clip. Ripple delete follows track sync locks and refuses a shift that would separate linked clips. Choose disjoint shots or matching spans for ripple delete. Deleting the last clip keeps the media available for another cut.
 
+
+## Finish a cut
+
+Press **F** or click **Finish**. For linked footage, select the picture on the timeline. The panel edits the primary clip even when several clips are selected.
+
+### Titles and captions
+
+Press **Ctrl+T** for a title or **Ctrl+Shift+T** for a caption. Type the words, use **Shift+Enter** for another line and press **Enter** to add the clip. **Esc** cancels. The first duration is three seconds for titles or two seconds for captions, rounded to whole frames at the displayed frame rate. Use **−1s**, **+1s**, **−** and **+** before adding the clip, or trim its edges afterward.
+
+Text starts at the playhead. If the top video track is locked or occupied there, Blood creates a video track above it. Undo removes the new clip and any track it needed together.
+
+Select the text clip and choose **Edit text** to change its words. The limit is 512 characters including line breaks. **Clean**, **Social** and **Minimal** apply caption styles. Choosing **Title** on a caption restores the default title style. You can then set size, color, position, alignment and backdrop separately.
+
+### Transitions
+
+Select the incoming clip and open **Transition**. For a crossfade between shots, overlap them on separate video tracks with the incoming shot above. **Crossfade** reveals that shot over the layers below, or over black if the lower tracks are empty. **Black** and **White** start from a solid color. For **Push**, **Slide** and **Wipe**, choose the edge where the new picture enters.
+
+The amber bar shows the transition length. Use **−** and **+** to change it one frame at a time, choose another effect to replace it, or click **Remove**. This affects the picture only.
+
+### Color
+
+Open **Color** and drag a number horizontally to preview the change. Hold **Shift** for finer adjustments. Release to commit one Undo step, or press **Esc** during the drag to cancel. Exposure is in stops. **Reset** restores one value and **Reset all** restores the ten primary controls together.
+
+You can correct footage, freeze frames and solid colors. A clip with more than one primary correction or a disabled, animated, masked or tracked correction needs the original editor.
 
 ## Adjust picture and sound
 
@@ -191,6 +217,8 @@ Build the fixture tools with `python3 scripts/build-ffmpeg.py --profile testgen`
 The check generates two H.264 sources with sound. It imports them with `--new`, plays the first shot through to the end, places the next shot with Overwrite, repeats the edit after Undo and inserts a middle shot. After Undo and Redo, it opens Source and exports the unsaved timeline through the GTK file chooser. It saves and reopens the project in Blood, then verifies the media fingerprints, frame ranges and linked tracks. It decodes `master.mp4` and checks the pictures and sound against the three selected source ranges. The test's paths under `/out` belong to its private filesystem.
 
 ### Verify editing
+
+Run `./experiments/blood-editor/record --release --verify-finishing` to edit two overlapping solid colors. The check changes the transition and exposure, cancels a drag, undoes and redoes a grade, types a multiline title and restyles a caption. It reopens the saved project, exports from that session and checks the decoded colors and text placement.
 
 Run `./experiments/blood-editor/record --release --verify-projects` to test project recovery. This check moves one source file, reopens the project, relinks the missing source, moves three linked shots and saves under a second name. It checks waveform peaks after Open, Relink and Recover. It ends the sandboxed editor process after Undo, recovers the edits past a deliberately damaged draft and compares the two saved projects byte for byte.
 

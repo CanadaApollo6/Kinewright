@@ -34,14 +34,14 @@ fn readout(field: Property, value: i64) -> str {
     }
 }
 
-fn stepper(mut v: ui.View<Msg>, key: str, text: str, enabled: bool, msg: Msg) {
+fn stepper(mut v: ui.View<Msg>, key: str, text: str, enabled: bool, move msg: Msg) {
     let style = v.style(ui.Style {
         color: .Some(ink(if enabled { INK } else { 0x555966 })), radius: 4.0,
         hover_bg: if enabled { .Some(ink(0x384047)) } else { .None },
         pressed_bg: if enabled { .Some(ink(0x245047)) } else { .None },
         pad: ui.Insets.xy(6.0, 3.0), font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
     })
-    if enabled { v.button_styled(key, text, style, msg) }
+    if enabled { v.button_styled(key, text, style, move msg) }
     else { v.text(key, text, style) }
 }
 

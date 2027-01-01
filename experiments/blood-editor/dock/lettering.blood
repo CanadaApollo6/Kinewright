@@ -1,0 +1,140 @@
+namespace dock
+
+fn line_key(line: u64) -> ui.Id {
+    ui.key("compose").child("card").child("lines").child("row$line").child("text")
+}
+
+fn full_text() -> str needs { Editing } {
+    let raw = std.bytes.Bytes.zeroed(2048)
+    let n = {
+        let dst: [u8] = raw.slice_mut(0, 2048)
+        Editing.title_text(mut dst)
+    }
+    (try std.bytes.to_str(raw.view_of()[0..n])).ok() ?? ""
+}
+
+fn split_lines(value: str) -> Vec<str> {
+    let lines = Vec.new<str>()
+    let start = 0u64
+    while start <= value.len {
+        let stop = std.bytes.find_byte(value, start, value.len, '\n')
+        lines.push((try std.bytes.to_str(value[start..stop])).ok() ?? "")
+        start = stop + 1
+    }
+    move lines
+}
+
+fn combine_lines(lines: Vec<str>) -> str {
+    let text = ""
+    for i in 0u64..lines.len() {
+        if i > 0 { text.push("\n") }
+        text.push(lines[i])
+    }
+    move text
+}
+
+fn compose_input(mut s: Editor, msg: Msg) needs { Editing, Media, Library } {
+    match msg {
+        .RemoveLine(i) => if s.finish.lines.len() > 1 { let _ = (try s.finish.lines.remove(i)).ok() }
+        .TextLength(delta) => s.finish.length = std.num.max<i64>(1, s.finish.length.to_i64() + delta).to_u64()
+        .Deselect => { s.finish.mode = .Idle; s.finish.lines = []; s.notice = "" }
+        .Write => {
+            let text = combine_lines(s.finish.lines)
+            let duration = if s.finish.mode == .Rewrite { 0u64 } else { s.finish.length }
+            let preset = if s.finish.mode == .Caption { 1u64 } else { 0u64 }
+            let result = Editing.write_text(s.at, duration, preset, text)
+            if result == 1 { s.finish.mode = .Idle; s.finish.lines = [] }
+            finish_edit(mut s, result)
+        }
+        _ => {}
+    }
+}
+
+fn composer(s: Editor, mut v: ui.View<Msg>) {
+    let mode = s.finish.mode
+    let width = std.num.min<f32>(v.width() - 64.0, 620.0)
+    let heading = match mode { .Title => "New title", .Caption => "New caption", _ => "Edit text" }
+    let bg = v.style(ui.Style { bg: .Some(ink(RAIL)) })
+    let card = v.style(ui.Style { bg: .Some(ink(SHELL)), pad: ui.Insets.xy(22.0, 18.0), radius: 12.0 })
+    let field = v.style(ui.Style { bg: .Some(ink(WELL)), color: .Some(ink(INK)), font: ui.Font.sized(16.0, ui.FACE_REGULAR), radius: 5.0, pad: ui.Insets.xy(10.0, 6.0) })
+    let height = std.num.min<f32>(v.height() - 48.0, 206.0 + 48.0 * s.finish.lines.len().to_f32())
+    v.col("compose", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: bg }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Deselect)
+        v.key(.Enter, ui.Mods {}, .Write)
+        v.key(.Enter, ui.Mods { shift: true }, .AddLine)
+        v.col("card", ui.Box { w: .Fixed(width), h: .Fixed(height), gap: 10.0, style: card }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed(28.0), align: .Center }) { mut v =>
+                words(mut v, "title", heading, 17.0, ui.FACE_SEMIBOLD, INK)
+                v.spacer("gap", .Fill, .Fixed(1.0))
+                button(mut v, "line", "+ Line", false, false, .AddLine)
+            }
+            v.scroll("lines", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+                for i in 0u64..s.finish.lines.len() {
+                    v.row("row$i", ui.Box { h: .Fixed(42.0), align: .Center, gap: 5.0 }) { mut v =>
+                        v.field("text", "Text", s.finish.lines[i], ui.FieldSpec { style: field, h: .Fixed(38.0) }) { move text => Msg.Typed(i, move text) }
+                        if s.finish.lines.len() > 1 { button(mut v, "remove", "−", false, false, .RemoveLine(i)) }
+                    }
+                }
+            }
+            if s.notice != "" {
+                words(mut v, "notice", ui.tokens.fit(s.notice, 60, .Middle), 12.0, ui.FACE_MEDIUM, 0xFFB59E)
+            }
+            v.row("actions", ui.Box { h: .Fixed(36.0), align: .Center, gap: 5.0 }) { mut v =>
+                if mode != .Rewrite {
+                    let frames = s.finish.length
+                    let second = fps(s).to_i64()
+                    stepper(mut v, "short", "−1s", frames > 1, .TextLength(-second))
+                    stepper(mut v, "less", "−", frames > 1, .TextLength(-1))
+                    words(mut v, "duration", "$frames f", 13.0, ui.FACE_MONO, MINT)
+                    stepper(mut v, "more", "+", true, .TextLength(1))
+                    stepper(mut v, "long", "+1s", true, .TextLength(second))
+                }
+                v.spacer("gap", .Fill, .Fixed(1.0))
+                button(mut v, "cancel", "Cancel", false, false, .Deselect)
+                button(mut v, "apply", if mode == .Rewrite { "Apply" } else { "Add" }, false, true, .Write)
+            }
+        }
+    }
+}
+
+fn text_tools(s: Editor, mut v: ui.View<Msg>) {
+    v.row("create", ui.Box { h: .Fixed(40.0), align: .Center, gap: 8.0 }) { mut v =>
+        button(mut v, "title", "+ Title", false, true, .Compose(.Title))
+        button(mut v, "caption", "+ Caption", false, false, .Compose(.Caption))
+    }
+    if s.finish.style.len() != 6 { return }
+    let preset = s.finish.style[5]
+    v.row("edit", ui.Box { h: .Fixed(36.0), align: .Center }) { mut v =>
+        button(mut v, "edit", "Edit text…", false, false, .Compose(.Rewrite))
+        v.spacer("gap", .Fill, .Fixed(1.0))
+        words(mut v, "kind", if preset == 0 { "Title" } else { "Caption" }, 12.0, ui.FACE_MEDIUM, MINT)
+    }
+    v.row("preset", ui.Box { h: .Fixed(34.0), align: .Center, gap: 4.0 }) { mut v =>
+        for i in 0u64..4u64 {
+            let name = match i { 0 => "Title", 1 => "Clean", 2 => "Social", _ => "Minimal" }
+            button(mut v, "preset$i", name, preset == i, false, .StyleText(5, i))
+        }
+    }
+    if preset != 0 { return }
+    for field in 0u64..5u64 {
+        let title = match field { 0 => "Size", 1 => "Color", 2 => "Position", 3 => "Alignment", _ => "Backdrop" }
+        let value = s.finish.style[field]
+        let count = match field { 0 => 7u64, 4 => 2u64, _ => 3u64 }
+        let name = match field {
+            0 => match value { 0 => "Small", 1 => "Standard", 2 => "Display", 3 => "Bold", 4 => "Bold display", 5 => "Headline", _ => "Statistic" }
+            1 => match value { 0 => "White", 1 => "Gray", _ => "Teal" }
+            2 => match value { 0 => "Center", 1 => "Lower third", _ => "Top" }
+            3 => match value { 0 => "Center", 1 => "Left", _ => "Right" }
+            _ => if value == 1 { "On" } else { "Off" }
+        }
+        v.row("style$field", ui.Box { h: .Fixed(30.0), align: .Center, gap: 5.0 }) { mut v =>
+            words(mut v, "name", title, 13.0, ui.FACE_MEDIUM, DIM)
+            v.spacer("gap", .Fill, .Fixed(1.0))
+            stepper(mut v, "previous", "‹", true, .StyleText(field, (value + count - 1) % count))
+            v.row("value", ui.Box { w: .Fixed(104.0), justify: .Center }) { mut v =>
+                words(mut v, "label", name, 13.0, ui.FACE_SEMIBOLD, INK)
+            }
+            stepper(mut v, "next", "›", true, .StyleText(field, (value + 1) % count))
+        }
+    }
+}

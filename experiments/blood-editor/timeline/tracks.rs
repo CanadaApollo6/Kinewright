@@ -1,5 +1,35 @@
 use super::Timeline;
-use kinewright_core::{Document, Operation, Track, TrackKind};
+use kinewright_core::{Document, Operation, Track, TrackId, TrackKind};
+
+pub(super) fn insert_track(
+    doc: &Document,
+    kind: TrackKind,
+) -> Result<(TrackId, Vec<Operation>), String> {
+    let id = doc.next_track_id().map_err(|e| e.to_string())?;
+    let mut operations = vec![Operation::AddTrack {
+        track: Track {
+            id,
+            kind,
+            name: None,
+            clips: Vec::new(),
+            sync_lock: true,
+        },
+    }];
+    if kind == TrackKind::Video {
+        for audio in doc
+            .tracks
+            .iter()
+            .rev()
+            .take_while(|t| t.kind == TrackKind::Audio)
+        {
+            operations.push(Operation::SwapTracks {
+                track: id,
+                other: audio.id,
+            });
+        }
+    }
+    Ok((id, operations))
+}
 
 impl Timeline {
     pub fn track_info(&self, lane: usize, field: u64) -> u64 {
@@ -37,30 +67,7 @@ impl Timeline {
     }
 
     pub fn add_track(&mut self, kind: TrackKind) -> Result<(), String> {
-        let doc = self.editable()?;
-        let id = doc.next_track_id().map_err(|e| e.to_string())?;
-        let mut operations = vec![Operation::AddTrack {
-            track: Track {
-                id,
-                kind,
-                name: None,
-                clips: Vec::new(),
-                sync_lock: true,
-            },
-        }];
-        if kind == TrackKind::Video {
-            for audio in doc
-                .tracks
-                .iter()
-                .rev()
-                .take_while(|t| t.kind == TrackKind::Audio)
-            {
-                operations.push(Operation::SwapTracks {
-                    track: id,
-                    other: audio.id,
-                });
-            }
-        }
+        let (_, operations) = insert_track(self.editable()?, kind)?;
         self.apply(operations, super::NextSelection::Keep)
     }
 

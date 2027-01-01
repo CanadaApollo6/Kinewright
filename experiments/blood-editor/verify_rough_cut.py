@@ -196,7 +196,7 @@ def edit(ui, path, mode):
                     raise SystemExit(f"Cannot send {names}")
         ui.sync()
 
-    log = Path("/out/recovery.log" if mode == "recover" else "player.log")
+    log = Path("/out/recovery.log" if mode == "recover" else "/out/reopen.log" if mode == "finish-export" else "player.log")
 
     def expect(pattern, *names, steps=0, timeout=12):
         offset = log.stat().st_size
@@ -227,6 +227,14 @@ def edit(ui, path, mode):
         time.sleep(.3)
         expect(result, "Return", timeout=60)
         ui.wait(lambda ws: chooser not in ws and not ui.save_dialogs(ws, title), "Dialog remained open")
+
+    if mode == "finish":
+        from verify_finishing import finish
+        finish(ui, key, expect, path)
+        return
+    if mode == "finish-export":
+        choose(["e"], b"Export MP4", path.with_name("master.mp4"), r"Exported /out/master\.mp4")
+        return
 
     after = path.with_name("after.kinewright")
 
@@ -320,7 +328,10 @@ if __name__ == "__main__":
         prepare(project.parent)
     elif sys.argv[1:] == ["check"]:
         check(project)
-    elif sys.argv[1:] in (["edit"], ["projects"], ["recover"], ["close"]):
+    elif sys.argv[1:] == ["finish-check"]:
+        from verify_finishing import check_movie
+        check_movie(project.with_name("master.mp4"))
+    elif sys.argv[1:] in (["finish"], ["finish-export"], ["edit"], ["projects"], ["recover"], ["close"]):
         ui = Display()
         try:
             if sys.argv[1] != "close":

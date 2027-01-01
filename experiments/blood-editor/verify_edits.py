@@ -201,7 +201,10 @@ mode, name = sys.argv[1:]
 source = Path(name)
 original = json.dumps(project((0, 120))).encode()
 copies = [source.with_stem(f"{source.stem} - Edit {i}") for i in range(1, 29)]
-if mode == "prepare":
+if mode == "solids":
+    with source.open("x") as file:
+        json.dump(dict(project((0, 120)), resolution=[640, 360]), file)
+elif mode == "prepare":
     with source.open("xb") as file:
         file.write(original)
 elif mode == "edit":

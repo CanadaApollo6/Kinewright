@@ -1,6 +1,9 @@
 mod files;
+mod grade;
+mod lettering;
 mod recovery;
 mod tracks;
+mod transitions;
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -8,7 +11,7 @@ use std::{
 };
 
 use kinewright_core::{
-    AssetId, ClipContent, ClipId, Command, Document, KeyframeInterpolation,
+    AssetId, Clip, ClipContent, ClipId, Command, Document, KeyframeInterpolation,
     MARKER_COLOR_TOKEN_COUNT, Marker, MarkerId, Operation, TimeCode,
     undo::{Error, History, RetentionPolicy, RoleBounds},
 };
@@ -28,7 +31,17 @@ pub(super) struct Segment {
     pub duration: u64,
     pub lane: u64,
     pub group: u64,
+    pub transition: u64,
     pub name: String,
+}
+
+fn video_clip(document: &Document, id: ClipId) -> Option<&Clip> {
+    document
+        .tracks
+        .iter()
+        .filter(|track| track.kind == kinewright_core::TrackKind::Video)
+        .flat_map(|track| &track.clips)
+        .find(|clip| clip.id == id && clip.sample_audio().is_none())
 }
 
 fn segments(document: &Document) -> Vec<Segment> {
@@ -37,7 +50,7 @@ fn segments(document: &Document) -> Vec<Segment> {
     for (lane, track) in document.tracks.iter().enumerate() {
         for clip in &track.clips {
             let name = match &clip.content {
-                ClipContent::Title(title) => title.text.to_string(),
+                ClipContent::Title(title) => title.text.replace('\n', " "),
                 ClipContent::Composite(_) => "Composite".into(),
                 ClipContent::Solid(_) => "Solid".into(),
                 _ => document
@@ -50,6 +63,10 @@ fn segments(document: &Document) -> Vec<Segment> {
                 start: clip.timeline_start.0 as u64,
                 duration: document.clip_duration(clip).expect("validated clip").0 as u64,
                 lane: lane as u64,
+                transition: clip
+                    .transition_in
+                    .as_ref()
+                    .map_or(0, |t| t.duration.0 as u64),
                 group: clip.link.map_or(0, |link| {
                     *groups.entry(link).or_insert(result.len() as u64 + 1)
                 }),

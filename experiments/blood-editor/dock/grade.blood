@@ -1,0 +1,108 @@
+namespace dock
+
+@derive(Copy, Eq) struct ColorDrag {
+    index: u64
+    x: f32
+    base: i64
+    target: i64
+    submitted: i64
+    pixels: i64 = 0
+    tenths: i64 = 0
+}
+
+@derive(Copy) struct ColorScale { low: i64, high: i64, step: i64, neutral: i64 = 0 }
+
+fn color_scale(index: u64) -> ColorScale {
+    match index {
+        0 => ColorScale { low: -5000, high: 5000, step: 100 }
+        4 => ColorScale { low: 0, high: 10000, step: 100, neutral: 5000 }
+        _ => ColorScale { low: -100, high: 100, step: 1 }
+    }
+}
+
+fn color_value(index: u64, value: i64) -> str {
+    if index == 0 {
+        let sign = if value < 0 { "−" } else { "" }
+        let n = value.abs()
+        "$sign${n / 1000}.${two(((n / 10) % 100).to_u64())}${n % 10}"
+    } else if index == 4 {
+        "${value / 100}.${two((value % 100).to_u64())}%"
+    } else { "$value%" }
+}
+
+fn slide_color(grab: ColorDrag, x: f32, fine: bool) -> ColorDrag {
+    let scale = color_scale(grab.index)
+    let factor = if scale.step == 1 { if fine { 1i64 } else { 10i64 } } else if fine { 10i64 } else { 500i64 }
+    let g = grab
+    g.pixels = (x - g.x).round().to_i64()
+    g.tenths += (g.pixels - grab.pixels) * factor
+    g.target = std.num.clamp<i64>(g.base + g.tenths / 10, scale.low, scale.high)
+    g
+}
+
+fn preview_color(mut s: Editor) needs { Editing } {
+    let .Grading(grab) = s.gesture else { return }
+    if grab.target == grab.submitted { return }
+    if Editing.preview_grade(grab.index, grab.target) == 1 {
+        let g = grab
+        g.submitted = g.target
+        s.gesture = .Grading(g)
+    }
+}
+
+fn commit_color(mut s: Editor, index: u64, value: i64) needs { Editing, Media } {
+    let scale = color_scale(index)
+    let target = std.num.clamp<i64>(value, scale.low, scale.high)
+    let ok = Editing.grade(index, target) == 1
+    finish_setting(mut s, ok)
+}
+
+fn grade_controls(s: Editor, mut v: ui.View<Msg>) {
+    if s.finish.grade.len() == 0 {
+        words(mut v, "empty", if s.selected == 0 { "No clip selected" } else { "Color unavailable" }, 13.0, ui.FACE_MEDIUM, DIM)
+        return
+    }
+    v.row("primary", ui.Box { h: .Fixed(36.0), align: .Center }) { mut v =>
+        words(mut v, "title", "Primary correction", 13.0, ui.FACE_SEMIBOLD, INK)
+        v.spacer("gap", .Fill, .Fixed(1.0))
+        button(mut v, "reset", "Reset all", false, false, .ResetLook)
+    }
+    for index in 0u64..10u64 {
+        let scale = color_scale(index)
+        let name = match index {
+            0 => "Exposure", 1 => "Temperature", 2 => "Tint", 3 => "Contrast", 4 => "Pivot"
+            5 => "Blacks", 6 => "Shadows", 7 => "Highlights", 8 => "Whites", _ => "Saturation"
+        }
+        let value = match s.gesture {
+            .Grading(g) if g.index == index => g.target
+            _ => s.finish.grade[index]
+        }
+        let active = s.gesture is .Grading(grab) && grab.index == index
+        v.row("grade$index", ui.Box { h: .Fixed(34.0), gap: 3.0, align: .Center }) { mut v =>
+            words(mut v, "label", name, 12.0, ui.FACE_MEDIUM, DIM)
+            v.spacer("gap", .Fill, .Fixed(1.0))
+            stepper(mut v, "less", "−", value > scale.low, .Look(index, value - scale.step))
+            let style = v.style(ui.Style {
+                bg: .Some(ink(if active { 0x24413C } else { WELL })), radius: 5.0, hover_bg: .Some(ink(0x273136))
+            })
+            v.stack("value", ui.Box { w: .Fixed(84.0), h: .Fixed(28.0), style }) { mut v =>
+                let fraction = (value - scale.low).to_f32() / (scale.high - scale.low).to_f32()
+                let mid = 42.0
+                let end = 3.0 + 78.0 * fraction
+                rect(mut v, 3.0, 24.0, 78.0, 2.0, 0x353942, 1.0)
+                rect(mut v, std.num.min(mid, end), 24.0, (end - mid).abs(), 2.0, MINT, 1.0)
+                let label = color_value(index, value)
+                write(mut v, label, mid - label.len.to_f32() * 3.5, 0.0, 80.0, 24.0, 12.0, ui.FACE_MONO, if value == scale.neutral { INK } else { MINT })
+            }
+            v.on_input { move e => match e.kind {
+                .Down { button: .Left, .. } => .Send(.GrabColor(index, e.x))
+                .Move if active => .Send(.ChangeColor(e.x, e.mods.shift, false))
+                .Up { button: .Left } => .Send(.ChangeColor(e.x, e.mods.shift, true))
+                .Cancel => .Send(.Abort)
+                _ => .Pass
+            } }
+            stepper(mut v, "more", "+", value < scale.high, .Look(index, value + scale.step))
+            stepper(mut v, "reset", "Reset", value != scale.neutral, .Look(index, scale.neutral))
+        }
+    }
+}

@@ -42,6 +42,16 @@ extern service Media {
 }
 
 extern service Editing {
+    fn title_text(mut dst: [u8]) -> u64 = "kw_title_text"
+    fn title_style(field: u64) -> i64 = "kw_title_style"
+    fn write_text(at: u64, duration: u64, preset: u64, text: [u8]) -> u64 = "kw_write_text"
+    fn style_text(field: u64, value: u64) -> u64 = "kw_style_text"
+    fn transition(part: u64) -> i64 = "kw_transition"
+    fn set_transition(kind: u64, frames: u64) -> u64 = "kw_set_transition"
+    fn grade_values(mut dst: [i64]) -> u64 = "kw_grade_values"
+    fn preview_grade(field: u64, value: i64) -> u64 = "kw_preview_grade"
+    fn grade(field: u64, value: i64) -> u64 = "kw_grade"
+    fn reset_grade() -> u64 = "kw_reset_grade"
     fn gain_at(frame: u64) -> i64 = "kw_gain_at"
     fn gain_point(from: u64, at: u64, value: i64, commit: u64) -> u64 = "kw_gain_point"
     fn clear_gain_preview() = "kw_clear_gain_preview"
@@ -101,7 +111,10 @@ extern service Projects {
     Split, TrimIn, TrimOut, MoveTo, Slip(Direction), Roll(Direction),
     Delete, RippleDelete, Cut, Copy, Paste, Append, AddMarker, RemoveMarker, Undo, Redo
 }
-@derive(Copy, Eq) enum Msg {
+enum Msg {
+    Finish, FinishPage(FinishTab), Compose(TextMode), Typed(u64, str), AddLine, RemoveLine(u64), Write, TextLength(i64),
+    StyleText(u64, u64), Transition(u64, u64), Look(u64, i64), ResetLook,
+    GrabColor(u64, f32), ChangeColor(f32, bool, bool)
     FocusKeys(Property), ToggleKey(Property), Timing, JumpKey(u64), PickKey(f32, bool, bool), SelectKeys, SlideKey(f32, bool), NudgeKey(i64),
     GrabGain(Fader, bool), ChangeGain(ui.canvas.Pt, bool, bool),
     GrabPoint(CurveDrag), Bend(ui.canvas.Pt, bool),
@@ -115,7 +128,7 @@ extern service Projects {
     Tracks, Track(u64, u64), TrackPage(u64), ToggleClip(u64), AllClips, Relink,
     Browse(Browse), Apply(Change), Deselect, Save, Cancel, Discard
 }
-struct Segment { lane: u64, start: u64, span: u64, label: str, group: u64 = 0, picked: bool = false }
+struct Segment { lane: u64, start: u64, span: u64, label: str, group: u64 = 0, picked: bool = false, transition: u64 = 0 }
 @derive(Copy, Eq) struct Grab { hit: u64, grip: Grip, x: f32, unit: f32, frame: u64 }
 @derive(Copy, Eq) enum Gesture {
     Idle
@@ -125,6 +138,7 @@ struct Segment { lane: u64, start: u64, span: u64, label: str, group: u64 = 0, p
     Boxing(KeyBox)
     Bending(CurveDrag)
     Mixing(Fader)
+    Grading(ColorDrag)
     Panning(f32)
     Armed(Grab, bool)
     Moving(Grab, DropTarget, f32)
@@ -138,6 +152,7 @@ struct Editor {
     den: u64
     rows: Vec<Lane> = []
     mixer: bool = false
+    finish: Finishing = Finishing {}
     track_page: u64 = 0
     segments: Vec<Segment>
     bands: Vec<Band> = []
@@ -186,7 +201,7 @@ fn read_segments(rows: Vec<Lane>) -> Vec<Segment> needs { Media } {
     for i in 0u64..rows.len() { display.set(rows[i].index, i) ?? () }
     let segments = Vec.new<Segment>()
     for i in 0u64..Media.clips() {
-        segments.push(Segment { lane: display[Media.clip(i, 0)], start: Media.clip(i, 1), span: Media.clip(i, 2), group: Media.clip(i, 3), picked: Media.clip(i, 4) == 1, label: label(i + 1) })
+        segments.push(Segment { lane: display[Media.clip(i, 0)], start: Media.clip(i, 1), span: Media.clip(i, 2), group: Media.clip(i, 3), picked: Media.clip(i, 4) == 1, transition: Media.clip(i, 5), label: label(i + 1) })
     }
     move segments
 }
@@ -214,7 +229,25 @@ fn load() -> Editor needs { Media, Library, Projects } {
 }
 
 fn on(mut s: Editor, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    s.pending = .Some(msg)
+    if msg is .Typed(i, value) {
+        if s.finish.mode != .Idle && i < s.finish.lines.len() {
+            s.finish.lines[i] = value.clone()
+            s.notice = ""
+        }
+        return move cmds
+    }
+    if msg is .Compose(mode) && s.gesture == .Idle && !s.closing && !s.recovery && s.job == .Idle {
+        if mode == .Rewrite && s.finish.style.len() == 0 { return move cmds }
+        s.finish.lines = split_lines(if mode == .Rewrite { s.finish.text } else { "" })
+        s.finish.length = fps(s) * (if mode == .Caption { 2u64 } else { 3u64 })
+        s.finish.mode = mode
+        cmds.focus(line_key(0))
+    }
+    if msg is .AddLine && s.finish.mode != .Idle && s.finish.lines.len() < 512 {
+        cmds.focus(line_key(s.finish.lines.len()))
+        s.finish.lines.push("")
+    }
+    s.pending = .Some(move msg)
     move cmds
 }
 
@@ -359,7 +392,7 @@ fn drag(mut s: Editor, x: f32, snap: bool) {
 
 fn release(mut s: Editor, x: f32, snap: bool) needs { Editing, Media, Library } {
     drag(mut s, x, snap)
-    if s.gesture is .Adjusting(_) || s.gesture is .Retiming(_) || s.gesture is .Boxing(_) || s.gesture is .Bending(_) || s.gesture is .Mixing(_) { return }
+    if s.gesture is .Adjusting(_) || s.gesture is .Retiming(_) || s.gesture is .Boxing(_) || s.gesture is .Bending(_) || s.gesture is .Mixing(_) || s.gesture is .Grading(_) { return }
     let gesture = s.gesture
     s.gesture = .Idle
     match gesture {
@@ -380,13 +413,15 @@ fn release(mut s: Editor, x: f32, snap: bool) needs { Editing, Media, Library } 
             if resume { Media.play() }
         }
         .Scrub(resume) => if resume { Media.play() }
-        .Idle | .Panning(_) | .Adjusting(_) | .Retiming(_) | .Boxing(_) | .Bending(_) | .Mixing(_) => {}
+        .Idle | .Panning(_) | .Adjusting(_) | .Retiming(_) | .Boxing(_) | .Bending(_) | .Mixing(_) | .Grading(_) => {}
     }
 }
 
-fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Projects, Library, Jobs } {
-    let .Some(msg) = s.pending else { return true }
-    s.pending = .None
+fn dispatch(mut s: Editor, msg: Msg) -> bool needs { Media, Editing, Projects, Library, Jobs } {
+    if s.finish.mode != .Idle && !(msg is .Compose(_)) {
+        compose_input(mut s, msg)
+        return true
+    }
     if s.job != .Idle {
         if s.job is .Stopping(_) { return true }
         if msg is .StopJob || msg is .Deselect {
@@ -404,6 +439,7 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Projects, Library, Jo
             .SourceSeek(_, _) if s.source => {}
             .Overview(_, _) if s.gesture is .Panning(_) => {}
             .SlideKey(_, _) if s.gesture is .Retiming(_) || s.gesture is .Boxing(_) => {}
+            .ChangeColor(_, _, _) if s.gesture is .Grading(_) => {}
             .ChangeGain(_, _, _) if s.gesture is .Mixing(_) => {}
             .Bend(_, _) if s.gesture is .Bending(_) => {}
             .Adjust(_, _, _) if s.gesture is .Adjusting(_) => {}
@@ -435,6 +471,9 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Projects, Library, Jo
         }
     }
     match msg {
+        .Finish | .FinishPage(_) | .Compose(_) | .StyleText(_, _) | .Transition(_, _)
+        | .Look(_, _) | .ResetLook | .GrabColor(_, _) | .ChangeColor(_, _, _) => finishing_input(mut s, msg)
+        .Write | .Typed(_, _) | .AddLine | .RemoveLine(_) | .TextLength(_) => {}
         .ToggleClip(hit) => {
             Editing.toggle_clip(hit)
             sync_selection(mut s)
@@ -444,6 +483,7 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Projects, Library, Jo
             sync_selection(mut s)
         }
         .Tracks => {
+            s.finish.tab = .Closed
             show_program(mut s)
             s.inspector.shown = false
             s.inspector.picked = KeySelection {}
@@ -472,6 +512,7 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Projects, Library, Jo
             s.notice = if s.refused { label(Media.clips() + 1) } else { "" }
         }
         .Inspect => {
+            s.finish.tab = .Closed
             s.mixer = false
             show_program(mut s)
             s.bin.shown = false
@@ -618,6 +659,7 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Projects, Library, Jo
         .Release(x, snap) => release(mut s, x, snap)
         .Abort => {}
         .Browse(action) => {
+            s.finish.tab = .Closed
             if action == .Toggle && !s.bin.shown { refresh_bin(mut s) }
             s.mixer = false
             if action == .Toggle { s.inspector.shown = false; s.inspector.picked = KeySelection {} }
@@ -625,6 +667,7 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Projects, Library, Jo
         }
         .Apply(.Append) if !can_append(s) => return true
         .Apply(change) => { let at = s.at; apply(mut s, change, at) }
+        .Deselect if s.finish.tab != .Closed => s.finish.tab = .Closed
         .Deselect if s.mixer => s.mixer = false
         .Deselect if s.source => show_program(mut s)
         .Deselect if s.inspector.picked.frames.len() > 0 => { s.inspector.picked = KeySelection {}; s.notice = "" }
@@ -696,6 +739,12 @@ fn run() -> u8 needs { Media, Editing, Projects, Library, Jobs, ui.WindowHost } 
                 drag(mut s, x, !ui.engine.mac_mods(ev.get(i).mods).shift)
                 w.invalidate()
             }
+            if ev.get(i).kind == ui.engine.EV_QUIT && s.finish.mode != .Idle {
+                s.notice = "Apply or cancel the text edit"
+                s.refused = true
+                w.invalidate()
+                continue
+            }
             if ev.get(i).kind == ui.engine.EV_QUIT && s.job != .Idle {
                 if s.job is .Stopping(_) { continue }
                 if s.job == .Importing { Jobs.cancel() }
@@ -713,7 +762,8 @@ fn run() -> u8 needs { Media, Editing, Projects, Library, Jobs, ui.WindowHost } 
                 continue
             }
             if !sh.route_event_with(ev.get(i), mut w, mut s, draw, on) { return 0u8 }
-            if s.pending is .Some(msg) {
+            let pending = std.mem.replace(mut s.pending, Option<Msg>.None)
+            if pending is .Some(msg) {
                 let at = s.at
                 let playing = s.playing
                 let selected = s.selected
@@ -721,11 +771,14 @@ fn run() -> u8 needs { Media, Editing, Projects, Library, Jobs, ui.WindowHost } 
                 let source = s.source
                 let inspecting = s.inspector.shown
                 let picked = s.inspector.picked.frames.len()
-                if !dispatch(mut s) { return 0u8 }
+                if !dispatch(mut s, msg) { return 0u8 }
                 w.invalidate()
                 if msg is .Save || msg is .SaveAs || msg is .Switch(_) || msg is .Discard || msg is .Recovery(_) { let _ = sh.set_title("Kinewright   /   ${s.project}   ·   Blood") }
                 if !(msg is .Browse(.Toggle)) { start = false }
                 if msg is .Save || msg is .SaveAs || msg is .Switch(_) || msg is .Discard || msg is .Recovery(_) || msg is .Files || msg is .Cancel { break }
+                if msg is .Finish || msg is .FinishPage(_) || msg is .Compose(_) || msg is .Write
+                    || msg is .AddLine || msg is .RemoveLine(_) || msg is .StyleText(_, _) || msg is .Transition(_, _)
+                    || msg is .ChangeColor(_, _, true) || msg is .Look(_, _) || msg is .ResetLook { break }
                 if inspecting != s.inspector.shown || s.selected != selected || source != s.source || viewport != s.viewport
                     || msg is .ChangeGain(_, _, true) || msg is .GrabGain(_, _) || msg is .Abort || msg is .Deselect
                     || msg is .Tracks || msg is .Track(_, _) || msg is .TrackPage(_) || msg is .AllClips || msg is .ToggleClip(_)
@@ -751,6 +804,7 @@ fn run() -> u8 needs { Media, Editing, Projects, Library, Jobs, ui.WindowHost } 
             w.invalidate()
         }
         if s.gesture is .Adjusting(_) { preview(mut s) }
+        if s.gesture is .Grading(_) { preview_color(mut s) }
         if s.gesture is .Bending(_) && preview_curve(mut s) { w.invalidate() }
         let at = Media.position(); let playing = Media.playing() == 1u64; let failed = Media.failed() == 1u64
         if s.at != at || s.playing != playing || s.failed != failed {

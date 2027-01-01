@@ -29,7 +29,7 @@ fn words(mut v: ui.View<Msg>, key: str, txt: str, pt: f32, face: u8, rgb: u32) {
     v.text(key, txt, v.style(ui.Style { color: .Some(ink(rgb)), font: ui.Font.sized(pt, face) }))
 }
 
-fn button(mut v: ui.View<Msg>, key: str, txt: str, accent: bool, primary: bool, msg: Msg) {
+fn button(mut v: ui.View<Msg>, key: str, txt: str, accent: bool, primary: bool, move msg: Msg) {
     let bg = if primary { MINT } else if accent { 0x24413C } else { 0x27292F }
     let color = if primary { 0x0A241F } else if accent { MINT } else { INK }
     let style = v.style(ui.Style {
@@ -39,12 +39,12 @@ fn button(mut v: ui.View<Msg>, key: str, txt: str, accent: bool, primary: bool, 
         pad: ui.Insets.xy(if primary { 20.0 } else { 11.0 }, 7.0),
         font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
     })
-    v.button_styled(key, txt, style, msg)
+    v.button_styled(key, txt, style, move msg)
 }
 
-fn tool(mut v: ui.View<Msg>, key: str, txt: str, enabled: bool, msg: Msg) {
+fn tool(mut v: ui.View<Msg>, key: str, txt: str, enabled: bool, move msg: Msg) {
     if enabled {
-        button(mut v, key, txt, false, false, msg)
+        button(mut v, key, txt, false, false, move msg)
     } else {
         v.text(key, txt, v.style(ui.Style {
             color: .Some(ink(0x797E8B)), pad: ui.Insets.xy(11.0, 7.0),
@@ -136,7 +136,7 @@ fn header(s: Editor, mut v: ui.View<Msg>, width: f32) {
             rect(mut v, 12.0, 1.0, 4.0, 6.0, MINT, 1.5)
             rect(mut v, 12.0, 13.0, 4.0, 6.0, MINT, 1.5)
         }
-        if width >= 810.0 { words(mut v, "brand", "Kinewright", 14.0, ui.FACE_SEMIBOLD, INK) }
+        if width >= 890.0 { words(mut v, "brand", "Kinewright", 14.0, ui.FACE_SEMIBOLD, INK) }
         let available = !s.closing && !s.recovery && s.job == .Idle
         if available { button(mut v, "files", "File", s.files, false, .Files) }
         if s.dirty { words(mut v, "changed", "●", 10.0, ui.FACE_MEDIUM, MINT) }
@@ -146,12 +146,13 @@ fn header(s: Editor, mut v: ui.View<Msg>, width: f32) {
             words(mut v, "name", message, 13.0, ui.FACE_MEDIUM, tone)
         }
         if available {
+            button(mut v, "finish", "Finish", s.finish.tab != .Closed, false, .Finish)
             button(mut v, "mix", "Tracks", s.mixer, false, .Tracks)
             button(mut v, "inspector", "Inspector", s.inspector.shown, false, .Inspect)
             button(mut v, "import", "Import…", false, false, .Import)
             button(mut v, "media", "Media", s.bin.shown, false, .Browse(.Toggle))
         }
-        if width >= 960.0 {
+        if width >= 1060.0 {
             words(mut v, "res", "${s.width} × ${s.height}", 12.0, ui.FACE_MONO, DIM)
             words(mut v, "fps", rate_label(s), 12.0, ui.FACE_MEDIUM, DIM)
         }
@@ -362,6 +363,10 @@ fn timeline(s: Editor, mut v: ui.View<Msg>, width: f32, height: f32) {
                 } else {
                     rect(mut v, x, y, cw, lane - 2.0, color, 3.0)
                 }
+                if c.transition > 0 && lane > 10.0 {
+                    let stop = std.num.min(x + cw, frame_x(r, c.start + c.transition, w))
+                    if stop > x { rect(mut v, x, y + 2.0, stop - x, 3.0, 0xFFD08D, 1.0) }
+                }
                 if handle > 0.0 && lane > 8.0 {
                     rect(mut v, x, y, handle, lane - 2.0, MINT, 2.0)
                     rect(mut v, x + cw - handle, y, handle, lane - 2.0, MINT, 2.0)
@@ -423,8 +428,16 @@ fn draw(s: Editor, mut v: ui.View<Msg>) {
         export_view(s, mut v)
         return
     }
+    if s.finish.mode != .Idle {
+        composer(s, mut v)
+        return
+    }
     let th = std.num.min<f32>(h * 0.33, 35.0 * s.rows.len().to_f32() + 35.0)
     v.col("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ink(RAIL)) }) }) { mut v =>
+        v.key(.Char { ch: 'f' }, ui.Mods {}, .Finish)
+        v.key(.Char { ch: 't' }, ui.Mods { cmd: true }, .Compose(.Title))
+        v.key(.Char { ch: 't' }, ui.Mods { cmd: true, shift: true }, .Compose(.Caption))
+        v.key(.Char { ch: 'T' }, ui.Mods { cmd: true, shift: true }, .Compose(.Caption))
         v.key(.Space, ui.Mods {}, .Toggle)
         v.key(.Left, ui.Mods {}, .Back)
         v.key(.Right, ui.Mods {}, .Forward)
@@ -510,7 +523,10 @@ fn draw(s: Editor, mut v: ui.View<Msg>) {
             if s.bin.shown { media_bin(s, mut v, bw, ph) }
             if s.mixer { track_editor(s, mut v, ph) }
             else if s.source { source_monitor(s, mut v, w - bw, ph) }
-            else if s.inspector.shown {
+            else if s.finish.tab != .Closed {
+                program(s, mut v, w - FINISH_WIDTH, ph)
+                finish_panel(s, mut v, ph)
+            } else if s.inspector.shown {
                 canvas(s, mut v, w - PANEL, ph)
                 inspector(s, mut v, ph)
             } else { program(s, mut v, w - bw, ph) }

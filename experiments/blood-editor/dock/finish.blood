@@ -1,0 +1,156 @@
+namespace dock
+
+const FINISH_WIDTH: f32 = 326.0
+@derive(Copy, Eq) enum FinishTab { Closed, Text, Transition, Color }
+@derive(Copy, Eq) enum TextMode { Idle, Title, Caption, Rewrite }
+
+struct Finishing {
+    tab: FinishTab = .Closed
+    mode: TextMode = .Idle
+    lines: Vec<str> = []
+    text: str = ""
+    length: u64 = 1
+    style: Vec<u64> = []
+    transition: i64 = -1
+    frames: u64 = 0
+    grade: Vec<i64> = []
+}
+
+fn read_finishing(mut s: Editor) needs { Editing } {
+    s.finish.style = []
+    s.finish.grade = []
+    s.finish.transition = -1
+    if s.finish.tab == .Closed || s.selected == 0 { return }
+    match s.finish.tab {
+        .Text => {
+            for field in 0u64..6u64 {
+                let value = Editing.title_style(field)
+                if value < 0 { s.finish.style = []; break }
+                s.finish.style.push(value.to_u64())
+            }
+            if s.finish.style.len() == 6 { s.finish.text = full_text() }
+        }
+        .Transition => {
+            s.finish.transition = Editing.transition(0)
+            let length = s.segments[s.selected - 1].span
+            s.finish.frames = if s.finish.transition > 0 { Editing.transition(1).to_u64() }
+                else { std.num.min(length, std.num.max<u64>(1, fps(s) / 2)) }
+        }
+        .Color => {
+            let raw = std.buf.filled<i64>(10, 0)
+            let dst = std.buf.slice_mut<i64>(mut raw, 0, 10)
+            if Editing.grade_values(mut dst) == 1 {
+                for i in 0u64..10u64 { s.finish.grade.push(dst[i]) }
+            }
+        }
+        .Closed => {}
+    }
+}
+
+fn open_finish(mut s: Editor, page: FinishTab) needs { Editing, Media } {
+    show_program(mut s)
+    s.mixer = false
+    s.inspector.shown = false
+    s.inspector.picked = KeySelection {}
+    s.bin.shown = false
+    s.finish.tab = page
+    s.notice = ""
+    read_finishing(mut s)
+}
+
+fn finishing_input(mut s: Editor, msg: Msg) needs { Editing, Media, Library } {
+    match msg {
+        .Finish => open_finish(mut s, if s.finish.tab == .Closed { .Text } else { .Closed })
+        .FinishPage(page) => open_finish(mut s, page)
+        .Compose(_) => {
+            open_finish(mut s, .Text)
+            if s.playing { Media.seek(s.at) }
+        }
+        .StyleText(field, value) => finish_edit(mut s, Editing.style_text(field, value))
+        .Transition(kind, frames) => finish_edit(mut s, Editing.set_transition(kind, frames))
+        .Look(field, value) => commit_color(mut s, field, value)
+        .ResetLook => finish_setting(mut s, Editing.reset_grade() == 1)
+        .GrabColor(index, x) => {
+            if index >= s.finish.grade.len() { return }
+            let value = s.finish.grade[index]
+            if s.playing { Media.seek(s.at) }
+            s.gesture = .Grading(ColorDrag { index, x, base: value, target: value, submitted: value })
+        }
+        .ChangeColor(x, fine, done) => if s.gesture is .Grading(g) {
+            let next = slide_color(g, x, fine)
+            if done {
+                if next.target == g.base { abort_gesture(mut s) }
+                else { s.gesture = .Idle; commit_color(mut s, g.index, next.target) }
+            } else { s.gesture = .Grading(next) }
+        }
+        _ => {}
+    }
+}
+
+fn finish_edit(mut s: Editor, result: u64) needs { Editing, Media, Library } {
+    s.refused = result == 0
+    s.notice = if s.refused { label(Media.clips() + 1) } else { "" }
+    if s.refused { return }
+    refresh(mut s)
+    s.viewport = follow_view(s.viewport, s.duration, s.at)
+}
+
+fn finish_panel(s: Editor, mut v: ui.View<Msg>, height: f32) {
+    let style = v.style(ui.Style { bg: .Some(ink(0x15161B)), pad: ui.Insets.xy(12.0, 0.0), clip_children: true })
+    v.col("finish-panel", ui.Box { w: .Fixed(FINISH_WIDTH), h: .Fixed(height), style }) { mut v =>
+        let page = s.finish.tab
+        v.row("tabs", ui.Box { h: .Fixed(44.0), gap: 6.0, align: .Center }) { mut v =>
+            button(mut v, "text", "Text", page == .Text, false, .FinishPage(.Text))
+            button(mut v, "transition", "Transition", page == .Transition, false, .FinishPage(.Transition))
+            button(mut v, "color", "Color", page == .Color, false, .FinishPage(.Color))
+        }
+        if s.selected != 0 && height >= 300.0 {
+            v.row("clip", ui.Box { h: .Fixed(28.0), align: .Center }) { mut v =>
+                words(mut v, "name", ui.tokens.fit(s.segments[s.selected - 1].label, 36, .Middle), 12.0, ui.FACE_SEMIBOLD, DIM)
+            }
+        }
+        match page {
+            .Text => v.scroll("text-controls", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v => text_tools(s, mut v) }
+            .Transition => v.scroll("transition-controls", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v => transition_tools(s, mut v) }
+            .Color => v.scroll("color-controls", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v => grade_controls(s, mut v) }
+            .Closed => {}
+        }
+    }
+}
+
+fn transition_tools(s: Editor, mut v: ui.View<Msg>) {
+    if s.finish.transition < 0 {
+        words(mut v, "empty", "No video clip selected", 13.0, ui.FACE_MEDIUM, DIM)
+        return
+    }
+    let current = s.finish.transition.to_u64()
+    let frames = s.finish.frames
+    let limit = s.segments[s.selected - 1].span
+    v.row("duration", ui.Box { h: .Fixed(36.0), align: .Center, gap: 3.0 }) { mut v =>
+        if current == 0 {
+            words(mut v, "none", "No transition", 12.0, ui.FACE_MEDIUM, DIM)
+        } else {
+            stepper(mut v, "less", "−", frames > 1, .Transition(current, frames - 1))
+            words(mut v, "length", "$frames f", 12.0, ui.FACE_MONO, INK)
+            stepper(mut v, "more", "+", frames < limit, .Transition(current, frames + 1))
+            v.spacer("gap", .Fill, .Fixed(1.0))
+            button(mut v, "remove", "Remove", false, false, .Transition(0, 0))
+        }
+    }
+    v.row("fade", ui.Box { h: .Fixed(34.0), align: .Center, gap: 5.0 }) { mut v =>
+        button(mut v, "cross", "Crossfade", current == 1, false, .Transition(1, frames))
+        button(mut v, "black", "Black", current == 2, false, .Transition(2, frames))
+        button(mut v, "white", "White", current == 3, false, .Transition(3, frames))
+    }
+    for group in 0u64..3u64 {
+        let name = match group { 0 => "Push from", 1 => "Slide from", _ => "Wipe from" }
+        words(mut v, "label$group", name, 12.0, ui.FACE_SEMIBOLD, DIM)
+        v.row("family$group", ui.Box { h: .Fixed(33.0), align: .Center, gap: 4.0 }) { mut v =>
+            for edge in 0u64..4u64 {
+                let direction = match edge { 0 => "Left", 1 => "Right", 2 => "Top", _ => "Bottom" }
+                let index = 4 + group * 4 + edge
+                button(mut v, "from$edge", direction, current == index, false, .Transition(index, frames))
+            }
+        }
+    }
+}

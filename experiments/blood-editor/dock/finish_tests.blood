@@ -1,0 +1,22 @@
+namespace dock
+
+test "title lines keep Unicode, empty rows and terminal breaks through editing" {
+    let value = "東京\n\nSous-titres — été 🎬\n"
+    let split = split_lines(value)
+    assert split.len() == 4 && split[0] == "東京" && split[3] == ""
+    assert combine_lines(split) == value
+    assert split_lines("").len() == 1
+}
+
+test "color drags count new motion at the current precision and clamp at both stops" {
+    let exposure = ColorDrag { index: 0, x: 20.0, base: 0, target: 0, submitted: 0 }
+    let coarse = slide_color(exposure, 40.0, false)
+    let fine = slide_color(coarse, 44.0, true)
+    assert coarse.target == 1000 && fine.target == 1004
+    assert slide_color(fine, 44.0, false) == fine
+    assert slide_color(fine, 400.0, false).target == 5000
+    assert slide_color(fine, -400.0, false).target == -5000
+    assert color_value(0, -4) == "−0.004" && color_value(4, 5012) == "50.12%"
+    let tint = ColorDrag { index: 2, x: 0.0, base: 0, target: 0, submitted: 0 }
+    assert slide_color(slide_color(tint, 7.0, true), 10.0, true).target == 1
+}

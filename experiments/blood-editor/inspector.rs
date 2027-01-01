@@ -729,6 +729,17 @@ fn store(
     Ok(operations)
 }
 
+pub(super) fn next_effect_id(doc: &Document) -> Result<EffectId, &'static str> {
+    doc.every_clip()
+        .flat_map(|clip| &clip.effects)
+        .map(|effect| effect.id.0)
+        .max()
+        .unwrap_or(0)
+        .checked_add(1)
+        .map(EffectId)
+        .ok_or("No effect IDs left")
+}
+
 fn prepare(
     doc: &Document,
     clip: ClipId,
@@ -771,13 +782,7 @@ fn prepare(
         }
         effect.id
     } else {
-        let last = doc
-            .every_clip()
-            .flat_map(|clip| &clip.effects)
-            .map(|effect| effect.id.0)
-            .max()
-            .unwrap_or(0);
-        let id = EffectId(last.checked_add(1).ok_or("No effect IDs left")?);
+        let id = next_effect_id(doc)?;
         let descriptor = effect_descriptor(name).ok_or(UNAVAILABLE)?;
         let parameters = descriptor
             .parameters
