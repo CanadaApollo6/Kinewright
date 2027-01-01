@@ -389,6 +389,7 @@ enum Control {
         Option<kinewright_core::LegacyMediaGrant>,
         Issued,
     ),
+    SwitchPicture(Arc<Document>, kinewright_core::LegacyMediaGrant, Issued),
     RefuseDocument(Issued),
     SetCertified(Arc<crate::owned_io::PlaybackInputs>, Issued),
     /// CC4 2.4: the engine's content-addressed lattice table gained entries,
@@ -435,6 +436,7 @@ impl Control {
     const fn issued(&self) -> Option<Issued> {
         match self {
             Self::SetDocument(_, _, issued)
+            | Self::SwitchPicture(_, _, issued)
             | Self::RefuseDocument(issued)
             | Self::SetCertified(_, issued)
             | Self::Play(_, issued)
@@ -513,6 +515,40 @@ impl SessionMedia {
             .pick_model_part(document, at, clip, pixel)?;
         grant.check()?;
         Ok(result)
+    }
+
+    /// Switch the playing picture in a legacy session without disturbing audio.
+    ///
+    /// Callers must supply a document from a validated `plan_angle_switch(CutHere)`
+    /// that keeps assets, duration, fps, and audio unchanged. Non-legacy or unbound
+    /// sessions are ignored; revoked legacy grants refuse playback.
+    pub fn switch_picture(&self, doc: Arc<Document>) {
+        let MediaAuthority::Legacy(grant) = &self.authority else {
+            return;
+        };
+        if grant.check().is_err() {
+            self.refuse_document();
+            return;
+        }
+        let grant = grant.clone();
+        let control = {
+            let mut current = self
+                .document
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut export_document = self
+                .export_document
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut coalesced = self.coalesced();
+            if coalesced.bound_authority != Some(SceneAuthority::Legacy(grant.identity())) {
+                return;
+            }
+            *current = Arc::clone(&doc);
+            *export_document = Arc::clone(&doc);
+            coalesced.switch_picture(doc, grant)
+        };
+        self.send_issued(control);
     }
 
     fn refuse_document(&self) {
@@ -1998,6 +2034,21 @@ impl Coalesced {
         Control::SetDocument(doc, grant, issued)
     }
 
+    fn switch_picture(
+        &mut self,
+        doc: Arc<Document>,
+        grant: kinewright_core::LegacyMediaGrant,
+    ) -> Control {
+        self.bound_document = Some(Arc::downgrade(&doc));
+        self.bound_authority = Some(SceneAuthority::Legacy(grant.identity()));
+        self.certified_scene = None;
+        let issued = self.control();
+        #[cfg(test)]
+        self.log
+            .push((issued.stamp, Call::SwitchPicture(doc.duration.0)));
+        Control::SwitchPicture(doc, grant, issued)
+    }
+
     fn play(&mut self, from: TimeCode, clock: &SharedClock) -> Control {
         clock.set_frame(from);
         let issued = self.control();
@@ -2046,6 +2097,7 @@ impl Coalesced {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Call {
     Document(i64),
+    SwitchPicture(i64),
     Play(TimeCode),
     Pause,
     Seek(TimeCode),
@@ -3603,18 +3655,24 @@ impl Worker {
     /// post nothing, never relabelled), except that a seek issued before a
     /// pause decides where that pause rests.
     fn take_requests_before(&mut self, issued: Issued) -> Option<Request> {
+        self.take_requests_before_eos(issued).0
+    }
+
+    fn take_requests_before_eos(&mut self, issued: Issued) -> (Option<Request>, bool) {
         let mut coalesced = self.lock_coalesced();
         let before = |slot: &mut Option<Request>| {
             slot.take_if(|request| request.controls_before < issued.index)
         };
         let (seek, frame) = (before(&mut coalesced.seek), before(&mut coalesced.frame));
+        let predates_eos =
+            seek.is_some() && coalesced.seek_eos_generation != coalesced.eos_generation;
         drop(coalesced);
         for request in seek.iter().chain(&frame) {
             self.handled = self.handled.max(request.stamp);
             #[cfg(test)]
             self.faults.superseded.fetch_add(1, Ordering::Relaxed);
         }
-        seek
+        (seek, predates_eos)
     }
 
     #[allow(
@@ -3642,6 +3700,9 @@ impl Worker {
                 self.inputs = None;
                 self.legacy_media = grant.filter(|grant| grant.check().is_ok());
                 self.set_document(self.legacy_media.is_some().then_some(doc), issued.stamp);
+            }
+            Control::SwitchPicture(doc, grant, issued) => {
+                self.switch_picture(doc, &grant, issued);
             }
             Control::RefuseDocument(issued) => {
                 self.take_requests_before(issued);
@@ -4038,6 +4099,76 @@ impl Worker {
             self.install_mix_meters(meters);
         }
         true
+    }
+
+    fn switch_picture(
+        &mut self,
+        doc: Arc<Document>,
+        grant: &kinewright_core::LegacyMediaGrant,
+        issued: Issued,
+    ) {
+        let (seek, seek_predates_eos) = self.take_requests_before_eos(issued);
+        self.apply_control(issued);
+        if let Err(error) = grant.check() {
+            self.fail(error);
+            return;
+        }
+        if self.inputs.is_some()
+            || self.legacy_media.as_ref() != Some(grant)
+            || self.document_refused
+        {
+            return;
+        }
+        self.document = doc;
+        self.generation += 1;
+        self.rebind_lut_library();
+        if let Some(seek) = seek {
+            let raced_eos = self.resume_after_eos && seek_predates_eos;
+            if self.playing || self.waiting_play.is_some() || raced_eos {
+                self.start_playback(seek.at, issued.stamp);
+            } else {
+                self.clock.set_frame(seek.at);
+                self.emit(MediaEvent::Position(seek.at));
+                self.post_resting(seek.at, issued.stamp);
+            }
+            return;
+        }
+        if !self.playing {
+            let at = if let Some((from, _)) = self.waiting_play {
+                self.waiting_play = Some((from, issued.stamp));
+                from
+            } else {
+                self.clock.position()
+            };
+            self.post_resting(at, issued.stamp);
+            return;
+        }
+        let audio_error = self
+            .audio
+            .as_ref()
+            .is_some_and(|audio| audio.error_flag.load(Ordering::Acquire));
+        if audio_error {
+            self.pause();
+            self.post_resting(self.clock.position(), issued.stamp);
+            return;
+        }
+        let seek_pending = self.lock_coalesced().seek.is_some();
+        if !seek_pending && self.programme_ended() {
+            self.stop_at_end();
+            self.post_resting(self.document.duration, issued.stamp);
+            return;
+        }
+        let position = self
+            .applied_position()
+            .unwrap_or_else(|| self.clock.position());
+        let frame_ms = crate::preview::frame_ms(self.document.fps);
+        let end = self.document.duration.0;
+        let now = Instant::now();
+        let mut settle = self.lane.settle();
+        settle.end(now, Some(position.0));
+        settle.begin(now, position.0, frame_ms, end, issued.stamp.epoch);
+        drop(settle);
+        self.post(JobKind::Playback { from: position }, issued.stamp);
     }
 
     fn set_document(&mut self, doc: Option<Arc<Document>>, stamp: FrameStamp) {
@@ -6539,7 +6670,7 @@ mod tests {
         let document_at = |stamp| {
             (log.range(..=stamp).rev())
                 .find_map(|(_, call)| match call {
-                    Call::Document(frames) => Some(*frames),
+                    Call::Document(frames) | Call::SwitchPicture(frames) => Some(*frames),
                     _ => None,
                 })
                 .unwrap()
@@ -6551,7 +6682,7 @@ mod tests {
             match call {
                 Call::Document(_) => assert_eq!(frame.at, TimeCode::ZERO),
                 Call::Seek(to) | Call::Frame(to) => assert_eq!(frame.at, to, "{call:?}"),
-                Call::Pause => assert!(frame.at.0 < document),
+                Call::Pause | Call::SwitchPicture(_) => assert!(frame.at.0 < document),
                 Call::Play(_) => panic!("never played"),
             }
         }
@@ -7378,7 +7509,7 @@ mod tests {
             let call = *(self.calls.get(&stamp)).unwrap_or_else(|| panic!("{stamp:?} not issued"));
             let document = (self.calls.range(..=stamp).rev())
                 .find_map(|(_, call)| match call {
-                    Call::Document(frames) => Some(*frames),
+                    Call::Document(frames) | Call::SwitchPicture(frames) => Some(*frames),
                     _ => None,
                 })
                 .expect("a document before it");
@@ -7394,7 +7525,9 @@ mod tests {
                 match call {
                     Call::Document(_) => assert_eq!(frame.at, TimeCode::ZERO, "{call:?}"),
                     Call::Seek(to) | Call::Frame(to) => assert_eq!(frame.at, to, "{call:?}"),
-                    Call::Pause | Call::Play(_) => assert!(frame.at.0 < document, "resting"),
+                    Call::Pause | Call::Play(_) | Call::SwitchPicture(_) => {
+                        assert!(frame.at.0 < document, "resting");
+                    }
                 }
             }
         }
@@ -8123,5 +8256,345 @@ mod tests {
         assert_eq!(worker.clock.position(), TimeCode(7));
         assert!(!worker.playing);
         assert_eq!(worker.document.audio_mix, plain.audio_mix);
+    }
+
+    fn angle_doc(text: &str, fps: Rational, duration: TimeCode) -> Arc<Document> {
+        let mut doc = crate::perf_fixtures::title_card((64, 64), duration.0);
+        doc.fps = fps;
+        if let Some(ClipContent::Title(title)) = doc
+            .tracks
+            .first_mut()
+            .and_then(|track| track.clips.first_mut())
+            .map(|clip| &mut clip.content)
+        {
+            title.text = text.into();
+        }
+        Arc::new(doc)
+    }
+
+    fn doc_sha256(doc: &Document) -> String {
+        sha256_bytes(&serde_json::to_vec(doc).expect("serialize document"))
+    }
+
+    #[test]
+    fn switch_picture_while_playing_preserves_audio_and_clock_and_retires_old_epoch() {
+        let fps = Rational::new(30, 1).unwrap();
+        let duration = TimeCode(60);
+        let (mut worker, audio, events) = stepped_worker(fps, duration);
+        let grant = fixture_grant().unwrap();
+        worker.legacy_media = Some(grant.clone());
+        worker.document = angle_doc("cam-a", fps, duration);
+        while worker.clock.position() < TimeCode(10) {
+            audio.advance(CALLBACK_FRAMES);
+            worker.tick();
+        }
+        events.try_iter().for_each(drop);
+
+        let before_flag = Arc::clone(&worker.audio.as_ref().unwrap().error_flag);
+        let before_rate = worker.clock.sample_rate.load(Ordering::Acquire);
+        let before_samples = worker.clock.position_samples.load(Ordering::Acquire);
+        let before_pos = worker.clock.position();
+        let before_gen = worker.generation;
+        let old_stamp = worker.lock_coalesced().latest;
+
+        let doc2 = angle_doc("cam-b", fps, duration);
+        let control = worker
+            .lock_coalesced()
+            .switch_picture(Arc::clone(&doc2), grant);
+        let issued = control.issued().unwrap();
+        worker.handle_control(control);
+
+        assert!(worker.playing);
+        assert!(Arc::ptr_eq(
+            &before_flag,
+            &worker.audio.as_ref().unwrap().error_flag
+        ));
+        assert_eq!(
+            worker.clock.sample_rate.load(Ordering::Acquire),
+            before_rate
+        );
+        assert_eq!(
+            worker.clock.position_samples.load(Ordering::Acquire),
+            before_samples
+        );
+        assert_eq!(worker.clock.position(), before_pos);
+        assert_eq!(worker.generation, before_gen + 1);
+        assert!(Arc::ptr_eq(&worker.document, &doc2));
+        assert!(!old_stamp.is_current(worker.lock_coalesced().latest));
+        assert_eq!(issued.stamp.epoch, old_stamp.epoch + 1);
+        assert!(events.try_iter().next().is_none());
+
+        let job = worker
+            .lane
+            .lock()
+            .transport
+            .clone()
+            .expect("playback job queued");
+        assert_eq!(job.kind, JobKind::Playback { from: before_pos });
+        assert_eq!(job.stamp, issued.stamp);
+        assert_eq!(job.scene.generation, before_gen + 1);
+        assert!(Arc::ptr_eq(&job.scene.document, &doc2));
+
+        acknowledge(
+            &worker.lane,
+            issued.stamp,
+            before_pos,
+            Instant::now(),
+            false,
+        );
+        worker.tick();
+        let stats = worker.lane.counters().stats;
+        assert_eq!((stats.on_time, stats.acks_unmatched), (1, 0), "{stats:?}");
+
+        while worker.clock.position() == before_pos {
+            assert!(audio.advance(CALLBACK_FRAMES));
+        }
+        assert!(worker.clock.position() > before_pos);
+    }
+
+    #[test]
+    fn delayed_switch_picture_after_pause_or_eos_does_not_resume_or_jump_to_zero() {
+        let fps = Rational::new(30, 1).unwrap();
+        let duration = TimeCode(60);
+        let (mut worker, audio, _events) = stepped_worker(fps, duration);
+        let grant = fixture_grant().unwrap();
+        worker.legacy_media = Some(grant.clone());
+        worker.document = angle_doc("cam-a", fps, duration);
+        while worker.clock.position() < TimeCode(10) {
+            audio.advance(CALLBACK_FRAMES);
+            worker.tick();
+        }
+        let doc2 = angle_doc("cam-b", fps, duration);
+        let before_gen = worker.generation;
+        let pause = worker.lock_coalesced().pause();
+        let switch = worker
+            .lock_coalesced()
+            .switch_picture(Arc::clone(&doc2), grant.clone());
+        let switch_stamp = switch.issued().unwrap().stamp;
+
+        worker.handle_control(switch);
+        assert!(worker.playing, "out-of-order switch must wait for pause");
+        worker.handle_control(pause);
+
+        assert!(!worker.playing && worker.audio.is_none());
+        assert_eq!(worker.clock.position(), TimeCode(10));
+        assert_eq!(worker.generation, before_gen + 1);
+        assert!(Arc::ptr_eq(&worker.document, &doc2));
+        let job = worker
+            .lane
+            .lock()
+            .transport
+            .clone()
+            .expect("resting job queued");
+        assert_eq!(job.kind, JobKind::Paused(TimeCode(10)));
+        assert_eq!(job.stamp, switch_stamp);
+        assert!(Arc::ptr_eq(&job.scene.document, &doc2));
+
+        let (mut worker, _audio, _events) = drained_before_the_tick();
+        let end = worker.document.duration;
+        let fps = worker.document.fps;
+        worker.legacy_media = Some(grant.clone());
+        worker.tick();
+        assert!(!worker.playing && worker.resume_after_eos);
+        let before_gen = worker.generation;
+        let doc2 = angle_doc("cam-b-eos", fps, end);
+        let switch = worker
+            .lock_coalesced()
+            .switch_picture(Arc::clone(&doc2), grant.clone());
+        let switch_stamp = switch.issued().unwrap().stamp;
+        worker.handle_control(switch);
+
+        assert!(!worker.playing && worker.audio.is_none());
+        assert!(worker.resume_after_eos);
+        assert_eq!(worker.clock.position(), end);
+        assert_eq!(worker.generation, before_gen + 1);
+        assert!(Arc::ptr_eq(&worker.document, &doc2));
+        let job = worker
+            .lane
+            .lock()
+            .transport
+            .clone()
+            .expect("EOS resting job queued");
+        assert_eq!(job.kind, JobKind::Paused(TimeCode(end.0 - 1)));
+        assert_eq!(job.stamp, switch_stamp);
+        assert!(Arc::ptr_eq(&job.scene.document, &doc2));
+
+        let (mut worker, _audio, _events) = drained_before_the_tick();
+        let end = worker.document.duration;
+        let fps = worker.document.fps;
+        worker.legacy_media = Some(grant.clone());
+        let before_gen = worker.generation;
+        let doc3 = angle_doc("cam-c-drained", fps, end);
+        let switch = worker
+            .lock_coalesced()
+            .switch_picture(Arc::clone(&doc3), grant);
+        let switch_stamp = switch.issued().unwrap().stamp;
+        worker.handle_control(switch);
+
+        assert!(!worker.playing && worker.audio.is_none());
+        assert_eq!(worker.clock.position(), end);
+        assert_eq!(worker.generation, before_gen + 1);
+        assert!(Arc::ptr_eq(&worker.document, &doc3));
+        let job = worker
+            .lane
+            .lock()
+            .transport
+            .clone()
+            .expect("drained EOS resting job queued");
+        assert_eq!(job.kind, JobKind::Paused(TimeCode(end.0 - 1)));
+        assert_eq!(job.stamp, switch_stamp);
+        assert!(Arc::ptr_eq(&job.scene.document, &doc3));
+    }
+
+    #[test]
+    fn switch_picture_respects_seek_before_and_after_control() {
+        let fps = Rational::new(30, 1).unwrap();
+        let duration = TimeCode(60);
+        let (mut worker, audio, _events) = stepped_worker(fps, duration);
+        let grant = fixture_grant().unwrap();
+        worker.legacy_media = Some(grant.clone());
+        worker.document = angle_doc("cam-a", fps, duration);
+        while worker.clock.position() < TimeCode(10) {
+            audio.advance(CALLBACK_FRAMES);
+            worker.tick();
+        }
+        let doc2 = angle_doc("cam-b", fps, duration);
+        seek(&worker, TimeCode(20));
+        assert_eq!(worker.clock.sample_rate.load(Ordering::Acquire), 0);
+        let switch = worker
+            .lock_coalesced()
+            .switch_picture(Arc::clone(&doc2), grant.clone());
+        worker.handle_control(switch);
+        assert!(worker.playing && worker.audio.is_some());
+        assert_ne!(worker.clock.sample_rate.load(Ordering::Acquire), 0);
+        assert_eq!(worker.clock.position(), TimeCode(20));
+        assert!(Arc::ptr_eq(&worker.document, &doc2));
+        worker.handle_coalesced_requests();
+        assert!(worker.playing && worker.clock.position() == TimeCode(20));
+
+        let (mut worker, audio, _events) = stepped_worker(fps, duration);
+        worker.legacy_media = Some(grant.clone());
+        worker.document = angle_doc("cam-a", fps, duration);
+        while worker.clock.position() < TimeCode(10) {
+            audio.advance(CALLBACK_FRAMES);
+            worker.tick();
+        }
+        let due_before = worker.lane.counters().stats.due_frames;
+        let doc3 = angle_doc("cam-c", fps, duration);
+        let switch = worker
+            .lock_coalesced()
+            .switch_picture(Arc::clone(&doc3), grant);
+        seek(&worker, duration);
+        worker.handle_control(switch);
+        assert!(worker.playing, "pending seek to end must not trigger EOS");
+        assert!(Arc::ptr_eq(&worker.document, &doc3));
+        assert_eq!(
+            worker.lane.counters().stats.due_frames,
+            due_before + 1,
+            "no fabricated frames up to the unapplied seek"
+        );
+        worker.handle_coalesced_requests();
+        assert!(worker.playing && worker.clock.position() == TimeCode(duration.0 - 1));
+    }
+
+    #[test]
+    fn switch_picture_enforces_authority_and_orders_with_pause() {
+        let temp = TempDirectory::new("live-switch-authority");
+        let (session, _faults) = fake_engine(&temp);
+        let engine = session.engine();
+        let fps = Rational::new(30, 1).unwrap();
+        let duration = TimeCode(60);
+        let doc1 = angle_doc("cam-1", fps, duration);
+        let doc2 = angle_doc("cam-2", fps, duration);
+        let doc3 = angle_doc("cam-3", fps, duration);
+        let applied = || engine.test_applied_scene().unwrap()["document_sha256"].clone();
+        let exported = || doc_sha256(&engine.export_document.read().unwrap());
+        let doc1_sha = doc_sha256(&doc1);
+        let doc2_sha = doc_sha256(&doc2);
+        let doc3_sha = doc_sha256(&doc3);
+
+        let frames = session.frames();
+        session.set_document(Arc::clone(&doc1));
+        let _ = frames_until(&frames, session.stamp());
+        let stamp_before = session.stamp();
+
+        let controls = engine.controls();
+        let unadmitted = engine.unadmitted_media(Arc::clone(&doc1));
+        let other_legacy = engine.legacy_media(fixture_grant().unwrap(), Arc::clone(&doc1));
+        let certified = engine.certified_media(Arc::new(
+            crate::owned_io::PlaybackInputs::admit(
+                Arc::clone(&doc1),
+                BTreeMap::new(),
+                Arc::new(LutLibrary::default()),
+                Arc::new(()),
+                crate::owned_io::ManifestFonts::bind([]),
+            )
+            .unwrap(),
+        ));
+        for rejected in [&controls, &unadmitted, &other_legacy, &certified] {
+            rejected.switch_picture(Arc::clone(&doc2));
+        }
+        assert_eq!(session.stamp(), stamp_before);
+        assert_eq!(exported(), doc1_sha);
+        assert_eq!(applied(), doc1_sha);
+
+        session.seek(TimeCode(12));
+        let _ = frames_until(&frames, session.stamp());
+        let before_switch = session.stamp();
+        session.switch_picture(Arc::clone(&doc2));
+        let after_switch = session.stamp();
+        assert_eq!(after_switch.epoch, before_switch.epoch + 1);
+        assert_eq!(exported(), doc2_sha);
+        assert_eq!(doc_sha256(&session.document.read().unwrap()), doc2_sha);
+        assert_eq!(
+            frames_until(&frames, after_switch).pop().unwrap().at,
+            TimeCode(12)
+        );
+        assert_eq!(applied(), doc2_sha);
+
+        let controls_before = session.coalesced().controls;
+        session.request_frame(TimeCode(15));
+        assert_eq!(session.coalesced().controls, controls_before);
+        assert_eq!(
+            frames_until(&frames, session.stamp()).pop().unwrap().at,
+            TimeCode(15)
+        );
+
+        let session = Arc::new(session);
+        let (issued_tx, issued) = bounded::<()>(0);
+        let (sent_tx, sent) = bounded::<()>(0);
+        let switcher = {
+            let session = Arc::clone(&session);
+            let doc3 = Arc::clone(&doc3);
+            thread::spawn(move || {
+                let hook = Box::new(move || {
+                    issued_tx.send(()).unwrap();
+                    sent.recv().unwrap();
+                });
+                BETWEEN_ISSUE_AND_SEND.with(|between| *between.borrow_mut() = Some(hook));
+                session.switch_picture(doc3);
+            })
+        };
+        issued.recv().unwrap();
+        session.pause();
+        sent_tx.send(()).unwrap();
+        switcher.join().unwrap();
+
+        assert_eq!(
+            frames_until(&frames, session.stamp()).pop().unwrap().at,
+            TimeCode(12)
+        );
+        assert_eq!(exported(), doc3_sha);
+        assert_eq!(applied(), doc3_sha);
+
+        let origin = kinewright_core::MediaSourceOrigin::new_project();
+        let revoked_session =
+            engine.legacy_media(origin.legacy_media().unwrap(), Arc::clone(&doc1));
+        revoked_session.set_document(Arc::clone(&doc1));
+        let _ = frames_until(&frames, revoked_session.stamp());
+        origin.revoke_legacy_media();
+        revoked_session.switch_picture(Arc::clone(&doc2));
+        assert!(revoked_session.coalesced().bound_authority.is_none());
+        assert_ne!(applied(), doc2_sha);
     }
 }
