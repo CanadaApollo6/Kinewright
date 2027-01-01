@@ -90,13 +90,13 @@ Click a timeline clip and open **Inspector** with **P**. For linked footage, sel
 
 Pause on a frame inside the selected clip. Drag the picture in Program to move it. Drag a corner to scale around the center, or the round handle to rotate. The outline follows the crop. If a handle is outside the window, use the **Motion** controls.
 
-Drag a number horizontally, hold Shift as you drag for finer control, or use **−** and **+**. **Reset** restores that value to its default. Each drag makes one Undo step. Press Esc before releasing to cancel.
+Drag a number horizontally, hold Shift as you drag for finer control, or use **−** and **+**. **Reset** restores that value to its default. For a still image, resetting Scale restores its fit in the frame. Each drag makes one Undo step. Press Esc before releasing to cancel.
 
 - **Motion** sets position as a percentage of the frame width and height, uniform scale, clockwise rotation and opacity.
 - **Crop** trims up to 45% from each edge of the picture before rotation.
 - **Audio** sets gain in dB and fades in frames. The two fades together can cover at most the length of the clip.
 
-These controls edit static settings. Blood hides controls it cannot safely change, including animated transforms and tracked positions.
+These controls edit static settings. Blood hides controls it cannot safely change, including animated transforms, tracked positions and gain or fades on clips edited in audio samples.
 
 ## Record without opening a desktop window
 
@@ -122,7 +122,7 @@ The check generates two H.264 sources with sound. It imports them with `--new`, 
 
 ### Verify editing
 
-Run `./experiments/blood-editor/record --release --verify-edits` after a release build. The check creates a two-track project in the sandbox and uses `libXtst` to select, split, trim, undo, redo, cut, copy, paste and delete. It compares twelve saved copies with the expected edits, including a marker shifted by ripple delete, both axes of a canvas drag reversed with one Undo and a crop dragged immediately after switching tabs. It also checks that the original stayed unchanged. The fixture uses solid colors and needs no footage.
+Run `./experiments/blood-editor/record --release --verify-edits` after a release build. The check creates a two-track project in the sandbox and uses `libXtst` to select, split, trim, undo, redo, cut, copy, paste and delete. It compares thirteen saved copies with the expected edits and checks that the original stayed unchanged. It covers a marker shifted by ripple delete, a two-axis canvas drag reversed with one Undo, cropping after a tab switch, Shift-dragging Rotation and repeated clicks on **+**. The fixture uses solid colors and needs no footage.
 
 ### Verify the display path
 

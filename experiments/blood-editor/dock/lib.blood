@@ -79,7 +79,7 @@ extern service Copies {
     Delete, RippleDelete, Cut, Copy, Paste, Append, AddMarker, RemoveMarker, Undo, Redo
 }
 @derive(Copy, Eq) enum Msg {
-    Inspect, Page(Section), Set(Setting), Begin(Handle, ui.canvas.Pt), Adjust(ui.canvas.Pt, bool, bool),
+    Inspect, Page(Section), Step(Property, i64), Reset(Property), Begin(Handle, ui.canvas.Pt), Adjust(ui.canvas.Pt, bool, bool),
     Toggle, Mute, Repeat, First, Back, Forward, Last,
     Zoom(bool), Scroll(f32, bool, f32, f32), Fit, Pan(f32), Overview(f32, f32),
     SeekBoundary(Direction), SeekMarker(Direction), Nudge(Direction),
@@ -357,16 +357,27 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies, Library, Jobs
             read_inspector(mut s)
         }
         .Page(section) => s.inspector.section = section
-        .Set(t) => commit_setting(mut s, t)
+        .Step(field, delta) => {
+            let current = stored(s, field)
+            if current == std.i64.MIN { return true }
+            let t = setting(s, field, current + delta)
+            commit_setting(mut s, t)
+        }
+        .Reset(field) => {
+            if stored(s, field) == std.i64.MIN { return true }
+            let t = setting(s, field, reset_value(s, field))
+            commit_setting(mut s, t)
+        }
         .Begin(handle, origin) => {
+            let field = match handle { .Number(f) => f, _ => Property.Scale }
+            if stored(s, field) == std.i64.MIN { return true }
             if s.playing { Media.seek(s.at) }
-            let target = adjust_at(s, handle, origin, origin, false)
-            s.gesture = .Adjusting(Adjustment { handle, origin, target })
+            s.gesture = .Adjusting(begin_adjustment(s, handle, origin))
         }
         .Adjust(p, fine, done) => if s.gesture is .Adjusting(a) {
-            let target = adjust_at(s, a.handle, a.origin, p, fine)
-            if done { commit_setting(mut s, target) }
-            else { let next = a; next.target = target; s.gesture = .Adjusting(next) }
+            let next = advance(s, a, p, fine)
+            if done { commit_setting(mut s, next.target) }
+            else { s.gesture = .Adjusting(next) }
         }
         .Import => {
             let state = Library.pick()
@@ -537,12 +548,16 @@ fn run() -> u8 needs { Media, Editing, Copies, Library, Jobs, ui.WindowHost } {
             if !sh.route_event_with(ev.get(i), mut w, mut s, draw, on) { return 0u8 }
             if s.pending is .Some(msg) {
                 let selected = s.selected
+                let inspecting = s.inspector.shown
                 if !dispatch(mut s) { return 0u8 }
                 w.invalidate()
                 if msg is .Save { let _ = sh.set_title("Kinewright   /   ${s.project}   ·   Blood") }
                 if !(msg is .Browse(.Toggle)) { start = false }
-                if msg is .Inspect || msg is .Page(_) || (s.inspector.shown && s.selected != selected) { break }
+                if inspecting != s.inspector.shown { break }
+                if inspecting && (s.selected != selected || msg is .Apply(_) || msg is .Page(_)
+                    || msg is .Step(_, _) || msg is .Reset(_) || msg is .Adjust(_, _, true)) { break }
             }
+            if ev.get(i).kind == ui.engine.EV_RESIZE { break }
         }
         if s.job != .Idle && poll_job(mut s) { w.invalidate() }
         if Media.update() == 1u64 {

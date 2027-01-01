@@ -56,12 +56,16 @@ def edit(copies):
                 raise SystemExit(f"Timed out waiting for {path}")
             time.sleep(0.05)
 
-    def pointer(start, *moves):
+    def pointer(start, *moves, fine=False):
         def move(point):
             return xt.XTestFakeMotionEvent(display, 0, *point, 0)
 
+        shift = x.XKeysymToKeycode(display, x.XStringToKeysym(b"Shift_L"))
         if not (move(start) and xt.XTestFakeButtonEvent(display, 1, 1, 0)
-                and all(map(move, moves)) and xt.XTestFakeButtonEvent(display, 1, 0, 0)):
+                and (not fine or xt.XTestFakeKeyEvent(display, shift, 1, 0))
+                and all(map(move, moves))
+                and (not fine or xt.XTestFakeKeyEvent(display, shift, 0, 0))
+                and xt.XTestFakeButtonEvent(display, 1, 0, 0)):
             raise SystemExit(f"Cannot send pointer gesture at {start}")
 
     pointer((600, 760))
@@ -111,6 +115,11 @@ def edit(copies):
     pointer((1062, 105))
     pointer((1110, 150), (1120, 150))
     save(12)
+    pointer((1004, 105))
+    pointer((1110, 279), (1130, 279), fine=True)
+    for _ in range(3):
+        pointer((1173, 192))
+    save(13)
     x.XCloseDisplay(display)
 
 
@@ -125,7 +134,7 @@ if (os.environ.get("DISPLAY") != ":186" or Path("/dev/dri").exists()
 mode, name = sys.argv[1:]
 source = Path(name)
 original = json.dumps(project((0, 120))).encode()
-copies = [source.with_stem(f"{source.stem} - Edit {i}") for i in range(1, 13)]
+copies = [source.with_stem(f"{source.stem} - Edit {i}") for i in range(1, 14)]
 if mode == "prepare":
     with source.open("xb") as file:
         file.write(original)
@@ -135,7 +144,7 @@ elif mode == "check":
     if source.read_bytes() != original:
         raise SystemExit(f"Original changed: {source}")
     if set(source.parent.glob("*.kinewright")) != {source, *copies}:
-        raise SystemExit("Expected the original and twelve saved copies")
+        raise SystemExit("Expected the original and thirteen saved copies")
     split = project((0, 1), (1, 120))
     trimmed = project((0, 1), (1, 119))
     expected_edits = [split, trimmed, split, trimmed, project((0, 1)), trimmed]
@@ -163,12 +172,17 @@ elif mode == "check":
         id=1, name="crop",
         parameters=dict(left_percent=10, right_percent=0, top_percent=0, bottom_percent=0),
     )]
-    expected_edits.extend([moved, expected_edits[-1], cropped])
+    fine = deepcopy(cropped)
+    transform = deepcopy(moved["tracks"][0]["clips"][0]["effects"][0])
+    transform["id"] = 2
+    transform["parameters"].update(x_basis_points=0, y_basis_points=75, rotation_centidegrees=20)
+    fine["tracks"][0]["clips"][0]["effects"].append(transform)
+    expected_edits.extend([moved, expected_edits[-1], cropped, fine])
     for path, expected in zip(copies, expected_edits, strict=True):
         actual = json.loads(path.read_bytes())
         diff = unified_diff(lines(expected), lines(actual), "expected", str(path))
         if mismatch := "".join(diff):
             raise SystemExit(mismatch)
-    print("PASS linked split, trim out, Undo, Redo, Cut, Copy, Paste, Delete, ripple, marker, canvas move, Undo, Inspector crop, twelve saved copies, unchanged original and clean close")
+    print("PASS linked split, trim out, Undo, Redo, Cut, Copy, Paste, Delete, ripple, marker, canvas move, Undo, Inspector crop, fine rotation, repeated steps, thirteen saved copies, unchanged original and clean close")
 else:
     raise SystemExit("Use record --verify-edits")

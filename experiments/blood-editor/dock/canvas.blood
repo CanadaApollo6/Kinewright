@@ -17,8 +17,8 @@ fn placement_box(s: Editor, w: f32, h: f32, image: ui.Size) -> Option<PlacementB
     let x = w * 0.5 + shown(s, .X).to_f32() * image.w / 10000.0
     let y = h * 0.5 + shown(s, .Y).to_f32() * image.h / 10000.0
     let scale = shown(s, .Scale).to_f32() / 10000.0
-    let sw = image.w * scale * s.inspector.values[12].to_f32() / 100.0
-    let sh = image.h * scale * s.inspector.values[13].to_f32() / 100.0
+    let sw = image.w * scale * s.inspector.scale_x.to_f32() / 100.0
+    let sh = image.h * scale * s.inspector.scale_y.to_f32() / 100.0
     let left = x - sw * (50.0 - shown(s, .Left).to_f32()) / 100.0
     let right = x + sw * (50.0 - shown(s, .Right).to_f32()) / 100.0
     let top = y - sh * (50.0 - shown(s, .Top).to_f32()) / 100.0
@@ -83,19 +83,21 @@ fn canvas(s: Editor, mut v: ui.View<Msg>, w: f32, h: f32) {
     let bounds = placement_box(s, w, h, image)
     v.stack("stage", ui.Box { w: .Fixed(w), h: .Fixed(h), style: clip }) { mut v =>
         monitor(s, mut v, w, h, image)
-        v.stack("outline", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
-            if bounds is .Some(b) { handles(mut v, b) }
-        }
-        v.on_input { move e => match e.kind {
-            .Down { button: .Left, .. } => {
-                let p = ui.canvas.Pt.new(e.x, e.y)
-                if bounds is .Some(b) && hit_handle(b, p) is .Some(handle) { .Send(.Begin(handle, p)) }
-                else { .Pass }
+        if bounds is .Some(_) || s.gesture is .Adjusting(_) {
+            v.stack("outline", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+                if bounds is .Some(b) { handles(mut v, b) }
             }
-            .Move if s.gesture is .Adjusting(_) => .Send(.Adjust(ui.canvas.Pt.new(e.x, e.y), false, false))
-            .Up { button: .Left } => .Send(.Adjust(ui.canvas.Pt.new(e.x, e.y), false, true))
-            .Cancel => .Send(.Abort)
-            _ => .Pass
-        } }
+            v.on_input { move e => match e.kind {
+                .Down { button: .Left, .. } => {
+                    let p = ui.canvas.Pt.new(e.x, e.y)
+                    if bounds is .Some(b) && hit_handle(b, p) is .Some(handle) { .Send(.Begin(handle, p)) }
+                    else { .Pass }
+                }
+                .Move if s.gesture is .Adjusting(_) => .Send(.Adjust(ui.canvas.Pt.new(e.x, e.y), false, false))
+                .Up { button: .Left } => .Send(.Adjust(ui.canvas.Pt.new(e.x, e.y), false, true))
+                .Cancel => .Send(.Abort)
+                _ => .Pass
+            } }
+        }
     }
 }

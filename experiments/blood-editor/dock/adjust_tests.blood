@@ -1,7 +1,7 @@
 namespace dock
 
 fn example_inspector() -> Editor {
-    let values: Vec<i64> = [0, 0, 10000, 0, 100, 0, 0, 0, 0, -30, 4, 8, 100, 100]
+    let values: Vec<i64> = [0, 0, 10000, 0, 100, 0, 0, 0, 0, -30, 4, 8]
     Editor {
         project: "", width: 640, height: 360, duration: 50, num: 25, den: 1,
         lanes: [false], segments: [Segment { lane: 0, start: 0, span: 45, label: "" }],
@@ -12,13 +12,13 @@ fn example_inspector() -> Editor {
 test "dragging translates in project fractions and returns to the original setting" {
     let s = example_inspector()
     let p = ui.canvas.Pt.new(120.0, 50.0)
-    let handle = Handle.Position(400.0, 225.0)
-    let t = adjust_at(s, handle, p, ui.canvas.Pt.new(220.0, 5.0), false)
-    assert t == Setting { field: .X, value: 2500, y: -2000 }
-    s.gesture = .Adjusting(Adjustment { handle, origin: p, target: t })
+    let start = begin_adjustment(s, .Position(400.0, 225.0), p)
+    let moved = advance(s, start, ui.canvas.Pt.new(220.0, 5.0), false)
+    assert moved.target == Setting { field: .X, value: 2500, y: -2000 }
+    s.gesture = .Adjusting(moved)
     assert shown(s, .X) == 2500 && shown(s, .Y) == -2000
-    assert !changed(s, adjust_at(s, handle, p, p, false))
-    assert changed(s, adjust_at(s, handle, p, ui.canvas.Pt.new(p.x, 55.0), false))
+    assert !changed(s, advance(s, moved, p, false).target)
+    assert changed(s, advance(s, moved, ui.canvas.Pt.new(p.x, 55.0), false).target)
     assert !s.dirty
 }
 
@@ -33,22 +33,44 @@ test "a turned crop has distinct move, corner and rotation targets" {
     assert hit_handle(b, ui.canvas.Pt.new(200.0, 71.0)) == .Some(.Position(400.0, 225.0))
     let corner = ui.canvas.Pt.new(250.0, 70.0)
     assert hit_handle(b, corner) == .Some(.Corner(c))
-    assert adjust_at(s, .Corner(c), corner, ui.canvas.Pt.mid(c, corner), false).value == 5000
+    let scale = begin_adjustment(s, .Corner(c), corner)
+    assert advance(s, scale, ui.canvas.Pt.mid(c, corner), false).target.value == 5000
     let knob = ui.canvas.Pt.new(271.0, 150.0)
     assert hit_handle(b, knob) == .Some(.Turn(c))
-    assert adjust_at(s, .Turn(c), knob, ui.canvas.Pt.new(200.0, 221.0), false).value == 9000
-    assert adjust_at(s, .Turn(c), knob, ui.canvas.Pt.new(200.0, 79.0), false).value == -9000
+    let turn = begin_adjustment(s, .Turn(c), knob)
+    let down = advance(s, turn, ui.canvas.Pt.new(200.0, 221.0), false)
+    assert down.target.value == 9000
+    let up = ui.canvas.Pt.new(200.0, 79.0)
+    assert advance(s, turn, up, false).target.value == -9000
+    let left = advance(s, down, ui.canvas.Pt.new(129.0, 150.0), false)
+    assert advance(s, left, up, false).target.value == 27000
 }
 
 test "property drags respect fine increments, the other fade and the crop limit" {
     let s = example_inspector()
     let p = ui.canvas.Pt.new(50.0, 0.0)
     let q = ui.canvas.Pt.new(100.0, 0.0)
-    assert adjust_at(s, .Number(.Gain), q, p, false).value == -280
-    assert adjust_at(s, .Number(.Gain), q, p, true).value == -80
-    assert adjust_at(s, .Number(.FadeIn), p, q, false).value == 37
-    assert adjust_at(s, .Number(.FadeOut), p, q, false).value == 41
-    assert adjust_at(s, .Number(.Top), p, q, false).value == 45
+    let gain = begin_adjustment(s, .Number(.Gain), q)
+    assert advance(s, gain, p, false).target.value == -280
+    assert advance(s, gain, p, true).target.value == -80
+    assert advance(s, begin_adjustment(s, .Number(.FadeIn), p), q, false).target.value == 37
+    assert advance(s, begin_adjustment(s, .Number(.FadeOut), p), q, false).target.value == 41
+    assert advance(s, begin_adjustment(s, .Number(.Top), p), q, false).target.value == 45
     assert readout(.X, -1) == "−0.01%"
     assert readout(.Gain, -32) == "−3.2 dB"
+}
+
+test "a number drag counts each pixel once even at the limit or across a Shift change" {
+    let s = example_inspector()
+    let p = ui.canvas.Pt.new(0.0, 0.0)
+    let q = ui.canvas.Pt.new(10.0, 0.0)
+    let cap = begin_adjustment(s, .Number(.Opacity), p)
+    let edge = advance(s, cap, q, false)
+    assert advance(s, edge, p, false).target.value == 100
+    let start = begin_adjustment(s, .Number(.Scale), p)
+    let coarse = advance(s, start, q, false)
+    let last = ui.canvas.Pt.new(15.5, 0.0)
+    let fine = advance(s, coarse, last, true)
+    assert fine.target.value == 10506
+    assert advance(s, fine, last, false).target == fine.target
 }

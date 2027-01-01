@@ -769,13 +769,15 @@ query!(kw_remove_marker, p, {
 query!(kw_undo, p, p.change(|t| t.execute(Command::Undo)));
 query!(kw_redo, p, p.change(|t| t.execute(Command::Redo)));
 
-fn field(index: u64) -> Option<inspector::Field> {
+const INSPECTOR_FIELDS: [inspector::Field; 12] = {
     use inspector::Field::*;
     [
         X, Y, Scale, Rotation, Opacity, Left, Right, Top, Bottom, Gain, FadeIn, FadeOut,
     ]
-    .get(index as usize)
-    .copied()
+};
+
+fn field(index: u64) -> Option<inspector::Field> {
+    INSPECTOR_FIELDS.get(index as usize).copied()
 }
 
 #[unsafe(no_mangle)]
@@ -786,19 +788,9 @@ pub extern "C" fn kw_inspect(index: u64) -> i64 {
         if let Some(field) = field(index) {
             return inspector::read(doc, id, field);
         }
-        let axis = match index {
-            12 => "scale_x_percent",
-            13 => "scale_y_percent",
-            _ => return None,
-        };
-        Some(
-            doc.clip(id)?
-                .effects
-                .iter()
-                .find(|e| e.name == "transform" && e.enabled)
-                .and_then(|e| e.static_integer_parameter(axis))
-                .unwrap_or(100),
-        )
+        inspector::framing(doc, id)?
+            .get(index as usize - INSPECTOR_FIELDS.len())
+            .copied()
     })
     .unwrap_or(i64::MIN)
 }

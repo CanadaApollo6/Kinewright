@@ -48,13 +48,13 @@ fn property_row(s: Editor, mut v: ui.View<Msg>, field: Property, height: f32) {
     let value = shown(s, field)
     if value == std.i64.MIN { return }
     let (lo, hi) = limits(s, field)
-    let reset: i64 = match field { .Scale => 10000, .Opacity => 100, _ => 0 }
+    let reset = reset_value(s, field)
     let active = s.gesture is .Adjusting(a) && (a.target.field == field || (a.handle is .Position(_, _) && field == .Y))
     let color = if active || value != reset { MINT } else { INK }
     v.row("row${slot(field)}", ui.Box { h: .Fixed(height), gap: 3.0, align: .Center }) { mut v =>
         words(mut v, "label", property_label(field), 12.0, ui.FACE_MEDIUM, DIM)
         v.spacer("gap", .Fill, .Fixed(1.0))
-        stepper(mut v, "less", "−", value > lo, .Set(setting(s, field, value - amount(field))))
+        stepper(mut v, "less", "−", value > lo, .Step(field, -amount(field)))
         let style = v.style(ui.Style {
             bg: .Some(ink(if active { 0x24413C } else { WELL })), radius: 5.0,
             hover_bg: .Some(ink(0x273136))
@@ -69,8 +69,8 @@ fn property_row(s: Editor, mut v: ui.View<Msg>, field: Property, height: f32) {
             .Cancel => .Send(.Abort)
             _ => .Pass
         } }
-        stepper(mut v, "more", "+", value < hi, .Set(setting(s, field, value + amount(field))))
-        stepper(mut v, "reset", "Reset", value != reset, .Set(setting(s, field, reset)))
+        stepper(mut v, "more", "+", value < hi, .Step(field, amount(field)))
+        stepper(mut v, "reset", "Reset", value != reset, .Reset(field))
     }
 }
 

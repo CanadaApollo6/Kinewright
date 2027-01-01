@@ -1,6 +1,6 @@
 use kinewright_core::{
-    CLIP_GAIN_MAX, CLIP_GAIN_MIN, Clip, ClipContent, ClipId, Document, Effect, EffectId, Operation,
-    ParamValue, TimeCode, TrackKind, effect_descriptor,
+    CLIP_GAIN_MAX, CLIP_GAIN_MIN, Clip, ClipContent, ClipId, Document, Effect, EffectId, MediaKind,
+    Operation, ParamValue, TimeCode, TrackKind, effect_descriptor, scale_to_frame_fit,
 };
 
 const UNAVAILABLE: &str = "Not available for this clip";
@@ -141,8 +141,26 @@ fn look<'a>(doc: &'a Document, clip: &'a Clip, field: Field) -> Option<Look<'a>>
     Some(look)
 }
 
+pub(super) fn framing(doc: &Document, selected: ClipId) -> Option<[i64; 3]> {
+    let clip = doc.clip(selected)?;
+    let transform = look(doc, clip, Field::Scale)?;
+    let x = transform.stored("scale_x_percent")?;
+    let y = transform.stored("scale_y_percent")?;
+    let mut reset = 10_000;
+    if let Some(asset) = doc.asset(clip.asset)
+        && asset.kind == MediaKind::Image
+        && let Some(size) = asset.resolution
+    {
+        let (fit_x, fit_y, fit) = scale_to_frame_fit(size, doc.resolution);
+        if (x, y) == (fit_x, fit_y) {
+            reset = fit;
+        }
+    }
+    Some([x, y, reset])
+}
+
 fn sound(doc: &Document, clip: &Clip, field: Field) -> Option<i64> {
-    if !doc.clip_plays_media(clip) || !clip.plays_in_real_time() {
+    if clip.sample_audio().is_some() || !doc.clip_plays_media(clip) || !clip.plays_in_real_time() {
         return None;
     }
     match field {
@@ -271,9 +289,9 @@ mod tests {
     use crate::cut::tests::linked;
     use Field::*;
     use kinewright_core::{
-        AssetId, AutomationCurve, Command, FreezeFrame, Keyframe, KeyframeInterpolation,
-        MediaAsset, MediaKind, MotionFollower, MotionSample, MotionTarget, MotionTrack, ParentLink,
-        ParentOffset, Placement, SolidColor, TrackMotion, scale_to_frame_fit,
+        AssetId, AudioEdit, AutomationCurve, Command, FreezeFrame, Keyframe, KeyframeInterpolation,
+        MediaAsset, MotionFollower, MotionSample, MotionTarget, MotionTrack, ParentLink,
+        ParentOffset, Placement, SampleGain, SolidColor, TrackMotion,
         undo::{History, RetentionPolicy, RoleBounds},
     };
 
@@ -442,7 +460,15 @@ mod tests {
         let mut doc = linked();
         let (x, y, fine) = scale_to_frame_fit((3_000, 2_000), doc.resolution);
         assert_eq!((x, y, fine), (108, 128, 7_812));
+        doc.media_pool.push(MediaAsset {
+            id: AssetId(2),
+            kind: MediaKind::Image,
+            duration: TimeCode(1),
+            resolution: Some((3_000, 2_000)),
+            ..doc.media_pool[0].clone()
+        });
         let clip = &mut doc.tracks[0].clips[0];
+        clip.asset = AssetId(2);
         clip.link = None;
         clip.content = ClipContent::Freeze(FreezeFrame {
             source_frame: TimeCode(0),
@@ -466,6 +492,9 @@ mod tests {
         doc.validate().unwrap();
         assert_eq!(read(&doc, VIDEO, Scale), Some(fine));
         let edited = edit(&doc, VIDEO, Scale, fine / 2, 0);
+        let [sx, sy, reset] = framing(&edited, VIDEO).unwrap();
+        assert_eq!((sx, sy, reset), (x, y, fine));
+        assert_eq!(edit(&edited, VIDEO, Scale, reset, 0), doc);
         let mut expected = doc.clone();
         expected.tracks[0].clips[0].effects[1].parameters.insert(
             "scale_fine_hundredths".into(),
@@ -646,6 +675,26 @@ mod tests {
         slow.tracks[1].clips[0].speed_percent = 50;
         slow.duration = TimeCode(130);
         unavailable(&slow, AUDIO, &SOUND);
+
+        let mut samples = doc.clone();
+        for edit in [
+            AudioEdit::Convert {
+                decoded_frames: 320_000,
+            },
+            AudioEdit::Shape {
+                fade_in: 120,
+                fade_out: 0,
+                gain: vec![SampleGain {
+                    at: 0,
+                    tenth_db: -40,
+                }],
+            },
+        ] {
+            Operation::EditSampleAudio { clip: AUDIO, edit }
+                .apply_to_unpublished(&mut samples)
+                .unwrap();
+        }
+        unavailable(&samples, AUDIO, &SOUND);
 
         let generated = |content| {
             let mut doc = doc.clone();

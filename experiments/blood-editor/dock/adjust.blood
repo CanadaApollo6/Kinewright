@@ -24,6 +24,8 @@ fn slot(field: Property) -> u64 {
     handle: Handle
     origin: ui.canvas.Pt
     target: Setting
+    pixels: i64 = 0
+    delta: i64 = 0
     submitted: Option<Setting> = .None
 }
 
@@ -31,6 +33,9 @@ struct Inspector {
     shown: bool = false
     section: Section = .Motion
     values: Vec<i64> = []
+    scale_x: i64 = 100
+    scale_y: i64 = 100
+    fit: i64 = 10000
 }
 
 fn stored(s: Editor, field: Property) -> i64 {
@@ -57,7 +62,12 @@ fn available(s: Editor, section: Section) -> bool {
 fn read_inspector(mut s: Editor) needs { Editing } {
     s.inspector.values = []
     if !s.inspector.shown || s.selected == 0 { return }
-    for index in 0u64..14u64 { s.inspector.values.push(Editing.inspect(index)) }
+    for index in 0u64..12u64 { s.inspector.values.push(Editing.inspect(index)) }
+    if stored(s, .Scale) != std.i64.MIN {
+        s.inspector.scale_x = Editing.inspect(12)
+        s.inspector.scale_y = Editing.inspect(13)
+        s.inspector.fit = Editing.inspect(14)
+    }
     if !available(s, s.inspector.section) {
         for section in [Section.Motion, Section.Crop, Section.Sound] {
             if available(s, section) { s.inspector.section = section; break }
@@ -95,12 +105,30 @@ fn amount(field: Property) -> i64 {
     }
 }
 
-fn adjust_at(s: Editor, handle: Handle, start: ui.canvas.Pt, p: ui.canvas.Pt, fine: bool) -> Setting {
+fn reset_value(s: Editor, field: Property) -> i64 {
+    match field { .Scale => s.inspector.fit, .Opacity => 100, _ => 0 }
+}
+
+fn begin_adjustment(s: Editor, handle: Handle, origin: ui.canvas.Pt) -> Adjustment {
+    let field = match handle {
+        .Number(f) => f
+        .Position(_, _) => Property.X
+        .Corner(_) => Property.Scale
+        .Turn(_) => Property.Rotation
+    }
+    Adjustment { handle, origin, target: setting(s, field, stored(s, field)) }
+}
+
+fn advance(s: Editor, current: Adjustment, p: ui.canvas.Pt, fine: bool) -> Adjustment {
+    let start = current.origin
     let dx = p.x - start.x
-    match handle {
+    let a = current
+    a.target = match current.handle {
         .Number(field) => {
             let unit = if fine { 1i64 } else { amount(field) }
-            setting(s, field, stored(s, field) + dx.round().to_i64() * unit)
+            a.pixels = dx.round().to_i64()
+            a.delta += (a.pixels - current.pixels) * unit
+            setting(s, field, stored(s, field) + a.delta)
         }
         .Position(w, h) => {
             let next = setting(s, .X, stored(s, .X) + (dx * 10000.0 / w).round().to_i64())
@@ -117,11 +145,15 @@ fn adjust_at(s: Editor, handle: Handle, start: ui.canvas.Pt, p: ui.canvas.Pt, fi
             let u = p.x - center.x; let v = p.y - center.y
             let angle = std.f32.atan2(x * v - y * u, x * u + y * v)
             let rotation = stored(s, .Rotation) + (angle * 18000.0 / std.f32.PI).round().to_i64()
+            let previous = current.target.value
+            while rotation - previous > 18000 { rotation -= 36000 }
+            while rotation - previous < -18000 { rotation += 36000 }
             if rotation > 36000 { rotation -= 36000 }
             if rotation < -36000 { rotation += 36000 }
             setting(s, .Rotation, rotation)
         }
     }
+    a
 }
 
 fn changed(s: Editor, target: Setting) -> bool {
