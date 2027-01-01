@@ -105,7 +105,9 @@ Drag a number horizontally, hold Shift as you drag for finer control, or use **�
 
 Adding a key inside an eased move samples the value at that frame. The new key inherits the previous key’s timing, so the easing starts over and the motion on either side can change. **Reset** changes the value at the playhead for an animated property. One Undo reverses both axes of a drag.
 
-Splitting or trimming hides keys outside the shot. Keys on opposite sides of a shot still animate it. If all keys lie before or all lie after the shot, the property holds its nearest value. Changing that value or starting a new animation replaces those hidden keys on this clip. Removing the last visible key also clears hidden keys for that property and holds the removed key’s value across the clip. Undo restores the curve.
+Splitting or trimming hides keys outside the shot. If all keys lie before or all lie after the shot, the property holds its nearest value. Changing that value or starting a new animation replaces those hidden keys on this clip.
+
+Keys on opposite sides of a shot still animate it, even if the strip is empty. To freeze the property at the current value when the strip is empty, click its diamond twice. The first click adds a key. Removing that last visible key clears the hidden keys for that property and holds the removed key’s value across the clip. Undo restores the curve.
 
 Crop, gain and fades are static here. Blood hides unsupported controls, including tracked transforms, motion presets, and gain or fades on clips edited in audio samples.
 

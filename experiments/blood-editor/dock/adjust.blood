@@ -195,6 +195,7 @@ fn commit_setting(mut s: Editor, t: Setting) needs { Editing, Media } {
     s.gesture = .Idle
     if s.playing { Media.seek(s.at) }
     let ok = Editing.adjust(slot(t.field), t.value, t.y) == 1
+    if ok && slot(t.field) < 5 { s.inspector.focus = t.field }
     finish_setting(mut s, ok)
 }
 
