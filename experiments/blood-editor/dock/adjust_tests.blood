@@ -97,12 +97,14 @@ test "a key drag keeps its grab offset and stops one frame before its neighbors"
     s.duration = 147
     s.inspector.keys = [36u64, 60, 70]
     let .Some(grab) = grab_key(s, 60, 74.0) else { assert false; return }
-    assert slide_key(grab, 74.0, 117).to == 60
+    assert slide_key(grab, 76.0, 1000).to == 60
     let later = slide_key(grab, 82.0, 117)
     assert later.to == 64
     assert slide_key(later, 98.0, 117).to == 69
     assert slide_key(later, 0.0, 117).to == 37
-    assert slide_key(later, 74.0, 117) == grab
+    let back = slide_key(later, 74.0, 117)
+    assert back.to == 60
+    assert slide_key(back, 76.0, 117).to == 61
     assert grab_key(s, 61, 74.0) == .None
     let .Some(early) = grab_key(s, 36, 0.0) else { assert false; return }
     assert move_key(early, -200).to == 30
@@ -117,7 +119,8 @@ test "a key drag keeps its grab offset and stops one frame before its neighbors"
 test "dragging either timing point changes only its coordinates and a round trip keeps the preset" {
     let start = ui.canvas.Pt.new(92.0, 217.0)
     let .Some(first) = grab_point(5, 200.0, start) else { assert false; return }
-    assert bent_code(first, start) == 5
+    assert bent_code(first, ui.canvas.Pt.new(93.0, 216.0)) == 5
+    assert grab_point(HOLD, 200.0, start) == .None
     let end = ui.canvas.Pt.new(270.0, -10.0)
     let code = bent_code(first, end)
     assert controls(code) == Handles { x1: 255, y1: 255, x2: 170, y2: 255 }

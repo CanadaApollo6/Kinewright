@@ -108,9 +108,9 @@ Drag a number horizontally, hold Shift as you drag for finer control, or use **�
 
 In **Motion**, click the property name, then open **Curve**. The tab appears when the property has a visible key. Drag a diamond along the strip to move it. It stops at the edge of the shot or one frame short of the next key. For close spacing, jump to the key with **‹** or **›** and use **Shift+Left** or **Shift+Right**. The playhead follows the key.
 
-With two or more visible keys, the graph shows one move. Time runs left to right. Height shows progress toward the second value, even for a fade out. At a middle key the graph shows the move that starts there. At the last key it shows the final move.
+With two or more visible keys, the graph shows the move highlighted on the strip. Time runs left to right. Height shows progress toward the second value, even for a fade out. At a middle key the graph shows the move that starts there. Outside the range of visible keys it shows the nearest visible pair.
 
-Pause between the keys to preview the change in Program. Drag the orange circle to shape the start or the blue circle to shape the finish. Click **Bezier** to return to **Linear**. Press **Escape** during a drag to cancel, or release to make a single edit.
+Pause between the keys to preview the change in Program. Drag the orange circle to shape the start or the blue circle to shape the finish. **Hold** has no handles. Click **Hold** or **Bezier** to return to **Linear**. Press **Escape** during a drag to cancel, or release to make a single edit.
 
 Adding a key inside an eased move samples the value at that frame. The new key inherits the previous key’s timing, so the easing starts over and the motion on either side can change. **Reset** changes the value at the playhead for an animated property. One Undo reverses both axes of a drag.
 

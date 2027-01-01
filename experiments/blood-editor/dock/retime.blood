@@ -6,6 +6,7 @@ namespace dock
     to: u64
     first: u64
     last: u64
+    dragging: bool = false
 }
 
 fn grab_key(s: Editor, from: u64, origin: f32) -> Option<KeyDrag> {
@@ -30,8 +31,11 @@ fn move_key(grab: KeyDrag, delta: i64) -> KeyDrag {
 
 fn slide_key(grab: KeyDrag, x: f32, span: u64) -> KeyDrag {
     let dx = x - grab.origin
-    let frames = if dx.abs() < 2.0 { 0i64 } else { (dx * (span - 1).to_f32() / KEY_WIDTH).round().to_i64() }
-    move_key(grab, frames)
+    if !grab.dragging && dx.abs() < 4.0 { return grab }
+    let frames = (dx * (span - 1).to_f32() / KEY_WIDTH).round().to_i64()
+    let next = move_key(grab, frames)
+    next.dragging = true
+    next
 }
 
 fn commit_key(mut s: Editor, grab: KeyDrag) needs { Editing, Media } {

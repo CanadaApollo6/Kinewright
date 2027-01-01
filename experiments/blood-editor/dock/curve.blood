@@ -12,6 +12,7 @@ namespace dock
     value: i64 = 0
 }
 
+const HOLD: u64 = 6
 const BEZIER: u64 = 8
 const PLOT_WIDTH: u64 = 224
 const INSET: f32 = 16.0
@@ -22,7 +23,6 @@ fn controls(code: u64) -> Handles {
         3 => Handles { x1: 85, y1: 0, x2: 170, y2: 85 }
         4 => Handles { x1: 85, y1: 170, x2: 170, y2: 255 }
         5 => Handles { x1: 85, y1: 0, x2: 170, y2: 255 }
-        6 => Handles { x1: 85, y1: 0, x2: 170, y2: 0 }
         _ => {
             let bits = code - BEZIER
             Handles { x1: bits / 16777216, y1: bits / 65536 % 256, x2: bits / 256 % 256, y2: bits % 256 }
@@ -47,7 +47,7 @@ fn cycle_timing(mut s: Editor) needs { Editing, Media } {
     let frame = if s.inspector.section == .Curve && s.inspector.curve is .Some(c) {
         c.start
     } else { std.num.min(s.at, s.duration - 1) }
-    edit_key(mut s, field, frame, if code >= 6 { 2u64 } else { code + 1 })
+    edit_key(mut s, field, frame, if code >= HOLD { 2u64 } else { code + 1 })
 }
 
 fn sample_curve(mut s: Editor, code: u64) needs { Editing } {
@@ -79,11 +79,12 @@ fn plot_point(height: f32, x: u64, y: u64) -> ui.canvas.Pt {
 }
 
 fn grab_point(code: u64, height: f32, p: ui.canvas.Pt) -> Option<CurveDrag> {
+    if code == HOLD { return .None }
     let h = controls(code)
     let a = ui.canvas.Pt.dist(p, plot_point(height, h.x1, h.y1))
     let b = ui.canvas.Pt.dist(p, plot_point(height, h.x2, h.y2))
     if a > 11.0 && b > 11.0 { return .None }
-    .Some(CurveDrag { second: b < a, origin: p, height, initial: code, code })
+    .Some(CurveDrag { second: b <= a, origin: p, height, initial: code, code })
 }
 
 fn offset_control(value: u64, pixels: f32, extent: f32) -> u64 {
@@ -91,9 +92,10 @@ fn offset_control(value: u64, pixels: f32, extent: f32) -> u64 {
 }
 
 fn bent_code(g: CurveDrag, p: ui.canvas.Pt) -> u64 {
-    let h = controls(g.initial)
     let dx = p.x - g.origin.x
     let dy = g.origin.y - p.y
+    if dx.abs() < 2.0 && dy.abs() < 2.0 { return g.initial }
+    let h = controls(g.initial)
     if g.second {
         h.x2 = offset_control(h.x2, dx, PLOT_WIDTH.to_f32())
         h.y2 = offset_control(h.y2, dy, g.height)
@@ -155,8 +157,9 @@ fn timing_plot(s: Editor, mut v: ui.View<Msg>, c: TimingSegment, height: f32) {
             rect(mut v, INSET, INSET + f * height, w, 1.0, line, 0.0)
             rect(mut v, INSET + f * w, INSET, 1.0, height, line, 0.0)
         }
-        if s.at >= c.start && s.at <= c.end {
-            let f = (s.at - c.start).to_f32() / (c.end - c.start).to_f32()
+        let at = std.num.min(s.at, s.duration - 1)
+        if at >= c.start && at <= c.end {
+            let f = (at - c.start).to_f32() / (c.end - c.start).to_f32()
             rect(mut v, INSET + w * f - 0.75, INSET - 6.0, 1.5, height + 12.0, 0xFF9774, 0.0)
         }
         let prev = INSET + height
@@ -165,18 +168,20 @@ fn timing_plot(s: Editor, mut v: ui.View<Msg>, c: TimingSegment, height: f32) {
             rect(mut v, INSET + i.to_f32() - 1.0, std.num.min(y, prev) - 1.0, 2.0, (prev - y).abs() + 2.0, MINT, 1.0)
             prev = y
         }
-        let h = controls(code)
         let start = plot_point(height, 0, 0)
         let end = plot_point(height, 255, 255)
         diamond(mut v, start.x, start.y, INK, true)
         diamond(mut v, end.x, end.y, INK, true)
-        control_arm(mut v, start, plot_point(height, h.x1, h.y1), 0xFFB192)
-        control_arm(mut v, end, plot_point(height, h.x2, h.y2), 0x95BBFF)
+        if code != HOLD {
+            let h = controls(code)
+            control_arm(mut v, start, plot_point(height, h.x1, h.y1), 0xFFB192)
+            control_arm(mut v, end, plot_point(height, h.x2, h.y2), 0x95BBFF)
+        }
     }
     v.on_input { move e => match e.kind {
         .Down { button: .Left, .. } => {
             let point = ui.canvas.Pt.new(e.x, e.y)
-            if grab_point(code, height, point) is .Some(g) { .Send(.GrabPoint(g)) } else { .Pass }
+            if grab_point(c.code, height, point) is .Some(g) { .Send(.GrabPoint(g)) } else { .Pass }
         }
         .Move if s.gesture is .Bending(_) => .Send(.Bend(ui.canvas.Pt.new(e.x, e.y), false))
         .Up { button: .Left } => .Send(.Bend(ui.canvas.Pt.new(e.x, e.y), true))
@@ -197,7 +202,8 @@ fn curve_editor(s: Editor, mut v: ui.View<Msg>, room: f32) {
         v.row("interval", ui.Box { h: .Fixed(caption), align: .Center }) { mut v =>
             words(mut v, "from", "${c.start} f", 11.0, ui.FACE_MONO, DIM)
             v.spacer("left", .Fill, .Fixed(1.0))
-            words(mut v, "interval", "${c.end - c.start} frames", 11.0, ui.FACE_MEDIUM, INK)
+            let length = c.end - c.start
+            words(mut v, "interval", if length == 1 { "1 frame" } else { "$length frames" }, 11.0, ui.FACE_MEDIUM, INK)
             v.spacer("right", .Fill, .Fixed(1.0))
             words(mut v, "to", "${c.end} f", 11.0, ui.FACE_MONO, DIM)
         }

@@ -816,10 +816,15 @@ const TIMINGS: [KeyframeInterpolation; 5] = [
 const CUSTOM: u64 = 8;
 
 fn timing_code(timing: KeyframeInterpolation) -> u64 {
-    if let KeyframeInterpolation::Bezier { x1, y1, x2, y2 } = timing {
-        return CUSTOM + u64::from(u32::from_be_bytes([x1, y1, x2, y2]));
+    use KeyframeInterpolation::*;
+    match timing {
+        Linear => 2,
+        EaseIn => 3,
+        EaseOut => 4,
+        EaseInOut => 5,
+        Hold => 6,
+        Bezier { x1, y1, x2, y2 } => CUSTOM + u64::from(u32::from_be_bytes([x1, y1, x2, y2])),
     }
-    2 + TIMINGS.iter().position(|&t| t == timing).unwrap() as u64
 }
 
 fn interpolation(code: u64) -> Option<KeyframeInterpolation> {
@@ -852,10 +857,13 @@ pub extern "C" fn kw_segment(index: u64, at: u64, part: u64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn kw_progress(code: u64, time: u64) -> u64 {
     use kinewright_core::{CURVE_SCALE, ease_kernel};
+    let Some(timing) = interpolation(code) else {
+        return 0;
+    };
     if time >= CURVE_SCALE as u64 {
         return CURVE_SCALE as u64;
     }
-    interpolation(code).map_or(0, |timing| ease_kernel(time as i64, timing) as u64)
+    ease_kernel(time as i64, timing) as u64
 }
 
 #[unsafe(no_mangle)]
@@ -869,7 +877,12 @@ pub extern "C" fn kw_retime(index: u64, from: u64, to: u64) -> u64 {
         if p.source.is_some() || p.job.is_some() {
             return false;
         }
-        p.change_at(|_| to, |t| t.retime(field, TimeCode(from), TimeCode(to)))
+        let ok = p.attempt(|t| t.retime(field, TimeCode(from), TimeCode(to)));
+        if ok && from != to {
+            p.media.set_document(p.timeline.document().clone());
+            p.seek(to);
+        }
+        ok
     }) as u64
 }
 
@@ -1264,15 +1277,14 @@ fn timing_codes_match_the_core_including_crossed_handles_and_hold_endpoints() {
     ]) {
         let code = timing_code(timing);
         assert_eq!(interpolation(code), Some(timing));
-        for t in [0, 125000, 500000, 999999] {
-            assert_eq!(
-                kw_progress(code, t),
-                kinewright_core::ease_kernel(t as i64, timing) as u64
-            );
-        }
         assert_eq!(kw_progress(code, 1000000), 1000000);
     }
+    assert_eq!(
+        [2, 3, 4, 5, 6].map(|code| kw_progress(code, 250_000)),
+        [250_000, 62_500, 437_500, 156_250, 0]
+    );
     for code in [0, 1, 7, u64::MAX] {
         assert_eq!(interpolation(code), None);
+        assert_eq!(kw_progress(code, 1_000_000), 0);
     }
 }
