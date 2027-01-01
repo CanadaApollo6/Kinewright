@@ -44,7 +44,10 @@ extern service Editing {
     fn segment(index: u64, at: u64, part: u64) -> i64 = "kw_segment"
     fn progress(code: u64, time: u64) -> u64 = "kw_progress"
     fn preview_timing(index: u64, frame: u64, code: u64) -> i64 = "kw_preview_timing"
-    fn retime(index: u64, from: u64, to: u64) -> u64 = "kw_retime"
+    fn retime(index: u64, from: u64, to: u64, frames: [u64]) -> u64 = "kw_retime"
+    fn copy_keys(index: u64, frames: [u64]) -> u64 = "kw_copy_keys"
+    fn paste_keys(index: u64, at: u64) -> u64 = "kw_paste_keys"
+    fn copied_offset(ordinal: u64) -> i64 = "kw_copied_offset"
     fn edit_key(index: u64, at: u64, mode: u64) -> u64 = "kw_edit_key"
     fn inspect(index: u64) -> i64 = "kw_inspect"
     fn preview(index: u64, value: i64, y: i64) -> u64 = "kw_preview"
@@ -86,7 +89,7 @@ extern service Copies {
     Delete, RippleDelete, Cut, Copy, Paste, Append, AddMarker, RemoveMarker, Undo, Redo
 }
 @derive(Copy, Eq) enum Msg {
-    FocusKeys(Property), ToggleKey(Property), Timing, JumpKey(u64), PickKey(f32), SlideKey(f32, bool), NudgeKey(i64),
+    FocusKeys(Property), ToggleKey(Property), Timing, JumpKey(u64), PickKey(f32, bool, bool), SelectKeys, SlideKey(f32, bool), NudgeKey(i64),
     GrabPoint(CurveDrag), Bend(ui.canvas.Pt, bool),
     Inspect, Page(Section), Step(Property, i64), Reset(Property), Begin(Handle, ui.canvas.Pt), Adjust(ui.canvas.Pt, bool, bool),
     Toggle, Mute, Repeat, First, Back, Forward, Last,
@@ -103,6 +106,7 @@ struct Segment { lane: u64, start: u64, span: u64, label: str, group: u64 = 0 }
     Scrub(bool)
     Adjusting(Adjustment)
     Retiming(KeyDrag)
+    Boxing(KeyBox)
     Bending(CurveDrag)
     Panning(f32)
     Armed(Grab, bool)
@@ -199,6 +203,10 @@ fn can_move(s: Editor, at: u64) -> bool {
 }
 
 fn apply(mut s: Editor, change: Change, at: u64) needs { Media, Editing, Library } {
+    let keys = on_key_lane(s) && s.inspector.picked.frames.len() > 0
+    if change == .Copy && keys { copy_keys(mut s); return }
+    if change == .Paste && (keys || Editing.copied_offset(0) >= 0) { paste_keys(mut s); return }
+    if keys && (change == .Cut || change == .Delete || change == .RippleDelete) { return }
     let ok = match change {
         .Split => Editing.split(at)
         .TrimIn => Editing.trim_in(at)
@@ -265,6 +273,7 @@ fn press(mut s: Editor, x: f32, width: f32, row: f32) needs { Media, Editing } {
     let r = visible(s.viewport, s.duration)
     let frame = pick_frame(r, x, width)
     s.notice = ""
+    s.inspector.picked = KeySelection {}
     if row >= 0.0 {
         let hit = segment_at(s.segments, row.to_u64(), frame)
         if hit != 0 && hit == s.selected {
@@ -296,7 +305,7 @@ fn drag(mut s: Editor, x: f32, snap: bool) {
 
 fn release(mut s: Editor, x: f32, snap: bool) needs { Editing, Media, Library } {
     drag(mut s, x, snap)
-    if s.gesture is .Adjusting(_) || s.gesture is .Retiming(_) || s.gesture is .Bending(_) { return }
+    if s.gesture is .Adjusting(_) || s.gesture is .Retiming(_) || s.gesture is .Boxing(_) || s.gesture is .Bending(_) { return }
     let gesture = s.gesture
     s.gesture = .Idle
     match gesture {
@@ -312,7 +321,7 @@ fn release(mut s: Editor, x: f32, snap: bool) needs { Editing, Media, Library } 
             if resume { Media.play() }
         }
         .Scrub(resume) => if resume { Media.play() }
-        .Idle | .Panning(_) | .Adjusting(_) | .Retiming(_) | .Bending(_) => {}
+        .Idle | .Panning(_) | .Adjusting(_) | .Retiming(_) | .Boxing(_) | .Bending(_) => {}
     }
 }
 
@@ -334,7 +343,7 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies, Library, Jobs
             .Drag(_, _, _) | .Release(_, _) => {}
             .SourceSeek(_, _) if s.source => {}
             .Overview(_, _) if s.gesture is .Panning(_) => {}
-            .SlideKey(_, _) if s.gesture is .Retiming(_) => {}
+            .SlideKey(_, _) if s.gesture is .Retiming(_) || s.gesture is .Boxing(_) => {}
             .Bend(_, _) if s.gesture is .Bending(_) => {}
             .Adjust(_, _, _) if s.gesture is .Adjusting(_) => {}
             .Abort | .Deselect => { abort_gesture(mut s); return true }
@@ -372,12 +381,21 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies, Library, Jobs
         .FocusKeys(field) => focus_keys(mut s, field)
         .ToggleKey(field) => { let frame = std.num.min(s.at, s.duration - 1); edit_key(mut s, field, frame, 0) }
         .Timing => cycle_timing(mut s)
-        .JumpKey(at) => Media.seek(at)
-        .PickKey(x) => press_key(mut s, x)
+        .JumpKey(at) => { s.inspector.picked = single_key(at); Media.seek(at) }
+        .PickKey(x, toggle, extend) => press_key(mut s, x, toggle, extend)
+        .SelectKeys => if on_key_lane(s) && s.inspector.keys.len() > 0 {
+            let picked = boxed_keys(s, KeyBox { origin: 0.0, edge: PANEL, additive: false })
+            s.inspector.picked = move picked
+        }
         .SlideKey(x, done) => if s.gesture is .Retiming(grab) {
             let next = slide_key(grab, x, s.segments[s.selected - 1].span)
             if done { commit_key(mut s, next) }
             else { s.gesture = .Retiming(next) }
+        } else if s.gesture is .Boxing(area) {
+            let next = area
+            next.edge = x
+            if done { finish_box(mut s, next) }
+            else { s.gesture = .Boxing(next) }
         }
         .NudgeKey(delta) => nudge_key(mut s, delta)
         .GrabPoint(grab) => {
@@ -387,6 +405,7 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies, Library, Jobs
         .Bend(p, done) => bend(mut s, p, done)
         .Page(section) => {
             s.inspector.section = section
+            if !on_key_lane(s) { s.inspector.picked = KeySelection {} }
             read_curve(mut s)
         }
         .Step(field, delta) => {
@@ -495,12 +514,13 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies, Library, Jobs
         .Release(x, snap) => release(mut s, x, snap)
         .Abort => {}
         .Browse(action) => {
-            if action == .Toggle { s.inspector.shown = false }
+            if action == .Toggle { s.inspector.shown = false; s.inspector.picked = KeySelection {} }
             browse_source(mut s, action)
         }
         .Apply(.Append) if !can_append(s) => return true
         .Apply(change) => { let at = s.at; apply(mut s, change, at) }
         .Deselect if s.source => show_program(mut s)
+        .Deselect if s.inspector.picked.frames.len() > 0 => { s.inspector.picked = KeySelection {}; s.notice = "" }
         .Deselect => { s.selected = 0; Editing.select(0); read_inspector(mut s); s.notice = "" }
         .Cancel => { s.closing = false; s.notice = "" }
         .Discard => return false
@@ -523,7 +543,7 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies, Library, Jobs
     if s.source { s.deck.take.cursor = Media.cursor() }
     s.playing = Media.playing() == 1u64
     match msg {
-        .First | .Last | .Back | .Forward | .SeekBoundary(_) | .SeekMarker(_) | .JumpKey(_) | .PickKey(_) | .SlideKey(_, true) | .NudgeKey(_) | .Toggle if !s.source => s.viewport = follow_view(s.viewport, s.duration, s.at)
+        .First | .Last | .Back | .Forward | .SeekBoundary(_) | .SeekMarker(_) | .JumpKey(_) | .PickKey(_, _, _) | .SlideKey(_, true) | .NudgeKey(_) | .Toggle if !s.source => s.viewport = follow_view(s.viewport, s.duration, s.at)
         _ => {}
     }
     true

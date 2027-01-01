@@ -1,0 +1,96 @@
+namespace dock
+
+struct KeySelection {
+    frames: Vec<u64> = []
+    anchor: u64 = 0
+}
+
+@derive(Copy, Eq) struct KeyBox {
+    origin: f32
+    edge: f32
+    additive: bool
+}
+
+fn on_key_lane(s: Editor) -> bool {
+    s.inspector.shown && s.selected != 0 && !s.source &&
+        (s.inspector.section == .Motion || s.inspector.section == .Curve)
+}
+
+fn includes(frames: Vec<u64>, at: u64) -> bool {
+    let lo = 0u64
+    let hi = frames.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if frames[mid] < at { lo = mid + 1 } else { hi = mid }
+    }
+    lo < frames.len() && frames[lo] == at
+}
+
+fn single_key(at: u64) -> KeySelection {
+    KeySelection { frames: [at], anchor: at }
+}
+
+fn pick_modified(inspector: Inspector, at: u64, extend: bool) -> KeySelection {
+    let anchor = inspector.picked.anchor
+    let range = extend && inspector.picked.frames.len() > 0
+    let next = KeySelection { anchor: if range { anchor } else { at } }
+    for frame in inspector.keys {
+        let chosen = if range {
+            frame >= std.num.min(at, anchor) && frame <= std.num.max(at, anchor)
+        } else { (frame == at) != includes(inspector.picked.frames, frame) }
+        if chosen { next.frames.push(frame) }
+    }
+    if next.frames.len() > 0 && !includes(next.frames, next.anchor) { next.anchor = next.frames[0] }
+    move next
+}
+
+fn in_box(area: KeyBox, x: f32) -> bool {
+    x >= std.num.min(area.origin, area.edge) && x <= std.num.max(area.origin, area.edge)
+}
+
+fn boxed_keys(s: Editor, area: KeyBox) -> KeySelection {
+    let clip = s.segments[s.selected - 1]
+    let picked = KeySelection {}
+    for frame in s.inspector.keys {
+        if in_box(area, key_x(clip, frame)) || (area.additive && includes(s.inspector.picked.frames, frame)) {
+            if picked.frames.len() == 0 { picked.anchor = frame }
+            picked.frames.push(frame)
+        }
+    }
+    move picked
+}
+
+fn finish_box(mut s: Editor, area: KeyBox) needs { Media } {
+    s.gesture = .Idle
+    if (area.origin - area.edge).abs() < 4.0 {
+        if !area.additive { s.inspector.picked = KeySelection {} }
+        Media.seek(pick_key(s, area.origin))
+    } else {
+        let picked = boxed_keys(s, area)
+        s.inspector.picked = move picked
+    }
+}
+
+fn copy_keys(mut s: Editor) needs { Editing, Media } {
+    s.refused = Editing.copy_keys(slot(s.inspector.focus), s.inspector.picked.frames.view_of()) == 0
+    s.notice = if s.refused { label(Media.clips() + 1) } else { "Copied" }
+}
+
+fn paste_keys(mut s: Editor) needs { Editing, Media } {
+    if !on_key_lane(s) { return }
+    if s.playing { Media.seek(s.at) }
+    let at = std.num.min(s.at, s.duration - 1)
+    if Editing.paste_keys(slot(s.inspector.focus), at) == 0 {
+        s.refused = true
+        s.notice = label(Media.clips() + 1)
+        return
+    }
+    finish_setting(mut s, true)
+    let picked = KeySelection { anchor: at }
+    loop {
+        let offset = Editing.copied_offset(picked.frames.len())
+        if offset < 0 { break }
+        picked.frames.push(at + offset.to_u64())
+    }
+    s.inspector.picked = move picked
+}

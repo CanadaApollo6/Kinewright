@@ -441,6 +441,7 @@ fn draw(s: Editor, mut v: ui.View<Msg>) {
             v.key(.Char { ch: '<' }, ui.Mods {}, .Apply(.Roll(.Earlier)))
             v.key(.Char { ch: '>' }, ui.Mods { shift: true }, .Apply(.Roll(.Later)))
             v.key(.Char { ch: '>' }, ui.Mods {}, .Apply(.Roll(.Later)))
+            if on_key_lane(s) { v.key(.Char { ch: 'a' }, ui.Mods { cmd: true }, .SelectKeys) }
             v.key(.Delete, ui.Mods {}, .Apply(.Delete))
             v.key(.Delete, ui.Mods { shift: true }, .Apply(.RippleDelete))
             v.key(.Char { ch: 'x' }, ui.Mods { cmd: true }, .Apply(.Cut))

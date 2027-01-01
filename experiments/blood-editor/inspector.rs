@@ -36,6 +36,18 @@ pub(super) struct Keys<'a> {
     pub keys: &'a [Keyframe],
 }
 
+pub(super) struct CopiedKeys {
+    field: Field,
+    coarse: i64,
+    keys: Vec<Keyframe>,
+}
+
+impl CopiedKeys {
+    pub fn offset(&self, index: usize) -> Option<TimeCode> {
+        self.keys.get(index).map(|key| key.at)
+    }
+}
+
 impl Field {
     fn parameter(self) -> Option<(&'static str, &'static str)> {
         Some(match self {
@@ -460,44 +472,160 @@ pub(super) fn key_edit(
     store(doc, selected, &look, writes, vec![(parameter, key)])
 }
 
-pub(super) fn retime(
+fn keyable(
     doc: &Document,
     selected: ClipId,
     field: Field,
-    from: TimeCode,
-    to: TimeCode,
-) -> Result<Vec<Operation>, String> {
+    at: Option<TimeCode>,
+) -> Result<(&Clip, Look<'_>, &'static str), String> {
     let (_, parameter) = field
         .parameter()
         .filter(|_| KEYABLE.contains(&field))
         .ok_or(UNAVAILABLE)?;
     let clip = doc.clip(selected).ok_or("Missing clip")?;
-    let look = look(doc, clip, field, Some(from)).ok_or(UNAVAILABLE)?;
-    let keys = look.keys(parameter);
-    let at = look.at.ok_or("Move the playhead over the clip")?;
-    let index = keys
-        .binary_search_by_key(&at, |key| key.at)
-        .map_err(|_| "No keyframe here")?;
-    if from == to {
-        return Ok(Vec::new());
+    let look = look(doc, clip, field, at).ok_or(UNAVAILABLE)?;
+    Ok((clip, look, parameter))
+}
+
+fn picked(
+    clip: &Clip,
+    look: &Look<'_>,
+    keys: &[Keyframe],
+    frames: &[TimeCode],
+) -> Result<Vec<usize>, String> {
+    if frames.is_empty() || !frames.is_sorted_by(|a, b| a < b) {
+        return Err("Select keyframes in time order".into());
     }
-    let to = to
-        .checked_sub(clip.timeline_start)
-        .filter(|to| (TimeCode::ZERO..look.length).contains(to))
+    frames
+        .iter()
+        .map(|frame| {
+            frame
+                .checked_sub(clip.timeline_start)
+                .filter(|at| (TimeCode::ZERO..look.length).contains(at))
+                .and_then(|at| keys.binary_search_by_key(&at, |key| key.at).ok())
+                .ok_or_else(|| "No keyframe here".into())
+        })
+        .collect()
+}
+
+fn shifted(key: Keyframe, by: TimeCode, length: TimeCode) -> Result<Keyframe, String> {
+    let at = key
+        .at
+        .checked_add(by)
+        .filter(|at| (TimeCode::ZERO..length).contains(at))
         .ok_or("Keyframes must stay inside the clip")?;
-    if keys[..index].last().is_some_and(|key| key.at >= to)
-        || keys.get(index + 1).is_some_and(|key| key.at <= to)
-    {
+    Ok(Keyframe { at, ..key })
+}
+
+fn animate(
+    clip: ClipId,
+    effect: EffectId,
+    parameter: &str,
+    keyframes: Vec<Keyframe>,
+) -> Result<Operation, String> {
+    if !keyframes.is_sorted_by(|a, b| a.at < b.at) {
         return Err("Another keyframe is in the way".into());
     }
-    let mut curve = look.curve(parameter).ok_or(UNAVAILABLE)?.clone();
-    curve.keyframes[index].at = to;
-    Ok(vec![Operation::SetEffectKeyframes {
-        clip: selected,
-        effect: look.effect.ok_or(UNAVAILABLE)?.id,
+    Ok(Operation::SetEffectKeyframes {
+        clip,
+        effect,
         name: parameter.into(),
-        curve,
-    }])
+        curve: AutomationCurve {
+            keyframes,
+            motion: None,
+        },
+    })
+}
+
+pub(super) fn move_keys(
+    doc: &Document,
+    selected: ClipId,
+    field: Field,
+    frames: &[TimeCode],
+    delta: i64,
+) -> Result<Vec<Operation>, String> {
+    let (clip, look, parameter) = keyable(doc, selected, field, None)?;
+    let mut keys = look.keys(parameter).to_vec();
+    let indexes = picked(clip, &look, &keys, frames)?;
+    if delta == 0 {
+        return Ok(Vec::new());
+    }
+    for index in indexes {
+        keys[index] = shifted(keys[index], TimeCode(delta), look.length)?;
+    }
+    let effect = look.effect.ok_or(UNAVAILABLE)?.id;
+    Ok(vec![animate(selected, effect, parameter, keys)?])
+}
+
+pub(super) fn copy_keys(
+    doc: &Document,
+    selected: ClipId,
+    field: Field,
+    frames: &[TimeCode],
+) -> Result<CopiedKeys, String> {
+    let (clip, look, parameter) = keyable(doc, selected, field, None)?;
+    let keys = look.keys(parameter);
+    let indexes = picked(clip, &look, keys, frames)?;
+    let first = keys[indexes[0]].at;
+    Ok(CopiedKeys {
+        field,
+        coarse: field
+            .coarse()
+            .and_then(|name| look.stored(name))
+            .unwrap_or(0),
+        keys: indexes
+            .into_iter()
+            .map(|index| Keyframe {
+                at: TimeCode(keys[index].at.0 - first.0),
+                ..keys[index]
+            })
+            .collect(),
+    })
+}
+
+pub(super) fn paste_keys(
+    doc: &Document,
+    selected: ClipId,
+    field: Field,
+    at: TimeCode,
+    copied: &CopiedKeys,
+) -> Result<Vec<Operation>, String> {
+    if field != copied.field {
+        return Err("Copied keyframes belong to another property".into());
+    }
+    let (_, look, parameter) = keyable(doc, selected, field, Some(at))?;
+    let at = look.at.ok_or("Move the playhead over the clip")?;
+    let mut keys = look.keys(parameter).to_vec();
+    let mut writes = Vec::new();
+    let mut coarse = copied.coarse;
+    if let Some(name) = field.coarse() {
+        let current = look.stored(name).ok_or(UNAVAILABLE)?;
+        if !keys.is_empty() {
+            coarse = current;
+        } else if current != coarse {
+            writes.push((name, coarse));
+        }
+    }
+    for key in &copied.keys {
+        let mut key = shifted(*key, at, look.length)?;
+        if field == Field::Scale {
+            let product = key.value * copied.coarse;
+            if product % coarse != 0 {
+                return Err("Copied scale has no exact match on this clip".into());
+            }
+            key.value = product / coarse;
+        } else {
+            key.value += (copied.coarse - coarse) * 100;
+        }
+        if !look.allows(parameter, key.value) {
+            return Err(OUT_OF_RANGE.into());
+        }
+        keys.push(key);
+    }
+    keys.sort_by_key(|key| key.at);
+    let (mut operations, effect) = prepare(doc, selected, &look, writes)?;
+    operations.push(animate(selected, effect, parameter, keys)?);
+    Ok(operations)
 }
 
 fn store(
@@ -510,6 +638,31 @@ fn store(
     if writes.is_empty() && keyed.is_empty() {
         return Ok(Vec::new());
     }
+    let (mut operations, effect) = prepare(doc, clip, look, writes)?;
+    for (name, key) in keyed {
+        if look.held_outside_clip(name).is_some() {
+            operations.push(Operation::ClearEffectKeyframes {
+                clip,
+                effect,
+                name: name.into(),
+            });
+        }
+        operations.push(Operation::UpsertEffectKeyframe {
+            clip,
+            effect,
+            name: name.into(),
+            key,
+        });
+    }
+    Ok(operations)
+}
+
+fn prepare(
+    doc: &Document,
+    clip: ClipId,
+    look: &Look<'_>,
+    writes: Vec<(&'static str, i64)>,
+) -> Result<(Vec<Operation>, EffectId), String> {
     let mut operations = Vec::new();
     let effect = if let Some(effect) = look.effect {
         for (name, value) in writes {
@@ -557,22 +710,7 @@ fn store(
         });
         id
     };
-    for (name, key) in keyed {
-        if look.held_outside_clip(name).is_some() {
-            operations.push(Operation::ClearEffectKeyframes {
-                clip,
-                effect,
-                name: name.into(),
-            });
-        }
-        operations.push(Operation::UpsertEffectKeyframe {
-            clip,
-            effect,
-            name: name.into(),
-            key,
-        });
-    }
-    Ok(operations)
+    Ok((operations, effect))
 }
 
 fn shape(doc: &Document, clip: &Clip, field: Field, value: i64) -> Result<Vec<Operation>, String> {
@@ -681,6 +819,17 @@ mod tests {
         edited
     }
 
+    fn retime(
+        doc: &Document,
+        clip: ClipId,
+        field: Field,
+        from: TimeCode,
+        to: TimeCode,
+    ) -> Result<Vec<Operation>, String> {
+        let delta = to.checked_sub(from).ok_or(OUT_OF_RANGE)?;
+        move_keys(doc, clip, field, &[from], delta.0)
+    }
+
     fn unavailable(doc: &Document, clip: ClipId, fields: &[Field]) {
         doc.validate().unwrap();
         for &field in fields {
@@ -689,6 +838,7 @@ mod tests {
             assert!(keys(doc, clip, field, NOW).is_none(), "{field:?}");
             assert!(key_edit(doc, clip, field, NOW, None).is_err(), "{field:?}");
             assert!(retime(doc, clip, field, NOW, NOW).is_err(), "{field:?}");
+            assert!(copy_keys(doc, clip, field, &[NOW]).is_err(), "{field:?}");
             assert_eq!(segment(doc, clip, field, NOW), None, "{field:?}");
         }
     }
@@ -1353,6 +1503,181 @@ mod tests {
         }
         for field in [X, Opacity, Left, Gain] {
             assert!(retime(&doc, VIDEO, field, TimeCode(40), TimeCode(30)).is_err());
+        }
+    }
+
+    fn turning(doc: &mut Document) -> &mut Vec<Keyframe> {
+        let curves = &mut doc.tracks[0].clips[0].effects[1].keyframes;
+        &mut curves.get_mut("rotation_centidegrees").unwrap().keyframes
+    }
+
+    #[test]
+    fn a_sparse_group_moves_as_a_unit_around_the_keys_left_behind() {
+        let doc = shaped();
+        for (frames, delta) in [
+            (&[10, 55][..], 14),
+            (&[10, 55], 1),
+            (&[40, 55], -15),
+            (&[40, 55], 14),
+            (&[10, 40, 55], 14),
+        ] {
+            let chosen: Vec<_> = frames.iter().copied().map(TimeCode).collect();
+            let moved = saved(&doc, move_keys(&doc, VIDEO, Rotation, &chosen, delta));
+            let mut expected = doc.clone();
+            for key in turning(&mut expected) {
+                if frames.contains(&(key.at.0 + 10)) {
+                    key.at.0 += delta;
+                }
+            }
+            assert_eq!(moved, expected, "{frames:?} {delta}");
+            assert_eq!(move_keys(&doc, VIDEO, Rotation, &chosen, 0), Ok(vec![]));
+        }
+    }
+
+    #[test]
+    fn group_moves_refuse_bad_selections_and_any_blocked_key() {
+        let doc = shaped();
+        let go = |frames: &[i64], delta| {
+            let frames: Vec<_> = frames.iter().copied().map(TimeCode).collect();
+            move_keys(&doc, VIDEO, Rotation, &frames, delta)
+        };
+        for (frames, delta) in [
+            (&[10, 55][..], 15),
+            (&[10, 55], -1),
+            (&[10, 40], 15),
+            (&[10, 40], 16),
+            (&[40, 55], -30),
+            (&[40, 55], -31),
+            (&[40, 55], 15),
+            (&[40, 55], i64::MIN),
+            (&[40, 55], i64::MAX),
+        ] {
+            assert!(go(frames, delta).is_err(), "{frames:?} {delta}");
+        }
+        for frames in [
+            &[][..],
+            &[40, 40],
+            &[55, 40],
+            &[40, 41],
+            &[5, 40],
+            &[40, 90],
+            &[i64::MIN, 40],
+            &[40, i64::MAX],
+        ] {
+            assert!(go(frames, 0).is_err(), "{frames:?}");
+            assert!(go(frames, 1).is_err(), "{frames:?}");
+            let frames: Vec<_> = frames.iter().copied().map(TimeCode).collect();
+            assert!(copy_keys(&doc, VIDEO, Rotation, &frames).is_err());
+        }
+    }
+
+    #[test]
+    fn pasted_keys_keep_their_shape_and_leave_the_others_alone() {
+        let doc = shaped();
+        let copied = copy_keys(&doc, VIDEO, Rotation, &[TimeCode(40), TimeCode(55)]).unwrap();
+        assert_eq!(
+            [0, 1, 2].map(|i| copied.offset(i)),
+            [Some(TimeCode(0)), Some(TimeCode(15)), None]
+        );
+        let go = |at| paste_keys(&doc, VIDEO, Rotation, TimeCode(at), &copied);
+        let pasted = saved(&doc, go(30));
+        let mut expected = doc.clone();
+        let keys = turning(&mut expected);
+        let [first, second] = [keys[2], keys[3]];
+        keys.insert(
+            2,
+            Keyframe {
+                at: TimeCode(20),
+                ..first
+            },
+        );
+        keys.insert(
+            4,
+            Keyframe {
+                at: TimeCode(35),
+                ..second
+            },
+        );
+        assert_eq!(pasted, expected);
+        for at in [i64::MIN, 9, 10, 25, 40, 55, 69, 70, i64::MAX] {
+            assert!(go(at).is_err(), "{at}");
+        }
+        assert!(paste_keys(&doc, VIDEO, Y, TimeCode(30), &copied).is_err());
+        assert!(paste_keys(&doc, AUDIO, Rotation, TimeCode(30), &copied).is_err());
+    }
+
+    fn zoomed(name: &str, whole: i64, fine: &str, values: [i64; 2]) -> Document {
+        let mut zoom = effect(7, "transform", &[(name, whole)]);
+        let mut keys = curve(values[0]);
+        keys.keyframes.push(Keyframe {
+            at: TimeCode(20),
+            value: values[1],
+            ..keys.keyframes[0]
+        });
+        zoom.keyframes.insert(fine.into(), keys);
+        with(vec![zoom])
+    }
+
+    #[test]
+    fn pasted_values_match_exactly_across_whole_percentages_or_are_refused() {
+        let scale = |whole, values| zoomed("scale_percent", whole, "scale_fine_hundredths", values);
+        let shift = |whole, values| zoomed("x_percent", whole, "x_basis_points", values);
+        let place = |doc: &Document, at| {
+            let effects = &doc.clip(VIDEO).unwrap().effects;
+            Placement::of(effects, TimeCode(at), doc.resolution)
+        };
+        let frames = [TimeCode(10), TimeCode(30)];
+        for (field, from, to, fits) in [
+            (
+                Scale,
+                scale(50, [8_000, 6_000]),
+                scale(100, [500, 700]),
+                true,
+            ),
+            (
+                Scale,
+                scale(100, [8_000, 6_000]),
+                scale(50, [500, 700]),
+                true,
+            ),
+            (
+                Scale,
+                scale(33, [3_333, 6_000]),
+                scale(100, [500, 700]),
+                false,
+            ),
+            (
+                Scale,
+                scale(100, [3_333, 6_000]),
+                scale(400, [500, 700]),
+                false,
+            ),
+            (
+                Scale,
+                scale(400, [10_000, 6_000]),
+                scale(50, [500, 700]),
+                false,
+            ),
+            (X, shift(50, [-1_000, 1_001]), shift(-20, [0, 1]), true),
+            (X, shift(50, [-1_000, 5_000]), shift(-20, [0, 1]), false),
+        ] {
+            let copied = copy_keys(&from, VIDEO, field, &frames).unwrap();
+            let bare = saved(
+                &linked(),
+                paste_keys(&linked(), VIDEO, field, TimeCode(45), &copied),
+            );
+            for at in 0..=20 {
+                assert_eq!(place(&bare, 35 + at), place(&from, at), "{field:?} {at}");
+            }
+            let pasted = paste_keys(&to, VIDEO, field, TimeCode(45), &copied);
+            assert_eq!(pasted.is_ok(), fits, "{field:?}");
+            if fits {
+                let pasted = saved(&to, pasted);
+                for at in [0, 20] {
+                    assert_eq!(place(&pasted, 35 + at), place(&from, at));
+                    assert_eq!(place(&pasted, at), place(&to, at));
+                }
+            }
         }
     }
 

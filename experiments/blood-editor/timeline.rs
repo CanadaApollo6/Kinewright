@@ -16,7 +16,7 @@ use kinewright_project::{bundle::BundleWriteAdmission, serialize_project_documen
 use crate::{
     clipboard::Clipboard,
     cut::{self, Edit},
-    inspector::{self, Field},
+    inspector::{self, CopiedKeys, Field},
 };
 
 pub(super) struct Segment {
@@ -64,12 +64,17 @@ fn editorial_markers(document: &Document) -> impl Iterator<Item = &Marker> {
         .filter(|m| !m.label.starts_with("__kinewright_"))
 }
 
+enum Copied {
+    Clips(Clipboard),
+    Keys(CopiedKeys),
+}
+
 pub(super) struct Timeline {
     source: BundleWriteAdmission,
     saved: Arc<Document>,
     history: Option<History>,
     selected: Option<ClipId>,
-    clipboard: Option<Clipboard>,
+    clipboard: Option<Copied>,
     pub segments: Vec<Segment>,
     pub markers: Vec<TimeCode>,
 }
@@ -198,13 +203,41 @@ impl Timeline {
         Ok(())
     }
 
-    pub fn retime(&mut self, field: Field, from: TimeCode, to: TimeCode) -> Result<(), String> {
+    pub fn move_keys(
+        &mut self,
+        field: Field,
+        frames: &[TimeCode],
+        delta: i64,
+    ) -> Result<(), String> {
         let id = self.selected.ok_or("Select a clip")?;
-        let operations = inspector::retime(self.editable()?, id, field, from, to)?;
+        let operations = inspector::move_keys(self.editable()?, id, field, frames, delta)?;
         if !operations.is_empty() {
             self.apply(operations, Some(id))?;
         }
         Ok(())
+    }
+
+    pub fn copy_keys(&mut self, field: Field, frames: &[TimeCode]) -> Result<(), String> {
+        let id = self.selected.ok_or("Select a clip")?;
+        let keys = inspector::copy_keys(self.editable()?, id, field, frames)?;
+        self.clipboard = Some(Copied::Keys(keys));
+        Ok(())
+    }
+
+    pub fn paste_keys(&mut self, field: Field, at: TimeCode) -> Result<(), String> {
+        let id = self.selected.ok_or("Select a clip")?;
+        let Some(Copied::Keys(copied)) = &self.clipboard else {
+            return Err("No keyframes copied".into());
+        };
+        let operations = inspector::paste_keys(self.editable()?, id, field, at, copied)?;
+        self.apply(operations, Some(id))
+    }
+
+    pub fn copied_offset(&self, index: usize) -> Option<TimeCode> {
+        match self.clipboard.as_ref()? {
+            Copied::Keys(keys) => keys.offset(index),
+            Copied::Clips(_) => None,
+        }
     }
 
     fn editable(&self) -> Result<&Document, String> {
@@ -224,14 +257,14 @@ impl Timeline {
     }
 
     pub fn copy(&mut self) -> Result<(), String> {
-        self.clipboard = Some(self.snapshot()?);
+        self.clipboard = Some(Copied::Clips(self.snapshot()?));
         Ok(())
     }
 
     pub fn cut(&mut self) -> Result<(), String> {
         let copied = self.snapshot()?;
         self.delete(false)?;
-        self.clipboard = Some(copied);
+        self.clipboard = Some(Copied::Clips(copied));
         Ok(())
     }
 
@@ -269,7 +302,9 @@ impl Timeline {
     }
 
     pub fn paste(&mut self, at: TimeCode) -> Result<(), String> {
-        let clipboard = self.clipboard.as_ref().ok_or("No clips copied")?;
+        let Some(Copied::Clips(clipboard)) = &self.clipboard else {
+            return Err("No clips copied".into());
+        };
         let (operations, selected) = clipboard.plan(self.editable()?, at)?;
         self.apply(operations, Some(selected))
     }
@@ -343,8 +378,11 @@ impl Timeline {
             },
             _ => e.to_string(),
         })?;
-        self.clipboard
-            .take_if(|copy| !copy.clips.same_after(&before, history.document(), None));
+        if let Some(Copied::Clips(copy)) = &self.clipboard
+            && !copy.clips.same_after(&before, history.document(), None)
+        {
+            self.clipboard = None;
+        }
         self.segments = segments(history.document());
         self.markers = editorial_markers(history.document())
             .map(|m| m.position)
@@ -552,11 +590,11 @@ mod tests {
             .unwrap();
         let old = timeline.document().clone();
         assert_eq!(preview, old);
-        timeline.retime(field, TimeCode(70), TimeCode(80)).unwrap();
+        timeline.move_keys(field, &[TimeCode(70)], 10).unwrap();
         let moved = timeline.document().clone();
         assert_ne!(old, moved);
-        assert!(timeline.retime(field, TimeCode(80), TimeCode(90)).is_err());
-        timeline.retime(field, TimeCode(80), TimeCode(80)).unwrap();
+        assert!(timeline.move_keys(field, &[TimeCode(80)], 10).is_err());
+        timeline.move_keys(field, &[TimeCode(80)], 0).unwrap();
         timeline.execute(Command::Undo).unwrap();
         assert_eq!(*timeline.document(), old);
         timeline.execute(Command::Redo).unwrap();
@@ -572,6 +610,110 @@ mod tests {
                 inspector::read(&old, id, field, TimeCode(70 + 2 * at))
             );
         }
+    }
+
+    fn lane(doc: &Document, id: ClipId) -> Vec<(i64, i64)> {
+        let start = doc.clip(id).unwrap().timeline_start;
+        let keys = inspector::keys(doc, id, Field::Opacity, start)
+            .unwrap()
+            .keys;
+        keys.iter().map(|key| (key.at.0, key.value)).collect()
+    }
+
+    fn fading() -> (tempfile::TempDir, Timeline) {
+        let (dir, mut timeline) = open(&sequence());
+        timeline.select(1);
+        let field = Field::Opacity;
+        timeline.edit_key(field, TimeCode(10), None).unwrap();
+        for (at, value) in [(20, 80), (40, 30)] {
+            timeline.adjust(field, value, 0, TimeCode(at)).unwrap();
+        }
+        (dir, timeline)
+    }
+
+    #[test]
+    fn a_sparse_group_moves_in_one_undo_step_and_a_blocked_move_changes_nothing() {
+        let (_dir, mut timeline) = fading();
+        let field = Field::Opacity;
+        let id = timeline.inspected().unwrap();
+        let before = timeline.document().clone();
+        let group = [TimeCode(10), TimeCode(40)];
+        timeline.move_keys(field, &group, 9).unwrap();
+        let moved = timeline.document().clone();
+        assert_eq!(lane(&moved, id), [(9, 100), (10, 80), (39, 30)]);
+        timeline.execute(Command::Undo).unwrap();
+        assert_eq!(*timeline.document(), before);
+        for delta in [10, 11, 30, -1, i64::MIN, i64::MAX] {
+            assert!(timeline.move_keys(field, &group, delta).is_err());
+        }
+        timeline.move_keys(field, &group, 0).unwrap();
+        assert_eq!(*timeline.document(), before);
+        assert!(timeline.can_redo());
+        timeline.execute(Command::Redo).unwrap();
+        assert!(timeline.move_keys(field, &group, 1).is_err());
+        assert_eq!(*timeline.document(), moved);
+        let saved = load_document(&timeline.save_copy().unwrap()).unwrap().0;
+        assert_eq!(saved, *moved);
+    }
+
+    #[test]
+    fn copied_keys_outlive_undo_and_their_source_and_paste_onto_a_later_clip() {
+        let (_dir, mut timeline) = fading();
+        let field = Field::Opacity;
+        assert!(timeline.paste_keys(field, TimeCode(50)).is_err());
+        assert_eq!(timeline.copied_offset(0), None);
+        timeline
+            .copy_keys(field, &[TimeCode(10), TimeCode(40)])
+            .unwrap();
+        for frames in [&[][..], &[TimeCode(11)]] {
+            assert!(timeline.copy_keys(field, frames).is_err());
+        }
+        let offsets = |timeline: &Timeline| [0, 1, 2].map(|i| timeline.copied_offset(i));
+        let expected = [Some(TimeCode(0)), Some(TimeCode(30)), None];
+        assert_eq!(offsets(&timeline), expected);
+        while timeline.can_undo() {
+            timeline.execute(Command::Undo).unwrap();
+        }
+        timeline.select(1);
+        timeline.delete(false).unwrap();
+        timeline.select(1);
+        let id = timeline.inspected().unwrap();
+        let before = timeline.document().clone();
+        assert_eq!(before.clip(id).unwrap().timeline_start, TimeCode(70));
+        timeline.paste_keys(field, TimeCode(75)).unwrap();
+        let pasted = timeline.document().clone();
+        assert_eq!(lane(&pasted, id), [(5, 100), (35, 30)]);
+        timeline.execute(Command::Undo).unwrap();
+        assert_eq!(*timeline.document(), before);
+        for (field, at) in [(field, 69), (field, 100), (field, 130), (Field::Scale, 75)] {
+            assert!(timeline.paste_keys(field, TimeCode(at)).is_err());
+        }
+        assert_eq!(*timeline.document(), before);
+        timeline.execute(Command::Redo).unwrap();
+        assert_eq!(*timeline.document(), pasted);
+        assert_eq!(offsets(&timeline), expected);
+        assert!(timeline.paste_keys(field, TimeCode(110)).is_err());
+        timeline.paste_keys(field, TimeCode(85)).unwrap();
+        let saved = load_document(&timeline.save_copy().unwrap()).unwrap().0;
+        assert_eq!(saved, **timeline.document());
+        assert_eq!(lane(&saved, id), [(5, 100), (15, 100), (35, 30), (45, 30)]);
+        timeline.copy().unwrap();
+        assert_eq!(timeline.copied_offset(0), None);
+        assert!(timeline.paste_keys(field, TimeCode(90)).is_err());
+    }
+
+    #[test]
+    fn pasting_onto_a_property_held_from_across_a_cut_starts_a_new_animation() {
+        let (_dir, mut timeline) = fading();
+        let field = Field::Opacity;
+        timeline
+            .copy_keys(field, &[TimeCode(20), TimeCode(40)])
+            .unwrap();
+        timeline.edit(Edit::Split, TimeCode(46)).unwrap();
+        let right = timeline.inspected().unwrap();
+        assert!(lane(timeline.document(), right).is_empty());
+        timeline.paste_keys(field, TimeCode(48)).unwrap();
+        assert_eq!(lane(timeline.document(), right), [(2, 80), (22, 30)]);
     }
 
     #[test]

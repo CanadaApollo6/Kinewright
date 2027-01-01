@@ -129,3 +129,38 @@ test "dragging either timing point changes only its coordinates and a round trip
     assert controls(moved) == Handles { x1: 255, y1: 255, x2: 0, y2: 0 }
     assert grab_point(code, 200.0, start) == .None
 }
+
+test "each selected run limits the same shift even when the drag starts elsewhere" {
+    let s = example_inspector()
+    s.inspector.keys = [1u64, 9, 11, 20, 23, 40, 44]
+    s.inspector.picked = KeySelection { frames: [9u64, 11, 23, 40], anchor: 9 }
+    for frame in s.inspector.picked.frames {
+        let .Some(grab) = grab_key(s, frame, 0.0) else { assert false; return }
+        let earlier = move_key(grab, -50)
+        let later = move_key(grab, 50)
+        for key in s.inspector.picked.frames {
+            assert shifted_frame(key, earlier) == key - 2
+            assert shifted_frame(key, later) == key + 3
+        }
+    }
+    let .Some(other) = grab_key(s, 20, 0.0) else { assert false; return }
+    assert other.first == 12 && other.last == 22
+}
+
+test "extending keeps the anchor and toggling it off leaves a selected pivot" {
+    let s = example_inspector()
+    s.inspector.keys = [1u64, 9, 11, 20, 23]
+    s.inspector.picked = single_key(11)
+    let left = pick_modified(s.inspector, 1, true)
+    assert left.frames.len() == 3 && left.anchor == 11
+    s.inspector.picked = move left
+    let right = pick_modified(s.inspector, 20, true)
+    assert right.frames.len() == 2 && right.frames[0] == 11 && right.frames[1] == 20
+    s.inspector.picked = move right
+    let sparse = pick_modified(s.inspector, 11, false)
+    assert sparse.frames.len() == 1 && sparse.anchor == 20
+    s.inspector.picked = move sparse
+    let area = KeyBox { origin: 65.0, edge: 12.0, additive: true }
+    let union = boxed_keys(s, area)
+    assert union.frames.len() == 3 && union.frames[0] == 1 && union.frames[1] == 9 && union.frames[2] == 20
+}

@@ -866,8 +866,23 @@ pub extern "C" fn kw_progress(code: u64, time: u64) -> u64 {
     ease_kernel(time as i64, timing) as u64
 }
 
+unsafe fn selected_frames(ptr: *const u64, len: u64) -> Option<Vec<TimeCode>> {
+    let len = usize::try_from(len).ok()?;
+    if ptr.is_null()
+        || !ptr.is_aligned()
+        || len == 0
+        || len > isize::MAX as usize / size_of::<u64>()
+    {
+        return None;
+    }
+    unsafe { std::slice::from_raw_parts(ptr, len) }
+        .iter()
+        .map(|&at| i64::try_from(at).ok().map(TimeCode))
+        .collect()
+}
+
 #[unsafe(no_mangle)]
-pub extern "C" fn kw_retime(index: u64, from: u64, to: u64) -> u64 {
+unsafe extern "C" fn kw_retime(index: u64, from: u64, to: u64, ptr: *const u64, len: u64) -> u64 {
     with_player(|p| {
         let (Some(field), Ok(from), Ok(to)) =
             (field(index), i64::try_from(from), i64::try_from(to))
@@ -877,13 +892,55 @@ pub extern "C" fn kw_retime(index: u64, from: u64, to: u64) -> u64 {
         if p.source.is_some() || p.job.is_some() {
             return false;
         }
-        let ok = p.attempt(|t| t.retime(field, TimeCode(from), TimeCode(to)));
+        let Some(frames) = (unsafe { selected_frames(ptr, len) }) else {
+            return false;
+        };
+        if !frames.contains(&TimeCode(from)) {
+            return false;
+        }
+        let ok = p.attempt(|t| t.move_keys(field, &frames, to - from));
         if ok && from != to {
             p.media.set_document(p.timeline.document().clone());
             p.seek(to);
         }
         ok
     }) as u64
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kw_copy_keys(index: u64, ptr: *const u64, len: u64) -> u64 {
+    with_player(|p| {
+        if p.source.is_some() || p.job.is_some() {
+            return false;
+        }
+        let (Some(field), Some(frames)) = (field(index), unsafe { selected_frames(ptr, len) })
+        else {
+            return false;
+        };
+        p.attempt(|t| t.copy_keys(field, &frames))
+    }) as u64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_paste_keys(index: u64, at: u64) -> u64 {
+    with_player(|p| {
+        let (Some(field), Ok(at)) = (field(index), i64::try_from(at)) else {
+            return false;
+        };
+        if p.source.is_some() || p.job.is_some() {
+            return false;
+        }
+        let ok = p.attempt(|t| t.paste_keys(field, TimeCode(at)));
+        if ok {
+            p.show_adjustment(p.timeline.document().clone());
+        }
+        ok
+    }) as u64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_copied_offset(ordinal: u64) -> i64 {
+    with_player(|p| p.timeline.copied_offset(ordinal as usize)).map_or(-1, |at| at.0)
 }
 
 #[unsafe(no_mangle)]

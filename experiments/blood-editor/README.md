@@ -60,7 +60,7 @@ To change which frames play inside a clip, select it and press **,** or **.** to
 | Ctrl+Up, Ctrl+Down | Jump to the previous or next marker. |
 | B | Show or hide Media. |
 | P | Show or hide the Inspector. |
-| Shift+Left, Shift+Right | Move the focused property’s key at the playhead one frame earlier or later while paused in Motion or Curve. |
+| Shift+Left, Shift+Right | Nudge the selected keys one frame while paused in Motion or Curve. With no keys selected, nudge the key at the playhead. |
 | [ and ], A | Select the previous or next file, then append the full file with Media open. |
 | Alt+Left, Alt+Right | Move the selected clip and its linked clips one frame earlier or later. |
 | Comma, Period | Slip the source one frame earlier or later. |
@@ -71,8 +71,8 @@ To change which frames play inside a clip, select it and press **,** or **.** to
 | G | Move the start to the playhead on the same track. |
 | Delete | Remove the selection and leave a gap. |
 | Shift+Delete | Remove the selection and ripple later clips and markers earlier. |
-| Ctrl+C, Ctrl+X | Copy or cut the selection and its linked clips. |
-| Ctrl+V | Paste at the playhead. On or just after the last frame, append the entire linked group. |
+| Ctrl+C, Ctrl+X | Copy or cut the selected clip and its linked clips. With keys selected, Ctrl+C copies keys and Ctrl+X does nothing. |
+| Ctrl+V | Paste keys or clips at the playhead. Pasting clips on or just after the last frame appends the entire linked group. |
 | Ctrl+Z | Undo one edit, including linked clips. |
 | Ctrl+Shift+Z or Ctrl+Y | Redo. |
 | Ctrl+S | Save the new project or write the next numbered copy. |
@@ -107,6 +107,19 @@ Drag a number horizontally, hold Shift as you drag for finer control, or use **�
 ### Retime a key or shape a move
 
 In **Motion**, click the property name, then open **Curve**. The tab appears when the property has a visible key. Drag a diamond along the strip to move it. It stops at the edge of the shot or one frame short of the next key. For close spacing, jump to the key with **‹** or **›** and use **Shift+Left** or **Shift+Right**. The playhead follows the key.
+
+#### Select and reuse keys
+
+- Click a diamond on the strip. Ctrl+click toggles individual keys. Shift+click selects a range. Ctrl+A selects all visible keys on that property.
+- Drag across empty space on the strip to draw a box. Hold Ctrl or Shift as you start to add to the selection. Selected keys turn gold.
+- Drag any selected key or nudge the group. The keys keep their spacing. The whole group stops when any key reaches the clip edge or would touch an unselected key.
+- Press Ctrl+C, move the playhead and press Ctrl+V. The first copied key lands at the playhead. You can paste on another shot by selecting the same property. A collision, an out-of-shot key or a value the destination cannot represent cancels the whole paste. Undo reverses the whole group in one step.
+
+When two shots use different whole percentages for scale, Blood matches the copied key values exactly or refuses the paste. Rounding between keys can differ slightly.
+
+Esc clears the key selection before it clears the clip. Cut and Delete leave the clip alone while keys are selected. To return to copying clips, clear the key selection and copy a clip. The key clipboard lasts until you copy or cut a clip or close the editor.
+
+#### Shape the timing
 
 With two or more visible keys, the graph shows the move highlighted on the strip. Time runs left to right. Height shows progress toward the second value, even for a fade out. At a middle key the graph shows the move that starts there. Outside the range of visible keys it shows the nearest visible pair.
 
@@ -144,7 +157,7 @@ The check generates two H.264 sources with sound. It imports them with `--new`, 
 
 ### Verify editing
 
-Run `./experiments/blood-editor/record --release --verify-edits` after a release build. The check creates a two-track project in the sandbox and uses `libXtst` to select, split, trim, undo, redo, cut, copy, paste and delete. It compares 21 saved copies with the expected edits and checks that the original stayed unchanged. It covers a marker shifted by ripple delete, a two-axis canvas drag reversed with one Undo, cropping after a tab switch, Shift-dragging Rotation, repeated clicks on **+**, a keyed drag with Undo and Redo, navigation between keys, easing, key removal, dragging a key, nudging it one frame and undoing and redoing a Bézier handle drag. The fixture uses solid colors and needs no footage.
+Run `./experiments/blood-editor/record --release --verify-edits` after a release build. The check creates a two-track project in the sandbox and uses `libXtst` to select, split, trim, undo, redo, cut, copy, paste and delete. It compares 26 saved copies with the expected edits and checks that the original stayed unchanged. It covers a marker shifted by ripple delete, a two-axis canvas drag reversed with one Undo, cropping after a tab switch, Shift-dragging Rotation, repeated clicks on **+**, a keyed drag with Undo and Redo, navigation between keys, easing, key removal, dragging a key, nudging it one frame and undoing and redoing a Bézier handle drag. It also box-selects two keys, moves the pair, pastes their values and timing, undoes and redoes the paste, then nudges two nonadjacent keys and a range. The fixture uses solid colors and needs no footage.
 
 ### Verify the display path
 

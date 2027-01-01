@@ -37,6 +37,7 @@ fn read_keys(mut s: Editor) needs { Editing } {
 
 fn focus_keys(mut s: Editor, field: Property) needs { Editing } {
     if slot(field) >= 5 || s.inspector.focus == field { return }
+    s.inspector.picked = KeySelection {}
     s.inspector.focus = field
     read_keys(mut s)
 }
@@ -132,6 +133,18 @@ fn pick_key(s: Editor, x: f32) -> u64 {
     at
 }
 
+fn mark_keys(mut v: ui.View<Msg>, clip: Segment, frames: Vec<u64>, color: u32, drag: Option<KeyDrag>) {
+    let last = 0.0
+    for frame in frames {
+        let at = if drag is .Some(g) { shifted_frame(frame, g) } else { frame }
+        let x = key_x(clip, at)
+        if x - last >= 2.0 {
+            diamond(mut v, x, 15.5, color, true)
+            last = x
+        }
+    }
+}
+
 fn key_strip(s: Editor, mut v: ui.View<Msg>) {
     let clip = s.segments[s.selected - 1]
     let at = std.num.min(s.at, s.duration - 1)
@@ -143,28 +156,37 @@ fn key_strip(s: Editor, mut v: ui.View<Msg>) {
             rect(mut v, x, 6.0, key_x(clip, c.end) - x, 20.0, 0x1C3833, 3.0)
             rect(mut v, x, 15.0, key_x(clip, c.end) - x, 2.0, 0x499480, 0.0)
         }
+        if s.gesture is .Boxing(area) {
+            let a = std.num.clamp<f32>(area.origin, 0.0, KEY_WIDTH + 24.0)
+            let b = std.num.clamp<f32>(area.edge, 0.0, KEY_WIDTH + 24.0)
+            let left = std.num.min(a, b)
+            let width = (a - b).abs()
+            rect(mut v, left, 3.0, width, 26.0, 0x37435C, 2.0)
+            rect(mut v, left, 3.0, width, 1.0, 0xABC6FF, 0.0)
+            rect(mut v, left, 28.0, width, 1.0, 0xABC6FF, 0.0)
+        }
         if at >= clip.start && at < clip.start + clip.span {
             rect(mut v, key_x(clip, at) - 1.0, 3.0, 2.0, 26.0, 0xFF9774, 0.0)
         }
-        let last = 0.0
-        for frame in s.inspector.keys {
-            let x = key_x(clip, frame)
-            if x - last >= 2.0 {
-                diamond(mut v, x, 15.5, MINT, true)
-                last = x
-            }
+        mark_keys(mut v, clip, s.inspector.keys, MINT, .None)
+        let gold: u32 = 0xFFD36A
+        if s.gesture is .Boxing(area) {
+            let chosen = boxed_keys(s, area)
+            mark_keys(mut v, clip, chosen.frames, gold, .None)
+        } else {
+            mark_keys(mut v, clip, s.inspector.picked.frames, gold, .None)
         }
         if s.gesture is .Retiming(g) {
             let x = key_x(clip, g.to)
             rect(mut v, x - 1.0, 2.0, 2.0, 28.0, 0xFF9774, 0.0)
-            diamond(mut v, x, 15.5, INK, true)
-        } else if key_state(s, s.inspector.focus) is .Exact(_) {
+            mark_keys(mut v, clip, s.inspector.picked.frames, INK, .Some(g))
+        } else if s.inspector.picked.frames.len() == 0 && s.gesture == .Idle && key_state(s, s.inspector.focus) is .Exact(_) {
             diamond(mut v, key_x(clip, at), 15.5, INK, true)
         }
     }
     v.on_input { move e => match e.kind {
-        .Down { button: .Left, .. } => .Send(.PickKey(e.x))
-        .Move if s.gesture is .Retiming(_) => .Send(.SlideKey(e.x, false))
+        .Down { button: .Left, .. } => .Send(.PickKey(e.x, e.mods.cmd, e.mods.shift))
+        .Move if s.gesture is .Retiming(_) || s.gesture is .Boxing(_) => .Send(.SlideKey(e.x, false))
         .Up { button: .Left } => .Send(.SlideKey(e.x, true))
         .Cancel => .Send(.Abort)
         _ => .Pass
@@ -195,7 +217,9 @@ fn key_bar(s: Editor, mut v: ui.View<Msg>, space: f32) {
     let previous = key_target(s, .Earlier)
     let next = key_target(s, .Later)
     v.row("animation", ui.Box { h: .Fixed(std.num.min<f32>(space, 44.0)), align: .Center, gap: 4.0 }) { mut v =>
-        let title = if s.gesture is .Retiming(g) { "${g.to} f" } else { property_label(field) }
+        let count = s.inspector.picked.frames.len()
+        let title = if s.gesture is .Retiming(g) { "${g.to} f" }
+            else if count > 1 { "$count keys" } else { property_label(field) }
         words(mut v, "property", title, 12.0, ui.FACE_SEMIBOLD, INK)
         v.spacer("space", .Fill, .Fixed(1.0))
         if selected_timing(s) is .Some(mode) {

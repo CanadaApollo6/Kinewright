@@ -56,16 +56,19 @@ def edit(copies):
                 raise SystemExit(f"Timed out waiting for {path}")
             time.sleep(0.05)
 
-    def pointer(start, *moves, fine=False):
+    def pointer(start, *moves, fine=False, modifier=None):
         def move(point):
             return xt.XTestFakeMotionEvent(display, 0, *point, 0)
 
         shift = x.XKeysymToKeycode(display, x.XStringToKeysym(b"Shift_L"))
-        if not (move(start) and xt.XTestFakeButtonEvent(display, 1, 1, 0)
+        mod = x.XKeysymToKeycode(display, x.XStringToKeysym(modifier)) if modifier else None
+        if not (move(start) and (not modifier or xt.XTestFakeKeyEvent(display, mod, 1, 0))
+                and xt.XTestFakeButtonEvent(display, 1, 1, 0)
                 and (not fine or xt.XTestFakeKeyEvent(display, shift, 1, 0))
                 and all(map(move, moves))
                 and (not fine or xt.XTestFakeKeyEvent(display, shift, 0, 0))
-                and xt.XTestFakeButtonEvent(display, 1, 0, 0)):
+                and xt.XTestFakeButtonEvent(display, 1, 0, 0)
+                and (not modifier or xt.XTestFakeKeyEvent(display, mod, 0, 0))):
             raise SystemExit(f"Cannot send pointer gesture at {start}")
 
     pointer((600, 760))
@@ -146,6 +149,25 @@ def edit(copies):
     save(20)
     send("Control_L", "y")
     save(21)
+    pointer((1080, 228), (1024, 228), (975, 228))
+    pointer((984, 228), (994, 228), (1004, 228))
+    send("Shift_L", "Left")
+    save(22)
+    send("Control_L", "c")
+    pointer((1123, 228))
+    send("Control_L", "v")
+    save(23)
+    send("Control_L", "z")
+    save(24)
+    send("Control_L", "y")
+    pointer((1002, 228))
+    pointer((1123, 228), modifier=b"Control_L")
+    send("Shift_L", "Right")
+    save(25)
+    pointer((1079, 228))
+    pointer((1200, 228), modifier=b"Shift_L")
+    send("Shift_L", "Left")
+    save(26)
     x.XCloseDisplay(display)
 
 
@@ -160,7 +182,7 @@ if (os.environ.get("DISPLAY") != ":186" or Path("/dev/dri").exists()
 mode, name = sys.argv[1:]
 source = Path(name)
 original = json.dumps(project((0, 120))).encode()
-copies = [source.with_stem(f"{source.stem} - Edit {i}") for i in range(1, 22)]
+copies = [source.with_stem(f"{source.stem} - Edit {i}") for i in range(1, 27)]
 if mode == "prepare":
     with source.open("xb") as file:
         file.write(original)
@@ -228,11 +250,15 @@ elif mode == "check":
     shaped = deepcopy(retimed)
     x_keys(shaped)[0]["interpolation"] = dict(bezier=dict(x1=117, y1=128, x2=170, y2=85))
     expected_edits.extend([eased, removed, shaped, retimed, shaped])
+    for frames in [(9, 48), (9, 48, 70, 109), (9, 48), (10, 48, 71, 109), (10, 47, 70, 108)]:
+        group = deepcopy(shaped)
+        x_keys(group)[:] = [dict(x_keys(shaped)[i % 2], at=at) for i, at in enumerate(frames)]
+        expected_edits.append(group)
     for path, expected in zip(copies, expected_edits, strict=True):
         actual = json.loads(path.read_bytes())
         diff = unified_diff(lines(expected), lines(actual), "expected", str(path))
         if mismatch := "".join(diff):
             raise SystemExit(mismatch)
-    print("PASS linked split, trim out, Undo, Redo, Cut, Copy, Paste, Delete, ripple, marker, canvas move, Inspector crop, fine rotation, repeated steps, keyed position, key navigation, easing, key removal, retime, frame nudge, curve drag, twenty-one saved copies, unchanged original and clean close")
+    print("PASS linked split, trim out, Undo, Redo, Cut, Copy, Paste, Delete, ripple, marker, canvas move, Inspector crop, fine rotation, repeated steps, keyed position, key navigation, easing, key removal, retime, frame nudge, curve drag, box, sparse and range selection, group moves, key copy and paste, 26 saved copies, unchanged original and clean close")
 else:
     raise SystemExit("Use record --verify-edits")
