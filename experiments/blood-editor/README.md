@@ -59,6 +59,7 @@ To change which frames play inside a clip, select it and press **,** or **.** to
 | Ctrl+M, Shift+M | Add or remove a marker on the displayed frame. |
 | Ctrl+Up, Ctrl+Down | Jump to the previous or next marker. |
 | B | Show or hide Media. |
+| P | Show or hide the Inspector. |
 | [ and ], A | Select the previous or next file, then append the full file with Media open. |
 | Alt+Left, Alt+Right | Move the selected clip and its linked clips one frame earlier or later. |
 | Comma, Period | Slip the source one frame earlier or later. |
@@ -82,6 +83,20 @@ Edits pause playback. A trim leaves a gap. A move keeps linked clips together an
 The clipboard belongs to this window. Pasting keeps the original tracks and refuses to overwrite another clip. Ripple delete follows track sync locks and refuses a shift that would separate linked clips. It requires matching spans within the selection. Deleting the last clip keeps the media available for another cut.
 
 A dot beside the project name marks unsaved changes. After the first save, **Save copy** creates `Cut - Edit 1.kinewright`, then `Cut - Edit 2.kinewright` and so on. Each copy references the existing footage. The original stays open and unchanged. If it changes on disk, saving stops. When you close with unsaved changes, choose **Cancel**, **Discard** or **Save copy**.
+
+## Adjust picture and sound
+
+Click a timeline clip and open **Inspector** with **P**. For linked footage, select the video clip to frame the shot or the audio clip to change its sound.
+
+Pause on a frame inside the selected clip. Drag the picture in Program to move it. Drag a corner to scale around the center, or the round handle to rotate. The outline follows the crop. If a handle is outside the window, use the **Motion** controls.
+
+Drag a number horizontally, hold Shift as you drag for finer control, or use **−** and **+**. **Reset** restores that value to its default. Each drag makes one Undo step. Press Esc before releasing to cancel.
+
+- **Motion** sets position as a percentage of the frame width and height, uniform scale, clockwise rotation and opacity.
+- **Crop** trims up to 45% from each edge of the picture before rotation.
+- **Audio** sets gain in dB and fades in frames. The two fades together can cover at most the length of the clip.
+
+These controls edit static settings. Blood hides controls it cannot safely change, including animated transforms and tracked positions.
 
 ## Record without opening a desktop window
 
@@ -107,7 +122,7 @@ The check generates two H.264 sources with sound. It imports them with `--new`, 
 
 ### Verify editing
 
-Run `./experiments/blood-editor/record --release --verify-edits` after a release build. The check creates a two-track project in the sandbox and uses `libXtst` to select, split, trim, undo, redo, cut, copy, paste and delete. It compares nine saved copies with the expected edits, including how ripple delete shifts a marker. It also checks that the original stayed unchanged. The fixture uses solid colors and needs no footage.
+Run `./experiments/blood-editor/record --release --verify-edits` after a release build. The check creates a two-track project in the sandbox and uses `libXtst` to select, split, trim, undo, redo, cut, copy, paste and delete. It compares twelve saved copies with the expected edits, including a marker shifted by ripple delete, both axes of a canvas drag reversed with one Undo and a crop dragged immediately after switching tabs. It also checks that the original stayed unchanged. The fixture uses solid colors and needs no footage.
 
 ### Verify the display path
 

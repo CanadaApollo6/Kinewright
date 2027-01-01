@@ -136,6 +136,7 @@ fn header(s: Editor, mut v: ui.View<Msg>, width: f32) {
         v.row("project", ui.Box { w: .Fill, h: .Fill, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
             words(mut v, "name", message, 13.0, ui.FACE_MEDIUM, tone)
         }
+        button(mut v, "inspector", "Inspector", s.inspector.shown, false, .Inspect)
         tool(mut v, "import", "Import…", !s.closing && s.job == .Idle, .Import)
         button(mut v, "media", "Media", s.bin.shown, false, .Browse(.Toggle))
         if width >= 840.0 {
@@ -146,12 +147,20 @@ fn header(s: Editor, mut v: ui.View<Msg>, width: f32) {
     }
 }
 
+fn program_size(width: u64, height: u64, w: f32, h: f32) -> ui.Size {
+    let scale = std.num.min<f32>(w / width.to_f32(), h / height.to_f32())
+    ui.Size { w: width.to_f32() * scale, h: height.to_f32() * scale }
+}
+
 fn program(s: Editor, mut v: ui.View<Msg>, w: f32, h: f32) {
-    let style = v.style(ui.Style { bg: .Some(ink(WELL)), clip_children: true })
     let width = if s.source { s.deck.width } else { s.width }
     let height = if s.source { s.deck.height } else { s.height }
-    let scale = std.num.min<f32>(w / width.to_f32(), h / height.to_f32())
-    v.col("monitor", ui.Box { style, h: .Fixed(h), align: .Center, justify: .Center }) { mut v =>
+    monitor(s, mut v, w, h, program_size(width, height, w, h))
+}
+
+fn monitor(s: Editor, mut v: ui.View<Msg>, w: f32, h: f32, size: ui.Size) {
+    let style = v.style(ui.Style { bg: .Some(ink(WELL)), clip_children: true })
+    v.col("monitor", ui.Box { style, w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center }) { mut v =>
         if length(s) == 0 {
             if s.job == .Importing {
                 words(mut v, "importing", "Importing…", 14.0, ui.FACE_MEDIUM, DIM)
@@ -167,7 +176,7 @@ fn program(s: Editor, mut v: ui.View<Msg>, w: f32, h: f32) {
         } else if s.image.is_none() {
             words(mut v, "loading", "Opening…", 14.0, ui.FACE_MEDIUM, DIM)
         } else {
-            v.image("program", ui.Size { w: width.to_f32() * scale, h: height.to_f32() * scale }, s.image)
+            v.image("program", size, s.image)
         }
     }
 }
@@ -402,6 +411,7 @@ fn draw(s: Editor, mut v: ui.View<Msg>) {
         v.key(.Char { ch: 'l' }, ui.Mods {}, .Repeat)
         v.key(.Char { ch: 'i' }, ui.Mods { cmd: true }, .Import)
         v.key(.Char { ch: 'e' }, ui.Mods { cmd: true }, .Export)
+        v.key(.Char { ch: 'p' }, ui.Mods {}, .Inspect)
         v.key(.Char { ch: 'b' }, ui.Mods {}, .Browse(.Toggle))
         if s.bin.shown {
             v.key(.Char { ch: '[' }, ui.Mods {}, .Browse(.Previous))
@@ -446,7 +456,11 @@ fn draw(s: Editor, mut v: ui.View<Msg>) {
         v.row("viewer", ui.Box { h: .Fixed(ph) }) { mut v =>
             let bw = if s.bin.shown { std.num.clamp<f32>(w * 0.25, 224.0, 288.0) } else { 0.0 }
             if s.bin.shown { media_bin(s, mut v, bw, ph) }
-            if s.source { source_monitor(s, mut v, w - bw, ph) } else { program(s, mut v, w - bw, ph) }
+            if s.source { source_monitor(s, mut v, w - bw, ph) }
+            else if s.inspector.shown {
+                canvas(s, mut v, w - PANEL, ph)
+                inspector(s, mut v, ph)
+            } else { program(s, mut v, w - bw, ph) }
         }
         transport(s, mut v, w)
         tools(s, mut v, w)

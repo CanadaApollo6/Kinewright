@@ -1,0 +1,101 @@
+namespace dock
+
+@derive(Copy, Eq) struct PlacementBox {
+    center: ui.canvas.Pt
+    start: ui.canvas.Pt
+    end: ui.canvas.Pt
+    angle: f32
+    width: f32
+    height: f32
+}
+
+fn placement_box(s: Editor, w: f32, h: f32, image: ui.Size) -> Option<PlacementBox> {
+    if s.playing || s.selected == 0 || s.duration == 0 || s.image.is_none() || s.failed { return .None }
+    let clip = s.segments[s.selected - 1]
+    let at = std.num.min(s.at, s.duration - 1)
+    if at < clip.start || at >= clip.start + clip.span || !available(s, .Crop) || stored(s, .X) == std.i64.MIN { return .None }
+    let x = w * 0.5 + shown(s, .X).to_f32() * image.w / 10000.0
+    let y = h * 0.5 + shown(s, .Y).to_f32() * image.h / 10000.0
+    let scale = shown(s, .Scale).to_f32() / 10000.0
+    let sw = image.w * scale * s.inspector.values[12].to_f32() / 100.0
+    let sh = image.h * scale * s.inspector.values[13].to_f32() / 100.0
+    let left = x - sw * (50.0 - shown(s, .Left).to_f32()) / 100.0
+    let right = x + sw * (50.0 - shown(s, .Right).to_f32()) / 100.0
+    let top = y - sh * (50.0 - shown(s, .Top).to_f32()) / 100.0
+    let bottom = y + sh * (50.0 - shown(s, .Bottom).to_f32()) / 100.0
+    .Some(PlacementBox {
+        center: ui.canvas.Pt.new(x, y), start: ui.canvas.Pt.new(left, top), end: ui.canvas.Pt.new(right, bottom),
+        angle: shown(s, .Rotation).to_f32() * std.f32.PI / 18000.0, width: image.w, height: image.h
+    })
+}
+
+fn turn_point(b: PlacementBox) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(b.center.x, b.start.y - 21.0)
+}
+
+fn hit_handle(b: PlacementBox, p: ui.canvas.Pt) -> Option<Handle> {
+    let q = ui.canvas.Pt.rotate(p, b.center, -b.angle)
+    if ui.canvas.Pt.dist(q, turn_point(b)) <= 10.0 { return .Some(.Turn(b.center)) }
+    let dx = std.num.min((q.x - b.start.x).abs(), (q.x - b.end.x).abs())
+    let dy = std.num.min((q.y - b.start.y).abs(), (q.y - b.end.y).abs())
+    if dx <= 9.0 && dy <= 9.0 && ui.canvas.Pt.dist(q, b.center) > 3.0 { return .Some(.Corner(b.center)) }
+    if q.x >= b.start.x && q.x <= b.end.x && q.y >= b.start.y && q.y <= b.end.y { return .Some(.Position(b.width, b.height)) }
+    .None
+}
+
+fn outline(mut v: ui.View<Msg>, a: ui.canvas.Pt, b: ui.canvas.Pt) {
+    let dx = b.x - a.x; let dy = b.y - a.y
+    if dx.abs() < 0.5 || dy.abs() < 0.5 {
+        rect(mut v, std.num.min(a.x, b.x) - 0.75, std.num.min(a.y, b.y) - 0.75, dx.abs() + 1.5, dy.abs() + 1.5, MINT, 0.0)
+        return
+    }
+    let steps = std.num.clamp<u64>((ui.canvas.Pt.dist(a, b) / 5.0).to_u64(), 1, 180)
+    for i in 0u64..steps {
+        let t = i.to_f32() / steps.to_f32()
+        rect(mut v, a.x + t * dx - 1.0, a.y + t * dy - 1.0, 2.0, 2.0, MINT, 1.0)
+    }
+}
+
+fn handles(mut v: ui.View<Msg>, b: PlacementBox) {
+    let points = [
+        ui.canvas.Pt.rotate(b.start, b.center, b.angle),
+        ui.canvas.Pt.rotate(ui.canvas.Pt.new(b.end.x, b.start.y), b.center, b.angle),
+        ui.canvas.Pt.rotate(b.end, b.center, b.angle),
+        ui.canvas.Pt.rotate(ui.canvas.Pt.new(b.start.x, b.end.y), b.center, b.angle)
+    ]
+    let knob = ui.canvas.Pt.rotate(turn_point(b), b.center, b.angle)
+    let stem = ui.canvas.Pt.rotate(ui.canvas.Pt.new(b.center.x, b.start.y), b.center, b.angle)
+    outline(mut v, stem, knob)
+    for i in 0u64..4u64 { outline(mut v, points[i], points[(i + 1) % 4]) }
+    for p in points {
+        rect(mut v, p.x - 6.0, p.y - 6.0, 12.0, 12.0, WELL, 2.0)
+        rect(mut v, p.x - 4.5, p.y - 4.5, 9.0, 9.0, MINT, 1.5)
+    }
+    rect(mut v, knob.x - 7.0, knob.y - 7.0, 14.0, 14.0, MINT, 7.0)
+    rect(mut v, knob.x - 4.0, knob.y - 4.0, 8.0, 8.0, WELL, 4.0)
+    rect(mut v, b.center.x - 6.0, b.center.y - 1.0, 12.0, 2.0, MINT, 1.0)
+    rect(mut v, b.center.x - 1.0, b.center.y - 6.0, 2.0, 12.0, MINT, 1.0)
+}
+
+fn canvas(s: Editor, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let clip = v.style(ui.Style { clip_children: true })
+    let image = program_size(s.width, s.height, w - 64.0, h - 64.0)
+    let bounds = placement_box(s, w, h, image)
+    v.stack("stage", ui.Box { w: .Fixed(w), h: .Fixed(h), style: clip }) { mut v =>
+        monitor(s, mut v, w, h, image)
+        v.stack("outline", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+            if bounds is .Some(b) { handles(mut v, b) }
+        }
+        v.on_input { move e => match e.kind {
+            .Down { button: .Left, .. } => {
+                let p = ui.canvas.Pt.new(e.x, e.y)
+                if bounds is .Some(b) && hit_handle(b, p) is .Some(handle) { .Send(.Begin(handle, p)) }
+                else { .Pass }
+            }
+            .Move if s.gesture is .Adjusting(_) => .Send(.Adjust(ui.canvas.Pt.new(e.x, e.y), false, false))
+            .Up { button: .Left } => .Send(.Adjust(ui.canvas.Pt.new(e.x, e.y), false, true))
+            .Cancel => .Send(.Abort)
+            _ => .Pass
+        } }
+    }
+}

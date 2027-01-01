@@ -1,0 +1,156 @@
+namespace dock
+
+@derive(Copy, Eq) enum Property {
+    X, Y, Scale, Rotation, Opacity, Left, Right, Top, Bottom, Gain, FadeIn, FadeOut
+}
+
+fn slot(field: Property) -> u64 {
+    match field {
+        .X => 0, .Y => 1, .Scale => 2, .Rotation => 3, .Opacity => 4
+        .Left => 5, .Right => 6, .Top => 7, .Bottom => 8
+        .Gain => 9, .FadeIn => 10, .FadeOut => 11
+    }
+}
+
+@derive(Copy, Eq) enum Section { Motion, Crop, Sound }
+@derive(Copy, Eq) struct Setting { field: Property, value: i64, y: i64 = 0 }
+@derive(Copy, Eq) enum Handle {
+    Number(Property)
+    Position(f32, f32)
+    Corner(ui.canvas.Pt)
+    Turn(ui.canvas.Pt)
+}
+@derive(Copy, Eq) struct Adjustment {
+    handle: Handle
+    origin: ui.canvas.Pt
+    target: Setting
+    submitted: Option<Setting> = .None
+}
+
+struct Inspector {
+    shown: bool = false
+    section: Section = .Motion
+    values: Vec<i64> = []
+}
+
+fn stored(s: Editor, field: Property) -> i64 {
+    if s.inspector.values.len() == 0 { return std.i64.MIN }
+    s.inspector.values[slot(field)]
+}
+
+fn shown(s: Editor, field: Property) -> i64 {
+    if s.gesture is .Adjusting(a) {
+        if a.target.field == field { return a.target.value }
+        if a.target.field == .X && field == .Y { return a.target.y }
+    }
+    stored(s, field)
+}
+
+fn available(s: Editor, section: Section) -> bool {
+    match section {
+        .Motion => stored(s, .X) != std.i64.MIN || stored(s, .Opacity) != std.i64.MIN
+        .Crop => stored(s, .Left) != std.i64.MIN
+        .Sound => stored(s, .FadeIn) != std.i64.MIN
+    }
+}
+
+fn read_inspector(mut s: Editor) needs { Editing } {
+    s.inspector.values = []
+    if !s.inspector.shown || s.selected == 0 { return }
+    for index in 0u64..14u64 { s.inspector.values.push(Editing.inspect(index)) }
+    if !available(s, s.inspector.section) {
+        for section in [Section.Motion, Section.Crop, Section.Sound] {
+            if available(s, section) { s.inspector.section = section; break }
+        }
+    }
+}
+
+fn limits(s: Editor, field: Property) -> (i64, i64) {
+    match field {
+        .X | .Y => (-10000i64, 10000i64)
+        .Scale => (100i64, 40000i64)
+        .Rotation => (-36000i64, 36000i64)
+        .Opacity => (0i64, 100i64)
+        .Left | .Right | .Top | .Bottom => (0i64, 45i64)
+        .Gain => (-600i64, 120i64)
+        .FadeIn | .FadeOut => {
+            let other = if field == .FadeIn { Property.FadeOut } else { Property.FadeIn }
+            (0i64, s.segments[s.selected - 1].span.to_i64() - stored(s, other))
+        }
+    }
+}
+
+fn setting(s: Editor, field: Property, value: i64) -> Setting {
+    let (lo, hi) = limits(s, field)
+    Setting { field, value: std.num.clamp<i64>(value, lo, hi), y: if field == .X { stored(s, .Y) } else { 0i64 } }
+}
+
+fn amount(field: Property) -> i64 {
+    match field {
+        .X | .Y => 25
+        .Scale => 50
+        .Rotation => 100
+        .Gain => 5
+        _ => 1
+    }
+}
+
+fn adjust_at(s: Editor, handle: Handle, start: ui.canvas.Pt, p: ui.canvas.Pt, fine: bool) -> Setting {
+    let dx = p.x - start.x
+    match handle {
+        .Number(field) => {
+            let unit = if fine { 1i64 } else { amount(field) }
+            setting(s, field, stored(s, field) + dx.round().to_i64() * unit)
+        }
+        .Position(w, h) => {
+            let next = setting(s, .X, stored(s, .X) + (dx * 10000.0 / w).round().to_i64())
+            next.y = std.num.clamp<i64>(stored(s, .Y) + ((p.y - start.y) * 10000.0 / h).round().to_i64(), -10000, 10000)
+            next
+        }
+        .Corner(center) => {
+            let base = std.num.max<f32>(0.01, ui.canvas.Pt.dist(start, center))
+            let scale = stored(s, .Scale).to_f32() * (ui.canvas.Pt.dist(p, center) / base)
+            setting(s, .Scale, scale.round().to_i64())
+        }
+        .Turn(center) => {
+            let x = start.x - center.x; let y = start.y - center.y
+            let u = p.x - center.x; let v = p.y - center.y
+            let angle = std.f32.atan2(x * v - y * u, x * u + y * v)
+            let rotation = stored(s, .Rotation) + (angle * 18000.0 / std.f32.PI).round().to_i64()
+            if rotation > 36000 { rotation -= 36000 }
+            if rotation < -36000 { rotation += 36000 }
+            setting(s, .Rotation, rotation)
+        }
+    }
+}
+
+fn changed(s: Editor, target: Setting) -> bool {
+    target.value != stored(s, target.field) || (target.field == .X && target.y != stored(s, .Y))
+}
+
+fn abort_gesture(mut s: Editor) needs { Editing } {
+    if s.gesture is .Adjusting(a) && a.submitted is .Some(_) { Editing.restore_clip() }
+    s.gesture = .Idle
+}
+
+fn preview(mut s: Editor) needs { Editing } {
+    let .Adjusting(current) = s.gesture else { return }
+    let a = current
+    let t = a.target
+    if t.field is .Gain || t.field is .FadeIn || t.field is .FadeOut { return }
+    if a.submitted == .Some(t) || (a.submitted == .None && !changed(s, t)) { return }
+    if Editing.preview(slot(t.field), t.value, t.y) == 0 { return }
+    a.submitted = .Some(t)
+    s.gesture = .Adjusting(a)
+}
+
+fn commit_setting(mut s: Editor, t: Setting) needs { Editing, Media } {
+    if !changed(s, t) { abort_gesture(mut s); return }
+    s.gesture = .Idle
+    s.refused = Editing.adjust(slot(t.field), t.value, t.y) == 0
+    s.notice = if s.refused { label(Media.clips() + 1) } else { "" }
+    s.can_undo = Editing.can_undo() == 1
+    s.can_redo = Editing.can_redo() == 1
+    s.dirty = Editing.dirty() == 1
+    read_inspector(mut s)
+}

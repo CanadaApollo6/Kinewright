@@ -1,0 +1,110 @@
+namespace dock
+
+const PANEL: f32 = 280.0
+
+fn property_label(field: Property) -> str {
+    match field {
+        .X => "Position X"
+        .Y => "Position Y"
+        .Scale => "Scale"
+        .Rotation => "Rotation"
+        .Opacity => "Opacity"
+        .Left => "Left"
+        .Right => "Right"
+        .Top => "Top"
+        .Bottom => "Bottom"
+        .Gain => "Gain"
+        .FadeIn => "Fade in"
+        .FadeOut => "Fade out"
+    }
+}
+
+fn readout(field: Property, value: i64) -> str {
+    let sign = if value < 0 { "−" } else { "" }
+    let n = value.abs().to_u64()
+    match field {
+        .X | .Y | .Rotation | .Scale => {
+            let unit = if field == .Rotation { "°" } else { "%" }
+            let decimal = if n % 100 == 0 { "" } else { ".${two(n % 100)}" }
+            "$sign${n / 100}$decimal$unit"
+        }
+        .Gain => "$sign${n / 10}.${n % 10} dB"
+        .FadeIn | .FadeOut => "$n f"
+        _ => "$n%"
+    }
+}
+
+fn stepper(mut v: ui.View<Msg>, key: str, text: str, enabled: bool, msg: Msg) {
+    let style = v.style(ui.Style {
+        color: .Some(ink(if enabled { INK } else { 0x555966 })), radius: 4.0,
+        hover_bg: .Some(ink(0x384047)), pressed_bg: .Some(ink(0x245047)),
+        pad: ui.Insets.xy(6.0, 3.0), font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
+    if enabled { v.button_styled(key, text, style, msg) }
+    else { v.text(key, text, style) }
+}
+
+fn property_row(s: Editor, mut v: ui.View<Msg>, field: Property, height: f32) {
+    let value = shown(s, field)
+    if value == std.i64.MIN { return }
+    let (lo, hi) = limits(s, field)
+    let reset: i64 = match field { .Scale => 10000, .Opacity => 100, _ => 0 }
+    let active = s.gesture is .Adjusting(a) && (a.target.field == field || (a.handle is .Position(_, _) && field == .Y))
+    let color = if active || value != reset { MINT } else { INK }
+    v.row("row${slot(field)}", ui.Box { h: .Fixed(height), gap: 3.0, align: .Center }) { mut v =>
+        words(mut v, "label", property_label(field), 12.0, ui.FACE_MEDIUM, DIM)
+        v.spacer("gap", .Fill, .Fixed(1.0))
+        stepper(mut v, "less", "−", value > lo, .Set(setting(s, field, value - amount(field))))
+        let style = v.style(ui.Style {
+            bg: .Some(ink(if active { 0x24413C } else { WELL })), radius: 5.0,
+            hover_bg: .Some(ink(0x273136))
+        })
+        v.row("value", ui.Box { w: .Fixed(87.0), h: .Fixed(std.num.min<f32>(height - 3.0, 29.0)), style, align: .Center, justify: .Center }) { mut v =>
+            words(mut v, "number", readout(field, value), 12.0, ui.FACE_MONO, color)
+        }
+        v.on_input { move e => match e.kind {
+            .Down { button: .Left, .. } => .Send(.Begin(.Number(field), ui.canvas.Pt.new(e.x, e.y)))
+            .Move if active => .Send(.Adjust(ui.canvas.Pt.new(e.x, e.y), e.mods.shift, false))
+            .Up { button: .Left } => .Send(.Adjust(ui.canvas.Pt.new(e.x, e.y), e.mods.shift, true))
+            .Cancel => .Send(.Abort)
+            _ => .Pass
+        } }
+        stepper(mut v, "more", "+", value < hi, .Set(setting(s, field, value + amount(field))))
+        stepper(mut v, "reset", "Reset", value != reset, .Set(setting(s, field, reset)))
+    }
+}
+
+fn inspector(s: Editor, mut v: ui.View<Msg>, h: f32) {
+    let style = v.style(ui.Style { bg: .Some(ink(0x15161B)), pad: ui.Insets.xy(12.0, 0.0), clip_children: true })
+    v.col("inspector", ui.Box { w: .Fixed(PANEL), h: .Fixed(h), style }) { mut v =>
+        let roomy = h >= 265.0
+        let heading = if roomy { 44.0 } else { 0.0 }
+        if roomy || s.selected == 0 {
+            v.row("clip", ui.Box { h: .Fixed(44.0), align: .Center }) { mut v =>
+                let name = if s.selected == 0 { "No clip selected" } else { ui.tokens.fit(s.segments[s.selected - 1].label, 32, .Middle) }
+                words(mut v, "name", name, 13.0, ui.FACE_SEMIBOLD, INK)
+            }
+        }
+        if s.selected != 0 {
+            let page = s.inspector.section
+            v.row("pages", ui.Box { h: .Fixed(40.0), align: .Center, gap: 6.0 }) { mut v =>
+                if available(s, .Motion) { button(mut v, "motion", "Motion", page == .Motion, false, .Page(.Motion)) }
+                if available(s, .Crop) { button(mut v, "crop", "Crop", page == .Crop, false, .Page(.Crop)) }
+                if available(s, .Sound) { button(mut v, "sound", "Audio", page == .Sound, false, .Page(.Sound)) }
+                if !available(s, page) { words(mut v, "none", "No controls available", 12.0, ui.FACE_MEDIUM, DIM) }
+            }
+            let row = std.num.min<f32>(43.0, (h - heading - 40.0) / 5.0)
+            match page {
+                .Motion => for field in [Property.X, Property.Y, Property.Scale, Property.Rotation, Property.Opacity] {
+                    property_row(s, mut v, field, row)
+                }
+                .Crop => for field in [Property.Left, Property.Right, Property.Top, Property.Bottom] {
+                    property_row(s, mut v, field, row)
+                }
+                .Sound => for field in [Property.Gain, Property.FadeIn, Property.FadeOut] {
+                    property_row(s, mut v, field, row)
+                }
+            }
+        }
+    }
+}

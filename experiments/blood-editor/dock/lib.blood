@@ -39,6 +39,10 @@ extern service Media {
 }
 
 extern service Editing {
+    fn inspect(index: u64) -> i64 = "kw_inspect"
+    fn preview(index: u64, value: i64, y: i64) -> u64 = "kw_preview"
+    fn adjust(index: u64, value: i64, y: i64) -> u64 = "kw_adjust"
+    fn restore_clip() = "kw_restore_clip"
     fn select(index: u64) = "kw_select"
     fn selected() -> u64 = "kw_selected"
     fn dirty() -> u64 = "kw_dirty"
@@ -75,6 +79,7 @@ extern service Copies {
     Delete, RippleDelete, Cut, Copy, Paste, Append, AddMarker, RemoveMarker, Undo, Redo
 }
 @derive(Copy, Eq) enum Msg {
+    Inspect, Page(Section), Set(Setting), Begin(Handle, ui.canvas.Pt), Adjust(ui.canvas.Pt, bool, bool),
     Toggle, Mute, Repeat, First, Back, Forward, Last,
     Zoom(bool), Scroll(f32, bool, f32, f32), Fit, Pan(f32), Overview(f32, f32),
     SeekBoundary(Direction), SeekMarker(Direction), Nudge(Direction),
@@ -87,6 +92,7 @@ struct Segment { lane: u64, start: u64, span: u64, label: str, group: u64 = 0 }
 @derive(Copy, Eq) enum Gesture {
     Idle
     Scrub(bool)
+    Adjusting(Adjustment)
     Panning(f32)
     Armed(Grab, bool)
     Moving(Grab, DropTarget, f32)
@@ -101,6 +107,7 @@ struct Editor {
     lanes: Vec<bool>
     segments: Vec<Segment>
     bin: Bin = Bin {}
+    inspector: Inspector = Inspector {}
     job: Job = .Idle
     needs_path: bool = false
     source: bool = false
@@ -234,6 +241,7 @@ fn refresh(mut s: Editor) needs { Media, Editing, Library } {
     s.segments = read_segments()
     s.markers = read_markers()
     s.selected = Editing.selected()
+    read_inspector(mut s)
     s.duration = Media.duration()
     if s.duration == 0 { s.viewport = .Fit }
     s.can_undo = Editing.can_undo() == 1
@@ -259,6 +267,7 @@ fn press(mut s: Editor, x: f32, width: f32, row: f32) needs { Media, Editing } {
         }
         s.selected = hit
         Editing.select(hit)
+        read_inspector(mut s)
     }
     s.gesture = .Scrub(s.playing)
     Media.seek(frame)
@@ -276,6 +285,7 @@ fn drag(mut s: Editor, x: f32, snap: bool) {
 
 fn release(mut s: Editor, x: f32, snap: bool) needs { Editing, Media, Library } {
     drag(mut s, x, snap)
+    if s.gesture is .Adjusting(_) { return }
     let gesture = s.gesture
     s.gesture = .Idle
     match gesture {
@@ -291,7 +301,7 @@ fn release(mut s: Editor, x: f32, snap: bool) needs { Editing, Media, Library } 
             if resume { Media.play() }
         }
         .Scrub(resume) => if resume { Media.play() }
-        .Idle | .Panning(_) => {}
+        .Idle | .Panning(_) | .Adjusting(_) => {}
     }
 }
 
@@ -313,7 +323,8 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies, Library, Jobs
             .Drag(_, _, _) | .Release(_, _) => {}
             .SourceSeek(_, _) if s.source => {}
             .Overview(_, _) if s.gesture is .Panning(_) => {}
-            .Abort | .Deselect => { s.gesture = .Idle; return true }
+            .Adjust(_, _, _) if s.gesture is .Adjusting(_) => {}
+            .Abort | .Deselect => { abort_gesture(mut s); return true }
             .Toggle => {
                 if s.gesture is .Scrub(resume) { s.gesture = .Scrub(!resume) }
                 return true
@@ -339,6 +350,24 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies, Library, Jobs
         }
     }
     match msg {
+        .Inspect => {
+            show_program(mut s)
+            s.bin.shown = false
+            s.inspector.shown = !s.inspector.shown
+            read_inspector(mut s)
+        }
+        .Page(section) => s.inspector.section = section
+        .Set(t) => commit_setting(mut s, t)
+        .Begin(handle, origin) => {
+            if s.playing { Media.seek(s.at) }
+            let target = adjust_at(s, handle, origin, origin, false)
+            s.gesture = .Adjusting(Adjustment { handle, origin, target })
+        }
+        .Adjust(p, fine, done) => if s.gesture is .Adjusting(a) {
+            let target = adjust_at(s, a.handle, a.origin, p, fine)
+            if done { commit_setting(mut s, target) }
+            else { let next = a; next.target = target; s.gesture = .Adjusting(next) }
+        }
         .Import => {
             let state = Library.pick()
             if state == 1 { s.job = .Importing }
@@ -420,11 +449,14 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies, Library, Jobs
         }
         .Release(x, snap) => release(mut s, x, snap)
         .Abort => {}
-        .Browse(action) => browse_source(mut s, action)
+        .Browse(action) => {
+            if action == .Toggle { s.inspector.shown = false }
+            browse_source(mut s, action)
+        }
         .Apply(.Append) if !can_append(s) => return true
         .Apply(change) => { let at = s.at; apply(mut s, change, at) }
         .Deselect if s.source => show_program(mut s)
-        .Deselect => { s.selected = 0; Editing.select(0); s.notice = "" }
+        .Deselect => { s.selected = 0; Editing.select(0); read_inspector(mut s); s.notice = "" }
         .Cancel => { s.closing = false; s.notice = "" }
         .Discard => return false
         .Save => {
@@ -466,16 +498,21 @@ fn run() -> u8 needs { Media, Editing, Copies, Library, Jobs, ui.WindowHost } {
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     let text = ui.OutlineText {}
     let start = s.duration > 0
+    let next = 0u64
+    let count = 0u64
     while !w.quit {
-        let pending = length(s) > 0 && s.image.is_none() && !s.failed && !(s.source && (s.deck.missing || s.deck.peaks.len() > 0))
-        let wait = if s.playing || pending || s.gesture != .Idle { 5u64 } else { 22u64 }
-        let n = {
+        if next == count {
+            let pending = length(s) > 0 && s.image.is_none() && !s.failed && !(s.source && (s.deck.missing || s.deck.peaks.len() > 0))
+            let wait = if s.playing || pending || s.gesture != .Idle { 5u64 } else { 22u64 }
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0, 64)
-            sh.poll_window(wait, mut into, mut w, text)
+            count = sh.poll_window(wait, mut into, mut w, text)
+            next = 0
         }
-        for i in 0..n {
-            if ev.get(i).kind == ui.engine.EV_RESIZE && s.gesture != .Idle {
-                s.gesture = .Idle
+        while next < count {
+            let i = next
+            next += 1
+            if (ev.get(i).kind == ui.engine.EV_RESIZE || ev.get(i).kind == ui.engine.EV_BLUR || ev.get(i).kind == ui.engine.EV_QUIT) && s.gesture != .Idle {
+                abort_gesture(mut s)
                 w.invalidate()
             }
             if ev.get(i).kind == ui.engine.EV_MODS && s.gesture is .Moving(_, _, x) {
@@ -492,17 +529,19 @@ fn run() -> u8 needs { Media, Editing, Copies, Library, Jobs, ui.WindowHost } {
                 }
             }
             if ev.get(i).kind == ui.engine.EV_QUIT && s.dirty {
-                s.closing = true; s.gesture = .Idle
+                s.closing = true
                 if s.playing { Media.seek(cursor(s)) }
                 w.invalidate()
                 continue
             }
             if !sh.route_event_with(ev.get(i), mut w, mut s, draw, on) { return 0u8 }
             if s.pending is .Some(msg) {
+                let selected = s.selected
                 if !dispatch(mut s) { return 0u8 }
                 w.invalidate()
                 if msg is .Save { let _ = sh.set_title("Kinewright   /   ${s.project}   ·   Blood") }
                 if !(msg is .Browse(.Toggle)) { start = false }
+                if msg is .Inspect || msg is .Page(_) || (s.inspector.shown && s.selected != selected) { break }
             }
         }
         if s.job != .Idle && poll_job(mut s) { w.invalidate() }
@@ -511,14 +550,15 @@ fn run() -> u8 needs { Media, Editing, Copies, Library, Jobs, ui.WindowHost } {
             s.image = ui.ImageId.external(program)
             w.invalidate()
         }
+        if s.gesture is .Adjusting(_) { preview(mut s) }
         let at = Media.position(); let playing = Media.playing() == 1u64; let failed = Media.failed() == 1u64
         if s.source && s.bin.assets[s.bin.current].kind == 2 && s.deck.peaks.len() == 0 && !s.deck.missing {
-            let count = Media.waveform_len()
+            let peaks = Media.waveform_len()
             if Media.waveform_missing() == 1 {
                 s.deck.missing = true
                 w.invalidate()
-            } else if count > 0 {
-                for j in 0u64..count { s.deck.peaks.push(Media.amplitude(j)) }
+            } else if peaks > 0 {
+                for j in 0u64..peaks { s.deck.peaks.push(Media.amplitude(j)) }
                 w.invalidate()
             }
         }

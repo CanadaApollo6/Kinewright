@@ -16,6 +16,7 @@ use kinewright_project::{bundle::BundleWriteAdmission, serialize_project_documen
 use crate::{
     clipboard::Clipboard,
     cut::{self, Edit},
+    inspector::{self, Field},
 };
 
 pub(super) struct Segment {
@@ -123,6 +124,33 @@ impl Timeline {
             .iter()
             .position(|s| Some(s.id) == self.selected)
             .map_or(0, |i| i + 1)
+    }
+
+    pub fn inspected(&self) -> Option<ClipId> {
+        self.selected.filter(|_| self.editable().is_ok())
+    }
+
+    fn adjustment(&self, field: Field, value: i64, y: i64) -> Result<Vec<Operation>, String> {
+        let id = self.selected.ok_or("Select a clip")?;
+        inspector::plan(self.editable()?, id, field, value, y)
+    }
+
+    pub fn preview(&self, field: Field, value: i64, y: i64) -> Result<Arc<Document>, String> {
+        let operations = self.adjustment(field, value, y)?;
+        let mut preview = self.document().clone();
+        if !operations.is_empty() {
+            kinewright_core::apply_batch(Arc::make_mut(&mut preview), &operations)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(preview)
+    }
+
+    pub fn adjust(&mut self, field: Field, value: i64, y: i64) -> Result<(), String> {
+        let operations = self.adjustment(field, value, y)?;
+        if !operations.is_empty() {
+            self.apply(operations, self.selected)?;
+        }
+        Ok(())
     }
 
     fn editable(&self) -> Result<&Document, String> {
@@ -377,6 +405,29 @@ mod tests {
         let source = BundleWriteAdmission::read(&path).unwrap();
         let document = source.legacy_document().unwrap();
         (dir, Timeline::new(source, Arc::new(document)))
+    }
+
+    #[test]
+    fn position_previews_leave_history_alone_and_releasing_commits_both_axes_once() {
+        let doc = sequence();
+        let (_dir, mut timeline) = open(&doc);
+        timeline.select(1);
+        let first = timeline.preview(Field::X, 710, -619).unwrap();
+        let last = timeline.preview(Field::X, -1350, 200).unwrap();
+        assert_ne!(first, last);
+        assert!(!timeline.dirty() && !timeline.can_undo());
+        timeline.adjust(Field::X, -1350, 200).unwrap();
+        assert_eq!(*timeline.document(), last);
+        timeline.execute(Command::Undo).unwrap();
+        assert_eq!(timeline.document().as_ref(), &doc);
+        assert!(!timeline.can_undo());
+        assert_eq!(timeline.preview(Field::X, 710, -619).unwrap(), first);
+        timeline.adjust(Field::X, 0, 0).unwrap();
+        assert!(timeline.adjust(Field::X, 710, 10001).is_err());
+        assert_eq!(timeline.selected(), 1);
+        assert!(!timeline.dirty());
+        timeline.execute(Command::Redo).unwrap();
+        assert_eq!(*timeline.document(), last);
     }
 
     fn sequence() -> Document {

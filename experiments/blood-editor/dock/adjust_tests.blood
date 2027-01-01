@@ -1,0 +1,54 @@
+namespace dock
+
+fn example_inspector() -> Editor {
+    let values: Vec<i64> = [0, 0, 10000, 0, 100, 0, 0, 0, 0, -30, 4, 8, 100, 100]
+    Editor {
+        project: "", width: 640, height: 360, duration: 50, num: 25, den: 1,
+        lanes: [false], segments: [Segment { lane: 0, start: 0, span: 45, label: "" }],
+        selected: 1, image: ui.ImageId.none(), inspector: Inspector { shown: true, values: move values }
+    }
+}
+
+test "dragging translates in project fractions and returns to the original setting" {
+    let s = example_inspector()
+    let p = ui.canvas.Pt.new(120.0, 50.0)
+    let handle = Handle.Position(400.0, 225.0)
+    let t = adjust_at(s, handle, p, ui.canvas.Pt.new(220.0, 5.0), false)
+    assert t == Setting { field: .X, value: 2500, y: -2000 }
+    s.gesture = .Adjusting(Adjustment { handle, origin: p, target: t })
+    assert shown(s, .X) == 2500 && shown(s, .Y) == -2000
+    assert !changed(s, adjust_at(s, handle, p, p, false))
+    assert changed(s, adjust_at(s, handle, p, ui.canvas.Pt.new(p.x, 55.0), false))
+    assert !s.dirty
+}
+
+test "a turned crop has distinct move, corner and rotation targets" {
+    let s = example_inspector()
+    let c = ui.canvas.Pt.new(200.0, 150.0)
+    let b = PlacementBox {
+        center: c, start: ui.canvas.Pt.new(120.0, 100.0), end: ui.canvas.Pt.new(300.0, 200.0),
+        angle: std.f32.PI / 2.0, width: 400.0, height: 225.0
+    }
+    assert hit_handle(b, ui.canvas.Pt.new(200.0, 53.0)) == .None
+    assert hit_handle(b, ui.canvas.Pt.new(200.0, 71.0)) == .Some(.Position(400.0, 225.0))
+    let corner = ui.canvas.Pt.new(250.0, 70.0)
+    assert hit_handle(b, corner) == .Some(.Corner(c))
+    assert adjust_at(s, .Corner(c), corner, ui.canvas.Pt.mid(c, corner), false).value == 5000
+    let knob = ui.canvas.Pt.new(271.0, 150.0)
+    assert hit_handle(b, knob) == .Some(.Turn(c))
+    assert adjust_at(s, .Turn(c), knob, ui.canvas.Pt.new(200.0, 221.0), false).value == 9000
+    assert adjust_at(s, .Turn(c), knob, ui.canvas.Pt.new(200.0, 79.0), false).value == -9000
+}
+
+test "property drags respect fine increments, the other fade and the crop limit" {
+    let s = example_inspector()
+    let p = ui.canvas.Pt.new(50.0, 0.0)
+    let q = ui.canvas.Pt.new(100.0, 0.0)
+    assert adjust_at(s, .Number(.Gain), q, p, false).value == -280
+    assert adjust_at(s, .Number(.Gain), q, p, true).value == -80
+    assert adjust_at(s, .Number(.FadeIn), p, q, false).value == 37
+    assert adjust_at(s, .Number(.FadeOut), p, q, false).value == 41
+    assert adjust_at(s, .Number(.Top), p, q, false).value == 45
+    assert readout(.X, -1) == "−0.01%"
+    assert readout(.Gain, -32) == "−3.2 dB"
+}

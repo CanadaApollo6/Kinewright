@@ -3,6 +3,7 @@ mod clipboard;
 mod cut;
 mod import;
 mod ingest;
+mod inspector;
 mod jobs;
 mod movie;
 mod painter;
@@ -268,6 +269,11 @@ impl Player {
         self.source
             .as_ref()
             .map_or_else(|| self.timeline.document(), |s| &s.view)
+    }
+
+    fn show_adjustment(&mut self, doc: Arc<Document>) {
+        self.media.set_document(doc);
+        self.seek(self.position);
     }
 
     fn switch_view(&mut self, at: i64) {
@@ -762,6 +768,85 @@ query!(kw_remove_marker, p, {
 });
 query!(kw_undo, p, p.change(|t| t.execute(Command::Undo)));
 query!(kw_redo, p, p.change(|t| t.execute(Command::Redo)));
+
+fn field(index: u64) -> Option<inspector::Field> {
+    use inspector::Field::*;
+    [
+        X, Y, Scale, Rotation, Opacity, Left, Right, Top, Bottom, Gain, FadeIn, FadeOut,
+    ]
+    .get(index as usize)
+    .copied()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_inspect(index: u64) -> i64 {
+    with_player(|p| {
+        let id = p.timeline.inspected()?;
+        let doc = p.timeline.document();
+        if let Some(field) = field(index) {
+            return inspector::read(doc, id, field);
+        }
+        let axis = match index {
+            12 => "scale_x_percent",
+            13 => "scale_y_percent",
+            _ => return None,
+        };
+        Some(
+            doc.clip(id)?
+                .effects
+                .iter()
+                .find(|e| e.name == "transform" && e.enabled)
+                .and_then(|e| e.static_integer_parameter(axis))
+                .unwrap_or(100),
+        )
+    })
+    .unwrap_or(i64::MIN)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_preview(index: u64, value: i64, y: i64) -> u64 {
+    with_player(|p| {
+        if p.source.is_some()
+            || p.job.is_some()
+            || !(p.failed
+                || p.picture
+                    .as_ref()
+                    .is_some_and(|picture| picture.stamp.is_current(p.media.stamp())))
+        {
+            return false;
+        }
+        if let Some(field) = field(index)
+            && let Ok(doc) = p.timeline.preview(field, value, y)
+        {
+            p.show_adjustment(doc);
+        }
+        true
+    }) as u64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_adjust(index: u64, value: i64, y: i64) -> u64 {
+    with_player(|p| {
+        let Some(field) = field(index) else {
+            return false;
+        };
+        if p.source.is_some() || p.job.is_some() {
+            return false;
+        }
+        let ok = p.attempt(|t| t.adjust(field, value, y));
+        if p.trace && ok {
+            eprintln!("Adjusted {field:?} {value} {y}");
+        }
+        p.show_adjustment(p.timeline.document().clone());
+        ok
+    }) as u64
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_restore_clip() {
+    with_player(|p| p.show_adjustment(p.timeline.document().clone()));
+}
+
 query!(kw_save_copy, p, p.save_copy());
 query!(kw_needs_path, p, p.timeline.needs_path());
 query!(kw_import, p, p.import());

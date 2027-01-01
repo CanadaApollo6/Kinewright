@@ -1,4 +1,5 @@
 import ctypes as c
+from copy import deepcopy
 import json
 import os
 import sys
@@ -55,13 +56,15 @@ def edit(copies):
                 raise SystemExit(f"Timed out waiting for {path}")
             time.sleep(0.05)
 
-    def select(left):
-        if not (xt.XTestFakeMotionEvent(display, 0, left, 760, 0)
-                and xt.XTestFakeButtonEvent(display, 1, 1, 0)
-                and xt.XTestFakeButtonEvent(display, 1, 0, 0)):
-            raise SystemExit("Cannot click the first video track")
+    def pointer(start, *moves):
+        def move(point):
+            return xt.XTestFakeMotionEvent(display, 0, *point, 0)
 
-    select(600)
+        if not (move(start) and xt.XTestFakeButtonEvent(display, 1, 1, 0)
+                and all(map(move, moves)) and xt.XTestFakeButtonEvent(display, 1, 0, 0)):
+            raise SystemExit(f"Cannot send pointer gesture at {start}")
+
+    pointer((600, 760))
     send("Home")
     send("Right")
     send("s")
@@ -79,17 +82,35 @@ def edit(copies):
     save(6)
     send("End")
     send("Control_L", "m")
-    select(68)
+    pointer((68, 760))
     send("Control_L", "c")
     send("Delete")
     save(7)
     send("Control_L", "z")
-    select(68)
+    pointer((68, 760))
     send("Shift_L", "Delete")
     save(8)
     send("End")
     send("Control_L", "v")
     save(9)
+    trace = Path("player.log")
+    offset = trace.stat().st_size
+    pointer((600, 760))
+    send("Home")
+    send("p")
+    x.XSync(display, 0)
+    deadline = time.monotonic() + 10
+    while b"Submitted 0 clock=" not in trace.read_bytes()[offset:]:
+        if time.monotonic() >= deadline:
+            raise SystemExit("No paused Program frame")
+        time.sleep(.05)
+    pointer((480, 330), (508, 298), (536, 267))
+    save(10)
+    send("Control_L", "z")
+    save(11)
+    pointer((1062, 105))
+    pointer((1110, 150), (1120, 150))
+    save(12)
     x.XCloseDisplay(display)
 
 
@@ -104,7 +125,7 @@ if (os.environ.get("DISPLAY") != ":186" or Path("/dev/dri").exists()
 mode, name = sys.argv[1:]
 source = Path(name)
 original = json.dumps(project((0, 120))).encode()
-copies = [source.with_stem(f"{source.stem} - Edit {i}") for i in range(1, 10)]
+copies = [source.with_stem(f"{source.stem} - Edit {i}") for i in range(1, 13)]
 if mode == "prepare":
     with source.open("xb") as file:
         file.write(original)
@@ -114,7 +135,7 @@ elif mode == "check":
     if source.read_bytes() != original:
         raise SystemExit(f"Original changed: {source}")
     if set(source.parent.glob("*.kinewright")) != {source, *copies}:
-        raise SystemExit("Expected the original and nine saved copies")
+        raise SystemExit("Expected the original and twelve saved copies")
     split = project((0, 1), (1, 120))
     trimmed = project((0, 1), (1, 119))
     expected_edits = [split, trimmed, split, trimmed, project((0, 1)), trimmed]
@@ -129,11 +150,25 @@ elif mode == "check":
                 track["clips"].append(dict(first, id=second["id"] + 2, link=3, timeline_start=118))
         doc["markers"] = [dict(id=1, position=118 - offset, label="Marker 1", color_token=0)]
         expected_edits.append(doc)
+    moved = deepcopy(expected_edits[-1])
+    moved["tracks"][0]["clips"][0]["effects"] = [dict(
+        id=1, name="transform",
+        parameters=dict(x_percent=0, y_percent=0, x_basis_points=625, y_basis_points=-1250,
+                        scale_percent=100, scale_fine_hundredths=10000, scale_x_percent=100,
+                        scale_y_percent=100, rotation_centidegrees=0,
+                        anchor_x_basis_points=5000, anchor_y_basis_points=5000),
+    )]
+    cropped = deepcopy(expected_edits[-1])
+    cropped["tracks"][0]["clips"][0]["effects"] = [dict(
+        id=1, name="crop",
+        parameters=dict(left_percent=10, right_percent=0, top_percent=0, bottom_percent=0),
+    )]
+    expected_edits.extend([moved, expected_edits[-1], cropped])
     for path, expected in zip(copies, expected_edits, strict=True):
         actual = json.loads(path.read_bytes())
         diff = unified_diff(lines(expected), lines(actual), "expected", str(path))
         if mismatch := "".join(diff):
             raise SystemExit(mismatch)
-    print("PASS linked split, trim out, Undo, Redo, Cut, Copy, Paste, Delete, ripple and marker, nine saved copies, unchanged original and clean close")
+    print("PASS linked split, trim out, Undo, Redo, Cut, Copy, Paste, Delete, ripple, marker, canvas move, Undo, Inspector crop, twelve saved copies, unchanged original and clean close")
 else:
     raise SystemExit("Use record --verify-edits")

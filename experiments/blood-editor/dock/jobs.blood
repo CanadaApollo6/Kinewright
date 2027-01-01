@@ -33,6 +33,7 @@ fn poll_job(mut s: Editor) -> bool needs { Jobs, Media, Editing, Library } {
     if imported && result == 1 {
         let first = s.bin.assets.len()
         refresh(mut s)
+        s.inspector.shown = false
         s.bin.shown = true
         s.bin.current = first
     }
