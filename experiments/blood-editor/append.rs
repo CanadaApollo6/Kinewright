@@ -118,7 +118,8 @@ mod tests {
         let mut timeline = Timeline::new(source, original.clone().into());
         timeline.append(AssetId(1)).unwrap();
         assert_eq!(timeline.selected(), 4);
-        let saved = timeline.save_copy().unwrap();
+        timeline.save().unwrap();
+        let saved = timeline.path().unwrap().to_owned();
         let (edited, _, _) = load_document(&saved).unwrap();
         assert_eq!(edited.duration, TimeCode(470));
         let audio = &edited.tracks[0].clips[1];

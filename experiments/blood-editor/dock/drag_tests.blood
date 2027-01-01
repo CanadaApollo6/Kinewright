@@ -114,3 +114,14 @@ test "a zoomed clip crossing the window keeps only its actual grips" {
     assert grip_at(end - start, 201.0 - start) == .Start
     assert grip_at(end - start, 799.0 - start) == .Body
 }
+
+test "a sparse selection clamps the whole drag and never snaps to itself" {
+    let clips = Vec.new<Segment>()
+    clips.push(Segment { lane: 0, start: 6, span: 10, label: "first", picked: true })
+    clips.push(Segment { lane: 1, start: 40, span: 10, label: "focus", picked: true })
+    clips.push(Segment { lane: 2, start: 60, span: 5, label: "third", picked: true })
+    assert drop_target(clips, 2, .Body, -30.0, 2.0, 100, false) == DropTarget { at: 34 }
+    assert drop_target(clips, 2, .Body, 18.0, 2.0, 100, true) == DropTarget { at: 49 }
+    clips.push(Segment { lane: 3, start: 58, span: 6, label: "guide" })
+    assert drop_target(clips, 2, .Body, 18.0, 2.0, 100, true) == DropTarget { at: 48, snap: .Some(58) }
+}

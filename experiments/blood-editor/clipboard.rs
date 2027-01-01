@@ -4,6 +4,8 @@ use kinewright_core::{
     ClipId, CopiedClips, Document, OpError, Operation, ThreePointMode, TimeCode,
 };
 
+use crate::cut;
+
 pub(super) struct Clipboard {
     pub clips: CopiedClips,
     primary: usize,
@@ -15,26 +17,27 @@ pub(super) fn appends_at(doc: &Document, at: TimeCode) -> bool {
 }
 
 impl Clipboard {
-    pub fn copy(doc: &Document, selected: ClipId) -> Result<Self, String> {
-        let clip = doc.clip(selected).ok_or("Missing clip")?;
-        let mut ids = BTreeSet::new();
-        let mut primary = 0;
-        for member in doc.tracks.iter().flat_map(|track| &track.clips) {
-            if member.id == selected {
-                primary = ids.len();
-            } else if clip.link.is_none() || member.link != clip.link {
-                continue;
-            }
-            if member.sample_audio().is_some() {
-                return Err("This recording needs sample editing".into());
-            }
-            ids.insert(member.id);
-        }
+    pub fn copy(
+        doc: &Document,
+        selected: ClipId,
+        selection: &BTreeSet<ClipId>,
+    ) -> Result<Self, String> {
+        let members = cut::expand_selection(doc, selected, selection)?;
+        let primary = members
+            .iter()
+            .position(|(_, member)| member.id == selected)
+            .ok_or("Missing clip")?;
+        let ids: BTreeSet<_> = members.iter().map(|(_, member)| member.id).collect();
         let clips = CopiedClips::copy(doc, &ids).map_err(|e| e.to_string())?;
-        let offset = clip
-            .timeline_start
-            .checked_sub(clips.start())
-            .ok_or("Invalid position")?;
+        let offset = if cut::is_single_unit(doc, selected, &members) {
+            doc.clip(selected)
+                .ok_or("Missing clip")?
+                .timeline_start
+                .checked_sub(clips.start())
+                .ok_or("Invalid position")?
+        } else {
+            TimeCode::ZERO
+        };
         Ok(Self {
             clips,
             primary,
@@ -42,7 +45,11 @@ impl Clipboard {
         })
     }
 
-    pub fn plan(&self, doc: &Document, at: TimeCode) -> Result<(Vec<Operation>, ClipId), String> {
+    pub fn plan(
+        &self,
+        doc: &Document,
+        at: TimeCode,
+    ) -> Result<(Vec<Operation>, cut::SelectedGroup), String> {
         let start = if appends_at(doc, at) {
             doc.duration
         } else {
@@ -59,8 +66,9 @@ impl Clipboard {
         if !plan.overlaps(doc).map_err(|e| e.to_string())?.is_empty() {
             return Err("Clips would overlap".into());
         }
-        let selected = *plan.clips.get(self.primary).ok_or("Missing pasted clip")?;
-        Ok((plan.operations, selected))
+        let primary = *plan.clips.get(self.primary).ok_or("Missing pasted clip")?;
+        let clips = plan.clips.into_iter().collect();
+        Ok((plan.operations, cut::SelectedGroup { primary, clips }))
     }
 }
 
@@ -112,7 +120,8 @@ mod tests {
             assert_eq!(copy.link, Some(link));
         }
         assert!(timeline.dirty());
-        let saved = timeline.save_copy().unwrap();
+        let saved = path.with_file_name("Pasted.kinewright");
+        timeline.save_as(&saved).unwrap();
         assert_eq!(load_document(&saved).unwrap().0, *pasted);
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
         assert!(!timeline.dirty());
@@ -287,5 +296,266 @@ mod tests {
             assert_eq!(timeline.document().as_ref(), &doc);
             assert!(!timeline.dirty() && !timeline.can_undo());
         }
+    }
+
+    fn four_track_sparse() -> kinewright_core::Document {
+        use kinewright_core::{TrackId, TrackKind};
+
+        let mut doc = linked();
+        for track in &mut doc.tracks {
+            track.clips[0].source_range = TimeCode(100)..TimeCode(115);
+            for (index, start, link) in [(1_u64, 40, 2_u64), (2, 70, 3)] {
+                let mut clip = track.clips[0].clone();
+                clip.id = ClipId(track.id.0 + index * 2);
+                clip.link = Some(LinkId(link));
+                clip.timeline_start = TimeCode(start);
+                clip.source_range =
+                    TimeCode(100 + index as i64 * 15)..TimeCode(115 + index as i64 * 15);
+                track.clips.push(clip);
+            }
+        }
+        let mut v2 = doc.tracks[0].clone();
+        v2.id = TrackId(3);
+        v2.kind = TrackKind::Video;
+        v2.clips.truncate(1);
+        v2.clips[0].id = ClipId(7);
+        v2.clips[0].link = None;
+        v2.clips[0].timeline_start = TimeCode(20);
+        let mut a2 = doc.tracks[1].clone();
+        a2.id = TrackId(4);
+        a2.kind = TrackKind::Audio;
+        a2.clips.truncate(1);
+        a2.clips[0].id = ClipId(8);
+        a2.clips[0].link = None;
+        a2.clips[0].timeline_start = TimeCode(120);
+        doc.tracks.insert(1, v2);
+        doc.tracks.push(a2);
+        doc.duration = TimeCode(150);
+        doc.validate().unwrap();
+        doc
+    }
+
+    #[test]
+    fn sparse_multi_track_copy_and_paste_preserves_gaps_links_and_fits_around_unselected_clips() {
+        let mut doc = four_track_sparse();
+        let mut filler = doc.tracks[0].clips[0].clone();
+        filler.id = ClipId(9);
+        filler.link = None;
+        filler.timeline_start = TimeCode(180);
+        doc.tracks[0].clips.push(filler.clone());
+        doc.duration = TimeCode(210);
+        doc.validate().unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Sparse.kinewright");
+        fs::write(&path, serialize_project_document(&doc).unwrap()).unwrap();
+        let source = BundleWriteAdmission::read(&path).unwrap();
+        let loaded = source.legacy_document().unwrap();
+        let mut timeline = Timeline::new(source, Arc::new(loaded));
+
+        timeline.select(1);
+        timeline.toggle_selection(3);
+        timeline.toggle_selection(5);
+        assert_eq!(timeline.selected(), 5);
+        assert!(timeline.is_selected(1));
+        assert!(!timeline.is_selected(2));
+        assert!(timeline.is_selected(3));
+        assert!(!timeline.is_selected(4));
+        assert!(timeline.is_selected(5));
+        assert!(timeline.is_selected(6));
+        assert!(!timeline.is_selected(7));
+        assert!(timeline.is_selected(8));
+        assert!(!timeline.is_selected(9));
+
+        timeline.copy().unwrap();
+        assert!(!timeline.dirty() && !timeline.can_undo());
+
+        assert_eq!(
+            timeline.paste(TimeCode(155)).unwrap_err(),
+            "Clips would overlap"
+        );
+        assert_eq!(timeline.document().as_ref(), &doc);
+        assert!(!timeline.can_undo());
+
+        timeline.paste(TimeCode(150)).unwrap();
+        let pasted = timeline.document().clone();
+        pasted.validate().unwrap();
+
+        let v1_clips: Vec<_> = pasted.tracks[0]
+            .clips
+            .iter()
+            .map(|c| (c.timeline_start.0, c.link))
+            .collect();
+        assert_eq!(v1_clips.len(), 6);
+        assert_eq!(v1_clips[3].0, 150);
+        assert_eq!(v1_clips[4], (180, None));
+        assert_eq!(v1_clips[5].0, 210);
+        let copy_link_1 = v1_clips[3].1.unwrap();
+        let copy_link_3 = v1_clips[5].1.unwrap();
+        assert_ne!(copy_link_1, copy_link_3);
+        assert_ne!(copy_link_1, LinkId(1));
+        assert_ne!(copy_link_3, LinkId(3));
+
+        assert_eq!(pasted.tracks[1].clips.len(), 2);
+        assert_eq!(pasted.tracks[1].clips[1].timeline_start, TimeCode(160));
+        assert_eq!(pasted.tracks[1].clips[1].link, None);
+
+        assert_eq!(pasted.tracks[2].clips.len(), 5);
+        assert_eq!(pasted.tracks[2].clips[3].timeline_start, TimeCode(150));
+        assert_eq!(pasted.tracks[2].clips[3].link, Some(copy_link_1));
+        assert_eq!(pasted.tracks[2].clips[4].timeline_start, TimeCode(210));
+        assert_eq!(pasted.tracks[2].clips[4].link, Some(copy_link_3));
+
+        assert_eq!(pasted.tracks[3], doc.tracks[3]);
+
+        let selected_starts: Vec<_> = (1..=timeline.segments.len() as u64)
+            .filter(|&i| timeline.is_selected(i))
+            .map(|i| {
+                let s = &timeline.segments[(i - 1) as usize];
+                (s.lane, s.start)
+            })
+            .collect();
+        assert_eq!(
+            selected_starts,
+            [(0, 150), (0, 210), (1, 160), (2, 150), (2, 210)]
+        );
+        let primary = &timeline.segments[timeline.selected() - 1];
+        assert_eq!((primary.lane, primary.start), (1, 160));
+
+        assert_eq!(
+            timeline.edit(Edit::Move, TimeCode(170)).unwrap_err(),
+            "Clips would overlap"
+        );
+        timeline.edit(Edit::Move, TimeCode(220)).unwrap();
+        let jumped = timeline.document().clone();
+        assert_eq!(jumped.tracks[0].clips[3].timeline_start, TimeCode(180));
+        assert_eq!(jumped.tracks[0].clips[4].timeline_start, TimeCode(210));
+        assert_eq!(jumped.tracks[0].clips[5].timeline_start, TimeCode(270));
+        assert_eq!(jumped.tracks[1].clips[1].timeline_start, TimeCode(220));
+        assert_eq!(jumped.tracks[2].clips[3].timeline_start, TimeCode(210));
+        assert_eq!(jumped.tracks[2].clips[4].timeline_start, TimeCode(270));
+        timeline.execute(Command::Undo).unwrap();
+        assert_eq!(timeline.document(), &pasted);
+
+        timeline.save().unwrap();
+        let saved = timeline.path().unwrap().to_owned();
+        assert_eq!(load_document(&saved).unwrap().0, *pasted);
+
+        timeline.execute(Command::Undo).unwrap();
+        assert_eq!(timeline.document().as_ref(), &doc);
+        assert_eq!(timeline.selected(), 0);
+        assert!((1..=timeline.segments.len() as u64).all(|i| !timeline.is_selected(i)));
+
+        timeline.execute(Command::Redo).unwrap();
+        assert_eq!(timeline.document(), &pasted);
+    }
+
+    #[test]
+    fn multi_clip_cut_and_paste_into_empty_timeline_preserves_staggered_offsets_and_undo() {
+        let mut doc = four_track_sparse();
+        doc.tracks[2].clips[0].timeline_start = TimeCode(5);
+        doc.validate().unwrap();
+        let mut timeline = Timeline::new(BundleWriteAdmission::default(), Arc::new(doc.clone()));
+        timeline.select(1);
+        timeline.toggle_selection(3);
+        timeline.toggle_selection(4);
+        timeline.toggle_selection(8);
+        timeline.cut().unwrap();
+        assert_eq!(timeline.selected(), 0);
+        assert_eq!(timeline.segments.len(), 2);
+        assert!(timeline.can_undo());
+
+        let after_cut = timeline.document().clone();
+        timeline.paste(TimeCode(100)).unwrap();
+        let pasted = timeline.document().clone();
+        pasted.validate().unwrap();
+        assert_eq!(pasted.tracks[2].clips[1].timeline_start, TimeCode(100));
+        assert_eq!(pasted.tracks[0].clips[1].timeline_start, TimeCode(105));
+        assert_eq!(pasted.tracks[1].clips[0].timeline_start, TimeCode(115));
+        assert_eq!(pasted.tracks[0].clips[2].timeline_start, TimeCode(165));
+        assert_eq!(pasted.tracks[2].clips[2].timeline_start, TimeCode(165));
+        assert_eq!(pasted.tracks[3].clips[0].timeline_start, TimeCode(215));
+        assert_eq!(
+            pasted.tracks[0].clips[1].link,
+            pasted.tracks[2].clips[1].link
+        );
+        assert_eq!(
+            pasted.tracks[0].clips[2].link,
+            pasted.tracks[2].clips[2].link
+        );
+        assert_ne!(
+            pasted.tracks[0].clips[1].link,
+            pasted.tracks[0].clips[2].link
+        );
+
+        timeline.execute(Command::Undo).unwrap();
+        assert_eq!(timeline.document(), &after_cut);
+        timeline.execute(Command::Undo).unwrap();
+        assert_eq!(timeline.document().as_ref(), &doc);
+    }
+
+    #[test]
+    fn multi_clip_cut_all_pastes_at_zero_and_refused_multi_cut_keeps_clipboard() {
+        let mut doc = four_track_sparse();
+        doc.tracks[2].clips[0].timeline_start = TimeCode(5);
+        doc.validate().unwrap();
+        let mut timeline = Timeline::new(BundleWriteAdmission::default(), Arc::new(doc.clone()));
+        timeline.select_all();
+        timeline.cut().unwrap();
+        assert!(timeline.segments.is_empty());
+        assert_eq!(timeline.document().duration, TimeCode::ZERO);
+
+        timeline.paste(TimeCode::ZERO).unwrap();
+        let zeroed = timeline.document().clone();
+        zeroed.validate().unwrap();
+        assert_eq!(zeroed.tracks[2].clips[0].timeline_start, TimeCode::ZERO);
+        assert_eq!(zeroed.tracks[0].clips[0].timeline_start, TimeCode(5));
+        assert_eq!(zeroed.tracks[3].clips[0].timeline_start, TimeCode(115));
+
+        timeline.execute(Command::Undo).unwrap();
+        timeline.execute(Command::Undo).unwrap();
+        assert_eq!(timeline.document().as_ref(), &doc);
+
+        Operation::EditSampleAudio {
+            clip: ClipId(8),
+            edit: AudioEdit::Convert {
+                decoded_frames: 320_000,
+            },
+        }
+        .apply_to_unpublished(&mut doc)
+        .unwrap();
+        let mut guarded = Timeline::new(BundleWriteAdmission::default(), Arc::new(doc.clone()));
+        guarded.select(1);
+        guarded.copy().unwrap();
+        guarded.toggle_selection(8);
+        assert_eq!(
+            guarded.cut().unwrap_err(),
+            "This recording needs sample editing"
+        );
+        assert_eq!(guarded.document().as_ref(), &doc);
+        assert!(guarded.is_selected(1) && guarded.is_selected(8));
+        guarded.paste(TimeCode(150)).unwrap();
+        assert_eq!(guarded.document().tracks[0].clips.len(), 4);
+        assert_eq!(guarded.document().tracks[2].clips.len(), 4);
+        assert_eq!(guarded.document().tracks[3].clips.len(), 1);
+    }
+
+    #[test]
+    fn multi_link_paste_checks_link_id_headroom_for_every_group() {
+        let mut doc = four_track_sparse();
+        for index in [0, 2] {
+            let track = &mut doc.tracks[index];
+            track.clips[0].link = Some(LinkId(u64::MAX - 2));
+            track.clips[1].link = Some(LinkId(u64::MAX - 1));
+            track.clips[2].link = None;
+        }
+        doc.validate().unwrap();
+        let mut timeline = Timeline::new(BundleWriteAdmission::default(), Arc::new(doc.clone()));
+        timeline.select(1);
+        timeline.toggle_selection(2);
+        timeline.copy().unwrap();
+        assert!(timeline.paste(TimeCode(150)).is_err());
+        assert_eq!(timeline.document().as_ref(), &doc);
+        assert!(!timeline.dirty() && !timeline.can_undo());
     }
 }

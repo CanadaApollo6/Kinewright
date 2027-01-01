@@ -77,6 +77,12 @@ fn show_program(mut s: Editor) needs { Media } {
 fn cue(mut s: Editor, index: u64) needs { Media } {
     if index >= s.bin.assets.len() { return }
     remember_source(mut s)
+    if s.bin.assets[index].missing {
+        show_program(mut s)
+        s.bin.current = index
+        s.bin.page = .None
+        return
+    }
     let take = s.bin.takes[index]
     if Media.cue(index + 1, take.cursor) == 0 {
         s.refused = true
@@ -166,7 +172,7 @@ fn source_tools(s: Editor, mut v: ui.View<Msg>, width: f32) {
     tool(mut v, "append", "Append", can_place(s, .Append), .Place(.Append))
     if width >= 1080.0 {
         v.spacer("save-gap", .Fixed(12.0), .Fixed(1.0))
-        tool(mut v, "save", if s.needs_path { "Save" } else { "Save copy" }, s.dirty, .Save)
+        tool(mut v, "save", "Save", s.dirty, .Save)
     }
 }
 

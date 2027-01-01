@@ -81,7 +81,7 @@ fn zoom_controls(s: Editor, mut v: ui.View<Msg>, width: f32) {
 fn tools(s: Editor, mut v: ui.View<Msg>, width: f32) {
     let style = v.style(ui.Style { bg: .Some(ink(0x15161B)), pad: ui.Insets.xy(18.0, 0.0) })
     v.row("tools", ui.Box { style, h: .Fixed(44.0), gap: 6.0, align: .Center }) { mut v =>
-        let save = if s.needs_path { "Save" } else { "Save copy" }
+        let save = "Save"
         if s.job == .Importing {
             words(mut v, "busy", "Importing…", 13.0, ui.FACE_SEMIBOLD, MINT)
             v.spacer("gap", .Fill, .Fixed(1.0))
@@ -92,24 +92,31 @@ fn tools(s: Editor, mut v: ui.View<Msg>, width: f32) {
             button(mut v, "cancel", "Cancel", false, false, .Cancel)
             button(mut v, "discard", "Discard", false, false, .Discard)
             button(mut v, "keep", save, false, true, .Save)
+        } else if s.files || s.recovery {
+            project_tools(s, mut v)
         } else if s.source {
             source_tools(s, mut v, width)
         } else {
             let picked = s.selected != 0
-            let inside = if picked {
-                let c = s.segments[s.selected - 1]
-                s.at > c.start && s.at < c.start + c.span
-            } else { false }
+            let inside = false
+            for c in s.segments {
+                if c.picked && s.at > c.start && s.at < c.start + c.span { inside = true; break }
+            }
+            let trim = inside && !multiple(s)
             tool(mut v, "split", "Split", inside, .Apply(.Split))
-            tool(mut v, "trim-in", "Trim in", inside, .Apply(.TrimIn))
-            tool(mut v, "trim-out", "Trim out", inside, .Apply(.TrimOut))
+            tool(mut v, "trim-in", "Trim in", trim, .Apply(.TrimIn))
+            tool(mut v, "trim-out", "Trim out", trim, .Apply(.TrimOut))
             tool(mut v, "move-to", if width < 740.0 { "Move" } else { "Move to playhead" }, can_move(s, s.at), .Apply(.MoveTo))
             v.spacer("gap", .Fill, .Fixed(1.0))
             zoom_controls(s, mut v, width)
             v.spacer("history-gap", .Fill, .Fixed(1.0))
             if picked && width >= 960.0 {
                 let c = s.segments[s.selected - 1]
-                words(mut v, "span", tc(c.span, fps(s)), 12.0, ui.FACE_MONO, MINT)
+                if multiple(s) {
+                    let count = 0u64
+                    for clip in s.segments { if clip.picked { count += 1 } }
+                    words(mut v, "count", "$count clips", 12.0, ui.FACE_MONO, MINT)
+                } else { words(mut v, "span", tc(c.span, fps(s)), 12.0, ui.FACE_MONO, MINT) }
                 v.spacer("detail", .Fixed(12.0), .Fixed(1.0))
             }
             tool(mut v, "undo", "Undo", s.can_undo, .Apply(.Undo))
@@ -128,18 +135,19 @@ fn header(s: Editor, mut v: ui.View<Msg>, width: f32) {
             rect(mut v, 12.0, 1.0, 4.0, 6.0, MINT, 1.5)
             rect(mut v, 12.0, 13.0, 4.0, 6.0, MINT, 1.5)
         }
-        words(mut v, "brand", "Kinewright", 14.0, ui.FACE_SEMIBOLD, INK)
-        words(mut v, "sep", "/", 13.0, ui.FACE_REGULAR, 0x656A72)
+        if width >= 810.0 { words(mut v, "brand", "Kinewright", 14.0, ui.FACE_SEMIBOLD, INK) }
+        button(mut v, "files", "File", s.files, false, .Files)
         if s.dirty { words(mut v, "changed", "●", 10.0, ui.FACE_MEDIUM, MINT) }
         let message = if s.notice == "" { s.project } else { s.notice }
         let tone = if s.notice == "" { INK } else if s.refused { 0xFFB59Eu32 } else { MINT }
         v.row("project", ui.Box { w: .Fill, h: .Fill, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
             words(mut v, "name", message, 13.0, ui.FACE_MEDIUM, tone)
         }
+        button(mut v, "mix", "Tracks", s.mixer, false, .Tracks)
         button(mut v, "inspector", "Inspector", s.inspector.shown, false, .Inspect)
         tool(mut v, "import", "Import…", !s.closing && s.job == .Idle, .Import)
         button(mut v, "media", "Media", s.bin.shown, false, .Browse(.Toggle))
-        if width >= 840.0 {
+        if width >= 960.0 {
             words(mut v, "res", "${s.width} × ${s.height}", 12.0, ui.FACE_MONO, DIM)
             words(mut v, "fps", rate_label(s), 12.0, ui.FACE_MEDIUM, DIM)
         }
@@ -258,6 +266,7 @@ fn moves_with_selection(s: Editor, i: u64, grip: Grip) -> bool {
     if i + 1 == s.selected { return true }
     let selected = s.segments[s.selected - 1]
     let c = s.segments[i]
+    if grip == .Body && c.picked { return true }
     selected.group != 0 && selected.group == c.group &&
         (grip == .Body || (c.start == selected.start && c.span == selected.span))
 }
@@ -312,7 +321,13 @@ fn timeline(s: Editor, mut v: ui.View<Msg>, width: f32, height: f32) {
                 if s.lanes[i] { audio += 1 } else { video += 1 }
                 let key = if s.lanes[i] { "A$audio" } else { "V$video" }
                 let color = if s.lanes[i] { MINT } else { 0xC3CEED }
-                if lane > 12.0 { write(mut v, key, 20.0, y + lane * 0.5 - 7.0, 38.0, 14.0, 11.5, ui.FACE_MONO, color) }
+                if lane > 12.0 {
+                    let flags = s.rows[i]
+                    let lock = if flags.locked { "L" } else { "" }
+                    let mute = if flags.mute { "M" } else { "" }
+                    let solo = if flags.solo { "S" } else { "" }
+                    write(mut v, "$key $lock$mute$solo", 10.0, y + lane * 0.5 - 7.0, HEAD - 10.0, 14.0, 11.5, ui.FACE_MONO, color)
+                }
             }
         }
         v.stack("tracks", ui.Box { w: .Fixed(w), h: .Fill, style }) { mut v =>
@@ -335,7 +350,7 @@ fn timeline(s: Editor, mut v: ui.View<Msg>, width: f32, height: f32) {
                     else if c.lane % 2 == 1 { (0x594679u32, 0xB19AE7u32) }
                     else { (0x614559u32, 0xDE9BB8u32) }
                 let picked = s.selected == i + 1
-                let handle = if picked { handle_width(width) } else { 0.0 }
+                let handle = if picked && !multiple(s) { handle_width(width) } else { 0.0 }
                 let cw = if handle > 0.0 { width } else { std.num.max<f32>(1.0, width - 1.5) }
                 if s.selected != 0 && moves_with_selection(s, i, .Body) {
                     let border = if picked { 2.0 } else { 1.0 }
@@ -380,8 +395,12 @@ fn timeline(s: Editor, mut v: ui.View<Msg>, width: f32, height: f32) {
         v.on_input { move e => match e.kind {
             .Down { button: .Left, .. } => {
                 let p = ui.canvas.Pt.new(e.x, e.y)
-                if hit_gain(s, p, e.rect.w, lane) is .Some(grab) { .Send(.GrabGain(grab, e.mods.cmd)) }
-                else { .Send(.Press(e.x, e.rect.w, (e.y - RULER) / lane)) }
+                let row = (e.y - RULER) / lane
+                let hit = if row >= 0.0 && (e.mods.cmd || e.mods.shift) { segment_at(s.segments, row.to_u64(), pick_frame(r, e.x, e.rect.w)) } else { 0u64 }
+                if hit != 0 && e.mods.shift { .Send(.ToggleClip(hit)) }
+                else if hit_gain(s, p, e.rect.w, lane) is .Some(grab) { .Send(.GrabGain(grab, e.mods.cmd)) }
+                else if hit != 0 { .Send(.ToggleClip(hit)) }
+                else { .Send(.Press(e.x, e.rect.w, row)) }
             }
             .Move if s.gesture is .Mixing(_) => .Send(.ChangeGain(ui.canvas.Pt.new(e.x, e.y), e.mods.shift, false))
             .Up { button: .Left } if s.gesture is .Mixing(_) => .Send(.ChangeGain(ui.canvas.Pt.new(e.x, e.y), e.mods.shift, true))
@@ -432,9 +451,12 @@ fn draw(s: Editor, mut v: ui.View<Msg>) {
         v.key(.Char { ch: 'l' }, ui.Mods {}, .Repeat)
         v.key(.Char { ch: 'i' }, ui.Mods { cmd: true }, .Import)
         v.key(.Char { ch: 'e' }, ui.Mods { cmd: true }, .Export)
+        v.key(.Char { ch: 't' }, ui.Mods {}, .Tracks)
         v.key(.Char { ch: 'p' }, ui.Mods {}, .Inspect)
         v.key(.Char { ch: 'b' }, ui.Mods {}, .Browse(.Toggle))
-        if s.bin.shown {
+        if s.recovery {
+            v.key(.Enter, ui.Mods {}, .Recovery(true))
+        } else if s.bin.shown {
             v.key(.Char { ch: '[' }, ui.Mods {}, .Browse(.Previous))
             v.key(.Char { ch: ']' }, ui.Mods {}, .Browse(.Next))
             v.key(.Enter, ui.Mods {}, .Source)
@@ -460,7 +482,7 @@ fn draw(s: Editor, mut v: ui.View<Msg>) {
             v.key(.Char { ch: '<' }, ui.Mods {}, .Apply(.Roll(.Earlier)))
             v.key(.Char { ch: '>' }, ui.Mods { shift: true }, .Apply(.Roll(.Later)))
             v.key(.Char { ch: '>' }, ui.Mods {}, .Apply(.Roll(.Later)))
-            if on_key_lane(s) { v.key(.Char { ch: 'a' }, ui.Mods { cmd: true }, .SelectKeys) }
+            v.key(.Char { ch: 'a' }, ui.Mods { cmd: true }, if on_key_lane(s) { .SelectKeys } else { .AllClips })
             v.key(.Delete, ui.Mods {}, .Apply(.Delete))
             v.key(.Delete, ui.Mods { shift: true }, .Apply(.RippleDelete))
             v.key(.Char { ch: 'x' }, ui.Mods { cmd: true }, .Apply(.Cut))
@@ -471,6 +493,11 @@ fn draw(s: Editor, mut v: ui.View<Msg>) {
         v.key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, .Apply(.Redo))
         v.key(.Char { ch: 'y' }, ui.Mods { cmd: true }, .Apply(.Redo))
         v.key(.Char { ch: 's' }, ui.Mods { cmd: true }, .Save)
+        v.key(.Char { ch: 's' }, ui.Mods { cmd: true, shift: true }, .SaveAs)
+        v.key(.Char { ch: 'S' }, ui.Mods { cmd: true, shift: true }, .SaveAs)
+        v.key(.Char { ch: 'o' }, ui.Mods { cmd: true }, .Switch(.Open))
+        v.key(.Char { ch: 'n' }, ui.Mods { cmd: true }, .Switch(.New))
+        v.key(.Char { ch: 'r' }, ui.Mods { cmd: true }, .Relink)
         v.key(.Escape, ui.Mods {}, if s.closing { .Cancel } else { .Deselect })
         v.key(.Escape, ui.Mods { shift: true }, .Abort)
         v.key(.Escape, ui.Mods { cmd: true }, .Abort)
@@ -480,7 +507,8 @@ fn draw(s: Editor, mut v: ui.View<Msg>) {
         v.row("viewer", ui.Box { h: .Fixed(ph) }) { mut v =>
             let bw = if s.bin.shown { std.num.clamp<f32>(w * 0.25, 224.0, 288.0) } else { 0.0 }
             if s.bin.shown { media_bin(s, mut v, bw, ph) }
-            if s.source { source_monitor(s, mut v, w - bw, ph) }
+            if s.mixer { track_editor(s, mut v, ph) }
+            else if s.source { source_monitor(s, mut v, w - bw, ph) }
             else if s.inspector.shown {
                 canvas(s, mut v, w - PANEL, ph)
                 inspector(s, mut v, ph)

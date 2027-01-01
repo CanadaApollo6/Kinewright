@@ -9,6 +9,8 @@ mod movie;
 mod painter;
 mod picture;
 mod placement;
+mod projects;
+mod relink;
 mod source;
 mod surface;
 mod timeline;
@@ -34,7 +36,6 @@ use kinewright_core::{
     Playback, PreviewFrame, TimeCode, TrackKind, VisualAssetResult,
 };
 use kinewright_media::{DisplaySession, FfmpegMediaEngine, GpuContext, SessionMedia};
-use kinewright_project::bundle::BundleWriteAdmission;
 
 const MUTED_GAIN: i32 = i32::MIN;
 
@@ -84,6 +85,8 @@ struct Player {
     waves: waveforms::Waveforms,
     job: Option<Job>,
     notice: String,
+    draft: projects::Draft,
+    engine: Arc<FfmpegMediaEngine>,
     media: Arc<SessionMedia>,
     frames: Receiver<PreviewFrame>,
     events: Receiver<MediaEvent>,
@@ -125,24 +128,16 @@ impl Player {
             return Err("KINEWRIGHT_DECODER must be ffmpeg or smear".into());
         }
         eprintln!("Decoder {decoder}");
-        let (admission, document, name) = if env::var_os("KINEWRIGHT_NEW").is_some() {
-            (
-                BundleWriteAdmission::new_document(),
-                ingest::project(),
-                "Untitled".into(),
-            )
+        let timeline = if env::var_os("KINEWRIGHT_NEW").is_some() {
+            projects::fresh()
         } else {
             let path =
                 PathBuf::from(env::var_os("KINEWRIGHT_PROJECT").ok_or("Missing project path")?);
-            let admission = BundleWriteAdmission::read(&path).map_err(|e| e.to_string())?;
-            let document = admission.legacy_document().map_err(|e| e.to_string())?;
-            (admission, document, project_name(&path))
+            Timeline::open(&path)?
         };
-        document.validate().map_err(|e| e.to_string())?;
-        let document = Arc::new(document);
-        let grant = admission
-            .legacy_media()
-            .ok_or("Local media access refused")?;
+        let name = projects::name(&timeline);
+        let document = timeline.document().clone();
+        let grant = timeline.media_grant()?;
         let cache = PathBuf::from(env::var_os("KINEWRIGHT_CACHE").ok_or("Missing cache path")?);
         let gpu = surface::gpu()?;
         let engine = Arc::new(
@@ -160,7 +155,7 @@ impl Player {
         if document.duration > TimeCode::ZERO {
             media.request_frame(TimeCode::ZERO);
         }
-        let importing = if admission.source().is_none() {
+        let importing = if timeline.needs_path() {
             let paths: Vec<_> = env::args_os().skip(1).map(PathBuf::from).collect();
             if paths.is_empty() {
                 None
@@ -170,7 +165,6 @@ impl Player {
         } else {
             None
         };
-        let timeline = Timeline::new(admission, document.clone());
         eprintln!(
             "Opened {} ({} frames, {} tracks, {} clips)",
             name,
@@ -182,6 +176,8 @@ impl Player {
             cadence: display
                 .as_ref()
                 .map(|_| Cadence::new(document.fps, gpu.device.adapter_info().device_type)),
+            draft: projects::Draft::new(&timeline),
+            engine,
             timeline,
             source: None,
             waves: waveforms::Waveforms::default(),
@@ -397,11 +393,52 @@ impl Player {
         }
     }
 
+    fn relink(&mut self, index: usize) -> u64 {
+        if self.job.is_some() {
+            return 0;
+        }
+        let Some(asset) = self.timeline.document().media_pool.get(index) else {
+            return 0;
+        };
+        let id = asset.id;
+        if self.playing {
+            self.seek(self.position);
+        }
+        let Some(path) = rfd::FileDialog::new().set_title("Relink media").pick_file() else {
+            return 0;
+        };
+        match Import::relink(
+            self.media.clone(),
+            self.timeline.document().clone(),
+            id,
+            path,
+        ) {
+            Ok(job) => {
+                self.job = Some(Job::Import(job));
+                1
+            }
+            Err(error) => {
+                self.notice = error;
+                2
+            }
+        }
+    }
+
     fn finish_import(&mut self, job: Import) -> u64 {
         let Some(result) = job.finish() else {
             eprintln!("Import cancelled");
             return 3;
         };
+        if let Ok([kinewright_core::Operation::RelinkAsset { asset, .. }]) = result.as_deref() {
+            let id = *asset;
+            if !self.change(|timeline| timeline.add_media(result?)) {
+                return 2;
+            }
+            self.waves.cue(Some(id));
+            self.notice = "Media relinked".into();
+            eprintln!("Relinked asset {}", id.0);
+            return 1;
+        }
         let count = self.timeline.document().media_pool.len();
         if self.change(|timeline| timeline.add_media(result?)) {
             let mut video = false;
@@ -432,47 +469,6 @@ impl Player {
             1
         } else {
             2
-        }
-    }
-
-    fn save_copy(&mut self) -> u64 {
-        let first = self.timeline.needs_path();
-        let result = if first {
-            if self.playing {
-                self.seek(self.position);
-            }
-            let Some(mut path) = rfd::FileDialog::new()
-                .set_title("Save project")
-                .set_file_name("Untitled.kinewright")
-                .add_filter("Project", &["kinewright"])
-                .save_file()
-            else {
-                return 2;
-            };
-            if path.extension().is_none_or(|ext| ext != "kinewright") {
-                path.add_extension("kinewright");
-            }
-            self.timeline.save_first(&path).map(|()| path)
-        } else {
-            self.timeline.save_copy()
-        };
-        match result {
-            Ok(path) => {
-                if first {
-                    self.name = project_name(&path);
-                }
-                eprintln!("Saved {}", path.display());
-                self.notice = format!(
-                    "Saved {}",
-                    path.file_name().unwrap_or_default().to_string_lossy()
-                );
-                1
-            }
-            Err(error) => {
-                eprintln!("Save failed: {error}");
-                self.notice = format!("Save failed: {error}");
-                0
-            }
         }
     }
 
@@ -670,7 +666,10 @@ pub extern "C" fn kw_open() -> u64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kw_close() {
-    if let Some(p) = PLAYER.take() {
+    if let Some(mut p) = PLAYER.take() {
+        if !p.timeline.dirty() {
+            p.discard();
+        }
         if p.trace {
             let stats = p.media.stats();
             eprintln!(
@@ -1147,8 +1146,25 @@ pub extern "C" fn kw_restore_clip() {
     with_player(|p| p.show_adjustment(p.timeline.document().clone()));
 }
 
-query!(kw_save_copy, p, p.save_copy());
-query!(kw_needs_path, p, p.timeline.needs_path());
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_save(choose: u64) -> u64 {
+    with_player(|p| p.save(choose != 0))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_switch_project(new: u64) -> u64 {
+    with_player(|p| p.switch_project(new != 0))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_recover(restore: u64) -> u64 {
+    with_player(|p| p.recover(restore != 0))
+}
+
+query!(kw_discard, p, p.discard());
+
+query!(kw_autosave, p, p.autosave());
+query!(kw_recovery, p, p.has_recovery());
 query!(kw_import, p, p.import());
 query!(kw_importing, p, matches!(p.job, Some(Job::Import(_))));
 query!(kw_export, p, p.export());
@@ -1191,8 +1207,33 @@ clip_edit!(kw_trim_out_at, Edit::TrimOut);
 clip_edit!(kw_move_at, Edit::Move);
 
 #[unsafe(no_mangle)]
+pub extern "C" fn kw_toggle_clip(index: u64) {
+    with_player(|p| p.timeline.toggle_selection(index));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_select_all() {
+    with_player(|p| p.timeline.select_all());
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn kw_select(index: u64) {
     with_player(|p| p.timeline.select(index));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_track_info(lane: u64, field: u64) -> u64 {
+    with_player(|p| p.timeline.track_info(lane as usize, field))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_track(lane: u64, action: u64) -> u64 {
+    with_player(|p| match action {
+        0 => p.attempt(|t| t.toggle_lock(lane as usize)),
+        6 => p.change(|t| t.add_track(TrackKind::Video)),
+        7 => p.change(|t| t.add_track(TrackKind::Audio)),
+        _ => p.change(|t| t.edit_track(lane as usize, action)),
+    } as u64)
 }
 
 #[unsafe(no_mangle)]
@@ -1227,6 +1268,7 @@ pub extern "C" fn kw_clip(i: u64, field: u64) -> u64 {
                 1 => c.start,
                 2 => c.duration,
                 3 => c.group,
+                4 => p.timeline.is_selected(i + 1) as u64,
                 _ => 0,
             })
     })
@@ -1294,6 +1336,22 @@ unsafe extern "C" fn kw_asset_name(index: u64, dst: *mut u8, len: u64) -> u64 {
         };
         unsafe { copy_text(&asset.name, dst, len) }
     })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_missing(index: u64) -> u64 {
+    with_player(|p| {
+        p.timeline
+            .document()
+            .media_pool
+            .get(index as usize)
+            .is_none_or(relink::missing) as u64
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_relink(index: u64) -> u64 {
+    with_player(|p| p.relink(index as usize))
 }
 
 #[unsafe(no_mangle)]

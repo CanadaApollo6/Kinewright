@@ -26,9 +26,9 @@ fn drop_target(segments: Vec<Segment>, selected: u64, grip: Grip, dx: f32, unit:
     let c = segments[selected - 1]
     let end = c.start + c.span
     let earliest = c.start
-    if grip == .Body && c.group != 0 {
+    if grip == .Body {
         for member in segments {
-            if member.group == c.group {
+            if member.picked || (c.group != 0 && member.group == c.group) {
                 earliest = std.num.min(earliest, member.start)
             }
         }
@@ -47,7 +47,7 @@ fn drop_target(segments: Vec<Segment>, selected: u64, grip: Grip, dx: f32, unit:
     let distance = std.u64.MAX
     for i in 0u64..segments.len() {
         let other = segments[i]
-        if i == selected - 1 || (c.group != 0 && other.group == c.group) { continue }
+        if i == selected - 1 || other.picked || (c.group != 0 && other.group == c.group) { continue }
         for guide in [other.start, other.start + other.span] {
             for offset in [0u64, c.span] {
                 if offset != 0 && grip != .Body { break }

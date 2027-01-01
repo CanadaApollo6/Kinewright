@@ -1,0 +1,61 @@
+namespace dock
+
+@derive(Copy, Eq) enum Destination { Exit, New, Open }
+
+fn project_tools(s: Editor, mut v: ui.View<Msg>) {
+    if s.recovery {
+        words(mut v, "prompt", "Unsaved project found", 13.0, ui.FACE_SEMIBOLD, INK)
+        v.spacer("gap", .Fill, .Fixed(1.0))
+        button(mut v, "dismiss", "Discard", false, false, .Recovery(false))
+        button(mut v, "restore", "Recover", false, true, .Recovery(true))
+    } else {
+        button(mut v, "new", "New", false, false, .Switch(.New))
+        button(mut v, "open", "Open…", false, false, .Switch(.Open))
+        button(mut v, "save", "Save", false, false, .Save)
+        button(mut v, "save-as", "Save as…", false, false, .SaveAs)
+        if s.bin.shown {
+            tool(mut v, "link", "Relink…", s.bin.current < s.bin.assets.len(), .Relink)
+        }
+        v.spacer("gap", .Fill, .Fixed(1.0))
+        button(mut v, "done", "Done", true, false, .Files)
+    }
+}
+
+fn switched(mut s: Editor, outcome: u64) needs { Projects, Media, Library, Editing } {
+    if outcome == 1 {
+        s = load()
+        s.dirty = Editing.dirty() == 1
+        return
+    }
+    s.playing = Media.playing() == 1
+    s.refused = outcome == 0
+    if s.refused { s.notice = label(Media.clips() + 1) }
+}
+
+fn continue_switch(mut s: Editor) -> bool needs { Projects, Media, Library, Editing } {
+    s.closing = false
+    if s.destination == .Exit {
+        if s.dirty && Projects.discard() == 0 {
+            s.refused = true
+            s.notice = label(Media.clips() + 1)
+            return true
+        }
+        return false
+    }
+    let result = Projects.switch_project(if s.destination == .New { 1 } else { 0 })
+    switched(mut s, result)
+    true
+}
+
+fn save_project(mut s: Editor, choose: bool) -> bool needs { Projects, Media, Library, Editing } {
+    let outcome = Projects.save(if choose { 1 } else { 0 })
+    s.playing = Media.playing() == 1
+    if outcome == 2 { return true }
+    s.refused = outcome == 0
+    s.notice = label(Media.clips() + 1)
+    if s.refused { return true }
+    s.project = label(0)
+    s.dirty = Editing.dirty() == 1
+    if s.closing && !s.dirty { return continue_switch(mut s) }
+    true
+}

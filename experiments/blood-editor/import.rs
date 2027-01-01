@@ -7,10 +7,10 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-use kinewright_core::{Document, Operation, ProbeEvent, ProbeObserver};
+use kinewright_core::{AssetId, Document, Operation, ProbeEvent, ProbeObserver};
 use kinewright_media::SessionMedia;
 
-use crate::ingest;
+use crate::{ingest, relink};
 
 type Imported = Result<Vec<Operation>, String>;
 
@@ -47,6 +47,21 @@ impl Import {
         let task = thread::Builder::new()
             .name("footage".into())
             .spawn(move || ingest::plan(&doc, &paths, media.as_ref(), &observer))
+            .map_err(|e| e.to_string())?;
+        Ok(Self { task, cancel })
+    }
+
+    pub fn relink(
+        media: Arc<SessionMedia>,
+        doc: Arc<Document>,
+        asset: AssetId,
+        path: PathBuf,
+    ) -> Result<Self, String> {
+        let cancel = Cancel::default();
+        let observer = cancel.clone();
+        let task = thread::Builder::new()
+            .name("relink".into())
+            .spawn(move || relink::plan(&doc, asset, &path, media.as_ref(), &observer))
             .map_err(|e| e.to_string())?;
         Ok(Self { task, cancel })
     }

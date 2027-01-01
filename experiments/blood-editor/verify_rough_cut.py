@@ -181,7 +181,7 @@ class Display:
         return self.sync((BadWindow,))
 
 
-def edit(ui, path):
+def edit(ui, path, mode):
     x, d = ui.x, ui.d
     xt = c.CDLL("libXtst.so.6")
     xt.XTestFakeKeyEvent.argtypes = [c.c_void_p, c.c_uint, c.c_int, c.c_ulong]
@@ -196,7 +196,7 @@ def edit(ui, path):
                     raise SystemExit(f"Cannot send {names}")
         ui.sync()
 
-    log = Path("player.log")
+    log = Path("/out/recovery.log" if mode == "recover" else "player.log")
 
     def expect(pattern, *names, steps=0, timeout=12):
         offset = log.stat().st_size
@@ -211,6 +211,34 @@ def edit(ui, path):
                 return
             time.sleep(.04)
         raise SystemExit(f"Expected {pattern!r} after {names} + {steps} steps. Last output\n{text[-800:]}")
+
+    def choose(shortcut, title, filename, result):
+        key("Control_L", *shortcut)
+        chooser = ui.wait(lambda ws: ui.focus_save(ws, title), f"Cannot focus {title!r}")
+        time.sleep(.12)
+        if title in (b"Open project", b"Relink media"):
+            key("Control_L", "l")
+            time.sleep(.18)
+        key("Control_L", "a")
+        time.sleep(.12)
+        for char in str(filename):
+            key({"/": "slash", ".": "period"}.get(char, char))
+            time.sleep(.012)
+        time.sleep(.3)
+        expect(result, "Return", timeout=60)
+        ui.wait(lambda ws: chooser not in ws and not ui.save_dialogs(ws, title), "Dialog remained open")
+
+    after = path.with_name("after.kinewright")
+    def drafts():
+        return list(Path("/out/state").rglob("*.recovery"))
+
+    if mode == "recover":
+        assert len(drafts()) == 1
+        expect("Opened after .*155 frames, 4 tracks, 6 clips.*", "Return")
+        assert path.read_bytes() != after.read_bytes()
+        expect(f"Saved {re.escape(str(after))}", "Control_L", "s")
+        assert not drafts()
+        return
 
     def mark(source, first, last):
         expect(f"Source {source}", "Return")
@@ -238,22 +266,30 @@ def edit(ui, path):
     placed(4, 80, "Control_L", "z")
     placed(6, 155, "Control_L", "y")
 
-    def choose(shortcut, title, filename, result):
-        key("Control_L", shortcut)
-        chooser = ui.wait(lambda ws: ui.focus_save(ws, title), f"Cannot focus {title!r}")
-        time.sleep(.12)
+    if mode == "projects":
+        choose(["s"], b"Save project", path, f"Saved {re.escape(str(path))}")
+        check(path)
+        expect("Opened Untitled .*", "Control_L", "n")
+        moved = path.with_name("moved.mp4")
+        path.with_name("B.mp4").rename(moved)
+        choose(["o"], b"Open project", path, "Opened rough .*")
+        choose(["r"], b"Relink media", moved, "Relinked asset [0-9]+")
+        expect(f"Saved {re.escape(str(path))}", "Control_L", "s")
+        before = path.read_bytes()
+        assert json.loads(before)["media_pool"][1]["path"] == str(moved)
         key("Control_L", "a")
-        time.sleep(.12)
-        for char in str(filename):
-            key({"/": "slash", ".": "period"}.get(char, char))
-            time.sleep(.012)
-        time.sleep(.3)
-        expect(f"{result} {re.escape(str(filename))}", "Return", timeout=60)
-        ui.wait(lambda ws: chooser not in ws and not ui.save_dialogs(ws, title), "Dialog remained open")
+        placed(6, 156, "Alt_L", "Right")
+        choose(["Shift_L", "s"], b"Save project", after, f"Saved {re.escape(str(after))}")
+        assert path.read_bytes() == before
+        edited = json.loads(after.read_bytes())
+        assert sorted(c["timeline_start"] for t in edited["tracks"] for c in t["clips"]) == [1, 1, 46, 46, 121, 121]
+        placed(6, 155, "Control_L", "z")
+        ui.wait(lambda ws: any(f.read_bytes().endswith(before) for f in drafts()), "Undo was not autosaved")
+        return
 
     expect("Source 2", "Return")
-    choose("e", b"Export MP4", path.with_name("master.mp4"), "Exported")
-    choose("s", b"Save project", path, "Saved")
+    choose(["e"], b"Export MP4", path.with_name("master.mp4"), r"Exported /out/master\.mp4")
+    choose(["s"], b"Save project", path, f"Saved {re.escape(str(path))}")
 
 
 if __name__ == "__main__":
@@ -268,11 +304,11 @@ if __name__ == "__main__":
         prepare(project.parent)
     elif sys.argv[1:] == ["check"]:
         check(project)
-    elif sys.argv[1:] in (["edit"], ["close"]):
+    elif sys.argv[1:] in (["edit"], ["projects"], ["recover"], ["close"]):
         ui = Display()
         try:
-            if sys.argv[1] == "edit":
-                edit(ui, project)
+            if sys.argv[1] != "close":
+                edit(ui, project, sys.argv[1])
             else:
                 ui.wait(ui.close_editor, "Expected one editor on the private display")
         finally:

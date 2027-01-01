@@ -17,7 +17,7 @@ if [[ ${1:-} == --release ]]; then
 fi
 verify=
 measure=0
-if [[ ${1:-} == --verify || ${1:-} == --verify-edits || ${1:-} == --verify-rough-cut ]]; then
+if [[ ${1:-} == --verify || ${1:-} == --verify-edits || ${1:-} == --verify-rough-cut || ${1:-} == --verify-projects ]]; then
     verify=$1
     shift
 elif [[ ${1:-} == --measure ]]; then
@@ -28,13 +28,13 @@ elif [[ ${1:-} == --measure ]]; then
     measure=$2
     shift 2
 fi
-if [[ $verify == --verify-edits || $verify == --verify-rough-cut ]]; then
+if [[ $verify == --verify-edits || $verify == --verify-rough-cut || $verify == --verify-projects ]]; then
     if (( $# )); then
         echo "Usage: $0 [--release] $verify" >&2
         exit 2
     fi
     project=/out/Linked.kinewright
-    if [[ $verify == --verify-rough-cut ]]; then project=/out/rough.kinewright; fi
+    if [[ $verify == --verify-rough-cut || $verify == --verify-projects ]]; then project=/out/rough.kinewright; fi
     export KINEWRIGHT_DECODER=ffmpeg
 else
     project=$(realpath "${1:-"$root/target/title-shots/moving/captioned.kinewright"}")
@@ -70,7 +70,7 @@ exec timeout "$((120 + measure))" bwrap --die-with-parent --new-session --unshar
     --ro-bind "$root" "$root" --ro-bind "${speech[0]}" "${speech[0]}" --ro-bind "${speech[1]}" "${speech[1]}" \
     --ro-bind "${FFMPEG_DIR:-$root/third_party/ffmpeg}" /opt/ffmpeg \
     --tmpfs "$build/cache" --tmpfs "$build/tmp" --bind "$out" /out \
-    --setenv PATH /usr/bin --setenv HOME /tmp/home --setenv XDG_RUNTIME_DIR /tmp/runtime \
+    --setenv PATH /usr/bin --setenv HOME /tmp/home --setenv XDG_STATE_HOME /out/state --setenv XDG_RUNTIME_DIR /tmp/runtime \
     --setenv GIO_USE_VFS local --setenv FFMPEG_DIR /opt/ffmpeg --setenv KINEWRIGHT_TRACE 1 \
     --setenv KINEWRIGHT_DECODER "${KINEWRIGHT_DECODER:-ffmpeg}" \
     --setenv VK_DRIVER_FILES "$gpu" --setenv VK_ICD_FILENAMES "$gpu" --setenv LP_NUM_THREADS "$raster_threads" \
@@ -131,7 +131,7 @@ close_player() {
     python3 "$rough" close
     wait "$pid"
     if grep -q 'Playback error:' "$log"; then exit 1; fi
-    if [[ $verify == --verify-rough-cut || $verify == --verify-edits ]]; then
+    if [[ $verify == --verify-rough-cut || $verify == --verify-projects || $verify == --verify-edits ]]; then
         if grep -F 'Audio output stream failed. Reopening at frame ' "$log" >&2; then exit 1; fi
     fi
     if [[ "$KINEWRIGHT_DECODER" == smear ]]; then
@@ -144,12 +144,25 @@ project=$2
 log=player.log
 rough=$(dirname "$1")/verify_rough_cut.py
 verify=$3
-if [[ $3 == --verify-rough-cut ]]; then
+if [[ $3 == --verify-rough-cut || $3 == --verify-projects ]]; then
     python3 "$rough" prepare
     sha256sum /out/{A,B}.mp4 > originals
     export XDG_CURRENT_DESKTOP=gtk GDK_BACKEND=x11 NO_AT_BRIDGE=1 GSETTINGS_BACKEND=memory
     dbus-update-activation-environment DISPLAY XDG_CURRENT_DESKTOP GDK_BACKEND NO_AT_BRIDGE GSETTINGS_BACKEND
     start_player --new /out/A.mp4 /out/B.mp4
+    if [[ $3 == --verify-projects ]]; then
+        python3 "$rough" projects
+        kill -KILL "$pid"
+        wait "$pid" || [[ $? == 137 ]]
+        project=/out/after.kinewright
+        log=/out/recovery.log
+        start_player
+        python3 "$rough" recover
+        close_player
+        cmp /out/rough.kinewright "$project"
+        echo 'PASS Open, offline relink, Save, grouped nudge, Save As, Undo, crash and recovery'
+        exit 0
+    fi
     python3 "$rough" edit
     sha256sum "$project" /out/master.mp4 >> originals
     close_player

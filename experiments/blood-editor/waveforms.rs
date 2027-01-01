@@ -46,6 +46,13 @@ fn overview(wave: &WaveformData) -> Vec<u16> {
 }
 
 impl Waveforms {
+    pub fn reset(&mut self) {
+        *self = Self {
+            next: self.next,
+            ..Self::default()
+        };
+    }
+
     pub fn invalidate(&mut self) {
         self.view = None;
     }

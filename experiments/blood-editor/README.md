@@ -38,9 +38,25 @@ Editing pauses during export. Press Esc or click **Cancel** to stop. If Blood is
 
 Blood checks the media used in the cut before and after rendering. Missing, changed or unverified footage blocks export. The finished movie appears under the chosen name only if that name is still free.
 
+## Manage projects and footage
+
+Open **File** or press Ctrl+O to open a standalone project. Ctrl+N starts a new one. A dot beside the name marks unsaved changes. Before closing or switching projects, choose **Save**, **Discard** or **Cancel**.
+
+**Ctrl+S updates the open file.** For a separate cut, use Ctrl+Shift+S and choose an unused name. Future saves go to the new file. Both projects reference the same footage. If another editor changed the file on disk, use Save As.
+
+Blood checks for unsaved changes every two seconds between gestures. It keeps a recovery file per session in the Kinewright state directory. After a crash, reopen the project or start a blank one for untitled work. **Recover** (Enter) restores the latest snapshot as unsaved edits with a fresh Undo history. **Discard** removes that snapshot. Neither choice writes the project.
+
+**Media** opens on a missing source when the project loads. Choose **Relink** and locate the original file. Blood verifies the recording before changing the path. Ctrl+R also works with a source selected in Media. Save the project to keep the new path.
+
+## Manage tracks
+
+Click **Tracks** or press T. Add video or audio tracks, move a track up or down, or remove an empty track. Keep at least one track. **Mute** and **Solo** change the project mix, including exports. **Lock** blocks clip edits for the current session, including edits to a linked partner on another track. You can still change the mix, reorder tracks and use Undo and Redo.
+
 ## Edit a clip
 
 In Program, press Space to pause playback. Click a clip to select it. Click the ruler to move the playhead without changing the selection. Use Left and Right to step to the exact frame.
+
+Shift-click to add or remove a clip and its linked partners. Press Ctrl+A to select all clips outside the keyframe editor. Move, nudge, slip, copy, cut or delete the group in one undoable edit. Split cuts selected clips under the playhead. Trim and roll one shot at a time. The Inspector edits the primary clip.
 
 Use **+** or **−** to zoom around the playhead. Ctrl+scroll zooms around the pointer over the timeline. Scroll to pan, or drag the mint bar between the zoom buttons in a wide window. **Fit** shows the whole cut. The timeline follows playback when the playhead leaves the visible range.
 
@@ -75,15 +91,15 @@ To change which frames play inside a clip, select it and press **,** or **.** to
 | Ctrl+V | Paste keys or clips at the playhead. Pasting clips on or just after the last frame appends the entire linked group. |
 | Ctrl+Z | Undo one edit, including linked clips. |
 | Ctrl+Shift+Z or Ctrl+Y | Redo. |
-| Ctrl+S | Save the new project or write the next numbered copy. |
+| Ctrl+N / Ctrl+O | New project / Open project. |
+| Ctrl+S / Ctrl+Shift+S | Save / Save As. |
 | Ctrl+E | Export the whole timeline as MP4. |
 | Esc | Cancel an export or drag, clear the selection or cancel closing. |
 
 Edits pause playback. A trim leaves a gap. A move keeps linked clips together and refuses overlaps. To split or trim a linked group, its clips must have the same start and duration, with one clip per track.
 
-The clipboard belongs to this window. Pasting keeps the original tracks and refuses to overwrite another clip. Ripple delete follows track sync locks and refuses a shift that would separate linked clips. It requires matching spans within the selection. Deleting the last clip keeps the media available for another cut.
+The clipboard belongs to the open project. Pasting keeps the original tracks and refuses to overwrite another clip. Ripple delete follows track sync locks and refuses a shift that would separate linked clips. Choose disjoint shots or matching spans for ripple delete. Deleting the last clip keeps the media available for another cut.
 
-A dot beside the project name marks unsaved changes. After the first save, **Save copy** creates `Cut - Edit 1.kinewright`, then `Cut - Edit 2.kinewright` and so on. Each copy references the existing footage. The original stays open and unchanged. If it changes on disk, saving stops. When you close with unsaved changes, choose **Cancel**, **Discard** or **Save copy**.
 
 ## Adjust picture and sound
 
@@ -176,7 +192,9 @@ The check generates two H.264 sources with sound. It imports them with `--new`, 
 
 ### Verify editing
 
-Run `./experiments/blood-editor/record --release --verify-edits` after a release build. The check uses `libXtst` to edit a two-track project of solid colors in the sandbox. It compares 28 saved copies with the expected edits and checks that the original stayed unchanged.
+Run `./experiments/blood-editor/record --release --verify-projects` to test project recovery. This check moves one source file, reopens the project, relinks the missing source, moves three linked shots and saves under a second name. It ends the sandboxed editor process after Undo, recovers the draft and compares the two saved projects byte for byte.
+
+Run `./experiments/blood-editor/record --release --verify-edits` after a release build. The check uses `libXtst` to edit a two-track project of solid colors in the sandbox. It checks the project file after each of 28 saves.
 
 It exercises linked edits, ripple delete with a marker, canvas moves, crop, rotation and Bézier handles. It also box-selects two keys, moves the pair, pastes their values and timing, undoes and redoes the paste, then nudges two nonadjacent keys and a range. Finally it nudges two keys independently at the playhead and pastes a linked clip while keys are selected.
 
@@ -229,7 +247,7 @@ Blood warns that Clang 23.1.4 can miscompile vectorized loops in optimized build
 
 The window creates and opens standalone projects, including empty sequences. Use the original editor for Studio projects, projects with LUT, model or Blender assets, sample-level audio edits and trims across speed curves.
 
-Blood separates the `Library`, `Media`, `Editing` and `Copies` services. Applying an edit needs no file-writing effect. The [clip commands](cut.rs) use Kinewright's operations and [history](timeline.rs). Each UI build checks [selection at cut boundaries](dock/cut_tests.blood) and [dragging and snapping](dock/drag_tests.blood).
+Blood separates the `Library`, `Media`, `Editing` and `Projects` services. Applying an edit needs no file-writing effect. The [clip commands](cut.rs) use Kinewright's operations and [history](timeline.rs). Each UI build checks [selection at cut boundaries](dock/cut_tests.blood) and [dragging and snapping](dock/drag_tests.blood).
 
 [Blood](dock/lib.blood) owns the native window, input, transport, timeline and program monitor. The [Rust bridge](bridge.rs) opens and validates the document through Kinewright, then drives its media engine. The engine decodes the source clips, mixes audio and composites the timeline, including titles and captions. A failed audio stream gets one retry within ten seconds. The player can skip pictures when rendering falls behind the clock.
 

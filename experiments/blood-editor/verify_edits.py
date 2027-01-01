@@ -47,14 +47,15 @@ def edit(copies):
                     raise SystemExit(f"Cannot send {keys}")
 
     def save(number):
-        path = copies[number - 1]
+        before = source.stat().st_ino
         send("Control_L", "s")
         x.XSync(display, 0)
         deadline = time.monotonic() + 10
-        while not path.exists():
+        while source.stat().st_ino == before:
             if time.monotonic() >= deadline:
-                raise SystemExit(f"Timed out waiting for {path}")
+                raise SystemExit(f"Timed out waiting for save {number}")
             time.sleep(0.05)
+        copies[number - 1].write_bytes(source.read_bytes())
 
     def pointer(start, *moves, fine=False, modifier=None):
         def move(point):
@@ -205,10 +206,8 @@ if mode == "prepare":
 elif mode == "edit":
     edit(copies)
 elif mode == "check":
-    if source.read_bytes() != original:
-        raise SystemExit(f"Original changed: {source}")
-    if set(source.parent.glob("*.kinewright")) != {source, *copies}:
-        raise SystemExit(f"Expected the original and {len(copies)} saved copies")
+    if source.read_bytes() != copies[-1].read_bytes():
+        raise SystemExit("The final save did not update the open project")
     split = project((0, 1), (1, 120))
     trimmed = project((0, 1), (1, 119))
     expected_edits = [split, trimmed, split, trimmed, project((0, 1)), trimmed]
@@ -281,6 +280,6 @@ elif mode == "check":
         diff = unified_diff(lines(expected), lines(actual), "expected", str(path))
         if mismatch := "".join(diff):
             raise SystemExit(mismatch)
-    print("PASS linked split, trim out, Undo, Redo, Cut, Copy, Paste, Delete, ripple, marker, canvas move, Inspector crop, fine rotation, repeated steps, keyed position, key navigation, easing, key removal, retime, frame nudge, curve drag, box, sparse and range selection, group moves, key copy and paste, playhead nudges, clip paste with selected keys, 28 saved copies, unchanged original and clean close")
+    print("PASS linked split, trim out, Undo, Redo, Cut, Copy, Paste, Delete, ripple, marker, canvas move, Inspector crop, fine rotation, repeated steps, keyed position, key navigation, easing, key removal, retime, frame nudge, curve drag, box, sparse and range selection, group moves, key copy and paste, playhead nudges, clip paste with selected keys, 28 in-place saves and clean close")
 else:
     raise SystemExit("Use record --verify-edits")
