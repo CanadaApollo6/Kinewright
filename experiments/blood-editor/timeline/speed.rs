@@ -29,7 +29,9 @@ fn level_line(doc: &Document, clip: &Clip, percent: u32) -> Result<SpeedLine, St
     }
     let mut level = clip.clone();
     level.speed_percent = percent;
-    if let Some(mut remap) = level.time_remap.take() {
+    if let Some(mut remap) = level.time_remap.take()
+        && remap.sampling == FrameSampling::Blend
+    {
         remap.sampling = FrameSampling::Nearest;
         level.source_range = remap.source_range(Some(clip.source_range.end))?;
     }
@@ -155,7 +157,9 @@ fn check_timing(before: &Document, after: &Document, edited: Option<LinkId>) -> 
                 return Err("Speed change would move linked clips apart".into());
             }
         }
-        if let Some(ids) = groups.get(&old.asset) {
+        if old.content.is_media()
+            && let Some(ids) = groups.get(&old.asset)
+        {
             let start = old.timeline_start.0;
             let end = start + before.clip_duration(old).map_err(|e| e.to_string())?.0;
             for id in ids {
@@ -331,6 +335,23 @@ mod tests {
         }
         timeline.change_speed(SpeedEdit::Constant(200)).unwrap();
         assert_eq!(spans(&timeline), [(10, 30), (70, 60), (10, 30), (70, 60)]);
+    }
+
+    #[test]
+    fn resetting_a_fast_curve_keeps_the_source_tail_between_samples() {
+        let mut doc = linked();
+        doc.fps = doc.media_pool[0].fps;
+        doc.duration = TimeCode(40);
+        let mut timeline = open(&doc);
+        timeline.change_speed(SpeedEdit::Constant(400)).unwrap();
+        timeline.change_speed(SpeedEdit::Add(TimeCode(14))).unwrap();
+        let fast = timeline.document();
+        let video = fast.clip(VIDEO).unwrap();
+        assert!(video.time_remap.is_some());
+        assert_eq!(video.source_range, TimeCode(100)..TimeCode(130));
+        let reset = level_line(fast, video, 100).unwrap();
+        assert_eq!(reset.duration(), TimeCode(30));
+        assert_eq!(reset.frame_at(TimeCode(29)), TimeCode(129));
     }
 
     #[test]

@@ -112,14 +112,14 @@ Select a timeline clip and press **R** or choose **Edit → Speed**. Pick a cons
 
 To build a ramp, click the graph and choose **Add point** at the start and end of the speed change. Drag a diamond sideways to move it in time or vertically to change its speed. Release to commit one edit or press **Esc** to cancel. Click a diamond or use **Previous** and **Next** to step through the points, adjust one by a frame or a percentage point, or remove it. At a jump, the control changes the speed after the point. **Blend** mixes adjacent source frames between samples.
 
-**Retimed audio is silent.** Even adding a point at 100% puts a clip into remap mode. Choose constant **100%** to return to normal playback. Changing the speed of a linked picture also changes its linked audio timing. A longer clip can push later clips and markers forward. A shorter clip can leave a gap. Blood refuses changes that split a shared linked cut or move overlapping members of a camera set apart.
+**Retimed audio is silent.** Even adding a point at 100% puts a clip into remap mode. Choose constant **100%** to return to normal playback. Changing the speed of a linked picture also changes its linked audio timing. A longer clip can push later clips and markers forward. A shorter clip can leave a gap. Blood refuses changes that split a shared linked cut or move overlapping members of a camera set apart. At a J-cut or L-cut, this can prevent a slowdown that would shift the next shot’s picture and sound by different amounts.
 
 ## Cut between cameras
 
 1. Open each source in **Media**. Press **I** on a common event, such as a clap. Without a mark, Blood uses frame zero.
 2. Press **C** and open **Sync by In**. Pick at least two cameras with **+**. Choose one opening **Picture** and one **Sound** source. Sound can come from a camera or a separate recording.
 3. Click **Add to end**. The marks align the recordings. The first video and audio tracks get the opening angle and continuous sound, including footage before the marks.
-4. Put the playhead on the cut. In **Cameras**, click an angle or press **1–9**. **Cut here** switches from this frame on. **Whole shot** replaces the angle back to the start of the shot. Both pause playback and leave the sound alone.
+4. Put the playhead on the cut. In **Cameras**, click an angle or press **1–9**. **Cut here** switches from this frame on. **Whole shot** replaces the entire shot, including frames before and after the playhead. Both pause playback and leave the sound alone.
 
 **Gap** means that camera has no picture at this time. Switch angles before retiming a shot. An existing set can be reused with the same sources and relative offsets. To correct a new set, undo its placement and change the marks before adding it again.
 
@@ -244,7 +244,7 @@ The check generates two H.264 sources with sound. It imports them with `--new`, 
 
 ### Verify editing
 
-Run `./experiments/blood-editor/record --release --verify-tempo` to sync two cameras five frames apart, cut between them, replace a shot and edit linked speed points. The check exercises Undo and Redo, reopens the saved cut, then decodes the export. It checks the angle change, double-speed reverse playback, one-second freeze, uninterrupted camera sound and silence on the retimed clip.
+Run `./experiments/blood-editor/record --release --verify-tempo` to sync two cameras five frames apart, cut between them, replace a shot and edit linked speed points. The check cancels a drag and exercises Undo and Redo. It exports a blended speed ramp and a one-second freeze, then compares the decoded brightness of each frame with an approximation from the source frames. It reopens a second cut and checks the exported angle change, double-speed reverse playback, freeze, uninterrupted camera sound and silence on the retimed clip.
 
 Run `./experiments/blood-editor/record --release --verify-finishing` to edit two overlapping solid colors. The check changes the transition and exposure, cancels a drag, undoes and redoes a grade, types a multiline title and restyles a caption. It reopens the saved project, exports from that session and checks the decoded colors and text placement.
 

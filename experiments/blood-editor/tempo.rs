@@ -60,6 +60,7 @@ unsafe extern "C" fn kw_speed_state(samples: u64, dst: *mut i64, len: u64) -> u6
 #[unsafe(no_mangle)]
 extern "C" fn kw_speed_edit(action: u64, key: u64, delta: i64, value: i64) -> u64 {
     with_player(|p| {
+        p.notice.clear();
         if p.job.is_some() || p.source.is_some() || key > i64::MAX as u64 {
             return false;
         }
@@ -89,15 +90,31 @@ extern "C" fn kw_speed_edit(action: u64, key: u64, delta: i64, value: i64) -> u6
 unsafe extern "C" fn kw_camera_choices(at: u64, dst: *mut u64, len: u64) -> u64 {
     with_player(|p| {
         let doc = p.timeline.document();
-        let Some(set) = angles_at(doc, TimeCode(at as i64)) else {
+        let at = TimeCode(at as i64);
+        let Some(set) = angles_at(doc, at) else {
             return 0;
         };
+        let retimed = set.shot.is_none()
+            && doc
+                .tracks
+                .iter()
+                .filter(|t| t.id == set.track)
+                .flat_map(|t| &t.clips)
+                .any(|clip| {
+                    !clip.plays_in_real_time()
+                        && clip.timeline_start <= at
+                        && doc
+                            .clip_duration(clip)
+                            .is_ok_and(|duration| at.0 - clip.timeline_start.0 < duration.0)
+                });
         let mut values = Vec::with_capacity(set.angles.len() * 3);
         for angle in set.angles {
             let Some(index) = doc.media_pool.iter().position(|a| a.id == angle.asset) else {
                 return 0;
             };
-            let state = if angle.showing {
+            let state = if retimed {
+                3
+            } else if angle.showing {
                 2
             } else {
                 u64::from(angle.source_at.is_some())
@@ -111,6 +128,7 @@ unsafe extern "C" fn kw_camera_choices(at: u64, dst: *mut u64, len: u64) -> u64 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn kw_sync_cameras(picture: u64, sound: u64, ptr: *const i64, len: u64) -> u64 {
     with_player(|p| {
+        p.notice.clear();
         if p.job.is_some()
             || p.source.is_some()
             || ptr.is_null()
@@ -136,6 +154,7 @@ unsafe extern "C" fn kw_sync_cameras(picture: u64, sound: u64, ptr: *const i64, 
 #[unsafe(no_mangle)]
 extern "C" fn kw_switch_camera(at: u64, number: u64, whole: u64) -> u64 {
     with_player(|p| {
+        p.notice.clear();
         p.job.is_none()
             && p.source.is_none()
             && at < p.program_end() as u64

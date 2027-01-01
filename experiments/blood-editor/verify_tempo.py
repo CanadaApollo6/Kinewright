@@ -1,8 +1,9 @@
 import json
+import math
 import time
 
 from verify_finishing import make_pointer
-from verify_movie import SAMPLES, check_pictures, correlation, load
+from verify_movie import PIXELS, SAMPLES, check_pictures, correlation, load, rmse
 
 
 def tempo(ui, key, expect, choose, path):
@@ -30,6 +31,7 @@ def tempo(ui, key, expect, choose, path):
     cut = json.loads(path.read_bytes())
     group, = cut["catalog"]["sync_groups"]
     assert [(m["angle_name"], m["offset"]) for m in group["members"]] == [("A.mp4", 0), ("B.mp4", 5)]
+    expect("Seek 35", "Home", steps=35)
     pointer(1040, 109)
     pointer(967, 149)
     whole = save()
@@ -46,6 +48,8 @@ def tempo(ui, key, expect, choose, path):
     pointer(1148, 279)
     pointer(1189, 364)
     plain = save()
+    pointer(1148, 285, -14, cancel=True, dy=-24)
+    assert save() == plain
     pointer(1148, 285, -14, dy=-24)
     ramp = save()
     assert ramp["duration"] == 182
@@ -63,11 +67,15 @@ def tempo(ui, key, expect, choose, path):
     assert held["duration"] == 207
     video, audio = last_pair(held)
     assert video["time_remap"]["sampling"] == "blend"
+    assert audio["time_remap"].get("sampling", "nearest") == "nearest"
     for clip in (video, audio):
         keys = clip["time_remap"]["curve"]["keyframes"]
         assert [(k["at"], k["value"]) for k in keys[2:4]] == [(70, 82500), (95, 82500)]
+    choose(["e"], b"Export MP4", path.with_name("ramp.mp4"), r"Exported /out/ramp\.mp4")
     pointer(1122, 168)
-    assert save() != held
+    for clip in last_pair(save()):
+        keys = clip["time_remap"]["curve"]["keyframes"]
+        assert [(k["at"], k["value"]) for k in keys[1:4]] == [(11, 82500), (36, 82500), (86, 20000)]
     key("Control_L", "z")
     assert save() == held
     key("Control_L", "z")
@@ -90,9 +98,31 @@ def tempo(ui, key, expect, choose, path):
     print("PASS camera cut and replacement, linked speed points, drag, blend, hold, reverse, Undo and Redo")
 
 
+def check_ramp(pictures, source):
+    worst = 0
+    for t, frame in enumerate(pictures):
+        if t < 70:
+            position = t + max(0, t - 20) ** 2 / 200
+        else:
+            position = 82.5 + 1.5 * max(0, t - 95)
+        first = int(position)
+        mix = position - first
+        luma = source[first][:PIXELS]
+        if mix:
+            other = source[first + 1][:PIXELS]
+            luma = bytes(round(a + mix * (b - a)) for a, b in zip(luma, other, strict=True))
+        error = rmse(frame[:PIXELS], luma)
+        assert error < 6.5, (t, position, error)
+        worst = max(error, worst)
+    print(f"PASS blended ramp and freeze, {len(pictures)} pictures, worst luma RMSE {worst:.3f}")
+
+
 def check_export(directory):
     sources = {name: load(directory / f"{name}.mp4", 100) for name in ("A", "B")}
     plan = [("A", i) for i in range(15)] + [("B", i - 5) for i in range(15, 100)]
+    ramp, _ = load(directory / "ramp.mp4", 207)
+    check_pictures(ramp[:100], sources, plan)
+    check_ramp(ramp[100:], sources["A"][0])
     reverse = list(range(98, -1, -2))
     reverse[20:20] = [reverse[20]] * 25
     plan.extend(("A", i) for i in reverse)
@@ -101,7 +131,13 @@ def check_export(directory):
     for got, want in zip(sound, sources["A"][1], strict=True):
         for i in range(100):
             span = slice(i * SAMPLES, (i + 1) * SAMPLES)
-            score = correlation(got[span], want[span])
+            x, y = got[span], want[span]
+            score = correlation(x, y)
             assert score > 0.98, (i, score)
-        assert max(map(abs, got[101 * SAMPLES:])) < .001
+            assert abs(10 * math.log10(math.sumprod(x, x) / math.sumprod(y, y))) < 1, i
+        cut = 15 * SAMPLES
+        span = got[cut - 1024:cut + 1024]
+        peak = max(range(-80, 81), key=lambda k: correlation(span, want[cut - 1024 + k:cut + 1024 + k]))
+        assert peak == 0, peak
+        assert max(map(abs, got[100 * SAMPLES:])) < .001
     print("PASS continuous camera A stereo across cut, silence during double-speed shot")

@@ -5,6 +5,7 @@ namespace dock
 
 struct Cameras {
     angles: Vec<Angle> = []
+    retimed: bool = false
     whole: bool = false
     picture: u64 = std.u64.MAX
     sound: u64 = std.u64.MAX
@@ -12,11 +13,13 @@ struct Cameras {
 
 fn read_cameras(mut s: Editor) needs { Editing } {
     s.cameras.angles = []
+    s.cameras.retimed = false
     let size = s.bin.assets.len() * 3
     if size == 0 { return }
     let data = std.buf.filled<u64>(size, 0)
     let out = std.buf.slice_mut<u64>(mut data, 0, size)
     let used = Editing.camera_choices(s.at, mut out)
+    if used >= 3 && out[2] == 3 { s.cameras.retimed = true; return }
     for i in 0u64..(used / 3) {
         let n = i * 3
         let state = out[n + 2]
@@ -87,6 +90,10 @@ fn camera_input(mut s: Editor, action: CameraAction) needs { Editing, Media, Lib
 }
 
 fn camera_panel(s: Editor, mut v: ui.View<Msg>) {
+    if s.cameras.retimed {
+        words(mut v, "retimed", "Shot retimed", 13.0, ui.FACE_MEDIUM, DIM)
+        return
+    }
     if s.cameras.angles.len() == 0 {
         words(mut v, "empty", "No synced cameras here", 13.0, ui.FACE_MEDIUM, DIM)
         button(mut v, "sync", "Sync by In", false, true, .FinishPage(.Sync))
