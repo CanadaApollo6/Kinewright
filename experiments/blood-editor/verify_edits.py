@@ -120,6 +120,22 @@ def edit(copies):
     for _ in range(3):
         pointer((1173, 192))
     save(13)
+    pointer((983, 150))
+    pointer((983, 192))
+    for _ in range(20):
+        send("Right")
+    pointer((480, 330), (508, 298), (536, 267))
+    save(14)
+    send("Control_L", "z")
+    save(15)
+    send("Control_L", "y")
+    save(16)
+    pointer((1182, 366))
+    pointer((1123, 366))
+    save(17)
+    pointer((1214, 366))
+    pointer((983, 150))
+    save(18)
     x.XCloseDisplay(display)
 
 
@@ -134,7 +150,7 @@ if (os.environ.get("DISPLAY") != ":186" or Path("/dev/dri").exists()
 mode, name = sys.argv[1:]
 source = Path(name)
 original = json.dumps(project((0, 120))).encode()
-copies = [source.with_stem(f"{source.stem} - Edit {i}") for i in range(1, 14)]
+copies = [source.with_stem(f"{source.stem} - Edit {i}") for i in range(1, 19)]
 if mode == "prepare":
     with source.open("xb") as file:
         file.write(original)
@@ -144,7 +160,7 @@ elif mode == "check":
     if source.read_bytes() != original:
         raise SystemExit(f"Original changed: {source}")
     if set(source.parent.glob("*.kinewright")) != {source, *copies}:
-        raise SystemExit("Expected the original and thirteen saved copies")
+        raise SystemExit(f"Expected the original and {len(copies)} saved copies")
     split = project((0, 1), (1, 120))
     trimmed = project((0, 1), (1, 119))
     expected_edits = [split, trimmed, split, trimmed, project((0, 1)), trimmed]
@@ -178,11 +194,31 @@ elif mode == "check":
     transform["parameters"].update(x_basis_points=0, y_basis_points=75, rotation_centidegrees=20)
     fine["tracks"][0]["clips"][0]["effects"].append(transform)
     expected_edits.extend([moved, expected_edits[-1], cropped, fine])
+    keyed = deepcopy(fine)
+    curves = {}
+    keyed["tracks"][0]["clips"][0]["effects"][1]["keyframes"] = curves
+    for name, first, last in [("x_basis_points", 0, 625), ("y_basis_points", 75, -1175)]:
+        curves[name] = dict(keyframes=[dict(at=0, value=first, interpolation="linear"),
+                                       dict(at=20, value=last, interpolation="linear")])
+    undone = deepcopy(keyed)
+    for curve in undone["tracks"][0]["clips"][0]["effects"][1]["keyframes"].values():
+        curve["keyframes"].pop()
+    expected_edits.extend([keyed, undone, keyed])
+
+    def x_keys(doc):
+        transform = doc["tracks"][0]["clips"][0]["effects"][1]
+        return transform["keyframes"]["x_basis_points"]["keyframes"]
+
+    eased = deepcopy(keyed)
+    x_keys(eased)[0]["interpolation"] = "ease_in"
+    removed = deepcopy(eased)
+    x_keys(removed).pop()
+    expected_edits.extend([eased, removed])
     for path, expected in zip(copies, expected_edits, strict=True):
         actual = json.loads(path.read_bytes())
         diff = unified_diff(lines(expected), lines(actual), "expected", str(path))
         if mismatch := "".join(diff):
             raise SystemExit(mismatch)
-    print("PASS linked split, trim out, Undo, Redo, Cut, Copy, Paste, Delete, ripple, marker, canvas move, Undo, Inspector crop, fine rotation, repeated steps, thirteen saved copies, unchanged original and clean close")
+    print("PASS linked split, trim out, Undo, Redo, Cut, Copy, Paste, Delete, ripple, marker, canvas move, Inspector crop, fine rotation, repeated steps, keyed position, key navigation, easing, key removal, eighteen saved copies, unchanged original and clean close")
 else:
     raise SystemExit("Use record --verify-edits")

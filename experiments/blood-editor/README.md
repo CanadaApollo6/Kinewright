@@ -96,7 +96,16 @@ Drag a number horizontally, hold Shift as you drag for finer control, or use **�
 - **Crop** trims up to 45% from each edge of the picture before rotation.
 - **Audio** sets gain in dB and fades in frames. The two fades together can cover at most the length of the clip.
 
-These controls edit static settings. Blood hides controls it cannot safely change, including animated transforms, tracked positions and gain or fades on clips edited in audio samples.
+### Animate a shot
+
+1. In **Motion**, park the playhead inside the clip. Click the diamond beside **Pos X**, **Pos Y**, **Scale**, **Rotation** or **Opacity** to set the first key at the current value.
+2. Move to a different frame. Drag the number or adjust the picture in Program. Each animated property you change gets a key at that frame. To animate a diagonal move, turn on both position diamonds first. Properties without keys change across the whole clip.
+3. Click a property name to show its keys. Use **‹** and **›** to jump between them. In taller windows, click the strip below the controls to seek within the shot.
+4. At a filled diamond, click the timing button to cycle through **Linear**, **Ease in**, **Ease out**, **Ease in/out** and **Hold**. The setting controls the move from that key to the next. Click the filled diamond to remove a key. Removing the last one leaves its value on the whole clip.
+
+**Reset** changes the value at the playhead for an animated property. A single Undo reverses both axes of a drag. Keys outside a trimmed shot stay in the project and disappear from the strip.
+
+Crop, gain and fades are static here. Blood hides unsupported controls, including tracked transforms, motion presets, and gain or fades on clips edited in audio samples.
 
 ## Record without opening a desktop window
 
@@ -122,7 +131,7 @@ The check generates two H.264 sources with sound. It imports them with `--new`, 
 
 ### Verify editing
 
-Run `./experiments/blood-editor/record --release --verify-edits` after a release build. The check creates a two-track project in the sandbox and uses `libXtst` to select, split, trim, undo, redo, cut, copy, paste and delete. It compares thirteen saved copies with the expected edits and checks that the original stayed unchanged. It covers a marker shifted by ripple delete, a two-axis canvas drag reversed with one Undo, cropping after a tab switch, Shift-dragging Rotation and repeated clicks on **+**. The fixture uses solid colors and needs no footage.
+Run `./experiments/blood-editor/record --release --verify-edits` after a release build. The check creates a two-track project in the sandbox and uses `libXtst` to select, split, trim, undo, redo, cut, copy, paste and delete. It compares eighteen saved copies with the expected edits and checks that the original stayed unchanged. It covers a marker shifted by ripple delete, a two-axis canvas drag reversed with one Undo, cropping after a tab switch, Shift-dragging Rotation, repeated clicks on **+**, a keyed drag with Undo and Redo, navigation between keys, easing and key removal. The fixture uses solid colors and needs no footage.
 
 ### Verify the display path
 

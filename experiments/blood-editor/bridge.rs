@@ -29,8 +29,8 @@ use timeline::Timeline;
 
 use crossbeam_channel::Receiver;
 use kinewright_core::{
-    Analysis, Command, Document, MediaError, MediaEvent, MediaKind, Playback, PreviewFrame,
-    TimeCode, TrackKind, VisualAssetResult,
+    Analysis, Command, Document, KeyframeInterpolation, MediaError, MediaEvent, MediaKind,
+    Playback, PreviewFrame, TimeCode, TrackKind, VisualAssetResult,
 };
 use kinewright_media::{DisplaySession, FfmpegMediaEngine, GpuContext, SessionMedia};
 use kinewright_project::bundle::BundleWriteAdmission;
@@ -260,7 +260,7 @@ impl Player {
         self.timeline.document().duration.0
     }
 
-    fn marker_frame(&self) -> TimeCode {
+    fn playhead_frame(&self) -> TimeCode {
         let last = (self.program_end() - 1).max(0);
         TimeCode(self.program_position().min(last))
     }
@@ -759,11 +759,11 @@ query!(kw_paste, p, {
     p.change_at(position, |t| t.paste(at))
 });
 query!(kw_add_marker, p, {
-    let at = p.marker_frame();
+    let at = p.playhead_frame();
     p.change(|t| t.add_marker(at))
 });
 query!(kw_remove_marker, p, {
-    let at = p.marker_frame();
+    let at = p.playhead_frame();
     p.change(|t| t.remove_marker(at))
 });
 query!(kw_undo, p, p.change(|t| t.execute(Command::Undo)));
@@ -786,13 +786,92 @@ pub extern "C" fn kw_inspect(index: u64) -> i64 {
         let id = p.timeline.inspected()?;
         let doc = p.timeline.document();
         if let Some(field) = field(index) {
-            return inspector::read(doc, id, field);
+            return inspector::read(doc, id, field, p.playhead_frame());
         }
         inspector::framing(doc, id)?
             .get(index as usize - INSPECTOR_FIELDS.len())
             .copied()
     })
     .unwrap_or(i64::MIN)
+}
+
+const TIMINGS: [KeyframeInterpolation; 5] = [
+    KeyframeInterpolation::Linear,
+    KeyframeInterpolation::EaseIn,
+    KeyframeInterpolation::EaseOut,
+    KeyframeInterpolation::EaseInOut,
+    KeyframeInterpolation::Hold,
+];
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_key_state(index: u64) -> i64 {
+    with_player(|p| {
+        let doc = p.timeline.document();
+        let id = p.timeline.inspected()?;
+        let field = field(index)?;
+        let Some(lane) = inspector::keys(doc, id, field, p.playhead_frame()) else {
+            let start = doc.clip(id)?.timeline_start;
+            let lane = inspector::keys(doc, id, field, start)?;
+            return Some(if lane.keys.is_empty() { -1 } else { -2 });
+        };
+        if lane.keys.is_empty() {
+            return Some(0);
+        }
+        let Ok(i) = lane.keys.binary_search_by_key(&lane.at, |key| key.at) else {
+            return Some(1);
+        };
+        let mode = TIMINGS
+            .iter()
+            .position(|&t| t == lane.keys[i].interpolation)
+            .unwrap_or(TIMINGS.len());
+        Some(2 + mode as i64)
+    })
+    .unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_key_frame(index: u64, ordinal: u64) -> i64 {
+    with_player(|p| {
+        inspector::key_frame(
+            p.timeline.document(),
+            p.timeline.inspected()?,
+            field(index)?,
+            ordinal as usize,
+        )
+        .map(|at| at.0)
+    })
+    .unwrap_or(-1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn kw_edit_key(index: u64, mode: u64) -> u64 {
+    with_player(|p| {
+        let Some(field) = field(index) else {
+            return false;
+        };
+        if p.source.is_some() || p.job.is_some() {
+            return false;
+        }
+        let timing = match mode {
+            0 => None,
+            2.. => {
+                let Some(&timing) = TIMINGS.get((mode - 2) as usize) else {
+                    return false;
+                };
+                Some(timing)
+            }
+            _ => return false,
+        };
+        let at = p.playhead_frame();
+        let ok = p.attempt(|t| t.edit_key(field, at, timing));
+        if ok {
+            if p.trace {
+                eprintln!("Key {field:?} {} {timing:?}", at.0);
+            }
+            p.show_adjustment(p.timeline.document().clone());
+        }
+        ok
+    }) as u64
 }
 
 #[unsafe(no_mangle)]
@@ -808,7 +887,7 @@ pub extern "C" fn kw_preview(index: u64, value: i64, y: i64) -> u64 {
             return false;
         }
         if let Some(field) = field(index)
-            && let Ok(doc) = p.timeline.preview(field, value, y)
+            && let Ok(doc) = p.timeline.preview(field, value, y, p.playhead_frame())
         {
             p.show_adjustment(doc);
         }
@@ -825,7 +904,8 @@ pub extern "C" fn kw_adjust(index: u64, value: i64, y: i64) -> u64 {
         if p.source.is_some() || p.job.is_some() {
             return false;
         }
-        let ok = p.attempt(|t| t.adjust(field, value, y));
+        let at = p.playhead_frame();
+        let ok = p.attempt(|t| t.adjust(field, value, y, at));
         if p.trace && ok {
             eprintln!("Adjusted {field:?} {value} {y}");
         }

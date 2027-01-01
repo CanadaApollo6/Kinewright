@@ -7,8 +7,8 @@ use std::{
 };
 
 use kinewright_core::{
-    AssetId, BatchError, ClipContent, ClipId, Command, Document, MARKER_COLOR_TOKEN_COUNT, Marker,
-    MarkerId, OpError, Operation, TimeCode,
+    AssetId, BatchError, ClipContent, ClipId, Command, Document, KeyframeInterpolation,
+    MARKER_COLOR_TOKEN_COUNT, Marker, MarkerId, OpError, Operation, TimeCode,
     undo::{Error, History, RetentionPolicy, RoleBounds},
 };
 use kinewright_project::{bundle::BundleWriteAdmission, serialize_project_document};
@@ -130,13 +130,25 @@ impl Timeline {
         self.selected.filter(|_| self.editable().is_ok())
     }
 
-    fn adjustment(&self, field: Field, value: i64, y: i64) -> Result<Vec<Operation>, String> {
+    fn adjustment(
+        &self,
+        field: Field,
+        value: i64,
+        y: i64,
+        at: TimeCode,
+    ) -> Result<Vec<Operation>, String> {
         let id = self.selected.ok_or("Select a clip")?;
-        inspector::plan(self.editable()?, id, field, value, y)
+        inspector::plan(self.editable()?, id, field, value, y, at)
     }
 
-    pub fn preview(&self, field: Field, value: i64, y: i64) -> Result<Arc<Document>, String> {
-        let operations = self.adjustment(field, value, y)?;
+    pub fn preview(
+        &self,
+        field: Field,
+        value: i64,
+        y: i64,
+        at: TimeCode,
+    ) -> Result<Arc<Document>, String> {
+        let operations = self.adjustment(field, value, y, at)?;
         let mut preview = self.document().clone();
         if !operations.is_empty() {
             kinewright_core::apply_batch(Arc::make_mut(&mut preview), &operations)
@@ -145,10 +157,24 @@ impl Timeline {
         Ok(preview)
     }
 
-    pub fn adjust(&mut self, field: Field, value: i64, y: i64) -> Result<(), String> {
-        let operations = self.adjustment(field, value, y)?;
+    pub fn adjust(&mut self, field: Field, value: i64, y: i64, at: TimeCode) -> Result<(), String> {
+        let operations = self.adjustment(field, value, y, at)?;
         if !operations.is_empty() {
             self.apply(operations, self.selected)?;
+        }
+        Ok(())
+    }
+
+    pub fn edit_key(
+        &mut self,
+        field: Field,
+        at: TimeCode,
+        timing: Option<KeyframeInterpolation>,
+    ) -> Result<(), String> {
+        let id = self.selected.ok_or("Select a clip")?;
+        let operations = inspector::key_edit(self.editable()?, id, field, at, timing)?;
+        if !operations.is_empty() {
+            self.apply(operations, Some(id))?;
         }
         Ok(())
     }
@@ -412,22 +438,65 @@ mod tests {
         let doc = sequence();
         let (_dir, mut timeline) = open(&doc);
         timeline.select(1);
-        let first = timeline.preview(Field::X, 710, -619).unwrap();
-        let last = timeline.preview(Field::X, -1350, 200).unwrap();
+        let first = timeline.preview(Field::X, 710, -619, TimeCode(0)).unwrap();
+        let last = timeline.preview(Field::X, -1350, 200, TimeCode(0)).unwrap();
         assert_ne!(first, last);
         assert!(!timeline.dirty() && !timeline.can_undo());
-        timeline.adjust(Field::X, -1350, 200).unwrap();
+        timeline.adjust(Field::X, -1350, 200, TimeCode(0)).unwrap();
         assert_eq!(*timeline.document(), last);
         timeline.execute(Command::Undo).unwrap();
         assert_eq!(timeline.document().as_ref(), &doc);
         assert!(!timeline.can_undo());
-        assert_eq!(timeline.preview(Field::X, 710, -619).unwrap(), first);
-        timeline.adjust(Field::X, 0, 0).unwrap();
-        assert!(timeline.adjust(Field::X, 710, 10001).is_err());
+        assert_eq!(
+            timeline.preview(Field::X, 710, -619, TimeCode(0)).unwrap(),
+            first
+        );
+        timeline.adjust(Field::X, 0, 0, TimeCode(0)).unwrap();
+        assert!(timeline.adjust(Field::X, 710, 10001, TimeCode(0)).is_err());
         assert_eq!(timeline.selected(), 1);
         assert!(!timeline.dirty());
         timeline.execute(Command::Redo).unwrap();
         assert_eq!(*timeline.document(), last);
+    }
+
+    #[test]
+    fn animation_survives_a_preview_undo_and_save_on_the_second_clip() {
+        let (_dir, mut timeline) = open(&sequence());
+        timeline.select(2);
+        let id = timeline.inspected().unwrap();
+        assert_eq!(
+            timeline.document().clip(id).unwrap().timeline_start,
+            TimeCode(70)
+        );
+        timeline
+            .edit_key(Field::Opacity, TimeCode(70), None)
+            .unwrap();
+        let preview = timeline
+            .preview(Field::Opacity, 20, 0, TimeCode(90))
+            .unwrap();
+        let halfway = |doc: &Document| inspector::read(doc, id, Field::Opacity, TimeCode(80));
+        assert_eq!(halfway(&preview), Some(60));
+        assert_eq!(halfway(timeline.document()), Some(100));
+        timeline
+            .adjust(Field::Opacity, 20, 0, TimeCode(90))
+            .unwrap();
+        assert_eq!(*timeline.document(), preview);
+        timeline
+            .edit_key(
+                Field::Opacity,
+                TimeCode(70),
+                Some(KeyframeInterpolation::Hold),
+            )
+            .unwrap();
+        assert_eq!(halfway(timeline.document()), Some(100));
+        timeline.execute(Command::Undo).unwrap();
+        assert_eq!(*timeline.document(), preview);
+        timeline.execute(Command::Redo).unwrap();
+        let saved = load_document(&timeline.save_copy().unwrap()).unwrap().0;
+        assert_eq!(halfway(&saved), Some(100));
+        let lane = inspector::keys(&saved, id, Field::Opacity, TimeCode(80)).unwrap();
+        assert_eq!(lane.keys[1].at, TimeCode(20));
+        assert_eq!(lane.keys[1].value, 20);
     }
 
     fn sequence() -> Document {

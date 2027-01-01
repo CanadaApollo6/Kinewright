@@ -33,6 +33,9 @@ struct Inspector {
     shown: bool = false
     section: Section = .Motion
     values: Vec<i64> = []
+    focus: Property = .X
+    states: Vec<KeyState> = []
+    keys: Vec<u64> = []
     scale_x: i64 = 100
     scale_y: i64 = 100
     fit: i64 = 10000
@@ -51,9 +54,13 @@ fn shown(s: Editor, field: Property) -> i64 {
     stored(s, field)
 }
 
+fn has_row(s: Editor, field: Property) -> bool {
+    stored(s, field) != std.i64.MIN || key_state(s, field) == .Outside
+}
+
 fn available(s: Editor, section: Section) -> bool {
     match section {
-        .Motion => stored(s, .X) != std.i64.MIN || stored(s, .Opacity) != std.i64.MIN
+        .Motion => has_row(s, .X) || has_row(s, .Opacity)
         .Crop => stored(s, .Left) != std.i64.MIN
         .Sound => stored(s, .FadeIn) != std.i64.MIN
     }
@@ -61,9 +68,16 @@ fn available(s: Editor, section: Section) -> bool {
 
 fn read_inspector(mut s: Editor) needs { Editing } {
     s.inspector.values = []
+    s.inspector.keys = []
+    s.inspector.states = []
     if !s.inspector.shown || s.selected == 0 { return }
     for index in 0u64..12u64 { s.inspector.values.push(Editing.inspect(index)) }
-    if stored(s, .Scale) != std.i64.MIN {
+    read_states(mut s)
+    if !has_row(s, s.inspector.focus) {
+        s.inspector.focus = if has_row(s, .X) { .X } else { .Opacity }
+    }
+    read_keys(mut s)
+    if has_row(s, .Scale) {
         s.inspector.scale_x = Editing.inspect(12)
         s.inspector.scale_y = Editing.inspect(13)
         s.inspector.fit = Editing.inspect(14)
@@ -179,7 +193,13 @@ fn preview(mut s: Editor) needs { Editing } {
 fn commit_setting(mut s: Editor, t: Setting) needs { Editing, Media } {
     if !changed(s, t) { abort_gesture(mut s); return }
     s.gesture = .Idle
-    s.refused = Editing.adjust(slot(t.field), t.value, t.y) == 0
+    if s.playing { Media.seek(s.at) }
+    let ok = Editing.adjust(slot(t.field), t.value, t.y) == 1
+    finish_setting(mut s, ok)
+}
+
+fn finish_setting(mut s: Editor, ok: bool) needs { Editing, Media } {
+    s.refused = !ok
     s.notice = if s.refused { label(Media.clips() + 1) } else { "" }
     s.can_undo = Editing.can_undo() == 1
     s.can_redo = Editing.can_redo() == 1

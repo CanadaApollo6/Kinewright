@@ -1,6 +1,7 @@
 use kinewright_core::{
-    CLIP_GAIN_MAX, CLIP_GAIN_MIN, Clip, ClipContent, ClipId, Document, Effect, EffectId, MediaKind,
-    Operation, ParamValue, TimeCode, TrackKind, effect_descriptor, scale_to_frame_fit,
+    AutomationCurve, CLIP_GAIN_MAX, CLIP_GAIN_MIN, Clip, ClipContent, ClipId, Document, Effect,
+    EffectId, Keyframe, KeyframeInterpolation, MediaKind, Operation, ParamValue, TimeCode,
+    TrackKind, effect_descriptor, scale_to_frame_fit,
 };
 
 const UNAVAILABLE: &str = "Not available for this clip";
@@ -22,6 +23,19 @@ pub(super) enum Field {
     FadeOut,
 }
 
+const KEYABLE: [Field; 5] = [
+    Field::X,
+    Field::Y,
+    Field::Scale,
+    Field::Rotation,
+    Field::Opacity,
+];
+
+pub(super) struct Keys<'a> {
+    pub at: TimeCode,
+    pub keys: &'a [Keyframe],
+}
+
 impl Field {
     fn parameter(self) -> Option<(&'static str, &'static str)> {
         Some(match self {
@@ -37,14 +51,24 @@ impl Field {
             Self::Gain | Self::FadeIn | Self::FadeOut => return None,
         })
     }
+
+    fn coarse(self) -> Option<&'static str> {
+        match self {
+            Self::X => Some("x_percent"),
+            Self::Y => Some("y_percent"),
+            Self::Scale => Some("scale_percent"),
+            _ => None,
+        }
+    }
 }
 
 struct Look<'a> {
     name: &'static str,
     effect: Option<&'a Effect>,
+    at: Option<TimeCode>,
 }
 
-impl Look<'_> {
+impl<'a> Look<'a> {
     fn limits(&self, parameter: &str) -> Option<(i64, i64, i64)> {
         let found = effect_descriptor(self.name)?.parameter(parameter)?;
         Some((found.min, found.max, found.neutral))
@@ -64,9 +88,22 @@ impl Look<'_> {
             .is_some_and(|(min, max, _)| (min..=max).contains(&value))
     }
 
-    fn value(&self, field: Field) -> Option<i64> {
+    fn keys(&self, parameter: &str) -> &'a [Keyframe] {
+        self.effect
+            .and_then(|effect| effect.keyframes.get(parameter))
+            .map_or(&[], |curve| &curve.keyframes)
+    }
+
+    fn own(&self, parameter: &str) -> Option<i64> {
+        let curve = self.effect.and_then(|e| e.keyframes.get(parameter));
+        match curve {
+            Some(curve) => curve.value_at(self.at?),
+            None => self.stored(parameter),
+        }
+    }
+
+    fn combined(&self, field: Field, own: i64) -> Option<i64> {
         let (_, parameter) = field.parameter()?;
-        let own = self.stored(parameter)?;
         let value = match field {
             Field::X => self.stored("x_percent")? * 100 + own,
             Field::Y => self.stored("y_percent")? * 100 + own,
@@ -74,6 +111,11 @@ impl Look<'_> {
             _ => own,
         };
         self.allows(parameter, value).then_some(value)
+    }
+
+    fn value(&self, field: Field) -> Option<i64> {
+        let (_, parameter) = field.parameter()?;
+        self.combined(field, self.own(parameter)?)
     }
 
     fn writes(&self, field: Field, value: i64) -> Option<Vec<(&'static str, i64)>> {
@@ -95,9 +137,54 @@ impl Look<'_> {
             vec![(coarse, neutral), (parameter, value)]
         })
     }
+
+    fn keyed(&self, field: Field, value: i64) -> Option<i64> {
+        Some(match field {
+            Field::X => value - self.stored("x_percent")? * 100,
+            Field::Y => value - self.stored("y_percent")? * 100,
+            Field::Scale => {
+                let whole = self.stored("scale_percent")?;
+                (value * 100 + whole / 2) / whole
+            }
+            _ => value,
+        })
+    }
+
+    fn key(&self, parameter: &str, value: i64) -> Option<Keyframe> {
+        let at = self.at?;
+        let before = self.keys(parameter).iter().rev().find(|key| key.at <= at);
+        Some(match before {
+            Some(key) if key.at == at => Keyframe { value, ..*key },
+            _ => Keyframe {
+                at,
+                value,
+                interpolation: before.map_or(KeyframeInterpolation::Linear, |k| k.interpolation),
+                tangent_in: 0,
+                tangent_out: 0,
+            },
+        })
+    }
 }
 
-fn look<'a>(doc: &'a Document, clip: &'a Clip, field: Field) -> Option<Look<'a>> {
+fn local(doc: &Document, clip: &Clip, at: TimeCode) -> Option<TimeCode> {
+    let at = at.checked_sub(clip.timeline_start)?;
+    let length = doc.clip_duration(clip).ok()?;
+    (TimeCode::ZERO..length).contains(&at).then_some(at)
+}
+
+fn supported(name: &str, parameter: &str, curve: &AutomationCurve) -> bool {
+    curve.motion.is_none()
+        && KEYABLE
+            .iter()
+            .any(|field| field.parameter() == Some((name, parameter)))
+}
+
+fn look<'a>(
+    doc: &'a Document,
+    clip: &'a Clip,
+    field: Field,
+    at: Option<TimeCode>,
+) -> Option<Look<'a>> {
     let (name, _) = field.parameter()?;
     let on_video = doc
         .tracks
@@ -112,12 +199,17 @@ fn look<'a>(doc: &'a Document, clip: &'a Clip, field: Field) -> Option<Look<'a>>
     if !on_video
         || !shown
         || effects.next().is_some()
-        || effect
-            .is_some_and(|e| !e.enabled || e.enabled_curve.is_some() || !e.keyframes.is_empty())
+        || effect.is_some_and(|e| {
+            !e.enabled
+                || e.enabled_curve.is_some()
+                || e.keyframes
+                    .iter()
+                    .any(|(p, curve)| !supported(name, p, curve))
+        })
     {
         return None;
     }
-    let look = Look { name, effect };
+    let look = Look { name, effect, at };
     if name == "transform" {
         let tracked = effect.is_some_and(|effect| {
             doc.motion_tracks
@@ -135,7 +227,16 @@ fn look<'a>(doc: &'a Document, clip: &'a Clip, field: Field) -> Option<Look<'a>>
             }
         }
         for field in [Field::X, Field::Y, Field::Scale] {
-            look.value(field)?;
+            let coarse = field.coarse()?;
+            let (_, parameter) = field.parameter()?;
+            let keys = look.keys(parameter);
+            if keys.is_empty() {
+                look.value(field)?;
+            } else if look.stored(coarse)? != look.limits(coarse)?.2 {
+                for key in keys {
+                    look.combined(field, key.value)?;
+                }
+            }
         }
     }
     Some(look)
@@ -143,7 +244,7 @@ fn look<'a>(doc: &'a Document, clip: &'a Clip, field: Field) -> Option<Look<'a>>
 
 pub(super) fn framing(doc: &Document, selected: ClipId) -> Option<[i64; 3]> {
     let clip = doc.clip(selected)?;
-    let transform = look(doc, clip, Field::Scale)?;
+    let transform = look(doc, clip, Field::Scale, None)?;
     let x = transform.stored("scale_x_percent")?;
     let y = transform.stored("scale_y_percent")?;
     let mut reset = 10_000;
@@ -171,12 +272,40 @@ fn sound(doc: &Document, clip: &Clip, field: Field) -> Option<i64> {
     }
 }
 
-pub(super) fn read(doc: &Document, selected: ClipId, field: Field) -> Option<i64> {
+pub(super) fn read(doc: &Document, selected: ClipId, field: Field, at: TimeCode) -> Option<i64> {
     let clip = doc.clip(selected)?;
     match field.parameter() {
-        Some(_) => look(doc, clip, field)?.value(field),
+        Some(_) => look(doc, clip, field, local(doc, clip, at))?.value(field),
         None => sound(doc, clip, field),
     }
+}
+
+pub(super) fn keys(
+    doc: &Document,
+    selected: ClipId,
+    field: Field,
+    at: TimeCode,
+) -> Option<Keys<'_>> {
+    let (_, parameter) = field.parameter().filter(|_| KEYABLE.contains(&field))?;
+    let clip = doc.clip(selected)?;
+    let at = local(doc, clip, at)?;
+    let keys = look(doc, clip, field, Some(at))?.keys(parameter);
+    Some(Keys { at, keys })
+}
+
+pub(super) fn key_frame(
+    doc: &Document,
+    selected: ClipId,
+    field: Field,
+    ordinal: usize,
+) -> Option<TimeCode> {
+    let clip = doc.clip(selected)?;
+    let (name, parameter) = field.parameter()?;
+    let effect = clip.effects.iter().find(|e| e.name == name)?;
+    let keys = &effect.keyframes.get(parameter)?.keyframes;
+    let first = keys.partition_point(|key| key.at < TimeCode::ZERO);
+    let key = keys.get(first.checked_add(ordinal)?)?;
+    (key.at < doc.clip_duration(clip).ok()?).then(|| TimeCode(clip.timeline_start.0 + key.at.0))
 }
 
 pub(super) fn plan(
@@ -185,12 +314,13 @@ pub(super) fn plan(
     field: Field,
     value: i64,
     other: i64,
+    at: TimeCode,
 ) -> Result<Vec<Operation>, String> {
     let clip = doc.clip(selected).ok_or("Missing clip")?;
     if field.parameter().is_none() {
         return shape(doc, clip, field, value);
     }
-    let look = look(doc, clip, field).ok_or(UNAVAILABLE)?;
+    let look = look(doc, clip, field, local(doc, clip, at)).ok_or(UNAVAILABLE)?;
     let pair = [(field, value), (Field::Y, other)];
     let edits = if field == Field::X {
         &pair[..]
@@ -198,54 +328,146 @@ pub(super) fn plan(
         &pair[..1]
     };
     let mut writes = Vec::new();
+    let mut keyed = Vec::new();
     for &(field, value) in edits {
         let (_, parameter) = field.parameter().ok_or(UNAVAILABLE)?;
         if !look.allows(parameter, value) {
             return Err(OUT_OF_RANGE.into());
         }
-        if look.value(field) != Some(value) {
+        if look.value(field).ok_or(UNAVAILABLE)? == value {
+            continue;
+        }
+        if look.keys(parameter).is_empty() {
             writes.extend(look.writes(field, value).ok_or(UNAVAILABLE)?);
+            continue;
+        }
+        let own = look.keyed(field, value).ok_or(UNAVAILABLE)?;
+        if !look.allows(parameter, own) {
+            return Err(OUT_OF_RANGE.into());
+        }
+        if look.own(parameter) != Some(own) {
+            keyed.push((parameter, look.key(parameter, own).ok_or(UNAVAILABLE)?));
         }
     }
-    if writes.is_empty() {
+    store(doc, selected, &look, writes, keyed)
+}
+
+pub(super) fn key_edit(
+    doc: &Document,
+    selected: ClipId,
+    field: Field,
+    at: TimeCode,
+    interpolation: Option<KeyframeInterpolation>,
+) -> Result<Vec<Operation>, String> {
+    let (_, parameter) = field
+        .parameter()
+        .filter(|_| KEYABLE.contains(&field))
+        .ok_or(UNAVAILABLE)?;
+    let clip = doc.clip(selected).ok_or("Missing clip")?;
+    let at = local(doc, clip, at).ok_or("Move the playhead over the clip")?;
+    let look = look(doc, clip, field, Some(at)).ok_or(UNAVAILABLE)?;
+    let keys = look.keys(parameter);
+    let existing = keys.iter().find(|key| key.at == at);
+    if let Some(interpolation) = interpolation {
+        let key = *existing.ok_or("No keyframe here")?;
+        if key.interpolation == interpolation {
+            return Ok(Vec::new());
+        }
+        let key = Keyframe {
+            interpolation,
+            ..key
+        };
+        return store(doc, selected, &look, Vec::new(), vec![(parameter, key)]);
+    }
+    if existing.is_some() {
+        return Ok(vec![Operation::RemoveEffectKeyframe {
+            clip: selected,
+            effect: look.effect.ok_or(UNAVAILABLE)?.id,
+            name: parameter.into(),
+            at,
+        }]);
+    }
+    let mut writes = Vec::new();
+    let value = if keys.is_empty() {
+        if let Some(coarse) = field.coarse() {
+            let (.., neutral) = look.limits(coarse).ok_or(UNAVAILABLE)?;
+            if look.stored(coarse) != Some(neutral) {
+                writes.push((coarse, neutral));
+            }
+        }
+        look.value(field)
+    } else {
+        look.own(parameter)
+    };
+    let key = value
+        .and_then(|value| look.key(parameter, value))
+        .ok_or(UNAVAILABLE)?;
+    store(doc, selected, &look, writes, vec![(parameter, key)])
+}
+
+fn store(
+    doc: &Document,
+    clip: ClipId,
+    look: &Look<'_>,
+    writes: Vec<(&'static str, i64)>,
+    keyed: Vec<(&'static str, Keyframe)>,
+) -> Result<Vec<Operation>, String> {
+    if writes.is_empty() && keyed.is_empty() {
         return Ok(Vec::new());
     }
-    if let Some(effect) = look.effect {
-        return Ok(writes
+    let mut operations = Vec::new();
+    let effect = if let Some(effect) = look.effect {
+        operations.extend(
+            writes
+                .into_iter()
+                .map(|(name, value)| Operation::SetEffectParam {
+                    clip,
+                    effect: effect.id,
+                    name: name.into(),
+                    value: ParamValue::Integer(value),
+                }),
+        );
+        effect.id
+    } else {
+        let last = doc
+            .every_clip()
+            .flat_map(|clip| &clip.effects)
+            .map(|effect| effect.id.0)
+            .max()
+            .unwrap_or(0);
+        let id = EffectId(last.checked_add(1).ok_or("No effect IDs left")?);
+        let descriptor = effect_descriptor(look.name).ok_or(UNAVAILABLE)?;
+        let parameters = descriptor
+            .parameters
+            .iter()
+            .map(|p| (p.name, p.neutral))
+            .chain(writes)
+            .map(|(name, value)| (name.to_owned(), ParamValue::Integer(value)))
+            .collect();
+        operations.push(Operation::AddEffect {
+            clip,
+            effect: Effect {
+                id,
+                name: look.name.into(),
+                parameters,
+                keyframes: Default::default(),
+                enabled: true,
+                enabled_curve: None,
+            },
+        });
+        id
+    };
+    operations.extend(
+        keyed
             .into_iter()
-            .map(|(name, value)| Operation::SetEffectParam {
-                clip: selected,
-                effect: effect.id,
+            .map(|(name, key)| Operation::UpsertEffectKeyframe {
+                clip,
+                effect,
                 name: name.into(),
-                value: ParamValue::Integer(value),
-            })
-            .collect());
-    }
-    let last = doc
-        .every_clip()
-        .flat_map(|clip| &clip.effects)
-        .map(|effect| effect.id.0)
-        .max()
-        .unwrap_or(0);
-    let descriptor = effect_descriptor(look.name).ok_or(UNAVAILABLE)?;
-    let parameters = descriptor
-        .parameters
-        .iter()
-        .map(|p| (p.name, p.neutral))
-        .chain(writes)
-        .map(|(name, value)| (name.to_owned(), ParamValue::Integer(value)))
-        .collect();
-    Ok(vec![Operation::AddEffect {
-        clip: selected,
-        effect: Effect {
-            id: EffectId(last.checked_add(1).ok_or("No effect IDs left")?),
-            name: look.name.into(),
-            parameters,
-            keyframes: Default::default(),
-            enabled: true,
-            enabled_curve: None,
-        },
-    }])
+                key,
+            }),
+    );
+    Ok(operations)
 }
 
 fn shape(doc: &Document, clip: &Clip, field: Field, value: i64) -> Result<Vec<Operation>, String> {
@@ -289,12 +511,13 @@ mod tests {
     use crate::cut::tests::linked;
     use Field::*;
     use kinewright_core::{
-        AssetId, AudioEdit, AutomationCurve, Command, FreezeFrame, Keyframe, KeyframeInterpolation,
-        MediaAsset, MotionFollower, MotionSample, MotionTarget, MotionTrack, ParentLink,
-        ParentOffset, Placement, SampleGain, SolidColor, TrackMotion,
+        AssetId, AudioEdit, Command, FreezeFrame, MediaAsset, MotionFollower, MotionSample,
+        MotionTarget, MotionTrack, ParentLink, ParentOffset, Placement, SampleGain, SolidColor,
+        TrackMotion,
         undo::{History, RetentionPolicy, RoleBounds},
     };
 
+    const NOW: TimeCode = TimeCode(25);
     const VIDEO: ClipId = ClipId(1);
     const AUDIO: ClipId = ClipId(2);
     const PICTURE: [Field; 9] = [X, Y, Scale, Rotation, Opacity, Left, Right, Top, Bottom];
@@ -336,7 +559,7 @@ mod tests {
     }
 
     fn edit(doc: &Document, clip: ClipId, field: Field, value: i64, other: i64) -> Document {
-        let operations = plan(doc, clip, field, value, other).unwrap();
+        let operations = plan(doc, clip, field, value, other, NOW).unwrap();
         assert!(!operations.is_empty(), "{field:?} {value}");
         let mut history =
             History::new(doc.clone(), RetentionPolicy::Fold, RoleBounds::ORDINARY).unwrap();
@@ -345,19 +568,21 @@ mod tests {
         edited.validate().unwrap();
         history.execute(Command::Undo).unwrap();
         assert_eq!(history.document().as_ref(), doc);
-        assert_eq!(read(&edited, clip, field), Some(value), "{field:?}");
+        assert_eq!(read(&edited, clip, field, NOW), Some(value), "{field:?}");
         if field == X {
-            assert_eq!(read(&edited, clip, Y), Some(other));
+            assert_eq!(read(&edited, clip, Y, NOW), Some(other));
         }
-        assert_eq!(plan(&edited, clip, field, value, other), Ok(vec![]));
+        assert_eq!(plan(&edited, clip, field, value, other, NOW), Ok(vec![]));
         edited
     }
 
     fn unavailable(doc: &Document, clip: ClipId, fields: &[Field]) {
         doc.validate().unwrap();
         for &field in fields {
-            assert_eq!(read(doc, clip, field), None, "{field:?}");
-            assert!(plan(doc, clip, field, 0, 0).is_err(), "{field:?}");
+            assert_eq!(read(doc, clip, field, NOW), None, "{field:?}");
+            assert!(plan(doc, clip, field, 0, 0, NOW).is_err(), "{field:?}");
+            assert!(keys(doc, clip, field, NOW).is_none(), "{field:?}");
+            assert!(key_edit(doc, clip, field, NOW, None).is_err(), "{field:?}");
         }
     }
 
@@ -385,8 +610,8 @@ mod tests {
             (Top, 0, 45, "crop", "top_percent"),
             (Bottom, 0, 45, "crop", "bottom_percent"),
         ] {
-            assert_eq!(read(&doc, VIDEO, field), Some(neutral), "{field:?}");
-            assert_eq!(plan(&doc, VIDEO, field, neutral, 0), Ok(vec![]));
+            assert_eq!(read(&doc, VIDEO, field, NOW), Some(neutral), "{field:?}");
+            assert_eq!(plan(&doc, VIDEO, field, neutral, 0, NOW), Ok(vec![]));
             let edited = edit(&doc, VIDEO, field, value, 0);
             let [added] = edited.clip(VIDEO).unwrap().effects.as_slice() else {
                 panic!()
@@ -411,11 +636,11 @@ mod tests {
         let moved = edit(&doc, VIDEO, X, 1_234, -567);
         assert_eq!(moved.clip(VIDEO).unwrap().effects.len(), 1);
         let raised = edit(&moved, VIDEO, Y, 89, i64::MAX);
-        assert_eq!(read(&raised, VIDEO, X), Some(1_234));
-        assert_eq!(plan(&raised, VIDEO, X, 1_234, 90).unwrap().len(), 1);
-        assert_eq!(plan(&raised, VIDEO, X, 1_235, 89).unwrap().len(), 1);
-        assert!(plan(&raised, VIDEO, X, 0, 10_001).is_err());
-        assert!(plan(&raised, VIDEO, X, -10_001, 0).is_err());
+        assert_eq!(read(&raised, VIDEO, X, NOW), Some(1_234));
+        assert_eq!(plan(&raised, VIDEO, X, 1_234, 90, NOW).unwrap().len(), 1);
+        assert_eq!(plan(&raised, VIDEO, X, 1_235, 89, NOW).unwrap().len(), 1);
+        assert!(plan(&raised, VIDEO, X, 0, 10_001, NOW).is_err());
+        assert!(plan(&raised, VIDEO, X, -10_001, 0, NOW).is_err());
     }
 
     #[test]
@@ -427,7 +652,7 @@ mod tests {
                 &[("x_percent", whole), ("x_basis_points", fine)],
             )]);
             let now = whole * 100 + fine;
-            assert_eq!(read(&doc, VIDEO, X), Some(now));
+            assert_eq!(read(&doc, VIDEO, X, NOW), Some(now));
             for value in [-10_000, -9_999, -1, 0, 1, 2_550, 9_999, 10_000] {
                 if value != now {
                     let edited = edit(&doc, VIDEO, X, value, 0);
@@ -447,8 +672,8 @@ mod tests {
                 "transform",
                 &[("scale_percent", whole), ("scale_fine_hundredths", fine)],
             )]);
-            assert_eq!(read(&doc, VIDEO, Scale), Some(now));
-            assert_eq!(plan(&doc, VIDEO, Scale, now, 0), Ok(vec![]));
+            assert_eq!(read(&doc, VIDEO, Scale, NOW), Some(now));
+            assert_eq!(plan(&doc, VIDEO, Scale, now, 0, NOW), Ok(vec![]));
             for value in [100, 101, 3_333, 9_999, 10_001, 39_999, 40_000] {
                 edit(&doc, VIDEO, Scale, value, 0);
             }
@@ -490,7 +715,7 @@ mod tests {
         ];
         doc.tracks[1].clips[0].link = None;
         doc.validate().unwrap();
-        assert_eq!(read(&doc, VIDEO, Scale), Some(fine));
+        assert_eq!(read(&doc, VIDEO, Scale, NOW), Some(fine));
         let edited = edit(&doc, VIDEO, Scale, fine / 2, 0);
         let [sx, sy, reset] = framing(&edited, VIDEO).unwrap();
         assert_eq!((sx, sy, reset), (x, y, fine));
@@ -543,10 +768,22 @@ mod tests {
             )]),
         ];
         let mut animated = plain();
-        animated
-            .keyframes
-            .insert("rotation_centidegrees".into(), curve(0));
+        animated.keyframes.insert("x_percent".into(), curve(0));
         cases.push(with(vec![animated]));
+        let mut fitted = plain();
+        let mut moving = curve(0);
+        moving
+            .fit_motion(Default::default(), TimeCode(60), TimeCode(60))
+            .unwrap();
+        fitted
+            .keyframes
+            .insert("rotation_centidegrees".into(), moving);
+        cases.push(with(vec![fitted]));
+        let mut excessive = effect(7, "transform", &[("x_percent", 50)]);
+        excessive
+            .keyframes
+            .insert("x_basis_points".into(), curve(5_001));
+        cases.push(with(vec![excessive]));
         let mut disabled = plain();
         disabled.enabled = false;
         cases.push(with(vec![disabled]));
@@ -601,11 +838,20 @@ mod tests {
             edit(&doc, VIDEO, Opacity, 40, 0);
             edit(&doc, VIDEO, Left, 12, 0);
         }
-        let mut faded = effect(7, "opacity", &[]);
-        faded.keyframes.insert("percent".into(), curve(50));
-        let doc = with(vec![faded, effect(8, "crop", &[]), effect(9, "crop", &[])]);
+        let mut blinking = effect(7, "opacity", &[]);
+        blinking.enabled_curve = Some(curve(1));
+        let doc = with(vec![
+            blinking,
+            effect(8, "crop", &[]),
+            effect(9, "crop", &[]),
+        ]);
         unavailable(&doc, VIDEO, &[Opacity, Left, Right, Top, Bottom]);
         edit(&doc, VIDEO, Rotation, 9_000, 0);
+        let mut closing = effect(8, "crop", &[]);
+        closing.keyframes.insert("left_percent".into(), curve(5));
+        let doc = with(vec![closing]);
+        unavailable(&doc, VIDEO, &[Left, Right, Top, Bottom]);
+        edit(&doc, VIDEO, Opacity, 40, 0);
     }
 
     #[test]
@@ -619,11 +865,14 @@ mod tests {
         unavailable(&doc, VIDEO, &SOUND);
         unavailable(&doc, AUDIO, &PICTURE);
         for (field, now, value) in [(Gain, -35, 120), (FadeIn, 6, 51), (FadeOut, 9, 0)] {
-            assert_eq!(read(&doc, AUDIO, field), Some(now));
-            assert_eq!(plan(&doc, AUDIO, field, now, 0), Ok(vec![]));
+            assert_eq!(read(&doc, AUDIO, field, NOW), Some(now));
+            assert_eq!(plan(&doc, AUDIO, field, now, 0, NOW), Ok(vec![]));
             let edited = edit(&doc, AUDIO, field, value, 0);
             for other in SOUND.into_iter().filter(|other| *other != field) {
-                assert_eq!(read(&edited, AUDIO, other), read(&doc, AUDIO, other));
+                assert_eq!(
+                    read(&edited, AUDIO, other, NOW),
+                    read(&doc, AUDIO, other, NOW)
+                );
             }
             assert_eq!(edited.tracks[0], doc.tracks[0]);
             assert_eq!(
@@ -639,7 +888,10 @@ mod tests {
             (FadeIn, 52),
             (FadeOut, i64::MAX),
         ] {
-            assert!(plan(&doc, AUDIO, field, value, 0).is_err(), "{field:?}");
+            assert!(
+                plan(&doc, AUDIO, field, value, 0, NOW).is_err(),
+                "{field:?}"
+            );
         }
         doc.tracks[1].clips[0].audio_gain_curve = Some(Box::new(curve(-100)));
         unavailable(&doc, AUDIO, &[Gain]);
@@ -723,8 +975,312 @@ mod tests {
             (Bottom, -1, 46),
         ] {
             for value in [i64::MIN, low, high, i64::MAX] {
-                assert!(plan(&doc, VIDEO, field, value, 0).is_err(), "{field:?}");
+                assert!(
+                    plan(&doc, VIDEO, field, value, 0, NOW).is_err(),
+                    "{field:?}"
+                );
             }
+        }
+    }
+
+    fn saved(doc: &Document, operations: Result<Vec<Operation>, String>) -> Document {
+        let operations = operations.unwrap();
+        assert!(!operations.is_empty());
+        let mut history =
+            History::new(doc.clone(), RetentionPolicy::Fold, RoleBounds::ORDINARY).unwrap();
+        history.execute(Command::DoBatch(operations)).unwrap();
+        let edited = history.document().as_ref().clone();
+        edited.validate().unwrap();
+        history.execute(Command::Undo).unwrap();
+        assert_eq!(history.document().as_ref(), doc);
+        edited
+    }
+
+    fn toggle(doc: &Document, field: Field, at: i64) -> Document {
+        saved(doc, key_edit(doc, VIDEO, field, TimeCode(at), None))
+    }
+
+    fn set(doc: &Document, field: Field, value: i64, other: i64, at: i64) -> Document {
+        let edited = saved(doc, plan(doc, VIDEO, field, value, other, TimeCode(at)));
+        assert_eq!(read(&edited, VIDEO, field, TimeCode(at)), Some(value));
+        edited
+    }
+
+    fn values(doc: &Document, field: Field) -> Vec<Option<i64>> {
+        (10..70)
+            .map(|at| read(doc, VIDEO, field, TimeCode(at)))
+            .collect()
+    }
+
+    fn stored(doc: &Document, field: Field) -> Vec<(i64, i64, KeyframeInterpolation)> {
+        keys(doc, VIDEO, field, NOW)
+            .unwrap()
+            .keys
+            .iter()
+            .map(|key| (key.at.0, key.value, key.interpolation))
+            .collect()
+    }
+
+    #[test]
+    fn keys_animate_every_motion_field_and_the_last_one_leaves_its_value() {
+        use KeyframeInterpolation::{EaseIn, Hold, Linear};
+        let doc = linked();
+        for (field, neutral, value) in [
+            (X, 0, 2_000),
+            (Y, 0, -2_000),
+            (Scale, 10_000, 20_000),
+            (Rotation, 0, 9_000),
+            (Opacity, 100, 20),
+        ] {
+            let empty = keys(&doc, VIDEO, field, TimeCode(20)).unwrap();
+            assert_eq!((empty.at, empty.keys), (TimeCode(10), &[][..]));
+            let one = toggle(&doc, field, 20);
+            assert_eq!(stored(&one, field), [(10, neutral, Linear)]);
+            assert_eq!(values(&one, field), values(&doc, field));
+            let other = if field == X { 0 } else { i64::MAX };
+            let two = set(&one, field, value, other, 40);
+            assert_eq!(
+                stored(&two, field),
+                [(10, neutral, Linear), (30, value, Linear)]
+            );
+            let middle = i64::midpoint(neutral, value);
+            for (at, shown) in [
+                (10, neutral),
+                (20, neutral),
+                (30, middle),
+                (40, value),
+                (69, value),
+            ] {
+                assert_eq!(read(&two, VIDEO, field, TimeCode(at)), Some(shown));
+                assert_eq!(
+                    plan(&two, VIDEO, field, shown, other, TimeCode(at)),
+                    Ok(vec![])
+                );
+            }
+            let three = toggle(&two, field, 30);
+            assert_eq!(values(&three, field), values(&two, field));
+            assert_eq!(toggle(&three, field, 30), two);
+
+            let held = key_edit(&two, VIDEO, field, TimeCode(20), Some(Hold));
+            let held = saved(&two, held);
+            assert_eq!(read(&held, VIDEO, field, TimeCode(39)), Some(neutral));
+            assert_eq!(
+                key_edit(&held, VIDEO, field, TimeCode(20), Some(Hold)),
+                Ok(vec![])
+            );
+            assert!(key_edit(&held, VIDEO, field, TimeCode(21), Some(EaseIn)).is_err());
+            let split = toggle(&held, field, 30);
+            assert_eq!(values(&split, field), values(&held, field));
+
+            let last = toggle(&two, field, 20);
+            let still = toggle(&last, field, 40);
+            assert!(stored(&still, field).is_empty());
+            assert_eq!(values(&still, field), vec![Some(value); 60]);
+            let effect = &still.clip(VIDEO).unwrap().effects[0];
+            assert!(effect.keyframes.is_empty());
+        }
+    }
+
+    #[test]
+    fn position_keys_only_the_changed_animated_axis() {
+        let doc = toggle(&linked(), X, 20);
+        let moved = set(&doc, X, 500, 700, 50);
+        assert_eq!(stored(&moved, X).len(), 2);
+        assert!(stored(&moved, Y).is_empty());
+        assert_eq!(values(&moved, Y), vec![Some(700); 60]);
+
+        let both = toggle(&moved, Y, 20);
+        let raised = set(&both, X, 500, 900, 60);
+        assert_eq!(stored(&raised, X), stored(&both, X));
+        assert_eq!(stored(&raised, Y).len(), 2);
+        let corner = set(&both, X, -100, -200, 30);
+        assert_eq!(read(&corner, VIDEO, Y, TimeCode(30)), Some(-200));
+        assert_eq!((stored(&corner, X).len(), stored(&corner, Y).len()), (3, 2));
+        let operations = plan(&both, VIDEO, X, -100, 10_001, TimeCode(30));
+        assert!(operations.is_err());
+    }
+
+    #[test]
+    fn changing_a_key_keeps_its_shape_its_neighbours_and_keys_outside_the_clip() {
+        let bezier = KeyframeInterpolation::Bezier {
+            x1: 20,
+            y1: 40,
+            x2: 60,
+            y2: 80,
+        };
+        let key = |at, value| Keyframe {
+            at: TimeCode(at),
+            value,
+            interpolation: bezier,
+            tangent_in: at + 1,
+            tangent_out: at + 2,
+        };
+        let mut doc = with(vec![effect(7, "transform", &[])]);
+        let curves = &mut doc.tracks[0].clips[0].effects[0].keyframes;
+        let original = vec![key(-5, -900), key(0, 0), key(30, 900), key(80, 1_800)];
+        for name in ["rotation_centidegrees", "x_basis_points"] {
+            curves.insert(
+                name.into(),
+                AutomationCurve {
+                    keyframes: original.clone(),
+                    motion: None,
+                },
+            );
+        }
+        assert_eq!(key_frame(&doc, VIDEO, Rotation, 0), Some(TimeCode(10)));
+        assert_eq!(key_frame(&doc, VIDEO, Rotation, 1), Some(TimeCode(40)));
+        assert_eq!(key_frame(&doc, VIDEO, Rotation, 2), None);
+        let edited = set(&doc, Rotation, 450, 0, 40);
+        let mut expected = doc.clone();
+        let curves = &mut expected.tracks[0].clips[0].effects[0].keyframes;
+        let keys = &mut curves.get_mut("rotation_centidegrees").unwrap().keyframes;
+        keys[2].value = 450;
+        assert_eq!(edited, expected);
+
+        let eased = key_edit(
+            &edited,
+            VIDEO,
+            Rotation,
+            TimeCode(40),
+            Some(KeyframeInterpolation::EaseOut),
+        );
+        let eased = saved(&edited, eased);
+        let curves = &mut expected.tracks[0].clips[0].effects[0].keyframes;
+        let keys = &mut curves.get_mut("rotation_centidegrees").unwrap().keyframes;
+        keys[2].interpolation = KeyframeInterpolation::EaseOut;
+        assert_eq!(eased, expected);
+    }
+
+    #[test]
+    fn keys_belong_to_frames_inside_the_clip() {
+        let doc = toggle(&linked(), Scale, 10);
+        let doc = set(&doc, Scale, 5_000, 0, 69);
+        assert_eq!(
+            keys(&doc, VIDEO, Scale, TimeCode(69)).unwrap().keys.len(),
+            2
+        );
+        for at in [i64::MIN, -1, 0, 9, 70, i64::MAX].map(TimeCode) {
+            assert!(keys(&doc, VIDEO, Scale, at).is_none());
+            assert!(keys(&doc, VIDEO, Opacity, at).is_none());
+            assert_eq!(read(&doc, VIDEO, Scale, at), None);
+            assert!(plan(&doc, VIDEO, Scale, 7_000, 0, at).is_err());
+            for interpolation in [None, Some(KeyframeInterpolation::Hold)] {
+                for field in [Scale, Opacity] {
+                    assert!(key_edit(&doc, VIDEO, field, at, interpolation).is_err());
+                }
+            }
+            assert_eq!(read(&doc, VIDEO, Rotation, at), Some(0));
+            assert_eq!(
+                set(&doc, Rotation, 90, 0, at.0),
+                set(&doc, Rotation, 90, 0, 30)
+            );
+        }
+        assert_eq!(framing(&doc, VIDEO), Some([100, 100, 10_000]));
+    }
+
+    #[test]
+    fn keyed_values_combine_with_whole_percentages_without_moving_other_keys() {
+        let mut shifted = effect(7, "transform", &[("x_percent", 50), ("scale_percent", 50)]);
+        shifted
+            .keyframes
+            .insert("x_basis_points".into(), curve(-1_000));
+        shifted
+            .keyframes
+            .insert("scale_fine_hundredths".into(), curve(8_000));
+        let doc = with(vec![shifted]);
+        assert_eq!(read(&doc, VIDEO, X, NOW), Some(4_000));
+        assert_eq!(read(&doc, VIDEO, Scale, NOW), Some(4_000));
+        let moved = set(&doc, X, 6_000, 0, 30);
+        assert_eq!(read(&moved, VIDEO, X, TimeCode(10)), Some(4_000));
+        let moved = set(&moved, Scale, 3_333, 0, 30);
+        assert_eq!(read(&moved, VIDEO, Scale, TimeCode(10)), Some(4_000));
+        for name in ["x_percent", "scale_percent"] {
+            let effect = &moved.clip(VIDEO).unwrap().effects[0];
+            assert_eq!(effect.static_integer_parameter(name), Some(50));
+        }
+        for (field, value) in [(X, -5_001), (Scale, 20_001)] {
+            assert!(plan(&doc, VIDEO, field, value, 0, TimeCode(30)).is_err());
+        }
+
+        let mut large = effect(7, "transform", &[("scale_percent", 400)]);
+        large
+            .keyframes
+            .insert("scale_fine_hundredths".into(), curve(2_500));
+        let doc = with(vec![large]);
+        assert_eq!(plan(&doc, VIDEO, Scale, 10_001, 0, NOW), Ok(vec![]));
+        let nearest = saved(&doc, plan(&doc, VIDEO, Scale, 10_003, 0, NOW));
+        assert_eq!(read(&nearest, VIDEO, Scale, NOW), Some(10_004));
+    }
+
+    #[test]
+    fn the_first_key_keeps_the_picture_and_opens_the_full_range() {
+        let doc = with(vec![effect(
+            7,
+            "transform",
+            &[
+                ("x_percent", 50),
+                ("x_basis_points", -50),
+                ("scale_percent", 400),
+                ("scale_fine_hundredths", 2_500),
+            ],
+        )]);
+        for (field, low, high) in [(X, -10_000, 10_000), (Scale, 101, 40_000)] {
+            let keyed = toggle(&doc, field, 20);
+            assert_eq!(values(&keyed, field), values(&doc, field));
+            for at in 10..70 {
+                let place = |doc: &Document| {
+                    let effects = &doc.clip(VIDEO).unwrap().effects;
+                    Placement::of(effects, TimeCode(at - 10), doc.resolution)
+                };
+                assert_eq!(place(&keyed), place(&doc));
+            }
+            for value in [low, high] {
+                set(&keyed, field, value, 0, 40);
+            }
+        }
+    }
+
+    #[test]
+    fn a_fitted_still_scales_over_time_on_both_axes() {
+        let mut doc = linked();
+        let (x, y, fine) = scale_to_frame_fit((3_000, 2_000), doc.resolution);
+        doc.media_pool.push(MediaAsset {
+            id: AssetId(2),
+            kind: MediaKind::Image,
+            duration: TimeCode(1),
+            resolution: Some((3_000, 2_000)),
+            ..doc.media_pool[0].clone()
+        });
+        let mut still = Clip::showing(
+            VIDEO,
+            ClipContent::Freeze(FreezeFrame {
+                source_frame: TimeCode(0),
+            }),
+            TimeCode(0)..TimeCode(60),
+            TimeCode(10),
+        );
+        still.asset = AssetId(2);
+        still.effects = vec![effect(
+            4,
+            "transform",
+            &[
+                ("scale_x_percent", x),
+                ("scale_y_percent", y),
+                ("scale_fine_hundredths", fine),
+            ],
+        )];
+        doc.tracks[0].clips[0] = still;
+        doc.tracks[1].clips[0].link = None;
+        doc.validate().unwrap();
+        let doc = set(&toggle(&doc, Scale, 20), Scale, fine / 2, 0, 40);
+        assert_eq!(framing(&doc, VIDEO), Some([x, y, fine]));
+        let shares = |at| {
+            let effects = &doc.clip(VIDEO).unwrap().effects;
+            Placement::of(effects, TimeCode(at), doc.resolution).shares(doc.resolution)
+        };
+        let (start, end) = (shares(10), shares(30));
+        for axis in [0, 4] {
+            assert!((end[axis] * 2.0 - start[axis]).abs() < 1e-6);
         }
     }
 }

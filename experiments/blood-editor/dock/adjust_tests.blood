@@ -74,3 +74,19 @@ test "a number drag counts each pixel once even at the limit or across a Shift c
     assert fine.target.value == 10506
     assert advance(s, fine, last, false).target == fine.target
 }
+
+test "key navigation uses only other frames, including at the end of playback" {
+    let s = example_inspector()
+    s.duration = 45
+    s.inspector.keys = [0u64, 21, 44]
+    s.at = 21
+    assert key_target(s, .Earlier) == .Some(0)
+    assert key_target(s, .Later) == .Some(44)
+    s.at = 45
+    assert key_target(s, .Earlier) == .Some(21)
+    assert key_target(s, .Later) == .None
+    assert pick_key(s, 12.0) == 0
+    assert pick_key(s, 129.0) == 21
+    assert pick_key(s, 70.0) == 11
+    assert pick_key(s, 256.0) == 44
+}

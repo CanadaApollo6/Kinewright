@@ -16,12 +16,16 @@ fn edit_boundary(s: Editor, direction: Direction) -> u64 {
 }
 
 fn marker_target(s: Editor, direction: Direction) -> Option<u64> {
+    adjacent(s.markers, s.at, s.duration, direction)
+}
+
+fn adjacent(frames: Vec<u64>, at: u64, end: u64, direction: Direction) -> Option<u64> {
     let target: Option<u64> = .None
-    for frame in s.markers {
-        if frame >= s.duration { break }
+    for frame in frames {
+        if frame >= end { break }
         match direction {
-            .Earlier => if frame < s.at { target = .Some(frame) } else { break }
-            .Later => if frame > s.at { return .Some(frame) }
+            .Earlier => if frame < at { target = .Some(frame) } else { break }
+            .Later => if frame > at { return .Some(frame) }
         }
     }
     target

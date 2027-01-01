@@ -46,38 +46,47 @@ fn stepper(mut v: ui.View<Msg>, key: str, text: str, enabled: bool, msg: Msg) {
 
 fn property_row(s: Editor, mut v: ui.View<Msg>, field: Property, height: f32) {
     let value = shown(s, field)
-    if value == std.i64.MIN { return }
+    if !has_row(s, field) { return }
     let (lo, hi) = limits(s, field)
     let reset = reset_value(s, field)
     let active = s.gesture is .Adjusting(a) && (a.target.field == field || (a.handle is .Position(_, _) && field == .Y))
     let color = if active || value != reset { MINT } else { INK }
     v.row("row${slot(field)}", ui.Box { h: .Fixed(height), gap: 3.0, align: .Center }) { mut v =>
-        words(mut v, "label", property_label(field), 12.0, ui.FACE_MEDIUM, DIM)
-        v.spacer("gap", .Fill, .Fixed(1.0))
-        stepper(mut v, "less", "−", value > lo, .Step(field, -amount(field)))
+        if slot(field) < 5 {
+            key_control(s, mut v, field)
+        } else {
+            words(mut v, "label", property_label(field), 12.0, ui.FACE_MEDIUM, DIM)
+            v.spacer("gap", .Fill, .Fixed(1.0))
+        }
+        let editable = value != std.i64.MIN && (field != .X || stored(s, .Y) != std.i64.MIN)
+        stepper(mut v, "less", "−", editable && value > lo, .Step(field, -amount(field)))
         let style = v.style(ui.Style {
             bg: .Some(ink(if active { 0x24413C } else { WELL })), radius: 5.0,
             hover_bg: .Some(ink(0x273136))
         })
         v.row("value", ui.Box { w: .Fixed(87.0), h: .Fixed(std.num.min<f32>(height - 3.0, 29.0)), style, align: .Center, justify: .Center }) { mut v =>
-            words(mut v, "number", readout(field, value), 12.0, ui.FACE_MONO, color)
+            let text = if editable { readout(field, value) } else { "—" }
+            words(mut v, "number", text, 12.0, ui.FACE_MONO, if editable { color } else { DIM })
         }
-        v.on_input { move e => match e.kind {
-            .Down { button: .Left, .. } => .Send(.Begin(.Number(field), ui.canvas.Pt.new(e.x, e.y)))
-            .Move if active => .Send(.Adjust(ui.canvas.Pt.new(e.x, e.y), e.mods.shift, false))
-            .Up { button: .Left } => .Send(.Adjust(ui.canvas.Pt.new(e.x, e.y), e.mods.shift, true))
-            .Cancel => .Send(.Abort)
-            _ => .Pass
-        } }
-        stepper(mut v, "more", "+", value < hi, .Step(field, amount(field)))
-        stepper(mut v, "reset", "Reset", value != reset, .Reset(field))
+        if editable {
+            v.on_input { move e => match e.kind {
+                .Down { button: .Left, .. } => .Send(.Begin(.Number(field), ui.canvas.Pt.new(e.x, e.y)))
+                .Move if active => .Send(.Adjust(ui.canvas.Pt.new(e.x, e.y), e.mods.shift, false))
+                .Up { button: .Left } => .Send(.Adjust(ui.canvas.Pt.new(e.x, e.y), e.mods.shift, true))
+                .Cancel => .Send(.Abort)
+                _ => .Pass
+            } }
+        }
+        stepper(mut v, "more", "+", editable && value < hi, .Step(field, amount(field)))
+        stepper(mut v, "reset", "Reset", editable && value != reset, .Reset(field))
     }
 }
 
 fn inspector(s: Editor, mut v: ui.View<Msg>, h: f32) {
     let style = v.style(ui.Style { bg: .Some(ink(0x15161B)), pad: ui.Insets.xy(12.0, 0.0), clip_children: true })
     v.col("inspector", ui.Box { w: .Fixed(PANEL), h: .Fixed(h), style }) { mut v =>
-        let roomy = h >= 265.0
+        let roomy = h >= 280.0
+        let tabs = if h < 215.0 { 32.0 } else { 40.0 }
         let heading = if roomy { 44.0 } else { 0.0 }
         if roomy || s.selected == 0 {
             v.row("clip", ui.Box { h: .Fixed(44.0), align: .Center }) { mut v =>
@@ -87,16 +96,20 @@ fn inspector(s: Editor, mut v: ui.View<Msg>, h: f32) {
         }
         if s.selected != 0 {
             let page = s.inspector.section
-            v.row("pages", ui.Box { h: .Fixed(40.0), align: .Center, gap: 6.0 }) { mut v =>
+            v.row("pages", ui.Box { h: .Fixed(tabs), align: .Center, gap: 6.0 }) { mut v =>
                 if available(s, .Motion) { button(mut v, "motion", "Motion", page == .Motion, false, .Page(.Motion)) }
                 if available(s, .Crop) { button(mut v, "crop", "Crop", page == .Crop, false, .Page(.Crop)) }
                 if available(s, .Sound) { button(mut v, "sound", "Audio", page == .Sound, false, .Page(.Sound)) }
                 if !available(s, page) { words(mut v, "none", "No controls available", 12.0, ui.FACE_MEDIUM, DIM) }
             }
-            let row = std.num.min<f32>(43.0, (h - heading - 40.0) / 5.0)
+            let room = h - heading - tabs
+            let row = std.num.min<f32>(43.0, (room - 28.0) / 5.0)
             match page {
-                .Motion => for field in [Property.X, Property.Y, Property.Scale, Property.Rotation, Property.Opacity] {
-                    property_row(s, mut v, field, row)
+                .Motion => {
+                    for field in [Property.X, Property.Y, Property.Scale, Property.Rotation, Property.Opacity] {
+                        property_row(s, mut v, field, row)
+                    }
+                    if available(s, page) { key_bar(s, mut v, room - row * 5.0) }
                 }
                 .Crop => for field in [Property.Left, Property.Right, Property.Top, Property.Bottom] {
                     property_row(s, mut v, field, row)

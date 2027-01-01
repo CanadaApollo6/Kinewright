@@ -39,6 +39,9 @@ extern service Media {
 }
 
 extern service Editing {
+    fn key_state(index: u64) -> i64 = "kw_key_state"
+    fn key_frame(index: u64, ordinal: u64) -> i64 = "kw_key_frame"
+    fn edit_key(index: u64, mode: u64) -> u64 = "kw_edit_key"
     fn inspect(index: u64) -> i64 = "kw_inspect"
     fn preview(index: u64, value: i64, y: i64) -> u64 = "kw_preview"
     fn adjust(index: u64, value: i64, y: i64) -> u64 = "kw_adjust"
@@ -79,6 +82,7 @@ extern service Copies {
     Delete, RippleDelete, Cut, Copy, Paste, Append, AddMarker, RemoveMarker, Undo, Redo
 }
 @derive(Copy, Eq) enum Msg {
+    FocusKeys(Property), ToggleKey(Property), Timing, JumpKey(u64), PickKey(f32),
     Inspect, Page(Section), Step(Property, i64), Reset(Property), Begin(Handle, ui.canvas.Pt), Adjust(ui.canvas.Pt, bool, bool),
     Toggle, Mute, Repeat, First, Back, Forward, Last,
     Zoom(bool), Scroll(f32, bool, f32, f32), Fit, Pan(f32), Overview(f32, f32),
@@ -356,23 +360,37 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies, Library, Jobs
             s.inspector.shown = !s.inspector.shown
             read_inspector(mut s)
         }
+        .FocusKeys(field) => focus_keys(mut s, field)
+        .ToggleKey(field) => edit_key(mut s, field, 0)
+        .Timing => {
+            let field = s.inspector.focus
+            if key_state(s, field) is .Exact(mode) {
+                edit_key(mut s, field, if mode >= 6 { 2u64 } else { mode + 1 })
+            }
+        }
+        .JumpKey(at) => Media.seek(at)
+        .PickKey(x) => if s.selected != 0 { Media.seek(pick_key(s, x)) }
         .Page(section) => s.inspector.section = section
         .Step(field, delta) => {
             let current = stored(s, field)
             if current == std.i64.MIN { return true }
             let t = setting(s, field, current + delta)
+            focus_keys(mut s, field)
             commit_setting(mut s, t)
         }
         .Reset(field) => {
             if stored(s, field) == std.i64.MIN { return true }
             let t = setting(s, field, reset_value(s, field))
+            focus_keys(mut s, field)
             commit_setting(mut s, t)
         }
         .Begin(handle, origin) => {
             let field = match handle { .Number(f) => f, _ => Property.Scale }
             if stored(s, field) == std.i64.MIN { return true }
             if s.playing { Media.seek(s.at) }
-            s.gesture = .Adjusting(begin_adjustment(s, handle, origin))
+            let a = begin_adjustment(s, handle, origin)
+            focus_keys(mut s, a.target.field)
+            s.gesture = .Adjusting(a)
         }
         .Adjust(p, fine, done) => if s.gesture is .Adjusting(a) {
             let next = advance(s, a, p, fine)
@@ -485,11 +503,11 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies, Library, Jobs
             }
         }
     }
-    s.at = Media.position()
+    set_frame(mut s, Media.position())
     if s.source { s.deck.take.cursor = Media.cursor() }
     s.playing = Media.playing() == 1u64
     match msg {
-        .First | .Last | .Back | .Forward | .SeekBoundary(_) | .SeekMarker(_) | .Toggle if !s.source => s.viewport = follow_view(s.viewport, s.duration, s.at)
+        .First | .Last | .Back | .Forward | .SeekBoundary(_) | .SeekMarker(_) | .JumpKey(_) | .PickKey(_) | .Toggle if !s.source => s.viewport = follow_view(s.viewport, s.duration, s.at)
         _ => {}
     }
     true
@@ -555,7 +573,8 @@ fn run() -> u8 needs { Media, Editing, Copies, Library, Jobs, ui.WindowHost } {
                 if !(msg is .Browse(.Toggle)) { start = false }
                 if inspecting != s.inspector.shown { break }
                 if inspecting && (s.selected != selected || msg is .Apply(_) || msg is .Page(_)
-                    || msg is .Step(_, _) || msg is .Reset(_) || msg is .Adjust(_, _, true)) { break }
+                    || msg is .ToggleKey(_) || msg is .FocusKeys(_) || msg is .Timing
+                    || msg is .JumpKey(_) || msg is .PickKey(_) || msg is .Step(_, _) || msg is .Reset(_) || msg is .Adjust(_, _, true)) { break }
             }
             if ev.get(i).kind == ui.engine.EV_RESIZE { break }
         }
@@ -583,7 +602,7 @@ fn run() -> u8 needs { Media, Editing, Copies, Library, Jobs, ui.WindowHost } {
         }
         if s.at != at || s.playing != playing || s.failed != failed {
             if s.at != at && s.gesture == .Idle { s.viewport = follow_view(s.viewport, s.duration, at) }
-            s.at = at; s.playing = playing; s.failed = failed
+            set_frame(mut s, at); s.playing = playing; s.failed = failed
             w.invalidate()
         }
         let kind = w.step_host_with(s, mut sh, draw)

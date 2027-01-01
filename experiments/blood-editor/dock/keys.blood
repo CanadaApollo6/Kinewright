@@ -1,0 +1,193 @@
+namespace dock
+
+@derive(Copy, Eq) enum KeyState { Disabled, Outside, Static, Between, Exact(u64) }
+
+fn key_state(s: Editor, field: Property) -> KeyState {
+    let index = slot(field)
+    if index >= s.inspector.states.len() { return .Disabled }
+    s.inspector.states[index]
+}
+
+fn read_states(mut s: Editor) needs { Editing } {
+    s.inspector.states = []
+    for index in 0u64..5u64 {
+        let code = Editing.key_state(index)
+        let state: KeyState = match code {
+            -2 => .Outside
+            0 => .Static
+            1 => .Between
+            _ => if code >= 2 { .Exact(code.to_u64()) } else { .Disabled }
+        }
+        s.inspector.states.push(state)
+    }
+}
+
+fn read_keys(mut s: Editor) needs { Editing } {
+    s.inspector.keys = []
+    let field = s.inspector.focus
+    if key_state(s, field) == .Disabled { return }
+    loop {
+        let at = Editing.key_frame(slot(field), s.inspector.keys.len())
+        if at < 0 { break }
+        s.inspector.keys.push(at.to_u64())
+    }
+}
+
+fn focus_keys(mut s: Editor, field: Property) needs { Editing } {
+    if slot(field) >= 5 || s.inspector.focus == field { return }
+    s.inspector.focus = field
+    read_keys(mut s)
+}
+
+fn set_frame(mut s: Editor, at: u64) needs { Editing } {
+    if s.at == at { return }
+    s.at = at
+    if !s.inspector.shown || s.inspector.values.len() == 0 { return }
+    for index in 0u64..5u64 {
+        s.inspector.values.set(index, Editing.inspect(index)) ?? ()
+    }
+    read_states(mut s)
+}
+
+fn edit_key(mut s: Editor, field: Property, mode: u64) needs { Editing, Media } {
+    if !s.inspector.shown || s.selected == 0 { return }
+    if s.playing { Media.seek(s.at) }
+    s.inspector.focus = field
+    let ok = Editing.edit_key(slot(field), mode) == 1
+    finish_setting(mut s, ok)
+}
+
+fn key_target(s: Editor, direction: Direction) -> Option<u64> {
+    if s.duration == 0 { return .None }
+    adjacent(s.inspector.keys, std.num.min(s.at, s.duration - 1), s.duration, direction)
+}
+
+fn timing_name(mode: u64) -> str {
+    match mode {
+        2 => "Linear"
+        3 => "Ease in"
+        4 => "Ease out"
+        5 => "Ease in/out"
+        6 => "Hold"
+        _ => "Bezier"
+    }
+}
+
+fn diamond(mut v: ui.View<Msg>, x: f32, y: f32, color: u32, filled: bool) {
+    for i in 0u64..11u64 {
+        let dy = i.to_f32() - 5.0
+        let radius = 5.5 - dy.abs()
+        rect(mut v, x - radius, y + dy, radius * 2.0, 1.0, color, 0.0)
+        if !filled && radius > 2.0 {
+            rect(mut v, x - radius + 2.0, y + dy, radius * 2.0 - 4.0, 1.0, SHELL, 0.0)
+        }
+    }
+}
+
+fn key_control(s: Editor, mut v: ui.View<Msg>, field: Property) {
+    let state = key_state(s, field)
+    let enabled = state != .Disabled && state != .Outside
+    let exact = state is .Exact(_)
+    let color = if !enabled { 0x5B6070 } else if state == .Static { DIM } else { MINT }
+    let style = v.style(ui.Style { hover_bg: .Some(ink(0x323940)), radius: 4.0 })
+    v.stack("diamond", ui.Box { w: .Fixed(21.0), h: .Fixed(21.0), style }) { mut v =>
+        diamond(mut v, 10.5, 10.0, color, exact)
+    }
+    let name = property_label(field)
+    if enabled {
+        v.on_click(.ToggleKey(field))
+        v.describe_label(if exact { "Remove $name keyframe" } else { "Add $name keyframe" })
+    }
+    let short = match field { .X => "Pos X", .Y => "Pos Y", _ => name }
+    let ink_color = if field == s.inspector.focus { MINT } else { DIM }
+    v.row("focus", ui.Box { w: .Fill, h: .Fixed(21.0), align: .Center, style }) { mut v =>
+        words(mut v, "name", short, 12.0, ui.FACE_MEDIUM, ink_color)
+    }
+    v.on_click(.FocusKeys(field))
+    v.describe_label("$name keyframes")
+}
+
+const KEY_WIDTH: f32 = PANEL - 48.0
+
+fn key_x(clip: Segment, frame: u64) -> f32 {
+    let range = std.num.max<u64>(1, clip.span - 1)
+    12.0 + KEY_WIDTH * (frame - clip.start).to_f32() / range.to_f32()
+}
+
+fn pick_key(s: Editor, x: f32) -> u64 {
+    let clip = s.segments[s.selected - 1]
+    let distance = 7.0
+    let fraction = std.num.clamp<f32>((x - 12.0) / KEY_WIDTH, 0.0, 1.0)
+    let at = clip.start + (fraction * (clip.span - 1).to_f32()).round().to_u64()
+    for frame in s.inspector.keys {
+        let dx = (key_x(clip, frame) - x).abs()
+        if dx < distance { distance = dx; at = frame }
+    }
+    at
+}
+
+fn key_strip(s: Editor, mut v: ui.View<Msg>) {
+    let clip = s.segments[s.selected - 1]
+    let at = std.num.min(s.at, s.duration - 1)
+    let style = v.style(ui.Style { bg: .Some(ink(WELL)), radius: 5.0 })
+    v.stack("keys", ui.Box { w: .Fill, h: .Fixed(32.0), style }) { mut v =>
+        rect(mut v, 12.0, 15.0, KEY_WIDTH, 2.0, 0x414653, 0.0)
+        if at >= clip.start && at < clip.start + clip.span {
+            rect(mut v, key_x(clip, at) - 1.0, 3.0, 2.0, 26.0, 0xFF9774, 0.0)
+        }
+        let last = 0.0
+        for frame in s.inspector.keys {
+            let x = key_x(clip, frame)
+            if x - last >= 2.0 {
+                diamond(mut v, x, 15.5, MINT, true)
+                last = x
+            }
+        }
+        if key_state(s, s.inspector.focus) is .Exact(_) {
+            diamond(mut v, key_x(clip, at), 15.5, INK, true)
+        }
+    }
+    v.on_input { move e => match e.kind {
+        .Down { button: .Left, .. } => .Send(.PickKey(e.x))
+        _ => .Pass
+    } }
+}
+
+fn key_arrow(mut v: ui.View<Msg>, id: str, name: str, symbol: str, target: Option<u64>) {
+    let enabled = target is .Some(_)
+    let style = v.style(ui.Style {
+        bg: .Some(ink(if enabled { 0x30343C } else { SHELL })), radius: 5.0,
+        hover_bg: .Some(ink(0x39414A)), color: .Some(ink(if enabled { INK } else { 0x676D7B })),
+        font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD)
+    })
+    if target is .Some(at) {
+        v.button_box(id, symbol, .Fixed(28.0), .Fixed(24.0), style, .JumpKey(at))
+        v.describe_label(name)
+    } else {
+        v.row(id, ui.Box { w: .Fixed(28.0), h: .Fixed(24.0), style, align: .Center, justify: .Center }) { mut v =>
+            words(mut v, "arrow", symbol, 18.0, ui.FACE_SEMIBOLD, 0x676D7B)
+        }
+    }
+}
+
+fn key_bar(s: Editor, mut v: ui.View<Msg>, space: f32) {
+    let field = s.inspector.focus
+    let previous = key_target(s, .Earlier)
+    let next = key_target(s, .Later)
+    v.row("animation", ui.Box { h: .Fixed(std.num.min<f32>(space, 44.0)), align: .Center, gap: 4.0 }) { mut v =>
+        words(mut v, "property", property_label(field), 12.0, ui.FACE_SEMIBOLD, INK)
+        v.spacer("space", .Fill, .Fixed(1.0))
+        if key_state(s, field) is .Exact(mode) {
+            let style = v.style(ui.Style {
+                bg: .Some(ink(0x24413C)), color: .Some(ink(MINT)), radius: 5.0,
+                hover_bg: .Some(ink(0x305047)), pad: ui.Insets.xy(8.0, 4.0),
+                font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+            })
+            v.button_styled("timing", timing_name(mode), style, .Timing)
+            v.describe_label("Change interpolation")
+        }
+        key_arrow(mut v, "prev", "Previous keyframe", "‹", previous)
+        key_arrow(mut v, "next", "Next keyframe", "›", next)
+    }
+    if space >= 76.0 { key_strip(s, mut v) }
+}
