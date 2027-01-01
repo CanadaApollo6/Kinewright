@@ -7,7 +7,7 @@ extern service Jobs {
     fn poll() -> u64 = "kw_poll_job"
 }
 
-@derive(Copy, Eq) enum Job { Idle, Importing, Exporting(u64), Stopping }
+@derive(Copy, Eq) enum Job { Idle, Importing, Exporting(u64), Stopping(u64) }
 
 fn can_export(s: Editor) -> bool {
     s.duration > 0 && s.job == .Idle && s.gesture == .Idle && !s.closing
@@ -46,23 +46,28 @@ fn rate_label(s: Editor) -> str {
 }
 
 fn export_view(s: Editor, mut v: ui.View<Msg>) {
+    let (percent, stopping) = match s.job {
+        .Exporting(p) => (p, false)
+        .Stopping(p) => (p, true)
+        _ => return
+    }
     let bg = v.style(ui.Style { bg: .Some(ink(RAIL)) })
     let card = v.style(ui.Style { bg: .Some(ink(SHELL)), radius: 12.0, pad: ui.Insets.xy(28.0, 26.0) })
     v.col("delivery", ui.Box { w: .Fill, h: .Fill, style: bg, align: .Center, justify: .Center }) { mut v =>
-        v.key(.Escape, ui.Mods {}, if s.closing { .Cancel } else { .StopJob })
+        if !stopping { v.key(.Escape, ui.Mods {}, if s.closing { .Cancel } else { .StopJob }) }
         v.col("movie", ui.Box { w: .Fixed(500.0), style: card, gap: 15.0 }) { mut v =>
             v.row("heading", ui.Box { align: .Center }) { mut v =>
-                let heading = if s.job == .Stopping { "Cancelling…" } else if s.closing { "Cancel export?" } else { "Exporting" }
+                let heading = if stopping { "Cancelling…" } else if s.closing { "Cancel export?" } else { "Exporting" }
                 words(mut v, "title", heading, 18.0, ui.FACE_SEMIBOLD, INK)
                 v.spacer("gap", .Fill, .Fixed(1.0))
-                if s.job is .Exporting(percent) { words(mut v, "pct", "$percent%", 15.0, ui.FACE_MONO, MINT) }
+                words(mut v, "pct", "$percent%", 15.0, ui.FACE_MONO, MINT)
             }
             v.row("output", ui.Box { h: .Fixed(20.0), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
                 words(mut v, "file", s.notice, 14.0, ui.FACE_MEDIUM, INK)
             }
             v.stack("progress", ui.Box { w: .Fixed(444.0), h: .Fixed(6.0) }) { mut v =>
                 rect(mut v, 0.0, 0.0, 444.0, 6.0, WELL, 3.0)
-                if s.job is .Exporting(percent) && percent > 0 {
+                if percent > 0 {
                     rect(mut v, 0.0, 0.0, 444.0 * percent.to_f32() / 100.0, 6.0, MINT, 3.0)
                 }
             }
@@ -70,10 +75,10 @@ fn export_view(s: Editor, mut v: ui.View<Msg>) {
             words(mut v, "format", details, 12.0, ui.FACE_MEDIUM, DIM)
             v.row("actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                 v.spacer("gap", .Fill, .Fixed(1.0))
-                if s.closing && s.job != .Stopping {
+                if s.closing && !stopping {
                     button(mut v, "keep", "Keep exporting", true, false, .Cancel)
                 }
-                tool(mut v, "stop", if s.closing { "Cancel export" } else { "Cancel" }, s.job != .Stopping, .StopJob)
+                tool(mut v, "stop", if s.closing { "Cancel export" } else { "Cancel" }, !stopping, .StopJob)
             }
         }
     }

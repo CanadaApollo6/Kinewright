@@ -299,9 +299,10 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies, Library, Jobs
     let .Some(msg) = s.pending else { return true }
     s.pending = .None
     if s.job != .Idle {
+        if s.job is .Stopping(_) { return true }
         if msg is .StopJob || msg is .Deselect {
             Jobs.cancel()
-            if s.job is .Exporting(_) { s.job = .Stopping }
+            if s.job is .Exporting(percent) { s.job = .Stopping(percent) }
         }
         if msg is .Cancel { s.closing = false }
         return true
@@ -482,6 +483,7 @@ fn run() -> u8 needs { Media, Editing, Copies, Library, Jobs, ui.WindowHost } {
                 w.invalidate()
             }
             if ev.get(i).kind == ui.engine.EV_QUIT && s.job != .Idle {
+                if s.job is .Stopping(_) { continue }
                 if s.job == .Importing { Jobs.cancel() }
                 else {
                     s.closing = true

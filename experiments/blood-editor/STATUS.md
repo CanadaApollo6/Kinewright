@@ -25,7 +25,7 @@ These measurements end when Blood submits the picture. They do not measure when 
 
 ## From a rough cut to a finished project
 
-The [December comparison](../../docs/reports/2026-12-31-kinewright/report.html) shows which controls have moved to Blood. The [original roadmap](../../docs/ROADMAP-AND-WORKFLOWS.md#development-priorities) covers nine areas. Blood can already show the result of an existing grade, composite or mix through the shared renderer. Blood can export the full timeline as H.264 SDR with AAC sound. Use the original editor to change those effects or choose other delivery settings.
+The [December comparison](../../docs/reports/2026-12-31-kinewright/report.html) shows which controls have moved to Blood. The [original roadmap](../../docs/ROADMAP-AND-WORKFLOWS.md#development-priorities) covers nine areas. Blood can show an existing grade, composite or mix through the shared renderer and [export the timeline](README.md#export-a-movie) as H.264 SDR with AAC sound. Use the original editor to change those effects, work with external LUTs, 3D models or Blender scenes, or choose other delivery settings.
 
 We reopened one linked trim and move saved by Blood at `c687f466`. The two preview paths matched byte for byte on 31 sampled pictures. The mix matched the source calculation within 0.01 dBFS across 205 windows. The original engine exported the full 65.68-second edit with sound. The [native editing check](README.md#record-without-opening-a-desktop-window) covers newer commands by comparing the saved project files.
 

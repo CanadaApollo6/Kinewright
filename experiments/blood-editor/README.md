@@ -30,11 +30,11 @@ Where a compatible video lacks color tags, Blood can assume Rec. 709. For untagg
 
 ## Export a movie
 
-Click **Export** or press Ctrl+E and choose an unused filename. Blood adds `.mp4` if you leave off the extension. Export includes all unsaved edits and renders the entire timeline, even when Source is open. The monitor mute button only affects playback.
+Click **Export** or press Ctrl+E and choose an unused filename. Blood adds `.mp4` to a name like `Cut`. If the name includes a dot, include the extension yourself, as in `Cut.v2.mp4`. Export includes all unsaved edits and renders the entire timeline, even when Source is open. The monitor mute button only affects playback.
 
-The movie uses the project's size and frame rate, 8-bit SDR H.264 video and stereo AAC audio at 48 kHz. Use the original editor for other delivery settings.
+The movie uses the project's size and frame rate, 8-bit Rec.709 SDR H.264 video and stereo AAC audio at 48 kHz. Use the original editor for other delivery settings or for projects that depend on imported LUTs, 3D models or Blender scenes.
 
-Editing pauses during export. Press Esc or click **Cancel** to stop. If Blood is checking a large file, cancellation can take until that check finishes. You can try again in the same window.
+Editing pauses during export. Press Esc or click **Cancel** to stop. If Blood is checking a large file, cancellation can take until that check finishes. Closing the window during export asks whether to cancel. Either choice keeps the edit open.
 
 Blood checks the media used in the cut before and after rendering. Missing, changed or unverified footage blocks export. The finished movie appears under the chosen name only if that name is still free.
 

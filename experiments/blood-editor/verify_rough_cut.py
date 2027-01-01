@@ -13,11 +13,12 @@ def prepare(directory):
     ffmpeg = Path(__file__).resolve().parents[2] / "third_party/ffmpeg-testgen/bin/ffmpeg-testgen"
     if not ffmpeg.is_file():
         raise SystemExit("Run python3 scripts/build-ffmpeg.py --profile testgen first")
-    for name, vf, hz in [("A", "null", 317), ("B", "hflip,hue=h=120", 811)]:
+    for name, vf, left, right in [("A", "null", 317, 541), ("B", "hflip,hue=h=120", 811, 953)]:
+        stereo = f"aevalsrc=0.08*sin(2*PI*{left}*t)|0.08*sin(2*PI*{right}*t):s=48000:d=4"
         subprocess.run([
             ffmpeg, "-nostdin", "-v", "error", "-filter_threads", "1",
             "-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=4",
-            "-f", "lavfi", "-i", f"sine=f={hz}:r=48000:d=4", "-vf", vf,
+            "-f", "lavfi", "-i", stereo, "-vf", vf,
             "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-threads:v", "2", "-preset", "veryfast",
             "-g", "25", "-c:a", "aac", "-ac", "2", directory / f"{name}.mp4",
