@@ -127,12 +127,11 @@ fn preview_curve(mut s: Editor) -> bool needs { Editing } {
     let .Bending(grab) = s.gesture else { return false }
     let .Some(c) = s.inspector.curve else { return false }
     if grab.code == grab.submitted { return false }
-    if s.inspector.focus == .Gain {
-        if stored(s, .Gain) == std.i64.MIN { return false }
-    } else if s.at <= c.start || s.at >= c.end { return false }
+    let gain = s.inspector.focus == .Gain
+    if !gain && (s.at <= c.start || s.at >= c.end) { return false }
     if grab.submitted == 0 && grab.code == grab.initial { return false }
     let value = Editing.preview_timing(slot(s.inspector.focus), c.start, grab.code)
-    if value == std.i64.MIN { return false }
+    if value == std.i64.MIN && !(gain && stored(s, .Gain) == std.i64.MIN) { return false }
     let g = grab
     g.submitted = g.code
     g.value = value

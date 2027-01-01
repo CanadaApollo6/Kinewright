@@ -597,7 +597,7 @@ pub(super) fn gain_point(
     let mut keys = look.keys(parameter).to_vec();
     let mut key = look
         .key(parameter, value)
-        .ok_or("Move the playhead over the clip")?;
+        .ok_or("Keep the keyframe inside the clip")?;
     if !look.allows(parameter, value) {
         return Err(OUT_OF_RANGE.into());
     }

@@ -9,12 +9,14 @@ struct Band {
     editable: bool = false
 }
 
+@derive(Copy, Eq) enum GainHit { Line, KeyFrame, Dot }
+
 @derive(Copy, Eq) struct Fader {
     origin: ui.canvas.Pt
     unit: f32
     first: u64
     last: u64
-    keyed: bool
+    hit: GainHit
     start: Level
     point: Level
     moving: bool = false
@@ -84,7 +86,7 @@ fn hit_gain(s: Editor, p: ui.canvas.Pt, width: f32, lane: f32) -> Option<Fader> 
     let index = ((p.x - frame_x(r, low, width)) * band.bars.len().to_f32() / (frame_x(r, high, width) - frame_x(r, low, width))).to_u64()
     let bar = band.bars[std.num.min(index, band.bars.len() - 1)]
     let point = Level { at, value: bar.gain }
-    let keyed = false
+    let hit: GainHit = .Line
     let best = 36.0
     for k in band.keys {
         let dx = p.x - gain_x(r, width, k.at, left, right)
@@ -92,17 +94,20 @@ fn hit_gain(s: Editor, p: ui.canvas.Pt, width: f32, lane: f32) -> Option<Fader> 
         let distance = dx * dx + dy * dy
         if distance < best {
             best = distance
-            keyed = true
+            hit = .Dot
             point = k
         }
     }
-    if !keyed && (y - gain_y(lane, point.value)).abs() > 3.5 { return .None }
+    if hit == .Line && (y - gain_y(lane, point.value)).abs() > 3.5 { return .None }
     for k in band.keys {
         if k.at < point.at { low = k.at + 1 }
         else if k.at > point.at { high = k.at; break }
-        else { point = k }
+        else {
+            if hit == .Line { hit = .KeyFrame }
+            point = k
+        }
     }
-    .Some(Fader { origin: p, unit: width / r.span.to_f32(), first: low, last: high - 1, keyed, start: point, point })
+    .Some(Fader { origin: p, unit: width / r.span.to_f32(), first: low, last: high - 1, hit, start: point, point })
 }
 
 fn slide_gain(f: Fader, p: ui.canvas.Pt, fine: bool) -> Fader {
@@ -121,7 +126,7 @@ fn slide_gain(f: Fader, p: ui.canvas.Pt, fine: bool) -> Fader {
 }
 
 fn press_gain(mut s: Editor, grab: Fader, remove: bool) needs { Editing, Media } {
-    if remove && !grab.keyed { return }
+    if remove && grab.hit != .Dot { return }
     let f = grab
     let exact = Editing.gain_at(f.start.at)
     if exact == std.i64.MIN { return }
@@ -148,7 +153,7 @@ fn change_gain(mut s: Editor, p: ui.canvas.Pt, fine: bool, done: bool) needs { M
     let f = slide_gain(grab, p, fine)
     if done {
         s.gesture = .Idle
-        if f.keyed && f.start == f.point {
+        if f.hit != .Line && f.start == f.point {
             Editing.clear_gain_preview()
             Media.seek(f.point.at)
             return

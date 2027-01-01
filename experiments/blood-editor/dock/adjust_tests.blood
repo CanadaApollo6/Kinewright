@@ -212,15 +212,17 @@ test "the gain line leaves the handles and clip body free and clips a drag at th
     assert hit_gain(s, ui.canvas.Pt.new(7.0, line), 500.0, 35.0) == .None
     assert hit_gain(s, ui.canvas.Pt.new(120.0, line + 10.0), 500.0, 35.0) == .None
     let .Some(f) = hit_gain(s, ui.canvas.Pt.new(122.0, line), 500.0, 35.0) else { assert false; return }
-    assert f.keyed && f.start.at == 12
+    assert f.hit == .Dot && f.start.at == 12
     let .Some(rim) = hit_gain(s, ui.canvas.Pt.new(116.5, line + 3.5), 500.0, 35.0) else { assert false; return }
-    assert rim.keyed && rim.start.at == 12
+    assert rim.hit == .Dot && rim.start.at == 12
+    let .Some(wide) = hit_gain(s, ui.canvas.Pt.new(128.0, line), 500.0, 35.0) else { assert false; return }
+    assert wide.hit == .KeyFrame && wide.start.at == 12
     let moved = slide_gain(f, ui.canvas.Pt.new(244.0, line + 12.0), false)
     assert moved.point == Level { at: 21, value: -60 }
     let fine = slide_gain(moved, ui.canvas.Pt.new(124.0, line + 14.0), true)
     assert fine.point == Level { at: 12, value: -62 }
     let .Some(blank) = hit_gain(s, ui.canvas.Pt.new(180.0, line), 500.0, 35.0) else { assert false; return }
-    assert !blank.keyed && blank.first == 13 && blank.last == 21
+    assert blank.hit == .Line && blank.first == 13 && blank.last == 21
     assert slide_gain(blank, ui.canvas.Pt.new(-80.0, -200.0), false).point == Level { at: 13, value: 120 }
     assert slide_gain(blank, ui.canvas.Pt.new(500.0, 260.0), false).point == Level { at: 21, value: -600 }
     s.source = true
@@ -230,7 +232,7 @@ test "the gain line leaves the handles and clip body free and clips a drag at th
 test "a gain drag ignores click jitter, returns from both limits and can settle one frame away" {
     let origin = ui.canvas.Pt.new(100.0, 150.0)
     let start = Level { at: 20, value: 0 }
-    let grab = Fader { origin, unit: 1.0, first: 0, last: 99, keyed: true, start, point: start }
+    let grab = Fader { origin, unit: 1.0, first: 0, last: 99, hit: .Dot, start, point: start }
     let jitter = slide_gain(grab, ui.canvas.Pt.new(101.0, 149.0), false)
     assert jitter.point == start
     let up = slide_gain(jitter, ui.canvas.Pt.new(101.0, 50.0), false)

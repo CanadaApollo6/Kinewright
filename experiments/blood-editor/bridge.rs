@@ -290,6 +290,11 @@ impl Player {
         self.seek(self.position);
     }
 
+    fn show_key_edit(&mut self, at: i64) {
+        self.media.set_document(self.timeline.document().clone());
+        self.seek(at);
+    }
+
     fn switch_view(&mut self, at: i64) {
         if self.playing {
             self.media.pause();
@@ -912,8 +917,7 @@ unsafe extern "C" fn kw_retime(index: u64, from: u64, to: u64, ptr: *const u64, 
         }
         let ok = p.attempt(|t| t.move_keys(field, &frames, to - from));
         if ok && from != to {
-            p.media.set_document(p.timeline.document().clone());
-            p.seek(to);
+            p.show_key_edit(to);
         }
         ok
     }) as u64
@@ -1041,14 +1045,14 @@ pub extern "C" fn kw_preview_timing(index: u64, frame: u64, code: u64) -> i64 {
                 interpolation(code)?,
             )
             .ok()?;
-        let value = inspector::read(&doc, clip, field, p.playhead_frame())?;
+        let value = inspector::read(&doc, clip, field, p.playhead_frame());
         if field == inspector::Field::Gain {
             p.waves
                 .preview(clip, doc.clip(clip)?.audio_gain_curve.as_deref()?.clone());
-        } else {
+        } else if value.is_some() {
             p.show_adjustment(doc);
         }
-        Some(value)
+        value
     })
     .unwrap_or(i64::MIN)
 }
@@ -1111,7 +1115,11 @@ pub extern "C" fn kw_gain_point(from: u64, to: u64, level: i64, commit: u64) -> 
             p.waves.preview(clip, curve);
             return true;
         }
-        p.change_at(|_| to, |t| t.set_envelope(curve?))
+        let ok = p.attempt(|t| t.set_envelope(curve?));
+        if ok {
+            p.show_key_edit(to);
+        }
+        ok
     }) as u64
 }
 
