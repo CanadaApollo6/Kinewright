@@ -11,6 +11,7 @@ You can [make a rough cut from fresh footage](README.md#make-a-rough-cut) in the
 | Blood window | [Blood](README.md#open-on-the-desktop) supports playback, scrubbing, stepping, looping and mute. Preview a source, mark a range, choose video and audio tracks, then append, insert or overwrite. Jump between cuts and markers, zoom and pan. |
 | Timeline | [Edit linked clips](README.md#edit-a-clip) with split, trim, drag, snap, nudge, slip, roll, cut, copy, paste, delete and ripple delete. Undo and redo work across clip and marker changes. [Select and edit groups](README.md#edit-a-clip) across tracks. |
 | Projects in Blood | [Save in place or under another name](README.md#manage-projects-and-footage), recover a draft, relink footage and [manage tracks](README.md#manage-tracks). |
+| Speed and multicam | [Retime a clip](README.md#change-playback-speed) with a constant speed, ramp, hold or reverse. [Sync cameras by In marks](README.md#cut-between-cameras) and switch angles over continuous sound. Retimed clips are silent. |
 | [Inspector](README.md#adjust-picture-and-sound) | Drag, resize and rotate a shot in Program. [Animate position, scale, rotation, opacity, crop and gain](README.md#animate-a-shot). [Select, move and paste groups of keys](README.md#select-and-reuse-keys). [Shape moves](README.md#retime-a-key-or-shape-a-move) with Bézier handles. [Drag gain points over timeline waveforms](README.md#mix-on-the-timeline) and adjust fade lengths. |
 | [Finish](README.md#finish-a-cut) | Create and edit titles and captions, choose from 15 incoming transitions and adjust exposure, white balance, contrast, tonal ranges and saturation. |
 | Picture and sound | The Rust engine decodes and mixes the actual project. Blood [samples the finished SDR texture](README.md#how-the-window-draws-the-program) on the same GPU. Source frames can still need uploads. CPU and managed HDR previews use a copy. |
@@ -34,7 +35,7 @@ We reopened one linked trim and move saved by Blood at `c687f466`. The two previ
 
 The [fresh-footage check](README.md#verify-a-rough-cut) exports a 155-frame cut made from two sources before saving the project. In a separate test, we made a 20-second cut from three ranges of the Helen Hill practice footage. The original editor opened it and showed both ends of all three shots. The Blood window exported 500 frames and 20 seconds of stereo audio at 48 kHz. We checked the decoded pictures and sound against the selected ranges on an isolated software display.
 
-1. **Refine the edit.** Add speed changes and multicam tools.
+1. **Refine the edit.** Add pitch-preserving audio for speed changes, simultaneous angle previews and tools to adjust an existing camera set.
 2. **Finish and review.** Connect the Studio writer before saving Studio projects. Bring over transcript and agent edits, versions, review, advanced grading and more delivery options.
 3. **Bring over [3D models](#3d-models-in-blood).** Start with a compressed model over footage and check that the saved project opens in both editors.
 

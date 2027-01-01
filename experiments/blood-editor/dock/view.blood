@@ -129,7 +129,7 @@ fn tools(s: Editor, mut v: ui.View<Msg>, width: f32) {
 
 fn header(s: Editor, mut v: ui.View<Msg>, width: f32) {
     let style = v.style(ui.Style { bg: .Some(ink(SHELL)), pad: ui.Insets.xy(18.0, 0.0) })
-    v.row("bar", ui.Box { style, h: .Fixed(45.0), gap: 13.0, align: .Center }) { mut v =>
+    v.row("bar", ui.Box { style, h: .Fixed(45.0), gap: if width < 800.0 { 5.0 } else { 13.0 }, align: .Center }) { mut v =>
         v.stack("mark", ui.Box { w: .Fixed(18.0), h: .Fixed(20.0) }) { mut v =>
             rect(mut v, 0.0, 1.0, 4.0, 18.0, MINT, 1.5)
             rect(mut v, 6.0, 6.0, 4.0, 8.0, MINT, 1.5)
@@ -146,7 +146,8 @@ fn header(s: Editor, mut v: ui.View<Msg>, width: f32) {
             words(mut v, "name", message, 13.0, ui.FACE_MEDIUM, tone)
         }
         if available {
-            button(mut v, "finish", "Finish", s.finish.tab != .Closed, false, .Finish)
+            button(mut v, "edit", "Edit", editing_tab(s.finish.tab), false, .EditPanel)
+            button(mut v, "finish", "Finish", s.finish.tab != .Closed && !editing_tab(s.finish.tab), false, .Finish)
             button(mut v, "mix", "Tracks", s.mixer, false, .Tracks)
             button(mut v, "inspector", "Inspector", s.inspector.shown, false, .Inspect)
             button(mut v, "import", "Import…", false, false, .Import)
@@ -435,6 +436,13 @@ fn draw(s: Editor, mut v: ui.View<Msg>) {
     }
     let th = std.num.min<f32>(h * 0.33, 35.0 * s.rows.len().to_f32() + 35.0)
     v.col("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ink(RAIL)) }) }) { mut v =>
+        v.key(.Char { ch: 'r' }, ui.Mods {}, .FinishPage(.Speed))
+        v.key(.Char { ch: 'c' }, ui.Mods {}, .FinishPage(.Cameras))
+        if s.finish.tab == .Cameras {
+            for i in 1u64..10u64 {
+                v.key(.Char { ch: 48u32 + i.to_u32() }, ui.Mods {}, .Camera(.Switch(i)))
+            }
+        }
         v.key(.Char { ch: 'f' }, ui.Mods {}, .Finish)
         v.key(.Char { ch: 't' }, ui.Mods { cmd: true }, .Compose(.Title))
         v.key(.Char { ch: 't' }, ui.Mods { cmd: true, shift: true }, .Compose(.Caption))

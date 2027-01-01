@@ -4,12 +4,12 @@ import subprocess
 import time
 
 
-def finish(ui, key, expect, path):
+def make_pointer(ui, key):
     xt = c.CDLL("libXtst.so.6")
 
-    def pointer(x, y, delta=0, cancel=False):
-        def move(offset):
-            if not xt.XTestFakeMotionEvent(ui.d, 0, x + offset, y, 0):
+    def pointer(x, y, delta=0, cancel=False, dy=0):
+        def move(offset, vertical=0):
+            if not xt.XTestFakeMotionEvent(ui.d, 0, x + offset, y + vertical, 0):
                 raise SystemExit("Pointer move failed")
             ui.sync()
             time.sleep(.06)
@@ -22,12 +22,18 @@ def finish(ui, key, expect, path):
 
         move(0)
         press(1)
-        if delta:
-            move(delta // 2)
-            move(delta)
+        if delta or dy:
+            move(delta // 2, dy // 2)
+            move(delta, dy)
             if cancel:
                 key("Escape")
         press(0)
+
+    return pointer
+
+
+def finish(ui, key, expect, path):
+    pointer = make_pointer(ui, key)
 
     def type_line(text):
         for char in text:

@@ -1,0 +1,147 @@
+use crate::{Timeline, cut, timeline::SpeedEdit, with_player};
+use kinewright_core::{FrameSampling, TimeCode, angles_at};
+
+unsafe fn write_values<T: Copy>(dst: *mut T, len: u64, values: &[T]) -> u64 {
+    if dst.is_null() || !dst.is_aligned() || len < values.len() as u64 {
+        return 0;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(values.as_ptr(), dst, values.len()) };
+    values.len() as u64
+}
+
+fn speed_values(timeline: &Timeline, samples: i64) -> Option<Vec<i64>> {
+    let id = timeline.inspected()?;
+    let doc = timeline.document();
+    let clip = doc.clip(id)?;
+    let line = timeline.speed_line().ok()?;
+    let linked = cut::link_group(doc, id);
+    let muted = doc.tracks.iter().any(|track| {
+        track.clips.iter().any(|member| {
+            if !linked.contains(&member.id) || member.plays_in_real_time() {
+                return false;
+            }
+            let mut plain = member.clone();
+            plain.time_remap = None;
+            plain.speed_percent = 100;
+            doc.clip_has_sound(&plain, track.kind, true)
+        })
+    });
+    let constant = if clip.time_remap.is_none() {
+        i64::from(clip.speed_percent)
+    } else {
+        0
+    };
+    let mut values = vec![
+        constant,
+        i64::from(line.sampling() == FrameSampling::Blend),
+        i64::from(muted),
+    ];
+    for i in 0..samples {
+        let frame = i * (line.duration().0 - 1) / (samples - 1);
+        values.push(line.speed_at(TimeCode(frame)));
+    }
+    for point in line.points() {
+        values.extend([point.index as i64, point.at.0, point.before, point.after]);
+    }
+    Some(values)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kw_speed_state(samples: u64, dst: *mut i64, len: u64) -> u64 {
+    if !(2..=1024).contains(&samples) {
+        return 0;
+    }
+    with_player(|p| {
+        speed_values(&p.timeline, samples as i64)
+            .map_or(0, |values| unsafe { write_values(dst, len, &values) })
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn kw_speed_edit(action: u64, key: u64, delta: i64, value: i64) -> u64 {
+    with_player(|p| {
+        if p.job.is_some() || p.source.is_some() || key > i64::MAX as u64 {
+            return false;
+        }
+        let edit = match action {
+            0 if (10..=1000).contains(&value) => SpeedEdit::Constant(value as u32),
+            1 => SpeedEdit::Add(TimeCode(key as i64)),
+            2 => SpeedEdit::Remove(key as usize),
+            3 if (-100000..=100000).contains(&value)
+                && delta.unsigned_abs() <= p.program_end() as u64 =>
+            {
+                SpeedEdit::Move(key as usize, delta, value)
+            }
+            4 if (1..=1000000).contains(&value) => SpeedEdit::Freeze(TimeCode(key as i64), value),
+            5 => SpeedEdit::Reverse,
+            6 => SpeedEdit::Sampling(if value == 0 {
+                FrameSampling::Nearest
+            } else {
+                FrameSampling::Blend
+            }),
+            _ => return false,
+        };
+        p.change(|t| t.change_speed(edit))
+    }) as u64
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kw_camera_choices(at: u64, dst: *mut u64, len: u64) -> u64 {
+    with_player(|p| {
+        let doc = p.timeline.document();
+        let Some(set) = angles_at(doc, TimeCode(at as i64)) else {
+            return 0;
+        };
+        let mut values = Vec::with_capacity(set.angles.len() * 3);
+        for angle in set.angles {
+            let Some(index) = doc.media_pool.iter().position(|a| a.id == angle.asset) else {
+                return 0;
+            };
+            let state = if angle.showing {
+                2
+            } else {
+                u64::from(angle.source_at.is_some())
+            };
+            values.extend([angle.number as u64, index as u64, state]);
+        }
+        unsafe { write_values(dst, len, &values) }
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kw_sync_cameras(picture: u64, sound: u64, ptr: *const i64, len: u64) -> u64 {
+    with_player(|p| {
+        if p.job.is_some()
+            || p.source.is_some()
+            || ptr.is_null()
+            || !ptr.is_aligned()
+            || len as usize != p.timeline.document().media_pool.len()
+        {
+            return false;
+        }
+        let sources = unsafe { std::slice::from_raw_parts(ptr, len as usize) }
+            .iter()
+            .enumerate()
+            .filter(|(_, mark)| **mark >= 0)
+            .map(|(i, &mark)| (i, TimeCode(mark)))
+            .collect::<Vec<_>>();
+        let start = p.program_end();
+        p.change_at(
+            |_| start,
+            |t| t.append_cameras(&sources, picture as usize, sound as usize),
+        )
+    }) as u64
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn kw_switch_camera(at: u64, number: u64, whole: u64) -> u64 {
+    with_player(|p| {
+        p.job.is_none()
+            && p.source.is_none()
+            && at < p.program_end() as u64
+            && p.change_at(
+                |_| at as i64,
+                |t| t.switch_camera(TimeCode(at as i64), number as usize, whole != 0),
+            )
+    }) as u64
+}

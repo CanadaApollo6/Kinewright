@@ -14,6 +14,7 @@ mod projects;
 mod relink;
 mod source;
 mod surface;
+mod tempo;
 mod timeline;
 mod waveforms;
 

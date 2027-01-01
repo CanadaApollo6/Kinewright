@@ -42,6 +42,11 @@ extern service Media {
 }
 
 extern service Editing {
+    fn speed_state(samples: u64, mut dst: [i64]) -> u64 = "kw_speed_state"
+    fn speed_edit(action: u64, key: u64, delta: i64, value: i64) -> u64 = "kw_speed_edit"
+    fn camera_choices(at: u64, mut dst: [u64]) -> u64 = "kw_camera_choices"
+    fn sync_cameras(picture: u64, sound: u64, marks: [i64]) -> u64 = "kw_sync_cameras"
+    fn switch_camera(at: u64, number: u64, whole: u64) -> u64 = "kw_switch_camera"
     fn title_text(mut dst: [u8]) -> u64 = "kw_title_text"
     fn title_style(field: u64) -> i64 = "kw_title_style"
     fn write_text(at: u64, duration: u64, preset: u64, text: [u8]) -> u64 = "kw_write_text"
@@ -112,6 +117,7 @@ extern service Projects {
     Delete, RippleDelete, Cut, Copy, Paste, Append, AddMarker, RemoveMarker, Undo, Redo
 }
 enum Msg {
+    EditPanel, Camera(CameraAction), Rate(RateAction), GrabSpeed(SpeedDrag), DragSpeed(ui.canvas.Pt, bool),
     Finish, FinishPage(FinishTab), Compose(TextMode), Typed(u64, str), AddLine, RemoveLine(u64), Write, TextLength(i64),
     StyleText(u64, u64), Transition(u64, u64), Look(u64, i64), ResetLook,
     GrabColor(u64, f32), ChangeColor(f32, bool, bool)
@@ -139,6 +145,7 @@ struct Segment { lane: u64, start: u64, span: u64, label: str, group: u64 = 0, p
     Bending(CurveDrag)
     Mixing(Fader)
     Grading(ColorDrag)
+    Ramping(SpeedDrag)
     Panning(f32)
     Armed(Grab, bool)
     Moving(Grab, DropTarget, f32)
@@ -152,6 +159,8 @@ struct Editor {
     den: u64
     rows: Vec<Lane> = []
     mixer: bool = false
+    speed: SpeedPanel = SpeedPanel {}
+    cameras: Cameras = Cameras {}
     finish: Finishing = Finishing {}
     track_page: u64 = 0
     segments: Vec<Segment>
@@ -319,9 +328,14 @@ fn refresh_bin(mut s: Editor) needs { Library } {
     let bin = read_bin()
     bin.shown = s.bin.shown
     let count = std.num.min(s.bin.assets.len(), bin.assets.len())
-    for i in 0u64..count { bin.takes.set(i, s.bin.takes[i]) ?? () }
+    for i in 0u64..count {
+        let take = s.bin.takes[i]
+        if bin.assets[i].missing { take.picked = false }
+        bin.takes.set(i, take) ?? ()
+    }
     if bin.assets.len() > 0 { bin.current = std.num.min(s.bin.current, bin.assets.len() - 1) }
     s.bin = move bin
+    sync_roles(mut s)
 }
 
 fn refresh(mut s: Editor) needs { Media, Editing, Library } {
@@ -401,7 +415,7 @@ fn drag(mut s: Editor, x: f32, snap: bool) {
 
 fn release(mut s: Editor, x: f32, snap: bool) needs { Editing, Media, Library } {
     drag(mut s, x, snap)
-    if s.gesture is .Adjusting(_) || s.gesture is .Retiming(_) || s.gesture is .Boxing(_) || s.gesture is .Bending(_) || s.gesture is .Mixing(_) || s.gesture is .Grading(_) { return }
+    if s.gesture is .Adjusting(_) || s.gesture is .Retiming(_) || s.gesture is .Boxing(_) || s.gesture is .Bending(_) || s.gesture is .Mixing(_) || s.gesture is .Grading(_) || s.gesture is .Ramping(_) { return }
     let gesture = s.gesture
     s.gesture = .Idle
     match gesture {
@@ -422,7 +436,7 @@ fn release(mut s: Editor, x: f32, snap: bool) needs { Editing, Media, Library } 
             if resume { Media.play() }
         }
         .Scrub(resume) => if resume { Media.play() }
-        .Idle | .Panning(_) | .Adjusting(_) | .Retiming(_) | .Boxing(_) | .Bending(_) | .Mixing(_) | .Grading(_) => {}
+        .Idle | .Panning(_) | .Adjusting(_) | .Retiming(_) | .Boxing(_) | .Bending(_) | .Mixing(_) | .Grading(_) | .Ramping(_) => {}
     }
 }
 
@@ -448,6 +462,7 @@ fn dispatch(mut s: Editor, msg: Msg) -> bool needs { Media, Editing, Projects, L
             .SourceSeek(_, _) if s.source => {}
             .Overview(_, _) if s.gesture is .Panning(_) => {}
             .SlideKey(_, _) if s.gesture is .Retiming(_) || s.gesture is .Boxing(_) => {}
+            .DragSpeed(_, _) if s.gesture is .Ramping(_) => {}
             .ChangeColor(_, _, _) if s.gesture is .Grading(_) => {}
             .ChangeGain(_, _, _) if s.gesture is .Mixing(_) => {}
             .Bend(_, _) if s.gesture is .Bending(_) => {}
@@ -480,6 +495,14 @@ fn dispatch(mut s: Editor, msg: Msg) -> bool needs { Media, Editing, Projects, L
         }
     }
     match msg {
+        .EditPanel => open_finish(mut s, if editing_tab(s.finish.tab) { .Closed } else { .Speed })
+        .Camera(action) => camera_input(mut s, action)
+        .Rate(action) => change_rate(mut s, action)
+        .GrabSpeed(grab) => {
+            if s.playing { Media.seek(s.at) }
+            s.gesture = .Ramping(grab)
+        }
+        .DragSpeed(point, done) => drag_speed(mut s, point, done)
         .Finish | .FinishPage(_) | .Compose(_) | .StyleText(_, _) | .Transition(_, _)
         | .Look(_, _) | .ResetLook | .GrabColor(_, _) | .ChangeColor(_, _, _) => finishing_input(mut s, msg)
         .Write | .Typed(_, _) | .AddLine | .RemoveLine(_) | .TextLength(_) => {}
@@ -785,6 +808,7 @@ fn run() -> u8 needs { Media, Editing, Projects, Library, Jobs, ui.WindowHost } 
                 if msg is .Save || msg is .SaveAs || msg is .Switch(_) || msg is .Discard || msg is .Recovery(_) { let _ = sh.set_title("Kinewright   /   ${s.project}   ·   Blood") }
                 if !(msg is .Browse(.Toggle)) { start = false }
                 if msg is .Save || msg is .SaveAs || msg is .Switch(_) || msg is .Discard || msg is .Recovery(_) || msg is .Files || msg is .Cancel { break }
+                if msg is .EditPanel || msg is .Camera(_) || msg is .Rate(_) || msg is .DragSpeed(_, true) { break }
                 if msg is .Finish || msg is .FinishPage(_) || msg is .Compose(_) || msg is .Write
                     || msg is .AddLine || msg is .RemoveLine(_) || msg is .TextLength(_) || msg is .StyleText(_, _) || msg is .Transition(_, _)
                     || msg is .ChangeColor(_, _, true) || msg is .Look(_, _) || msg is .ResetLook { break }

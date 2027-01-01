@@ -1,7 +1,9 @@
+mod cameras;
 mod files;
 mod grade;
 mod lettering;
 mod recovery;
+mod speed;
 mod tracks;
 mod transitions;
 
@@ -24,6 +26,7 @@ use crate::{
 };
 
 pub(super) use recovery::{Pending, pending, recovery_directory};
+pub(super) use speed::SpeedEdit;
 
 pub(super) struct Segment {
     id: ClipId,

@@ -59,3 +59,26 @@ test "paddles reach a partial final page and resizing keeps the source in view" 
     assert bin.current == 49
     assert bin_page(bin, 404.4) == (22, 33, 44)
 }
+
+test "camera choices follow picked sources and survive losing the sound source" {
+    let s = Editor {
+        project: "", width: 1920, height: 1080, duration: 0, num: 25, den: 1,
+        segments: [], image: ui.ImageId.none()
+    }
+    for kind in [1u64, 3u64, 2u64] {
+        s.bin.assets.push(Asset { name: "Take", kind })
+        s.bin.takes.push(Take { start: 12 })
+    }
+    choose_sources(mut s, 0, .Pick(0))
+    choose_sources(mut s, 1, .Pick(1))
+    choose_sources(mut s, 2, .Pick(2))
+    assert camera_count(s.bin) == 2 && s.cameras.picture == 0 && s.cameras.sound == 1
+    choose_sources(mut s, 2, .Sound(2))
+    assert s.cameras.sound == 2
+    s.bin.takes = [s.bin.takes[0], s.bin.takes[1]]
+    s.bin.assets = [Asset { name: "A", kind: 1 }, Asset { name: "B", kind: 3 }]
+    sync_roles(mut s)
+    assert s.cameras.sound == 1 && s.bin.takes[1].start == 12
+    choose_sources(mut s, 0, .Pick(0))
+    assert s.cameras.picture == 1 && camera_count(s.bin) == 1
+}

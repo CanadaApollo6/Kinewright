@@ -76,10 +76,11 @@ def rmse(x, y):
     return math.sqrt((math.sumprod(x, x) + math.sumprod(y, y) - 2 * math.sumprod(x, y)) / len(x))
 
 
-def check_pictures(pictures, sources):
+def check_pictures(pictures, sources, plan=PLAN):
+    assert len(pictures) == len(plan)
     edges = (0, PIXELS, PIXELS * 5 // 4, PIXELS * 3 // 2)
     worst = 0
-    for i, (name, index) in enumerate(PLAN):
+    for i, (name, index) in enumerate(plan):
         got, want = pictures[i], sources[name][0][index]
         errors = [rmse(got[a:b], want[a:b]) for a, b in zip(edges, edges[1:])]
         assert max(errors) < 5, (i, name, index, errors)

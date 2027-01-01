@@ -228,6 +228,10 @@ def edit(ui, path, mode):
         expect(result, "Return", timeout=60)
         ui.wait(lambda ws: chooser not in ws and not ui.save_dialogs(ws, title), "Dialog remained open")
 
+    if mode == "tempo":
+        from verify_tempo import tempo
+        tempo(ui, key, expect, choose, path)
+        return
     if mode == "finish":
         from verify_finishing import finish
         finish(ui, key, expect, path)
@@ -328,10 +332,13 @@ if __name__ == "__main__":
         prepare(project.parent)
     elif sys.argv[1:] == ["check"]:
         check(project)
+    elif sys.argv[1:] == ["tempo-check"]:
+        from verify_tempo import check_export
+        check_export(project.parent)
     elif sys.argv[1:] == ["finish-check"]:
         from verify_finishing import check_movie
         check_movie(project.with_name("master.mp4"))
-    elif sys.argv[1:] in (["finish"], ["finish-export"], ["edit"], ["projects"], ["recover"], ["close"]):
+    elif sys.argv[1:] in (["tempo"], ["finish"], ["finish-export"], ["edit"], ["projects"], ["recover"], ["close"]):
         ui = Display()
         try:
             if sys.argv[1] != "close":

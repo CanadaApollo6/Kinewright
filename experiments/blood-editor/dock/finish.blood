@@ -1,7 +1,9 @@
 namespace dock
 
 const FINISH_WIDTH: f32 = 326.0
-@derive(Copy, Eq) enum FinishTab { Closed, Text, Transition, Color }
+@derive(Copy, Eq) enum FinishTab { Closed, Text, Transition, Color, Speed, Cameras, Sync }
+
+fn editing_tab(tab: FinishTab) -> bool { tab == .Speed || tab == .Cameras || tab == .Sync }
 @derive(Copy, Eq) enum TextMode { Idle, Title, Caption, Rewrite }
 
 struct Finishing {
@@ -21,6 +23,8 @@ fn read_finishing(mut s: Editor) needs { Editing } {
     s.finish.style = []
     s.finish.grade = []
     s.finish.transition = -1
+    if s.finish.tab == .Cameras { read_cameras(mut s); return }
+    if s.finish.tab == .Speed { read_speed(mut s); return }
     if s.finish.tab == .Closed || s.selected == 0 { return }
     match s.finish.tab {
         .Text => {
@@ -44,7 +48,7 @@ fn read_finishing(mut s: Editor) needs { Editing } {
                 for i in 0u64..10u64 { s.finish.grade.push(dst[i]) }
             }
         }
-        .Closed => {}
+        .Closed | .Speed | .Cameras | .Sync => {}
     }
 }
 
@@ -61,7 +65,7 @@ fn open_finish(mut s: Editor, page: FinishTab) needs { Editing, Media } {
 
 fn finishing_input(mut s: Editor, msg: Msg) needs { Editing, Media, Library } {
     match msg {
-        .Finish => open_finish(mut s, if s.finish.tab == .Closed { .Text } else { .Closed })
+        .Finish => open_finish(mut s, if s.finish.tab == .Closed || editing_tab(s.finish.tab) { .Text } else { .Closed })
         .FinishPage(page) => open_finish(mut s, page)
         .Compose(_) => {
             open_finish(mut s, .Text)
@@ -105,11 +109,17 @@ fn finish_panel(s: Editor, mut v: ui.View<Msg>, height: f32) {
     v.col("finish-panel", ui.Box { w: .Fixed(FINISH_WIDTH), h: .Fixed(height), style }) { mut v =>
         let page = s.finish.tab
         v.row("tabs", ui.Box { h: .Fixed(44.0), gap: 6.0, align: .Center }) { mut v =>
-            button(mut v, "text", "Text", page == .Text, false, .FinishPage(.Text))
-            button(mut v, "transition", "Transition", page == .Transition, false, .FinishPage(.Transition))
-            button(mut v, "color", "Color", page == .Color, false, .FinishPage(.Color))
+            if editing_tab(page) {
+                button(mut v, "speed", "Speed", page == .Speed, false, .FinishPage(.Speed))
+                button(mut v, "cams", "Cameras", page == .Cameras, false, .FinishPage(.Cameras))
+                button(mut v, "sync", "Sync by In", page == .Sync, false, .FinishPage(.Sync))
+            } else {
+                button(mut v, "text", "Text", page == .Text, false, .FinishPage(.Text))
+                button(mut v, "transition", "Transition", page == .Transition, false, .FinishPage(.Transition))
+                button(mut v, "color", "Color", page == .Color, false, .FinishPage(.Color))
+            }
         }
-        if s.selected != 0 && height >= 300.0 {
+        if page != .Cameras && page != .Sync && s.selected != 0 && height >= 300.0 {
             v.row("clip", ui.Box { h: .Fixed(28.0), align: .Center }) { mut v =>
                 words(mut v, "name", ui.tokens.fit(s.segments[s.selected - 1].label, 36, .Middle), 12.0, ui.FACE_SEMIBOLD, DIM)
             }
@@ -118,6 +128,9 @@ fn finish_panel(s: Editor, mut v: ui.View<Msg>, height: f32) {
             .Text => v.scroll("text-controls", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v => text_tools(s, mut v) }
             .Transition => v.scroll("transition-controls", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v => transition_tools(s, mut v) }
             .Color => v.scroll("color-controls", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v => grade_controls(s, mut v) }
+            .Speed => v.scroll("speed-controls", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v => speed_panel(s, mut v) }
+            .Cameras => v.scroll("cameras", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v => camera_panel(s, mut v) }
+            .Sync => v.scroll("sync-setup", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v => sync_panel(s, mut v) }
             .Closed => {}
         }
     }

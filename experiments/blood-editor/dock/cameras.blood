@@ -1,0 +1,138 @@
+namespace dock
+
+@derive(Copy, Eq) enum CameraAction { Pick(u64), Picture(u64), Sound(u64), Append, Mode(bool), Switch(u64) }
+@derive(Copy, Eq) struct Angle { number: u64, asset: u64, ready: bool, showing: bool }
+
+struct Cameras {
+    angles: Vec<Angle> = []
+    whole: bool = false
+    picture: u64 = std.u64.MAX
+    sound: u64 = std.u64.MAX
+}
+
+fn read_cameras(mut s: Editor) needs { Editing } {
+    s.cameras.angles = []
+    let size = s.bin.assets.len() * 3
+    if size == 0 { return }
+    let data = std.buf.filled<u64>(size, 0)
+    let out = std.buf.slice_mut<u64>(mut data, 0, size)
+    let used = Editing.camera_choices(s.at, mut out)
+    for i in 0u64..(used / 3) {
+        let n = i * 3
+        let state = out[n + 2]
+        s.cameras.angles.push(Angle { number: out[n], asset: out[n + 1], ready: state == 1, showing: state == 2 })
+    }
+}
+
+fn camera_count(bin: Bin) -> u64 {
+    let count = 0u64
+    for i in 0u64..bin.takes.len() {
+        if bin.takes[i].picked && bin.assets[i].kind != 2 { count += 1 }
+    }
+    count
+}
+
+fn choose_sources(mut s: Editor, index: u64, action: CameraAction) {
+    if index >= s.bin.assets.len() || s.bin.assets[index].missing { return }
+    let take = s.bin.takes[index]
+    if action is .Pick(_) { take.picked = !take.picked }
+    else if !take.picked { return }
+    s.bin.takes.set(index, take) ?? ()
+    if action is .Picture(_) { s.cameras.picture = index }
+    if action is .Sound(_) { s.cameras.sound = index }
+    sync_roles(mut s)
+}
+
+fn sync_roles(mut s: Editor) {
+    let pic = s.cameras.picture
+    let sound = s.cameras.sound
+    if pic >= s.bin.takes.len() || !s.bin.takes[pic].picked { s.cameras.picture = std.u64.MAX }
+    if sound >= s.bin.takes.len() || !s.bin.takes[sound].picked { s.cameras.sound = std.u64.MAX }
+    for i in 0u64..s.bin.assets.len() {
+        if !s.bin.takes[i].picked { continue }
+        let kind = s.bin.assets[i].kind
+        if s.cameras.picture == std.u64.MAX && kind != 2 { s.cameras.picture = i }
+        if s.cameras.sound == std.u64.MAX && kind != 1 { s.cameras.sound = i }
+    }
+}
+
+fn camera_input(mut s: Editor, action: CameraAction) needs { Editing, Media, Library } {
+    if s.finish.tab == .Cameras {
+        if action is .Mode(whole) { s.cameras.whole = whole }
+        if action is .Switch(number) {
+            for angle in s.cameras.angles {
+                if angle.number == number && angle.ready {
+                    let result = Editing.switch_camera(s.at, number, if s.cameras.whole { 1u64 } else { 0u64 })
+                    finish_edit(mut s, result)
+                    return
+                }
+            }
+        }
+        return
+    }
+    if s.finish.tab != .Sync { return }
+    match action {
+        .Pick(i) => choose_sources(mut s, i, action)
+        .Picture(i) => choose_sources(mut s, i, action)
+        .Sound(i) => choose_sources(mut s, i, action)
+        .Append => {
+            let marks = Vec.new<i64>()
+            for take in s.bin.takes { marks.push(if take.picked { take.start.to_i64() } else { -1i64 }) }
+            let ok = Editing.sync_cameras(s.cameras.picture, s.cameras.sound, marks.view_of())
+            if ok == 1 { s.finish.tab = .Cameras; s.cameras.whole = false }
+            finish_edit(mut s, ok)
+        }
+        _ => {}
+    }
+}
+
+fn camera_panel(s: Editor, mut v: ui.View<Msg>) {
+    if s.cameras.angles.len() == 0 {
+        words(mut v, "empty", "No synced cameras here", 13.0, ui.FACE_MEDIUM, DIM)
+        button(mut v, "sync", "Sync by In", false, true, .FinishPage(.Sync))
+        return
+    }
+    v.row("mode", ui.Box { h: .Fixed(38.0), gap: 6.0, align: .Center }) { mut v =>
+        button(mut v, "cut", "Cut here", !s.cameras.whole, false, .Camera(.Mode(false)))
+        button(mut v, "whole", "Whole shot", s.cameras.whole, false, .Camera(.Mode(true)))
+    }
+    for angle in s.cameras.angles {
+        let n = angle.number
+        let name = ui.tokens.fit(s.bin.assets[angle.asset].name, 23, .Middle)
+        v.row("cam$n", ui.Box { h: .Fixed(34.0), gap: 5.0, align: .Center }) { mut v =>
+            tool(mut v, "switch", "$n   $name", angle.ready, .Camera(.Switch(n)))
+            v.spacer("gap", .Fill, .Fixed(1.0))
+            if angle.showing { words(mut v, "live", "On air", 12.0, ui.FACE_SEMIBOLD, MINT) }
+            else if !angle.ready { words(mut v, "gap-label", "Gap", 12.0, ui.FACE_MEDIUM, DIM) }
+        }
+    }
+}
+
+fn sync_panel(s: Editor, mut v: ui.View<Msg>) {
+    let count = camera_count(s.bin)
+    let ready = count >= 2 && s.cameras.sound < s.bin.assets.len() && s.cameras.picture < s.bin.assets.len()
+    v.row("actions", ui.Box { h: .Fixed(38.0), align: .Center }) { mut v =>
+        words(mut v, "summary", "$count cameras", 13.0, ui.FACE_SEMIBOLD, INK)
+        v.spacer("gap", .Fill, .Fixed(1.0))
+        tool(mut v, "append", "Add to end", ready, .Camera(.Append))
+    }
+    for i in 0u64..s.bin.assets.len() {
+        let asset = s.bin.assets[i]
+        if asset.kind < 1 || asset.kind > 3 { continue }
+        let take = s.bin.takes[i]
+        v.row("asset$i", ui.Box { h: .Fixed(32.0), align: .Center, gap: 4.0 }) { mut v =>
+            let tag = if take.picked { "✓" } else { "+" }
+            let name = ui.tokens.fit(asset.name, 19, .Middle)
+            if asset.missing { words(mut v, "offline", "$name   Offline", 12.0, ui.FACE_MEDIUM, DIM) }
+            else { button(mut v, "pick", "$tag  $name", take.picked, false, .Camera(.Pick(i))) }
+            v.spacer("gap", .Fill, .Fixed(1.0))
+            words(mut v, "in", "In ${take.start}", 11.0, ui.FACE_MONO, DIM)
+        }
+        if take.picked && !asset.missing {
+            v.row("roles$i", ui.Box { h: .Fixed(31.0), align: .Center, gap: 4.0 }) { mut v =>
+                if asset.kind != 2 { button(mut v, "video", "Picture", s.cameras.picture == i, false, .Camera(.Picture(i))) }
+                if asset.kind != 1 { button(mut v, "audio", "Sound", s.cameras.sound == i, false, .Camera(.Sound(i))) }
+            }
+        }
+    }
+}

@@ -4,6 +4,7 @@ namespace dock
 @derive(Copy, Eq) enum Placement { Append, Insert, Overwrite }
 
 @derive(Copy, Eq) struct Take {
+    picked: bool = false
     cursor: u64 = 0
     start: u64 = 0
     end: u64 = 0

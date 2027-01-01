@@ -76,6 +76,9 @@ To change which frames play inside a clip, select it and press **,** or **.** to
 | Ctrl+Up, Ctrl+Down | Jump to the previous or next marker. |
 | B | Show or hide Media. |
 | P | Show or hide the Inspector. |
+| R | Open Speed for the selected clip. |
+| C | Open Cameras at the playhead. |
+| 1–9 | Choose an available angle in Cameras. |
 | Shift+Left, Shift+Right | Nudge the selected keys one frame while paused in Motion, Crop, Audio or Curve. With no keys selected, nudge the key at the playhead. |
 | [ and ], A | Select the previous or next file, then append the full file with Media open. |
 | Alt+Left, Alt+Right | Move the selected clip and its linked clips one frame earlier or later. |
@@ -102,6 +105,23 @@ Edits pause playback. A trim leaves a gap. A move keeps linked clips together an
 
 The clipboard belongs to the open project. Pasting keeps the original tracks and refuses to overwrite another clip. Ripple delete follows track sync locks and refuses a shift that would separate linked clips. Choose disjoint shots or matching spans for ripple delete. Deleting the last clip keeps the media available for another cut.
 
+
+## Change playback speed
+
+Select a timeline clip and press **R** or choose **Edit → Speed**. Pick a constant speed or use **−** and **+** to step from 10% to 1000%. A constant speed replaces the existing curve. **Reverse** plays the pictures in the opposite order. **Hold 1s** inserts a freeze at the playhead.
+
+To build a ramp, click the graph and choose **Add point** at the start and end of the speed change. Drag a diamond sideways to move it in time or vertically to change its speed. Release to commit one edit or press **Esc** to cancel. Click a diamond or use **Previous** and **Next** to step through the points, adjust one by a frame or a percentage point, or remove it. At a jump, the control changes the speed after the point. **Blend** mixes adjacent source frames between samples.
+
+**Retimed audio is silent.** Even adding a point at 100% puts a clip into remap mode. Choose constant **100%** to return to normal playback. Changing the speed of a linked picture also changes its linked audio timing. A longer clip can push later clips and markers forward. A shorter clip can leave a gap. Blood refuses changes that split a shared linked cut or move overlapping members of a camera set apart.
+
+## Cut between cameras
+
+1. Open each source in **Media**. Press **I** on a common event, such as a clap. Without a mark, Blood uses frame zero.
+2. Press **C** and open **Sync by In**. Pick at least two cameras with **+**. Choose one opening **Picture** and one **Sound** source. Sound can come from a camera or a separate recording.
+3. Click **Add to end**. The marks align the recordings. The first video and audio tracks get the opening angle and continuous sound, including footage before the marks.
+4. Put the playhead on the cut. In **Cameras**, click an angle or press **1–9**. **Cut here** switches from this frame on. **Whole shot** replaces the angle back to the start of the shot. Both pause playback and leave the sound alone.
+
+**Gap** means that camera has no picture at this time. Switch angles before retiming a shot. An existing set can be reused with the same sources and relative offsets. To correct a new set, undo its placement and change the marks before adding it again.
 
 ## Finish a cut
 
@@ -223,6 +243,8 @@ Build the fixture tools with `python3 scripts/build-ffmpeg.py --profile testgen`
 The check generates two H.264 sources with sound. It imports them with `--new`, plays the first shot through to the end, places the next shot with Overwrite, repeats the edit after Undo and inserts a middle shot. After Undo and Redo, it opens Source and exports the unsaved timeline through the GTK file chooser. It saves and reopens the project in Blood, then verifies the media fingerprints, frame ranges and linked tracks. It decodes `master.mp4` and checks the pictures and sound against the three selected source ranges. The test's paths under `/out` belong to its private filesystem.
 
 ### Verify editing
+
+Run `./experiments/blood-editor/record --release --verify-tempo` to sync two cameras five frames apart, cut between them, replace a shot and edit linked speed points. The check exercises Undo and Redo, reopens the saved cut, then decodes the export. It checks the angle change, double-speed reverse playback, one-second freeze, uninterrupted camera sound and silence on the retimed clip.
 
 Run `./experiments/blood-editor/record --release --verify-finishing` to edit two overlapping solid colors. The check changes the transition and exposure, cancels a drag, undoes and redoes a grade, types a multiline title and restyles a caption. It reopens the saved project, exports from that session and checks the decoded colors and text placement.
 
