@@ -277,7 +277,7 @@ fn moves_with_selection(s: Editor, i: u64, grip: Grip) -> bool {
 
 fn drag_preview(s: Editor, mut v: ui.View<Msg>, lane: f32, r: FrameRange, w: f32, height: f32) {
     let .Moving(grab, target, _) = s.gesture else { return }
-    let primary = s.segments[s.selected - 1]
+    let origin = s.segments[grab.hit - 1].start
     for i in 0u64..s.segments.len() {
         let c = s.segments[i]
         if !moves_with_selection(s, i, grab.grip) { continue }
@@ -286,8 +286,7 @@ fn drag_preview(s: Editor, mut v: ui.View<Msg>, lane: f32, r: FrameRange, w: f32
             .Start => (target.at, c.start + c.span)
             .End => (c.start, target.at)
             .Body => {
-                let moved = if target.at >= primary.start { c.start + (target.at - primary.start) }
-                    else { c.start - (primary.start - target.at) }
+                let moved = moved_start(c.start, origin, target.at)
                 (moved, moved + c.span)
             }
         }
@@ -312,21 +311,19 @@ fn drag_preview(s: Editor, mut v: ui.View<Msg>, lane: f32, r: FrameRange, w: f32
 }
 
 fn timeline(s: Editor, mut v: ui.View<Msg>, width: f32, height: f32) {
-    let lanes = std.num.max<u64>(1u64, s.lanes.len())
+    let lanes = std.num.max<u64>(1u64, s.rows.len())
     let lane = (height - RULER - 7.0) / lanes.to_f32()
     let w = width - HEAD - 15.0
     let r = visible(s.viewport, s.duration)
     let style = v.style(ui.Style { bg: .Some(ink(RAIL)), clip_children: true })
     v.row("edit", ui.Box { style, h: .Fixed(height) }) { mut v =>
         v.stack("heads", ui.Box { w: .Fixed(HEAD), h: .Fill }) { mut v =>
-            let audio = 0u64; let video = 0u64
-            for i in 0u64..s.lanes.len() {
+            for i in 0u64..s.rows.len() {
                 let y = RULER + lane * i.to_f32()
-                if s.lanes[i] { audio += 1 } else { video += 1 }
-                let key = if s.lanes[i] { "A$audio" } else { "V$video" }
-                let color = if s.lanes[i] { MINT } else { 0xC3CEED }
                 if lane > 12.0 {
                     let flags = s.rows[i]
+                    let key = lane_name(flags)
+                    let color = if flags.audio { MINT } else { 0xC3CEED }
                     let lock = if flags.locked { "L" } else { "" }
                     let mute = if flags.mute { "M" } else { "" }
                     let solo = if flags.solo { "S" } else { "" }
@@ -336,7 +333,7 @@ fn timeline(s: Editor, mut v: ui.View<Msg>, width: f32, height: f32) {
         }
         v.stack("tracks", ui.Box { w: .Fixed(w), h: .Fill, style }) { mut v =>
             ruler(s, mut v, r, w)
-            for i in 0u64..s.lanes.len() {
+            for i in 0u64..s.rows.len() {
                 rect(mut v, 0.0, RULER + lane * i.to_f32() + 1.0, w, lane - 2.0, 0x1F2027, 3.0)
             }
             for i in 0u64..s.segments.len() {
@@ -349,7 +346,7 @@ fn timeline(s: Editor, mut v: ui.View<Msg>, width: f32, height: f32) {
                     rect(mut v, x, y, std.num.max<f32>(1.0, width - 1.5), lane - 2.0, 0x353943, 3.0)
                     continue
                 }
-                let (color, stripe) = if s.lanes[c.lane] { (0x20534Fu32, 0x5AB7A5u32) }
+                let (color, stripe) = if s.rows[c.lane].audio { (0x20534Fu32, 0x5AB7A5u32) }
                     else if c.lane == 0 { (0x324F7Fu32, 0x8DB6F3u32) }
                     else if c.lane % 2 == 1 { (0x594679u32, 0xB19AE7u32) }
                     else { (0x614559u32, 0xDE9BB8u32) }
@@ -401,8 +398,7 @@ fn timeline(s: Editor, mut v: ui.View<Msg>, width: f32, height: f32) {
                 let p = ui.canvas.Pt.new(e.x, e.y)
                 let row = (e.y - RULER) / lane
                 let hit = if row >= 0.0 && (e.mods.cmd || e.mods.shift) { segment_at(s.segments, row.to_u64(), pick_frame(r, e.x, e.rect.w)) } else { 0u64 }
-                if hit != 0 && e.mods.shift { .Send(.ToggleClip(hit)) }
-                else if hit_gain(s, p, e.rect.w, lane) is .Some(grab) { .Send(.GrabGain(grab, e.mods.cmd)) }
+                if hit_gain(s, p, e.rect.w, lane) is .Some(grab) { .Send(.GrabGain(grab, e.mods.cmd)) }
                 else if hit != 0 { .Send(.ToggleClip(hit)) }
                 else { .Send(.Press(e.x, e.rect.w, row)) }
             }
@@ -427,7 +423,7 @@ fn draw(s: Editor, mut v: ui.View<Msg>) {
         export_view(s, mut v)
         return
     }
-    let th = std.num.min<f32>(h * 0.33, 35.0 * s.lanes.len().to_f32() + 35.0)
+    let th = std.num.min<f32>(h * 0.33, 35.0 * s.rows.len().to_f32() + 35.0)
     v.col("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ink(RAIL)) }) }) { mut v =>
         v.key(.Space, ui.Mods {}, .Toggle)
         v.key(.Left, ui.Mods {}, .Back)

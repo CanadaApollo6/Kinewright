@@ -16,7 +16,8 @@ test "source marks include the displayed frame and reset only a crossed mark" {
 test "source routing remembers a sound-only take without losing the destination" {
     let s = Editor {
         project: "", width: 1920, height: 1080, duration: 80, num: 25, den: 1,
-        lanes: [false, false, true, true], segments: [], image: ui.ImageId.none(),
+        rows: [Lane { id: 2, audio: false }, Lane { id: 1, audio: false },
+               Lane { id: 3, audio: true }, Lane { id: 4, audio: true }], segments: [], image: ui.ImageId.none(),
         source: true, at: 40
     }
     s.bin.shown = true

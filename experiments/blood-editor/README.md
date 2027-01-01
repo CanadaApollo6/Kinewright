@@ -50,19 +50,19 @@ Blood checks for unsaved changes every two seconds between gestures. It keeps a 
 
 ## Manage tracks
 
-Click **Tracks** or press T. Add video or audio tracks, move a track up or down, or remove an empty track. Keep at least one track. **Mute** and **Solo** change the project mix, including exports. **Lock** blocks clip edits for the current session, including edits to a linked partner on another track. You can still change the mix, reorder tracks and use Undo and Redo.
+Click **Tracks** or press T. Add video or audio tracks, move a track within its section, or remove an empty track. The top video track appears in front of the others. Keep at least one track. **Mute** and **Solo** change the project mix, including exports. **Lock** blocks clip edits for the current session, including edits to a linked partner on another track. You can still change the mix, reorder tracks and use Undo and Redo.
 
 ## Edit a clip
 
 In Program, press Space to pause playback. Click a clip to select it. Click the ruler to move the playhead without changing the selection. Use Left and Right to step to the exact frame.
 
-Shift-click to add or remove a clip and its linked partners. Press Ctrl+A to select all clips outside the keyframe editor. Move, nudge, slip, copy, cut or delete the group in one undoable edit. Split cuts selected clips under the playhead. Trim and roll one shot at a time. The Inspector edits the primary clip.
+Shift-click to add or remove a clip and its linked partners. Click one clip to select just that shot, or drag any selected clip to move the group. Press Ctrl+A to select all clips outside the keyframe editor. Move, nudge, slip, copy, cut or delete the group in one undoable edit. Split cuts selected clips under the playhead. Trim and roll one shot at a time. The Inspector edits the primary clip.
 
 Use **+** or **−** to zoom around the playhead. Ctrl+scroll zooms around the pointer over the timeline. Scroll to pan, or drag the mint bar between the zoom buttons in a wide window. **Fit** shows the whole cut. The timeline follows playback when the playhead leaves the visible range.
 
 Drag the middle of the selected clip to move it along its track. Drag a mint handle inward to shorten the clip. The timeline previews the new position of linked clips together. The timecode above the tracks shows where the clip will start or where the trimmed edge will land.
 
-Either end of a moving clip can snap to a cut on another clip. Hold Shift to turn off snapping. Release to apply one edit or press Escape to cancel. If a clip is too narrow to show handles, zoom in or use **Trim in** and **Trim out** at the playhead.
+Either end of a moving clip can snap to a cut on another clip. Press Shift after starting the drag to turn off snapping. Release to apply one edit or press Escape to cancel. If a clip is too narrow to show handles, zoom in or use **Trim in** and **Trim out** at the playhead.
 
 To change which frames play inside a clip, select it and press **,** or **.** to slip the source by one frame. To move a cut without changing the combined length of two clips, select the clip on the left and press **Shift+,** or **Shift+.** to roll the cut. Linked picture and sound move together. A roll needs adjacent clips with enough source material on every linked track.
 

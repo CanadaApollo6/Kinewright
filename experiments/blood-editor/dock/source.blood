@@ -37,20 +37,20 @@ fn marked(t: Take, length: u64, mark: Mark) -> Take {
     take
 }
 
-fn tracks(lanes: Vec<bool>, audio: bool) -> u64 {
+fn tracks(lanes: Vec<Lane>, audio: bool) -> u64 {
     let count = 0u64
-    for lane in lanes { if lane == audio { count += 1 } }
+    for lane in lanes { if lane.audio == audio { count += 1 } }
     count
 }
 
 fn can_route(s: Editor, audio: bool) -> bool {
     let kind = s.bin.assets[s.bin.current].kind
-    (if audio { kind == 2 || kind == 3 } else { kind == 1 || kind == 3 || kind == 4 }) && tracks(s.lanes, audio) > 0
+    (if audio { kind == 2 || kind == 3 } else { kind == 1 || kind == 3 || kind == 4 }) && tracks(s.rows, audio) > 0
 }
 
 fn route_next(mut s: Editor, audio: bool) {
     if !can_route(s, audio) { return }
-    let count = tracks(s.lanes, audio)
+    let count = tracks(s.rows, audio)
     let other = if audio { s.deck.take.video } else { s.deck.take.audio }
     let current = if audio { s.deck.take.audio } else { s.deck.take.video }
     let next = if current < count { current + 1 } else if other == 0 { 1u64 } else { 0u64 }

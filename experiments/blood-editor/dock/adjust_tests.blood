@@ -4,7 +4,7 @@ fn example_inspector() -> Editor {
     let values: Vec<i64> = [0, 0, 10000, 0, 100, 0, 0, 0, 0, -30, 4, 8]
     Editor {
         project: "", width: 640, height: 360, duration: 50, num: 25, den: 1,
-        lanes: [false], segments: [Segment { lane: 0, start: 0, span: 45, label: "" }],
+        segments: [Segment { lane: 0, start: 0, span: 45, label: "" }],
         selected: 1, image: ui.ImageId.none(), inspector: Inspector { shown: true, values: move values }
     }
 }

@@ -21,7 +21,7 @@ test "the picker retains a source through browsing and reopening" {
 test "Append requires an open bin, a supported source and an idle editor" {
     let s = Editor {
         project: "", width: 1920, height: 1080, duration: 80, num: 25, den: 1,
-        lanes: [false], segments: [], image: ui.ImageId.none()
+        segments: [], image: ui.ImageId.none()
     }
     browse(mut s.bin, .Toggle)
     assert !can_append(s)

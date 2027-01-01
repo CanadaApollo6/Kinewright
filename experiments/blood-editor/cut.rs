@@ -227,6 +227,7 @@ pub(super) fn delete_selection(
             .collect());
     }
     check_linked_spans(doc, &members)?;
+    let single_unit = is_single_unit(doc, primary, &members);
     let mut slots = BTreeMap::<(TimeCode, TimeCode), Vec<(TrackId, bool, ClipId)>>::new();
     for (track, member) in members {
         let duration = doc.clip_duration(member).map_err(|e| e.to_string())?;
@@ -243,16 +244,10 @@ pub(super) fn delete_selection(
     if slots.windows(2).any(|pair| pair[0].0.1 > pair[1].0.0) {
         return Err("Selected clips overlap in time".into());
     }
-    let primary_link = doc.clip(primary).and_then(|clip| clip.link);
     let mut working = doc.clone();
     let mut operations = Vec::new();
     for ((_, end), clips) in slots.into_iter().rev() {
-        let single_linked_slot = clips.iter().all(|(_, _, id)| {
-            doc.clip(*id).is_some_and(|clip| {
-                clip.id == primary || (primary_link.is_some() && clip.link == primary_link)
-            })
-        });
-        let &(driver_track, _, driver_id) = if single_linked_slot {
+        let &(driver_track, _, driver_id) = if single_unit {
             clips
                 .iter()
                 .find(|(_, _, id)| *id == primary)
@@ -270,7 +265,7 @@ pub(super) fn delete_selection(
                 unlocked.insert(track_id);
             }
         }
-        if !single_linked_slot
+        if !single_unit
             && unlocked.len() > 1
             && working.tracks.iter().any(|track| {
                 unlocked.contains(&track.id)

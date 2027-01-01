@@ -127,6 +127,11 @@ fn slide_gain(f: Fader, p: ui.canvas.Pt, fine: bool) -> Fader {
 
 fn press_gain(mut s: Editor, grab: Fader, remove: bool) needs { Editing, Media } {
     if remove && grab.hit != .Dot { return }
+    if s.rows[s.segments[s.selected - 1].lane].locked {
+        s.refused = true
+        s.notice = "Track is locked"
+        return
+    }
     let f = grab
     let exact = Editing.gain_at(f.start.at)
     if exact == std.i64.MIN { return }
@@ -178,7 +183,7 @@ fn paint_band(s: Editor, mut v: ui.View<Msg>, i: u64, r: FrameRange, width: f32,
     let end = frame_x(r, std.num.min(c.start + c.span, r.first + r.span), width)
     let count = band.bars.len()
     let dx = (end - start) / count.to_f32()
-    let color = if s.lanes[c.lane] { 0x4DA392u32 } else { 0x729BD1u32 }
+    let color = if s.rows[c.lane].audio { 0x4DA392u32 } else { 0x729BD1u32 }
     let mid = y + lane * 0.5
     let active = room && band.editable
     let line = if active { 0xFFDE92u32 } else { 0xABE0D6u32 }

@@ -72,7 +72,7 @@ def edit(copies):
                 and (not modifier or xt.XTestFakeKeyEvent(display, mod, 0, 0))):
             raise SystemExit(f"Cannot send pointer gesture at {start}")
 
-    pointer((600, 760))
+    pointer((600, 795))
     send("Home")
     send("Right")
     send("s")
@@ -90,12 +90,13 @@ def edit(copies):
     save(6)
     send("End")
     send("Control_L", "m")
-    pointer((68, 760))
+    send("Control_L", "a")
+    pointer((68, 795))
     send("Control_L", "c")
     send("Delete")
     save(7)
     send("Control_L", "z")
-    pointer((68, 760))
+    pointer((68, 795))
     send("Shift_L", "Delete")
     save(8)
     send("End")
@@ -103,7 +104,7 @@ def edit(copies):
     save(9)
     trace = Path("player.log")
     offset = trace.stat().st_size
-    pointer((600, 760))
+    pointer((600, 795))
     send("Home")
     send("p")
     x.XSync(display, 0)

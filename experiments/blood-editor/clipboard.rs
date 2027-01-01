@@ -451,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn multi_clip_cut_and_paste_into_empty_timeline_preserves_staggered_offsets_and_undo() {
+    fn multi_clip_cut_and_paste_preserves_staggered_offsets_and_undo() {
         let mut doc = four_track_sparse();
         doc.tracks[2].clips[0].timeline_start = TimeCode(5);
         doc.validate().unwrap();

@@ -1710,6 +1710,23 @@ mod tests {
             TimeCode(70)
         );
 
+        let mut separated = multi_pair_sequence();
+        for track in &mut separated.tracks[..2] {
+            track.sync_lock = false;
+            track.clips[1].link = None;
+            track.clips.truncate(3);
+        }
+        for (first, second) in [(1, 3), (3, 1)] {
+            let (_dir, mut timeline) = open(&separated);
+            timeline.select(first);
+            timeline.toggle_selection(second);
+            assert_eq!(
+                timeline.delete(true).unwrap_err(),
+                "Cannot ripple delete across multiple unlocked tracks"
+            );
+            assert_eq!(timeline.document().as_ref(), &separated);
+        }
+
         let mut unlinked = multi_pair_sequence();
         for track in &mut unlinked.tracks {
             for clip in &mut track.clips {

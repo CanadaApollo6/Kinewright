@@ -3,7 +3,7 @@ namespace dock
 test "marker jumps skip stacked cues and stop at the last playable frame" {
     let s = Editor {
         project: "", width: 640, height: 360, duration: 60, num: 25, den: 1,
-        lanes: [false], segments: [], image: ui.ImageId.none(), at: 30,
+        segments: [], image: ui.ImageId.none(), at: 30,
         markers: [0, 30, 30, 59, 60, 70], viewport: .Window(20, 20)
     }
     assert marker_target(s, .Earlier) == .Some(0)
@@ -19,7 +19,7 @@ test "marker jumps skip stacked cues and stop at the last playable frame" {
 test "edit jumps skip shared cuts and visit starts and ends across lanes" {
     let s = Editor {
         project: "", width: 640, height: 360, duration: 60, num: 25, den: 1,
-        lanes: [false, true], image: ui.ImageId.none(), selected: 1, at: 30,
+        image: ui.ImageId.none(), selected: 1, at: 30,
         segments: [
             Segment { lane: 0, start: 10, span: 20, label: "" },
             Segment { lane: 0, start: 30, span: 30, label: "" },
@@ -47,7 +47,7 @@ test "edit jumps skip shared cuts and visit starts and ends across lanes" {
 test "nudges target the selected start even when its link and the playhead are earlier" {
     let s = Editor {
         project: "", width: 640, height: 360, duration: 40, num: 25, den: 1,
-        lanes: [false, true], image: ui.ImageId.none(), at: 7,
+        image: ui.ImageId.none(), at: 7,
         segments: [
             Segment { lane: 0, start: 10, span: 30, label: "", group: 1 },
             Segment { lane: 1, start: 20, span: 20, label: "", group: 1 }
@@ -63,7 +63,7 @@ test "nudges target the selected start even when its link and the playhead are e
 test "a one-frame timeline has two edit points and only nudges right" {
     let s = Editor {
         project: "", width: 640, height: 360, duration: 1, num: 25, den: 1,
-        lanes: [false], image: ui.ImageId.none(), selected: 1,
+        image: ui.ImageId.none(), selected: 1,
         segments: [Segment { lane: 0, start: 0, span: 1, label: "" }]
     }
     assert edit_boundary(s, .Earlier) == 0

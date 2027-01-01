@@ -116,7 +116,7 @@ extern service Projects {
     Browse(Browse), Apply(Change), Deselect, Save, Cancel, Discard
 }
 struct Segment { lane: u64, start: u64, span: u64, label: str, group: u64 = 0, picked: bool = false }
-@derive(Copy, Eq) struct Grab { grip: Grip, x: f32, unit: f32, frame: u64 }
+@derive(Copy, Eq) struct Grab { hit: u64, grip: Grip, x: f32, unit: f32, frame: u64 }
 @derive(Copy, Eq) enum Gesture {
     Idle
     Scrub(bool)
@@ -136,7 +136,6 @@ struct Editor {
     duration: u64
     num: u64
     den: u64
-    lanes: Vec<bool>
     rows: Vec<Lane> = []
     mixer: bool = false
     track_page: u64 = 0
@@ -181,10 +180,13 @@ fn label(index: u64) -> str needs { Media } {
     (try std.bytes.to_str(raw.view_of()[0u64..n])).ok() ?? ""
 }
 
-fn read_segments() -> Vec<Segment> needs { Media } {
+fn read_segments(rows: Vec<Lane>) -> Vec<Segment> needs { Media } {
+    let display = Vec.new<u64>()
+    for i in 0u64..rows.len() { display.push(0) }
+    for i in 0u64..rows.len() { display.set(rows[i].index, i) ?? () }
     let segments = Vec.new<Segment>()
     for i in 0u64..Media.clips() {
-        segments.push(Segment { lane: Media.clip(i, 0), start: Media.clip(i, 1), span: Media.clip(i, 2), group: Media.clip(i, 3), picked: Media.clip(i, 4) == 1, label: label(i + 1) })
+        segments.push(Segment { lane: display[Media.clip(i, 0)], start: Media.clip(i, 1), span: Media.clip(i, 2), group: Media.clip(i, 3), picked: Media.clip(i, 4) == 1, label: label(i + 1) })
     }
     move segments
 }
@@ -196,8 +198,8 @@ fn read_markers() -> Vec<u64> needs { Media } {
 }
 
 fn load() -> Editor needs { Media, Library, Projects } {
-    let lanes = Vec.new<bool>()
-    for i in 0u64..Media.tracks() { lanes.push(Media.audio(i) == 1u64) }
+    let rows = read_tracks()
+    let segments = read_segments(rows)
     let bin = read_bin()
     bin.shown = Media.duration() == 0
     for i in 0u64..bin.assets.len() {
@@ -207,7 +209,7 @@ fn load() -> Editor needs { Media, Library, Projects } {
         job: if Library.importing() == 1 { .Importing } else { .Idle },
         project: label(0), recovery: Projects.recovery() == 1, width: Media.width(), height: Media.height(),
         duration: Media.duration(), num: Media.numerator(), den: Media.denominator(), bin: move bin,
-        looping: Media.looping() == 1u64, lanes: move lanes, rows: read_tracks(), segments: read_segments(), markers: read_markers(), image: ui.ImageId.none()
+        looping: Media.looping() == 1u64, rows: move rows, segments: move segments, markers: read_markers(), image: ui.ImageId.none()
     }
 }
 
@@ -293,7 +295,7 @@ fn refresh(mut s: Editor) needs { Media, Editing, Library } {
     s.num = Media.numerator()
     s.den = Media.denominator()
     s.bands = []
-    s.segments = read_segments()
+    s.segments = read_segments(s.rows)
     s.markers = read_markers()
     s.selected = Editing.selected()
     read_inspector(mut s)
@@ -307,7 +309,7 @@ fn refresh(mut s: Editor) needs { Media, Editing, Library } {
 
 fn sync_selection(mut s: Editor) needs { Media, Editing } {
     s.selected = Editing.selected()
-    s.segments = read_segments()
+    s.segments = read_segments(s.rows)
     read_inspector(mut s)
     s.notice = ""
 }
@@ -334,7 +336,7 @@ fn press(mut s: Editor, x: f32, width: f32, row: f32) needs { Media, Editing } {
             let c = s.segments[hit - 1]
             let (left, right) = clip_edges(r, c.start, c.start + c.span, width)
             let grip = if multiple(s) { Grip.Body } else { grip_at(right - left, x - left) }
-            s.gesture = .Armed(Grab { grip, x, unit, frame }, s.playing)
+            s.gesture = .Armed(Grab { hit, grip, x, unit, frame }, s.playing)
             if s.playing { Media.seek(s.at) }
             return
         }
@@ -351,7 +353,7 @@ fn drag(mut s: Editor, x: f32, snap: bool) {
         .Moving(g, _, _) => g
         _ => return
     }
-    let target = drop_target(s.segments, s.selected, grab.grip, x - grab.x, grab.unit, s.duration, snap)
+    let target = drop_target(s.segments, grab.hit, grab.grip, x - grab.x, grab.unit, s.duration, snap)
     s.gesture = .Moving(grab, target, x)
 }
 
@@ -362,13 +364,18 @@ fn release(mut s: Editor, x: f32, snap: bool) needs { Editing, Media, Library } 
     s.gesture = .Idle
     match gesture {
         .Moving(grab, target, _) => {
-            let c = s.segments[s.selected - 1]
+            let c = s.segments[grab.hit - 1]
             let original = if grab.grip == .End { c.start + c.span } else { c.start }
             if target.at == original { return }
             let change: Change = match grab.grip { .Body => .MoveTo, .Start => .TrimIn, .End => .TrimOut }
-            apply(mut s, change, target.at)
+            let at = if grab.grip == .Body { moved_start(s.segments[s.selected - 1].start, original, target.at) } else { target.at }
+            apply(mut s, change, at)
         }
         .Armed(grab, resume) => {
+            if multiple(s) {
+                Editing.select(grab.hit)
+                sync_selection(mut s)
+            }
             Media.seek(grab.frame)
             if resume { Media.play() }
         }
@@ -445,18 +452,16 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Projects, Library, Jo
         }
         .TrackPage(index) => s.track_page = index
         .Track(lane, action) => if s.mixer {
-            s.refused = Editing.track(lane, action) == 0
+            let index = if action >= 6 { 0u64 } else { s.rows[lane].index }
+            s.refused = Editing.track(index, action) == 0
             s.notice = label(Media.clips() + 1)
             if !s.refused {
                 if action == 0 { s.rows = read_tracks() }
                 else { refresh(mut s) }
                 if action == 3 { s.track_page = lane - 1 }
                 if action == 4 { s.track_page = lane + 1 }
-                if action >= 6 {
-                    for i in 0u64..s.rows.len() {
-                        if s.rows[i].audio == (action == 7) { s.track_page = i }
-                    }
-                }
+                if action == 6 { s.track_page = 0 }
+                if action == 7 { s.track_page = s.rows.len() - 1 }
             }
         }
         .Relink => if s.bin.shown && s.bin.current < s.bin.assets.len() {

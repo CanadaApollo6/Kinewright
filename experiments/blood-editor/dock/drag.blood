@@ -22,6 +22,10 @@ fn grip_at(width: f32, local: f32) -> Grip {
     else { .Body }
 }
 
+fn moved_start(start: u64, origin: u64, target: u64) -> u64 {
+    if target >= origin { start + (target - origin) } else { start - (origin - target) }
+}
+
 fn drop_target(segments: Vec<Segment>, selected: u64, grip: Grip, dx: f32, unit: f32, duration: u64, snap: bool) -> DropTarget {
     let c = segments[selected - 1]
     let end = c.start + c.span

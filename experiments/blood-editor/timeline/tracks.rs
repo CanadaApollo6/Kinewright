@@ -80,10 +80,11 @@ impl Timeline {
                 }
             }
             3 | 4 => {
-                let other = if action == 3 {
-                    lane.checked_sub(1).and_then(|i| doc.tracks.get(i))
+                let same_kind = |other: &&Track| other.kind == current.kind;
+                let other = if (action == 3) == (current.kind == TrackKind::Video) {
+                    doc.tracks[lane + 1..].iter().find(same_kind)
                 } else {
-                    doc.tracks.get(lane + 1)
+                    doc.tracks[..lane].iter().rev().find(same_kind)
                 }
                 .ok_or("No neighbouring track")?;
                 Operation::SwapTracks {
@@ -140,12 +141,16 @@ mod tests {
         t.add_track(TrackKind::Video).unwrap();
         assert_eq!(t.document().tracks[2].id, audio);
         assert!(t.document().track_mix(audio).mute);
-        t.edit_track(2, 3).unwrap();
-        assert_eq!(t.track_info(1, 1), 1);
-        assert_eq!(t.track_info(1, 2), 1);
-        assert_eq!(t.inspected(), Some(t.document().tracks[1].clips[0].id));
-        assert!(t.edit_track(0, 5).is_err());
-        t.edit_track(2, 5).unwrap();
+        assert!(t.edit_track(2, 3).is_err());
+        t.edit_track(0, 3).unwrap();
+        assert!(t.document().tracks[0].clips.is_empty());
+        t.add_track(TrackKind::Audio).unwrap();
+        t.edit_track(2, 4).unwrap();
+        assert_eq!(t.track_info(3, 1), 1);
+        assert_eq!(t.track_info(3, 2), 1);
+        assert_eq!(t.inspected(), Some(t.document().tracks[3].clips[0].id));
+        assert!(t.edit_track(1, 5).is_err());
+        t.edit_track(0, 5).unwrap();
         t.execute(Command::Undo).unwrap();
         t.execute(Command::Undo).unwrap();
         assert_eq!(t.document().tracks[2].id, audio);

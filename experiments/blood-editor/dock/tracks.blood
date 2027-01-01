@@ -3,35 +3,42 @@ namespace dock
 @derive(Copy, Eq) struct Lane {
     id: u64
     audio: bool
+    index: u64 = 0
+    number: u64 = 0
     locked: bool = false
     mute: bool = false
     solo: bool = false
     count: u64 = 0
 }
 
+fn lane_name(lane: Lane) -> str {
+    if lane.audio { "A${lane.number}" } else { "V${lane.number}" }
+}
+
 fn read_tracks() -> Vec<Lane> needs { Media } {
-    let rows = Vec.new<Lane>()
+    let video = Vec.new<Lane>()
+    let sound = Vec.new<Lane>()
     for i in 0u64..Media.tracks() {
-        rows.push(Lane {
-            id: Media.track(i, 0), audio: Media.audio(i) == 1, locked: Media.track(i, 1) == 1,
+        let audio = Media.audio(i) == 1
+        let number = if audio { sound.len() + 1 } else { video.len() + 1 }
+        let lane = Lane {
+            id: Media.track(i, 0), index: i, audio, number, locked: Media.track(i, 1) == 1,
             mute: Media.track(i, 2) == 1, solo: Media.track(i, 3) == 1, count: Media.track(i, 4)
-        })
+        }
+        if audio { sound.push(lane) } else { video.push(lane) }
     }
+    let rows = Vec.new<Lane>()
+    for i in 0u64..video.len() { rows.push(video[video.len() - 1 - i]) }
+    for lane in sound { rows.push(lane) }
     move rows
 }
 
 fn remap_route(before: Vec<Lane>, after: Vec<Lane>, audio: bool, route: u64) -> u64 {
     if route == 0 { return 0 }
-    let n = 0u64
     for lane in before {
-        if lane.audio != audio { continue }
-        n += 1
-        if n != route { continue }
-        let next = 0u64
+        if lane.audio != audio || lane.number != route { continue }
         for row in after {
-            if row.audio != audio { continue }
-            next += 1
-            if row.id == lane.id { return next }
+            if row.id == lane.id { return row.number }
         }
         return 0
     }
@@ -46,8 +53,6 @@ fn update_tracks(mut s: Editor) needs { Media } {
         take.audio = remap_route(s.rows, rows, true, take.audio)
         s.bin.takes.set(i, take) ?? ()
     }
-    s.lanes = []
-    for lane in rows { s.lanes.push(lane.audio) }
     s.rows = move rows
     if s.track_page >= s.rows.len() { s.track_page = 0 }
 }
@@ -68,12 +73,9 @@ fn track_editor(s: Editor, mut v: ui.View<Msg>, h: f32) {
             }
             button(mut v, "close", "Done", true, false, .Tracks)
         }
-        let video = 0u64; let audio = 0u64
-        for i in 0u64..end {
+        for i in first..end {
             let t = s.rows[i]
-            if t.audio { audio += 1 } else { video += 1 }
-            if i < first { continue }
-            let name = if t.audio { "A$audio" } else { "V$video" }
+            let name = lane_name(t)
             let clips = if t.count == 1 { "1 clip" } else { "${t.count} clips" }
             let style = v.style(ui.Style { bg: .Some(ink(if i % 2 == 0 { RAIL } else { WELL })), pad: ui.Insets.xy(10.0, 0.0) })
             v.row("lane${t.id}", ui.Box { style, h: .Fixed(40.0), gap: 8.0, align: .Center }) { mut v =>
@@ -83,8 +85,8 @@ fn track_editor(s: Editor, mut v: ui.View<Msg>, h: f32) {
                 button(mut v, "lock", if t.locked { "Locked" } else { "Lock" }, t.locked, false, .Track(i, 0))
                 button(mut v, "mute", "Mute", t.mute, false, .Track(i, 1))
                 button(mut v, "solo", "Solo", t.solo, false, .Track(i, 2))
-                tool(mut v, "up", "Up", i > 0, .Track(i, 3))
-                tool(mut v, "down", "Down", i + 1 < s.rows.len(), .Track(i, 4))
+                tool(mut v, "up", "Up", i > 0 && s.rows[i - 1].audio == t.audio, .Track(i, 3))
+                tool(mut v, "down", "Down", i + 1 < s.rows.len() && s.rows[i + 1].audio == t.audio, .Track(i, 4))
                 tool(mut v, "remove", "Remove", !t.locked && t.count == 0 && s.rows.len() > 1, .Track(i, 5))
             }
         }
@@ -92,10 +94,11 @@ fn track_editor(s: Editor, mut v: ui.View<Msg>, h: f32) {
 }
 
 test "routing follows the chosen track or disarms when it is removed" {
-    let a = Lane { id: 7, audio: true }
-    let b = Lane { id: 2, audio: false }
-    let c = Lane { id: 12, audio: true }
-    assert remap_route([a, b, c], [c, b, a], true, 1) == 2
-    assert remap_route([a, b, c], [c, a], false, 1) == 0
-    assert remap_route([a, b, c], [c, a], true, 0) == 0
+    let a = Lane { id: 7, audio: true, number: 1 }
+    let b = Lane { id: 2, audio: false, number: 1 }
+    let c = Lane { id: 12, audio: false, number: 2 }
+    let raised = Lane { id: 2, audio: false, number: 2 }
+    assert remap_route([c, b, a], [raised, Lane { id: 12, audio: false, number: 1 }, a], false, 1) == 2
+    assert remap_route([c, b, a], [b, a], false, 2) == 0
+    assert remap_route([c, b, a], [b, a], true, 0) == 0
 }

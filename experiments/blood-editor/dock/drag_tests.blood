@@ -3,10 +3,10 @@ namespace dock
 test "a click tolerates jitter and a drag keeps its initial grab point" {
     let clips = Vec.new<Segment>()
     clips.push(Segment { lane: 0, start: 20, span: 30, label: "" })
-    let grab = Grab { grip: .Body, x: 60.0, unit: 2.0, frame: 30 }
+    let grab = Grab { hit: 1, grip: .Body, x: 60.0, unit: 2.0, frame: 30 }
     let s = Editor {
         project: "", width: 640, height: 360, duration: 80, num: 25, den: 1,
-        lanes: [false], segments: move clips, image: ui.ImageId.none(),
+        segments: move clips, image: ui.ImageId.none(),
         selected: 1, gesture: .Armed(grab, true)
     }
     drag(mut s, 63.0, false)
@@ -123,5 +123,13 @@ test "a sparse selection clamps the whole drag and never snaps to itself" {
     assert drop_target(clips, 2, .Body, -30.0, 2.0, 100, false) == DropTarget { at: 34 }
     assert drop_target(clips, 2, .Body, 18.0, 2.0, 100, true) == DropTarget { at: 49 }
     clips.push(Segment { lane: 3, start: 58, span: 6, label: "guide" })
-    assert drop_target(clips, 2, .Body, 18.0, 2.0, 100, true) == DropTarget { at: 48, snap: .Some(58) }
+    let grab = Grab { hit: 2, grip: .Body, x: 80.0, unit: 2.0, frame: 40 }
+    let s = Editor {
+        project: "", width: 640, height: 360, duration: 100, num: 25, den: 1,
+        segments: move clips, image: ui.ImageId.none(), selected: 1, gesture: .Armed(grab, false)
+    }
+    drag(mut s, 98.0, true)
+    assert s.gesture == .Moving(grab, DropTarget { at: 48, snap: .Some(58) }, 98.0)
+    assert moved_start(6, 40, 48) == 14
+    assert moved_start(6, 40, 34) == 0
 }
