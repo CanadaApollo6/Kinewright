@@ -30,11 +30,11 @@ The new `interview-sound` folder contains the following files.
 
 Import the cleaned take and each removed sound, then audition them in Source. The files share a sample rate and frame count. Use the same start time if you compare them on a timeline.
 
-Hiss, hum and reverb reduction, tone and loudness changes have no removed file. Compare the cleaned take with the original to judge those.
+The `deep_natural` preset skips breath removal. Hiss, hum and reverb reduction, tone and loudness changes have no removed file. Compare the cleaned take with the original to judge those.
 
 The default preset is `institute`. Use `--preset room_rescue` for a noisy room or `--preset narrator` for narration. The default loudness target is -16.1 LUFS. Change it with `--lufs`. See [all presets and flags](https://github.com/anomalyco/blood-sound/blob/d3fc09dfab26c4670f48fbea5712dce90874d855/skills/blood-sound/references/foley-and-voice.md#voice-repair).
 
-The input must be a mono or stereo WAV, 16, 24 or 32-bit, at 16 to 192 kHz and up to 15 minutes long. The output is mono. Processing a long take can use several gigabytes of memory. For a video source, extract the dialogue first.
+Use a mono or stereo WAV, 16, 24 or 32-bit, at 16 to 192 kHz. The take must last 0.25 seconds to 15 minutes. The cleaner rejects takes below −60 LUFS measured as dual mono. The output is mono. Each processing stage can hold a full take in memory, so try a short excerpt first. For a video source, extract the dialogue first.
 
 ```sh
 ffmpeg -n -i interview.mov -vn -c:a pcm_s24le interview.wav

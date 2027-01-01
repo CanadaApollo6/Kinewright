@@ -18,9 +18,9 @@ die() { echo "sound: $*" >&2; exit 1; }
 ready() { [[ -x $lab ]] || die "build first with '$0 build'"; }
 stage_new_output() {
     [[ -n $1 ]] || usage
-    [[ ! -e $1 && ! -L $1 ]] || die "$1 already exists"
     [[ -d $(dirname -- "$1") ]] || die "no folder $(dirname -- "$1")"
     out="$(realpath -- "$(dirname -- "$1")")/$(basename -- "$1")"
+    [[ ! -e $out && ! -L $out ]] || die "$1 already exists"
     work=$(mktemp -d "$(dirname -- "$out")/.sound.XXXXXX")
     trap 'rm -rf -- "$work"' EXIT
 }
