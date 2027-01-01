@@ -208,7 +208,9 @@ fn apply(mut s: Editor, change: Change, at: u64) needs { Media, Editing, Library
     s.refused = ok == 0
     s.notice = if change == .Copy && !s.refused { "Copied" } else { label(Media.clips() + 1) }
     if s.refused || change == .Copy { return }
+    let previous = s.at
     refresh(mut s)
+    if s.at != previous { s.viewport = follow_view(s.viewport, s.duration, s.at) }
 }
 
 fn refresh(mut s: Editor) needs { Media, Editing, Library } {
@@ -432,7 +434,6 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies, Library } {
     s.playing = Media.playing() == 1u64
     match msg {
         .First | .Last | .Back | .Forward | .SeekBoundary(_) | .SeekMarker(_) | .Toggle if !s.source => s.viewport = follow_view(s.viewport, s.duration, s.at)
-        .Apply(.Append) if !s.refused => s.viewport = follow_view(s.viewport, s.duration, s.at)
         _ => {}
     }
     true
