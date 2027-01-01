@@ -24,6 +24,7 @@ extern service Media {
     fn playing() -> u64 = "kw_playing"
     fn cue(number: u64, at: u64) -> u64 = "kw_cue"
     fn cursor() -> u64 = "kw_cursor"
+    fn waveform_missing() -> u64 = "kw_waveform_missing"
     fn waveform_len() -> u64 = "kw_waveform_len"
     fn amplitude(index: u64) -> u64 = "kw_amplitude"
     fn view_length() -> u64 = "kw_view_length"
@@ -317,14 +318,14 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies, Library } {
     if s.duration == 0 {
         match msg {
             .Zoom(_) | .Scroll(_, _, _, _) | .Pan(_) | .Overview(_, _) | .Press(_, _, _)
-            | .SeekBoundary(_) | .SeekMarker(_) | .Nudge(_) => return true
+            | .SeekBoundary(_) | .SeekMarker(_) | .Nudge(_) | .Apply(.AddMarker) => return true
             .Toggle | .First | .Last | .Back | .Forward if !s.source => return true
             _ => {}
         }
     }
     if s.source {
         match msg {
-            .Press(_, _, _) | .SeekBoundary(_) | .SeekMarker(_) => show_program(mut s)
+            .Press(_, _, _) | .SeekBoundary(_) => show_program(mut s)
             .Apply(.Undo) | .Apply(.Redo) => {}
             .Apply(_) | .Nudge(_) => return true
             _ => {}
@@ -390,11 +391,12 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies, Library } {
         .SeekBoundary(direction) => Media.seek(edit_boundary(s, direction))
         .SeekMarker(direction) => {
             let .Some(at) = marker_target(s, direction) else { return true }
+            show_program(mut s)
             Media.seek(at)
         }
         .Nudge(direction) => if nudge_target(s, direction) is .Some(at) { apply(mut s, .MoveTo, at) }
         .Press(x, width, row) => press(mut s, x, width, row)
-        .Drag(x, width, snap) => {
+        .Drag(x, width, snap) => if !s.source {
             if s.gesture is .Scrub(_) { Media.seek(pick_frame(visible(s.viewport, s.duration), x, width)) }
             else { drag(mut s, x, snap) }
         }
@@ -410,6 +412,7 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies, Library } {
         .Save => {
             if !s.dirty { return true }
             let outcome = Copies.save()
+            s.playing = Media.playing() == 1u64
             if outcome == 2 { return true }
             s.refused = outcome == 0
             s.notice = label(Media.clips() + 1)
@@ -425,7 +428,7 @@ fn dispatch(mut s: Editor) -> bool needs { Media, Editing, Copies, Library } {
     if s.source { s.deck.take.cursor = Media.cursor() }
     s.playing = Media.playing() == 1u64
     match msg {
-        .First | .Last | .Back | .Forward | .SeekBoundary(_) | .SeekMarker(_) | .Toggle => s.viewport = follow_view(s.viewport, s.duration, s.at)
+        .First | .Last | .Back | .Forward | .SeekBoundary(_) | .SeekMarker(_) | .Toggle if !s.source => s.viewport = follow_view(s.viewport, s.duration, s.at)
         .Apply(.Append) if !s.refused => s.viewport = follow_view(s.viewport, s.duration, s.at)
         _ => {}
     }
@@ -447,7 +450,8 @@ fn run() -> u8 needs { Media, Editing, Copies, Library, ui.WindowHost } {
     let text = ui.OutlineText {}
     let start = s.duration > 0
     while !w.quit {
-        let wait = if s.playing || (length(s) > 0 && s.image.is_none() && !s.failed) || s.gesture != .Idle { 5u64 } else { 22u64 }
+        let pending = length(s) > 0 && s.image.is_none() && !s.failed && !(s.source && (s.deck.missing || s.deck.peaks.len() > 0))
+        let wait = if s.playing || pending || s.gesture != .Idle { 5u64 } else { 22u64 }
         let n = {
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0, 64)
             sh.poll_window(wait, mut into, mut w, text)
@@ -497,9 +501,12 @@ fn run() -> u8 needs { Media, Editing, Copies, Library, ui.WindowHost } {
             w.invalidate()
         }
         let at = Media.position(); let playing = Media.playing() == 1u64; let failed = Media.failed() == 1u64
-        if s.source && s.bin.assets[s.bin.current].kind == 2 && s.deck.peaks.len() == 0 {
+        if s.source && s.bin.assets[s.bin.current].kind == 2 && s.deck.peaks.len() == 0 && !s.deck.missing {
             let count = Media.waveform_len()
-            if count > 0 {
+            if Media.waveform_missing() == 1 {
+                s.deck.missing = true
+                w.invalidate()
+            } else if count > 0 {
                 for j in 0u64..count { s.deck.peaks.push(Media.amplitude(j)) }
                 w.invalidate()
             }

@@ -28,6 +28,10 @@ test "a painted cut starts a selectable one-frame piece even at large offsets" {
 
 test "zoom keeps the anchor in place until it hits an edge or fits" {
     let r = FrameRange { first: 100, span: 80 }
+    assert !playhead_in_view(r, 200, 180)
+    assert playhead_in_view(r, 180, 180)
+    assert !playhead_in_view(visible(.Fit, 0), 0, 0)
+    assert zoom_view(r, 180, true, .Playhead(180)) == .Window(140, 40)
     let closer = zoom_view(r, 200, true, .Playhead(120))
     assert closer == .Window(110, 40)
     assert zoom_view(visible(closer, 200), 200, false, .Playhead(120)) == .Window(100, 80)

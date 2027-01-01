@@ -36,6 +36,11 @@ fn place_view(duration: u64, span: u64, anchor: u64, offset: u64) -> Viewport {
     .Window(std.num.min(first, duration - span), span)
 }
 
+fn playhead_in_view(r: FrameRange, duration: u64, at: u64) -> bool {
+    let end = r.first + r.span
+    duration > 0 && at >= r.first && (at < end || (at == duration && end == duration))
+}
+
 fn zoom_view(r: FrameRange, duration: u64, closer: bool, anchor: ZoomAnchor) -> Viewport {
     if !closer && r.span >= duration - r.span { return .Fit }
     let span = if closer { std.num.max<u64>(16, r.span - r.span / 2) } else { r.span * 2 }
@@ -46,7 +51,7 @@ fn zoom_view(r: FrameRange, duration: u64, closer: bool, anchor: ZoomAnchor) -> 
             place_view(duration, span, pick_frame(r, x, width), offset)
         }
         .Playhead(at) => {
-            let frame = if at >= r.first && at < r.first + r.span { at } else { r.first + r.span / 2 }
+            let frame = if playhead_in_view(r, duration, at) { at } else { r.first + r.span / 2 }
             let offset = ((frame - r.first).to_f64() * span.to_f64() / r.span.to_f64()).round().to_u64()
             place_view(duration, span, frame, offset)
         }
@@ -64,7 +69,7 @@ fn pan_view(r: FrameRange, duration: u64, delta: f32) -> Viewport {
 fn follow_view(view: Viewport, duration: u64, at: u64) -> Viewport {
     if view == .Fit || duration == 0 { return .Fit }
     let r = visible(view, duration)
-    if at >= r.first && at < r.first + r.span { return view }
+    if playhead_in_view(r, duration, at) { return view }
     let quarter = r.span / 4
     let offset = if at < r.first { r.span - quarter } else { quarter }
     place_view(duration, r.span, at, offset)

@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use kinewright_core::{
-    AssetId, Document, MediaAsset, MediaKind, TimeCode, TrackId, TrackKind, apply_batch,
+    AssetId, Document, MediaAsset, MediaKind, TimeCode, TrackId, TrackKind, VisualAssetResult,
+    VisualRequestKind, apply_batch,
 };
 
 use crate::{append, ingest};
@@ -15,12 +16,36 @@ pub(super) struct Source {
 }
 
 impl Source {
-    pub fn receive_waveform(&mut self, wave: &kinewright_core::WaveformData) {
+    pub fn receive(&mut self, result: VisualAssetResult) {
+        match result {
+            VisualAssetResult::Waveform(wave) => self.receive_waveform(&wave),
+            VisualAssetResult::Failed {
+                asset,
+                path,
+                request_generation,
+                request: VisualRequestKind::Waveform,
+                message,
+            } if self.request == Some(request_generation)
+                && self.asset == asset
+                && path == self.view.media_pool[0].path =>
+            {
+                self.request = None;
+                eprintln!("Waveform unavailable: {message}");
+            }
+            _ => {}
+        }
+    }
+
+    fn receive_waveform(&mut self, wave: &kinewright_core::WaveformData) {
         let asset = &self.view.media_pool[0];
         if self.request != Some(wave.request_generation)
             || wave.asset != self.asset
             || wave.path != asset.path
-            || wave.source_fps != asset.fps
+        {
+            return;
+        }
+        self.request = None;
+        if wave.source_fps != asset.fps
             || wave.source_frames != asset.duration
             || asset.source_fingerprint.content_sha256.as_ref() != Some(&wave.content_sha256)
         {
@@ -37,11 +62,10 @@ impl Source {
                     .unwrap_or_default()
             })
             .collect();
-        self.request = None;
     }
 
     pub fn cue(asset: &MediaAsset, destination: i64) -> Result<Self, String> {
-        let mut view = ingest::project(&[])?;
+        let mut view = ingest::project();
         if let Some(size) = asset.resolution {
             view.resolution = size;
         }
@@ -118,6 +142,21 @@ mod tests {
         wave.content_sha256.clear();
         source.receive_waveform(&wave);
         assert!(source.waveform.is_empty());
+        assert!(source.request.is_none());
+        let failure = |request_generation| VisualAssetResult::Failed {
+            asset: asset.id,
+            path: asset.path.clone(),
+            request_generation,
+            request: VisualRequestKind::Waveform,
+            message: "Decode failed".into(),
+        };
+        source.request = Some(6);
+        source.receive(failure(5));
+        assert_eq!(source.request, Some(6));
+        source.receive(failure(6));
+        assert!(source.request.is_none());
+        source.request = Some(7);
+        wave.request_generation = 7;
         wave.content_sha256 = "ab".repeat(32);
         source.receive_waveform(&wave);
         assert_eq!(source.waveform.len(), 384);

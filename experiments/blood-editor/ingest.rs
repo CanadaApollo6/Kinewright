@@ -110,7 +110,7 @@ pub(super) fn plan(
     Ok(operations)
 }
 
-pub(super) fn project(operations: &[Operation]) -> Result<Document, String> {
+pub(super) fn project() -> Document {
     let track = |id, kind| Track {
         id: TrackId(id),
         kind,
@@ -118,7 +118,7 @@ pub(super) fn project(operations: &[Operation]) -> Result<Document, String> {
         sync_lock: true,
         clips: Vec::new(),
     };
-    let mut doc = Document {
+    Document {
         tracks: vec![
             track(1, TrackKind::Video),
             track(2, TrackKind::Video),
@@ -126,19 +126,34 @@ pub(super) fn project(operations: &[Operation]) -> Result<Document, String> {
             track(4, TrackKind::Audio),
         ],
         ..Document::default()
-    };
-    let pictures = operations.iter().filter_map(|op| match op {
-        Operation::AddAsset { asset } if asset.kind.supports(TrackKind::Video) => Some(asset),
-        _ => None,
-    });
-    if let Some(first) = pictures.min_by_key(|asset| asset.kind == MediaKind::Image) {
-        doc.resolution = first.resolution.ok_or("Missing picture dimensions")?;
-        if first.kind != MediaKind::Image {
-            doc.fps = first.fps;
-        }
     }
-    doc.validate().map_err(|e| e.to_string())?;
-    Ok(doc)
+}
+
+pub(super) fn first_video_format(doc: &Document, operations: &[Operation]) -> Option<Operation> {
+    let moving =
+        |asset: &MediaAsset| matches!(asset.kind, MediaKind::Video | MediaKind::AudioVideo);
+    if kinewright_core::frame_rate_use(doc).is_some() || doc.media_pool.iter().any(moving) {
+        return None;
+    }
+    let video = operations.iter().find_map(|op| match op {
+        Operation::AddAsset { asset } if moving(asset) => Some(asset),
+        _ => None,
+    })?;
+    let even = |side: u32| {
+        side.saturating_add(side % 2)
+            .max(*kinewright_core::PROJECT_SIDE_RANGE.start())
+    };
+    let (w, h) = video.resolution?;
+    let resolution = (even(w), even(h));
+    let fps = video.fps;
+    if (resolution, fps) == (doc.resolution, doc.fps) {
+        return None;
+    }
+    Some(Operation::SetProjectFormat {
+        resolution,
+        fps,
+        keep_shapes: true,
+    })
 }
 
 #[cfg(test)]
@@ -166,7 +181,7 @@ mod tests {
 
     #[test]
     fn only_untagged_full_range_rgb_stills_default_to_srgb() {
-        let mut doc = project(&[]).unwrap();
+        let mut doc = project();
         doc.media_pool = crate::cut::tests::linked().media_pool;
         let asset = &mut doc.media_pool[0];
         asset.kind = MediaKind::Image;
@@ -196,7 +211,7 @@ mod tests {
 
     #[test]
     fn fresh_sequence_has_two_empty_tracks_of_each_kind() {
-        let doc = project(&[]).unwrap();
+        let doc = project();
         assert_eq!(doc.fps, Document::default().fps);
         assert_eq!(doc.resolution, Document::default().resolution);
         assert_eq!(doc.duration, TimeCode::ZERO);
@@ -218,7 +233,7 @@ mod tests {
     #[test]
     fn refuses_directories_before_probing_and_respects_media_admission() {
         let dir = tempfile::tempdir().unwrap();
-        let doc = project(&[]).unwrap();
+        let doc = project();
         let directory = plan(&doc, &[dir.path().into()], &RefusedMedia, &()).unwrap_err();
         let file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
         let denied = plan(&doc, &[file.path().into()], &RefusedMedia, &()).unwrap_err();

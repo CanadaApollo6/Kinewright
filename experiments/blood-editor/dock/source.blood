@@ -18,6 +18,7 @@ struct Deck {
     width: u64 = 1
     height: u64 = 1
     peaks: Vec<u64> = []
+    missing: bool = false
 }
 
 fn marked(t: Take, length: u64, mark: Mark) -> Take {
@@ -83,6 +84,7 @@ fn cue(mut s: Editor, index: u64) needs { Media } {
         return
     }
     s.bin.current = index
+    s.bin.page = .None
     s.bin.shown = true
     s.source = true
     s.image = ui.ImageId.none()
@@ -209,7 +211,7 @@ fn source_monitor(s: Editor, mut v: ui.View<Msg>, w: f32, h: f32) {
             let moving = s.bin.assets[s.bin.current].kind != 4
             let show_length = moving && w >= 720.0
             let reserved = if show_length { 440.0 } else if moving { 314.0 } else { 90.0 }
-            let name = ui.tokens.fit(s.bin.assets[s.bin.current].name, ((w - reserved) / 8.0).to_u64(), .Middle)
+            let name = ui.tokens.fit(s.bin.assets[s.bin.current].name, (std.num.max<f32>(0.0, w - reserved) / 8.0).to_u64(), .Middle)
             v.text_box("name", name, .Fill, .Hug, v.style(ui.Style {
                 color: .Some(ink(INK)), font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
             }))
@@ -221,7 +223,13 @@ fn source_monitor(s: Editor, mut v: ui.View<Msg>, w: f32, h: f32) {
                 words(mut v, "end", "Out  ${tc(take.end - 1, rate)}", 11.5, ui.FACE_MONO, DIM)
             }
         }
-        if !s.failed && s.deck.peaks.len() > 0 {
+        if !s.failed && s.deck.missing {
+            v.row("unavailable", ui.Box { w: .Fixed(w), h: .Fixed(h - 54.0), align: .Center }) { mut v =>
+                v.spacer("left", .Fill, .Fixed(1.0))
+                words(mut v, "error", "Waveform unavailable", 12.0, ui.FACE_MEDIUM, DIM)
+                v.spacer("right", .Fill, .Fixed(1.0))
+            }
+        } else if !s.failed && s.deck.peaks.len() > 0 {
             waveform(s, mut v, w, h - 54.0)
             scrub_source(mut v, s.gesture)
         } else {

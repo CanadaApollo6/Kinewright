@@ -109,6 +109,15 @@ impl Timeline {
             .map(|s| s.id);
     }
 
+    pub fn placed_end(&self) -> i64 {
+        self.segments
+            .iter()
+            .find(|segment| Some(segment.id) == self.selected)
+            .map_or(self.document().duration.0, |segment| {
+                (segment.start + segment.duration) as i64
+            })
+    }
+
     pub fn selected(&self) -> usize {
         self.segments
             .iter()
@@ -268,19 +277,14 @@ impl Timeline {
         self.source.source().is_none()
     }
 
-    pub fn add_media(&mut self, operations: Vec<Operation>) -> Result<(), String> {
+    pub fn add_media(&mut self, mut operations: Vec<Operation>) -> Result<(), String> {
         let doc = self.editable()?;
-        if self.needs_path() && doc.media_pool.is_empty() && !self.can_undo() {
-            let mut timeline = Self::new(
-                self.source.clone(),
-                crate::ingest::project(&operations)?.into(),
-            );
-            timeline.apply(operations, None)?;
-            *self = timeline;
-            Ok(())
-        } else {
-            self.apply(operations, self.selected)
+        if self.needs_path()
+            && let Some(format) = crate::ingest::first_video_format(doc, &operations)
+        {
+            operations.insert(0, format);
         }
+        self.apply(operations, self.selected)
     }
 
     pub fn save_first(&mut self, path: &Path) -> Result<(), String> {
@@ -695,6 +699,48 @@ mod tests {
             timeline.execute(Command::Redo).unwrap();
             assert_eq!(timeline.document(), &gap);
         }
+    }
+
+    #[test]
+    fn the_first_video_sets_the_new_sequence_format_in_the_same_undo_step() {
+        use kinewright_core::{MediaKind, Rational};
+
+        let doc = crate::ingest::project();
+        let mut timeline = Timeline::new(BundleWriteAdmission::new_document(), doc.clone().into());
+        let mut shot = cut::tests::linked().media_pool.remove(0);
+        let mut still = shot.clone();
+        still.kind = MediaKind::Image;
+        still.name = "Cover".into();
+        still.path = "cover.png".into();
+        still.resolution = Some((43, 65));
+        still.duration = TimeCode(1);
+        timeline
+            .add_media(vec![Operation::AddAsset { asset: still }])
+            .unwrap();
+        let before = timeline.document().clone();
+        assert_eq!(before.resolution, doc.resolution);
+        let fps = Rational::new(24_000, 1001).unwrap();
+        shot.id = AssetId(2);
+        shot.fps = fps;
+        shot.resolution = Some((639, 359));
+        let video = Operation::AddAsset { asset: shot };
+        timeline.add_media(vec![video.clone()]).unwrap();
+        let after = timeline.document().clone();
+        assert_eq!((after.resolution, after.fps), ((640, 360), fps));
+        assert_eq!(after.media_pool.len(), 2);
+        timeline.execute(Command::Undo).unwrap();
+        assert_eq!(timeline.document(), &before);
+        timeline.execute(Command::Redo).unwrap();
+        assert_eq!(timeline.document(), &after);
+        timeline.execute(Command::Undo).unwrap();
+        timeline.append(AssetId(1)).unwrap();
+        timeline.add_media(vec![video.clone()]).unwrap();
+        assert_eq!(timeline.document().fps, doc.fps);
+        assert_eq!(timeline.document().resolution, doc.resolution);
+        let (_dir, mut reopened) = open(&before);
+        reopened.add_media(vec![video]).unwrap();
+        assert_eq!(reopened.document().fps, doc.fps);
+        assert_eq!(reopened.document().resolution, doc.resolution);
     }
 
     #[test]

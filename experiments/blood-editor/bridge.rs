@@ -123,7 +123,7 @@ impl Player {
         let (admission, document, name) = if env::var_os("KINEWRIGHT_NEW").is_some() {
             (
                 BundleWriteAdmission::new_document(),
-                ingest::project(&[])?,
+                ingest::project(),
                 "Untitled".into(),
             )
         } else {
@@ -212,17 +212,18 @@ impl Player {
     }
 
     fn change(&mut self, action: impl FnOnce(&mut Timeline) -> Result<(), String>) -> bool {
-        self.change_at(self.program_position(), action)
+        self.change_at(Self::program_position, action)
     }
 
     fn change_at(
         &mut self,
-        at: i64,
+        position: impl FnOnce(&Self) -> i64,
         action: impl FnOnce(&mut Timeline) -> Result<(), String>,
     ) -> bool {
         if !self.attempt(action) {
             return false;
         }
+        let at = position(self);
         self.source = None;
         self.switch_view(at);
         if self.trace {
@@ -237,10 +238,19 @@ impl Player {
         true
     }
 
+    fn after_placement(&self) -> i64 {
+        self.timeline.placed_end()
+    }
+
     fn program_position(&self) -> i64 {
         self.source
             .as_ref()
             .map_or(self.position, |s| s.destination)
+    }
+
+    fn marker_frame(&self) -> TimeCode {
+        let last = (self.timeline.document().duration.0 - 1).max(0);
+        TimeCode(self.program_position().min(last))
     }
 
     fn active_document(&self) -> &Arc<Document> {
@@ -263,6 +273,9 @@ impl Player {
             ));
         }
         self.seek(at);
+        if self.source.is_none() && at == self.timeline.document().duration.0 {
+            self.position = at;
+        }
     }
 
     fn cue(&mut self, number: u64, frame: i64) -> Result<(), String> {
@@ -329,7 +342,7 @@ impl Player {
             TimeCode(end as i64)
         };
         let marks = TimeCode(start as i64)..end;
-        self.change_at(at, |timeline| {
+        self.change_at(Self::after_placement, |timeline| {
             timeline.place(asset, marks, TimeCode(at), (video, audio), mode)
         })
     }
@@ -404,6 +417,9 @@ impl Player {
     fn save_copy(&mut self) -> u64 {
         let first = self.timeline.needs_path();
         let result = if first {
+            if self.playing {
+                self.seek(self.position);
+            }
             let Some(mut path) = rfd::FileDialog::new()
                 .set_title("Save project")
                 .set_file_name("Untitled.kinewright")
@@ -486,10 +502,8 @@ impl Player {
     fn update(&mut self) -> bool {
         let stamp = self.media.stamp();
         for result in self.visuals.try_iter() {
-            if let VisualAssetResult::Waveform(wave) = result
-                && let Some(source) = &mut self.source
-            {
-                source.receive_waveform(&wave);
+            if let Some(source) = &mut self.source {
+                source.receive(result);
             }
         }
         let mut restart_audio = false;
@@ -541,7 +555,7 @@ impl Player {
             }
             self.position = at;
         }
-        if self.position >= self.active_document().duration.0 {
+        if self.playing && self.position >= self.active_document().duration.0 {
             if self.looping && !self.failed {
                 self.play();
             } else {
@@ -681,6 +695,15 @@ query!(kw_view_height, p, p.active_document().resolution.1);
 query!(kw_view_num, p, p.active_document().fps.numerator());
 query!(kw_view_den, p, p.active_document().fps.denominator());
 query!(
+    kw_waveform_missing,
+    p,
+    p.source
+        .as_ref()
+        .is_some_and(|s| s.view.media_pool[0].kind == MediaKind::Audio
+            && s.request.is_none()
+            && s.waveform.is_empty())
+);
+query!(
     kw_waveform_len,
     p,
     p.source.as_ref().map_or(0, |s| s.waveform.len())
@@ -718,11 +741,11 @@ query!(kw_paste, p, {
     p.change(|t| t.paste(at))
 });
 query!(kw_add_marker, p, {
-    let at = TimeCode(p.program_position());
+    let at = p.marker_frame();
     p.change(|t| t.add_marker(at))
 });
 query!(kw_remove_marker, p, {
-    let at = TimeCode(p.program_position());
+    let at = p.marker_frame();
     p.change(|t| t.remove_marker(at))
 });
 query!(kw_undo, p, p.change(|t| t.execute(Command::Undo)));
@@ -909,12 +932,11 @@ pub extern "C" fn kw_place(mode: u64, start: u64, end: u64, video: u64, audio: u
 pub extern "C" fn kw_append(index: u64) -> u64 {
     with_player(|p| {
         let doc = p.timeline.document();
-        let at = doc.duration.0;
         let Some(id) = doc.media_pool.get(index as usize).map(|asset| asset.id) else {
             p.notice = "Missing asset".into();
             return 0;
         };
-        p.change_at(at, |timeline| timeline.append(id)) as u64
+        p.change_at(Player::after_placement, |timeline| timeline.append(id)) as u64
     })
 }
 

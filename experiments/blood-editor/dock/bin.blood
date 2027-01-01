@@ -16,9 +16,10 @@ struct Bin {
     takes: Vec<Take> = []
     shown: bool = false
     current: u64 = 0
+    page: Option<u64> = .None
 }
 
-@derive(Copy, Eq) enum Browse { Toggle, Previous, Next, Pick(u64) }
+@derive(Copy, Eq) enum Browse { Toggle, Previous, Next, Pick(u64), Page(u64) }
 
 fn read_bin() -> Bin needs { Library } {
     let bin = Bin {}
@@ -37,10 +38,12 @@ fn read_bin() -> Bin needs { Library } {
 
 fn browse(mut bin: Bin, action: Browse) {
     if !bin.shown && action != .Toggle { return }
+    bin.page = .None
     match action {
         .Toggle => bin.shown = !bin.shown
         .Previous => if bin.current > 0 { bin.current -= 1 }
         .Next => if bin.current + 1 < bin.assets.len() { bin.current += 1 }
+        .Page(i) => if i < bin.assets.len() { bin.page = .Some(i) }
         .Pick(i) => if i < bin.assets.len() { bin.current = i }
     }
 }
@@ -56,7 +59,7 @@ const ASSET_HEIGHT: f32 = 30.0
 
 fn bin_page(bin: Bin, h: f32) -> (u64, u64, u64) {
     let rows = std.num.max<f32>(1.0, (h - 52.0) / ASSET_HEIGHT).to_u64()
-    let first = bin.current / rows * rows
+    let first = (bin.page ?? bin.current) / rows * rows
     (first - std.num.min(first, rows), first, std.num.min(first + rows, bin.assets.len()))
 }
 
@@ -76,7 +79,7 @@ fn media_bin(s: Editor, mut v: ui.View<Msg>, w: f32, h: f32) {
             })
             v.row("asset$i", ui.Box { style, h: .Fixed(ASSET_HEIGHT), gap: 6.0, align: .Center }) { mut v =>
                 v.on_click(.Browse(.Pick(i)))
-                let name = ui.tokens.fit("${i + 1}  ${asset.name}", ((w - 80.0) / 7.5).to_u64(), .Middle)
+                let name = ui.tokens.fit("${i + 1}  ${asset.name}", (std.num.max<f32>(0.0, w - 80.0) / 7.5).to_u64(), .Middle)
                 v.text_box("name", name, .Fill, .Hug, v.style(ui.Style {
                     color: .Some(ink(if picked { MINT } else { INK })), font: ui.Font.sized(11.5, ui.FACE_MONO)
                 }))
@@ -93,8 +96,8 @@ fn media_bin(s: Editor, mut v: ui.View<Msg>, w: f32, h: f32) {
         v.spacer("gap", .Fill, .Fill)
         v.row("actions", ui.Box { h: .Fixed(36.0), gap: 6.0, align: .Center }) { mut v =>
             if first > 0 || end < count {
-                tool(mut v, "prev", "‹", first > 0, .Browse(.Pick(previous)))
-                tool(mut v, "next", "›", end < count, .Browse(.Pick(end)))
+                tool(mut v, "prev", "‹", first > 0, .Browse(.Page(previous)))
+                tool(mut v, "next", "›", end < count, .Browse(.Page(end)))
             }
             v.spacer("gap", .Fill, .Fixed(1.0))
             if s.source {

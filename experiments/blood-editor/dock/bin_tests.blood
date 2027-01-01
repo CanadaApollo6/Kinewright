@@ -46,13 +46,16 @@ test "paddles reach a partial final page and resizing keeps the source in view" 
     for page in 0u64..12u64 {
         let (_, first, next) = bin_page(bin, 176.6)
         assert first == page * 4 && next == first + 4
-        browse(mut bin, .Pick(next))
+        browse(mut bin, .Page(next))
+        assert bin.current == 0
     }
+    browse(mut bin, .Pick(48))
     browse(mut bin, .Next)
     assert bin.current == 49
     assert bin_page(bin, 176.6) == (44, 48, 50)
     let (previous, start, end) = bin_page(bin, 404.4)
     assert start <= bin.current && bin.current < end
-    browse(mut bin, .Pick(previous))
+    browse(mut bin, .Page(previous))
+    assert bin.current == 49
     assert bin_page(bin, 404.4) == (22, 33, 44)
 }

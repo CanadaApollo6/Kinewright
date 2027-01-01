@@ -347,10 +347,10 @@ fn timeline(s: Editor, mut v: ui.View<Msg>, width: f32, height: f32) {
                     write(mut v, c.label, label + pad, y + lane * 0.5 - 8.0, room - pad * 2.0, 15.0, 11.0, ui.FACE_MEDIUM, INK)
                 }
             }
-            if s.at >= r.first && s.at < r.first + r.span {
-                let x = frame_x(r, s.at, w)
+            if playhead_in_view(r, s.duration, s.at) {
+                let x = std.num.min<f32>(w - 1.0, frame_x(r, s.at, w))
                 rect(mut v, x - 0.8, 13.0, 1.6, height - 18.0, 0xFF9774, 0.0)
-                rect(mut v, x - 5.0, 7.0, 10.0, 11.0, 0xFF9774, 2.5)
+                rect(mut v, std.num.clamp<f32>(x - 5.0, 0.0, w - 10.0), 7.0, 10.0, 11.0, 0xFF9774, 2.5)
             }
             drag_preview(s, mut v, lane, r, w, height)
         }
