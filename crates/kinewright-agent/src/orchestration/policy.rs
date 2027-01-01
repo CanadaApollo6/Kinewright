@@ -49,6 +49,7 @@ macro_rules! operation_names {
             match operation {
                 Operation::OverwriteMove { .. } => "overwrite_move",
                 Operation::SetMotionTrack { .. } => "set_motion_track",
+                Operation::SwapTracks { .. } => "swap_tracks",
                 Operation::PasteClips { .. } => "paste_clips",
                 Operation::AddModelAsset { .. } => "add_model_asset",
                 Operation::UpdateModelAsset { .. } => "update_model_asset",
@@ -700,6 +701,9 @@ impl TaskPolicy {
             }
             Operation::AddSampleAudio { .. } | Operation::EditSampleAudio { .. } => {
                 return Err("Sample edits require a measured recording.".into());
+            }
+            Operation::SwapTracks { .. } => {
+                return Err("Reordering tracks requires the timeline editor.".into());
             }
             Operation::PasteClips { .. } => {
                 return Err("Pasting whole clips requires project-wide editing access.".into());

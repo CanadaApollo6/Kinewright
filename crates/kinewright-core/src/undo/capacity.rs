@@ -846,6 +846,9 @@ impl Heap for Operation {
             Self::SetAudioMaster { master } => sum([master.measured(layout)]),
             Self::SetPanLaw { law } => sum([law.measured(layout)]),
             Self::AddTrack { track } => sum([track.measured(layout)]),
+            Self::SwapTracks { track, other } => {
+                sum([track.measured(layout), other.measured(layout)])
+            }
             Self::RemoveTrack { track } => sum([track.measured(layout)]),
             Self::SetTrackSyncLock { track, locked } => {
                 sum([track.measured(layout), locked.measured(layout)])

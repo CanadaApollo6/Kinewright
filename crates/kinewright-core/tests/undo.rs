@@ -1434,6 +1434,7 @@ fn every_growing_kind_reaches_the_document_limit() {
         "RemoveStringOut",
         "RemoveSyncGroup",
         "RemoveTrack",
+        "SwapTracks",
         "RemoveTransition",
         "RippleDeleteClip",
         "TrimRemappedClip",

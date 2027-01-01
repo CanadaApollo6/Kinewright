@@ -320,7 +320,8 @@ pub(super) fn reservation(
                 live: 0,
             }
         }
-        O::RemoveTrack { .. }
+        O::SwapTracks { .. }
+        | O::RemoveTrack { .. }
         | O::DeleteClip { .. }
         | O::RemoveMarker { .. }
         | O::RemoveEffect { .. }

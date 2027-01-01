@@ -198,6 +198,7 @@ fn inline_command_bytes<T: Copy>(_: T) -> u64 {
 pub(crate) fn operation_owned_bytes(operation: &crate::Operation) -> Result<u64, BudgetError> {
     use crate::Operation;
     Ok(match operation {
+        Operation::SwapTracks { track, other } => inline_command_bytes((*track, *other)),
         Operation::SetTrackSyncLock { track, locked } => inline_command_bytes((*track, *locked)),
         Operation::SetTrackMix {
             track,
@@ -452,6 +453,7 @@ pub(crate) fn operation_workspace_bytes(
         | Operation::SetAudioMaster { .. }
         | Operation::SetPanLaw { .. }
         | Operation::AddTrack { .. }
+        | Operation::SwapTracks { .. }
         | Operation::RemoveTrack { .. }
         | Operation::SetTrackSyncLock { .. }
         | Operation::AddSampleAudio { .. }

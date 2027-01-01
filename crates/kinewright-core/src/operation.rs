@@ -113,6 +113,10 @@ pub enum Operation {
     AddTrack {
         track: Track,
     },
+    SwapTracks {
+        track: TrackId,
+        other: TrackId,
+    },
     RemoveTrack {
         track: TrackId,
     },
@@ -2021,6 +2025,17 @@ fn apply_edit_with_cuts(
             Ok(())
         }
         Operation::AddTrack { track } => add_track(doc, track.clone()),
+        Operation::SwapTracks { track, other } => {
+            let index = |id| {
+                doc.tracks
+                    .iter()
+                    .position(|t| t.id == id)
+                    .ok_or(OpError::MissingTrack(id))
+            };
+            let (from, to) = (index(*track)?, index(*other)?);
+            doc.tracks.swap(from, to);
+            Ok(())
+        }
         Operation::RemoveTrack { track } => remove_track(doc, *track),
         Operation::SetTrackSyncLock { track, locked } => set_track_sync_lock(doc, *track, *locked),
         Operation::SetTrackMix {
@@ -7765,7 +7780,8 @@ impl Operation {
             // the five `IN1b` §0.3 D3 names: `AddTitle` and `RippleInsertGap`
             // address a track and nothing narrower too (erratum `IN1b`-A-R11).
             Self::AddTrack { track } => IncidentSubject::Track(track.id),
-            Self::RemoveTrack { track }
+            Self::SwapTracks { track, .. }
+            | Self::RemoveTrack { track }
             | Self::SetTrackSyncLock { track, .. }
             | Self::SetTrackMix { track, .. }
             | Self::SetTrackAutomation { track, .. }
@@ -8174,7 +8190,7 @@ mod tests {
     /// Read off `Operation`'s own declaration — which id fields the variant
     /// carries — rather than off the accessor, so a variant that answers with
     /// the wrong kind fails here (review-2 S4).
-    const OPERATION_SUBJECTS: [(&str, &str); 97] = [
+    const OPERATION_SUBJECTS: [(&str, &str); 98] = [
         ("SetMotionTrack", "Project"),
         ("AddAsset", "Asset"),
         ("RelinkAsset", "Asset"),
@@ -8193,6 +8209,7 @@ mod tests {
         ("SetPanLaw", "Project"),
         ("AddTrack", "Track"),
         ("RemoveTrack", "Track"),
+        ("SwapTracks", "Track"),
         ("SetTrackSyncLock", "Track"),
         ("SetTrackMix", "Track"),
         ("SetTrackAutomation", "Track"),
@@ -8530,8 +8547,8 @@ mod tests {
             .iter()
             .map(|(variant, kind)| ((*variant).to_owned(), (*kind).to_owned()))
             .collect();
-        assert_eq!(declared.len(), 97, "`Operation` has 97 distinct variants");
-        assert_eq!(implemented.len(), 97, "the accessor covers every variant");
+        assert_eq!(declared.len(), 98, "`Operation` has 98 distinct variants");
+        assert_eq!(implemented.len(), 98, "the accessor covers every variant");
         for (variant, kind) in &declared {
             assert_eq!(
                 implemented.get(variant),
@@ -8592,6 +8609,10 @@ mod tests {
         );
         for operation in [
             Operation::RemoveTrack { track: TrackId(3) },
+            Operation::SwapTracks {
+                track: TrackId(3),
+                other: TrackId(2),
+            },
             Operation::SetTrackSyncLock {
                 track: TrackId(3),
                 locked: true,

@@ -162,7 +162,7 @@ pub const INSPECTOR_TOOL_NAMES: [&str; 111] = [
 /// - `SetMotionTrack` records samples and link ownership through `motion_track`.
 /// - `PasteClips` carries whole clips, which `plan_paste_clips` copies exactly.
 /// - Sample edits require a measured recording length.
-pub const UNGENERATED_OPERATION_VARIANTS: [&str; 12] = [
+pub const UNGENERATED_OPERATION_VARIANTS: [&str; 13] = [
     "AddSampleAudio",
     "EditSampleAudio",
     "RelinkAsset",
@@ -175,6 +175,7 @@ pub const UNGENERATED_OPERATION_VARIANTS: [&str; 12] = [
     "OverwriteMove",
     "SetMotionTrack",
     "PasteClips",
+    "SwapTracks",
 ];
 
 /// The shared serde default for a flag whose absence means `true`.
@@ -392,6 +393,7 @@ pub fn operation_tool_name(operation: &Operation) -> &'static str {
         Operation::BreakComposite { .. } => "break_composite",
         Operation::InComposite { .. } => "in_composite",
         Operation::SetClipTrackMatte { .. } => "set_clip_track_matte",
+        Operation::SwapTracks { .. } => "swap_tracks",
         Operation::PasteClips { .. } => "paste_clips",
         Operation::AddSampleAudio { .. } => "add_sample_audio",
         Operation::EditSampleAudio { .. } => "edit_sample_audio",
@@ -455,6 +457,7 @@ pub(crate) fn allowed_in_plan(name: &str) -> bool {
             | "SetBlenderScene"
             | "OverwriteMove"
             | "SetMotionTrack"
+            | "SwapTracks"
             | "PasteClips"
             | "AddSampleAudio"
             | "EditSampleAudio"

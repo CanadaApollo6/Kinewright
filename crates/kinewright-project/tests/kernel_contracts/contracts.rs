@@ -403,6 +403,10 @@ fn document_and_every_operation_variant_round_trip_through_json() {
             },
         },
         Operation::RemoveTrack { track: TrackId(2) },
+        Operation::SwapTracks {
+            track: TrackId(1),
+            other: TrackId(2),
+        },
         Operation::SetTrackSyncLock {
             track: TrackId(1),
             locked: false,
@@ -6737,7 +6741,7 @@ fn model_screen_and_floor_contracts_match_schema_descriptors_and_actor() {
 
     let schema = serde_json::to_value(schema_for!(Operation)).unwrap();
     let variants = schema["oneOf"].as_array().expect("a oneOf of variants");
-    assert_eq!(variants.len(), 97, "Operation schema publishes 97 variants");
+    assert_eq!(variants.len(), 98, "Operation schema publishes 98 variants");
     let set_screen = variants
         .iter()
         .find(|variant| variant["properties"].get("SetModelScreen").is_some())
@@ -7051,7 +7055,7 @@ fn assert_model_camera_schema_and_shutter_descriptor() {
 
     let schema = serde_json::to_value(schema_for!(Operation)).unwrap();
     let variants = schema["oneOf"].as_array().expect("a oneOf of variants");
-    assert_eq!(variants.len(), 97, "Operation schema publishes 97 variants");
+    assert_eq!(variants.len(), 98, "Operation schema publishes 98 variants");
     let set_camera = variants
         .iter()
         .find(|variant| variant["properties"].get("SetModelCamera").is_some())
@@ -7530,7 +7534,7 @@ fn blender_scene_contracts_match_schema_and_actor() {
 
     let schema = serde_json::to_value(schema_for!(Operation)).unwrap();
     let variants = schema["oneOf"].as_array().expect("a oneOf of variants");
-    assert_eq!(variants.len(), 97, "Operation schema publishes 97 variants");
+    assert_eq!(variants.len(), 98, "Operation schema publishes 98 variants");
     let set_scene = variants
         .iter()
         .find(|variant| variant["properties"].get("SetBlenderScene").is_some())
