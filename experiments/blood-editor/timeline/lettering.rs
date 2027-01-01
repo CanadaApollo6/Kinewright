@@ -1,7 +1,7 @@
 use super::{NextSelection, Timeline};
 use kinewright_core::{
     CaptionPreset, ClipContent, ClipId, Operation, ParamValue, TimeCode, Title, TrackKind,
-    title_parameter_value,
+    title_layout, title_parameter_value,
 };
 
 const LOOK: [&str; 5] = [
@@ -62,7 +62,7 @@ impl Timeline {
             duration,
             title,
         });
-        self.apply(operations, NextSelection::Single(clip))
+        self.apply_lettering(clip, operations, NextSelection::Single(clip))
     }
 
     pub fn rewrite_lettering(&mut self, text: &str) -> Result<(), String> {
@@ -113,7 +113,27 @@ impl Timeline {
                     .filter_map(|name| Some(set(name, title_parameter_value(&look, name)?))),
             );
         }
-        self.apply(operations, NextSelection::Keep)
+        self.apply_lettering(clip, operations, NextSelection::Keep)
+    }
+
+    fn apply_lettering(
+        &mut self,
+        clip: ClipId,
+        operations: Vec<Operation>,
+        next: NextSelection,
+    ) -> Result<(), String> {
+        let preview = self.preview_ops(operations.clone())?;
+        let Some(ClipContent::Title(title)) = preview.clip(clip).map(|clip| &clip.content) else {
+            return Err("Missing title".into());
+        };
+        let movie = preview.resolution;
+        let monitor = kinewright_media::monitor_resolution(movie);
+        if title_layout(title, monitor).is_none()
+            || (monitor != movie && title_layout(title, movie).is_none())
+        {
+            return Err("Text doesn’t fit the frame".into());
+        }
+        self.apply(operations, next)
     }
 }
 
@@ -281,6 +301,31 @@ mod tests {
     }
 
     #[test]
+    fn text_must_fit_the_monitor_as_well_as_the_movie_before_it_enters_history() {
+        let (_dir, mut t) = blank();
+        let line = "W".repeat(230);
+        let title = Title {
+            text: line.clone().into(),
+            ..Title::default()
+        };
+        assert!(kinewright_core::title_layout(&title, (1920, 1080)).is_some());
+        assert!(kinewright_core::title_layout(&title, (1280, 720)).is_none());
+        assert!(t.insert_lettering(AT, LONG, &line, None).is_err());
+        assert!(!t.dirty() && !t.can_undo());
+
+        t.insert_lettering(AT, LONG, "Title", None).unwrap();
+        t.style_lettering(5, 1).unwrap();
+        t.execute(Command::Undo).unwrap();
+        assert!(t.rewrite_lettering(&line).is_err());
+        assert_eq!(t.lettering().unwrap().text.as_ref(), "Title");
+        t.execute(Command::Redo).unwrap();
+        t.rewrite_lettering(&line).unwrap();
+        let wrapped = t.document().clone();
+        assert!(t.style_lettering(5, 0).is_err());
+        assert_eq!(t.document(), &wrapped);
+    }
+
+    #[test]
     fn locks_and_external_assets_refuse_edits_and_keep_redo() {
         let (_dir, mut t) = blank();
         t.insert_lettering(AT, LONG, "Title", None).unwrap();
@@ -378,7 +423,7 @@ mod tests {
     }
 
     #[test]
-    fn each_style_changes_its_own_field_once_and_repeats_are_free() {
+    fn each_style_changes_its_own_field_in_one_undo_step() {
         let (_dir, mut t) = animated();
         type Change = fn(&mut Title);
         let steps: [(u64, u64, Change); 8] = [

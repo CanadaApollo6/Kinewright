@@ -363,10 +363,6 @@ fn timeline(s: Editor, mut v: ui.View<Msg>, width: f32, height: f32) {
                 } else {
                     rect(mut v, x, y, cw, lane - 2.0, color, 3.0)
                 }
-                if c.transition > 0 && lane > 10.0 {
-                    let stop = std.num.min(x + cw, frame_x(r, c.start + c.transition, w))
-                    if stop > x { rect(mut v, x, y + 2.0, stop - x, 3.0, 0xFFD08D, 1.0) }
-                }
                 if handle > 0.0 && lane > 8.0 {
                     rect(mut v, x, y, handle, lane - 2.0, MINT, 2.0)
                     rect(mut v, x + cw - handle, y, handle, lane - 2.0, MINT, 2.0)
@@ -374,6 +370,11 @@ fn timeline(s: Editor, mut v: ui.View<Msg>, width: f32, height: f32) {
                         rect(mut v, edge + 3.0, y + lane * 0.25, 2.0, lane * 0.5 - 2.0, WELL, 1.0)
                     }
                 } else if cw > 4.0 && lane > 8.0 { rect(mut v, x + 1.0, y + 2.0, 2.0, lane - 6.0, stripe, 1.0) }
+                if c.transition > 0 && lane > 10.0 {
+                    let stop = frame_x(r, c.start + c.transition, w)
+                    let extent = std.num.min(cw, std.num.max<f32>(1.0, stop - x))
+                    rect(mut v, x, y + 2.0, extent, 3.0, 0xFFD08D, 1.0)
+                }
                 let band = i < s.bands.len() && s.bands[i].bars.len() > 0 && lane >= 19.0
                 if band {
                     paint_band(s, mut v, i, r, w, y - 1.0, lane)

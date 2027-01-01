@@ -109,17 +109,23 @@ Press **F** or click **Finish**. For linked footage, select the picture on the t
 
 ### Titles and captions
 
+Import your first video before adding text if you want the sequence to match the footage. Adding a title or caption to a new, empty project sets the sequence to 1920×1080 at 30 fps. Later imports leave your timing and layout alone.
+
 Press **Ctrl+T** for a title or **Ctrl+Shift+T** for a caption. Type the words, use **Shift+Enter** for another line and press **Enter** to add the clip. **Esc** cancels. The first duration is three seconds for titles or two seconds for captions, rounded to whole frames at the displayed frame rate. Use **−1s**, **+1s**, **−** and **+** before adding the clip, or trim its edges afterward.
 
 Text starts at the playhead. If the top video track is locked or occupied there, Blood creates a video track above it. Undo removes the new clip and any track it needed together.
 
-Select the text clip and choose **Edit text** to change its words. The limit is 512 characters including line breaks. **Clean**, **Social** and **Minimal** apply caption styles. Choosing **Title** on a caption restores the default title style. You can then set size, color, position, alignment and backdrop separately.
+Select the text clip and choose **Edit text** to change its words. Text must fit both the preview and the movie, up to 512 characters including line breaks. Captions wrap automatically. For a long title, add a line break with **Shift+Enter**.
+
+**Clean**, **Social** and **Minimal** apply caption styles. Choosing **Title** on a caption restores the default title style. You can then set size, color, position, alignment and backdrop separately.
 
 ### Transitions
 
 Select the incoming clip and open **Transition**. For a crossfade between shots, overlap them on separate video tracks with the incoming shot above. **Crossfade** reveals that shot over the layers below, or over black if the lower tracks are empty. **Black** and **White** start from a solid color. For **Push**, **Slide** and **Wipe**, choose the edge where the new picture enters.
 
-The amber bar shows the transition length. Use **−** and **+** to change it one frame at a time, choose another effect to replace it, or click **Remove**. This affects the picture only.
+The amber bar on the video track shows the transition length. Use **−** and **+** to change it one frame at a time, choose another effect to replace it, or click **Remove**.
+
+Transitions affect the selected video clip. Sound inside that clip fades in over the same frames. Audio on separate tracks keeps its own fades and transitions, even when linked to the picture.
 
 ### Color
 

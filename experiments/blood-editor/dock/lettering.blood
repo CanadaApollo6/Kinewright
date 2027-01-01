@@ -1,5 +1,7 @@
 namespace dock
 
+struct TextLine { id: u64, text: str }
+
 fn line_key(line: u64) -> ui.Id {
     ui.key("compose").child("card").child("lines").child("row$line").child("text")
 }
@@ -13,29 +15,30 @@ fn full_text() -> str needs { Editing } {
     (try std.bytes.to_str(raw.view_of()[0..n])).ok() ?? ""
 }
 
-fn split_lines(value: str) -> Vec<str> {
-    let lines = Vec.new<str>()
+fn split_lines(value: str) -> Vec<TextLine> {
+    let lines = Vec.new<TextLine>()
     let start = 0u64
     while start <= value.len {
         let stop = std.bytes.find_byte(value, start, value.len, '\n')
-        lines.push((try std.bytes.to_str(value[start..stop])).ok() ?? "")
+        let text = (try std.bytes.to_str(value[start..stop])).ok() ?? ""
+        let id = lines.len()
+        lines.push(TextLine { id, text: move text })
         start = stop + 1
     }
     move lines
 }
 
-fn combine_lines(lines: Vec<str>) -> str {
+fn combine_lines(lines: Vec<TextLine>) -> str {
     let text = ""
     for i in 0u64..lines.len() {
         if i > 0 { text.push("\n") }
-        text.push(lines[i])
+        text.push(lines[i].text)
     }
     move text
 }
 
 fn compose_input(mut s: Editor, msg: Msg) needs { Editing, Media, Library } {
     match msg {
-        .RemoveLine(i) => if s.finish.lines.len() > 1 { let _ = (try s.finish.lines.remove(i)).ok() }
         .TextLength(delta) => s.finish.length = std.num.max<i64>(1, s.finish.length.to_i64() + delta).to_u64()
         .Deselect => { s.finish.mode = .Idle; s.finish.lines = []; s.notice = "" }
         .Write => {
@@ -60,8 +63,6 @@ fn composer(s: Editor, mut v: ui.View<Msg>) {
     let height = std.num.min<f32>(v.height() - 48.0, 206.0 + 48.0 * s.finish.lines.len().to_f32())
     v.col("compose", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: bg }) { mut v =>
         v.key(.Escape, ui.Mods {}, .Deselect)
-        v.key(.Enter, ui.Mods {}, .Write)
-        v.key(.Enter, ui.Mods { shift: true }, .AddLine)
         v.col("card", ui.Box { w: .Fixed(width), h: .Fixed(height), gap: 10.0, style: card }) { mut v =>
             v.row("head", ui.Box { h: .Fixed(28.0), align: .Center }) { mut v =>
                 words(mut v, "title", heading, 17.0, ui.FACE_SEMIBOLD, INK)
@@ -70,8 +71,11 @@ fn composer(s: Editor, mut v: ui.View<Msg>) {
             }
             v.scroll("lines", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
                 for i in 0u64..s.finish.lines.len() {
-                    v.row("row$i", ui.Box { h: .Fixed(42.0), align: .Center, gap: 5.0 }) { mut v =>
-                        v.field("text", "Text", s.finish.lines[i], ui.FieldSpec { style: field, h: .Fixed(38.0) }) { move text => Msg.Typed(i, move text) }
+                    let id = s.finish.lines[i].id
+                    v.row("row$id", ui.Box { h: .Fixed(42.0), align: .Center, gap: 5.0 }) { mut v =>
+                        v.field("text", "Text", s.finish.lines[i].text, ui.FieldSpec { style: field, h: .Fixed(38.0) }) { move text => Msg.Typed(i, move text) }
+                        v.on_key(.Enter, ui.Mods {}, .Write)
+                        v.on_key(.Enter, ui.Mods { shift: true }, .AddLine)
                         if s.finish.lines.len() > 1 { button(mut v, "remove", "−", false, false, .RemoveLine(i)) }
                     }
                 }

@@ -59,8 +59,24 @@ def finish(ui, key, expect, path):
     assert save()["tracks"][1]["clips"][0]["effects"] == []
     key("Control_L", "y")
     assert save() == graded
+    pointer(1190, 135)
+    reset = save()["tracks"][1]["clips"][0]
+    assert reset["effects"][0]["parameters"]["exposure_milli_stops"] == 0
+    key("Control_L", "z")
+    pointer(1007, 64)
+    pointer(1190, 135)
+    assert save()["tracks"][1]["clips"][0]["transition_in"] is None
+    key("Control_L", "z")
+    assert save() == graded
 
     expect("Seek 0", "Home")
+    key("Control_L", "t")
+    type_line("cancel")
+    for _ in range(5):
+        key("Tab")
+    key("Return")
+    assert save() == graded
+
     key("Control_L", "t")
     expect("Edit refused: Enter some text", "Return")
     type_line("fight")
@@ -71,7 +87,7 @@ def finish(ui, key, expect, path):
     pointer(967, 182)
     key("Control_L", "a")
     type_line("final")
-    key("Return")
+    expect("Edited clips=3 selected=3 duration=120 dirty=true", "Return")
     expect("Seek 119", "End")
     key("Control_L", "Shift_L", "t")
     type_line("voice")
@@ -80,7 +96,7 @@ def finish(ui, key, expect, path):
     pointer(967, 182)
     key("Control_L", "a")
     type_line("sound")
-    key("Return")
+    expect("Edited clips=4 selected=4 duration=179 dirty=true", "Return")
     doc = save()
     assert doc["duration"] == 179 and doc["tracks"][:2] == graded["tracks"]
     title, caption = doc["tracks"][2]["clips"]

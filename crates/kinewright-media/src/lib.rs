@@ -316,7 +316,7 @@ pub use lut_store::{
     LutStore, LutStoreError, LutStoreErrorCode, metadata_mismatch,
 };
 pub use png_movie::mux_png_movie;
-pub use render::{thumbnail_resolution, validate_managed_context};
+pub use render::{monitor_resolution, thumbnail_resolution, validate_managed_context};
 pub use review_geometry::{
     OverlayGeometry, layer_coordinates_at, project_text_box, project_text_boxes,
     review_layer_can_disturb_below, review_layer_can_reshape_below, review_layer_disturbs_below_at,

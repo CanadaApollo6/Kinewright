@@ -3,7 +3,7 @@ namespace dock
 test "title lines keep Unicode, empty rows and terminal breaks through editing" {
     let value = "東京\n\nSous-titres — été 🎬\n"
     let split = split_lines(value)
-    assert split.len() == 4 && split[0] == "東京" && split[3] == ""
+    assert split.len() == 4 && split[0].text == "東京" && split[3].text == ""
     assert combine_lines(split) == value
     assert split_lines("").len() == 1
 }

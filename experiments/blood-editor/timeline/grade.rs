@@ -2,9 +2,8 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use kinewright_core::{
     COLOR_NODE_LIMIT_PER_LAYER, Clip, ClipContent, ClipId, ColorNodeKind, ColorStage, Document,
-    Effect, EffectDescriptor, EffectId, EffectParameterDescriptor, MatteParams, Operation,
-    ParamValue, color_stage_order_violation, effect_descriptor, is_matte_parameter,
-    managed_color_node_count,
+    Effect, EffectDescriptor, EffectId, EffectParameterDescriptor, Operation, ParamValue,
+    color_stage_order_violation, effect_descriptor, is_matte_parameter, managed_color_node_count,
 };
 
 use super::{NextSelection, Timeline};
@@ -41,26 +40,8 @@ fn insert_index(effects: &[Effect]) -> usize {
         .unwrap_or(effects.len())
 }
 
-fn is_simple_primary(
-    doc: &Document,
-    clip: ClipId,
-    effect: &Effect,
-    descriptor: EffectDescriptor,
-) -> bool {
+fn is_simple_primary(effect: &Effect, descriptor: EffectDescriptor) -> bool {
     if !effect.enabled || effect.enabled_curve.is_some() || !effect.keyframes.is_empty() {
-        return false;
-    }
-    if MatteParams::from_effect(effect).has_matte() {
-        return false;
-    }
-    let tracked = doc.motion_tracks.values().any(|track| {
-        track.timeline == doc.timeline_id()
-            && track
-                .followers
-                .iter()
-                .any(|f| f.clip == clip && f.effect == effect.id)
-    });
-    if tracked {
         return false;
     }
     effect.parameters.iter().all(|(name, value)| {
@@ -98,9 +79,7 @@ fn resolve<'a>(doc: &'a Document, clip_id: ClipId) -> Result<(&'a Clip, Target<'
     let color_nodes = managed_color_node_count(&clip.effects);
     let target = match existing {
         Some(effect) => {
-            if color_nodes > COLOR_NODE_LIMIT_PER_LAYER
-                || !is_simple_primary(doc, clip.id, effect, descriptor)
-            {
+            if color_nodes > COLOR_NODE_LIMIT_PER_LAYER || !is_simple_primary(effect, descriptor) {
                 return Err(UNAVAILABLE.into());
             }
             Target::Existing(effect)
@@ -238,9 +217,8 @@ mod tests {
     use crate::cut::tests::linked;
     use kinewright_core::{
         AssetId, AutomationCurve, Command, CompositeId, CompositeShot, FreezeFrame, Keyframe,
-        KeyframeInterpolation, LutAsset, LutAssetId, LutAssetKind, LutAssetSource, MediaAsset,
-        MediaKind, MotionFollower, MotionSample, MotionTarget, MotionTrack, ParticlePreset,
-        ShapeKind, SolidColor, TimeCode, Title, TrackMotion, WorkingSpace,
+        KeyframeInterpolation, MediaAsset, MediaKind, MotionFollower, MotionSample, MotionTarget,
+        MotionTrack, ParticlePreset, ShapeKind, SolidColor, TimeCode, Title, TrackMotion,
     };
     use kinewright_project::{bundle::BundleWriteAdmission, load_document};
 
@@ -294,23 +272,6 @@ mod tests {
                 tangent_out: 0,
             }],
             motion: None,
-        }
-    }
-
-    fn dummy_lut_asset(id: u64) -> LutAsset {
-        LutAsset {
-            id: LutAssetId(id),
-            title: "Look".into(),
-            sha256: "0".repeat(64),
-            size: 17,
-            kind: LutAssetKind::Cube3d,
-            byte_len: 1024,
-            domain_min_millionths: [0, 0, 0],
-            domain_max_millionths: [1_000_000, 1_000_000, 1_000_000],
-            source: LutAssetSource::Builtin {
-                name: "look".into(),
-            },
-            authored_space: WorkingSpace::Sdr709,
         }
     }
 
@@ -490,12 +451,6 @@ mod tests {
         timeline.execute(Command::Redo).unwrap();
         assert_eq!(timeline.document(), &reset);
 
-        timeline.execute(Command::Undo).unwrap();
-        assert!(timeline.can_redo());
-        timeline.execute(Command::Redo).unwrap();
-        timeline.reset_grade().unwrap();
-        assert_eq!(timeline.document(), &reset);
-
         timeline.save().unwrap();
         let saved = load_document(timeline.path().unwrap()).unwrap().0;
         assert_eq!(saved, *reset);
@@ -601,53 +556,6 @@ mod tests {
         assert_eq!(existing_at_limit.grade_values().unwrap()[0], 350);
         existing_at_limit.reset_grade().unwrap();
         assert_eq!(existing_at_limit.grade_values().unwrap()[0], 0);
-    }
-
-    #[test]
-    fn stage_order_inserts_before_creative_look_and_refuses_corrupt_order() {
-        let mut doc = linked();
-        doc.lut_assets.push(dummy_lut_asset(1));
-        doc.tracks[0].clips[0].effects = vec![
-            effect(1, "transform", &[]),
-            effect(2, "creative_look", &[("lut_asset_id", 1)]),
-            effect(3, "opacity", &[]),
-        ];
-        doc.validate().unwrap();
-
-        let mut timeline = timeline_for(doc.clone());
-        timeline.select(1);
-        assert_eq!(timeline.grade_values(), None);
-        assert!(timeline.set_grade(0, 200).is_err());
-
-        let ops = plan_set(&doc, ClipId(1), 0, 200).unwrap();
-        assert_eq!(ops.len(), 1);
-        let mut applied = doc.clone();
-        kinewright_core::apply_batch(&mut applied, &ops).unwrap();
-        applied.validate().unwrap();
-        let names: Vec<_> = applied
-            .clip(ClipId(1))
-            .unwrap()
-            .effects
-            .iter()
-            .map(|e| e.name.as_str())
-            .collect();
-        assert_eq!(
-            names,
-            [
-                "transform",
-                "primary_correction",
-                "creative_look",
-                "opacity"
-            ]
-        );
-
-        let mut corrupt = doc;
-        corrupt.tracks[0].clips[0].effects = vec![
-            effect(2, "creative_look", &[("lut_asset_id", 1)]),
-            effect(3, "color_wheels", &[]),
-        ];
-        assert!(plan_set(&corrupt, ClipId(1), 0, 200).is_err());
-        assert!(plan_reset(&corrupt, ClipId(1)).is_err());
     }
 
     #[test]

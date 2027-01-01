@@ -111,7 +111,7 @@ unsafe extern "C" fn kw_grade_values(dst: *mut i64, len: u64) -> u64 {
     let Some(values) = with_player(|p| p.timeline.grade_values()) else {
         return 0;
     };
-    if dst.is_null() || len != values.len() as u64 {
+    if dst.is_null() || !dst.is_aligned() || len != values.len() as u64 {
         return 0;
     }
     unsafe { std::ptr::copy_nonoverlapping(values.as_ptr(), dst, values.len()) };
@@ -124,9 +124,10 @@ extern "C" fn kw_preview_grade(field: u64, value: i64) -> u64 {
         if !p.can_preview() {
             return false;
         }
-        if let Ok(doc) = p.timeline.preview_grade(field, value) {
-            p.show_adjustment(doc);
-        }
+        let Ok(doc) = p.timeline.preview_grade(field, value) else {
+            return false;
+        };
+        p.show_adjustment(doc);
         true
     }) as u64
 }

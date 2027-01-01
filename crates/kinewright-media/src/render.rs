@@ -85,6 +85,12 @@ pub fn thumbnail_resolution(source: (u32, u32), max_width: u32) -> (u32, u32) {
     RenderScale::Proxy { max_width }.output_resolution(source)
 }
 
+/// Dimensions at which the program monitor lays out text and renders the timeline.
+#[must_use]
+pub fn monitor_resolution(source: (u32, u32)) -> (u32, u32) {
+    thumbnail_resolution(source, crate::engine::monitor_max_width(source))
+}
+
 /// One staged visual layer, in production z-order, before any output
 /// transform is selected.
 ///

@@ -7,7 +7,8 @@ const FINISH_WIDTH: f32 = 326.0
 struct Finishing {
     tab: FinishTab = .Closed
     mode: TextMode = .Idle
-    lines: Vec<str> = []
+    lines: Vec<TextLine> = []
+    next_line: u64 = 0
     text: str = ""
     length: u64 = 1
     style: Vec<u64> = []
@@ -66,8 +67,12 @@ fn finishing_input(mut s: Editor, msg: Msg) needs { Editing, Media, Library } {
             open_finish(mut s, .Text)
             if s.playing { Media.seek(s.at) }
         }
-        .StyleText(field, value) => finish_edit(mut s, Editing.style_text(field, value))
-        .Transition(kind, frames) => finish_edit(mut s, Editing.set_transition(kind, frames))
+        .StyleText(field, value) => if field < s.finish.style.len() && s.finish.style[field] != value {
+            finish_edit(mut s, Editing.style_text(field, value))
+        }
+        .Transition(kind, frames) => if s.finish.transition != kind.to_i64() || s.finish.frames != frames {
+            finish_edit(mut s, Editing.set_transition(kind, frames))
+        }
         .Look(field, value) => commit_color(mut s, field, value)
         .ResetLook => finish_setting(mut s, Editing.reset_grade() == 1)
         .GrabColor(index, x) => {
@@ -120,7 +125,8 @@ fn finish_panel(s: Editor, mut v: ui.View<Msg>, height: f32) {
 
 fn transition_tools(s: Editor, mut v: ui.View<Msg>) {
     if s.finish.transition < 0 {
-        words(mut v, "empty", "No video clip selected", 13.0, ui.FACE_MEDIUM, DIM)
+        let video = s.selected != 0 && !s.rows[s.segments[s.selected - 1].lane].audio
+        words(mut v, "empty", if video { "Transition unavailable" } else { "No video clip selected" }, 13.0, ui.FACE_MEDIUM, DIM)
         return
     }
     let current = s.finish.transition.to_u64()

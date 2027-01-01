@@ -62,10 +62,15 @@ fn grade_controls(s: Editor, mut v: ui.View<Msg>) {
         words(mut v, "empty", if s.selected == 0 { "No clip selected" } else { "Color unavailable" }, 13.0, ui.FACE_MEDIUM, DIM)
         return
     }
+    let editable = !s.rows[s.segments[s.selected - 1].lane].locked
+    let changed = false
+    for i in 0u64..s.finish.grade.len() {
+        if s.finish.grade[i] != color_scale(i).neutral { changed = true; break }
+    }
     v.row("primary", ui.Box { h: .Fixed(36.0), align: .Center }) { mut v =>
         words(mut v, "title", "Primary correction", 13.0, ui.FACE_SEMIBOLD, INK)
         v.spacer("gap", .Fill, .Fixed(1.0))
-        button(mut v, "reset", "Reset all", false, false, .ResetLook)
+        tool(mut v, "reset", "Reset all", editable && changed, .ResetLook)
     }
     for index in 0u64..10u64 {
         let scale = color_scale(index)
@@ -81,28 +86,30 @@ fn grade_controls(s: Editor, mut v: ui.View<Msg>) {
         v.row("grade$index", ui.Box { h: .Fixed(34.0), gap: 3.0, align: .Center }) { mut v =>
             words(mut v, "label", name, 12.0, ui.FACE_MEDIUM, DIM)
             v.spacer("gap", .Fill, .Fixed(1.0))
-            stepper(mut v, "less", "−", value > scale.low, .Look(index, value - scale.step))
+            stepper(mut v, "less", "−", editable && value > scale.low, .Look(index, value - scale.step))
             let style = v.style(ui.Style {
-                bg: .Some(ink(if active { 0x24413C } else { WELL })), radius: 5.0, hover_bg: .Some(ink(0x273136))
+                bg: .Some(ink(if active { 0x24413C } else { WELL })), radius: 5.0,
+                hover_bg: if editable { .Some(ink(0x273136)) } else { .None }
             })
-            v.stack("value", ui.Box { w: .Fixed(84.0), h: .Fixed(28.0), style }) { mut v =>
+            v.row("value", ui.Box { w: .Fixed(84.0), h: .Fixed(28.0), style, align: .Center, justify: .Center }) { mut v =>
                 let fraction = (value - scale.low).to_f32() / (scale.high - scale.low).to_f32()
                 let mid = 42.0
                 let end = 3.0 + 78.0 * fraction
                 rect(mut v, 3.0, 24.0, 78.0, 2.0, 0x353942, 1.0)
                 rect(mut v, std.num.min(mid, end), 24.0, (end - mid).abs(), 2.0, MINT, 1.0)
-                let label = color_value(index, value)
-                write(mut v, label, mid - label.len.to_f32() * 3.5, 0.0, 80.0, 24.0, 12.0, ui.FACE_MONO, if value == scale.neutral { INK } else { MINT })
+                words(mut v, "number", color_value(index, value), 12.0, ui.FACE_MONO, if !editable || value == scale.neutral { INK } else { MINT })
             }
-            v.on_input { move e => match e.kind {
-                .Down { button: .Left, .. } => .Send(.GrabColor(index, e.x))
-                .Move if active => .Send(.ChangeColor(e.x, e.mods.shift, false))
-                .Up { button: .Left } => .Send(.ChangeColor(e.x, e.mods.shift, true))
-                .Cancel => .Send(.Abort)
-                _ => .Pass
-            } }
-            stepper(mut v, "more", "+", value < scale.high, .Look(index, value + scale.step))
-            stepper(mut v, "reset", "Reset", value != scale.neutral, .Look(index, scale.neutral))
+            if editable {
+                v.on_input { move e => match e.kind {
+                    .Down { button: .Left, .. } => .Send(.GrabColor(index, e.x))
+                    .Move if active => .Send(.ChangeColor(e.x, e.mods.shift, false))
+                    .Up { button: .Left } => .Send(.ChangeColor(e.x, e.mods.shift, true))
+                    .Cancel => .Send(.Abort)
+                    _ => .Pass
+                } }
+            }
+            stepper(mut v, "more", "+", editable && value < scale.high, .Look(index, value + scale.step))
+            stepper(mut v, "reset", "Reset", editable && value != scale.neutral, .Look(index, scale.neutral))
         }
     }
 }

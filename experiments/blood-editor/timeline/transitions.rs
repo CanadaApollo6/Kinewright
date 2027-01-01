@@ -112,17 +112,33 @@ mod tests {
 
     #[test]
     fn transition_name_index_mapping_matches_core_descriptors() {
-        assert_eq!(TRANSITION_DESCRIPTORS.len(), 15);
+        let panel = [
+            "crossfade",
+            "fade_from_black",
+            "fade_from_white",
+            "push_left",
+            "push_right",
+            "push_up",
+            "push_down",
+            "slide_left",
+            "slide_right",
+            "slide_up",
+            "slide_down",
+            "wipe_left",
+            "wipe_right",
+            "wipe_up",
+            "wipe_down",
+        ];
         let mut t = timeline(linked());
         t.select(1);
-        for (index, descriptor) in TRANSITION_DESCRIPTORS.iter().enumerate() {
+        for (index, name) in panel.into_iter().enumerate() {
             let kind = index as u64 + 1;
             let frames = kind + 2;
             t.set_transition(kind, frames).unwrap();
             assert_eq!(t.transition(), Some((kind, frames)));
             let clip = t.document().clip(ClipId(1)).unwrap();
             let applied = clip.transition_in.as_ref().unwrap();
-            assert_eq!(applied.name.as_ref(), descriptor.name);
+            assert_eq!(applied.name.as_ref(), name);
             assert_eq!(applied.duration, TimeCode(frames as i64));
             assert!(
                 t.document()
@@ -218,7 +234,13 @@ mod tests {
 
     #[test]
     fn audio_missing_and_uneditable_selections_refuse_edits() {
-        let mut t = timeline(finishing_sequence());
+        let mut doc = finishing_sequence();
+        let ramp = Transition {
+            name: "crossfade".into(),
+            duration: TimeCode(5),
+        };
+        doc.tracks[1].clips[0].transition_in = Some(ramp.clone());
+        let mut t = timeline(doc);
         assert_eq!(t.transition(), None);
         assert!(t.set_transition(1, 10).is_err());
         assert!(t.set_transition(0, 0).is_err());
@@ -234,13 +256,11 @@ mod tests {
                 .transition_in
                 .is_none()
         );
-        assert!(
-            t.document()
-                .clip(ClipId(2))
-                .unwrap()
-                .transition_in
-                .is_none()
+        assert_eq!(
+            t.document().clip(ClipId(2)).unwrap().transition_in,
+            Some(ramp)
         );
+        assert_eq!(t.segments[2].transition, 0);
         assert!(!t.dirty() && !t.can_undo());
 
         t.select(1);

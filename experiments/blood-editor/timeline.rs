@@ -66,6 +66,7 @@ fn segments(document: &Document) -> Vec<Segment> {
                 transition: clip
                     .transition_in
                     .as_ref()
+                    .filter(|_| track.kind == kinewright_core::TrackKind::Video)
                     .map_or(0, |t| t.duration.0 as u64),
                 group: clip.link.map_or(0, |link| {
                     *groups.entry(link).or_insert(result.len() as u64 + 1)
