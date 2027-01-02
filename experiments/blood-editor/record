@@ -152,7 +152,11 @@ if [[ $3 == --verify-rough-cut || $3 == --verify-projects || $3 == --verify-fini
         start_player
         python3 "$rough" finish
     else
-        python3 "$rough" prepare
+        if [[ $3 == --verify-tempo ]]; then
+            python3 "$rough" prepare-tempo
+        else
+            python3 "$rough" prepare
+        fi
         sha256sum /out/{A,B}.mp4 > originals
         start_player --new /out/A.mp4 /out/B.mp4
     fi

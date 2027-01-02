@@ -5,8 +5,9 @@ use std::{
 };
 
 use kinewright_core::{
-    AUDIO_EDIT_RATE, AssetId, AudioSampleSpan, AutomationCurve, Clip, ClipId, Document, MediaAsset,
-    MediaKind, TimeCode, VisualAssetResult, VisualRequestKind, WaveformData, frame_to_samples,
+    AUDIO_EDIT_RATE, AssetId, AudioSampleSpan, AutomationCurve, Clip, ClipId, Document,
+    MILLI_FRAMES, MediaAsset, MediaKind, TimeCode, TimeRemap, VisualAssetResult, VisualRequestKind,
+    WaveformData, frame_to_samples,
 };
 
 #[derive(Default)]
@@ -178,19 +179,24 @@ impl Waveforms {
         request: &mut impl FnMut(MediaAsset, u64) -> bool,
     ) -> Option<Strip> {
         let base = clip.timeline_start.0 as u64;
-        if base >= first.saturating_add(span)
-            || !clip.plays_in_real_time()
-            || !doc.clip_plays_media(clip)
-        {
+        if base >= first.saturating_add(span) || !doc.clip_plays_media(clip) {
             return None;
         }
         let start = base.max(first);
-        let end = (base + doc.clip_duration(clip).ok()?.0 as u64).min(first.saturating_add(span));
+        let clip_end = base + doc.clip_duration(clip).ok()?.0 as u64;
+        let end = clip_end.min(first.saturating_add(span));
         if end <= start {
             return None;
         }
         let asset = doc.asset(clip.asset)?;
-        let samples = doc.timeline().audio_samples(clip).ok()?;
+        let samples = AudioSampleSpan::for_run(
+            clip,
+            &(clip.timeline_start..TimeCode(clip_end as i64)),
+            doc.fps,
+            &clip.source_range,
+            asset.fps,
+            AUDIO_EDIT_RATE,
+        );
         let wave = self.get(asset, request);
         let length = frame_to_samples(asset.duration, AUDIO_EDIT_RATE, asset.fps);
         let count = (768u128 * u128::from(end - start)).div_ceil(u128::from(span)) as u64;
@@ -209,7 +215,19 @@ impl Waveforms {
         };
         for i in 0..count {
             let peak = wave.as_ref().map_or(0, |w| {
-                peak_between(w, length, &samples, edge(i), edge(i + 1))
+                if let Some(remap) = clip.time_remap.as_deref() {
+                    let local = (start - base) * count + (end - start) * i;
+                    remap_peak(w, remap, local, local + end - start, count)
+                } else {
+                    peak_between(
+                        w,
+                        length,
+                        &samples,
+                        clip.speed_percent,
+                        edge(i),
+                        edge(i + 1),
+                    )
+                }
             });
             let offset =
                 ((u128::from(2 * i + 1) * u128::from(end - start)) / u128::from(2 * count)) as u64;
@@ -235,17 +253,17 @@ fn peak_between(
     wave: &WaveformData,
     length: u64,
     samples: &AudioSampleSpan,
+    speed: u32,
     from: u64,
     to: u64,
 ) -> u16 {
     let source = |sample: u64| {
+        let elapsed = sample
+            .min(samples.project_end)
+            .saturating_sub(samples.project_start);
         samples
             .source_start
-            .saturating_add(
-                sample
-                    .min(samples.project_end)
-                    .saturating_sub(samples.project_start),
-            )
+            .saturating_add(elapsed.saturating_mul(u64::from(speed)) / 100)
             .min(samples.source_end)
             .min(length)
     };
@@ -257,6 +275,35 @@ fn peak_between(
     let numerator = |sample| u128::from(sample) * wave.peaks.len() as u128;
     let start = numerator(left) / u128::from(length);
     let end = numerator(right).div_ceil(u128::from(length));
+    magnitude(wave, start as usize, end as usize)
+}
+
+fn remap_peak(wave: &WaveformData, remap: &TimeRemap, from: u64, to: u64, unit: u64) -> u16 {
+    let position = |at| {
+        let frame = (at / unit) as i64;
+        let mix = i128::from(at % unit);
+        i128::from(remap.position(TimeCode(frame))) * (i128::from(unit) - mix)
+            + i128::from(remap.position(TimeCode(frame + 1))) * mix
+    };
+    let (a, b) = (position(from), position(to));
+    let (mut low, mut high) = (a.min(b), a.max(b));
+    let keys = &remap.curve.keyframes;
+    let first = keys.partition_point(|k| k.at.0 <= (from / unit) as i64);
+    for key in &keys[first..] {
+        if key.at.0 > (to / unit) as i64 {
+            break;
+        }
+        let point = i128::from(key.value) * i128::from(unit);
+        low = low.min(point);
+        high = high.max(point);
+    }
+    let length = i128::from(wave.source_frames.0) * i128::from(MILLI_FRAMES) * i128::from(unit);
+    if low == high || length <= 0 {
+        return 0;
+    }
+    let index = |at: i128| at.clamp(0, length) * wave.peaks.len() as i128;
+    let start = index(low) / length;
+    let end = (index(high) + length - 1) / length;
     magnitude(wave, start as usize, end as usize)
 }
 
@@ -324,6 +371,34 @@ mod tests {
         assert!(w.strips[0].bars.iter().all(|b| b.0 == 7));
         w.refresh(&doc, None, 28, 10, |_, _| unreachable!());
         assert_eq!(w.strips[0].bars[0].0, 9000);
+    }
+
+    #[test]
+    fn retimed_peaks_follow_speed_direction_and_hold_intervals() {
+        let mut doc = recording();
+        doc.tracks.remove(0);
+        let mut w = Waveforms::default();
+        w.refresh(&doc, None, 0, 70, |_, _| true);
+        w.receive(VisualAssetResult::Waveform(Arc::new(result(
+            &doc.media_pool[0],
+            1,
+        ))));
+        doc.tracks[0].clips[0].speed_percent = 200;
+        let mut peaks = |doc: &Document, start| {
+            w.invalidate();
+            w.refresh(doc, None, start, 1, |_, _| unreachable!());
+            assert!(w.strips[0].editable);
+            w.strips[0].bars.iter().map(|bar| bar.0).max().unwrap()
+        };
+        assert_eq!(peaks(&doc, 19), 7);
+        assert_eq!(peaks(&doc, 20), 9000);
+        let mut line = kinewright_core::SpeedLine::of(&doc, &doc.tracks[0].clips[0]).unwrap();
+        assert!(line.freeze(TimeCode(5), 10));
+        line.reverse().unwrap();
+        doc.tracks[0].clips[0].time_remap = Some(Box::new(line.remap()));
+        assert_eq!(peaks(&doc, 28), 9000);
+        assert_eq!(peaks(&doc, 29), 7);
+        assert_eq!(peaks(&doc, 39), 0);
     }
 
     #[test]

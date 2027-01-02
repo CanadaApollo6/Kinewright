@@ -9,12 +9,13 @@ import sys
 import time
 
 
-def prepare(directory):
+def prepare(directory, modulate=False):
     ffmpeg = Path(__file__).resolve().parents[2] / "third_party/ffmpeg-testgen/bin/ffmpeg-testgen"
     if not ffmpeg.is_file():
         raise SystemExit("Run python3 scripts/build-ffmpeg.py --profile testgen first")
     for name, vf, left, right in [("A", "null", 317, 541), ("B", "hflip,hue=h=120", 811, 953)]:
-        stereo = f"aevalsrc=0.08*sin(2*PI*{left}*t)|0.08*sin(2*PI*{right}*t):s=48000:d=4"
+        level = "0.08*(1+0.55*sin(PI*t/2)*clip((1.75-abs(t-2))*4\\,0\\,1))" if modulate else "0.08"
+        stereo = f"aevalsrc={level}*sin(2*PI*{left}*t)|{level}*sin(2*PI*{right}*t):s=48000:d=4"
         subprocess.run([
             ffmpeg, "-nostdin", "-v", "error", "-filter_threads", "1",
             "-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=4",
@@ -328,8 +329,8 @@ if __name__ == "__main__":
             or not Path("/tmp/display").is_file() or Path("/tmp/display").read_text().strip() != "186"):
         raise SystemExit("Use record --verify-rough-cut")
     project = Path("/out/rough.kinewright")
-    if sys.argv[1:] == ["prepare"]:
-        prepare(project.parent)
+    if sys.argv[1:] in (["prepare"], ["prepare-tempo"]):
+        prepare(project.parent, modulate=sys.argv[1] == "prepare-tempo")
     elif sys.argv[1:] == ["check"]:
         check(project)
     elif sys.argv[1:] == ["tempo-check"]:

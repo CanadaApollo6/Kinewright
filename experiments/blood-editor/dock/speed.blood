@@ -11,7 +11,6 @@ const SPEED_HEIGHT: f32 = 96.0
 
 struct SpeedPanel {
     constant: i64 = 0
-    muted: bool = false
     blend: bool = false
     low: i64 = 0
     high: i64 = 20000
@@ -29,21 +28,21 @@ struct SpeedPanel {
 fn read_speed(mut s: Editor) needs { Editing } {
     s.speed = SpeedPanel {}
     if s.selected == 0 { return }
-    let size = 3 + SPEED_SAMPLES + 4 * 4096
+    let size = 2 + SPEED_SAMPLES + 4 * 4096
     let raw = std.buf.filled<i64>(size, 0)
     let dst = std.buf.slice_mut<i64>(mut raw, 0, size)
     let n = Editing.speed_state(SPEED_SAMPLES, mut dst)
     if n == 0 { return }
-    let panel = SpeedPanel { constant: dst[0], blend: dst[1] == 1, muted: dst[2] == 1 }
+    let panel = SpeedPanel { constant: dst[0], blend: dst[1] == 1 }
     for i in 0u64..SPEED_SAMPLES {
-        let value = dst[i + 3]
+        let value = dst[i + 2]
         panel.low = std.num.min(panel.low, value)
         panel.high = std.num.max(panel.high, value)
         panel.plot.push(value)
     }
     let earliest = 1u64
-    for i in 0u64..((n - 3 - SPEED_SAMPLES) / 4) {
-        let pos = 3 + SPEED_SAMPLES + i * 4
+    for i in 0u64..((n - 2 - SPEED_SAMPLES) / 4) {
+        let pos = 2 + SPEED_SAMPLES + i * 4
         let frame = dst[pos + 1].to_u64()
         let before = dst[pos + 2]
         let after = dst[pos + 3]
@@ -213,7 +212,6 @@ fn speed_panel(s: Editor, mut v: ui.View<Msg>) {
             words(mut v, "motion", "${drag.frame} f   ${rate_label_text(drag.value)}", 11.0, ui.FACE_MONO, 0xFFB192)
         } else {
             words(mut v, "length", "${clip.span} f", 11.0, ui.FACE_MONO, DIM)
-            if panel.muted { words(mut v, "muted", "Audio muted", 11.5, ui.FACE_MEDIUM, 0xFFB192) }
         }
     }
     speed_plot(s, mut v, editable)

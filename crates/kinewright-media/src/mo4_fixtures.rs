@@ -345,7 +345,7 @@ fn mo4_a_blending_clip_asks_the_readers_for_both_frames() {
 }
 
 #[test]
-fn mo4_a_changing_speed_is_silent() {
+fn mo4_remapped_sound_follows_the_audio_mode() {
     let audible = |document: &Document| {
         !(timeline_audio_segments(document, TimeCode(0)..document.duration).unwrap()).is_empty()
     };
@@ -354,7 +354,6 @@ fn mo4_a_changing_speed_is_silent() {
     assert!(audible(&document(&asset, 100, None)));
     let line = [(0, 0), (10, 10_000)].map(|(at, to)| key(at, to, KeyframeInterpolation::Linear));
     let ramped = document(&asset, 100, Some(remap(line.to_vec(), 10)));
-    // The `blood-audio` feature stretches it instead.
     assert_eq!(
         audible(&ramped),
         cfg!(feature = "blood-audio"),

@@ -357,7 +357,7 @@ pub(super) fn framing(doc: &Document, selected: ClipId) -> Option<[i64; 3]> {
 }
 
 fn audible(doc: &Document, clip: &Clip) -> bool {
-    clip.sample_audio().is_none() && doc.clip_plays_media(clip) && clip.plays_in_real_time()
+    clip.sample_audio().is_none() && doc.clip_plays_media(clip)
 }
 
 fn fade(doc: &Document, clip: &Clip, field: Field) -> Option<i64> {
@@ -1271,10 +1271,13 @@ mod tests {
         let mut slow = doc.clone();
         slow.tracks[1].clips[0].speed_percent = 50;
         slow.duration = TimeCode(130);
-        unavailable(&slow, AUDIO, &SOUND);
+        edit(&slow, AUDIO, Gain, -60, 0);
+        edit(&slow, AUDIO, FadeOut, 15, 0);
         slow.tracks[1].clips[0].audio_gain_curve = Some(Box::new(curve(-100)));
-        unavailable(&slow, AUDIO, &SOUND);
-        assert_eq!(key_frame(&slow, AUDIO, Gain, 0), None);
+        assert_eq!(
+            key_frame(&slow, AUDIO, Gain, 0),
+            Some(slow.tracks[1].clips[0].timeline_start)
+        );
 
         let mut samples = doc.clone();
         for edit in [

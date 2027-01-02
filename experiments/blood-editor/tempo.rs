@@ -1,5 +1,5 @@
 use crate::{
-    Timeline, cut,
+    Timeline,
     monitors::{CAMERA_COUNT, Monitors},
     picture::upload_rgba,
     timeline::SpeedEdit,
@@ -20,28 +20,12 @@ fn speed_values(timeline: &Timeline, samples: i64) -> Option<Vec<i64>> {
     let doc = timeline.document();
     let clip = doc.clip(id)?;
     let line = timeline.speed_line().ok()?;
-    let linked = cut::link_group(doc, id);
-    let muted = doc.tracks.iter().any(|track| {
-        track.clips.iter().any(|member| {
-            if !linked.contains(&member.id) || member.plays_in_real_time() {
-                return false;
-            }
-            let mut plain = member.clone();
-            plain.time_remap = None;
-            plain.speed_percent = 100;
-            doc.clip_has_sound(&plain, track.kind, true)
-        })
-    });
     let constant = if clip.time_remap.is_none() {
         i64::from(clip.speed_percent)
     } else {
         0
     };
-    let mut values = vec![
-        constant,
-        i64::from(line.sampling() == FrameSampling::Blend),
-        i64::from(muted),
-    ];
+    let mut values = vec![constant, i64::from(line.sampling() == FrameSampling::Blend)];
     for i in 0..samples {
         let frame = i * (line.duration().0 - 1) / (samples - 1);
         values.push(line.speed_at(TimeCode(frame)));
