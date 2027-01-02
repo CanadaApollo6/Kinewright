@@ -107,12 +107,12 @@ fn slide_matte(current: MatteDrag, p: ui.canvas.Pt, chroma: bool, fine: bool) ->
             g.target.value = g.base.value + g.tenths / 10
         }
         .Point(_, axes) => {
-            let delta = mask_delta(axes, g.origin, p)
+            let .Some(delta) = mask_delta(axes, g.origin, p) else { return current }
             g.target.value = std.num.clamp<i64>(g.base.value + (delta.x * 10000.0).round().to_i64(), -40000, 40000)
             g.target.second = .Some(std.num.clamp<i64>((g.base.second ?? 0) + (delta.y * 10000.0).round().to_i64(), -40000, 40000))
         }
         .Box(_, axes) => {
-            let delta = mask_delta(axes, g.origin, p)
+            let .Some(delta) = mask_delta(axes, g.origin, p) else { return current }
             g.target.value = std.num.clamp<i64>(g.base.value + (delta.x * 100.0).round().to_i64(), low, high)
             g.target.second = .Some(std.num.clamp<i64>((g.base.second ?? 0) + (delta.y * 100.0).round().to_i64(), low, high))
         }
@@ -144,6 +144,7 @@ fn can_drag_mask(s: Editor) -> bool {
 
 fn matte_input(mut s: Editor, action: MatteAction) needs { Editing, Media, Jobs } {
     if s.finish.tab != .Matte { return }
+    if action is .Mode(mode) { s.finish.tracking = mode; return }
     if action is .Page(chroma) {
         s.finish.chroma = chroma
         read_finishing(mut s)
@@ -154,10 +155,9 @@ fn matte_input(mut s: Editor, action: MatteAction) needs { Editing, Media, Jobs 
     if s.finish.matte.len() < 7 || s.rows[s.segments[s.selected - 1].lane].locked { return }
     if s.playing { Media.seek(s.at); s.playing = false }
     match action {
-        .Page(_) => {}
+        .Page(_) | .Mode(_) => {}
         .ToggleKey => finish_setting(mut s, Editing.mask_key(0) == 1)
         .ClearTrack => finish_setting(mut s, Editing.mask_key(1) == 1)
-        .Mode(mode) => s.finish.tracking = mode
         .Track(backward) => {
             let mode = match s.finish.tracking { .Position => 0u64, .Similarity => 1u64, .Plane => 2u64 }
             let ok = Jobs.track_mask(mode, if backward { 1 } else { 0 }) == 1
@@ -267,7 +267,7 @@ fn matte_controls(s: Editor, mut v: ui.View<Msg>) {
     if !key {
         let keys = s.finish.mask_keys
         let clip = s.segments[s.selected - 1]
-        let trackable = can_drag_mask(s)
+        let trackable = s.job == .Idle && can_drag_mask(s)
         v.row("animation", ui.Box { h: .Fixed(34.0), gap: 5.0, align: .Center }) { mut v =>
             tool(mut v, "prev", "Prev", keys.previous >= 0, .JumpKey(std.num.max<i64>(0, keys.previous).to_u64()))
             tool(mut v, "key", if keys.exact { "Remove key" } else { "Add key" }, editable, .Matte(.ToggleKey))
@@ -282,7 +282,7 @@ fn matte_controls(s: Editor, mut v: ui.View<Msg>) {
             tool(mut v, "back", "← Track", trackable && s.at > clip.start, .Matte(.Track(true)))
             tool(mut v, "forward", "Track →", trackable && s.at + 1 < clip.start + clip.span, .Matte(.Track(false)))
             v.spacer("gap", .Fill, .Fixed(1.0))
-            tool(mut v, "clear", "Clear track", editable && keys.tracked, .Matte(.ClearTrack))
+            tool(mut v, "clear", "Clear track", s.job == .Idle && editable && keys.tracked, .Matte(.ClearTrack))
         }
     }
 }

@@ -11062,9 +11062,6 @@ mod tests {
         }
     }
 
-    /// How many windows a mask has is read at the frame the tracking starts,
-    /// where keys on the count say it and the stored count does not. What is
-    /// advised is something `track_mask_region` or that mask can do.
     #[test]
     fn track_mask_region_refuses_an_existing_motion_even_at_a_neutral_start() {
         let mut mask = tracking_mask_effect([44, 50], [6, 11]);
@@ -11089,6 +11086,9 @@ mod tests {
         assert!(format!("{reply:?}").contains("Clear mask tracking"));
     }
 
+    /// How many windows a mask has is read at the frame the tracking starts,
+    /// where keys on the count say it and the stored count does not. What is
+    /// advised is something `track_mask_region` or that mask can do.
     #[test]
     fn track_mask_region_reads_a_keyed_window_count() {
         let mut mask = tracking_mask_effect([44, 50], [6, 11]);

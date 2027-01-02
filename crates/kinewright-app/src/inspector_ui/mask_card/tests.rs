@@ -186,6 +186,29 @@ fn windows_are_added_joined_chosen_and_removed() {
     assert_eq!(windows.windows[0].shape_token, 2, "the ellipse moved up");
 }
 
+#[test]
+fn add_window_cannot_replace_a_tracked_shape_with_a_default_window() {
+    let mut bench = Bench::new(&[("shape_token", 2), ("width_percent", 40)]);
+    Operation::SetEffectKeyframes {
+        clip: CLIP,
+        effect: MASK,
+        name: "mask_tx".to_owned(),
+        curve: curve(&[(10, 0), (20, 125_000)], KeyframeInterpolation::Linear),
+    }
+    .apply(&mut bench.document)
+    .unwrap();
+    let edits = bench.press("mask_add_window");
+    assert!(edits.operations().is_empty());
+    assert!(edits.matte_selected_window().is_none());
+    assert!(matches!(
+        bench.press("viewer_tool").viewer_tool_choice(),
+        Some(ToolChoice::Open(ViewerTool {
+            kind: ToolKind::Matte,
+            ..
+        }))
+    ));
+}
+
 /// An old mask keeps its own card until it is given a second window, which
 /// carries its shape and keys over.
 #[test]

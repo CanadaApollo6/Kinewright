@@ -103,7 +103,7 @@ impl KinewrightMcp {
         }
         if kinewright_core::has_mask_motion(effect) {
             return Ok(error_text(
-                "Clear mask tracking before tracking this region",
+                "Clear mask tracking before tracking this region. Use clear_effect_keyframes on the mask motion channels and set_effect_param to reset mask_xx and mask_yy to 62500 and mask_tx, mask_ty, mask_xy, mask_yx, mask_px and mask_py to 0.",
             ));
         }
         let step = args.step_frames.unwrap_or(DEFAULT_TRACKING_STEP_FRAMES);

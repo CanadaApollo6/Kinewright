@@ -328,13 +328,19 @@ pub(super) fn show(ui: &mut egui::Ui, card: Card<'_>, pending: &mut InspectorEdi
     // The count itself has keys: they say how many windows there are.
     let counted = card.keyed(MASK_WINDOW_COUNT_PARAMETER);
     let linked = shown.linked.contains(&card.id());
+    let tracked = count == 0 && kinewright_core::has_mask_motion(effect);
+    let can_add_window = if count == 0 {
+        !linked && !tracked
+    } else {
+        count < MATTE_WINDOW_LIMIT
+    };
     ui.horizontal_wrapped(|ui| {
-        toggles(
-            ui,
-            MatteTarget::new(clip, card.id()),
-            &[(ToolKind::Handles, "Handles"), (ToolKind::Matte, "Matte")],
-            pending,
-        );
+        let tools: &[_] = if tracked {
+            &[(ToolKind::Matte, "Matte")]
+        } else {
+            &[(ToolKind::Handles, "Handles"), (ToolKind::Matte, "Matte")]
+        };
+        toggles(ui, MatteTarget::new(clip, card.id()), tools, pending);
         ui.separator();
         for window in 0..count {
             let tab = ui.selectable_label(selected == window, format!("W{window}"));
@@ -344,7 +350,7 @@ pub(super) fn show(ui: &mut egui::Ui, card: Card<'_>, pending: &mut InspectorEdi
             }
         }
         let add = ui.add_enabled(
-            !counted && count < MATTE_WINDOW_LIMIT && !(linked && count == 0),
+            !counted && can_add_window,
             egui::Button::new("Add window").small(),
         );
         crate::mixer_ui::record_strip_rect("mask_add_window", add.rect);

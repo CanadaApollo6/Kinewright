@@ -125,11 +125,11 @@ fn local_point(a: MaskAxes, p: ui.canvas.Pt) -> Option<ui.canvas.Pt> {
     if z <= 0.001 { .None } else { .Some(ui.canvas.Pt.new(q.x / z, q.y / z)) }
 }
 
-fn mask_delta(a: MaskAxes, start: ui.canvas.Pt, end: ui.canvas.Pt) -> ui.canvas.Pt {
-    if a.px == 0.0 && a.py == 0.0 { return unproject(a, end.x - start.x, end.y - start.y) }
-    if local_point(a, start) is .Some(u) && local_point(a, end) is .Some(v) {
-        ui.canvas.Pt.new(v.x - u.x, v.y - u.y)
-    } else { ui.canvas.Pt.new(0.0, 0.0) }
+fn mask_delta(a: MaskAxes, start: ui.canvas.Pt, end: ui.canvas.Pt) -> Option<ui.canvas.Pt> {
+    if a.px == 0.0 && a.py == 0.0 { return .Some(unproject(a, end.x - start.x, end.y - start.y)) }
+    let .Some(u) = local_point(a, start) else { return .None }
+    let .Some(v) = local_point(a, end) else { return .None }
+    .Some(ui.canvas.Pt.new(v.x - u.x, v.y - u.y))
 }
 
 fn mask_handles(mut v: ui.View<Msg>, frame: MaskFrame) {
