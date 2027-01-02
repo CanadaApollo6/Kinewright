@@ -79,6 +79,24 @@ fn unchanged(timeline: &mut Timeline, edit: impl FnOnce(&mut Timeline)) {
     );
 }
 
+fn moved(tx: i64, ty: i64) -> [i64; 8] {
+    let mut motion = MASK_MOTION_IDENTITY;
+    motion[0] = tx;
+    motion[1] = ty;
+    motion
+}
+
+fn motion_curves(timeline: &Timeline) -> Vec<&'static str> {
+    let effect = effects(timeline)
+        .iter()
+        .find(|effect| effect.name == "mask")
+        .unwrap();
+    MASK_MOTION_NAMES
+        .into_iter()
+        .filter(|name| effect.keyframes.contains_key(*name))
+        .collect()
+}
+
 fn refused(timeline: &mut Timeline, at: i64) {
     unchanged(timeline, |t| {
         assert_eq!(t.mask_at(f(at)), None);
@@ -87,8 +105,8 @@ fn refused(timeline: &mut Timeline, at: i64) {
             assert!(t.set_mask(f(at), values, &[]).is_err());
         }
         assert!(t.toggle_mask_key(f(at)).is_err());
-        assert!(t.key_mask_shape(f(at)).is_err());
-        assert!(t.track_mask(&[(f(at), [20, 30])]).is_err());
+        assert!(t.track_mask(&[(f(at), moved(20_000, 30_000))]).is_err());
+        assert!(t.clear_mask_track(f(at)).is_err());
     });
 }
 
@@ -99,7 +117,8 @@ fn static_masks_add_change_and_remove_in_single_steps() {
     let neutral = MaskState {
         values: NONE,
         points: vec![],
-        position_only: false,
+        motion: MASK_MOTION_IDENTITY,
+        tracked: false,
         nearby: vec![],
     };
     assert_eq!(state(&t, 10), neutral);
@@ -108,8 +127,9 @@ fn static_masks_add_change_and_remove_in_single_steps() {
         t.set_mask(f(20), [0, -9, 999, -9, 999, -9, 999], &[])
             .unwrap();
         assert!(t.toggle_mask_key(f(20)).is_err());
-        assert!(t.track_mask(&[(f(20), [20, 30])]).is_err());
+        assert!(t.track_mask(&[(f(20), moved(20_000, 30_000))]).is_err());
         assert!(t.track_mask(&[]).is_err());
+        assert!(t.clear_mask_track(f(20)).is_err());
     });
     let preview = t.preview_mask(f(20), MASK, &[]).unwrap();
     assert_eq!(t.document(), &clean);
@@ -118,7 +138,11 @@ fn static_masks_add_change_and_remove_in_single_steps() {
     assert_eq!(effects(&t), [mask(1, MASK)]);
     assert_eq!(t.document().tracks[1], clean.tracks[1]);
     assert_eq!(state(&t, 69).values, MASK);
-    unchanged(&mut t, |t| t.set_mask(f(50), MASK, &[]).unwrap());
+    unchanged(&mut t, |t| {
+        t.set_mask(f(50), MASK, &[]).unwrap();
+        t.clear_mask_track(f(50)).unwrap();
+        t.track_mask(&[(f(50), MASK_MOTION_IDENTITY)]).unwrap();
+    });
     one_step(&mut t, |t| {
         t.set_mask(f(50), [1, 30, 70, 1, 45, 25, 0], &[]).unwrap()
     });
@@ -170,7 +194,8 @@ fn keys_snapshot_the_shape_and_the_last_one_leaves_it_in_place() {
         MaskState {
             values: [1, 50, 70, 120, 45, 5, 0],
             points: vec![],
-            position_only: false,
+            motion: MASK_MOTION_IDENTITY,
+            tracked: false,
             nearby: vec![],
         }
     );
@@ -200,13 +225,35 @@ fn inserted_keys_keep_the_segment_timing() {
 #[test]
 fn a_track_replaces_only_the_frames_it_covers() {
     let mut t = with_effects(vec![mask(1, MASK)]);
+    let mut middle = moved(14_000, -80_000);
+    middle[2] = 65_625;
     one_step(&mut t, |t| {
-        t.track_mask(&[(f(20), [10, 90]), (f(25), [14, 80]), (f(30), [20, 75])])
-            .unwrap()
+        t.track_mask(&[
+            (f(20), moved(10_000, -90_000)),
+            (f(25), middle),
+            (f(30), moved(20_000, -75_000)),
+        ])
+        .unwrap()
     });
-    assert_eq!(keys(&t, "center_x_percent"), [(10, 10), (15, 14), (20, 20)]);
-    assert_eq!(keys(&t, "center_y_percent"), [(10, 90), (15, 80), (20, 75)]);
-    assert_eq!(state(&t, 25).nearby, [f(20), f(25), f(30)]);
+    assert_eq!(motion_curves(&t), ["mask_tx", "mask_ty", "mask_xx"]);
+    assert_eq!(
+        keys(&t, "mask_tx"),
+        [(10, 10_000), (15, 14_000), (20, 20_000)]
+    );
+    assert_eq!(
+        keys(&t, "mask_ty"),
+        [(10, -90_000), (15, -80_000), (20, -75_000)]
+    );
+    assert_eq!(
+        keys(&t, "mask_xx"),
+        [(10, 62_500), (15, 65_625), (20, 62_500)]
+    );
+    assert!(keys(&t, "center_x_percent").is_empty());
+    assert!(keys(&t, "center_y_percent").is_empty());
+    assert_eq!(state(&t, 25).motion, middle);
+    assert!(state(&t, 25).tracked);
+    assert_eq!(state(&t, 25).nearby, []);
+    assert_eq!(state(&t, 25).values, MASK);
     let mut wide = state(&t, 25).values;
     wide[3] = 77;
     t.set_mask(f(25), wide, &[]).unwrap();
@@ -215,44 +262,80 @@ fn a_track_replaces_only_the_frames_it_covers() {
         assert_eq!(state(&t, at).values[3], 77);
     }
     one_step(&mut t, |t| {
-        t.track_mask(&[(f(23), [50, 50]), (f(26), [60, 40])])
-            .unwrap()
+        t.track_mask(&[
+            (f(23), moved(50_000, 50_000)),
+            (f(26), moved(60_000, 40_000)),
+        ])
+        .unwrap()
     });
     assert_eq!(
-        keys(&t, "center_x_percent"),
-        [(10, 10), (13, 50), (16, 60), (20, 20)]
+        keys(&t, "mask_tx"),
+        [(10, 10_000), (13, 50_000), (16, 60_000), (20, 20_000)]
     );
+    assert_eq!(
+        keys(&t, "mask_xx"),
+        [(10, 62_500), (13, 62_500), (16, 62_500), (20, 62_500)]
+    );
+    let low = [-1_000_000; 8];
+    let high = [1_000_000; 8];
     unchanged(&mut t, |t| {
-        t.track_mask(&[(f(23), [50, 50]), (f(26), [60, 40])])
-            .unwrap();
+        t.track_mask(&[
+            (f(23), moved(50_000, 50_000)),
+            (f(26), moved(60_000, 40_000)),
+        ])
+        .unwrap();
         for bad in [
-            &[(f(23), [50, 50]), (f(23), [60, 40])][..],
-            &[(f(26), [50, 50]), (f(23), [60, 40])],
-            &[(f(9), [50, 50]), (f(23), [60, 40])],
-            &[(f(23), [50, 50]), (f(70), [60, 40])],
-            &[(f(23), [50, 50]), (f(26), [60, 101])],
-            &[(f(23), [-1, 50])],
+            vec![
+                (f(23), moved(50_000, 50_000)),
+                (f(23), moved(60_000, 40_000)),
+            ],
+            vec![
+                (f(26), moved(50_000, 50_000)),
+                (f(23), moved(60_000, 40_000)),
+            ],
+            vec![
+                (f(9), moved(50_000, 50_000)),
+                (f(23), moved(60_000, 40_000)),
+            ],
+            vec![
+                (f(23), moved(50_000, 50_000)),
+                (f(70), moved(60_000, 40_000)),
+            ],
         ] {
-            assert!(t.track_mask(bad).is_err());
+            assert!(t.track_mask(&bad).is_err());
+        }
+        for axis in 0..8 {
+            for edge in [low[axis] - 1, high[axis] + 1, i64::MIN, i64::MAX] {
+                let mut sample = MASK_MOTION_IDENTITY;
+                sample[axis] = edge;
+                assert_eq!(t.track_mask(&[(f(23), sample)]).unwrap_err(), OUT_OF_RANGE);
+            }
         }
     });
+    one_step(&mut t, |t| {
+        t.track_mask(&[(f(23), low), (f(26), high)]).unwrap()
+    });
+    assert_eq!(state(&t, 23).motion, low);
+    assert_eq!(state(&t, 26).motion, high);
+    assert_eq!(motion_curves(&t), MASK_MOTION_NAMES);
 
     let mut held = mask(1, MASK);
     held.keyframes.insert(
-        "center_x_percent".into(),
-        keyed(&[(0, 20), (40, 80)], KeyframeInterpolation::Hold),
+        "mask_tx".into(),
+        keyed(&[(0, 20_000), (40, 80_000)], KeyframeInterpolation::Hold),
     );
     let mut t = with_effects(vec![held]);
-    t.track_mask(&[(f(20), [40, 70]), (f(30), [60, 70])])
+    t.track_mask(&[(f(20), moved(40_000, 0)), (f(30), moved(60_000, 0))])
         .unwrap();
+    assert_eq!(motion_curves(&t), ["mask_tx"]);
     assert_eq!(
-        keys(&t, "center_x_percent"),
-        [(0, 20), (10, 40), (20, 60), (40, 80)]
+        keys(&t, "mask_tx"),
+        [(0, 20_000), (10, 40_000), (20, 60_000), (40, 80_000)]
     );
-    assert_eq!(state(&t, 19).values[1], 20);
-    assert_eq!(state(&t, 25).values[1], 50);
-    assert_eq!(state(&t, 49).values[1], 60);
-    assert_eq!(state(&t, 50).values[1], 80);
+    assert_eq!(state(&t, 19).motion[0], 20_000);
+    assert_eq!(state(&t, 25).motion[0], 50_000);
+    assert_eq!(state(&t, 49).motion[0], 60_000);
+    assert_eq!(state(&t, 50).motion[0], 80_000);
 }
 
 #[test]
@@ -264,10 +347,19 @@ fn keys_outside_a_trimmed_clip_are_kept_but_not_listed() {
             keyed(&[(-20, 10), (80, 90)], KeyframeInterpolation::Linear),
         );
     }
+    shape.keyframes.insert(
+        "mask_tx".into(),
+        keyed(
+            &[(-20, 10_000), (80, 90_000)],
+            KeyframeInterpolation::Linear,
+        ),
+    );
     let trimmed = vec![shape.clone()];
     let mut t = with_effects(trimmed.clone());
     assert_eq!(state(&t, 20).nearby, []);
     assert_eq!(state(&t, 20).values[1], 34);
+    assert_eq!(state(&t, 20).motion[0], 34_000);
+    assert!(state(&t, 20).tracked);
     let mut values = state(&t, 20).values;
     values[1] = 50;
     t.set_mask(f(20), values, &[]).unwrap();
@@ -276,27 +368,40 @@ fn keys_outside_a_trimmed_clip_are_kept_but_not_listed() {
         keys(&t, "center_x_percent"),
         [(-20, 10), (10, 50), (80, 90)]
     );
+    assert_eq!(keys(&t, "mask_tx"), [(-20, 10_000), (80, 90_000)]);
     let mut t = with_effects(trimmed);
-    t.track_mask(&[(f(10), [0, 0]), (f(69), [100, 100])])
+    t.track_mask(&[(f(10), moved(-5_000, 0)), (f(69), moved(5_000, 0))])
         .unwrap();
     assert_eq!(
-        keys(&t, "center_x_percent"),
-        [(-20, 10), (0, 0), (59, 100), (80, 90)]
+        keys(&t, "mask_tx"),
+        [(-20, 10_000), (0, -5_000), (59, 5_000), (80, 90_000)]
     );
+    assert_eq!(keys(&t, "center_x_percent"), [(-20, 10), (80, 90)]);
 
-    shape.keyframes = [(
-        "width_percent".into(),
-        keyed(&[(-20, 10), (-5, 44)], KeyframeInterpolation::Linear),
-    )]
+    shape.keyframes = [
+        (
+            "width_percent".into(),
+            keyed(&[(-20, 10), (-5, 44)], KeyframeInterpolation::Linear),
+        ),
+        (
+            "mask_tx".into(),
+            keyed(&[(-20, 10_000), (-5, 0)], KeyframeInterpolation::Linear),
+        ),
+    ]
     .into();
     let mut t = with_effects(vec![shape]);
     assert_eq!(state(&t, 30).values[3], 44);
+    assert_eq!(state(&t, 30).motion, MASK_MOTION_IDENTITY);
+    assert!(state(&t, 30).tracked);
     assert_eq!(state(&t, 30).nearby, []);
     values[3] = 60;
     t.set_mask(f(30), values, &[]).unwrap();
     for at in [10, 30, 69] {
         assert_eq!(state(&t, at).values[3], 60);
     }
+    one_step(&mut t, |t| t.clear_mask_track(f(30)).unwrap());
+    assert!(!state(&t, 30).tracked);
+    assert!(motion_curves(&t).is_empty());
 }
 
 #[test]
@@ -386,17 +491,17 @@ fn a_mask_linked_to_motion_is_refused() {
 fn locks_stop_every_edit_but_not_reading() {
     let mut t = with_effects(vec![mask(1, MASK)]);
     t.toggle_mask_key(f(20)).unwrap();
-    t.track_mask(&[(f(50), [47, 62])]).unwrap();
+    t.track_mask(&[(f(50), moved(47_000, 62_000))]).unwrap();
     t.toggle_mask_key(f(40)).unwrap();
     t.execute(Command::Undo).unwrap();
     t.toggle_lock(0).unwrap();
-    let mut moved = MASK;
-    moved[1] = 44;
+    let mut moved_mask = MASK;
+    moved_mask[1] = 44;
     unchanged(&mut t, |t| {
-        assert_eq!(state(t, 20).nearby, [f(20), f(50)]);
-        assert!(state(t, 50).position_only);
-        assert_eq!(t.key_mask_shape(f(50)).unwrap_err(), "Track is locked");
-        for values in [moved, NONE] {
+        assert_eq!(state(t, 20).nearby, [f(20)]);
+        assert!(state(t, 50).tracked);
+        assert_eq!(state(t, 50).motion, moved(47_000, 62_000));
+        for values in [moved_mask, NONE] {
             assert_eq!(
                 t.preview_mask(f(20), values, &[]).unwrap_err(),
                 "Track is locked"
@@ -409,14 +514,15 @@ fn locks_stop_every_edit_but_not_reading() {
         for at in [20, 50] {
             assert_eq!(t.toggle_mask_key(f(at)).unwrap_err(), "Track is locked");
             assert_eq!(
-                t.track_mask(&[(f(at), [1, 2])]).unwrap_err(),
+                t.track_mask(&[(f(at), moved(1_000, 2_000))]).unwrap_err(),
                 "Track is locked"
             );
+            assert_eq!(t.clear_mask_track(f(at)).unwrap_err(), "Track is locked");
         }
     });
     t.toggle_lock(0).unwrap();
     t.toggle_lock(1).unwrap();
-    t.set_mask(f(20), moved, &[]).unwrap();
+    t.set_mask(f(20), moved_mask, &[]).unwrap();
 }
 
 #[test]
@@ -428,7 +534,8 @@ fn paths_start_as_an_ellipse_and_take_any_legal_point_list() {
         MaskState {
             values: FREEFORM,
             points: ELLIPSE.to_vec(),
-            position_only: false,
+            motion: MASK_MOTION_IDENTITY,
+            tracked: false,
             nearby: vec![],
         }
     );
@@ -498,19 +605,29 @@ fn animated_paths_move_points_but_keep_their_topology() {
         }
     });
     one_step(&mut t, |t| {
-        t.track_mask(&[(f(25), [1, 2]), (f(35), [3, 4])]).unwrap()
+        t.track_mask(&[
+            (f(25), moved(10_000, 20_000)),
+            (f(35), moved(30_000, 40_000)),
+        ])
+        .unwrap()
     });
     assert_eq!(keys(&t, "path1_x"), [(10, 10_000), (30, 20_000)]);
-    assert_eq!(state(&t, 25).nearby, [f(20), f(25), f(35)]);
-    assert_eq!(state(&t, 35).nearby, [f(25), f(35), f(40)]);
-    for at in [25, 35, 20, 40] {
+    assert_eq!(state(&t, 25).nearby, [f(20), f(40)]);
+    assert_eq!(state(&t, 35).nearby, [f(20), f(40)]);
+    assert!(state(&t, 25).tracked);
+    for at in [20, 40] {
         t.toggle_mask_key(f(at)).unwrap();
     }
     assert_eq!(state(&t, 20).nearby, []);
     assert_eq!(state(&t, 20).points, pulled);
+    assert!(state(&t, 25).tracked);
+    assert_eq!(state(&t, 25).motion, moved(10_000, 20_000));
+    one_step(&mut t, |t| t.clear_mask_track(f(20)).unwrap());
+    assert!(!state(&t, 25).tracked);
+    assert_eq!(state(&t, 25).motion, MASK_MOTION_IDENTITY);
+    assert_eq!(state(&t, 20).points, pulled);
     t.set_mask(f(40), FREEFORM, &ELLIPSE[..18]).unwrap();
     assert_eq!(state(&t, 20).points, ELLIPSE[..18]);
-    t.toggle_mask_key(f(40)).unwrap();
     t.set_mask(f(40), NONE, &[]).unwrap();
     assert!(effects(&t).is_empty());
 }
@@ -542,13 +659,21 @@ fn nested_path_keys_use_the_shot_clock_and_survive_a_save() {
     let start = t.document().tracks[0].clips[0].timeline_start.0;
     t.set_mask(f(start + 5), FREEFORM, &ELLIPSE).unwrap();
     t.toggle_mask_key(f(start + 5)).unwrap();
-    t.track_mask(&[(f(start + 9), [7, 8])]).unwrap();
-    assert_eq!(keys(&t, "center_x_percent"), [(5, 30), (9, 7)]);
+    t.track_mask(&[(f(start + 9), moved(7_000, 8_000))])
+        .unwrap();
+    assert_eq!(keys(&t, "center_x_percent"), [(5, 30)]);
+    assert_eq!(keys(&t, "mask_tx"), [(9, 7_000)]);
+    assert_eq!(keys(&t, "mask_ty"), [(9, 8_000)]);
     assert_eq!(state(&t, start).nearby, [f(start + 5)]);
-    assert_eq!(state(&t, start + 6).nearby, [f(start + 5), f(start + 9)]);
+    assert_eq!(state(&t, start + 6).nearby, [f(start + 5)]);
+    assert!(state(&t, start + 9).tracked);
+    assert_eq!(state(&t, start + 9).motion, moved(7_000, 8_000));
     t.save().unwrap();
     let saved = load_document(t.path().unwrap()).unwrap().0;
     assert_eq!(&saved, t.root_document().as_ref());
+    one_step(&mut t, |t| t.clear_mask_track(f(start + 5)).unwrap());
+    assert!(!state(&t, start + 9).tracked);
+    assert_eq!(keys(&t, "center_x_percent"), [(5, 30)]);
 }
 
 #[test]
@@ -585,28 +710,72 @@ fn path_keys_trimmed_away_do_not_lock_the_point_count() {
 }
 
 #[test]
-fn tracked_centers_survive_adding_and_editing_a_shape_pose() {
+fn motion_track_and_manual_edits_stay_independent_and_clear_separately() {
     let mut t = with_effects(vec![]);
     t.set_mask(f(20), FREEFORM, &ELLIPSE).unwrap();
-    t.track_mask(&[(f(20), [30, 50]), (f(21), [42, 55]), (f(22), [60, 60])])
-        .unwrap();
-    let centers = [keys(&t, "center_x_percent"), keys(&t, "center_y_percent")];
-    assert!(state(&t, 20).position_only);
-    one_step(&mut t, |t| t.key_mask_shape(f(20)).unwrap());
-    assert!(!state(&t, 20).position_only);
-    assert!(state(&t, 22).position_only);
+    t.track_mask(&[
+        (f(20), moved(30_000, 50_000)),
+        (f(21), [42_000, 55_000, 63_750, 625, -312, 61_875, 125, -63]),
+        (
+            f(22),
+            [60_000, 60_000, 65_000, 1250, -625, 61_250, 250, -125],
+        ),
+    ])
+    .unwrap();
+    let motion: Vec<_> = MASK_MOTION_NAMES
+        .into_iter()
+        .map(|name| (name, keys(&t, name)))
+        .collect();
+    assert!(state(&t, 20).tracked);
+    assert_eq!(state(&t, 20).nearby, []);
+    assert_eq!(state(&t, 20).values, FREEFORM);
+    assert_eq!(state(&t, 20).points, ELLIPSE);
+    one_step(&mut t, |t| t.toggle_mask_key(f(20)).unwrap());
+    assert_eq!(state(&t, 20).nearby, [f(20)]);
     let mut pulled = ELLIPSE;
-    pulled[0] = 8000;
+    pulled[0] = 8_000;
     let mut values = state(&t, 22).values;
     values[5] = 30;
     t.set_mask(f(22), values, &pulled).unwrap();
     assert_eq!(state(&t, 20).points, ELLIPSE);
-    assert_eq!(state(&t, 21).points[0], 4000);
+    assert_eq!(state(&t, 21).points[0], 4_000);
     assert_eq!(state(&t, 22).values[5], 30);
     assert_eq!(
-        [keys(&t, "center_x_percent"), keys(&t, "center_y_percent")],
-        centers
+        MASK_MOTION_NAMES
+            .into_iter()
+            .map(|name| (name, keys(&t, name)))
+            .collect::<Vec<_>>(),
+        motion
     );
+    one_step(&mut t, |t| t.clear_mask_track(f(22)).unwrap());
+    assert!(!state(&t, 20).tracked);
+    assert_eq!(state(&t, 20).motion, MASK_MOTION_IDENTITY);
+    assert!(motion_curves(&t).is_empty());
+    assert_eq!(state(&t, 20).points, ELLIPSE);
+    assert_eq!(state(&t, 22).values[5], 30);
+    unchanged(&mut t, |t| t.clear_mask_track(f(22)).unwrap());
+
+    let mut offset = mask(1, MASK);
+    offset
+        .parameters
+        .insert("mask_tx".into(), ParamValue::Integer(5_000));
+    let mut t = with_effects(vec![offset]);
+    assert!(state(&t, 20).tracked);
+    assert_eq!(state(&t, 20).motion, moved(5_000, 0));
+    unchanged(&mut t, |t| {
+        t.track_mask(&[(f(20), moved(5_000, 0)), (f(25), moved(5_000, 0))])
+            .unwrap();
+    });
+    one_step(&mut t, |t| {
+        t.track_mask(&[(f(20), MASK_MOTION_IDENTITY)]).unwrap()
+    });
+    assert_eq!(keys(&t, "mask_tx"), [(10, 0)]);
+    assert_eq!(state(&t, 20).motion, MASK_MOTION_IDENTITY);
+    assert!(state(&t, 20).tracked);
+    one_step(&mut t, |t| t.clear_mask_track(f(20)).unwrap());
+    assert!(!state(&t, 20).tracked);
+    assert_eq!(state(&t, 20).motion, MASK_MOTION_IDENTITY);
+    assert!(motion_curves(&t).is_empty());
 }
 
 #[test]
@@ -630,17 +799,42 @@ fn path_keys_straddling_a_trim_can_be_replaced_by_changing_topology() {
 #[test]
 fn a_stationary_run_keeps_both_edges_and_the_exact_motion_between_them() {
     let mut t = with_effects(vec![mask(1, MASK)]);
-    let samples: Vec<_> = [30, 30, 30, 30, 31, 32, 32, 32]
+    let tx = [
+        30_000, 30_000, 30_000, 30_000, 31_000, 32_000, 32_000, 32_000,
+    ];
+    let ty = [
+        10_000, 10_000, 11_000, 11_000, 11_000, 11_000, 12_000, 12_000,
+    ];
+    let samples: Vec<_> = tx
         .into_iter()
+        .zip(ty)
         .enumerate()
-        .map(|(i, x)| (f(20 + i as i64), [x, 50]))
+        .map(|(i, (x, y))| (f(20 + i as i64), moved(x, y)))
         .collect();
     t.track_mask(&samples).unwrap();
+    assert_eq!(motion_curves(&t), ["mask_tx", "mask_ty"]);
     assert_eq!(
-        keys(&t, "center_x_percent"),
-        [(10, 30), (13, 30), (14, 31), (15, 32), (17, 32)]
+        keys(&t, "mask_tx"),
+        [
+            (10, 30_000),
+            (13, 30_000),
+            (14, 31_000),
+            (15, 32_000),
+            (17, 32_000)
+        ]
     );
-    for (at, center) in samples {
-        assert_eq!(state(&t, at.0).values[CENTER], center);
+    assert_eq!(
+        keys(&t, "mask_ty"),
+        [
+            (10, 10_000),
+            (11, 10_000),
+            (12, 11_000),
+            (15, 11_000),
+            (16, 12_000),
+            (17, 12_000)
+        ]
+    );
+    for (at, motion) in samples {
+        assert_eq!(state(&t, at.0).motion, motion);
     }
 }

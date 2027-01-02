@@ -1078,6 +1078,8 @@ const MASK_WINDOW_DOCUMENTATION: &str = "; window_count=0..=4, neutral 0. 0 draw
 shape_token 1 rectangle, 2 ellipse, 3 closed cubic path. For a path, path_count=3..=12 (default 4). \
 Each path{j}_x/y, path{j}_in_x/y and path{j}_out_x/y is a point or handle relative to the centre, \
 j=0..path_count-1, -40000..=40000 with 10000 per half width or height. \
+For one shape, mask_tx/ty use 1000000 units per picture width or height and mask_xx/xy/yx/yy/px/py use 62500 per unit. \
+Each accepts -1000000..=1000000. The UV offset u from the centre maps to t+M u/(1+p.u). Defaults are xx=yy=62500 and all others 0. \
 window_count 1 to 4 draws window{j}_* for j=0..=3 instead, with the suffixes, ranges and neutrals of matte_window{j}_*, \
 joined by combine_token=0..=1, 0 union 1 intersection. They are refused while a mask has no windows, so set \
 window_count first. invert turns the whole mask round. \

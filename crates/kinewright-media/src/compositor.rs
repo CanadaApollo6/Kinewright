@@ -3143,7 +3143,12 @@ impl Compositor {
             (width, height),
             coverage_view.and_then(clip_matte::CoverageView::node),
         )?;
-        clip_matte::finish_layer(bindings.mask, coverage_view, &mut params, &mut grade_bytes);
+        clip_matte::write_mask_and_view(
+            bindings.mask,
+            coverage_view,
+            &mut params,
+            &mut grade_bytes,
+        );
         let sampler = if Self::is_pixel_exact_blit(layer, &params, target.0, target.1) {
             &self.point_sampler
         } else {
@@ -4499,16 +4504,16 @@ impl LayerParams {
         }
         // Window masks replace the single rectangle at draw time. Its
         // default dimensions say nothing about their combined coverage.
+        let at = local.unwrap_or(kinewright_core::TimeCode(0));
         if let Some(mask) = effects
             .iter()
             .rfind(|fx| fx.name == "mask" && local.map_or(fx.enabled, |at| fx.is_enabled_at(at)))
-            && mask
-                .integer_parameter_at(
-                    kinewright_core::MASK_WINDOW_COUNT_PARAMETER,
-                    local.unwrap_or(kinewright_core::TimeCode(0)),
-                )
+            && (mask
+                .integer_parameter_at(kinewright_core::MASK_WINDOW_COUNT_PARAMETER, at)
                 .unwrap_or_default()
                 > 0
+                || kinewright_core::mask_motion(&mask.evaluated_at(at))
+                    != kinewright_core::MASK_MOTION_IDENTITY)
         {
             return 1.0;
         }

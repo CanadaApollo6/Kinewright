@@ -2,8 +2,8 @@
 //! mask of several windows or a path, and the view of a mask or a key on its own.
 
 use kinewright_core::{
-    ClipId, Effect, EffectId, MASK_PATH_VERTEX_LIMIT, MaskPathKnot, MatteProofError, mask_path,
-    mask_path_vertices, mask_windows,
+    ClipId, Effect, EffectId, MASK_MOTION_IDENTITY, MASK_MOTION_SCALE, MASK_PATH_VERTEX_LIMIT,
+    MaskPathKnot, MatteProofError, mask_motion, mask_path, mask_path_vertices, mask_windows,
 };
 
 use super::{
@@ -13,11 +13,12 @@ use super::{
 };
 
 const PATH_BLOCK_WORST_CASE_WORDS: usize = 5 + 2 * MASK_PATH_VERTEX_LIMIT;
+const MOTION_BLOCK_WORDS: usize = 10;
 
-// A mask's windows or path follow the largest stack of colour nodes a layer may carry.
 const _: () = assert!(
     MATTE_BLOCK_WORDS <= PATH_BLOCK_WORST_CASE_WORDS
-        && (GRADE_BUFFER_WORST_CASE_BYTES + PATH_BLOCK_WORST_CASE_WORDS * 4) as u64
+        && (GRADE_BUFFER_WORST_CASE_BYTES + (MOTION_BLOCK_WORDS + PATH_BLOCK_WORST_CASE_WORDS) * 4)
+            as u64
             <= COMPOSITOR_REQUIRED_STORAGE_BUFFER_BINDING_SIZE
 );
 
@@ -77,10 +78,8 @@ pub(super) fn last<'a>(effects: &'a [Effect], name: &str) -> Option<&'a Effect> 
         .rfind(|effect| effect.enabled && effect.name == name)
 }
 
-/// Add a mask's windows or path to the layer's grade buffer and point the
-/// uniform at them, then select the view a matte render asked for.
 #[allow(clippy::cast_precision_loss)]
-pub(super) fn finish_layer(
+pub(super) fn write_mask_and_view(
     mask: Option<(&Effect, (u32, u32))>,
     view: Option<CoverageView>,
     params: &mut LayerParams,
@@ -103,9 +102,14 @@ pub(super) fn finish_layer(
             for word in matte_block_words(&windows, raster_aspect_of(resolution)) {
                 grade.extend_from_slice(&word.to_le_bytes());
             }
-        } else if let Some(knots) = mask_path(effect) {
-            params.mask_block = block;
-            for word in path_block_words(&knots) {
+        } else {
+            let half = [params.mask_width, params.mask_height].map(|size| f64::from(size) * 0.5);
+            let motion = motion_block_words(mask_motion(effect), half);
+            let path = mask_path(effect).map_or_else(Vec::new, |knots| path_block_words(&knots));
+            if !motion.is_empty() || !path.is_empty() {
+                params.mask_block = block;
+            }
+            for word in motion.into_iter().chain(path) {
                 grade.extend_from_slice(&word.to_le_bytes());
             }
         }
@@ -116,6 +120,36 @@ pub(super) fn finish_layer(
         Some(CoverageView::Node(_)) | None => return,
     };
     grade[GRADE_HEADER_BYTES - 4..GRADE_HEADER_BYTES].copy_from_slice(&word.to_le_bytes());
+}
+
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+fn motion_block_words(motion: [i64; 8], [across, down]: [f64; 2]) -> Vec<f32> {
+    if motion == MASK_MOTION_IDENTITY {
+        return Vec::new();
+    }
+    let [tx, ty, xx, xy, yx, yy, px, py] =
+        std::array::from_fn(|i| motion[i] as f64 / MASK_MOTION_SCALE[i] as f64);
+    let determinant = motion[2] * motion[5] - motion[3] * motion[4];
+    let mut rows = [0.0; 9];
+    if determinant != 0 {
+        let scale = (MASK_MOTION_SCALE[2] * MASK_MOTION_SCALE[5]) as f64 / determinant as f64;
+        let [xx, xy, yx, yy] = [yy, -xy, -yx, xx].map(|value| value * scale);
+        let [depth_x, depth_y] = [px * xx + py * yx, px * xy + py * yy];
+        rows = [
+            xx,
+            xy * down / across,
+            -(xx * tx + xy * ty) / across,
+            yx * across / down,
+            yy,
+            -(yx * tx + yy * ty) / down,
+            -depth_x * across,
+            -depth_y * down,
+            1.0 + depth_x * tx + depth_y * ty,
+        ];
+    }
+    std::iter::once(-1.0)
+        .chain(rows.map(|value| value as f32))
+        .collect()
 }
 
 #[allow(clippy::cast_precision_loss)]

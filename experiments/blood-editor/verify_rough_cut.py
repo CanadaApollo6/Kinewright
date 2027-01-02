@@ -233,6 +233,10 @@ def edit(ui, path, mode):
         expect(result, "Return", timeout=60)
         ui.wait(lambda ws: chooser not in ws and not ui.save_dialogs(ws, title), "Dialog remained open")
 
+    if mode == "motion":
+        from verify_motion import track
+        track(ui, key, expect, path)
+        return
     if mode == "paths":
         from verify_paths import edit_paths
         edit_paths(ui, key, expect, path)
@@ -349,6 +353,13 @@ if __name__ == "__main__":
         prepare(project.parent, sys.argv[1])
     elif sys.argv[1:] == ["check"]:
         check(project)
+    elif sys.argv[1:] == ["prepare-motion"]:
+        from verify_motion import moving_plane
+        from verify_paths import prepare
+        prepare(project, moving_plane)
+    elif sys.argv[1:] == ["motion-check"]:
+        from verify_motion import check_movie
+        check_movie(project.with_name("master.mp4"))
     elif sys.argv[1:] == ["prepare-paths"]:
         from verify_paths import prepare
         prepare(project)
@@ -370,7 +381,7 @@ if __name__ == "__main__":
     elif sys.argv[1:] == ["finish-check"]:
         from verify_finishing import check_movie
         check_movie(project.with_name("master.mp4"))
-    elif sys.argv[1:] in (["paths"], ["matte"], ["refine"], ["tempo"], ["finish"], ["finish-export"], ["edit"], ["projects"], ["recover"], ["close"]):
+    elif sys.argv[1:] in (["motion"], ["paths"], ["matte"], ["refine"], ["tempo"], ["finish"], ["finish-export"], ["edit"], ["projects"], ["recover"], ["close"]):
         ui = Display()
         try:
             if sys.argv[1] != "close":

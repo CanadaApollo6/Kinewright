@@ -188,11 +188,17 @@ Choose **Path** to turn a rectangle or ellipse into a closed Bézier curve. Drag
 
 Remove visible path keys before changing the point count or switching back to a rectangle or ellipse. Either change also clears path keys outside the trimmed clip. If those keys were animating the outline inside the trim, that motion stops. **Undo** restores it.
 
-Press **Add key** to record the mask. Move to another frame and drag the mask, change its size or feather, or reshape the path. Use **Prev** and **Next** to visit keyed frames. On a frame with only a tracked position, **Key shape** records the outline, size and feather without changing the position. **Remove key** clears the current frame’s keys.
+Press **Add key** to record a pose. Move to another frame and drag the mask, change its size or feather, or reshape the path. **Prev** and **Next** visit hand-keyed poses. **Remove key** clears the pose at the playhead.
 
-To follow a moving detail, fit the mask around it. Keep **Width** and **Height** at 75% or less. Pause on the first frame you want to track and press **Track →**. Blood follows the detail inside the starting shape even when you invert the mask. It replaces position keys from that frame through the end of the clip. **Undo** reverses the whole track. If you cancel or tracking loses the subject, the keys stay as they were.
+To track a mask, pause on a frame with a clear view of the subject. Fit the mask around a distinctive patch of texture. Keep both dimensions at 75% or less and choose a mode.
 
-Tracking moves the mask in whole percentage points of the picture width and height. It leaves size and rotation unchanged. Each frame is compared with the starting frame, so a large change in lighting can interrupt the track. Choose a high-contrast subject that stays visible and moves less than 10% of the picture per frame. Long clips with continuous movement can exceed the size limit for a single Undo step.
+- **Position** follows movement with subpixel precision.
+- **Turn + zoom** also follows rotation and uniform changes in size.
+- **Plane** follows a flat surface as its perspective changes. Include detail across the whole surface, especially near the corners.
+
+**← Track** follows the subject back to the start of the clip. **Track →** follows it to the end. You can run both from the same frame. Starting again from a tracked frame uses the current placement. Each pass replaces tracking keys in its range. **Undo** reverses one pass. **Clear track** removes all tracking from this mask. Both leave your hand-keyed poses intact.
+
+Blood compares each frame with the starting patch, including when you invert the mask. Fast movement, occlusion or changing light can break the match. If tracking fails or you cancel, Blood discards that pass. Long runs of continuous movement can exceed the size limit for a single Undo step.
 
 Under **Chroma key**, choose **Green** or **Blue**, or press **Pick** and click in Program. Pick samples the selected clip at that point, even where a mask or an existing key has revealed another layer. You can adjust the RGB values, **Threshold** and **Softness**. **Green spill** reduces green fringing at the edge.
 
@@ -296,6 +302,8 @@ Run `./experiments/blood-editor/record --release --verify-refine` to match two c
 Run `./experiments/blood-editor/record --release --verify-tempo` to sync two cameras five frames apart, cut between them, replace a shot and edit linked speed points. The check switches cameras by keyboard and mouse during playback, samples both moving tiles and Program, then checks the exported frames and uninterrupted stereo against the sources. It also tests Undo, Redo and reopening the saved cut. Exports at half and double speed use two tones with changing levels to check pitch and timing. The ramp and reverse checks compare pictures with source frames, measure silence inside each hold and check both tones in sampled sections before and after it.
 
 Run `./experiments/blood-editor/record --release --verify-paths` to edit an animated Bézier mask, follow a moving subject and check the exported edges after reopening the project.
+
+Run `./experiments/blood-editor/record --release --verify-motion` to track a rotating plane in both directions. It checks the saved corner positions, reopens the project and tests all four mask edges in every exported frame.
 
 Run `./experiments/blood-editor/record --release --verify-matte` for a two-layer composite. The check reads Program pixels, edits rectangle and ellipse masks, samples the screen color behind a mask, exercises Undo and Redo, reopens the project and checks all 80 frames in the exported movie.
 

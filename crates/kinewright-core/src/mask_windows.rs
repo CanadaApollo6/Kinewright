@@ -5,9 +5,10 @@
 //! colour windows' own parameters without their `matte_` prefix: same units,
 //! bounds, neutrals and geometry.
 
+use crate::mask_motion::motion_parameter;
 use crate::mask_path::{MASK_PATH_PARAMETER_COUNT, path_parameter};
 use crate::{
-    Effect, EffectParameterDescriptor, EffectUniform, MASK_PATH_COUNT_PARAMETER,
+    Effect, EffectParameterDescriptor, EffectUniform, MASK_MOTION_NAMES, MASK_PATH_COUNT_PARAMETER,
     MATTE_WINDOW_LIMIT, MATTE_WINDOW_PARAMETER_COUNT, MatteParams, MatteWindowParams,
 };
 
@@ -25,8 +26,9 @@ pub const MASK_INVERT_PARAMETER: &str = "invert";
 const SINGLE_SHAPE_PARAMETER_COUNT: usize = 7;
 const WINDOWED_PARAMETER_COUNT: usize =
     SINGLE_SHAPE_PARAMETER_COUNT + 2 + MATTE_WINDOW_LIMIT * MATTE_WINDOW_PARAMETER_COUNT;
+const PATHED_PARAMETER_COUNT: usize = WINDOWED_PARAMETER_COUNT + MASK_PATH_PARAMETER_COUNT;
 /// Every parameter of the `mask` descriptor.
-pub(crate) const MASK_PARAMETER_COUNT: usize = WINDOWED_PARAMETER_COUNT + MASK_PATH_PARAMETER_COUNT;
+pub(crate) const MASK_PARAMETER_COUNT: usize = PATHED_PARAMETER_COUNT + MASK_MOTION_NAMES.len();
 
 const fn mask_window(parameter: EffectParameterDescriptor) -> EffectParameterDescriptor {
     EffectParameterDescriptor {
@@ -74,16 +76,16 @@ const fn control(name: &'static str, max: i64) -> EffectParameterDescriptor {
     }
 }
 
-/// The original seven parameters, the two that join windows, the windows, then the path.
-pub(crate) const fn with_mask_windows(
+pub(crate) const fn mask_parameters(
     single: &[EffectParameterDescriptor; SINGLE_SHAPE_PARAMETER_COUNT],
 ) -> [EffectParameterDescriptor; MASK_PARAMETER_COUNT] {
-    let mut parameters = [control(MASK_WINDOW_COUNT_PARAMETER, 4); MASK_PARAMETER_COUNT];
+    let mut parameters = [single[0]; MASK_PARAMETER_COUNT];
     let mut index = 0;
     while index < SINGLE_SHAPE_PARAMETER_COUNT {
         parameters[index] = single[index];
         index += 1;
     }
+    parameters[index] = control(MASK_WINDOW_COUNT_PARAMETER, 4);
     parameters[index + 1] = control(MASK_COMBINE_PARAMETER, 1);
     index += 2;
     while index < WINDOWED_PARAMETER_COUNT {
@@ -92,8 +94,12 @@ pub(crate) const fn with_mask_windows(
             WINDOWS[at / MATTE_WINDOW_PARAMETER_COUNT][at % MATTE_WINDOW_PARAMETER_COUNT];
         index += 1;
     }
-    while index < MASK_PARAMETER_COUNT {
+    while index < PATHED_PARAMETER_COUNT {
         parameters[index] = path_parameter(index - WINDOWED_PARAMETER_COUNT);
+        index += 1;
+    }
+    while index < MASK_PARAMETER_COUNT {
+        parameters[index] = motion_parameter(index - PATHED_PARAMETER_COUNT);
         index += 1;
     }
     parameters

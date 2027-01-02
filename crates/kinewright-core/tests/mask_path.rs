@@ -2,9 +2,10 @@ use std::collections::BTreeMap;
 
 use kinewright_core::{
     AutomationCurve, ClipId, Document, Effect, EffectId, Keyframe, KeyframeInterpolation,
-    MASK_PATH_KNOT_LIMIT, MaskPathKnot, OpError, Operation, ParamValue, SolidColor, TimeCode,
-    Track, TrackId, TrackKind, effect_descriptor, is_hold_only_parameter, mask_path,
-    mask_path_parameter_names, mask_window_conversion,
+    MASK_MOTION_IDENTITY, MASK_MOTION_NAMES, MASK_PATH_KNOT_LIMIT, MaskPathKnot, OpError,
+    Operation, ParamValue, SolidColor, TimeCode, Track, TrackId, TrackKind, effect_descriptor,
+    is_hold_only_parameter, mask_motion, mask_path, mask_path_parameter_names,
+    mask_window_conversion,
 };
 
 const CLIP: ClipId = ClipId(1);
@@ -108,7 +109,7 @@ fn a_mask_appends_its_path_controls_in_order() {
     let shape = descriptor.parameter("shape_token").unwrap();
     assert_eq!((shape.min, shape.max, shape.neutral), (1, 3, 1));
     assert_eq!(MASK_PATH_KNOT_LIMIT, 12);
-    assert_eq!(descriptor.parameters.len(), 41 + 1 + 12 * 6);
+    assert_eq!(descriptor.parameters.len(), 41 + 1 + 12 * 6 + 8);
     let count = &descriptor.parameters[41];
     assert_eq!(
         (count.name, count.min, count.max, count.neutral),
@@ -121,7 +122,7 @@ fn a_mask_appends_its_path_controls_in_order() {
             expected.push(format!("path{index}_{suffix}"));
         }
     }
-    let appended = &descriptor.parameters[42..];
+    let appended = &descriptor.parameters[42..114];
     assert_eq!(
         appended.iter().map(|p| p.name).collect::<Vec<_>>(),
         expected
@@ -222,4 +223,59 @@ fn a_path_is_never_turned_into_a_window() {
         effect(&plain).static_integer_parameter("window_count"),
         Some(1)
     );
+}
+
+#[test]
+fn tracked_motion_follows_the_path_controls() {
+    let appended = &effect_descriptor("mask").unwrap().parameters[114..];
+    assert_eq!(
+        appended.iter().map(|p| p.name).collect::<Vec<_>>(),
+        MASK_MOTION_NAMES
+    );
+    assert_eq!(
+        appended.iter().map(|p| p.neutral).collect::<Vec<_>>(),
+        MASK_MOTION_IDENTITY
+    );
+    for parameter in appended {
+        let most = 1_000_000;
+        assert_eq!((parameter.min, parameter.max), (-most, most));
+        assert!(!is_hold_only_parameter("mask", parameter.name));
+    }
+}
+
+#[test]
+fn tracked_motion_reads_stored_keyed_and_missing_values() {
+    assert_eq!(mask_motion(&mask(&[])), MASK_MOTION_IDENTITY);
+    assert_eq!(
+        mask_motion(&mask(&[("mask_tx", 2_000_000), ("mask_py", -7)])),
+        [1_000_000, 0, 62_500, 0, 0, 62_500, 0, -7]
+    );
+    let mut document = document(mask(&[]));
+    assert!(set("mask_tx", 1_000_001).apply(&mut document).is_err());
+    assert!(set("mask_xy", -1_000_001).apply(&mut document).is_err());
+    set_keys(
+        "mask_xx",
+        keys(&[(0, 62_500), (10, 125_000)], KeyframeInterpolation::Linear),
+    )
+    .apply(&mut document)
+    .unwrap();
+    let halfway = effect(&document).evaluated_at(TimeCode(5));
+    assert_eq!(mask_motion(&halfway)[2], 93_750);
+    document.validate().unwrap();
+}
+
+#[test]
+fn a_moving_mask_is_never_turned_into_a_window() {
+    let stored = document(mask(&[("mask_tx", 1)]));
+    assert!(mask_window_conversion(CLIP, effect(&stored), LENGTH).is_empty());
+    let mut keyed = document(mask(&[]));
+    set_keys(
+        "mask_px",
+        keys(&[(0, 0), (9, 5)], KeyframeInterpolation::Linear),
+    )
+    .apply(&mut keyed)
+    .unwrap();
+    assert!(mask_window_conversion(CLIP, effect(&keyed), LENGTH).is_empty());
+    let still = document(mask(&[("mask_xx", 62_500)]));
+    assert!(!mask_window_conversion(CLIP, effect(&still), LENGTH).is_empty());
 }

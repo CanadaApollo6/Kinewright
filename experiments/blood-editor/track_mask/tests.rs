@@ -245,19 +245,15 @@ impl Studio {
         (document, clip)
     }
 
-    fn run(
-        &self,
-        document: &Document,
-        clip: ClipId,
-        at: i64,
-        values: [i64; 7],
-    ) -> Result<Vec<(TimeCode, [i64; 2])>, String> {
+    fn run(&self, document: &Document, clip: ClipId, at: i64, values: [i64; 7]) -> Tracked {
         let job = MaskTrack::begin(
             self.media.clone(),
             Arc::new(document.clone()),
             clip,
             TimeCode(at),
             values,
+            TrackMode::Position,
+            false,
         )?;
         let start = Instant::now();
         let mut last_progress = 0;
@@ -335,27 +331,32 @@ fn tracks_real_forward_translation_on_media_clip_from_playhead_to_clip_end() {
     let values = [1, seed[0], seed[1], 24, 40, 0, 0];
     let result = studio.run(&document, clip, start_frame, values).unwrap();
     assert_eq!(result.len(), (end_frame - start_frame) as usize);
-    assert_eq!(result[0], (TimeCode(start_frame), seed));
+    assert_eq!(
+        result[0],
+        (TimeCode(start_frame), kinewright_core::MASK_MOTION_IDENTITY)
+    );
+    assert!(result.iter().any(|(_, motion)| motion[0] % 10_000 != 0));
     for (index, (at, xy)) in result.iter().enumerate() {
         let local = 2 + index as i64;
         assert_eq!(*at, TimeCode(FIRST + local));
-        assert!((0..=100).contains(&xy[0]) && (0..=100).contains(&xy[1]));
+        assert_eq!(xy[2..], kinewright_core::MASK_MOTION_IDENTITY[2..]);
+        let xy = [0, 1].map(|i| seed[i] + (xy[i] as f64 / 10_000.).round() as i64);
         let want = expected_xy(local);
         assert!(
             xy[0].abs_diff(want[0]) <= 2 && xy[1].abs_diff(want[1]) <= 2,
             "frame {local}: got {xy:?}, expected {want:?}"
         );
     }
-    assert!(result.last().unwrap().1[0] > result[0].1[0] + 10);
-    assert!(result.last().unwrap().1[1] > result[0].1[1] + 5);
+    assert!(result.last().unwrap().1[0] > result[0].1[0] + 100_000);
+    assert!(result.last().unwrap().1[1] > result[0].1[1] + 50_000);
 
     let ellipse_feathered = [2, seed[0], seed[1], 26, 44, 50, 1];
     let ellipse = studio
         .run(&document, clip, start_frame, ellipse_feathered)
         .unwrap();
     assert_eq!(ellipse.len(), result.len());
-    assert!(ellipse.last().unwrap().1[0] > ellipse[0].1[0] + 10);
-    assert!(ellipse.last().unwrap().1[1] > ellipse[0].1[1] + 5);
+    assert!(ellipse.last().unwrap().1[0] > ellipse[0].1[0] + 100_000);
+    assert!(ellipse.last().unwrap().1[1] > ellipse[0].1[1] + 50_000);
 }
 
 #[test]
@@ -561,6 +562,8 @@ fn rejects_flat_regions_and_unsupported_inputs() {
                 clip,
                 TimeCode(FIRST),
                 bad_values,
+                TrackMode::Position,
+                false,
             )
             .is_err(),
             "expected refusal for {bad_values:?}"
@@ -568,6 +571,12 @@ fn rejects_flat_regions_and_unsupported_inputs() {
     }
 
     let valid = [1, 50, 50, 24, 40, 0, 0];
+    let shot = doc.clip(clip).unwrap();
+    assert!(check_clip(&doc, shot, TimeCode(FIRST), true).is_err());
+    assert_eq!(
+        check_clip(&doc, shot, TimeCode(end - 1), true),
+        Ok(TimeCode(FIRST))
+    );
     for bad_at in [i64::MIN, FIRST - 1, end - 1, end, i64::MAX] {
         assert!(
             MaskTrack::begin(
@@ -576,6 +585,8 @@ fn rejects_flat_regions_and_unsupported_inputs() {
                 clip,
                 TimeCode(bad_at),
                 valid,
+                TrackMode::Position,
+                false,
             )
             .is_err(),
             "expected refusal for frame {bad_at}"
@@ -589,6 +600,8 @@ fn rejects_flat_regions_and_unsupported_inputs() {
             ClipId(9999),
             TimeCode(FIRST),
             valid,
+            TrackMode::Position,
+            false,
         )
         .is_err()
     );
@@ -602,6 +615,8 @@ fn rejects_flat_regions_and_unsupported_inputs() {
             clip,
             TimeCode(FIRST),
             valid,
+            TrackMode::Position,
+            false,
         )
         .is_err()
     );
@@ -647,6 +662,8 @@ fn rejects_flat_regions_and_unsupported_inputs() {
                 id,
                 TimeCode(FIRST),
                 valid,
+                TrackMode::Position,
+                false,
             )
             .is_err(),
             "expected refusal for clip {id:?}"
@@ -673,6 +690,8 @@ fn cancels_responsively_before_during_and_after_tracking() {
         clip,
         TimeCode(FIRST),
         values,
+        TrackMode::Position,
+        false,
     )
     .unwrap();
     let start = Instant::now();
@@ -686,6 +705,8 @@ fn cancels_responsively_before_during_and_after_tracking() {
         clip,
         TimeCode(FIRST),
         values,
+        TrackMode::Position,
+        false,
     )
     .unwrap();
     let wait_start = Instant::now();
@@ -706,6 +727,8 @@ fn cancels_responsively_before_during_and_after_tracking() {
         short_clip,
         TimeCode(FIRST),
         [1, 50, 50, 24, 40, 0, 0],
+        TrackMode::Position,
+        false,
     )
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -728,7 +751,7 @@ fn subpixel_tracker_accumulates_motion_without_rounding_stall_or_drift() {
     let size = [160, 90];
     let start = percent_to_center(mask.center_percent, size);
     let first = synthetic_patch(size[0], size[1], start[0], start[1]);
-    let mut tracker = Tracker::new(&first, mask).unwrap();
+    let mut tracker = Tracker::new(&first, start, &probes(size, &mask)).unwrap();
     let cancel = AgentCancel::default();
     for step in 1..=15 {
         let expected = [
@@ -808,8 +831,34 @@ fn a_crossing_object_cannot_replace_the_tracking_reference() {
         size_percent: [18, 31],
         feather: 0.0,
     };
-    let mut tracker = Tracker::new(&frame(32), mask).unwrap();
+    let mut tracker = Tracker::new(
+        &frame(32),
+        percent_to_center(mask.center_percent, [W, H]),
+        &probes([W, H], &mask),
+    )
+    .unwrap();
     let cancel = AgentCancel::default();
     let result = (33..=96).try_for_each(|left| tracker.step(&frame(left), &cancel).map(|_| ()));
     assert_eq!(result, Err("Lost track of the mask region".into()));
+}
+
+#[test]
+fn restarting_on_a_turned_plane_composes_in_picture_space() {
+    let shape = MaskShape {
+        outline: Outline::Box,
+        center_percent: [50, 50],
+        size_percent: [40, 40],
+        feather: 0.0,
+    };
+    let seed = [20_000, -30_000, 0, -31_250, 125_000, 0, 12_500, -6_250];
+    let anchor = Anchor::new([200, 100], &shape, seed).unwrap();
+    assert_eq!(anchor.center, [103.5, 46.5]);
+    let delta = [1.25, -0.5, 0.0, -1.2, 1.2, 0.0, 0.001, 0.002];
+    assert_eq!(
+        anchor.compose(delta).unwrap(),
+        [26_250, -35_000, -75_000, 0, 0, -75_000, 37_500, -12_500]
+    );
+    let mut pole = delta;
+    pole[7] = 0.03;
+    assert!(anchor.compose(pole).is_err());
 }

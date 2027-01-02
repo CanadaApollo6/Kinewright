@@ -123,6 +123,7 @@ const GRADE_CURVE_SLOT_WORDS: u32 = 49u;
 // CC5 3.1: word index of `v11`, the matte payload word offset, inside a node
 // record.  `0` means the node carries no matte at all.
 const GRADE_NODE_MATTE_OFFSET: u32 = 15u;
+const MASK_MOTION_WORDS: u32 = 10u;
 // CC5 3.1: window `j` of a matte block starts here, twelve words apart.
 const MATTE_WINDOW_BASE: u32 = 16u;
 const MATTE_WINDOW_STRIDE: u32 = 12u;
@@ -776,13 +777,39 @@ fn path_point(base: u32, index: u32) -> vec2<f32> {
     return vec2<f32>(grade_buffer.words[word], grade_buffer.words[word + 1u]);
 }
 
+fn motion_row(base: u32) -> vec3<f32> {
+    return vec3<f32>(
+        grade_buffer.words[base],
+        grade_buffer.words[base + 1u],
+        grade_buffer.words[base + 2u],
+    );
+}
+
+fn mask_source(base: u32, placed: vec2<f32>) -> vec3<f32> {
+    let point = vec3<f32>(placed, 1.0);
+    let depth = dot(motion_row(base + 7u), point);
+    if depth <= 0.000001 {
+        return vec3<f32>(0.0);
+    }
+    let across = dot(motion_row(base + 1u), point);
+    let down = dot(motion_row(base + 4u), point);
+    return vec3<f32>(across / depth, down / depth, 1.0);
+}
+
 fn path_coverage(base: u32, local: vec2<f32>, feather: f32) -> f32 {
+    let words = arrayLength(&grade_buffer.words);
+    if base == 0u || base + 5u > words {
+        return 0.0;
+    }
     let low = vec2<f32>(grade_buffer.words[base + 1u], grade_buffer.words[base + 2u]);
     let high = vec2<f32>(grade_buffer.words[base + 3u], grade_buffer.words[base + 4u]);
     if any(local < low) || any(local > high) {
         return 0.0;
     }
     let count = u32(round(grade_buffer.words[base]));
+    if count == 0u || count > (words - base - 5u) / 2u {
+        return 0.0;
+    }
     var inside = false;
     var nearest = 1e30;
     var a = path_point(base, count - 1u);
@@ -1457,8 +1484,19 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
             vec2<f32>(params.mask_width, params.mask_height) * 0.5,
             vec2<f32>(0.00001),
         );
-        let normalized = abs(input.uv - vec2<f32>(params.mask_center_x, params.mask_center_y))
+        var local = (input.uv - vec2<f32>(params.mask_center_x, params.mask_center_y))
             / half_size;
+        var block = u32(round(params.mask_block));
+        var on_plane = 1.0;
+        if block > 0u && block + MASK_MOTION_WORDS <= arrayLength(&grade_buffer.words) {
+            if grade_buffer.words[block] < 0.0 {
+                let source = mask_source(block, local);
+                local = source.xy;
+                on_plane = source.z;
+                block += MASK_MOTION_WORDS;
+            }
+        }
+        let normalized = abs(local);
         var distance = max(normalized.x, normalized.y);
         if params.mask_shape > 1.5 {
             distance = length(normalized);
@@ -1469,10 +1507,9 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
             mask_alpha = select(0.0, 1.0, distance <= 1.0);
         }
         if params.mask_shape > 2.5 {
-            let centre = vec2<f32>(params.mask_center_x, params.mask_center_y);
-            let local = (input.uv - centre) / half_size;
-            mask_alpha = path_coverage(u32(round(params.mask_block)), local, feather);
+            mask_alpha = path_coverage(block, local, feather);
         }
+        mask_alpha *= on_plane;
         if params.mask_invert > 0.5 {
             mask_alpha = 1.0 - mask_alpha;
         }

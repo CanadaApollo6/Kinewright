@@ -19,6 +19,7 @@ struct Finishing {
     grade: Vec<i64> = []
     placement: Option<MaskMap> = .None
     matte: Vec<i64> = []
+    tracking: TrackingMode = .Position
     mask_keys: MaskKeys = MaskKeys {}
     chroma: bool = false
     picking: bool = false

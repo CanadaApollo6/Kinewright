@@ -5,7 +5,7 @@ extern service Jobs {
     fn percent() -> u64 = "kw_job_percent"
     fn cancel() = "kw_cancel_job"
     fn poll(mut marks: [i64]) -> u64 = "kw_poll_job"
-    fn track_mask() -> u64 = "kw_track_mask"
+    fn track_mask(mode: u64, backward: u64) -> u64 = "kw_track_mask"
     fn pick_key(x: f32, y: f32) -> u64 = "kw_pick_key"
     fn match_sound(marks: [i64]) -> u64 = "kw_match_sound"
 }

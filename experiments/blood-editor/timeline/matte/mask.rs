@@ -2,8 +2,9 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use kinewright_core::{
     AutomationCurve, Clip, Document, Effect, EffectParameterDescriptor, Keyframe,
-    KeyframeInterpolation, MASK_PATH_COUNT_PARAMETER as PATH_COUNT, MASK_PATH_SHAPE_TOKEN as PATH,
-    Operation, ParamValue, TimeCode, mask_path_parameter_names,
+    KeyframeInterpolation, MASK_MOTION_IDENTITY, MASK_MOTION_NAMES,
+    MASK_PATH_COUNT_PARAMETER as PATH_COUNT, MASK_PATH_SHAPE_TOKEN as PATH, Operation, ParamValue,
+    TimeCode, mask_path_parameter_names,
 };
 
 use super::{
@@ -12,7 +13,6 @@ use super::{
 };
 
 const POINT_WIDTH: usize = 6;
-const CENTER: std::ops::Range<usize> = 1..3;
 const POSE: std::ops::Range<usize> = 1..6;
 
 type Channel = &'static EffectParameterDescriptor;
@@ -21,8 +21,9 @@ type Channel = &'static EffectParameterDescriptor;
 pub(crate) struct MaskState {
     pub values: [i64; CONTROLS],
     pub points: Vec<i64>,
+    pub motion: [i64; 8],
+    pub tracked: bool,
     pub nearby: Vec<TimeCode>,
-    pub position_only: bool,
 }
 
 struct Mask<'a> {
@@ -66,6 +67,18 @@ impl Matte {
         }
     }
 
+    fn motion(&self) -> Result<[Channel; 8], String> {
+        let first = self
+            .descriptor
+            .parameter(MASK_MOTION_NAMES[0])
+            .ok_or(UNAVAILABLE)?;
+        let mut channels = [first; 8];
+        for (slot, &name) in channels[1..].iter_mut().zip(&MASK_MOTION_NAMES[1..]) {
+            *slot = self.descriptor.parameter(name).ok_or(UNAVAILABLE)?;
+        }
+        Ok(channels)
+    }
+
     fn is_animatable(&self, effect: &Effect) -> bool {
         let Ok(path) = self.active_path(effect) else {
             return false;
@@ -79,6 +92,7 @@ impl Matte {
                     return false;
                 };
                 let editable = name.starts_with("path")
+                    || MASK_MOTION_NAMES.contains(&name.as_str())
                     || self.controls.iter().any(|control| control.name == name);
                 if editable {
                     (param.min..=param.max).contains(actual)
@@ -88,10 +102,11 @@ impl Matte {
             })
             && effect.keyframes.iter().all(|(name, curve)| {
                 curve.motion.is_none()
-                    && self.controls[POSE]
-                        .iter()
-                        .chain(path.iter().copied())
-                        .any(|channel| channel.name == name)
+                    && (MASK_MOTION_NAMES.contains(&name.as_str())
+                        || self.controls[POSE]
+                            .iter()
+                            .chain(path.iter().copied())
+                            .any(|channel| channel.name == name))
             })
     }
 }
@@ -129,6 +144,7 @@ impl<'a> Mask<'a> {
             mask: self,
             effect,
             path: self.matte.active_path(effect)?,
+            motion: self.matte.motion()?,
         })
     }
 
@@ -137,8 +153,9 @@ impl<'a> Mask<'a> {
             return Ok(MaskState {
                 values: self.matte.absent,
                 points: Vec::new(),
+                motion: MASK_MOTION_IDENTITY,
+                tracked: false,
                 nearby: Vec::new(),
-                position_only: false,
             });
         }
         let active = self.effect()?;
@@ -146,18 +163,25 @@ impl<'a> Mask<'a> {
         for (value, control) in values.iter_mut().zip(self.matte.controls) {
             *value = active.value(control);
         }
+        let mut motion = [0; 8];
+        for (value, channel) in motion.iter_mut().zip(active.motion) {
+            *value = active.value(channel);
+        }
+        let tracked = motion != MASK_MOTION_IDENTITY
+            || active
+                .motion
+                .iter()
+                .any(|channel| active.effect.keyframes.contains_key(channel.name));
         let mut previous = None;
         let mut here = false;
         let mut next = None;
-        let mut shape_key = false;
-        for (index, channel) in active.channels().enumerate() {
+        for channel in active.channels() {
             let Some(keys) = active.live(channel) else {
                 continue;
             };
             let i = keys.partition_point(|key| key.at < self.at);
             let exact = keys.get(i).is_some_and(|key| key.at == self.at);
             here |= exact;
-            shape_key |= exact && index >= CENTER.len();
             if i > 0 && self.visible(keys[i - 1].at) {
                 previous = previous.max(Some(keys[i - 1].at));
             }
@@ -174,7 +198,8 @@ impl<'a> Mask<'a> {
                 .iter()
                 .map(|channel| active.value(channel))
                 .collect(),
-            position_only: here && !shape_key,
+            motion,
+            tracked,
             nearby: [previous, here.then_some(self.at), next]
                 .into_iter()
                 .flatten()
@@ -276,6 +301,7 @@ struct Active<'a, 'm> {
     mask: &'m Mask<'a>,
     effect: &'a Effect,
     path: Vec<Channel>,
+    motion: [Channel; 8],
 }
 
 impl<'a> Active<'a, '_> {
@@ -302,12 +328,7 @@ impl<'a> Active<'a, '_> {
             return keys.to_vec();
         }
         let mut poses = BTreeMap::new();
-        for pose in self
-            .channels()
-            .skip(CENTER.len())
-            .filter_map(|pose| self.live(pose))
-            .flatten()
-        {
+        for pose in self.channels().filter_map(|pose| self.live(pose)).flatten() {
             poses.entry(pose.at).or_insert(pose.interpolation);
         }
         let value = self.value(channel);
@@ -422,9 +443,8 @@ impl<'a> Active<'a, '_> {
         Ok(operations)
     }
 
-    fn add_keys(&self, shape_only: bool) -> Vec<Operation> {
+    fn add_keys(&self) -> Vec<Operation> {
         self.channels()
-            .skip(if shape_only { CENTER.len() } else { 0 })
             .map(|channel| self.keyed(channel, self.keys(channel), self.value(channel)))
             .collect()
     }
@@ -440,7 +460,7 @@ impl<'a> Active<'a, '_> {
             })
             .collect();
         if marked.is_empty() {
-            return self.add_keys(false);
+            return self.add_keys();
         }
         marked
             .into_iter()
@@ -456,40 +476,46 @@ impl<'a> Active<'a, '_> {
             .collect()
     }
 
-    fn track(&self, samples: &[(TimeCode, [i64; 2])]) -> Result<Vec<Operation>, String> {
+    fn track(&self, samples: &[(TimeCode, [i64; 8])]) -> Result<Vec<Operation>, String> {
         if !samples.is_sorted_by(|a, b| a.0 < b.0) {
             return Err("Tracked frames are out of order".into());
         }
         let samples = samples
             .iter()
-            .map(|(at, center)| Some((self.mask.local(*at)?, center)))
+            .map(|(at, motion)| Some((self.mask.local(*at)?, motion)))
             .collect::<Option<Vec<_>>>()
             .ok_or("Tracking must stay inside the clip")?;
         let (Some(&(first, _)), Some(&(last, _))) = (samples.first(), samples.last()) else {
             return Ok(Vec::new());
         };
         let mut operations = Vec::new();
-        for (axis, channel) in self.mask.matte.controls[CENTER].iter().enumerate() {
+        for (axis, channel) in self.motion.into_iter().enumerate() {
             if !samples
                 .iter()
-                .all(|(_, center)| within((channel, &center[axis])))
+                .all(|(_, motion)| within((channel, &motion[axis])))
             {
                 return Err(OUT_OF_RANGE.into());
             }
             let stored = self.effect.keyframes.get(channel.name);
-            let old = stored.map_or_else(|| self.keys(channel), |curve| curve.keyframes.clone());
+            if stored.is_none() {
+                let current = self.value(channel);
+                if samples.iter().all(|(_, motion)| motion[axis] == current) {
+                    continue;
+                }
+            }
+            let old = stored.map_or(&[][..], |curve| curve.keyframes.as_slice());
             let before = old.iter().filter(|key| key.at < first).copied();
             let after = old.iter().filter(|key| key.at > last).copied();
             let tracked = samples
-                .chunk_by(|a, b| a.1 == b.1)
+                .chunk_by(|a, b| a.1[axis] == b.1[axis])
                 .flat_map(|run| run.iter().take(1).chain(run.iter().skip(1).next_back()))
-                .map(|(at, center)| {
+                .map(|(at, motion)| {
                     let interpolation = if *at == last {
-                        timing(&old, last)
+                        timing(old, last)
                     } else {
                         KeyframeInterpolation::Linear
                     };
-                    key(*at, center[axis], interpolation)
+                    key(*at, motion[axis], interpolation)
                 });
             let keys: Vec<_> = before.chain(tracked).chain(after).collect();
             if stored.is_none_or(|curve| curve.keyframes != keys) {
@@ -497,6 +523,28 @@ impl<'a> Active<'a, '_> {
             }
         }
         Ok(operations)
+    }
+
+    fn clear_track(&self) -> Vec<Operation> {
+        let mut operations = Vec::new();
+        for (channel, identity) in self.motion.into_iter().zip(MASK_MOTION_IDENTITY) {
+            if self.effect.keyframes.contains_key(channel.name) {
+                operations.push(Operation::ClearEffectKeyframes {
+                    clip: self.mask.clip.id,
+                    effect: self.effect.id,
+                    name: channel.name.into(),
+                });
+            }
+            if self
+                .effect
+                .static_integer_parameter(channel.name)
+                .unwrap_or(channel.neutral)
+                != identity
+            {
+                operations.push(self.store(channel, identity));
+            }
+        }
+        operations
     }
 }
 
@@ -541,14 +589,14 @@ impl Timeline {
         self.change_mask(operations)
     }
 
-    pub fn key_mask_shape(&mut self, at: TimeCode) -> Result<(), String> {
-        let operations = self.mask(at)?.effect()?.add_keys(true);
+    pub fn track_mask(&mut self, samples: &[(TimeCode, [i64; 8])]) -> Result<(), String> {
+        let (first, _) = samples.first().ok_or("No tracked frames")?;
+        let operations = self.mask(*first)?.effect()?.track(samples)?;
         self.change_mask(operations)
     }
 
-    pub fn track_mask(&mut self, samples: &[(TimeCode, [i64; 2])]) -> Result<(), String> {
-        let (first, _) = samples.first().ok_or("No tracked frames")?;
-        let operations = self.mask(*first)?.effect()?.track(samples)?;
+    pub fn clear_mask_track(&mut self, at: TimeCode) -> Result<(), String> {
+        let operations = self.mask(at)?.effect()?.clear_track();
         self.change_mask(operations)
     }
 }

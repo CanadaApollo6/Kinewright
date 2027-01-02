@@ -7,6 +7,7 @@
 //! value to where the shape was, keys are added in between.
 
 use super::{MASK_WINDOW_COUNT_PARAMETER, WINDOW_NAMES, mask_window_reach};
+use crate::mask_motion::may_move;
 use crate::mask_path::may_draw_path;
 use crate::{
     AutomationCurve, ClipId, Effect, Keyframe, KeyframeInterpolation,
@@ -322,7 +323,7 @@ impl Recipe<'_> {
 
 /// The edits that turn a mask's single shape into window 0 of a mask that
 /// looks the same, for a clip that lasts `duration`. Empty when it already
-/// holds windows or may draw a path.
+/// holds windows, may move or may draw a path.
 ///
 /// Keys move across with their timing and easing, and keys are added where one
 /// easing cannot follow both the size and the feather. While a value moves, the
@@ -330,7 +331,11 @@ impl Recipe<'_> {
 /// rounds away; at rest it is the same.
 #[must_use]
 pub fn mask_window_conversion(clip: ClipId, effect: &Effect, duration: TimeCode) -> Vec<Operation> {
-    if effect.name != "mask" || mask_window_reach(effect) > 0 || may_draw_path(effect) {
+    if effect.name != "mask"
+        || mask_window_reach(effect) > 0
+        || may_draw_path(effect)
+        || may_move(effect)
+    {
         return Vec::new();
     }
     let set = |name: &str, value| Operation::SetEffectParam {

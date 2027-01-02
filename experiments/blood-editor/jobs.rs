@@ -1,8 +1,13 @@
 use std::{fs, io::ErrorKind, path::PathBuf, sync::Arc};
 
 use crate::{
-    Player, import::Import, matching::Matching, movie::Movie, pick::KeySample,
-    track_mask::MaskTrack, with_player,
+    Player,
+    import::Import,
+    matching::Matching,
+    movie::Movie,
+    pick::KeySample,
+    track_mask::{MaskTrack, TrackMode},
+    with_player,
 };
 use kinewright_core::{ClipId, Document, TimeCode};
 
@@ -319,7 +324,7 @@ extern "C" fn kw_pick_key(x: f32, y: f32) -> u64 {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn kw_track_mask() -> u64 {
+extern "C" fn kw_track_mask(mode: u64, backward: u64) -> u64 {
     with_player(|p| {
         if p.playing || p.failed || !p.can_preview() {
             return p.track_error("Pause on a ready frame".into());
@@ -332,7 +337,21 @@ extern "C" fn kw_track_mask() -> u64 {
             return p.track_error("Mask unavailable".into());
         };
         let document = p.timeline.document().clone();
-        match MaskTrack::begin(p.media.clone(), document.clone(), clip, at, mask.values) {
+        let mode = match mode {
+            0 => TrackMode::Position,
+            1 => TrackMode::Similarity,
+            2 => TrackMode::Plane,
+            _ => return p.track_error("Unknown tracking mode".into()),
+        };
+        match MaskTrack::begin(
+            p.media.clone(),
+            document.clone(),
+            clip,
+            at,
+            mask.values,
+            mode,
+            backward != 0,
+        ) {
             Ok(job) => {
                 p.job = Some(Job::Track {
                     job,

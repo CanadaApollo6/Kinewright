@@ -7,8 +7,8 @@ use std::{
 };
 
 use kinewright_core::{
-    AgentCancel, Analysis, Clip, ClipContent, ClipId, Document, RgbaImage, TimeCode, TrackKind,
-    unkeyed_picture,
+    AgentCancel, Analysis, Clip, ClipContent, ClipId, Document, Effect, MASK_MOTION_SCALE,
+    RgbaImage, TimeCode, TrackKind, unkeyed_picture,
 };
 use kinewright_media::SessionMedia;
 
@@ -29,8 +29,26 @@ const OPAQUE_ALPHA: f64 = 0.5;
 const SAD_PENALTY: f64 = 0.25;
 const DIST_PENALTY: f64 = 1.0e-4;
 
-type Positions = Vec<(TimeCode, [i64; 2])>;
+mod fit;
+
+type Motion = [i64; 8];
+type Positions = Vec<(TimeCode, Motion)>;
 type Tracked = Result<Positions, String>;
+
+#[derive(Clone, Copy)]
+pub(super) enum TrackMode {
+    Position,
+    Similarity,
+    Plane,
+}
+
+struct TrackPlan {
+    start: TimeCode,
+    last: TimeCode,
+    shape: MaskShape,
+    motion: Motion,
+    mode: TrackMode,
+}
 
 enum Outline {
     Box,
@@ -79,12 +97,33 @@ impl MaskTrack {
         clip: ClipId,
         at: TimeCode,
         values: [i64; 7],
+        mode: TrackMode,
+        backward: bool,
     ) -> Result<Self, String> {
-        let mask = validate_mask(&document, clip, at, values)?;
         if document.resolution.0 == 0 || document.resolution.1 == 0 {
             return Err("Project resolution is empty".into());
         }
-        let end = check_clip(&document, clip, at)?;
+        let shot = find_video_clip(&document, clip)?;
+        let last = check_clip(&document, shot, at, backward)?;
+        let local = at
+            .checked_sub(shot.timeline_start)
+            .ok_or("Frame outside the clip")?;
+        let evaluated = shot
+            .effects
+            .iter()
+            .find(|e| e.name == "mask")
+            .map(|effect| effect.evaluated_at(local));
+        let motion = evaluated
+            .as_ref()
+            .map(kinewright_core::mask_motion)
+            .unwrap_or(kinewright_core::MASK_MOTION_IDENTITY);
+        let plan = TrackPlan {
+            start: at,
+            last,
+            shape: validate_mask(evaluated.as_ref(), values)?,
+            motion,
+            mode,
+        };
         let isolated = Arc::new(isolate_clip(&document, clip)?);
         let cancel = AgentCancel::default();
         let stop = cancel.clone();
@@ -93,17 +132,7 @@ impl MaskTrack {
         let task = thread::Builder::new()
             .name("mask track".into())
             .spawn(move || {
-                stop.scope(|| {
-                    track_frames(
-                        media.as_ref(),
-                        &isolated,
-                        at,
-                        end,
-                        mask,
-                        &stop,
-                        done.as_ref(),
-                    )
-                })
+                stop.scope(|| track_frames(media.as_ref(), &isolated, plan, &stop, done.as_ref()))
             })
             .map_err(|e| e.to_string())?;
         Ok(Self {
@@ -138,26 +167,14 @@ impl MaskTrack {
     }
 }
 
-fn validate_mask(
-    document: &Document,
-    clip: ClipId,
-    at: TimeCode,
-    values: [i64; 7],
-) -> Result<MaskShape, String> {
+fn validate_mask(effect: Option<&Effect>, values: [i64; 7]) -> Result<MaskShape, String> {
     let [shape_token, cx, cy, width, height, feather, invert] = values;
     let outline = match shape_token {
         1 => Outline::Box,
         2 => Outline::Oval,
         kinewright_core::MASK_PATH_SHAPE_TOKEN => {
-            let shot = find_video_clip(document, clip)?;
-            let local = at
-                .checked_sub(shot.timeline_start)
-                .ok_or("Frame outside the clip")?;
-            let knots = shot
-                .effects
-                .iter()
-                .find(|e| e.name == "mask")
-                .and_then(|e| kinewright_core::mask_path(&e.evaluated_at(local)))
+            let knots = effect
+                .and_then(kinewright_core::mask_path)
                 .ok_or("Mask path unavailable")?;
             Outline::Path(
                 kinewright_core::mask_path_vertices(&knots)
@@ -200,8 +217,12 @@ fn find_video_clip(document: &Document, clip: ClipId) -> Result<&Clip, String> {
         .ok_or_else(|| "Select a video clip".into())
 }
 
-fn check_clip(document: &Document, clip: ClipId, at: TimeCode) -> Result<i64, String> {
-    let shot = find_video_clip(document, clip)?;
+fn check_clip(
+    document: &Document,
+    shot: &Clip,
+    at: TimeCode,
+    backward: bool,
+) -> Result<TimeCode, String> {
     match shot.content {
         ClipContent::Media | ClipContent::Composite(_) => {}
         ClipContent::Adjustment => return Err("Adjustment clips have no picture".into()),
@@ -224,11 +245,15 @@ fn check_clip(document: &Document, clip: ClipId, at: TimeCode) -> Result<i64, St
     if duration.0 <= 0 || at.0 < shot.timeline_start.0 || at.0 >= end {
         return Err("Move the playhead onto the clip".into());
     }
-    let remaining = i128::from(end) - i128::from(at.0);
-    if remaining < 2 {
-        return Err("Move the playhead before the last frame of the clip".into());
+    let last = if backward {
+        shot.timeline_start
+    } else {
+        TimeCode(end - 1)
+    };
+    if at == last {
+        return Err("No frames left in this direction".into());
     }
-    Ok(end)
+    Ok(last)
 }
 
 fn isolate_clip(document: &Document, clip: ClipId) -> Result<Document, String> {
@@ -254,14 +279,18 @@ fn isolate_clip(document: &Document, clip: ClipId) -> Result<Document, String> {
 fn track_frames(
     media: &dyn Analysis,
     isolated: &Arc<Document>,
-    start: TimeCode,
-    end: i64,
-    mask: MaskShape,
+    plan: TrackPlan,
     cancel: &AgentCancel,
     progress: &AtomicU64,
 ) -> Tracked {
-    let total = u64::try_from(i128::from(end) - i128::from(start.0))
-        .map_err(|_| "Clip range overflows".to_string())?;
+    let TrackPlan {
+        start,
+        last,
+        shape,
+        motion,
+        mode,
+    } = plan;
+    let total = last.0.abs_diff(start.0) + 1;
     let cancelled = || Err("Mask tracking cancelled".to_string());
     if cancel.is_cancelled() {
         return cancelled();
@@ -274,19 +303,28 @@ fn track_frames(
     }
     validate_image(&first)?;
     let size = [first.width, first.height];
-    let mut out = vec![(start, mask.center_percent)];
-    let mut tracker = Tracker::new(&first, mask)?;
+    let anchor = Anchor::new(size, &shape, motion)?;
+    let grid = anchor.probes(&shape);
+    let mut tracker = match mode {
+        TrackMode::Position => Matcher::Position(Tracker::new(&first, anchor.center, &grid)?),
+        TrackMode::Similarity | TrackMode::Plane => {
+            let probes: Vec<_> = grid.iter().map(|p| [p.dx, p.dy, p.weight]).collect();
+            Matcher::Fitted(Box::new(fit::Tracker::new(
+                &first,
+                anchor.center,
+                &probes,
+                matches!(mode, TrackMode::Plane),
+            )?))
+        }
+    };
+    let mut out = vec![(start, motion)];
+    let mut at = start;
     set_progress(progress, 1, total);
-
-    for offset in 1..total {
+    while at != last {
         if cancel.is_cancelled() {
             return cancelled();
         }
-        let frame = start
-            .0
-            .checked_add(i64::try_from(offset).map_err(|_| "Clip range overflows")?)
-            .ok_or("Clip range overflows")?;
-        let at = TimeCode(frame);
+        at.0 += if last < start { -1 } else { 1 };
         let image = media
             .thumbnail_for_document(Arc::clone(isolated), at, MAX_THUMB_WIDTH)
             .map_err(|e| e.to_string())?;
@@ -297,12 +335,30 @@ fn track_frames(
         if [image.width, image.height] != size {
             return Err("Video frame size changed while tracking".into());
         }
-        let center = tracker.step(&image, cancel)?;
+        let delta = match &mut tracker {
+            Matcher::Position(translator) => {
+                let [x, y] = translator.step(&image, cancel)?;
+                [
+                    x - anchor.center[0],
+                    y - anchor.center[1],
+                    1.,
+                    0.,
+                    0.,
+                    1.,
+                    0.,
+                    0.,
+                ]
+            }
+            Matcher::Fitted(fit) => fit.step(&image, cancel)?,
+        };
         if cancel.is_cancelled() {
             return cancelled();
         }
-        out.push((at, center_to_percent(center, size)));
-        set_progress(progress, offset + 1, total);
+        out.push((at, anchor.compose(delta)?));
+        set_progress(progress, out.len() as u64, total);
+    }
+    if last < start {
+        out.reverse();
     }
     Ok(out)
 }
@@ -331,6 +387,86 @@ fn validate_image(image: &RgbaImage) -> Result<(), String> {
     Ok(())
 }
 
+enum Matcher {
+    Position(Tracker),
+    Fitted(Box<fit::Tracker>),
+}
+
+struct Anchor {
+    center: [f64; 2],
+    size: [u32; 2],
+    map: [f64; 8],
+    extent: [f64; 2],
+}
+
+impl Anchor {
+    fn new(size: [u32; 2], shape: &MaskShape, motion: Motion) -> Result<Self, String> {
+        let base = percent_to_center(shape.center_percent, size);
+        let map = std::array::from_fn(|i| motion[i] as f64 / MASK_MOTION_SCALE[i] as f64);
+        let mut extent = shape.size_percent.map(|n| n as f64 / 200.);
+        if let Outline::Path(vertices) = &shape.outline {
+            for axis in 0..2 {
+                extent[axis] *= vertices.iter().map(|p| p[axis].abs()).fold(0., f64::max);
+            }
+        }
+        let anchor = Self {
+            center: [0, 1].map(|i| base[i] + f64::from(size[i]) * map[i]),
+            size,
+            map,
+            extent,
+        };
+        anchor.check(map)?;
+        Ok(anchor)
+    }
+
+    fn check(&self, [tx, ty, a, b, c, d, p, q]: [f64; 8]) -> Result<(), String> {
+        if a * d - b * c < 0.0001
+            || p.abs() * self.extent[0] + q.abs() * self.extent[1] > 0.95
+            || tx.abs() > 1.
+            || ty.abs() > 1.
+            || [tx, ty, a, b, c, d, p, q]
+                .iter()
+                .any(|v| !v.is_finite() || v.abs() > 16.)
+        {
+            return Err("Lost track of the mask region".into());
+        }
+        Ok(())
+    }
+
+    fn probes(&self, shape: &MaskShape) -> Vec<Probe> {
+        let mut grid = probes(self.size, shape);
+        let [_, _, a, b, c, d, p, q] = self.map;
+        let [w, h] = self.size.map(f64::from);
+        for probe in &mut grid {
+            let (x, y) = (probe.dx / w, probe.dy / h);
+            let z = 1. + p * x + q * y;
+            probe.dx = w * (a * x + b * y) / z;
+            probe.dy = h * (c * x + d * y) / z;
+        }
+        grid
+    }
+
+    fn compose(&self, [dx, dy, a, b, c, d, p, q]: [f64; 8]) -> Result<Motion, String> {
+        let [w, h] = self.size.map(f64::from);
+        let [tx, ty, xx, xy, yx, yy, px, py] = self.map;
+        let (b, c, p, q) = (b * h / w, c * w / h, p * w, q * h);
+        let next = [
+            tx + dx / w,
+            ty + dy / h,
+            a * xx + b * yx,
+            a * xy + b * yy,
+            c * xx + d * yx,
+            c * xy + d * yy,
+            px + p * xx + q * yx,
+            py + p * xy + q * yy,
+        ];
+        self.check(next)?;
+        Ok(std::array::from_fn(|i| {
+            (next[i] * MASK_MOTION_SCALE[i] as f64).round() as i64
+        }))
+    }
+}
+
 struct Tracker {
     size: [u32; 2],
     center: [f64; 2],
@@ -339,11 +475,9 @@ struct Tracker {
 }
 
 impl Tracker {
-    fn new(first: &RgbaImage, mask: MaskShape) -> Result<Self, String> {
+    fn new(first: &RgbaImage, center: [f64; 2], grid: &[Probe]) -> Result<Self, String> {
         let size = [first.width, first.height];
-        let center = percent_to_center(mask.center_percent, size);
-        let grid = probes(size, &mask);
-        let anchor = extract_template(first, center, &grid)?;
+        let anchor = extract_template(first, center, grid)?;
         let radius = size.map(|extent| {
             i32::try_from(
                 extent
@@ -378,13 +512,6 @@ impl Tracker {
 
 fn percent_to_center(percent: [i64; 2], size: [u32; 2]) -> [f64; 2] {
     [0, 1].map(|axis| (percent[axis] as f64 / 100.0) * f64::from(size[axis]) - 0.5)
-}
-
-fn center_to_percent(center: [f64; 2], size: [u32; 2]) -> [i64; 2] {
-    [0, 1].map(|axis| {
-        let unit = (center[axis] + 0.5) / f64::from(size[axis]);
-        (unit * 100.0).round().clamp(0.0, 100.0) as i64
-    })
 }
 
 fn clamp_center(center: [f64; 2], size: [u32; 2]) -> [f64; 2] {

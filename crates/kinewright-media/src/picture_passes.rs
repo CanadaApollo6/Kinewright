@@ -553,7 +553,7 @@ impl super::Compositor {
             input_linear: PREMULTIPLIED_INPUT,
             ..*params
         };
-        super::clip_matte::finish_layer(bindings.mask, None, &mut params, &mut grade);
+        super::clip_matte::write_mask_and_view(bindings.mask, None, &mut params, &mut grade);
         let params = canvas.expanded(&params);
         let bindings = LayerBindings {
             source: None,

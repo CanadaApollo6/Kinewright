@@ -95,18 +95,18 @@ fn path_screen(frame: MaskFrame, point: ui.canvas.Pt) -> ui.canvas.Pt {
     mask_corner(frame, point.x / 10000.0, point.y / 10000.0)
 }
 
-fn screen_knots(s: Editor, frame: MaskFrame) -> Vec<MaskKnot> {
+fn current_knots(s: Editor) -> Vec<MaskKnot> {
     let coords: Vec<i64> = []
     for i in 0u64..s.finish.matte.len() { coords.push(matte_value(s, i)) }
-    let nodes: Vec<MaskKnot> = []
-    for k in shape_knots(coords.view_of()) {
-        nodes.push(MaskKnot {
-            point: path_screen(frame, k.point),
-            incoming: path_screen(frame, k.incoming),
-            outgoing: path_screen(frame, k.outgoing)
-        })
+    shape_knots(coords.view_of())
+}
+
+fn screen_knot(frame: MaskFrame, k: MaskKnot) -> MaskKnot {
+    MaskKnot {
+        point: path_screen(frame, k.point),
+        incoming: path_screen(frame, k.incoming),
+        outgoing: path_screen(frame, k.outgoing)
     }
-    nodes
 }
 
 const PATH_STEPS: u64 = 32
@@ -115,14 +115,15 @@ fn draw_path(mut v: ui.View<Msg>, frame: MaskFrame, nodes: Vec<MaskKnot>) {
     for i in 0u64..nodes.len() {
         let a = nodes[i]
         let b = nodes[(i + 1) % nodes.len()]
-        let last = a.point
+        let last = path_screen(frame, a.point)
         for j in 1u64..(PATH_STEPS + 1) {
-            let next = split_knot(a, b, j.to_f32() / PATH_STEPS.to_f32()).point
+            let next = path_screen(frame, split_knot(a, b, j.to_f32() / PATH_STEPS.to_f32()).point)
             outline(mut v, last, next)
             last = next
         }
     }
-    for k in nodes {
+    for knot in nodes {
+        let k = screen_knot(frame, knot)
         for h in [k.incoming, k.outgoing] {
             outline(mut v, k.point, h)
             rect(mut v, h.x - 5.0, h.y - 5.0, 10.0, 10.0, WELL, 5.0)
@@ -138,17 +139,15 @@ fn path_hit(frame: MaskFrame, nodes: Vec<MaskKnot>, p: ui.canvas.Pt, mods: ui.Mo
     let shift = mods.shift
     let nearest = 10.0f32
     let result: Option<MatteAction> = .None
-    let axes = MaskAxes {
-        right: ui.canvas.Pt.new(frame.axes.right.x * frame.rx, frame.axes.right.y * frame.rx),
-        down: ui.canvas.Pt.new(frame.axes.down.x * frame.ry, frame.axes.down.y * frame.ry)
-    }
+    let axes = shape_axes(frame, frame.rx, frame.ry)
     let inside = false
     for i in 0u64..nodes.len() {
         let a = nodes[i]
         let b = nodes[(i + 1) % nodes.len()]
-        if shift && ui.canvas.Pt.dist(a.point, p) <= 9.0 { return .Some(.Delete(i)) }
+        let k = screen_knot(frame, a)
+        if shift && ui.canvas.Pt.dist(k.point, p) <= 9.0 { return .Some(.Delete(i)) }
         if !shift {
-            let spots = [a.point, a.incoming, a.outgoing]
+            let spots = [k.point, k.incoming, k.outgoing]
             for j in 0u64..3u64 {
                 if mods.cmd && j == 0 { continue }
                 let distance = ui.canvas.Pt.dist(spots[j], p)
@@ -158,9 +157,9 @@ fn path_hit(frame: MaskFrame, nodes: Vec<MaskKnot>, p: ui.canvas.Pt, mods: ui.Mo
                 }
             }
         }
-        let start = a.point
+        let start = k.point
         for j in 1u64..(PATH_STEPS + 1) {
-            let end = split_knot(a, b, j.to_f32() / PATH_STEPS.to_f32()).point
+            let end = path_screen(frame, split_knot(a, b, j.to_f32() / PATH_STEPS.to_f32()).point)
             let dx = end.x - start.x
             let dy = end.y - start.y
             if (start.y > p.y) != (end.y > p.y) && p.x < start.x + dx * (p.y - start.y) / dy { inside = !inside }

@@ -154,9 +154,8 @@ pub enum EffectUniform {
     /// node stack described in `docs/CC3-CURVES-AND-WHEELS.md` §3.2 and must
     /// never flatten them into the per-layer uniform block.
     ColorNode,
-    /// Every window and path parameter of a `mask`, read by name through
-    /// [`crate::mask_windows`] and [`crate::mask_path`] rather than flattened
-    /// into the uniform block.
+    /// Window, path and motion parameters of a `mask`. Read them by name with
+    /// [`crate::mask_windows`], [`crate::mask_path`] and [`crate::mask_motion`].
     MaskWindow,
     /// Which way a `chroma_key` keys.
     KeyMethod,
@@ -1837,7 +1836,7 @@ pub const EFFECT_DESCRIPTORS: &[EffectDescriptor] = &[
     },
     EffectDescriptor {
         name: "mask",
-        parameters: &crate::mask_windows::with_mask_windows(&[
+        parameters: &crate::mask_windows::mask_parameters(&[
             EffectParameterDescriptor {
                 name: "shape_token",
                 min: 1,

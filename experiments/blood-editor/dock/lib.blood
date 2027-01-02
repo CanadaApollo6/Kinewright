@@ -61,7 +61,7 @@ extern service Editing {
     fn transition(part: u64) -> i64 = "kw_transition"
     fn set_transition(kind: u64, frames: u64) -> u64 = "kw_set_transition"
     fn mask_placement(mut dst: [f32]) -> u64 = "kw_mask_placement"
-    fn mask_key(shape_only: u64) -> u64 = "kw_mask_key"
+    fn mask_key(action: u64) -> u64 = "kw_mask_key"
     fn matte_values(key: u64, mut dst: [i64]) -> u64 = "kw_matte_values"
     fn matte(key: u64, preview: u64, values: [i64]) -> u64 = "kw_matte"
     fn grade_values(mut dst: [i64]) -> u64 = "kw_grade_values"

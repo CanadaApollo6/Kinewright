@@ -155,20 +155,20 @@ extern "C" fn kw_reset_grade() -> u64 {
 
 const MATTE_CONTROLS: usize = 7;
 const MASK_COORDS: usize = kinewright_core::MASK_PATH_KNOT_LIMIT * 6;
-const KEY_NAVIGATION: usize = 3;
+const MASK_HEADER: usize = 12;
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn kw_matte_values(key: u64, dst: *mut i64, len: u64) -> u64 {
     if key > 1
         || dst.is_null()
         || !dst.is_aligned()
-        || len as usize != KEY_NAVIGATION + MATTE_CONTROLS + MASK_COORDS
+        || len as usize != MASK_HEADER + MATTE_CONTROLS + MASK_COORDS
     {
         return 0;
     }
     let dst = unsafe { std::slice::from_raw_parts_mut(dst, len as usize) };
-    let (navigation, fields) = dst.split_at_mut(KEY_NAVIGATION);
-    navigation.copy_from_slice(&[-1, 0, -1]);
+    let (navigation, fields) = dst.split_at_mut(MASK_HEADER);
+    navigation[..4].copy_from_slice(&[-1, 0, -1, 0]);
     with_player(|p| {
         if key == 1 {
             let Some(values) = p.timeline.chroma_values() else {
@@ -192,11 +192,9 @@ unsafe extern "C" fn kw_matte_values(key: u64, dst: *mut i64, len: u64) -> u64 {
         if before > 0 {
             navigation[0] = state.nearby[before - 1].0;
         }
-        navigation[1] = if state.position_only {
-            2
-        } else {
-            i64::from(here)
-        };
+        navigation[1] = i64::from(here);
+        navigation[3] = i64::from(state.tracked);
+        navigation[4..].copy_from_slice(&state.motion);
         if let Some(next) = state.nearby.get(before + usize::from(here)) {
             navigation[2] = next.0;
         }
@@ -251,11 +249,11 @@ unsafe extern "C" fn kw_matte(key: u64, preview: u64, src: *const i64, len: u64)
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn kw_mask_key(shape_only: u64) -> u64 {
+extern "C" fn kw_mask_key(action: u64) -> u64 {
     let at = with_player(|p| p.playhead_frame());
-    match shape_only {
+    match action {
         0 => apply_setting(|t| t.toggle_mask_key(at)),
-        1 => apply_setting(|t| t.key_mask_shape(at)),
+        1 => apply_setting(|t| t.clear_mask_track(at)),
         _ => 0,
     }
 }

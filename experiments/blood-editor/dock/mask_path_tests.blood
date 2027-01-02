@@ -31,13 +31,10 @@ test "a rotated path anchor carries both handles while a tangent moves independe
     let axes = MaskAxes { right: ui.canvas.Pt.new(0.0, 400.0), down: ui.canvas.Pt.new(-200.0, 0.0) }
     let center = ui.canvas.Pt.new(310.0, 190.0)
     let f = MaskFrame { axes, center, rx: 0.25, ry: 0.25, ellipse: false }
-    let nodes: Vec<MaskKnot> = []
-    for k in shape_knots(values.view_of()) {
-        nodes.push(MaskKnot { point: path_screen(f, k.point), incoming: path_screen(f, k.incoming), outgoing: path_screen(f, k.outgoing) })
-    }
-    let start = nodes[0].point
+    let nodes = shape_knots(values.view_of())
+    let start = path_screen(f, nodes[0].point)
     assert path_hit(f, nodes, start, ui.Mods { shift: true }) == .Some(.Delete(0))
-    let half = split_knot(nodes[3], nodes[0], 0.5).point
+    let half = path_screen(f, split_knot(nodes[3], nodes[0], 0.5).point)
     assert path_hit(f, nodes, half, ui.Mods { shift: true }) is .Some(.Split(3, _))
     assert path_hit(f, nodes, center, ui.Mods {}) == .Some(.Grab(.Box(1, axes), center))
     assert path_hit(f, nodes, mask_corner(f, 0.9, 0.9), ui.Mods {}) == .None
@@ -50,13 +47,33 @@ test "a rotated path anchor carries both handles while a tangent moves independe
     assert matte_edit_value(edit, 9, values.view_of()) == -4523
     assert matte_edit_value(edit, 12, values.view_of()) == -8000
     assert matte_edit_value(edit, 13, values.view_of()) == 10000
-    let tangent = path_hit(f, nodes, nodes[0].outgoing, ui.Mods {}) ?? MatteAction.Pick
+    let tangent = path_hit(f, nodes, path_screen(f, nodes[0].outgoing), ui.Mods {}) ?? MatteAction.Pick
     let .Grab(h, p) = tangent else { assert false; return }
     let moved = slide_matte(matte_drag(h, p, values.view_of()), start, false, false).target
     assert moved.index == 11 && moved.value == 0 && moved.second == .Some(-10000)
     assert matte_edit_value(moved, 7, values.view_of()) == 0
     assert matte_edit_value(moved, 9, values.view_of()) == -5523
-    let cusp: Vec<MaskKnot> = [MaskKnot { point: start, incoming: nodes[0].incoming, outgoing: start }, nodes[1], nodes[2], nodes[3]]
+    let cusp: Vec<MaskKnot> = [MaskKnot { point: nodes[0].point, incoming: nodes[0].incoming, outgoing: nodes[0].point }, nodes[1], nodes[2], nodes[3]]
     assert path_hit(f, cusp, start, ui.Mods {}) is .Some(.Grab(.Point(7, _), _))
     assert path_hit(f, cusp, start, ui.Mods { cmd: true }) is .Some(.Grab(.Point(11, _), _))
+}
+
+test "perspective grips undo the projective divide before resizing or moving a knot" {
+    let axes = MaskAxes { right: ui.canvas.Pt.new(500.0, 0.0), down: ui.canvas.Pt.new(0.0, 300.0) }
+    let center = ui.canvas.Pt.new(360.0, 230.0)
+    let warp = MaskWarp { xx: 0.8, xy: -0.2, yx: 0.4, yy: 1.0, px: 0.6, py: -0.2 }
+    let f = MaskFrame { axes, center, rx: 0.3, ry: 0.3, ellipse: false, warp }
+    let corner = mask_corner(f, 1.0, 1.0)
+    assert ui.canvas.Pt.dist(corner, ui.canvas.Pt.new(440.35715, 342.5)) < 0.01
+    let values = round_path()
+    let grip = mask_hit(f, corner) ?? MatteHandle.Number(0)
+    let drag = matte_drag(grip, corner, values.view_of())
+    let to = mask_corner(f, 1.2, 0.7)
+    assert slide_matte(drag, to, false, false).target == MatteEdit { index: 3, value: 72, second: .Some(42) }
+    let top = mask_corner(f, 0.0, -1.0)
+    let hit = path_hit(f, shape_knots(values.view_of()), top, ui.Mods {}) ?? MatteAction.Pick
+    let .Grab(handle, _) = hit else { assert false; return }
+    let g = matte_drag(handle, top, values.view_of())
+    let end = mask_corner(f, -0.15, -0.78)
+    assert slide_matte(g, end, false, false).target == MatteEdit { index: 7, value: -1500, second: .Some(-7800) }
 }

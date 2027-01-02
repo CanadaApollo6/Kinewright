@@ -11,7 +11,7 @@ from verify_matte import (
 )
 
 
-def prepare(path):
+def prepare(path, render=None):
     source = path.with_name(SOURCE_NAME)
     rng = random.Random(72)
     tiles = [[rng.choice([b"\xff\xff\xff", b"\x12\x12\x12", b"\xff\xb0\x00"]) * 8
@@ -27,6 +27,9 @@ def prepare(path):
         "-preset", "veryfast", "-g", "25", "-an", str(source),
     ], stdin=subprocess.PIPE) as encoder:
         for i in range(FRAMES):
+            if render:
+                encoder.stdin.write(render(i, tiles))
+                continue
             frame = bytearray(b"\0\0\xff" * (WIDTH * HEIGHT))
             for y in range(96):
                 start = ((132 + y) * WIDTH + 264 + 2 * i) * 3
@@ -99,20 +102,23 @@ def edit_paths(ui, key, expect, path):
     assert saved() == shaped
     pointer(950, 392)
     program((425, 225, blue))
-    pointer(1185, 392)
+    pointer(1030, 468)
     ui.wait(lambda _: "Tracked mask across " in Path("player.log").read_text(), "Mask did not track")
     tracked = saved()
-    centers = tracked["keyframes"]["center_x_percent"]["keyframes"]
-    assert centers[0]["at"] == 0 and centers[0]["value"] == 50, centers
-    assert centers[-1]["at"] == 79 and abs(centers[-1]["value"] - 75) <= 1, centers
-    assert tracked["keyframes"]["path0_y"]["keyframes"] == keys
-    frame = centers[1]["at"]
-    pointer(1108, 392)
-    pointer(959, 430)
+    offsets = tracked["keyframes"]["mask_tx"]["keyframes"]
+    assert offsets[0]["at"] == 0 and offsets[0]["value"] == 0
+    assert offsets[-1]["at"] == 79 and abs(offsets[-1]["value"] - 246875) < 5000, offsets
+    assert any(k["value"] % 10000 != 0 for k in offsets)
+    assert all(tracked["keyframes"][name] == curve for name, curve in shaped["keyframes"].items())
+    expect("Seek 20", "Home", steps=20)
+    pointer(1020, 392)
     pose = saved()["keyframes"]
-    assert [k["at"] for k in pose["path0_y"]["keyframes"]] == [0, frame, 79]
-    for axis in ["center_x_percent", "center_y_percent"]:
-        assert pose[axis] == tracked["keyframes"][axis]
+    assert [k["at"] for k in pose["path0_y"]["keyframes"]] == [0, 20, 79]
+    assert pose["mask_tx"] == tracked["keyframes"]["mask_tx"]
+    key("Control_L", "z")
+    assert saved() == tracked
+    pointer(1185, 392)
+    assert saved() == shaped
     key("Control_L", "z")
     assert saved() == tracked
     key("Control_L", "z")
@@ -124,7 +130,7 @@ def edit_paths(ui, key, expect, path):
     print("PASS cubic handle, animated anchor, previous key, tracked translation, independent shape pose, Undo and Redo")
 
 
-def check_movie(path):
+def frames(path):
     check_streams(path)
     with subprocess.Popen([
         "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-threads", "1",
@@ -136,15 +142,20 @@ def check_movie(path):
         for i in range(FRAMES):
             frame = decoder.stdout.read(FRAME_BYTES)
             assert len(frame) == FRAME_BYTES
-            x = 320 + 2 * i
-            red, blue = (255, 0, 0), (0, 0, 255)
-            for offset, want in [(-210, red), (-170, blue), (130, blue)]:
-                rgb = box_mean(frame, (x + offset, 174, x + offset + 8, 186))
-                assert_close("tracked edge", rgb, want, i)
-            top = round(72 + 54 * i / (FRAMES - 1))
-            for dy, want in [(-14, red), (8, blue)]:
-                if top + dy + 4 < 132:
-                    rgb = box_mean(frame, (x - 4, top + dy, x + 4, top + dy + 4))
-                    assert_close("animated knot", rgb, want, i)
+            yield i, frame
         assert not decoder.stdout.read(1) and decoder.wait() == 0
+
+
+def check_movie(path):
+    for i, frame in frames(path):
+        x = 320 + 2 * i
+        red, blue = (255, 0, 0), (0, 0, 255)
+        for offset, want in [(-210, red), (-170, blue), (130, blue)]:
+            rgb = box_mean(frame, (x + offset, 174, x + offset + 8, 186))
+            assert_close("tracked edge", rgb, want, i)
+        top = round(72 + 54 * i / (FRAMES - 1))
+        for dy, want in [(-14, red), (8, blue)]:
+            if top + dy + 4 < 132:
+                rgb = box_mean(frame, (x - 4, top + dy, x + 4, top + dy + 4))
+                assert_close("animated knot", rgb, want, i)
     print(f"PASS {FRAMES} H.264 frames after reopen, translated edge and animated cubic contour")

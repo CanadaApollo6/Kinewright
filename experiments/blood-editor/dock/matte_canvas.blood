@@ -1,9 +1,26 @@
 namespace dock
 
-@derive(Copy, Eq) struct MaskAxes { right: ui.canvas.Pt, down: ui.canvas.Pt }
-@derive(Copy, Eq) struct MaskMap { axes: MaskAxes, shift: ui.canvas.Pt }
+@derive(Copy, Eq) struct MaskWarp {
+    xx: f32 = 1.0
+    xy: f32 = 0.0
+    yx: f32 = 0.0
+    yy: f32 = 1.0
+    px: f32 = 0.0
+    py: f32 = 0.0
+}
 
-fn read_mask_map(mut s: Editor) needs { Editing } {
+@derive(Copy, Eq) struct MaskAxes {
+    right: ui.canvas.Pt
+    down: ui.canvas.Pt
+    px: f32 = 0.0
+    py: f32 = 0.0
+    cx: f32 = 0.0
+    cy: f32 = 0.0
+}
+
+@derive(Copy, Eq) struct MaskMap { axes: MaskAxes, shift: ui.canvas.Pt, offset: ui.canvas.Pt, warp: MaskWarp }
+
+fn read_mask_map(mut s: Editor, values: [i64]) needs { Editing } {
     s.finish.placement = .None
     if s.finish.chroma || s.finish.matte.len() < 7 || s.finish.matte[0] == 0 { return }
     let raw = std.buf.filled<f32>(6, 0.0)
@@ -11,7 +28,13 @@ fn read_mask_map(mut s: Editor) needs { Editing } {
     if Editing.mask_placement(mut dst) == 1 {
         s.finish.placement = .Some(MaskMap {
             axes: MaskAxes { right: ui.canvas.Pt.new(dst[0], dst[3]), down: ui.canvas.Pt.new(dst[1], dst[4]) },
-            shift: ui.canvas.Pt.new(dst[2], dst[5])
+            shift: ui.canvas.Pt.new(dst[2], dst[5]),
+            offset: ui.canvas.Pt.new(values[4].to_f32() / 1000000.0, values[5].to_f32() / 1000000.0),
+            warp: MaskWarp {
+                xx: values[6].to_f32() / 62500.0, xy: values[7].to_f32() / 62500.0,
+                yx: values[8].to_f32() / 62500.0, yy: values[9].to_f32() / 62500.0,
+                px: values[10].to_f32() / 62500.0, py: values[11].to_f32() / 62500.0
+            }
         })
     }
 }
@@ -33,10 +56,39 @@ fn unproject(a: MaskAxes, dx: f32, dy: f32) -> ui.canvas.Pt {
     rx: f32
     ry: f32
     ellipse: bool
+    warp: MaskWarp = MaskWarp {}
 }
 
 fn mask_corner(frame: MaskFrame, x: f32, y: f32) -> ui.canvas.Pt {
-    project_point(frame.center, frame.axes, x * frame.rx, y * frame.ry)
+    let u = x * frame.rx
+    let v = y * frame.ry
+    let m = frame.warp
+    let z = std.num.max<f32>(0.001, 1.0 + m.px * u + m.py * v)
+    project_point(frame.center, frame.axes, (m.xx * u + m.xy * v) / z, (m.yx * u + m.yy * v) / z)
+}
+
+fn shape_axes(frame: MaskFrame, sx: f32, sy: f32) -> MaskAxes {
+    let a = frame.axes
+    let m = frame.warp
+    let zero = ui.canvas.Pt.new(0.0, 0.0)
+    MaskAxes {
+        right: project_point(zero, a, m.xx * sx, m.yx * sx),
+        down: project_point(zero, a, m.xy * sy, m.yy * sy),
+        px: m.px * sx, py: m.py * sy, cx: frame.center.x, cy: frame.center.y
+    }
+}
+
+fn local_point(a: MaskAxes, p: ui.canvas.Pt) -> Option<ui.canvas.Pt> {
+    let q = unproject(a, p.x - a.cx, p.y - a.cy)
+    let z = 1.0 - a.px * q.x - a.py * q.y
+    if z <= 0.001 { .None } else { .Some(ui.canvas.Pt.new(q.x / z, q.y / z)) }
+}
+
+fn mask_delta(a: MaskAxes, start: ui.canvas.Pt, end: ui.canvas.Pt) -> ui.canvas.Pt {
+    if a.px == 0.0 && a.py == 0.0 { return unproject(a, end.x - start.x, end.y - start.y) }
+    if local_point(a, start) is .Some(u) && local_point(a, end) is .Some(v) {
+        ui.canvas.Pt.new(v.x - u.x, v.y - u.y)
+    } else { ui.canvas.Pt.new(0.0, 0.0) }
 }
 
 fn mask_handles(mut v: ui.View<Msg>, frame: MaskFrame) {
@@ -79,17 +131,13 @@ fn mask_hit(frame: MaskFrame, p: ui.canvas.Pt) -> Option<MatteHandle> {
             let distance = ui.canvas.Pt.dist(p, mask_corner(frame, x, y))
             if distance <= nearest {
                 nearest = distance
-                let a = frame.axes
-                hit = .Some(.Box(3, MaskAxes {
-                    right: ui.canvas.Pt.new(a.right.x * x / 2.0, a.right.y * x / 2.0),
-                    down: ui.canvas.Pt.new(a.down.x * y / 2.0, a.down.y * y / 2.0)
-                }))
+                hit = .Some(.Box(3, shape_axes(frame, x / 2.0, y / 2.0)))
             }
         }
     }
     if hit is .Some(_) { return hit }
     if center { return .Some(.Box(1, frame.axes)) }
-    let local = unproject(frame.axes, dx, dy)
+    let .Some(local) = local_point(shape_axes(frame, 1.0, 1.0), p) else { return .None }
     let x = local.x / frame.rx
     let y = local.y / frame.ry
     if x.abs() > 1.0 || y.abs() > 1.0 || (frame.ellipse && x * x + y * y > 1.0) { return .None }
@@ -103,11 +151,13 @@ fn mask_frame(s: Editor, origin: ui.canvas.Pt, image: ui.Size) -> Option<MaskFra
         right: ui.canvas.Pt.new(a.right.x * image.w, a.right.y * image.h),
         down: ui.canvas.Pt.new(a.down.x * image.w, a.down.y * image.h)
     }
-    if determinant(axes).abs() < 0.01 { return .None }
+    let m = map.warp
+    if determinant(axes).abs() < 0.01 || m.xx * m.yy - m.xy * m.yx < 0.0001 { return .None }
     let pivot = ui.canvas.Pt.new(origin.x + image.w * (0.5 + map.shift.x), origin.y + image.h * (0.5 + map.shift.y))
     .Some(MaskFrame {
         axes,
-        center: project_point(pivot, axes, matte_value(s, 1).to_f32() / 100.0 - 0.5, matte_value(s, 2).to_f32() / 100.0 - 0.5),
+        warp: m,
+        center: project_point(pivot, axes, matte_value(s, 1).to_f32() / 100.0 - 0.5 + map.offset.x, matte_value(s, 2).to_f32() / 100.0 - 0.5 + map.offset.y),
         rx: matte_value(s, 3).to_f32() / 200.0, ry: matte_value(s, 4).to_f32() / 200.0,
         ellipse: s.finish.matte[0] == 2
     })
@@ -127,7 +177,7 @@ fn matte_canvas(s: Editor, mut v: ui.View<Msg>, w: f32, h: f32) {
     let frame: Option<MaskFrame> = if can_drag_mask(s) {
         mask_frame(s, origin, image)
     } else { .None }
-    let nodes: Vec<MaskKnot> = if frame is .Some(f) && s.finish.matte[0] == 3 { screen_knots(s, f) } else { [] }
+    let nodes: Vec<MaskKnot> = if frame is .Some(_) && s.finish.matte[0] == 3 { current_knots(s) } else { [] }
     let bounds = ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { clip_children: true }) }
     v.stack("matte-stage", bounds) { mut v =>
         monitor(s, mut v, w, h, image)

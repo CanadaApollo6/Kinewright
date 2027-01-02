@@ -44,6 +44,7 @@ mod hdr_metadata;
 mod import_record;
 mod incident;
 mod journal;
+mod mask_motion;
 mod mask_path;
 mod mask_windows;
 mod media;
@@ -270,6 +271,7 @@ pub use incident::{
     should_flush, truncate_to_serialized_bytes,
 };
 pub use journal::JournalCommand;
+pub use mask_motion::{MASK_MOTION_IDENTITY, MASK_MOTION_NAMES, MASK_MOTION_SCALE, mask_motion};
 pub use mask_path::{
     MASK_PATH_COUNT_PARAMETER, MASK_PATH_KNOT_LIMIT, MASK_PATH_SHAPE_TOKEN,
     MASK_PATH_UNITS_PER_HALF_EXTENT, MASK_PATH_VERTEX_LIMIT, MaskPathKnot, mask_path,
