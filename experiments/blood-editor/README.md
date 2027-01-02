@@ -135,10 +135,10 @@ The highlighted tile shows the selected angle. Up to nine previews refresh at ab
 Place the playhead in the shot that starts at the cut. Open **Cameras → Refine**.
 
 - **Incoming cut** moves to the next boundary both cameras can represent, searching up to 240 timeline frames. **Remove** extends the preceding picture through this shot. Both edits leave the sound alone.
-- **Sync offset** moves a recording earlier or later. A complete recording moves on the timeline. When sound starts before frame zero, Blood trims its beginning and keeps the rest. Cut shots keep their boundaries and use different source frames. The camera needs enough footage on that side of the cut. A single offset step can span several timeline frames if the camera recorded at a lower frame rate.
+- **Sync offset** moves a recording earlier or later. A complete recording moves on the timeline. When sound starts before frame zero, Blood trims its beginning and keeps the rest. Cut shots keep their boundaries and use different source frames. The camera needs enough footage on that side of the cut. At mixed frame rates, each step searches up to 240 timeline frames for the nearest shift that fits every cut and the recording.
 - **Sound** replaces the continuous recording for the take. A longer or shorter recording can change the project length. Blood refuses to overwrite other clips or discard edits to the sound.
 
-Set offsets before reusing a group or nesting its clips. Offsets apply across the project, so Blood blocks changes when another take or timeline could also move.
+Offsets apply across the project. Blood blocks changes when the group is in another take or a nested shot on the timeline. After **Break apart**, you can adjust sync again once no other placement uses the group. If you copied clips before changing their sync, undo the change or copy them again before pasting.
 
 Use **Whole shot** to replace an angle. Each correction is one Undo step.
 

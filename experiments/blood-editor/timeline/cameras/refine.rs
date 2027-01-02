@@ -9,8 +9,6 @@ use super::context::{
 };
 use crate::timeline::{NextSelection, Timeline};
 
-const CUT_SEARCH_FRAMES: usize = 240;
-
 impl Timeline {
     pub fn refine_switch(&mut self, at: TimeCode, delta: i64) -> Result<TimeCode, String> {
         let doc = self.editable()?;
@@ -115,7 +113,7 @@ impl Timeline {
         let max_right = map_frames(right.source_range.end, right_asset.fps, doc.fps)
             .map_err(|e| e.to_string())?;
         let mut to = right.timeline_start;
-        for _ in 0..CUT_SEARCH_FRAMES {
+        for _ in 0..super::FRAME_SEARCH_LIMIT {
             to = to
                 .checked_add(TimeCode(delta.signum()))
                 .ok_or("Invalid position")?;

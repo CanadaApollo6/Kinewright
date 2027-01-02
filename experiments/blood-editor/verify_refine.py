@@ -87,6 +87,18 @@ def refine(ui, key, expect, choose, path):
     assert video(restored) == video(nudged)
     audio, = clips(restored, "Audio")
     print("PASS measured five frames, rolled and removed switch, Undo, offset nudge and continuous sound swap")
+    key("Control_L", "a")
+    time.sleep(.1)
+    expect("Edited clips=2 .*", "Control_L", "g")
+    expect("Edited clips=3 .*", "Control_L", "Shift_L", "g")
+    click(1218, 305, "Edited clips=")
+    expanded = save()
+    assert len(expanded["composites"]) == 1 and video(expanded) == video(moved)
+    assert clips(expanded, "Audio")[0]["source_range"] == {"start": 5, "end": 156}
+    for count in (3, 2, 3):
+        expect(f"Edited clips={count} .*", "Control_L", "z")
+    assert save() == restored
+    print("PASS adjusted picture and continuous sound after Break apart, then undid all three changes")
     pointer(960, 109)
     expect("Seek 40", "Home", steps=40)
     expect("Edited clips=4 .*", "1")

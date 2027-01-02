@@ -1,6 +1,6 @@
 use kinewright_core::{
-    AssetId, Clip, Document, MAIN_TIMELINE, Operation, SyncGroup, TimeCode, Track, TrackKind,
-    map_frames, sync_offset_limit,
+    AssetId, Clip, Document, MAIN_TIMELINE, MediaAsset, Operation, SyncGroup, TimeCode, Track,
+    TrackKind, map_frames, sync_offset_limit,
 };
 
 use super::context::{
@@ -9,33 +9,26 @@ use super::context::{
 };
 use crate::timeline::{NextSelection, Timeline, sync_rate};
 
-fn group_reused(doc: &Document, group: &SyncGroup, take_origin: i64) -> bool {
-    doc.timelines().any(|timeline| {
-        timeline
-            .tracks
-            .iter()
-            .flat_map(|track| &track.clips)
-            .any(|clip| {
-                clip.content.is_media()
-                    && group_member(group, clip.asset).is_some()
-                    && (timeline.id != doc.timeline_id()
-                        || (clip.link.is_none()
-                            && clip.plays_in_real_time()
-                            && !origin_matches(doc, group, clip, take_origin)))
-            })
+fn group_reused(root: &Document, doc: &Document, group: &SyncGroup, take_origin: i64) -> bool {
+    root.reachable_tracks().into_iter().any(|track| {
+        let local = doc.tracks.iter().any(|open| open.id == track.id);
+        track.clips.iter().any(|clip| {
+            clip.content.is_media()
+                && group_member(group, clip.asset).is_some()
+                && (!local
+                    || (clip.link.is_none()
+                        && clip.plays_in_real_time()
+                        && !origin_matches(doc, group, clip, take_origin)))
+        })
     })
 }
 
-fn adjust_sound(
+fn shifted_sound(
     doc: &Document,
-    track: &Track,
     clip: &Clip,
-    media: &kinewright_core::MediaAsset,
+    media: &MediaAsset,
     delta: i64,
-) -> Result<Vec<Operation>, String> {
-    if !sound_clip_is_whole(clip, media) {
-        return Err("Sound clip was trimmed or split".into());
-    }
+) -> Result<(TimeCode, std::ops::Range<TimeCode>), String> {
     let old_in = clip.source_range.start;
     let skip = map_frames(old_in, media.fps, doc.fps).map_err(|e| e.to_string())?;
     let start = clip
@@ -45,7 +38,21 @@ fn adjust_sound(
         .ok_or("Invalid position")?;
     let length = map_frames(media.duration, media.fps, doc.fps).map_err(|e| e.to_string())?;
     let end = start.checked_add(length).ok_or("Invalid position")?;
-    let (new_in, range) = sound_range(doc, media, start.0..end.0)?;
+    sound_range(doc, media, start.0..end.0)
+}
+
+fn adjust_sound(
+    doc: &Document,
+    track: &Track,
+    clip: &Clip,
+    media: &MediaAsset,
+    delta: i64,
+) -> Result<Vec<Operation>, String> {
+    if !sound_clip_is_whole(clip, media) {
+        return Err("Sound clip was trimmed or split".into());
+    }
+    let old_in = clip.source_range.start;
+    let (new_in, range) = shifted_sound(doc, clip, media, delta)?;
     let move_to = |to| Operation::MoveClip {
         clip: clip.id,
         to_track: track.id,
@@ -85,34 +92,33 @@ impl Timeline {
     ) -> Result<(), String> {
         let doc = self.editable()?;
         let media = doc.asset(asset).ok_or("Missing source")?;
-        let mut delta = direction;
-        if media.fps != doc.fps {
-            let take = take_at(doc, at)?;
-            if let Some(clip) = doc
-                .tracks
-                .iter()
-                .flat_map(|track| &track.clips)
-                .find(|clip| {
-                    clip.asset == asset
-                        && (!is_whole_media_clip(clip, media.duration)
-                            || (direction < 0 && clip.timeline_start == TimeCode::ZERO))
-                        && origin_matches(doc, take.group, clip, take.origin)
-                })
-            {
-                let start = clip.source_range.start;
-                let next = start
-                    .checked_sub(TimeCode(direction))
-                    .filter(|t| t.0 >= 0)
-                    .ok_or("Outside source handles")?;
-                let mapped =
-                    |frame| map_frames(frame, media.fps, doc.fps).map_err(|e| e.to_string());
-                let step = mapped(start)?.0 - mapped(next)?.0;
-                if step != 0 {
-                    delta = step;
+        if media.fps == doc.fps {
+            return self.nudge_camera(at, asset, direction);
+        }
+        let take = take_at(doc, at)?;
+        let mut targets = Vec::new();
+        for track in &doc.tracks {
+            for clip in &track.clips {
+                if clip.asset == asset && origin_matches(doc, take.group, clip, take.origin) {
+                    targets.push((track.kind, clip));
                 }
             }
         }
-        self.nudge_camera(at, asset, delta)
+        for distance in 1..=super::FRAME_SEARCH_LIMIT {
+            let delta = direction.signum() * distance;
+            let fits = targets.iter().all(|&(kind, clip)| {
+                if kind == TrackKind::Audio {
+                    shifted_sound(doc, clip, media, delta).is_ok()
+                } else {
+                    is_whole_media_clip(clip, media.duration)
+                        || slip_source_in(doc, clip, media, delta).is_ok()
+                }
+            });
+            if fits {
+                return self.nudge_camera(at, asset, delta);
+            }
+        }
+        Err("No common sync step within source handles".into())
     }
 
     fn nudge_camera(&mut self, at: TimeCode, asset: AssetId, delta: i64) -> Result<(), String> {
@@ -138,7 +144,7 @@ impl Timeline {
         if !(-limit..=limit).contains(&new_offset) {
             return Err("Sync offset is more than a day".into());
         }
-        if group_reused(doc, take.group, take.origin) {
+        if group_reused(self.root_document(), doc, take.group, take.origin) {
             return Err("Source is used in another take of this group".into());
         }
         let span = take_span(doc, take.group, take.origin).ok_or("No synced cameras here")?;
@@ -419,6 +425,64 @@ mod tests {
         t.enter_shot().unwrap();
         assert!(t.step_camera(TimeCode(10), AssetId(2), 1).is_err());
         assert_eq!(t.root_document(), &root);
+
+        t.leave_shot().unwrap();
+        t.copy().unwrap();
+        t.break_shot().unwrap();
+        let expanded = t.document().clone();
+        assert_eq!(expanded.composites.len(), 1);
+        t.step_camera(TimeCode(10), AssetId(2), 1).unwrap();
+        assert_eq!(
+            t.document().tracks[0].clips[1].source_range,
+            TimeCode(39)..TimeCode(79)
+        );
+        let after = t.document().clone();
+        assert_eq!(
+            t.paste(after.duration).unwrap_err(),
+            "Camera sync has changed"
+        );
+        assert_eq!(t.document(), &after);
+        t.execute(Command::Undo).unwrap();
+        assert_eq!(t.document(), &expanded);
+        t.paste(expanded.duration).unwrap();
+        assert!(t.step_camera(TimeCode(10), AssetId(2), 1).is_err());
+    }
+
+    #[test]
+    fn a_camera_step_finds_a_common_frame_for_an_odd_cut_and_preroll_sound() {
+        let mut t = timeline(Document {
+            fps: Rational::new(60, 1).unwrap(),
+            media_pool: vec![
+                asset(1, "A", MediaKind::AudioVideo, (60, 1), 200),
+                asset(2, "B", MediaKind::AudioVideo, (24, 1), 120),
+            ],
+            ..Document::default()
+        });
+        t.append_cameras(&[(0, TimeCode::ZERO), (1, TimeCode(12))], 0, 0)
+            .unwrap();
+        t.switch_camera(TimeCode(40), 2, false).unwrap();
+        t.switch_camera(TimeCode(88), 1, false).unwrap();
+        t.camera_sound(TimeCode(50), AssetId(2)).unwrap();
+        let before = t.document().clone();
+        assert_eq!(
+            before.tracks[0].clips[1].source_range,
+            TimeCode(28)..TimeCode(47)
+        );
+        t.step_camera(TimeCode(50), AssetId(2), 1).unwrap();
+        assert_eq!(
+            t.document().catalog.sync_groups[0].members[1].offset,
+            TimeCode(-25)
+        );
+        assert_eq!(
+            t.document().tracks[0].clips[1].source_range,
+            TimeCode(26)..TimeCode(45)
+        );
+        assert_eq!(
+            t.document().tracks[1].clips[0].source_range,
+            TimeCode(10)..TimeCode(120)
+        );
+        t.step_camera(TimeCode(50), AssetId(2), -1).unwrap();
+        assert_eq!(t.document(), &before);
     }
 
     #[test]

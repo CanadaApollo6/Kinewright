@@ -1,7 +1,8 @@
 use std::collections::BTreeSet;
 
 use kinewright_core::{
-    ClipId, CopiedClips, Document, OpError, Operation, ThreePointMode, TimeCode,
+    AssetId, Clip, ClipId, CopiedClips, Document, OpError, Operation, SyncGroupId, ThreePointMode,
+    TimeCode,
 };
 
 use crate::cut;
@@ -10,6 +11,37 @@ pub(super) struct Clipboard {
     pub clips: CopiedClips,
     primary: usize,
     offset: TimeCode,
+    camera_offsets: Vec<(SyncGroupId, AssetId, TimeCode)>,
+}
+
+fn camera_offsets<'a>(
+    doc: &'a Document,
+    mut clips: Vec<&'a Clip>,
+) -> Vec<(SyncGroupId, AssetId, TimeCode)> {
+    if doc.catalog.sync_groups.is_empty() {
+        return Vec::new();
+    }
+    let mut shots = BTreeSet::new();
+    let mut assets = BTreeSet::new();
+    while let Some(clip) = clips.pop() {
+        if clip.content.is_media() {
+            assets.insert(clip.asset);
+        } else if let Some(id) = clip.content.pictured_shot()
+            && shots.insert(id)
+            && let Some(shot) = doc.composite_timeline(id)
+        {
+            clips.extend(shot.tracks.iter().flat_map(|track| &track.clips));
+        }
+    }
+    let mut offsets = Vec::new();
+    for group in &doc.catalog.sync_groups {
+        for member in &group.members {
+            if assets.contains(&member.asset) {
+                offsets.push((group.id, member.asset, member.offset));
+            }
+        }
+    }
+    offsets
 }
 
 pub(super) fn appends_at(doc: &Document, at: TimeCode) -> bool {
@@ -42,6 +74,7 @@ impl Clipboard {
             clips,
             primary,
             offset,
+            camera_offsets: camera_offsets(doc, members.iter().map(|&(_, clip)| clip).collect()),
         })
     }
 
@@ -50,6 +83,17 @@ impl Clipboard {
         doc: &Document,
         at: TimeCode,
     ) -> Result<(Vec<Operation>, cut::SelectedGroup), String> {
+        for &(id, asset, offset) in &self.camera_offsets {
+            let member = doc
+                .catalog
+                .sync_groups
+                .iter()
+                .find(|group| group.id == id)
+                .and_then(|group| group.members.iter().find(|m| m.asset == asset));
+            if member.is_none_or(|m| m.offset != offset) {
+                return Err("Camera sync has changed".into());
+            }
+        }
         let start = if appends_at(doc, at) {
             doc.duration
         } else {

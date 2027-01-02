@@ -15,6 +15,8 @@ use kinewright_core::{
 use super::{NextSelection, Timeline};
 use crate::cut;
 
+const FRAME_SEARCH_LIMIT: i64 = 240;
+
 fn is_camera(kind: MediaKind) -> bool {
     matches!(kind, MediaKind::Video | MediaKind::AudioVideo)
 }

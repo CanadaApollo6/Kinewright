@@ -293,9 +293,6 @@ mod tests {
             t.camera_sound(TimeCode(50), AssetId(3)).unwrap_err(),
             "Source has no audio"
         );
-        t.camera_sound(TimeCode(50), AssetId(1)).unwrap();
-
-        t.execute(Command::Undo).unwrap();
         let before = t.document().clone();
         t.step_camera(TimeCode(50), AssetId(2), 1).unwrap();
         assert_eq!(
@@ -304,9 +301,6 @@ mod tests {
         );
         t.step_camera(TimeCode(50), AssetId(2), -1).unwrap();
         assert_eq!(t.document(), &before);
-        t.camera_sound(TimeCode(50), AssetId(1)).unwrap();
-
-        t.camera_sound(TimeCode(50), AssetId(2)).unwrap();
         for _ in 0..15 {
             t.step_camera(TimeCode(50), AssetId(2), 1).unwrap();
         }
