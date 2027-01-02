@@ -126,6 +126,12 @@ def refine(ui, key, expect, choose, path):
     assert clips(nested, "Audio") == [audio]
     inner, = [shot for shot in nested["composites"] if len(clips(shot, "Video")) == 2]
     assert video(inner) == [(1, 0, 40), (1, 8, 48)]
+    key("c")
+    time.sleep(.2)
+    pointer(1136, 109)
+    click(1195, 191, "Edit refused: Shot has no audio output")
+    assert save() == nested
+    print("PASS refused a sound switch inside a picture-only shot")
     choose(["e"], b"Export MP4", path.with_name("inside.mp4"), r"Exported /out/inside\.mp4")
     expect("Edited clips=1 .*", "Alt_L", "Up")
     expect("Edited clips=2 .*", "Control_L", "Shift_L", "g")

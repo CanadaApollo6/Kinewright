@@ -136,7 +136,7 @@ Place the playhead in the shot that starts at the cut. Open **Cameras → Refine
 
 - **Incoming cut** moves to the next boundary both cameras can represent, searching up to 240 timeline frames. **Remove** extends the preceding picture through this shot. Both edits leave the sound alone.
 - **Sync offset** moves a recording earlier or later. A complete recording moves on the timeline. When sound starts before frame zero, Blood trims its beginning and keeps the rest. Cut shots keep their boundaries and use different source frames. The camera needs enough footage on that side of the cut. At mixed frame rates, each step searches up to 240 timeline frames for the nearest shift that fits every cut and the recording.
-- **Sound** replaces the continuous recording for the take. A longer or shorter recording can change the project length. Blood refuses to overwrite other clips or discard edits to the sound.
+- **Sound** replaces the continuous recording for the take. To switch sound inside a shot, nest the picture and recording together at each level. A longer or shorter recording can change the project length. Blood refuses to overwrite other clips or discard edits to the sound.
 
 Offsets apply across the project. Blood blocks changes when the group is in another take or a nested shot on the timeline. After **Break apart**, you can adjust sync again once no other placement uses the group. If you copied clips before changing their sync, undo the change or copy them again before pasting.
 

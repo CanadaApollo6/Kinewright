@@ -121,6 +121,9 @@ impl Timeline {
             return Err(format!("{} has no sound here", member.angle_name));
         }
 
+        if !self.shot_routes_audio() {
+            return Err("Shot has no audio output".into());
+        }
         let current = find_take_sound(doc, take.group, take.origin)?;
         if let Some((_, clip)) = current {
             if clip.link.is_some() {
@@ -200,6 +203,40 @@ mod tests {
         doc.media_pool
             .push(asset(4, "Close", MediaKind::AudioVideo, (30, 1), 160));
         doc
+    }
+
+    #[test]
+    fn camera_sound_needs_audio_placements_all_the_way_to_the_main_timeline() {
+        let mut t = timeline(Document {
+            fps: Rational::new(60, 1).unwrap(),
+            media_pool: vec![
+                asset(1, "A", MediaKind::AudioVideo, (60, 1), 200),
+                asset(2, "B", MediaKind::AudioVideo, (60, 1), 200),
+            ],
+            ..Document::default()
+        });
+        let sources = [(0, TimeCode::ZERO), (1, TimeCode::ZERO)];
+        t.append_cameras(&sources, 0, 0).unwrap();
+        t.select_all();
+        t.make_shot().unwrap();
+        t.enter_shot().unwrap();
+        t.camera_sound(TimeCode(50), AssetId(2)).unwrap();
+        assert_eq!(t.camera_sound_at(TimeCode(50)), Some(AssetId(2)));
+
+        t.select(1);
+        t.make_shot().unwrap();
+        t.enter_shot().unwrap();
+        t.append_cameras(&sources, 0, 1).unwrap();
+        t.select_all();
+        t.make_shot().unwrap();
+        t.enter_shot().unwrap();
+        let before = t.root_document().clone();
+        assert_eq!(t.camera_sound_at(TimeCode(250)), Some(AssetId(2)));
+        assert_eq!(
+            t.camera_sound(TimeCode(250), AssetId(1)).unwrap_err(),
+            "Shot has no audio output"
+        );
+        assert_eq!(t.root_document(), &before);
     }
 
     #[test]

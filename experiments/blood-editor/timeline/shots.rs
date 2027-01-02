@@ -1,7 +1,7 @@
 use std::{collections::BTreeSet, sync::Arc};
 
 use kinewright_core::{
-    Clip, ClipId, CompositeId, Document, MAIN_TIMELINE, Operation, undo::History,
+    Clip, ClipId, CompositeId, Document, MAIN_TIMELINE, Operation, Track, TrackKind, undo::History,
 };
 
 use super::{NextSelection, Timeline, editorial_markers, segments};
@@ -20,6 +20,16 @@ fn clips(doc: &Document) -> impl Iterator<Item = &Clip> {
     doc.tracks.iter().flat_map(|track| &track.clips)
 }
 
+fn placement(tracks: &[Track], shot: CompositeId, preferred: Option<ClipId>) -> Option<&Clip> {
+    let mut matches = tracks
+        .iter()
+        .flat_map(|track| &track.clips)
+        .filter(|clip| shows(clip, shot));
+    preferred
+        .and_then(|id| matches.clone().find(|clip| clip.id == id))
+        .or_else(|| matches.next())
+}
+
 impl Timeline {
     pub fn root_document(&self) -> &Arc<Document> {
         self.history.as_ref().map_or(&self.saved, History::document)
@@ -27,6 +37,32 @@ impl Timeline {
 
     pub fn shot_depth(&self) -> usize {
         self.shots.len()
+    }
+
+    pub(super) fn shot_routes_audio(&self) -> bool {
+        let root = self.root_document();
+        let mut parent = root.timeline();
+        for shot in &self.shots {
+            let Some(opened) = placement(parent.tracks, shot.id, Some(shot.clip)) else {
+                return false;
+            };
+            let routed = parent
+                .tracks
+                .iter()
+                .filter(|track| track.kind == TrackKind::Audio)
+                .flat_map(|track| &track.clips)
+                .any(|clip| {
+                    shows(clip, shot.id)
+                        && clip.plays_in_real_time()
+                        && (clip.id == opened.id
+                            || (opened.link.is_some() && clip.link == opened.link))
+                });
+            if !routed {
+                return false;
+            }
+            parent = root.composite_timeline(shot.id).expect("placed shot");
+        }
+        true
     }
 
     pub fn make_shot(&mut self) -> Result<(), String> {
@@ -140,11 +176,7 @@ impl Timeline {
 
     fn select_shot(&mut self, shot: CompositeId, preferred: Option<ClipId>) {
         let doc = self.document();
-        let shown = preferred
-            .and_then(|id| doc.clip(id))
-            .filter(|clip| shows(clip, shot))
-            .or_else(|| clips(doc).find(|clip| shows(clip, shot)))
-            .map(|clip| clip.id);
+        let shown = placement(&doc.tracks, shot, preferred).map(|clip| clip.id);
         self.set_selection(shown.map_or(NextSelection::Clear, NextSelection::Single));
     }
 }
