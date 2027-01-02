@@ -1,7 +1,7 @@
 namespace dock
 
 const FINISH_WIDTH: f32 = 326.0
-@derive(Copy, Eq) enum FinishTab { Closed, Text, Transition, Color, Speed, Cameras, Sync, Shots }
+@derive(Copy, Eq) enum FinishTab { Closed, Text, Transition, Color, Matte, Speed, Cameras, Sync, Shots }
 
 fn editing_tab(tab: FinishTab) -> bool { tab == .Speed || tab == .Cameras || tab == .Sync || tab == .Shots }
 @derive(Copy, Eq) enum TextMode { Idle, Title, Caption, Rewrite }
@@ -17,11 +17,17 @@ struct Finishing {
     transition: i64 = -1
     frames: u64 = 0
     grade: Vec<i64> = []
+    placement: Option<MaskMap> = .None
+    matte: Vec<i64> = []
+    chroma: bool = false
+    picking: bool = false
 }
 
 fn read_finishing(mut s: Editor) needs { Editing } {
     s.finish.style = []
     s.finish.grade = []
+    s.finish.matte = []
+    s.finish.picking = false
     s.finish.transition = -1
     if s.finish.tab == .Cameras { read_cameras(mut s); return }
     if s.finish.tab == .Speed { read_speed(mut s); return }
@@ -40,6 +46,14 @@ fn read_finishing(mut s: Editor) needs { Editing } {
             let length = s.segments[s.selected - 1].span
             s.finish.frames = if s.finish.transition > 0 { Editing.transition(1).to_u64() }
                 else { std.num.min(length, std.num.max<u64>(1, fps(s) / 2)) }
+        }
+        .Matte => {
+            let raw = std.buf.filled<i64>(7, 0)
+            let dst = std.buf.slice_mut<i64>(mut raw, 0, 7)
+            if Editing.matte_values(matte_kind(s), mut dst) == 1 {
+                for i in 0u64..7u64 { s.finish.matte.push(dst[i]) }
+                read_mask_map(mut s)
+            }
         }
         .Color => {
             let raw = std.buf.filled<i64>(10, 0)
@@ -119,6 +133,7 @@ fn finish_panel(s: Editor, mut v: ui.View<Msg>, height: f32) {
                 button(mut v, "text", "Text", page == .Text, false, .FinishPage(.Text))
                 button(mut v, "transition", "Transition", page == .Transition, false, .FinishPage(.Transition))
                 button(mut v, "color", "Color", page == .Color, false, .FinishPage(.Color))
+                button(mut v, "matte", "Matte", page == .Matte, false, .FinishPage(.Matte))
             }
         }
         if page != .Cameras && page != .Sync && s.selected != 0 && height >= 300.0 {
@@ -130,6 +145,7 @@ fn finish_panel(s: Editor, mut v: ui.View<Msg>, height: f32) {
             .Text => v.scroll("text-controls", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v => text_tools(s, mut v) }
             .Transition => v.scroll("transition-controls", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v => transition_tools(s, mut v) }
             .Color => v.scroll("color-controls", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v => grade_controls(s, mut v) }
+            .Matte => v.scroll("matte-controls", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v => matte_controls(s, mut v) }
             .Speed => v.scroll("speed-controls", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v => speed_panel(s, mut v) }
             .Cameras => v.scroll("cameras", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v => camera_panel(s, mut v) }
             .Shots => v.scroll("shots", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v => shot_panel(s, mut v) }

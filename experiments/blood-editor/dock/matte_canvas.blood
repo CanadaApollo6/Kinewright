@@ -1,0 +1,140 @@
+namespace dock
+
+@derive(Copy, Eq) struct MaskAxes { right: ui.canvas.Pt, down: ui.canvas.Pt }
+@derive(Copy, Eq) struct MaskMap { axes: MaskAxes, shift: ui.canvas.Pt }
+
+fn read_mask_map(mut s: Editor) needs { Editing } {
+    s.finish.placement = .None
+    if s.finish.chroma || s.finish.matte.len() != 7 || s.finish.matte[0] == 0 { return }
+    let raw = std.buf.filled<f32>(6, 0.0)
+    let dst = std.buf.slice_mut<f32>(mut raw, 0, 6)
+    if Editing.mask_placement(mut dst) == 1 {
+        s.finish.placement = .Some(MaskMap {
+            axes: MaskAxes { right: ui.canvas.Pt.new(dst[0], dst[3]), down: ui.canvas.Pt.new(dst[1], dst[4]) },
+            shift: ui.canvas.Pt.new(dst[2], dst[5])
+        })
+    }
+}
+
+fn project_point(center: ui.canvas.Pt, axes: MaskAxes, x: f32, y: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(center.x + x * axes.right.x + y * axes.down.x, center.y + x * axes.right.y + y * axes.down.y)
+}
+
+fn determinant(a: MaskAxes) -> f32 { a.right.x * a.down.y - a.right.y * a.down.x }
+
+fn unproject(a: MaskAxes, dx: f32, dy: f32) -> ui.canvas.Pt {
+    let area = determinant(a)
+    ui.canvas.Pt.new((dx * a.down.y - dy * a.down.x) / area, (dy * a.right.x - dx * a.right.y) / area)
+}
+
+@derive(Copy, Eq) struct MaskFrame {
+    axes: MaskAxes
+    center: ui.canvas.Pt
+    rx: f32
+    ry: f32
+    ellipse: bool
+}
+
+fn mask_corner(frame: MaskFrame, x: f32, y: f32) -> ui.canvas.Pt {
+    project_point(frame.center, frame.axes, x * frame.rx, y * frame.ry)
+}
+
+fn mask_handles(mut v: ui.View<Msg>, frame: MaskFrame) {
+    if frame.ellipse {
+        let last = mask_corner(frame, 1.0, 0.0)
+        for i in 1u64..97u64 {
+            let angle = std.f32.PI * i.to_f32() / 48.0
+            let next = mask_corner(frame, std.f32.cos(angle), std.f32.sin(angle))
+            outline(mut v, last, next)
+            last = next
+        }
+    }
+    for x in [-1.0f32, 1.0f32] {
+        for y in [-1.0f32, 1.0f32] {
+            let p = mask_corner(frame, x, y)
+            if !frame.ellipse {
+                if x == y { outline(mut v, p, mask_corner(frame, -x, y)) }
+                else { outline(mut v, p, mask_corner(frame, x, -y)) }
+            }
+            rect(mut v, p.x - 6.0, p.y - 6.0, 12.0, 12.0, WELL, 3.0)
+            rect(mut v, p.x - 4.5, p.y - 4.5, 9.0, 9.0, MINT, 2.0)
+        }
+    }
+    rect(mut v, frame.center.x - 6.0, frame.center.y - 1.0, 12.0, 2.0, MINT, 1.0)
+    rect(mut v, frame.center.x - 1.0, frame.center.y - 6.0, 2.0, 12.0, MINT, 1.0)
+}
+
+fn mask_hit(frame: MaskFrame, p: ui.canvas.Pt) -> Option<MatteHandle> {
+    let dx = p.x - frame.center.x
+    let dy = p.y - frame.center.y
+    if dx.abs() < 4.0 && dy.abs() < 4.0 { return .Some(.Box(1, frame.axes)) }
+    for x in [-1.0f32, 1.0f32] {
+        for y in [-1.0f32, 1.0f32] {
+            if ui.canvas.Pt.dist(p, mask_corner(frame, x, y)) <= 12.0 {
+                let a = frame.axes
+                return .Some(.Box(3, MaskAxes {
+                    right: ui.canvas.Pt.new(a.right.x * x / 2.0, a.right.y * x / 2.0),
+                    down: ui.canvas.Pt.new(a.down.x * y / 2.0, a.down.y * y / 2.0)
+                }))
+            }
+        }
+    }
+    let local = unproject(frame.axes, dx, dy)
+    let x = local.x / frame.rx
+    let y = local.y / frame.ry
+    if x.abs() > 1.0 || y.abs() > 1.0 || (frame.ellipse && x * x + y * y > 1.0) { return .None }
+    .Some(.Box(1, frame.axes))
+}
+
+fn mask_frame(s: Editor, origin: ui.canvas.Pt, image: ui.Size) -> Option<MaskFrame> {
+    let .Some(map) = s.finish.placement else { return .None }
+    let a = map.axes
+    let axes = MaskAxes {
+        right: ui.canvas.Pt.new(a.right.x * image.w, a.right.y * image.h),
+        down: ui.canvas.Pt.new(a.down.x * image.w, a.down.y * image.h)
+    }
+    if determinant(axes).abs() < 0.01 { return .None }
+    let pivot = ui.canvas.Pt.new(origin.x + image.w * (0.5 + map.shift.x), origin.y + image.h * (0.5 + map.shift.y))
+    .Some(MaskFrame {
+        axes,
+        center: project_point(pivot, axes, matte_value(s, 1).to_f32() / 100.0 - 0.5, matte_value(s, 2).to_f32() / 100.0 - 0.5),
+        rx: matte_value(s, 3).to_f32() / 200.0, ry: matte_value(s, 4).to_f32() / 200.0,
+        ellipse: s.finish.matte[0] == 2
+    })
+}
+
+fn program_point(origin: ui.canvas.Pt, image: ui.Size, p: ui.canvas.Pt) -> Option<ui.canvas.Pt> {
+    let x = (p.x - origin.x) / image.w
+    let y = (p.y - origin.y) / image.h
+    if x >= 0.0 && y >= 0.0 && x < 1.0 && y < 1.0 { .Some(ui.canvas.Pt.new(x, y)) } else { .None }
+}
+
+fn matte_canvas(s: Editor, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let image = program_size(s.width, s.height, w, h)
+    let origin = ui.canvas.Pt.new((w - image.w) / 2.0, (h - image.h) / 2.0)
+    let enabled = !s.playing && can_sample(s) && s.finish.matte.len() == 7 && !s.rows[s.segments[s.selected - 1].lane].locked
+    let frame: Option<MaskFrame> = if enabled && !s.finish.chroma && s.finish.matte[0] != 0 {
+        mask_frame(s, origin, image)
+    } else { .None }
+    let bounds = ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { clip_children: true }) }
+    v.stack("matte-stage", bounds) { mut v =>
+        monitor(s, mut v, w, h, image)
+        if frame is .Some(_) || (enabled && s.finish.picking) {
+            v.stack("mask-outline", bounds) { mut v =>
+                if frame is .Some(b) { mask_handles(mut v, b) }
+            }
+            v.on_input { move e => match e.kind {
+                .Down { button: .Left, .. } => {
+                    let p = ui.canvas.Pt.new(e.x, e.y)
+                    if s.finish.picking && program_point(origin, image, p) is .Some(at) { .Send(.Matte(.Sample(at))) }
+                    else if frame is .Some(b) && mask_hit(b, p) is .Some(handle) { .Send(.Matte(.Grab(handle, p))) }
+                    else { .Pass }
+                }
+                .Move if s.gesture is .Matting(_) => .Send(.ChangeMatte(ui.canvas.Pt.new(e.x, e.y), false, false))
+                .Up { button: .Left } => .Send(.ChangeMatte(ui.canvas.Pt.new(e.x, e.y), false, true))
+                .Cancel => .Send(.Abort)
+                _ => .Pass
+            } }
+        }
+    }
+}

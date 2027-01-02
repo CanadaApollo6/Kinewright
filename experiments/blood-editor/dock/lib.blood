@@ -60,6 +60,9 @@ extern service Editing {
     fn style_text(field: u64, value: u64) -> u64 = "kw_style_text"
     fn transition(part: u64) -> i64 = "kw_transition"
     fn set_transition(kind: u64, frames: u64) -> u64 = "kw_set_transition"
+    fn mask_placement(mut dst: [f32]) -> u64 = "kw_mask_placement"
+    fn matte_values(key: u64, mut dst: [i64]) -> u64 = "kw_matte_values"
+    fn matte(key: u64, preview: u64, values: [i64]) -> u64 = "kw_matte"
     fn grade_values(mut dst: [i64]) -> u64 = "kw_grade_values"
     fn preview_grade(field: u64, value: i64) -> u64 = "kw_preview_grade"
     fn grade(field: u64, value: i64) -> u64 = "kw_grade"
@@ -127,6 +130,7 @@ enum Msg {
     EditPanel, Shot(ShotAction), Camera(CameraAction), Rate(RateAction), GrabSpeed(SpeedDrag), DragSpeed(ui.canvas.Pt, bool),
     Finish, FinishPage(FinishTab), Compose(TextMode), Typed(u64, str), AddLine, RemoveLine(u64), Write, TextLength(i64),
     StyleText(u64, u64), Transition(u64, u64), Look(u64, i64), ResetLook,
+    Matte(MatteAction), ChangeMatte(ui.canvas.Pt, bool, bool),
     GrabColor(u64, f32), ChangeColor(f32, bool, bool)
     FocusKeys(Property), ToggleKey(Property), Timing, JumpKey(u64), PickKey(f32, bool, bool), SelectKeys, SlideKey(f32, bool), NudgeKey(i64),
     GrabGain(Fader, bool), ChangeGain(ui.canvas.Pt, bool, bool),
@@ -151,6 +155,7 @@ struct Segment { lane: u64, start: u64, span: u64, label: str, group: u64 = 0, p
     Boxing(KeyBox)
     Bending(CurveDrag)
     Mixing(Fader)
+    Matting(MatteDrag)
     Grading(ColorDrag)
     Ramping(SpeedDrag)
     Panning(f32)
@@ -433,7 +438,7 @@ fn drag(mut s: Editor, x: f32, snap: bool) {
 
 fn release(mut s: Editor, x: f32, snap: bool) needs { Editing, Media, Library } {
     drag(mut s, x, snap)
-    if s.gesture is .Adjusting(_) || s.gesture is .Retiming(_) || s.gesture is .Boxing(_) || s.gesture is .Bending(_) || s.gesture is .Mixing(_) || s.gesture is .Grading(_) || s.gesture is .Ramping(_) { return }
+    if s.gesture is .Adjusting(_) || s.gesture is .Retiming(_) || s.gesture is .Boxing(_) || s.gesture is .Bending(_) || s.gesture is .Mixing(_) || s.gesture is .Grading(_) || s.gesture is .Matting(_) || s.gesture is .Ramping(_) { return }
     let gesture = s.gesture
     s.gesture = .Idle
     match gesture {
@@ -454,7 +459,7 @@ fn release(mut s: Editor, x: f32, snap: bool) needs { Editing, Media, Library } 
             if resume { Media.play() }
         }
         .Scrub(resume) => if resume { Media.play() }
-        .Idle | .Panning(_) | .Adjusting(_) | .Retiming(_) | .Boxing(_) | .Bending(_) | .Mixing(_) | .Grading(_) | .Ramping(_) => {}
+        .Idle | .Panning(_) | .Adjusting(_) | .Retiming(_) | .Boxing(_) | .Bending(_) | .Mixing(_) | .Grading(_) | .Matting(_) | .Ramping(_) => {}
     }
 }
 
@@ -472,6 +477,10 @@ fn dispatch(mut s: Editor, msg: Msg) -> bool needs { Media, Editing, Projects, L
         if msg is .Cancel { s.closing = false }
         return true
     }
+    if s.finish.picking && !(msg is .Matte(.Sample(_)) || msg is .Matte(.Pick)) {
+        s.finish.picking = false
+        if msg is .Deselect || msg is .Abort { return true }
+    }
     if s.recovery && !(msg is .Recovery(_)) { return true }
     if s.closing && !(msg is .Cancel || msg is .Discard || msg is .Save || msg is .SaveAs) { return true }
     if s.gesture != .Idle {
@@ -481,6 +490,7 @@ fn dispatch(mut s: Editor, msg: Msg) -> bool needs { Media, Editing, Projects, L
             .Overview(_, _) if s.gesture is .Panning(_) => {}
             .SlideKey(_, _) if s.gesture is .Retiming(_) || s.gesture is .Boxing(_) => {}
             .DragSpeed(_, _) if s.gesture is .Ramping(_) => {}
+            .ChangeMatte(_, _, _) if s.gesture is .Matting(_) => {}
             .ChangeColor(_, _, _) if s.gesture is .Grading(_) => {}
             .ChangeGain(_, _, _) if s.gesture is .Mixing(_) => {}
             .Bend(_, _) if s.gesture is .Bending(_) => {}
@@ -522,6 +532,8 @@ fn dispatch(mut s: Editor, msg: Msg) -> bool needs { Media, Editing, Projects, L
             s.gesture = .Ramping(grab)
         }
         .DragSpeed(point, done) => drag_speed(mut s, point, done)
+        .Matte(action) => matte_input(mut s, action)
+        .ChangeMatte(p, fine, done) => change_matte(mut s, p, fine, done)
         .Finish | .FinishPage(_) | .Compose(_) | .StyleText(_, _) | .Transition(_, _)
         | .Look(_, _) | .ResetLook | .GrabColor(_, _) | .ChangeColor(_, _, _) => finishing_input(mut s, msg)
         .Write | .Typed(_, _) | .AddLine | .RemoveLine(_) | .TextLength(_) => {}
@@ -798,7 +810,7 @@ fn run() -> u8 needs { Media, Editing, Projects, Library, Jobs, ui.WindowHost } 
             }
             if ev.get(i).kind == ui.engine.EV_QUIT && s.job != .Idle {
                 if s.job is .Stopping(_) { continue }
-                if s.job == .Importing || s.job == .Matching { Jobs.cancel() }
+                if s.job == .Importing || s.job == .Matching || s.job == .Sampling { Jobs.cancel() }
                 else {
                     s.closing = true
                     w.invalidate()
@@ -829,6 +841,7 @@ fn run() -> u8 needs { Media, Editing, Projects, Library, Jobs, ui.WindowHost } 
                 if msg is .Save || msg is .SaveAs || msg is .Switch(_) || msg is .Discard || msg is .Recovery(_) || msg is .Files || msg is .Cancel { break }
                 if msg is .EditPanel || msg is .Camera(_) || msg is .Rate(_) || msg is .GrabSpeed(_) || msg is .DragSpeed(_, true) { break }
                 if s.at != at && editing_tab(s.finish.tab) { break }
+                if msg is .Matte(_) || msg is .ChangeMatte(_, _, true) { break }
                 if msg is .Shot(_) || msg is .Finish || msg is .FinishPage(_) || msg is .Compose(_) || msg is .Write
                     || msg is .AddLine || msg is .RemoveLine(_) || msg is .TextLength(_) || msg is .StyleText(_, _) || msg is .Transition(_, _)
                     || msg is .ChangeColor(_, _, true) || msg is .Look(_, _) || msg is .ResetLook { break }
@@ -857,6 +870,7 @@ fn run() -> u8 needs { Media, Editing, Projects, Library, Jobs, ui.WindowHost } 
             w.invalidate()
         }
         if s.gesture is .Adjusting(_) { preview(mut s) }
+        if s.gesture is .Matting(_) { preview_matte(mut s) }
         if s.gesture is .Grading(_) { preview_color(mut s) }
         if s.gesture is .Bending(_) && preview_curve(mut s) { w.invalidate() }
         let at = Media.position(); let playing = Media.playing() == 1u64; let failed = Media.failed() == 1u64

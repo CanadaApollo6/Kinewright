@@ -180,6 +180,16 @@ Open **Color** and drag a number horizontally to preview the change. Hold **Shif
 
 You can correct footage, freeze frames and solid colors. A clip with more than one primary correction or a disabled, animated, masked or tracked correction needs the original editor.
 
+### Masks and chroma key
+
+Select a video clip, open **Finish → Matte** and pause on a frame in the clip. Choose **Rectangle** or **Ellipse** under **Mask**. Drag inside the outline to move it. Drag a corner to resize it around its center. **Feather** softens the edge inward. **Invert** swaps which side stays visible. The shape follows the clip when you move, scale or rotate it.
+
+Under **Chroma key**, choose **Green** or **Blue**, or press **Pick** and click in Program. Pick samples the selected clip at that point, even where a mask or an existing key has revealed another layer. You can adjust the RGB values, **Threshold** and **Softness**. **Green spill** reduces green fringing at the edge.
+
+Drag a number horizontally or use **−** and **+**. Hold **Shift** while dragging a number for finer control. **Esc** cancels a drag. **Remove** clears only the effect on the active tab.
+
+Each clip can have one static mask and one static distance key here. The panel leaves animated, tracked, disabled and multi-window effects alone.
+
 ## Adjust picture and sound
 
 Click a timeline clip and open **Inspector** with **P**. For linked footage, select the video clip to frame the shot or the audio clip to change its sound.
@@ -274,6 +284,8 @@ The check generates two H.264 sources with sound. It imports them with `--new`, 
 Run `./experiments/blood-editor/record --release --verify-refine` to match two cameras by sound, move and remove a cut, correct sync and change microphones. The check edits a shot two levels deep and compares the picture and both audio channels in two exports, one from inside the shot and one after reopening the project.
 
 Run `./experiments/blood-editor/record --release --verify-tempo` to sync two cameras five frames apart, cut between them, replace a shot and edit linked speed points. The check switches cameras by keyboard and mouse during playback, samples both moving tiles and Program, then checks the exported frames and uninterrupted stereo against the sources. It also tests Undo, Redo and reopening the saved cut. Exports at half and double speed use two tones with changing levels to check pitch and timing. The ramp and reverse checks compare pictures with source frames, measure silence inside each hold and check both tones in sampled sections before and after it.
+
+Run `./experiments/blood-editor/record --release --verify-matte` for a two-layer composite. The check reads Program pixels, edits both mask shapes, samples the screen color behind a mask, exercises Undo and Redo, reopens the project and checks all 80 frames in the exported movie.
 
 Run `./experiments/blood-editor/record --release --verify-finishing` to edit two overlapping solid colors. The check changes the transition and exposure, cancels a drag, undoes and redoes a grade, types a multiline title and restyles a caption. It reopens the saved project, exports from that session and checks the decoded colors and text placement.
 

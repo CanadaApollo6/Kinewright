@@ -5,10 +5,11 @@ extern service Jobs {
     fn percent() -> u64 = "kw_export_percent"
     fn cancel() = "kw_cancel_job"
     fn poll(mut marks: [i64]) -> u64 = "kw_poll_job"
+    fn pick_key(x: f32, y: f32) -> u64 = "kw_pick_key"
     fn match_sound(marks: [i64]) -> u64 = "kw_match_sound"
 }
 
-@derive(Copy, Eq) enum Job { Idle, Importing, Matching, Exporting(u64), Stopping(u64) }
+@derive(Copy, Eq) enum Job { Idle, Importing, Matching, Sampling, Exporting(u64), Stopping(u64) }
 
 fn can_export(s: Editor) -> bool {
     (s.duration > 0 || s.shot_depth > 0) && s.job == .Idle && s.gesture == .Idle && !s.closing && !s.recovery
@@ -36,11 +37,13 @@ fn poll_job(mut s: Editor) -> bool needs { Jobs, Media, Editing, Library } {
             s.bin.takes.set(i, take) ?? ()
         }
     }
+    let sampled = s.job == .Sampling
     let imported = s.job == .Importing
     if s.job is .Exporting(_) || s.job is .Stopping(_) { s.closing = false }
     s.job = .Idle
     s.refused = result == 2
     s.notice = if imported && result == 3 { "" } else { label(Media.clips() + 1) }
+    if sampled && result == 1 { finish_setting(mut s, true) }
     if imported && result == 1 {
         let first = s.bin.assets.len()
         refresh(mut s)

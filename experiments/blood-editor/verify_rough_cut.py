@@ -233,6 +233,10 @@ def edit(ui, path, mode):
         expect(result, "Return", timeout=60)
         ui.wait(lambda ws: chooser not in ws and not ui.save_dialogs(ws, title), "Dialog remained open")
 
+    if mode == "matte":
+        from verify_matte import matte
+        matte(ui, key, expect, path)
+        return
     if mode == "refine":
         from verify_refine import refine
         refine(ui, key, expect, choose, path)
@@ -341,6 +345,12 @@ if __name__ == "__main__":
         prepare(project.parent, sys.argv[1])
     elif sys.argv[1:] == ["check"]:
         check(project)
+    elif sys.argv[1:] == ["prepare-matte"]:
+        from verify_matte import prepare
+        prepare(project)
+    elif sys.argv[1:] == ["matte-check"]:
+        from verify_matte import check_movie
+        check_movie(project.with_name("master.mp4"))
     elif sys.argv[1:] == ["refine-check"]:
         from verify_refine import check_export
         check_export(project.parent)
@@ -350,7 +360,7 @@ if __name__ == "__main__":
     elif sys.argv[1:] == ["finish-check"]:
         from verify_finishing import check_movie
         check_movie(project.with_name("master.mp4"))
-    elif sys.argv[1:] in (["refine"], ["tempo"], ["finish"], ["finish-export"], ["edit"], ["projects"], ["recover"], ["close"]):
+    elif sys.argv[1:] in (["matte"], ["refine"], ["tempo"], ["finish"], ["finish-export"], ["edit"], ["projects"], ["recover"], ["close"]):
         ui = Display()
         try:
             if sys.argv[1] != "close":

@@ -1,11 +1,20 @@
-use std::{fs, io::ErrorKind, path::PathBuf};
+use std::{fs, io::ErrorKind, path::PathBuf, sync::Arc};
 
-use crate::{Player, import::Import, matching::Matching, movie::Movie};
+use crate::{
+    Player, import::Import, matching::Matching, movie::Movie, pick::KeySample, with_player,
+};
+use kinewright_core::{ClipId, Document, TimeCode};
 
 pub(super) enum Job {
     Import(Import),
     Export(Movie),
     Match(Matching),
+    Sample {
+        job: KeySample,
+        document: Arc<Document>,
+        clip: ClipId,
+        at: TimeCode,
+    },
 }
 
 impl Job {
@@ -14,6 +23,7 @@ impl Job {
             Self::Import(job) => job.cancel(),
             Self::Export(job) => job.cancel(),
             Self::Match(job) => job.cancel(),
+            Self::Sample { job, .. } => job.cancel(),
         }
     }
 
@@ -23,6 +33,7 @@ impl Job {
             Self::Import(job) => drop(job.finish()),
             Self::Export(job) => drop(job.finish()),
             Self::Match(job) => drop(job.finish()),
+            Self::Sample { job, .. } => drop(job.finish()),
         }
     }
 
@@ -31,6 +42,7 @@ impl Job {
             Self::Import(job) => job.finished(),
             Self::Export(job) => job.finished(),
             Self::Match(job) => job.finished(),
+            Self::Sample { job, .. } => job.finished(),
         }
     }
 }
@@ -107,6 +119,45 @@ impl Player {
         2
     }
 
+    fn sample_error(&mut self, error: String) -> u64 {
+        self.notice = error;
+        eprintln!("Key sample failed: {}", self.notice);
+        2
+    }
+
+    fn finish_sample(
+        &mut self,
+        job: KeySample,
+        document: &Arc<Document>,
+        clip: ClipId,
+        at: TimeCode,
+    ) -> Result<Option<[u8; 3]>, String> {
+        let Some(rgb) = job.finish()? else {
+            return Ok(None);
+        };
+        if self.source.is_some()
+            || self.playing
+            || !Arc::ptr_eq(document, self.timeline.document())
+            || self.timeline.inspected() != Some(clip)
+            || self.playhead_frame() != at
+        {
+            return Err("Selection changed".into());
+        }
+        let mut values = self
+            .timeline
+            .matte_values(true)
+            .ok_or("Chroma key unavailable")?;
+        let before = values;
+        values[0] = 1;
+        values[1..4].copy_from_slice(&rgb.map(i64::from));
+        if before != values
+            && !self.change_at(Self::program_position, |t| t.set_matte(true, values))
+        {
+            return Err(self.notice.clone());
+        }
+        Ok(Some(rgb))
+    }
+
     pub fn poll_job(&mut self, marks: &mut [i64]) -> u64 {
         let Some(job) = self.job.take_if(|job| job.finished()) else {
             return 0;
@@ -114,6 +165,23 @@ impl Player {
         let movie = match job {
             Job::Import(import) => return self.finish_import(import),
             Job::Export(movie) => movie,
+            Job::Sample {
+                job,
+                document,
+                clip,
+                at,
+            } => {
+                let result = self.finish_sample(job, &document, clip, at);
+                self.notice.clear();
+                return match result {
+                    Ok(Some(rgb)) => {
+                        eprintln!("Sampled key {rgb:?}");
+                        1
+                    }
+                    Ok(None) => 3,
+                    Err(error) => self.sample_error(error),
+                };
+            }
             Job::Match(job) => {
                 return match job.finish() {
                     Ok(Some(result)) if result.len() == marks.len() => {
@@ -193,6 +261,36 @@ unsafe extern "C" fn kw_match_sound(ptr: *const i64, len: u64) -> u64 {
                 1
             }
             Err(e) => p.match_error(e),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn kw_pick_key(x: f32, y: f32) -> u64 {
+    with_player(|p| {
+        if p.playing || p.failed || !p.can_preview() {
+            return p.sample_error("Pause on a ready frame".into());
+        }
+        let Some(clip) = p
+            .timeline
+            .inspected()
+            .filter(|_| p.timeline.matte_values(true).is_some())
+        else {
+            return p.sample_error("Chroma key unavailable".into());
+        };
+        let document = p.timeline.document().clone();
+        let at = p.playhead_frame();
+        match KeySample::begin(p.media.clone(), document.clone(), clip, at, x, y) {
+            Ok(job) => {
+                p.job = Some(Job::Sample {
+                    job,
+                    document,
+                    clip,
+                    at,
+                });
+                1
+            }
+            Err(error) => p.sample_error(error),
         }
     })
 }

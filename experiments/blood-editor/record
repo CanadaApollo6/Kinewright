@@ -17,7 +17,7 @@ if [[ ${1:-} == --release ]]; then
 fi
 verify=
 measure=0
-if [[ ${1:-} == --verify || ${1:-} == --verify-refine || ${1:-} == --verify-tempo || ${1:-} == --verify-finishing || ${1:-} == --verify-edits || ${1:-} == --verify-rough-cut || ${1:-} == --verify-projects ]]; then
+if [[ ${1:-} == --verify || ${1:-} == --verify-matte || ${1:-} == --verify-refine || ${1:-} == --verify-tempo || ${1:-} == --verify-finishing || ${1:-} == --verify-edits || ${1:-} == --verify-rough-cut || ${1:-} == --verify-projects ]]; then
     verify=$1
     shift
 elif [[ ${1:-} == --measure ]]; then
@@ -28,7 +28,7 @@ elif [[ ${1:-} == --measure ]]; then
     measure=$2
     shift 2
 fi
-if [[ $verify == --verify-refine || $verify == --verify-tempo || $verify == --verify-finishing || $verify == --verify-edits || $verify == --verify-rough-cut || $verify == --verify-projects ]]; then
+if [[ $verify == --verify-* ]]; then
     if (( $# )); then
         echo "Usage: $0 [--release] $verify" >&2
         exit 2
@@ -131,7 +131,7 @@ close_player() {
     python3 "$rough" close
     wait "$pid"
     if grep -q 'Playback error:' "$log"; then exit 1; fi
-    if [[ $verify == --verify-rough-cut || $verify == --verify-projects || $verify == --verify-refine || $verify == --verify-tempo || $verify == --verify-finishing || $verify == --verify-edits ]]; then
+    if [[ $verify == --verify-* ]]; then
         if grep -F 'Audio output stream failed. Reopening at frame ' "$log" >&2; then exit 1; fi
     fi
     if [[ "$KINEWRIGHT_DECODER" == smear ]]; then
@@ -144,10 +144,14 @@ project=$2
 log=player.log
 rough=$(dirname "$1")/verify_rough_cut.py
 verify=$3
-if [[ $3 == --verify-rough-cut || $3 == --verify-projects || $3 == --verify-finishing || $3 == --verify-tempo || $3 == --verify-refine ]]; then
+if [[ $3 == --verify-matte || $3 == --verify-rough-cut || $3 == --verify-projects || $3 == --verify-finishing || $3 == --verify-tempo || $3 == --verify-refine ]]; then
     export XDG_CURRENT_DESKTOP=gtk GDK_BACKEND=x11 NO_AT_BRIDGE=1 GSETTINGS_BACKEND=memory
     dbus-update-activation-environment DISPLAY XDG_CURRENT_DESKTOP GDK_BACKEND NO_AT_BRIDGE GSETTINGS_BACKEND
-    if [[ $3 == --verify-finishing ]]; then
+    if [[ $3 == --verify-matte ]]; then
+        python3 "$rough" prepare-matte
+        sha256sum /out/source.mp4 > originals
+        start_player
+    elif [[ $3 == --verify-finishing ]]; then
         python3 "$(dirname "$1")/verify_edits.py" solids "$project"
         start_player
         python3 "$rough" finish
@@ -160,7 +164,7 @@ if [[ $3 == --verify-rough-cut || $3 == --verify-projects || $3 == --verify-fini
         sha256sum /out/{A,B}.mp4 > originals
         start_player --new /out/A.mp4 /out/B.mp4
     fi
-    if [[ $3 == --verify-finishing || $3 == --verify-tempo || $3 == --verify-refine ]]; then
+    if [[ $3 == --verify-matte || $3 == --verify-finishing || $3 == --verify-tempo || $3 == --verify-refine ]]; then
         if [[ $3 != --verify-finishing ]]; then python3 "$rough" "${3#--verify-}"; fi
         close_player
         sha256sum "$project" >> originals

@@ -10,6 +10,7 @@ mod matching;
 mod monitors;
 mod movie;
 mod painter;
+mod pick;
 mod picture;
 mod placement;
 mod projects;

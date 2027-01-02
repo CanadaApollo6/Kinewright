@@ -132,7 +132,7 @@ extern "C" fn kw_preview_grade(field: u64, value: i64) -> u64 {
     }) as u64
 }
 
-fn apply_grade(action: impl FnOnce(&mut Timeline) -> Result<(), String>) -> u64 {
+fn apply_setting(action: impl FnOnce(&mut Timeline) -> Result<(), String>) -> u64 {
     with_player(|p| {
         if p.source.is_some() || p.job.is_some() {
             return false;
@@ -145,10 +145,69 @@ fn apply_grade(action: impl FnOnce(&mut Timeline) -> Result<(), String>) -> u64 
 
 #[unsafe(no_mangle)]
 extern "C" fn kw_grade(field: u64, value: i64) -> u64 {
-    apply_grade(|t| t.set_grade(field, value))
+    apply_setting(|t| t.set_grade(field, value))
 }
 
 #[unsafe(no_mangle)]
 extern "C" fn kw_reset_grade() -> u64 {
-    apply_grade(Timeline::reset_grade)
+    apply_setting(Timeline::reset_grade)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kw_matte_values(key: u64, dst: *mut i64, len: u64) -> u64 {
+    if key > 1 || dst.is_null() || !dst.is_aligned() || len != 7 {
+        return 0;
+    }
+    let Some(values) = with_player(|p| p.timeline.matte_values(key == 1)) else {
+        return 0;
+    };
+    unsafe { dst.cast::<[i64; 7]>().write(values) };
+    1
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kw_matte(key: u64, preview: u64, src: *const i64, len: u64) -> u64 {
+    if key > 1 || preview > 1 || src.is_null() || !src.is_aligned() || len != 7 {
+        return 0;
+    }
+    let values = unsafe { src.cast::<[i64; 7]>().read() };
+    if preview == 0 {
+        return apply_setting(|t| t.set_matte(key == 1, values));
+    }
+    with_player(|p| {
+        if !p.can_preview() {
+            return false;
+        }
+        let Ok(doc) = p.timeline.preview_matte(key == 1, values) else {
+            return false;
+        };
+        p.show_adjustment(doc);
+        true
+    }) as u64
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kw_mask_placement(dst: *mut f32, len: u64) -> u64 {
+    if dst.is_null() || !dst.is_aligned() || len != 6 {
+        return 0;
+    }
+    let placement = with_player(|p| {
+        let doc = p.timeline.document();
+        let clip = doc.clip(p.timeline.inspected()?)?;
+        let at = p.playhead_frame();
+        let local = at.checked_sub(clip.timeline_start)?;
+        if local < TimeCode::ZERO || local >= doc.clip_duration(clip).ok()? {
+            return None;
+        }
+        let own = kinewright_core::Placement::of(&clip.effects, local, doc.resolution);
+        let full = doc
+            .timeline()
+            .carrier(clip, at)
+            .map_or(own, |parent| parent.after(&own));
+        full.inverse()?;
+        Some(full.shares(doc.resolution).map(|x| x as f32))
+    });
+    let Some(rows) = placement else { return 0 };
+    unsafe { dst.cast::<[f32; 6]>().write(rows) };
+    1
 }
