@@ -1,0 +1,41 @@
+namespace dock
+
+@derive(Copy, Eq) enum ShotAction { Nest, Open, Parent, BreakApart }
+
+fn shot_input(mut s: Editor, action: ShotAction) needs { Media, Editing, Library } {
+    if s.source { show_program(mut s) }
+    let code: u64 = match action {
+        .Nest => 0
+        .Open => 1
+        .Parent => 2
+        .BreakApart => 3
+    }
+    let result = Editing.shot(code)
+    if result == 1 && (action == .Open || action == .Parent) {
+        s.viewport = .Fit
+        s.inspector.shown = false
+        s.bin.shown = false
+        s.mixer = false
+        s.finish.tab = .Shots
+    }
+    finish_edit(mut s, result)
+}
+
+fn shot_panel(s: Editor, mut v: ui.View<Msg>) {
+    let count = 0u64
+    for c in s.segments { if c.picked { count += 1 } }
+    v.row("nest", ui.Box { h: .Fixed(40.0), align: .Center, gap: 6.0 }) { mut v =>
+        tool(mut v, "make", "Nest selection", count > 0, .Shot(.Nest))
+        if count > 1 { words(mut v, "count", "$count clips", 12.0, ui.FACE_MONO, DIM) }
+    }
+    v.row("shot", ui.Box { h: .Fixed(36.0), align: .Center, gap: 6.0 }) { mut v =>
+        tool(mut v, "open", "Open shot", s.shot_selected, .Shot(.Open))
+        tool(mut v, "break", "Break apart", s.shot_selected, .Shot(.BreakApart))
+    }
+    if s.shot_depth > 0 {
+        v.row("path", ui.Box { h: .Fixed(40.0), align: .Center, gap: 8.0 }) { mut v =>
+            button(mut v, "up", if s.shot_depth == 1 { "↑ Timeline" } else { "↑ Parent" }, false, false, .Shot(.Parent))
+            words(mut v, "active", ui.tokens.fit(s.shot_name, 21, .Middle), 12.0, ui.FACE_SEMIBOLD, MINT)
+        }
+    }
+}

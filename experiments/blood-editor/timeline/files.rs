@@ -101,7 +101,7 @@ impl Timeline {
 
     fn adopt(&mut self, source: BundleWriteAdmission) {
         self.source = source;
-        self.saved = self.document().clone();
+        self.saved = self.root_document().clone();
         if let Err(error) = self.discard_recovery() {
             eprintln!("Could not remove the recovery file: {error}");
         }
@@ -139,7 +139,7 @@ impl Timeline {
         companions.sidecar_suspended |=
             !sidecar_path_for_project(Some(path)).is_some_and(|file| file.exists());
         let report = save_headless(
-            self.document(),
+            self.root_document(),
             &self.source,
             path,
             None,
@@ -180,7 +180,7 @@ impl Timeline {
                 Err(e) => return Err(e.to_string()),
             }
         }
-        let bytes = serialize_project_document(self.document()).map_err(|e| e.to_string())?;
+        let bytes = serialize_project_document(self.root_document()).map_err(|e| e.to_string())?;
         let mode = self
             .path()
             .and_then(|source| fs::metadata(source).ok())

@@ -20,3 +20,13 @@ test "color drags count new motion at the current precision and clamp at both st
     let tint = ColorDrag { index: 2, x: 0.0, base: 0, target: 0, submitted: 0 }
     assert slide_color(slide_color(tint, 7.0, true), 10.0, true).target == 1
 }
+
+test "matching sound moves selected source marks and only clears conflicting outs" {
+    let take = Take { picked: true, start: 2, cursor: 6, end: 50, video: 1, audio: 2 }
+    let synced = sync_mark(take, 18)
+    assert synced.start == 18 && synced.cursor == 18 && synced.end == 50
+    assert synced.video == 1 && synced.audio == 2 && synced.picked
+    assert sync_mark(take, 50).end == 0
+    let marks = sync_marks(Bin { takes: [synced, Take { start: 7 }, sync_mark(take, 0)] })
+    assert marks.len() == 3 && marks[0] == 18 && marks[1] == -1 && marks[2] == 0
+}

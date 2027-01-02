@@ -244,7 +244,7 @@ impl Timeline {
             return Ok(false);
         }
         if let Some(last) = &self.recovery
-            && last.document == *self.document()
+            && last.document == *self.root_document()
         {
             return Ok(false);
         }
@@ -252,7 +252,7 @@ impl Timeline {
         sync_folder(&held.path);
         self.recovery = Some(Snapshot {
             held,
-            document: self.document().clone(),
+            document: self.root_document().clone(),
         });
         Ok(true)
     }
@@ -268,7 +268,7 @@ impl Timeline {
     }
 
     fn write_recovery(&self, directory: &Path) -> io::Result<Held> {
-        let edited = serialize_project_document(self.document()).map_err(io::Error::other)?;
+        let edited = serialize_project_document(self.root_document()).map_err(io::Error::other)?;
         let current = self.recovery.as_ref().map(|last| last.held.path.as_path());
         let directory = current.and_then(Path::parent).unwrap_or(directory);
         fs::DirBuilder::new()

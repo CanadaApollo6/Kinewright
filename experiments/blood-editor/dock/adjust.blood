@@ -73,6 +73,7 @@ fn available(s: Editor, section: Section) -> bool {
 }
 
 fn read_inspector(mut s: Editor) needs { Editing } {
+    s.shot_selected = s.selected != 0 && Editing.shot_selected() == 1
     read_finishing(mut s)
     s.inspector.values = []
     s.inspector.keys = []

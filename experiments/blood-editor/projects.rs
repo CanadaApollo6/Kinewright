@@ -36,7 +36,7 @@ impl Draft {
         Self {
             pending: None,
             directory: timeline::recovery_directory(),
-            current: timeline.document().clone(),
+            current: timeline.root_document().clone(),
             next_check: Instant::now() + Duration::from_secs(2),
         }
     }
@@ -67,7 +67,7 @@ impl Player {
             return 0;
         }
         self.draft.next_check = now + Duration::from_secs(2);
-        if Arc::ptr_eq(&self.draft.current, self.timeline.document()) {
+        if Arc::ptr_eq(&self.draft.current, self.timeline.root_document()) {
             return 0;
         }
         let result = match &self.draft.directory {
@@ -76,7 +76,7 @@ impl Player {
         };
         match result {
             Ok(wrote) => {
-                self.draft.current = self.timeline.document().clone();
+                self.draft.current = self.timeline.root_document().clone();
                 u64::from(wrote)
             }
             Err(error) => {

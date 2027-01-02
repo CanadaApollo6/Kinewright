@@ -252,3 +252,85 @@ extern "C" fn kw_switch_camera(at: u64, number: u64, whole: u64) -> u64 {
         true
     }) as u64
 }
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kw_camera_members(at: u64, dst: *mut i64, len: u64) -> u64 {
+    with_player(|p| {
+        let doc = p.timeline.document();
+        let at = TimeCode(at as i64);
+        let Some(set) = angles_at(doc, at) else {
+            return 0;
+        };
+        let Some(group) = doc.catalog.sync_groups.iter().find(|g| g.id == set.group) else {
+            return 0;
+        };
+        let sound = p.timeline.camera_sound_at(at);
+        let mut members = Vec::with_capacity(3 * group.members.len());
+        for member in &group.members {
+            let Some(index) = doc.media_pool.iter().position(|a| a.id == member.asset) else {
+                return 0;
+            };
+            members.extend([
+                index as i64,
+                member.offset.0,
+                i64::from(sound == Some(member.asset)),
+            ]);
+        }
+        unsafe { write_values(dst, len, &members) }
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn kw_adjust_camera(at: u64, index: u64, delta: i64) -> u64 {
+    with_player(|p| {
+        if p.job.is_some()
+            || p.source.is_some()
+            || at >= p.program_end() as u64
+            || !(-1..=1).contains(&delta)
+        {
+            return false;
+        }
+        let Some(asset) = p
+            .timeline
+            .document()
+            .media_pool
+            .get(index as usize)
+            .map(|a| a.id)
+        else {
+            return false;
+        };
+        let at = TimeCode(at as i64);
+        p.change_at(
+            |_| at.0,
+            |t| {
+                if delta == 0 {
+                    t.camera_sound(at, asset)
+                } else {
+                    t.step_camera(at, asset, delta)
+                }
+            },
+        )
+    }) as u64
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn kw_refine_switch(at: u64, delta: i64) -> u64 {
+    with_player(|p| {
+        if p.job.is_some()
+            || p.source.is_some()
+            || at >= p.program_end() as u64
+            || !(-1..=1).contains(&delta)
+        {
+            return false;
+        }
+        let target = std::cell::Cell::new(at as i64);
+        p.change_at(
+            |_| target.get(),
+            |t| {
+                let time = t.refine_switch(TimeCode(at as i64), delta)?;
+                target.set(time.0);
+                Ok(())
+            },
+        )
+    }) as u64
+}

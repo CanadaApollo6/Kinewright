@@ -45,6 +45,12 @@ extern service Media {
 extern service Editing {
     fn speed_state(samples: u64, mut dst: [i64]) -> u64 = "kw_speed_state"
     fn speed_edit(action: u64, key: u64, delta: i64, value: i64) -> u64 = "kw_speed_edit"
+    fn shot_depth() -> u64 = "kw_shot_depth"
+    fn shot_selected() -> u64 = "kw_shot_selected"
+    fn shot(action: u64) -> u64 = "kw_shot"
+    fn camera_members(at: u64, mut dst: [i64]) -> u64 = "kw_camera_members"
+    fn adjust_camera(at: u64, asset: u64, delta: i64) -> u64 = "kw_adjust_camera"
+    fn refine_switch(at: u64, delta: i64) -> u64 = "kw_refine_switch"
     fn camera_choices(at: u64, mut dst: [u64]) -> u64 = "kw_camera_choices"
     fn sync_cameras(picture: u64, sound: u64, marks: [i64]) -> u64 = "kw_sync_cameras"
     fn switch_camera(at: u64, number: u64, whole: u64) -> u64 = "kw_switch_camera"
@@ -118,7 +124,7 @@ extern service Projects {
     Delete, RippleDelete, Cut, Copy, Paste, Append, AddMarker, RemoveMarker, Undo, Redo
 }
 enum Msg {
-    EditPanel, Camera(CameraAction), Rate(RateAction), GrabSpeed(SpeedDrag), DragSpeed(ui.canvas.Pt, bool),
+    EditPanel, Shot(ShotAction), Camera(CameraAction), Rate(RateAction), GrabSpeed(SpeedDrag), DragSpeed(ui.canvas.Pt, bool),
     Finish, FinishPage(FinishTab), Compose(TextMode), Typed(u64, str), AddLine, RemoveLine(u64), Write, TextLength(i64),
     StyleText(u64, u64), Transition(u64, u64), Look(u64, i64), ResetLook,
     GrabColor(u64, f32), ChangeColor(f32, bool, bool)
@@ -161,6 +167,9 @@ struct Editor {
     rows: Vec<Lane> = []
     mixer: bool = false
     speed: SpeedPanel = SpeedPanel {}
+    shot_depth: u64 = 0
+    shot_name: str = ""
+    shot_selected: bool = false
     cameras: Cameras = Cameras {}
     finish: Finishing = Finishing {}
     track_page: u64 = 0
@@ -345,7 +354,14 @@ fn refresh(mut s: Editor) needs { Media, Editing, Library } {
     s.playing = false
     s.failed = false
     s.at = Media.position()
-    update_tracks(mut s)
+    let depth = Editing.shot_depth()
+    if depth != s.shot_depth {
+        s.viewport = .Fit
+        s.track_page = 0
+        s.rows = read_tracks()
+    } else { update_tracks(mut s) }
+    s.shot_depth = depth
+    s.shot_name = if depth > 0 { label(Media.clips() + 2) } else { "" }
     refresh_bin(mut s)
     s.width = Media.width()
     s.height = Media.height()
@@ -497,6 +513,7 @@ fn dispatch(mut s: Editor, msg: Msg) -> bool needs { Media, Editing, Projects, L
     }
     match msg {
         .EditPanel => open_finish(mut s, if editing_tab(s.finish.tab) { .Closed } else { .Speed })
+        .Shot(action) => shot_input(mut s, action)
         .Camera(action) => camera_input(mut s, action)
         .Rate(action) => change_rate(mut s, action)
         .GrabSpeed(grab) => {
@@ -780,7 +797,7 @@ fn run() -> u8 needs { Media, Editing, Projects, Library, Jobs, ui.WindowHost } 
             }
             if ev.get(i).kind == ui.engine.EV_QUIT && s.job != .Idle {
                 if s.job is .Stopping(_) { continue }
-                if s.job == .Importing { Jobs.cancel() }
+                if s.job == .Importing || s.job == .Matching { Jobs.cancel() }
                 else {
                     s.closing = true
                     w.invalidate()
@@ -811,7 +828,7 @@ fn run() -> u8 needs { Media, Editing, Projects, Library, Jobs, ui.WindowHost } 
                 if msg is .Save || msg is .SaveAs || msg is .Switch(_) || msg is .Discard || msg is .Recovery(_) || msg is .Files || msg is .Cancel { break }
                 if msg is .EditPanel || msg is .Camera(_) || msg is .Rate(_) || msg is .GrabSpeed(_) || msg is .DragSpeed(_, true) { break }
                 if s.at != at && editing_tab(s.finish.tab) { break }
-                if msg is .Finish || msg is .FinishPage(_) || msg is .Compose(_) || msg is .Write
+                if msg is .Shot(_) || msg is .Finish || msg is .FinishPage(_) || msg is .Compose(_) || msg is .Write
                     || msg is .AddLine || msg is .RemoveLine(_) || msg is .TextLength(_) || msg is .StyleText(_, _) || msg is .Transition(_, _)
                     || msg is .ChangeColor(_, _, true) || msg is .Look(_, _) || msg is .ResetLook { break }
                 if inspecting != s.inspector.shown || s.selected != selected || source != s.source || viewport != s.viewport
@@ -847,7 +864,7 @@ fn run() -> u8 needs { Media, Editing, Projects, Library, Jobs, ui.WindowHost } 
             set_frame(mut s, at); s.playing = playing; s.failed = failed
             w.invalidate()
         }
-        let views = Media.camera_views(if s.finish.tab == .Cameras && !s.cameras.retimed { 1u64 } else { 0u64 })
+        let views = Media.camera_views(if s.finish.tab == .Cameras && !s.cameras.refining && !s.cameras.retimed { 1u64 } else { 0u64 })
         if views != 0 {
             for i in 0u64..9u64 {
                 if views % 2 == 1 {

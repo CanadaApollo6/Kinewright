@@ -56,9 +56,9 @@ impl Timeline {
     }
 
     pub(super) fn check_locks(&self, after: &Document) -> Result<(), String> {
-        for track in &self.document().tracks {
+        for track in self.document().every_track() {
             if self.locked.contains(&track.id)
-                && after.tracks.iter().find(|other| other.id == track.id) != Some(track)
+                && after.every_track().find(|other| other.id == track.id) != Some(track)
             {
                 return Err("Track is locked".into());
             }

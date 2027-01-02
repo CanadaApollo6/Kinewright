@@ -82,8 +82,8 @@ fn tools(s: Editor, mut v: ui.View<Msg>, width: f32) {
     let style = v.style(ui.Style { bg: .Some(ink(0x15161B)), pad: ui.Insets.xy(18.0, 0.0) })
     v.row("tools", ui.Box { style, h: .Fixed(44.0), gap: 6.0, align: .Center }) { mut v =>
         let save = "Save"
-        if s.job == .Importing {
-            words(mut v, "busy", "Importing…", 13.0, ui.FACE_SEMIBOLD, MINT)
+        if s.job == .Importing || s.job == .Matching {
+            words(mut v, "busy", if s.job == .Matching { "Matching sound…" } else { "Importing…" }, 13.0, ui.FACE_SEMIBOLD, MINT)
             v.spacer("gap", .Fill, .Fixed(1.0))
             button(mut v, "cancel", "Cancel", false, false, .StopJob)
         } else if s.closing {
@@ -140,7 +140,10 @@ fn header(s: Editor, mut v: ui.View<Msg>, width: f32) {
         let available = !s.closing && !s.recovery && s.job == .Idle
         if available { button(mut v, "files", "File", s.files, false, .Files) }
         if s.dirty { words(mut v, "changed", "●", 10.0, ui.FACE_MEDIUM, MINT) }
-        let message = if s.notice == "" { s.project } else { s.notice }
+        if available && s.shot_depth > 0 {
+            button(mut v, "parent", if s.shot_depth == 1 { "↑ Timeline" } else { "↑ Parent" }, true, false, .Shot(.Parent))
+        }
+        let message = if s.notice != "" { s.notice } else if s.shot_depth > 0 { s.shot_name } else { s.project }
         let tone = if s.notice == "" { INK } else if s.refused { 0xFFB59Eu32 } else { MINT }
         v.row("project", ui.Box { w: .Fill, h: .Fill, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
             words(mut v, "name", message, 13.0, ui.FACE_MEDIUM, tone)
@@ -438,7 +441,7 @@ fn draw(s: Editor, mut v: ui.View<Msg>) {
     v.col("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ink(RAIL)) }) }) { mut v =>
         v.key(.Char { ch: 'r' }, ui.Mods {}, .FinishPage(.Speed))
         v.key(.Char { ch: 'c' }, ui.Mods {}, .FinishPage(.Cameras))
-        if s.finish.tab == .Cameras {
+        if s.finish.tab == .Cameras && !s.cameras.refining {
             for i in 1u64..10u64 {
                 v.key(.Char { ch: 48u32 + i.to_u32() }, ui.Mods {}, .Camera(.Switch(i)))
             }
@@ -498,6 +501,11 @@ fn draw(s: Editor, mut v: ui.View<Msg>) {
             v.key(.Char { ch: 'i' }, ui.Mods {}, .Apply(.TrimIn))
             v.key(.Char { ch: 'o' }, ui.Mods {}, .Apply(.TrimOut))
             v.key(.Char { ch: 'g' }, ui.Mods {}, .Apply(.MoveTo))
+            v.key(.Char { ch: 'g' }, ui.Mods { cmd: true }, .Shot(.Nest))
+            v.key(.Char { ch: 'g' }, ui.Mods { cmd: true, shift: true }, .Shot(.BreakApart))
+            v.key(.Char { ch: 'G' }, ui.Mods { cmd: true, shift: true }, .Shot(.BreakApart))
+            if s.shot_selected { v.key(.Enter, ui.Mods { cmd: true }, .Shot(.Open)) }
+            if s.shot_depth > 0 { v.key(.Up, ui.Mods { opt: true }, .Shot(.Parent)) }
             v.key(.Char { ch: ',' }, ui.Mods {}, .Apply(.Slip(.Earlier)))
             v.key(.Char { ch: '.' }, ui.Mods {}, .Apply(.Slip(.Later)))
             v.key(.Char { ch: '<' }, ui.Mods { shift: true }, .Apply(.Roll(.Earlier)))

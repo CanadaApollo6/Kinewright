@@ -1,9 +1,14 @@
+mod context;
+mod nudge;
+mod refine;
+mod sound;
+
 use std::collections::HashSet;
 
 use kinewright_core::{
-    AngleChange, AngleError, ClipId, MAIN_TIMELINE, MediaAsset, MediaKind, Operation, SyncGroup,
-    SyncGroupId, SyncGroupMember, TimeCode, TrackKind, angles_at, apply_batch, map_frames,
-    place_synced_set, plan_angle_switch,
+    AngleChange, AngleError, ClipId, MediaAsset, MediaKind, Operation, SyncGroup, SyncGroupId,
+    SyncGroupMember, TimeCode, TrackKind, angles_at, apply_batch, map_frames, place_synced_set,
+    plan_angle_switch,
 };
 
 use super::{NextSelection, Timeline};
@@ -63,10 +68,7 @@ impl Timeline {
         if sources.len() < 2 {
             return Err("Select at least 2 sources".into());
         }
-        let sync_fps = doc
-            .timelines()
-            .find(|timeline| timeline.id == MAIN_TIMELINE)
-            .map_or(doc.fps, |timeline| timeline.fps);
+        let sync_fps = crate::timeline::sync_rate(doc);
         let mut chosen = HashSet::with_capacity(sources.len());
         let mut planned = Vec::with_capacity(sources.len());
         let mut cameras = 0usize;
@@ -241,12 +243,18 @@ mod tests {
     };
     use kinewright_project::bundle::BundleWriteAdmission;
 
-    fn timeline(doc: Document) -> Timeline {
+    pub(super) fn timeline(doc: Document) -> Timeline {
         doc.validate().unwrap();
         Timeline::new(BundleWriteAdmission::new_document(), doc.into())
     }
 
-    fn asset(id: u64, name: &str, kind: MediaKind, fps: (u32, u32), frames: i64) -> MediaAsset {
+    pub(super) fn asset(
+        id: u64,
+        name: &str,
+        kind: MediaKind,
+        fps: (u32, u32),
+        frames: i64,
+    ) -> MediaAsset {
         MediaAsset {
             id: AssetId(id),
             name: name.into(),
@@ -256,6 +264,17 @@ mod tests {
             duration: TimeCode(frames),
             ..linked().media_pool.remove(0)
         }
+    }
+
+    pub(super) fn equal_rate_rig() -> Document {
+        let mut doc = linked();
+        doc.media_pool
+            .push(asset(2, "Side", MediaKind::Video, (60, 1), 300));
+        doc.media_pool
+            .push(asset(3, "Recorder", MediaKind::Audio, (60, 1), 480));
+        doc.media_pool
+            .push(asset(4, "Close", MediaKind::AudioVideo, (30, 1), 150));
+        doc
     }
 
     fn rig() -> Document {

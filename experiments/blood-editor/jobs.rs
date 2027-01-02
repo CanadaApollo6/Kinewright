@@ -1,10 +1,11 @@
 use std::{fs, io::ErrorKind, path::PathBuf};
 
-use crate::{Player, import::Import, movie::Movie};
+use crate::{Player, import::Import, matching::Matching, movie::Movie};
 
 pub(super) enum Job {
     Import(Import),
     Export(Movie),
+    Match(Matching),
 }
 
 impl Job {
@@ -12,6 +13,7 @@ impl Job {
         match self {
             Self::Import(job) => job.cancel(),
             Self::Export(job) => job.cancel(),
+            Self::Match(job) => job.cancel(),
         }
     }
 
@@ -20,6 +22,7 @@ impl Job {
         match self {
             Self::Import(job) => drop(job.finish()),
             Self::Export(job) => drop(job.finish()),
+            Self::Match(job) => drop(job.finish()),
         }
     }
 
@@ -27,6 +30,7 @@ impl Job {
         match self {
             Self::Import(job) => job.finished(),
             Self::Export(job) => job.finished(),
+            Self::Match(job) => job.finished(),
         }
     }
 }
@@ -57,7 +61,7 @@ fn destination(mut path: PathBuf) -> Result<PathBuf, String> {
 
 impl Player {
     pub fn export(&mut self) -> u64 {
-        if self.job.is_some() || self.program_end() <= 0 {
+        if self.job.is_some() || self.timeline.root_document().duration.0 <= 0 {
             return 0;
         }
         if self.playing {
@@ -76,7 +80,11 @@ impl Player {
             Err(error) => return self.export_error(error),
         };
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        match Movie::begin(self.media.clone(), self.timeline.document().clone(), path) {
+        match Movie::begin(
+            self.media.clone(),
+            self.timeline.root_document().clone(),
+            path,
+        ) {
             Ok(job) => {
                 self.job = Some(Job::Export(job));
                 eprintln!("Export started {name}");
@@ -93,13 +101,35 @@ impl Player {
         2
     }
 
-    pub fn poll_job(&mut self) -> u64 {
+    fn match_error(&mut self, error: String) -> u64 {
+        self.notice = error;
+        eprintln!("Sound match failed: {}", self.notice);
+        2
+    }
+
+    pub fn poll_job(&mut self, marks: &mut [i64]) -> u64 {
         let Some(job) = self.job.take_if(|job| job.finished()) else {
             return 0;
         };
         let movie = match job {
             Job::Import(import) => return self.finish_import(import),
             Job::Export(movie) => movie,
+            Job::Match(job) => {
+                return match job.finish() {
+                    Ok(Some(result)) if result.len() == marks.len() => {
+                        marks.copy_from_slice(&result);
+                        self.notice = "Sound matched".into();
+                        eprintln!("Sound matched {marks:?}");
+                        1
+                    }
+                    Ok(None) => {
+                        self.notice.clear();
+                        3
+                    }
+                    Ok(Some(_)) => self.match_error("Sources changed".into()),
+                    Err(error) => self.match_error(error),
+                };
+            }
         };
         match movie.finish() {
             Ok(Some(path)) => {
@@ -133,4 +163,34 @@ fn movie_names_preserve_the_selected_folder_and_require_a_free_mp4() {
     symlink("missing.mp4", &path).unwrap();
     assert!(destination(folder.join("my edit")).is_err());
     assert!(!folder.join("missing.mp4").exists());
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kw_match_sound(ptr: *const i64, len: u64) -> u64 {
+    crate::with_player(|p| {
+        if p.job.is_some()
+            || p.source.is_some()
+            || ptr.is_null()
+            || !ptr.is_aligned()
+            || len as usize != p.timeline.document().media_pool.len()
+        {
+            return 0;
+        }
+        let selected = unsafe { std::slice::from_raw_parts(ptr, len as usize) }
+            .iter()
+            .enumerate()
+            .filter_map(|(index, mark)| (*mark >= 0).then_some(index))
+            .collect::<Vec<_>>();
+        match Matching::begin(p.media.clone(), p.timeline.document().clone(), &selected) {
+            Ok(job) => {
+                if p.playing {
+                    p.seek(p.position);
+                }
+                p.job = Some(Job::Match(job));
+                p.notice.clear();
+                1
+            }
+            Err(e) => p.match_error(e),
+        }
+    })
 }

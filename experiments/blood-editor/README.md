@@ -78,6 +78,8 @@ To change which frames play inside a clip, select it and press **,** or **.** to
 | P | Show or hide the Inspector. |
 | R | Open Speed for the selected clip. |
 | C | Open Cameras at the playhead. |
+| Ctrl+G, Ctrl+Shift+G | Nest the selected clips in a shot or break a shot apart. |
+| Ctrl+Enter, Alt+Up | Open the selected shot or return to its parent. |
 | 1–9 | Choose an available angle in Cameras. |
 | Shift+Left, Shift+Right | Nudge the selected keys one frame while paused in Motion, Crop, Audio or Curve. With no keys selected, nudge the key at the playhead. |
 | [ and ], A | Select the previous or next file, then append the full file with Media open. |
@@ -120,13 +122,31 @@ Changing the speed of a linked picture also changes its linked audio timing. A l
 
 ## Cut between cameras
 
-1. Open each source in **Media**. Press **I** on a common event, such as a clap. Without a mark, Blood uses frame zero.
-2. Press **C** and open **Sync by In**. Pick at least two cameras with **+**. Choose one opening **Picture** and one **Sound** source. Sound can come from a camera or a separate recording.
+1. Press **C** and open **Sync**. Select at least two cameras with **+**. Choose an opening **Picture** and a **Sound** source. Sound can come from a camera or a separate recording.
+2. If all the recordings share audio, click **Match sound**. Check the resulting **In** frames before placement. If the match fails, the marks stay unchanged. For manual sync, open each recording in **Media** and press **I** on a common event, such as a clap.
 3. Click **Add to end**. The marks align the recordings. The first video and audio tracks get the opening angle and continuous sound, including footage before the marks.
 4. In **Cameras**, choose **Cut here**. Press **Space** to play, then click a preview or press **1–9** to switch pictures. The sound keeps playing. The editor uses the playback clock for the cut, even if a preview is a few frames behind. At mixed frame rates, the cut can snap to the nearest shared frame boundary. Undo removes one cut at a time.
 5. For an exact frame, pause and step to it before switching. **Whole shot** pauses playback and replaces the entire shot, including frames before and after the playhead.
 
-The highlighted tile shows the selected angle. Up to nine previews refresh at about six frames per second or slower, depending on decoding speed. **Gap** means that camera has no picture at this time. Switch angles before retiming a shot. An existing set can be reused with the same sources and relative offsets. To correct a new set, undo its placement and change the marks before adding it again.
+The highlighted tile shows the selected angle. Up to nine previews refresh at about six frames per second or slower, depending on decoding speed. **Gap** means that camera has no picture at this time. Switch angles before retiming a shot. An existing set can be reused with the same sources and relative offsets.
+
+### Refine a camera cut
+
+Place the playhead in the shot that starts at the cut. Open **Cameras → Refine**.
+
+- **Incoming cut** moves the boundary one frame at a time. **Remove** extends the preceding picture through this shot. Both edits leave the sound alone.
+- **Sync offset** moves a recording earlier or later. A complete recording moves on the timeline. Cut shots keep their boundaries and use different source frames. The camera needs enough footage on that side of the cut. A single offset step can span several timeline frames if the camera recorded at a lower frame rate.
+- **Sound** replaces the continuous recording for the take. A longer or shorter recording can change the project length. Blood refuses to overwrite other clips or discard edits to the sound.
+
+Use **Whole shot** to replace an angle. Each correction is one Undo step.
+
+## Edit a nested shot
+
+Select clips on one or more tracks, then choose **Edit → Shots → Nest selection** or press **Ctrl+G**. Select the new shot and press **Ctrl+Enter** to work on its internal timeline. You can nest another selection there.
+
+Press **Alt+Up** to return one level. **Break apart** puts the contents back on the parent timeline when the shot can be expanded safely. Undo follows edits across timelines. Opening a shot and returning to its parent add no history entries.
+
+Save, recovery and MP4 export always use the whole project. A saved project opens on the main timeline.
 
 ## Finish a cut
 
@@ -248,6 +268,8 @@ Build the fixture tools with `python3 scripts/build-ffmpeg.py --profile testgen`
 The check generates two H.264 sources with sound. It imports them with `--new`, plays the first shot through to the end, places the next shot with Overwrite, repeats the edit after Undo and inserts a middle shot. After Undo and Redo, it opens Source and exports the unsaved timeline through the GTK file chooser. It saves and reopens the project in Blood, then verifies the media fingerprints, frame ranges and linked tracks. It decodes `master.mp4` and checks the pictures and sound against the three selected source ranges. The test's paths under `/out` belong to its private filesystem.
 
 ### Verify editing
+
+Run `./experiments/blood-editor/record --release --verify-refine` to match two cameras by sound, move and remove a cut, correct sync and change microphones. The check edits a shot two levels deep and compares the picture and both audio channels in two exports, one from inside the shot and one after reopening the project.
 
 Run `./experiments/blood-editor/record --release --verify-tempo` to sync two cameras five frames apart, cut between them, replace a shot and edit linked speed points. The check switches cameras by keyboard and mouse during playback, samples both moving tiles and Program, then checks the exported frames and uninterrupted stereo against the sources. It also tests Undo, Redo and reopening the saved cut. Exports at half and double speed use two tones with changing levels to check pitch and timing. The ramp and reverse checks compare pictures with source frames, measure silence inside each hold and check both tones in sampled sections before and after it.
 

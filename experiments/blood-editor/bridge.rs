@@ -6,6 +6,7 @@ mod import;
 mod ingest;
 mod inspector;
 mod jobs;
+mod matching;
 mod monitors;
 mod movie;
 mod painter;
@@ -13,6 +14,7 @@ mod picture;
 mod placement;
 mod projects;
 mod relink;
+mod shots;
 mod source;
 mod surface;
 mod tempo;
@@ -235,8 +237,13 @@ impl Player {
         position: impl FnOnce(&Self) -> i64,
         action: impl FnOnce(&mut Timeline) -> Result<(), String>,
     ) -> bool {
+        let before = self.timeline.document().timeline_id();
         if !self.attempt(action) {
             return false;
+        }
+        if before != self.timeline.document().timeline_id() {
+            self.cameras.reset();
+            self.waves.clear_preview();
         }
         let at = position(self);
         self.source = None;
@@ -1195,7 +1202,22 @@ query!(
         _ => 0,
     }
 );
-query!(kw_poll_job, p, p.poll_job());
+#[unsafe(no_mangle)]
+unsafe extern "C" fn kw_poll_job(dst: *mut i64, len: u64) -> u64 {
+    with_player(|p| {
+        let marks = if len == 0 {
+            &mut [][..]
+        } else if !dst.is_null()
+            && dst.is_aligned()
+            && len as usize == p.timeline.document().media_pool.len()
+        {
+            unsafe { std::slice::from_raw_parts_mut(dst, len as usize) }
+        } else {
+            return 0;
+        };
+        p.poll_job(marks)
+    })
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kw_cancel_job() {
@@ -1329,6 +1351,9 @@ unsafe extern "C" fn kw_label(index: u64, dst: *mut u8, len: u64) -> u64 {
             &p.name
         } else if index == p.timeline.segments.len() as u64 + 1 {
             &p.notice
+        } else if index == p.timeline.segments.len() as u64 + 2 {
+            let doc = p.timeline.document();
+            doc.composite_name(doc.timeline_id()).unwrap_or("Timeline")
         } else {
             let Some(c) = p.timeline.segments.get((index - 1) as usize) else {
                 return 0;

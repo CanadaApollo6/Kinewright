@@ -3,6 +3,7 @@ mod files;
 mod grade;
 mod lettering;
 mod recovery;
+mod shots;
 mod speed;
 mod tracks;
 mod transitions;
@@ -13,8 +14,8 @@ use std::{
 };
 
 use kinewright_core::{
-    AssetId, Clip, ClipContent, ClipId, Command, Document, KeyframeInterpolation,
-    MARKER_COLOR_TOKEN_COUNT, Marker, MarkerId, Operation, TimeCode,
+    AssetId, Clip, ClipContent, ClipId, Command, Document, KeyframeInterpolation, MAIN_TIMELINE,
+    MARKER_COLOR_TOKEN_COUNT, Marker, MarkerId, Operation, Rational, TimeCode,
     undo::{Error, History, RetentionPolicy, RoleBounds},
 };
 use kinewright_project::bundle::BundleWriteAdmission;
@@ -38,6 +39,12 @@ pub(super) struct Segment {
     pub name: String,
 }
 
+pub(crate) fn sync_rate(doc: &Document) -> Rational {
+    doc.timelines()
+        .find(|timeline| timeline.id == MAIN_TIMELINE)
+        .map_or(doc.fps, |timeline| timeline.fps)
+}
+
 fn video_clip(document: &Document, id: ClipId) -> Option<&Clip> {
     document
         .tracks
@@ -54,7 +61,9 @@ fn segments(document: &Document) -> Vec<Segment> {
         for clip in &track.clips {
             let name = match &clip.content {
                 ClipContent::Title(title) => title.text.replace('\n', " "),
-                ClipContent::Composite(_) => "Composite".into(),
+                ClipContent::Composite(id) => {
+                    document.composite_name(*id).expect("validated shot").into()
+                }
                 ClipContent::Solid(_) => "Solid".into(),
                 _ => document
                     .asset(clip.asset)
@@ -104,6 +113,8 @@ pub(super) struct Timeline {
     source: BundleWriteAdmission,
     saved: Arc<Document>,
     history: Option<History>,
+    view: Option<Arc<Document>>,
+    shots: Vec<shots::Shot>,
     locked: std::collections::BTreeSet<kinewright_core::TrackId>,
     selected: Option<ClipId>,
     selection: BTreeSet<ClipId>,
@@ -121,6 +132,8 @@ impl Timeline {
             markers: editorial_markers(&document).map(|m| m.position).collect(),
             saved: document,
             history: None,
+            view: None,
+            shots: Vec::new(),
             locked: Default::default(),
             selected: None,
             selection: BTreeSet::new(),
@@ -135,11 +148,11 @@ impl Timeline {
     }
 
     pub fn document(&self) -> &Arc<Document> {
-        self.history.as_ref().map_or(&self.saved, History::document)
+        self.view.as_ref().unwrap_or_else(|| self.root_document())
     }
 
     pub fn dirty(&self) -> bool {
-        *self.document() != self.saved
+        *self.root_document() != self.saved
     }
 
     pub fn can_undo(&self) -> bool {
@@ -535,7 +548,9 @@ impl Timeline {
                 .map_err(|e| e.to_string())?,
             );
         }
-        self.execute(Command::DoBatch(operations))?;
+        let timeline = self.document().timeline_id();
+        let operations = operations.into_iter().map(|op| op.inside(timeline));
+        self.execute(Command::DoBatch(operations.collect()))?;
         self.set_selection(next);
         Ok(())
     }
@@ -553,12 +568,8 @@ impl Timeline {
             self.clipboard = None;
         }
         self.locked
-            .retain(|id| history.document().tracks.iter().any(|t| t.id == *id));
-        self.segments = segments(history.document());
-        self.markers = editorial_markers(history.document())
-            .map(|m| m.position)
-            .collect();
-        self.sync_selection();
+            .retain(|id| history.document().every_track().any(|t| t.id == *id));
+        self.follow_history();
         Ok(())
     }
 

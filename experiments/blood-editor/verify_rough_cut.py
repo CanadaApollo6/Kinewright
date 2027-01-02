@@ -9,16 +9,20 @@ import sys
 import time
 
 
-def prepare(directory, modulate=False):
+def prepare(directory, mode):
     ffmpeg = Path(__file__).resolve().parents[2] / "third_party/ffmpeg-testgen/bin/ffmpeg-testgen"
     if not ffmpeg.is_file():
         raise SystemExit("Run python3 scripts/build-ffmpeg.py --profile testgen first")
     for name, vf, left, right in [("A", "null", 317, 541), ("B", "hflip,hue=h=120", 811, 953)]:
-        level = "0.08*(1+0.55*sin(PI*t/2)*clip((1.75-abs(t-2))*4\\,0\\,1))" if modulate else "0.08"
+        level = "0.08*(1+0.55*sin(PI*t/2)*clip((1.75-abs(t-2))*4\\,0\\,1))" if mode == "prepare-tempo" else "0.08"
         stereo = f"aevalsrc={level}*sin(2*PI*{left}*t)|{level}*sin(2*PI*{right}*t):s=48000:d=4"
+        duration = 4
+        if mode == "prepare-refine":
+            from verify_refine import recording
+            duration, stereo = recording(name)
         subprocess.run([
             ffmpeg, "-nostdin", "-v", "error", "-filter_threads", "1",
-            "-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=4",
+            "-f", "lavfi", "-i", f"testsrc2=s=640x360:r=25:d={duration}",
             "-f", "lavfi", "-i", stereo, "-vf", vf,
             "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-threads:v", "2", "-preset", "veryfast",
@@ -229,6 +233,10 @@ def edit(ui, path, mode):
         expect(result, "Return", timeout=60)
         ui.wait(lambda ws: chooser not in ws and not ui.save_dialogs(ws, title), "Dialog remained open")
 
+    if mode == "refine":
+        from verify_refine import refine
+        refine(ui, key, expect, choose, path)
+        return
     if mode == "tempo":
         from verify_tempo import tempo
         tempo(ui, key, expect, choose, path)
@@ -329,17 +337,20 @@ if __name__ == "__main__":
             or not Path("/tmp/display").is_file() or Path("/tmp/display").read_text().strip() != "186"):
         raise SystemExit("Use record --verify-rough-cut")
     project = Path("/out/rough.kinewright")
-    if sys.argv[1:] in (["prepare"], ["prepare-tempo"]):
-        prepare(project.parent, modulate=sys.argv[1] == "prepare-tempo")
+    if sys.argv[1:] in (["prepare"], ["prepare-tempo"], ["prepare-refine"]):
+        prepare(project.parent, sys.argv[1])
     elif sys.argv[1:] == ["check"]:
         check(project)
+    elif sys.argv[1:] == ["refine-check"]:
+        from verify_refine import check_export
+        check_export(project.parent)
     elif sys.argv[1:] == ["tempo-check"]:
         from verify_tempo import check_export
         check_export(project.parent)
     elif sys.argv[1:] == ["finish-check"]:
         from verify_finishing import check_movie
         check_movie(project.with_name("master.mp4"))
-    elif sys.argv[1:] in (["tempo"], ["finish"], ["finish-export"], ["edit"], ["projects"], ["recover"], ["close"]):
+    elif sys.argv[1:] in (["refine"], ["tempo"], ["finish"], ["finish-export"], ["edit"], ["projects"], ["recover"], ["close"]):
         ui = Display()
         try:
             if sys.argv[1] != "close":
