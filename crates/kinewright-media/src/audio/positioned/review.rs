@@ -1,9 +1,9 @@
 use std::{ops::Range, path::Path};
 
-use kinewright_core::{AUDIO_EDIT_RATE, ExportCancellation, MediaError, SpectralCorrection};
+use kinewright_core::{ExportCancellation, MediaError, SpectralCorrection};
 
 use crate::audio::{
-    AudioDecoder, ReadOptions, recording_bytes,
+    AudioDecoder, ReadOptions,
     spectral_mix::{Recording, Selection},
 };
 use crate::owned_io::CertifiedSource;
@@ -25,13 +25,7 @@ impl AudioDecoder {
             cancel: Some(cancellation.shared_signal()),
             ..ReadOptions::default()
         };
-        // Cancellable delivery reserves cursors up front. Review holds one
-        // only while this segment or profile window is being measured.
         let selection = Selection::for_review(repair, &range, rate)?;
-        let _reservation = source.charge(recording_bytes(
-            rate == AUDIO_EDIT_RATE && channels == 2,
-            selection.is_some(),
-        ))?;
         let mut recording = Recording::new(selection);
         while !range.is_empty() {
             let chunk =

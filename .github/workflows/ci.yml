@@ -192,6 +192,11 @@ jobs:
           # Check job-sys independently of the supervisor's feature resolution.
           cargo check -p kinewright-job-sys --all-targets || exit 1
           cargo clippy --workspace --all-targets -- -D warnings || exit 1
+      - name: Test Blood audio playback and export
+        shell: bash
+        run: |
+          source scripts/setup-ffmpeg.sh || exit 1
+          cargo test --locked -p kinewright-media --features blood-audio --lib -- audio::stretch::tests::mixer:: --test-threads=2
 
   linux:
     name: Linux fast

@@ -255,6 +255,14 @@ fn backwards_at_full_speed_is_the_source_turned_round() {
 }
 
 #[test]
+fn jumping_between_held_frames_does_not_play_the_skipped_sound() {
+    let hold = curve(&[(0, 30), (30, 34), (60, 31)], KeyframeInterpolation::Hold);
+    let hum = tone(330.0, 0.5, RATE, 48_000 * 3);
+    let heard = play(&hold, 0..hold.length, [&hum, &hum]);
+    assert!(heard.iter().all(|&sample| sample == 0.0));
+}
+
+#[test]
 fn a_ramp_keeps_the_pitch_and_a_freeze_is_silent() {
     let hum = tone(330.0, 0.5, RATE, 48_000 * 10);
     let bend = KeyframeInterpolation::EaseInOut;
@@ -285,7 +293,7 @@ fn a_ramp_keeps_the_pitch_and_a_freeze_is_silent() {
 
 #[test]
 fn a_block_stays_within_its_reservation() {
-    for rate in [8_000, 44_100, 48_000, 192_000] {
+    for rate in [8_000, 44_100, 47_999, 48_000, 192_000] {
         for percent in [10, 200, 1_000] {
             let map = TimeMap {
                 rate,

@@ -251,6 +251,20 @@ fn playback_goes_on_after_an_interrupted_read() {
     };
     let whole = play().unwrap();
     assert!(rms(&whole) > 0.2);
+    let mut cached =
+        AudioMixer::open_with_inputs(&document, TimeCode::ZERO, RATE, 2, None, Some(&inputs))
+            .unwrap();
+    let first = cached.next_chunk().unwrap().unwrap();
+    lease.go_away(0, 1);
+    assert!(matches!(
+        cached.next_chunk(),
+        Err(MediaError::MediaReadTemporarilyUnavailable)
+    ));
+    assert!(lease.was_missed());
+    let resumed = cached.next_chunk().unwrap().unwrap();
+    assert_eq!(resumed, whole[first.len()..first.len() + resumed.len()]);
+    drop(cached);
+
     let mut missed = 0;
     for before in (0..).step_by(61) {
         lease.go_away(before, 2);

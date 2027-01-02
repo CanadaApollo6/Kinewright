@@ -314,7 +314,7 @@ Blood separates the `Library`, `Media`, `Editing` and `Projects` services. Apply
 
 ## How the window draws the program
 
-[The build script](build-ui) overlays a small [Linux host](host.c) on the pinned Blood UI package in a private mount. The original package stays unchanged. The experiment supports the scene this window emits, including rectangles, glyphs, clips and one external program image. Other Blood applications may need additional drawing primitives.
+[The build script](build-ui) overlays a small [Linux host](host.c) on the pinned Blood UI package in a private mount. The original package stays unchanged. The host draws rectangles, glyphs and clipped images. Program uses one texture slot. Up to nine [camera previews](monitors.rs) use separate slots and update independently.
 
 [The window](surface.rs) creates a Vulkan device and queue that Kinewright also uses for compositing. For SDR, [the bridge](picture.rs) takes a display frame from Kinewright and creates an sRGB sampling view of the same texture. The program is composited over opaque black. Blood's shader handles premultiplication, so the display lookup table leaves the color bytes unchanged.
 

@@ -28,9 +28,31 @@ pub(crate) fn supported(clip: &Clip) -> bool {
     cfg!(feature = "blood-audio") && clip.content.is_media() && !clip.plays_in_real_time()
 }
 
+struct Search {
+    coarse: i64,
+    radius: i64,
+    margin: i64,
+}
+
+impl Search {
+    const fn for_rate(rate: u32) -> Self {
+        let coarse = if rate < COARSE_RATE {
+            1
+        } else {
+            rate / COARSE_RATE
+        };
+        let radius = (rate / SEARCHES_PER_SECOND).div_ceil(coarse);
+        Self {
+            coarse: coarse as i64,
+            radius: radius as i64,
+            margin: ((radius + 2) * coarse) as i64,
+        }
+    }
+}
+
 pub(crate) const fn working_bytes(rate: u32, channels: u16) -> u64 {
     let hop = (rate / HOPS_PER_SECOND) as u64;
-    let reach = (rate / SEARCHES_PER_SECOND + 2 * (rate / COARSE_RATE) + 2) as u64;
+    let reach = Search::for_rate(rate).margin as u64;
     let grains = (BLOCK_HOPS as u64 * 3).div_ceil(2) + 1;
     (grains + 1) * (3 * hop + 2 * reach) * channels as u64 * size_of::<f32>() as u64
 }
@@ -142,6 +164,8 @@ impl TimeMap {
         let after = self.centre((index + 1).min(self.hops())) - centre;
         let [from, to] = [-1, 1].map(|side| (centre + side * self.hop() / 2).clamp(0, self.length));
         let speed = (self.position(to) - self.position(from)) / (to - from).max(1) as f64;
+        let held = matches!(&self.speed, Speed::Curve { remap, project_frame, .. }
+            if remap.holds_at(TimeCode((centre.min(self.length - 1) as f64 / project_frame).floor() as i64)));
         let reversed = speed < 0.0;
         let at = self.position(centre);
         let (first, last) = if reversed {
@@ -160,7 +184,7 @@ impl TimeMap {
             after,
             at,
             reversed,
-            audible: (SLOWEST..=FASTEST + 1e-6).contains(&speed.abs()),
+            audible: !held && (SLOWEST..=FASTEST + 1e-6).contains(&speed.abs()),
             offsets: back.min(0)..ahead.max(0) + 1,
             reach: 0,
             samples: Vec::new(),
@@ -172,6 +196,9 @@ fn curve_position(remap: &TimeRemap, frame: f64) -> f64 {
     let keys = &remap.curve.keyframes;
     let whole = frame.floor() as i64;
     let next = keys.partition_point(|key| key.at.0 <= whole);
+    if next > 0 && keys[next - 1].interpolation == KeyframeInterpolation::Hold {
+        return remap.position(TimeCode(whole)) as f64 / MILLI_FRAMES as f64;
+    }
     let (left, right, along) = if next > 0
         && let Some(right) = keys.get(next)
         && keys[next - 1].interpolation == KeyframeInterpolation::Linear
@@ -266,9 +293,11 @@ impl Block {
         channels: usize,
         mut fetch: impl FnMut(Range<i64>) -> Result<Vec<f32>, MediaError>,
     ) -> Result<Self, MediaError> {
-        let coarse = i64::from(map.rate / COARSE_RATE).max(1);
-        let radius = i64::from((map.rate / SEARCHES_PER_SECOND).div_ceil(coarse as u32));
-        let margin = radius * coarse + 2 * coarse;
+        let Search {
+            coarse,
+            radius,
+            margin,
+        } = Search::for_rate(map.rate);
         let range = map.block_grains(index);
         let mut grains: Vec<_> = (range.start..=range.end).map(|g| map.grain(g)).collect();
         let mut order: Vec<_> = (0..grains.len()).filter(|&g| grains[g].audible).collect();

@@ -714,3 +714,27 @@ fn fractions_retain_the_last_unit_on_a_long_cubic() {
     line.fractions.as_mut().unwrap().remainders[1] -= 1;
     assert_eq!(line.position(TimeCode(0)), 999);
 }
+
+#[test]
+fn reverse_audio_turns_between_picture_boundaries() {
+    let linear = KeyframeInterpolation::Linear;
+    let remap = TimeRemap {
+        curve: AutomationCurve {
+            keyframes: vec![
+                key(0, 30_000, linear),
+                key(30, 0, linear),
+                key(60, 30_000, linear),
+            ],
+            motion: None,
+        },
+        duration: TimeCode(60),
+        sampling: FrameSampling::Nearest,
+        fractions: None,
+    };
+    assert_eq!(remap.audio_bounds(TimeCode(0), TimeCode(60)), (500, 30_000));
+    assert_eq!(remap.audio_bounds(TimeCode(30), TimeCode(31)), (500, 1_000));
+    assert_eq!(
+        remap.audio_bounds(TimeCode(29), TimeCode(30)),
+        (1_000, 2_000)
+    );
+}

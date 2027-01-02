@@ -423,17 +423,37 @@ impl TimeRemap {
         self.split_position(local).0
     }
 
-    /// The audio edge at a clip frame, in thousandths of a source frame.
-    /// Forward sound starts at the picture's leading edge. In reverse it
-    /// starts at the end of that picture, where the preceding one began.
+    /// Whether this frame belongs to an explicit Hold segment.
     #[must_use]
-    pub fn audio_boundary(&self, local: TimeCode) -> i64 {
+    pub fn holds_at(&self, local: TimeCode) -> bool {
+        let keys = &self.curve.keyframes;
+        let next = keys.partition_point(|key| key.at <= local);
+        next > 0 && next < keys.len() && keys[next - 1].interpolation == KeyframeInterpolation::Hold
+    }
+
+    fn audio_boundary(&self, local: TimeCode) -> i64 {
         self.position(local)
             .max(self.position(TimeCode(local.0.saturating_sub(1))))
     }
 
-    /// The lowest and highest audio edges from `first` through `last`,
-    /// inclusive, in thousandths of a source frame.
+    fn audio_turn(&self, at: TimeCode) -> Option<i64> {
+        let previous = TimeCode(at.0 - 1);
+        if self.holds_at(at) || self.holds_at(previous) {
+            return None;
+        }
+        let here = i128::from(self.position(at));
+        let left = i128::from(self.position(previous)) - here;
+        let right = i128::from(self.position(TimeCode(at.0 + 1))) - here;
+        if left * right <= 0 {
+            return None;
+        }
+        let crossing = here + (left * right * left.signum()).div_euclid((left + right).abs());
+        i64::try_from(crossing).ok()
+    }
+
+    /// Bounds of the sound between two clip frames, in thousandths of a
+    /// source frame. Reverse sound starts at the trailing edge of the picture.
+    /// At a turn the forward and reverse edges can cross between frames.
     #[must_use]
     pub fn audio_bounds(&self, first: TimeCode, last: TimeCode) -> (i64, i64) {
         let a = self.audio_boundary(first);
@@ -442,6 +462,11 @@ impl TimeRemap {
         let keys = &self.curve.keyframes;
         let start = keys.partition_point(|k| k.at < first);
         for key in keys[start..].iter().take_while(|k| k.at <= last) {
+            if key.at < last
+                && let Some(crossing) = self.audio_turn(key.at)
+            {
+                low = low.min(crossing);
+            }
             for at in [key.at.0 - 1, key.at.0, key.at.0 + 1] {
                 if first.0 < at && at < last.0 {
                     let edge = self.audio_boundary(TimeCode(at));

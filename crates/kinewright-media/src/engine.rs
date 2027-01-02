@@ -544,9 +544,14 @@ impl SessionMedia {
             if coalesced.bound_authority != Some(SceneAuthority::Legacy(grant.identity())) {
                 return;
             }
+            let same_clock = current.fps == doc.fps && current.duration == doc.duration;
             *current = Arc::clone(&doc);
             *export_document = Arc::clone(&doc);
-            coalesced.switch_picture(doc, grant)
+            if same_clock {
+                coalesced.switch_picture(doc, grant)
+            } else {
+                coalesced.set_document(doc, &self.clock, Some(grant))
+            }
         };
         self.send_issued(control);
     }
@@ -8586,6 +8591,14 @@ mod tests {
         );
         assert_eq!(exported(), doc3_sha);
         assert_eq!(applied(), doc3_sha);
+
+        let shorter = angle_doc("shorter", fps, TimeCode(30));
+        session.switch_picture(Arc::clone(&shorter));
+        assert_eq!(
+            frames_until(&frames, session.stamp()).pop().unwrap().at,
+            TimeCode::ZERO
+        );
+        assert_eq!(applied(), doc_sha256(&shorter));
 
         let origin = kinewright_core::MediaSourceOrigin::new_project();
         let revoked_session =

@@ -177,7 +177,7 @@ impl Player {
         self.name = name(&self.timeline);
         self.source = None;
         self.waves.reset();
-        self.cameras.reset();
+        self.cameras = Default::default();
         self.notice.clear();
         self.last_audio_retry = None;
         self.draft = Draft::new(&self.timeline);

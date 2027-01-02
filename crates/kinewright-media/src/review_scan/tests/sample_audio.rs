@@ -261,7 +261,24 @@ fn a_real_packet_gap_is_silent_only_on_the_recording_clock() {
 #[test]
 fn a_long_review_read_stops_at_cancellation_between_blocks() {
     let sources = movie("movie.mkv", 200, None);
-    let pinned = sources.pinned.source(SPEECH).unwrap();
+    let held = Arc::new(());
+    let pinned = crate::audio::packet_index::tests::certify(
+        &sources.speech.path,
+        Arc::new({
+            let held = Arc::clone(&held);
+            move |bytes| {
+                if bytes != crate::audio::recording_bytes(true, false) {
+                    return Ok(Arc::new(()));
+                }
+                if Arc::strong_count(&held) > 2 {
+                    return Err("Only one review cursor is available".to_owned());
+                }
+                Ok(held.clone())
+            }
+        }),
+    )
+    .with_selected_streams(Some(0), Some(1))
+    .unwrap();
     let _deny = crate::locator::DenyLocatorOpens::enter();
     let cancel = ExportCancellation::default();
     let mut blocks = 0;
@@ -274,6 +291,7 @@ fn a_long_review_read_stops_at_cancellation_between_blocks() {
         &cancel,
         |chunk| {
             blocks += 1;
+            assert_eq!(Arc::strong_count(&held), 3);
             assert_eq!(&chunk[..2], &[0.25, 0.125]);
             cancel.cancel();
             Ok(true)
@@ -281,6 +299,7 @@ fn a_long_review_read_stops_at_cancellation_between_blocks() {
     );
     assert!(matches!(result, Err(MediaError::Cancelled)), "{result:?}");
     assert_eq!(blocks, 1);
+    assert_eq!(Arc::strong_count(&held), 2);
 }
 
 #[test]

@@ -4300,7 +4300,7 @@ impl AudioMixSource {
             cancel, certified, ..
         } = &self.feed
         {
-            if self.recording.is_some() {
+            if self.recording.is_some() || self.stretch.is_some() {
                 packet_index::check_wanted(cancel.as_ref())?;
                 if let Some(source) = certified {
                     source.check_read_authority()?;

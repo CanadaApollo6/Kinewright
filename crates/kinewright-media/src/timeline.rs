@@ -703,6 +703,9 @@ impl SoundSegment<'_> {
                     TimeCode(self.project.end.0 - origin),
                 );
                 let source = &self.clip.source_range;
+                if source.end <= source.start {
+                    return Err(MediaError::Backend("empty audio source range".into()));
+                }
                 let start = low
                     .div_euclid(MILLI_FRAMES)
                     .clamp(source.start.0, source.end.0 - 1);

@@ -279,11 +279,17 @@ fn peak_between(
 }
 
 fn remap_peak(wave: &WaveformData, remap: &TimeRemap, from: u64, to: u64, unit: u64) -> u16 {
+    if from / unit == (to - 1) / unit && remap.holds_at(TimeCode((from / unit) as i64)) {
+        return 0;
+    }
     let position = |at| {
         let frame = (at / unit) as i64;
         let mix = i128::from(at % unit);
-        i128::from(remap.audio_boundary(TimeCode(frame))) * (i128::from(unit) - mix)
-            + i128::from(remap.audio_boundary(TimeCode(frame + 1))) * mix
+        let interpolate = |start| {
+            i128::from(remap.position(TimeCode(start))) * (i128::from(unit) - mix)
+                + i128::from(remap.position(TimeCode(start + 1))) * mix
+        };
+        interpolate(frame).max(interpolate(frame - 1))
     };
     let (a, b) = (position(from), position(to));
     let (mut low, mut high) = (a.min(b), a.max(b));

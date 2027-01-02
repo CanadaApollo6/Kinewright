@@ -131,6 +131,9 @@ extern "C" fn kw_camera_views(visible: u64) -> u64 {
             }
             return 0;
         }
+        if p.job.is_some() {
+            return 0;
+        }
         p.cameras.active = true;
         p.cameras.monitors.update(
             p.media.as_ref(),
