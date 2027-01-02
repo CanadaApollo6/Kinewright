@@ -279,27 +279,69 @@ fn peak_between(
 }
 
 fn remap_peak(wave: &WaveformData, remap: &TimeRemap, from: u64, to: u64, unit: u64) -> u16 {
-    if from / unit == (to - 1) / unit && remap.holds_at(TimeCode((from / unit) as i64)) {
-        return 0;
+    let frames = TimeCode((from / unit) as i64)..TimeCode(to.div_ceil(unit) as i64);
+    let mut start = from;
+    let mut peak = 0;
+    for hold in remap.held_intervals(frames) {
+        let end = hold.start.0 as u64 * unit;
+        if start < end {
+            peak = peak.max(moving_peak(wave, remap, start, end, unit));
+        }
+        start = hold.end.0 as u64 * unit;
     }
-    let position = |at| {
+    if start < to {
+        peak = peak.max(moving_peak(wave, remap, start, to, unit));
+    }
+    peak
+}
+
+fn moving_peak(wave: &WaveformData, remap: &TimeRemap, from: u64, to: u64, unit: u64) -> u16 {
+    let position = |at: u64| {
         let frame = (at / unit) as i64;
         let mix = i128::from(at % unit);
         let interpolate = |start| {
             i128::from(remap.position(TimeCode(start))) * (i128::from(unit) - mix)
                 + i128::from(remap.position(TimeCode(start + 1))) * mix
         };
-        interpolate(frame).max(interpolate(frame - 1))
+        let current = interpolate(frame);
+        let previous = if remap.holds_at(TimeCode(frame - 1)) {
+            i128::from(remap.position(TimeCode(frame))) * i128::from(unit)
+        } else {
+            interpolate(frame - 1)
+        };
+        (current.max(previous), current.cmp(&previous))
     };
-    let (a, b) = (position(from), position(to));
-    let (mut low, mut high) = (a.min(b), a.max(b));
+    let bounds = |start: u64, end: u64| {
+        let (low, high) = remap.audio_bounds(TimeCode(start as i64), TimeCode(end as i64));
+        (
+            i128::from(low) * i128::from(unit),
+            i128::from(high) * i128::from(unit),
+        )
+    };
+    let partial = |start, end| {
+        let (a, before) = position(start);
+        let (b, after) = position(end);
+        let mut low = a.min(b);
+        if !before.is_eq() && before.reverse() == after {
+            low = low.min(bounds(start / unit, end.div_ceil(unit)).0);
+        }
+        (low, a.max(b))
+    };
     let first = from.div_ceil(unit);
     let last = to / unit;
-    if first <= last {
-        let (start, end) = remap.audio_bounds(TimeCode(first as i64), TimeCode(last as i64));
-        low = low.min(i128::from(start) * i128::from(unit));
-        high = high.max(i128::from(end) * i128::from(unit));
-    }
+    let (low, high) = if first > last {
+        partial(from, to)
+    } else {
+        let (mut low, mut high) = bounds(first, last);
+        for (a, b) in [(from, first * unit), (last * unit, to)] {
+            if a < b {
+                let (start, end) = partial(a, b);
+                low = low.min(start);
+                high = high.max(end);
+            }
+        }
+        (low, high)
+    };
     let length = i128::from(wave.source_frames.0) * i128::from(MILLI_FRAMES) * i128::from(unit);
     if low == high || length <= 0 {
         return 0;
@@ -402,6 +444,41 @@ mod tests {
         assert_eq!(peaks(&doc, 28), 7);
         assert_eq!(peaks(&doc, 29), 9000);
         assert_eq!(peaks(&doc, 39), 0);
+    }
+
+    #[test]
+    fn one_bar_omits_held_jumps_and_includes_subframe_turns() {
+        use kinewright_core::{FrameSampling, Keyframe, KeyframeInterpolation::Hold};
+        let mut wave = result(&recording().media_pool[0], 1);
+        wave.peaks[2].maximum = 3000;
+        let mut remap = TimeRemap {
+            curve: AutomationCurve {
+                keyframes: [(0, 30), (30, 0), (60, 30)]
+                    .map(|(at, value)| Keyframe {
+                        at: TimeCode(at),
+                        value: value * MILLI_FRAMES,
+                        interpolation: Hold,
+                        tangent_in: 0,
+                        tangent_out: 0,
+                    })
+                    .to_vec(),
+                motion: None,
+            },
+            duration: TimeCode(60),
+            sampling: FrameSampling::Nearest,
+            fractions: None,
+        };
+        assert_eq!(remap_peak(&wave, &remap, 0, 60, 1), 0);
+        for key in &mut remap.curve.keyframes {
+            key.interpolation = kinewright_core::KeyframeInterpolation::Linear;
+        }
+        for (start, end) in [(121, 123), (120, 123), (121, 124)] {
+            assert_eq!(
+                remap_peak(&wave, &remap, start, end, 4),
+                3000,
+                "{start}..{end}"
+            );
+        }
     }
 
     #[test]

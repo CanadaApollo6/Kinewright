@@ -544,10 +544,16 @@ impl SessionMedia {
             if coalesced.bound_authority != Some(SceneAuthority::Legacy(grant.identity())) {
                 return;
             }
-            let same_clock = current.fps == doc.fps && current.duration == doc.duration;
+            let live_cut = current.fps == doc.fps
+                && current.duration == doc.duration
+                && coalesced
+                    .bound_document
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade)
+                    .is_some_and(|bound| Arc::ptr_eq(&bound, &current));
             *current = Arc::clone(&doc);
             *export_document = Arc::clone(&doc);
-            if same_clock {
+            if live_cut {
                 coalesced.switch_picture(doc, grant)
             } else {
                 coalesced.set_document(doc, &self.clock, Some(grant))
@@ -8503,6 +8509,32 @@ mod tests {
     }
 
     #[test]
+    fn switch_picture_resets_the_clock_for_another_binding_or_duration() {
+        let temp = TempDirectory::new("live-switch-clock");
+        let (session, _faults) = fake_engine(&temp);
+        let engine = session.engine();
+        let fps = Rational::new(30, 1).unwrap();
+        let original = angle_doc("original", fps, TimeCode(60));
+        let shorter = angle_doc("shorter", fps, TimeCode(30));
+        let branch = engine.legacy_media(session.legacy_grant().unwrap(), Arc::clone(&shorter));
+        let frames = session.frames();
+        let frame = || frames_until(&frames, session.stamp()).pop().unwrap().at;
+        session.set_document(Arc::clone(&original));
+        assert_eq!(frame(), TimeCode::ZERO);
+
+        for (playing, next) in [(&session, shorter), (&branch, original)] {
+            playing.seek(TimeCode(12));
+            assert_eq!(frame(), TimeCode(12));
+            branch.switch_picture(Arc::clone(&next));
+            assert_eq!(frame(), TimeCode::ZERO);
+            assert_eq!(
+                engine.test_applied_scene().unwrap()["document_sha256"],
+                doc_sha256(&next)
+            );
+        }
+    }
+
+    #[test]
     fn switch_picture_enforces_authority_and_orders_with_pause() {
         let temp = TempDirectory::new("live-switch-authority");
         let (session, _faults) = fake_engine(&temp);
@@ -8591,14 +8623,6 @@ mod tests {
         );
         assert_eq!(exported(), doc3_sha);
         assert_eq!(applied(), doc3_sha);
-
-        let shorter = angle_doc("shorter", fps, TimeCode(30));
-        session.switch_picture(Arc::clone(&shorter));
-        assert_eq!(
-            frames_until(&frames, session.stamp()).pop().unwrap().at,
-            TimeCode::ZERO
-        );
-        assert_eq!(applied(), doc_sha256(&shorter));
 
         let origin = kinewright_core::MediaSourceOrigin::new_project();
         let revoked_session =

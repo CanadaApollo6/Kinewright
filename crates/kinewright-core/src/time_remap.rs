@@ -431,9 +431,28 @@ impl TimeRemap {
         next > 0 && next < keys.len() && keys[next - 1].interpolation == KeyframeInterpolation::Hold
     }
 
+    /// Explicit Hold segments clipped to the requested half-open frame range.
+    pub fn held_intervals(&self, frames: Range<TimeCode>) -> impl Iterator<Item = Range<TimeCode>> {
+        let keys = &self.curve.keyframes;
+        let start = keys
+            .partition_point(|key| key.at <= frames.start)
+            .saturating_sub(1);
+        keys[start..]
+            .windows(2)
+            .take_while(move |pair| pair[0].at < frames.end)
+            .filter(|pair| pair[0].interpolation == KeyframeInterpolation::Hold)
+            .map(move |pair| pair[0].at.max(frames.start)..pair[1].at.min(frames.end))
+            .filter(|range| !range.is_empty())
+    }
+
     fn audio_boundary(&self, local: TimeCode) -> i64 {
-        self.position(local)
-            .max(self.position(TimeCode(local.0.saturating_sub(1))))
+        let previous = TimeCode(local.0.saturating_sub(1));
+        let here = self.position(local);
+        if self.holds_at(previous) {
+            here
+        } else {
+            here.max(self.position(previous))
+        }
     }
 
     fn audio_turn(&self, at: TimeCode) -> Option<i64> {

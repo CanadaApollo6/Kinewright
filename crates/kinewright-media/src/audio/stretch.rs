@@ -50,8 +50,13 @@ impl Search {
     }
 }
 
+const fn hop_samples(rate: u32) -> u32 {
+    let samples = rate / HOPS_PER_SECOND;
+    if samples < 2 { 2 } else { samples }
+}
+
 pub(crate) const fn working_bytes(rate: u32, channels: u16) -> u64 {
-    let hop = (rate / HOPS_PER_SECOND) as u64;
+    let hop = hop_samples(rate) as u64;
     let reach = Search::for_rate(rate).margin as u64;
     let grains = (BLOCK_HOPS as u64 * 3).div_ceil(2) + 1;
     (grains + 1) * (3 * hop + 2 * reach) * channels as u64 * size_of::<f32>() as u64
@@ -123,14 +128,19 @@ impl TimeMap {
                 source_frame,
             } => {
                 let frame = at as f64 / project_frame;
-                let edge = curve_position(remap, frame).max(curve_position(remap, frame - 1.0));
+                let previous = if remap.holds_at(TimeCode(frame.floor() as i64 - 1)) {
+                    frame.floor()
+                } else {
+                    frame - 1.0
+                };
+                let edge = curve_position(remap, frame).max(curve_position(remap, previous));
                 edge * source_frame
             }
         }
     }
 
     fn hop(&self) -> i64 {
-        i64::from((self.rate / HOPS_PER_SECOND).max(2))
+        i64::from(hop_samples(self.rate))
     }
 
     fn hops(&self) -> i64 {
@@ -164,8 +174,18 @@ impl TimeMap {
         let after = self.centre((index + 1).min(self.hops())) - centre;
         let [from, to] = [-1, 1].map(|side| (centre + side * self.hop() / 2).clamp(0, self.length));
         let speed = (self.position(to) - self.position(from)) / (to - from).max(1) as f64;
-        let held = matches!(&self.speed, Speed::Curve { remap, project_frame, .. }
-            if remap.holds_at(TimeCode((centre.min(self.length - 1) as f64 / project_frame).floor() as i64)));
+        let held = match &self.speed {
+            Speed::Constant(_) => false,
+            Speed::Curve {
+                remap,
+                project_frame,
+                ..
+            } => {
+                let first = TimeCode(((centre - before) as f64 / project_frame).floor() as i64);
+                let end = TimeCode(((centre + after) as f64 / project_frame).ceil() as i64);
+                remap.held_intervals(first..end).next().is_some()
+            }
+        };
         let reversed = speed < 0.0;
         let at = self.position(centre);
         let (first, last) = if reversed {

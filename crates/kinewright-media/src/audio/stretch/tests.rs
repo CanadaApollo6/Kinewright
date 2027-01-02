@@ -258,8 +258,45 @@ fn backwards_at_full_speed_is_the_source_turned_round() {
 fn jumping_between_held_frames_does_not_play_the_skipped_sound() {
     let hold = curve(&[(0, 30), (30, 34), (60, 31)], KeyframeInterpolation::Hold);
     let hum = tone(330.0, 0.5, RATE, 48_000 * 3);
-    let heard = play(&hold, 0..hold.length, [&hum, &hum]);
-    assert!(heard.iter().all(|&sample| sample == 0.0));
+    let mut flat = curve(
+        &[(0, 30), (30, 34), (60, 34)],
+        KeyframeInterpolation::Linear,
+    );
+    let Speed::Curve { remap, .. } = &mut flat.speed else {
+        unreachable!()
+    };
+    remap.curve.keyframes[0].interpolation = KeyframeInterpolation::Hold;
+    let mut tail = flat.clone();
+    let Speed::Curve { remap, .. } = &mut tail.speed else {
+        unreachable!()
+    };
+    remap.curve.keyframes.pop();
+    for map in [hold, flat, tail] {
+        let heard = play(&map, 0..map.length, [&hum, &hum]);
+        assert!(heard.iter().all(|&sample| sample == 0.0), "{map:?}");
+    }
+}
+
+#[test]
+fn a_downward_hold_step_resumes_forward_at_the_new_frame() {
+    let mut map = curve(
+        &[(0, 34), (30, 30), (60, 60)],
+        KeyframeInterpolation::Linear,
+    );
+    let Speed::Curve { remap, .. } = &mut map.speed else {
+        unreachable!()
+    };
+    remap.curve.keyframes[0].interpolation = KeyframeInterpolation::Hold;
+    let noise = pseudo_random_amplitude(96_000, 0.4);
+    let heard = side(&play(&map, 0..map.length, [&noise, &noise]), 0);
+    assert!(heard[..48_000].iter().all(|&sample| sample == 0.0));
+    let resumed = 48_000 + map.hop() as usize;
+    let worst = heard[resumed..]
+        .iter()
+        .zip(&noise[resumed..])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f32::max);
+    assert!(worst < 1e-5, "{worst}");
 }
 
 #[test]

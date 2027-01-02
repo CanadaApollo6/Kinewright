@@ -196,7 +196,7 @@ jobs:
         shell: bash
         run: |
           source scripts/setup-ffmpeg.sh || exit 1
-          cargo test --locked -p kinewright-media --features blood-audio --lib -- audio::stretch::tests::mixer:: --test-threads=2
+          cargo test --locked -p kinewright-media --features blood-audio --lib -- audio::stretch::tests::mixer:: mo4_remapped_sound_follows_the_audio_mode --test-threads=2
 
   linux:
     name: Linux fast
