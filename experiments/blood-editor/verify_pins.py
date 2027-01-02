@@ -164,6 +164,10 @@ def edit_pins(ui, key, expect, path):
     pointer(1160, 64)
     pointer(1110, 134)
     program((80, 140, TL_RED), (760, 140, TR_GREEN))
+    before = saved()
+    pointer(5, 78, 650, dy=305)
+    assert saved() == before, "crossed pin changed the clip"
+    program((80, 140, TL_RED), (760, 140, TR_GREEN))
     pointer(5, 78, 110, dy=65)
     lower, effects = saved()
     pin, = effects
@@ -185,6 +189,10 @@ def edit_pins(ui, key, expect, path):
     assert saved() == [lower, []]
     key("Control_L", "y")
     assert saved() == tracked
+    pointer(1195, 134)
+    assert saved() == [tracked[0], []], "Reset changed the background or left the pin behind"
+    key("Control_L", "z")
+    assert saved() == tracked
     pointer(183, 175, -32, dy=-20, cancel=True)
     assert saved() == tracked
     pointer(183, 175, -32, dy=-20)
@@ -204,7 +212,7 @@ def edit_pins(ui, key, expect, path):
     assert saved() == tracked
     expect("Seek 79", "End")
     program((80, 330, BLUE), (310, 220, TL_RED), (610, 430, BR_YELLOW))
-    print("PASS static drag, numeric scrub, transfer, Escape, pose correction, mask restore, Undo, Redo and Program")
+    print("PASS crossed drag, static drag, numeric scrub, transfer, Reset, Escape, pose correction, mask restore, Undo, Redo and Program")
 
 
 def eval_curve(curve, at):

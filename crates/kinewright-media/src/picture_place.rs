@@ -215,6 +215,28 @@ impl Canvas {
 
 /// What a layer with a picture effect asks of its parameters.
 impl LayerParams {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub(super) fn projection_margins(&self, picture: [u32; 2], margins: [u32; 2]) -> [u32; 2] {
+        let [p, q, w] = self.pin[2].map(f64::from);
+        let nearest = w + p.min(0.) + q.min(0.);
+        let reach = |axis: usize, slope: f64| {
+            slope.abs() * f64::from(margins[axis]) / f64::from(picture[axis])
+        };
+        let depth = reach(0, p) + reach(1, q);
+        if depth <= nearest * 0.99 {
+            return margins;
+        }
+        let fraction = (nearest * 0.99 / depth).max(0.);
+        let shrink = |margin: u32, slope: f64| {
+            if slope == 0. {
+                margin
+            } else {
+                (fraction * f64::from(margin)) as u32
+            }
+        };
+        [shrink(margins[0], p), shrink(margins[1], q)]
+    }
+
     /// The layer's directions in output pixels, before its own scale. The
     /// parent rows act in clip space, where y points up and both axes span
     /// two units. Apply them after turning the layer in pixel space.
@@ -232,7 +254,7 @@ impl LayerParams {
     /// Largest magnification in any direction, including diagonals.
     pub(super) fn picture_scale(&self, raster: (u32, u32)) -> f64 {
         let [x, y] = [self.scale_x, self.scale_y].map(|v| f64::from(v.abs()));
-        if self.carrier_on == 0.0 {
+        if self.carrier_on == 0.0 && !self.pinned() {
             return x.max(y);
         }
         let [[xx, xy], [yx, yy]] = self.picture_axes(raster);
@@ -240,7 +262,32 @@ impl LayerParams {
         // more than either axis. Use the largest singular value of the
         // combined 2×2 transform.
         let [xx, xy, yx, yy] = [x * xx, y * xy, x * yx, y * yy];
-        f64::midpoint((xx + yy).hypot(yx - xy), (xx - yy).hypot(yx + xy))
+        let scale = f64::midpoint((xx + yy).hypot(yx - xy), (xx - yy).hypot(yx + xy));
+        if !self.pinned() {
+            return scale;
+        }
+        scale * self.pin_edge_scale(raster).max(1.)
+    }
+
+    fn pin_edge_scale(&self, raster: (u32, u32)) -> f64 {
+        let projected = |u: f64, v: f64| {
+            let [x, y, depth] = self.pin.map(|row| {
+                let [horizontal, vertical, offset] = row.map(f64::from);
+                horizontal * u + vertical * v + offset
+            });
+            (x / depth, y / depth)
+        };
+        let aspect = ratio(raster);
+        let mut longest = 0.0_f64;
+        for side in [0., 1.] {
+            let (left, top) = projected(0., side);
+            let (right, bottom) = projected(1., side);
+            longest = longest.max((right - left).hypot((bottom - top) / aspect));
+            let (left, top) = projected(side, 0.);
+            let (right, bottom) = projected(side, 1.);
+            longest = longest.max(((right - left) * aspect).hypot(bottom - top));
+        }
+        longest
     }
 
     /// The point a transform turns and scales around, from -1 to 1, right and
@@ -397,4 +444,36 @@ fn turning_a_layer_under_a_stretched_parent_keeps_its_widest_scale() {
         ..LayerParams::default()
     };
     assert!((picture.picture_scale((1920, 1080)) - 2.5).abs() < 1.0e-6);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_corner_pin_limits_blur_padding_before_the_projection_horizon() {
+        let mut layer = LayerParams::default();
+        let margins = [32, 20];
+        assert_eq!(layer.projection_margins([100, 100], margins), margins);
+        for corners in [
+            [0, 0, 200_000, 80_000, 200_000, 120_000, 0, 200_000],
+            [0, 80_000, 200_000, 0, 200_000, 200_000, 0, 120_000],
+            [0, 0, 200_000, 90_000, 150_000, 150_000, 90_000, 200_000],
+        ] {
+            layer.pin = kinewright_core::pin_matrix(corners).unwrap();
+            let [pad_x, pad_y] = layer
+                .projection_margins([100, 100], margins)
+                .map(|m| f64::from(m) / 100.);
+            let [slope_x, slope_y, intercept] = layer.pin[2].map(f64::from);
+            for u in [-pad_x, 1. + pad_x] {
+                for v in [-pad_y, 1. + pad_y] {
+                    assert!(intercept + slope_x * u + slope_y * v > 0.);
+                }
+            }
+        }
+        layer.pin =
+            kinewright_core::pin_matrix([0, 0, 400_000, 0, 400_000, 200_000, 0, 200_000]).unwrap();
+        assert_eq!(layer.projection_margins([100, 100], margins), margins);
+        assert!((layer.picture_scale((100, 100)) - 2.).abs() < 1e-6);
+    }
 }

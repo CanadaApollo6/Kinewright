@@ -304,6 +304,9 @@ pub(super) fn check_geometry(clip: &Clip, first: TimeCode, last: TimeCode) -> Re
         ) {
             continue;
         }
+        if effect.name == "corner_pin" {
+            return Err("Disable the corner pin before attaching a motion track.".into());
+        }
         let descriptor = effect_descriptor(&effect.name)
             .ok_or_else(|| format!("Cannot map the unknown effect {}.", effect.name))?;
         for parameter in descriptor.parameters {
@@ -746,6 +749,20 @@ mod tests {
             .parameters
             .insert("scale_percent".into(), ParamValue::Integer(10));
         assert!(bake(&clip, 2, Some(0), &samples).is_err());
+    }
+
+    #[test]
+    fn a_pin_between_samples_prevents_a_bake_only_while_active() {
+        let mut pin = effect(2, "corner_pin", &[("tl_x", 60_000)]);
+        pin.enabled_curve = Some(automation(&[(5, 0), (10, 1), (15, 0)]));
+        let clip = clip(vec![effect(1, "mask", &[]), pin]);
+        let samples = [45, 55].map(|at| sample(at, [5000, 5000], false));
+        assert!(
+            bake(&clip, 0, None, &samples)
+                .unwrap_err()
+                .contains("corner pin")
+        );
+        assert!(bake(&clip, 0, None, &samples[1..]).is_ok());
     }
 
     #[test]

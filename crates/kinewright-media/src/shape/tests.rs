@@ -599,6 +599,46 @@ fn room_for_faded_edges_preserves_the_shape_inside_the_picture() {
 }
 
 #[test]
+fn a_pinned_shape_dips_over_the_layer_and_stops_at_its_edges() {
+    let Some(mut r) = renderer() else { return };
+    let pin = effect(
+        2,
+        "corner_pin",
+        &[
+            ("tl_x", 50_000),
+            ("tr_x", 150_000),
+            ("br_x", 150_000),
+            ("bl_x", 50_000),
+            ("tr_y", 70_000),
+            ("br_y", 130_000),
+        ],
+    );
+    let card = |size| {
+        shape(
+            2,
+            ShapeKind::Rectangle,
+            look(&[
+                (SHAPE_WIDTH, size),
+                (SHAPE_HEIGHT, size),
+                (SHAPE_OUTLINE_WIDTH, 0),
+            ]),
+            vec![pin.clone()],
+        )
+    };
+    let small = document(vec![
+        plate(),
+        with_transition(card(2_000), "fade_from_white", 9),
+    ]);
+    let image = working(&mut r, &small, 0);
+    assert_r27(&px(&image, 50, 20), &[1.0; 3], "dip outside shape");
+    assert_r27(&px(&image, 28, 44), &linear(GREY), "dip outside layer");
+    let large = document(vec![plate(), card(20_000)]);
+    let image = working(&mut r, &large, 0);
+    assert_r27(&px(&image, 80, 44), &linear(ORANGE), "inside pin");
+    assert_r27(&px(&image, 28, 44), &linear(GREY), "outside pin");
+}
+
+#[test]
 fn a_corner_pin_moves_both_sharp_and_blurred_shapes() {
     let Some(mut r) = renderer() else { return };
     let square = look(&[

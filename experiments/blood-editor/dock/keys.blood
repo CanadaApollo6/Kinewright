@@ -13,6 +13,7 @@ fn key_state(s: Editor, field: Property) -> KeyState {
 }
 
 fn read_states(mut s: Editor) needs { Editing } {
+    s.inspector.pinned = Editing.inspect(15) == 1
     s.inspector.states = []
     for index in 0u64..LANES {
         let code = Editing.key_state(index)

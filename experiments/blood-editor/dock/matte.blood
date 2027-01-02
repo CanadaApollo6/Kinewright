@@ -19,6 +19,7 @@ namespace dock
     base: MatteEdit
     target: MatteEdit
     submitted: MatteEdit
+    rejected: Option<MatteEdit> = .None
     pixels: i64 = 0
     tenths: i64 = 0
 }
@@ -67,10 +68,13 @@ fn matte_edit_value(edit: MatteEdit, i: u64, values: [i64]) -> i64 {
 
 fn matte_value(s: Editor, i: u64) -> i64 {
     let value = s.finish.matte[i]
-    if s.gesture is .Matting(g) { matte_edit_value(g.target, i, s.finish.matte.view_of()) } else { value }
+    if s.gesture is .Matting(g) {
+        let shown = if g.rejected == .Some(g.target) { g.submitted } else { g.target }
+        matte_edit_value(shown, i, s.finish.matte.view_of())
+    } else { value }
 }
 
-fn send_matte(s: Editor, edit: MatteEdit, previewing: bool) -> bool needs { Editing } {
+fn send_matte(s: Editor, edit: MatteEdit, previewing: bool) -> u64 needs { Editing } {
     let values: Vec<i64> = []
     let shape = s.finish.surface == .Mask && edit.index == 0
     let count = if shape { 7u64 } else { s.finish.matte.len() }
@@ -78,17 +82,22 @@ fn send_matte(s: Editor, edit: MatteEdit, previewing: bool) -> bool needs { Edit
     if shape && edit.value == 3 {
         for coord in initial_path(s.finish.matte[0] == 1) { values.push(coord) }
     }
-    Editing.matte(matte_kind(s), if previewing { 1 } else { 0 }, values.view_of()) == 1
+    Editing.matte(matte_kind(s), if previewing { 1 } else { 0 }, values.view_of())
+}
+
+fn needs_matte_preview(g: MatteDrag) -> bool {
+    g.submitted != g.target && g.rejected != .Some(g.target)
 }
 
 fn preview_matte(mut s: Editor) needs { Editing } {
     let .Matting(current) = s.gesture else { return }
-    if current.submitted == current.target { return }
-    if send_matte(s, current.target, true) {
-        let g = current
-        g.submitted = g.target
-        s.gesture = .Matting(g)
-    }
+    if !needs_matte_preview(current) { return }
+    let result = send_matte(s, current.target, true)
+    if result == 0 { return }
+    let g = current
+    if result == 1 { g.submitted = g.target }
+    else { g.rejected = .Some(g.target) }
+    s.gesture = .Matting(g)
 }
 
 fn matte_drag(handle: MatteHandle, origin: ui.canvas.Pt, values: [i64]) -> MatteDrag {
@@ -140,7 +149,7 @@ fn change_matte(mut s: Editor, p: ui.canvas.Pt, fine: bool, done: bool) needs { 
     if !done { s.gesture = .Matting(g); return }
     if g.target == g.base { abort_gesture(mut s); return }
     s.gesture = .Idle
-    let ok = send_matte(s, g.target, false)
+    let ok = send_matte(s, g.target, false) == 1
     finish_setting(mut s, ok)
 }
 
@@ -166,6 +175,25 @@ fn can_drag_mask(s: Editor) -> bool {
         && s.finish.placement is .Some(_) && can_sample(s)
 }
 
+fn accepts_matte_action(s: Editor, action: MatteAction) -> bool {
+    let count = s.finish.matte.len()
+    let pins = s.finish.surface == .Pins && count == 8
+    let mask = s.finish.surface == .Mask
+    match action {
+        .UseTrack | .ClearPins => pins
+        .RestoreMask => mask && s.finish.mask_keys.disabled
+        .ToggleKey | .ClearTrack | .Track(_) | .Split(_, _) | .Delete(_) => mask
+        .Grab(handle, _) => match handle {
+            .Pin(i, _) => pins && i < 7
+            .Coordinate(i) => pins && i < 8
+            .Box(i, _) | .Point(i, _) => mask && i < count - 1
+            .Number(i) => !pins && i < 7
+        }
+        .Set(_, _) => !pins
+        _ => true
+    }
+}
+
 fn matte_input(mut s: Editor, action: MatteAction) needs { Editing, Media, Jobs } {
     if s.finish.tab != .Matte { return }
     if action is .Mode(mode) { s.finish.tracking = mode; return }
@@ -176,7 +204,8 @@ fn matte_input(mut s: Editor, action: MatteAction) needs { Editing, Media, Jobs 
     }
     if action is .Pick && s.finish.picking { s.finish.picking = false; return }
     if action is .Grab(handle, _) && !number_handle(handle) && !can_drag_mask(s) { return }
-    if s.finish.matte.len() < 7 || s.rows[s.segments[s.selected - 1].lane].locked { return }
+    if s.selected == 0 || s.finish.matte.len() < 7 || !accepts_matte_action(s, action) { return }
+    if s.rows[s.segments[s.selected - 1].lane].locked { return }
     if s.playing { Media.seek(s.at); s.playing = false }
     match action {
         .Page(_) | .Mode(_) => {}
@@ -208,7 +237,7 @@ fn matte_input(mut s: Editor, action: MatteAction) needs { Editing, Media, Jobs 
             finish_setting(mut s, Editing.matte(1, 0, values) == 1)
         }
         .Set(i, value) => if i < 7 && s.finish.matte[i] != value {
-            let ok = send_matte(s, MatteEdit { index: i, value }, false)
+            let ok = send_matte(s, MatteEdit { index: i, value }, false) == 1
             finish_setting(mut s, ok)
         }
         .Grab(handle, origin) => {
@@ -302,7 +331,7 @@ fn matte_controls(s: Editor, mut v: ui.View<Msg>) {
     if !key {
         let keys = s.finish.mask_keys
         let clip = s.segments[s.selected - 1]
-        let trackable = s.job == .Idle && can_drag_mask(s)
+        let trackable = s.job == .Idle && !s.playing && has_outline(s) && can_sample(s)
         v.row("animation", ui.Box { h: .Fixed(34.0), gap: 5.0, align: .Center }) { mut v =>
             tool(mut v, "prev", "Prev", keys.previous >= 0, .JumpKey(std.num.max<i64>(0, keys.previous).to_u64()))
             tool(mut v, "key", if keys.exact { "Remove key" } else { "Add key" }, editable, .Matte(.ToggleKey))

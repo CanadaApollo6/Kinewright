@@ -122,6 +122,9 @@ impl KinewrightMcp {
         if let Some(refused) = follows_another(clip) {
             return Ok(error_text(refused));
         }
+        if let Some(refused) = pin_during_tracking(effect_chain(clip), &sample_frames) {
+            return Ok(error_text(refused.recovery));
+        }
         let seed_transform = resolve_layer_transform_at(effect_chain(clip), start);
         let stored_center_percent = [
             parameter("center_x_percent", 50).clamp(0, 100),
@@ -1143,6 +1146,9 @@ impl KinewrightMcp {
         if let Some(refused) = follows_another(clip) {
             return Ok(error_text(refused));
         }
+        if let Some(refused) = pin_during_tracking(effect_chain(clip), &sample_frames) {
+            return Ok(error_text(refused.recovery));
+        }
         let seed_transform = resolve_layer_transform_at(effect_chain(clip), start);
         let seed_center_percent = match composite_seed_percent(
             seed_transform,
@@ -2006,6 +2012,30 @@ fn follows_another(clip: &Clip) -> Option<String> {
     ))
 }
 
+fn pin_during_tracking(
+    effects: &[Effect],
+    frames: &[TimeCode],
+) -> Option<LayerTransformUnsupported> {
+    let (&first, &last) = (frames.first()?, frames.last()?);
+    effects
+        .iter()
+        .any(|effect| {
+            effect.name == "corner_pin"
+                && effect
+                    .enabled_curve
+                    .as_ref()
+                    .map_or(effect.enabled, |curve| {
+                        !curve.values_stay_in(first, last, ..1)
+                    })
+        })
+        .then(|| LayerTransformUnsupported {
+            field: "corner_pin",
+            observed: serde_json::json!({"first_frame":first.0,"last_frame":last.0}),
+            allowed: "a layer without corner pins",
+            recovery: "Disable the corner pin before tracking.",
+        })
+}
+
 /// A placement that the fixed window template cannot represent.
 pub(super) struct LayerTransformUnsupported {
     pub(super) field: &'static str,
@@ -2059,17 +2089,6 @@ fn window_transform_at(
     frame: TimeCode,
     roundoff: f64,
 ) -> Result<LayerTransform, LayerTransformUnsupported> {
-    if effects
-        .iter()
-        .any(|effect| effect.name == "corner_pin" && effect.is_enabled_at(frame))
-    {
-        return Err(LayerTransformUnsupported {
-            field: "corner_pin",
-            observed: serde_json::json!({"at_frame":frame.0}),
-            allowed: "a layer without corner pins",
-            recovery: "Disable the corner pin before tracking.",
-        });
-    }
     let mut axis = [1.0_f64; 2];
     let mut rotation = 0_i64;
     let mut anchor = [0.5; 2];
@@ -2133,6 +2152,9 @@ pub(super) fn resolve_static_layer_transform(
     effects: &[Effect],
     sample_frames: &[TimeCode],
 ) -> Result<LayerTransform, LayerTransformUnsupported> {
+    if let Some(refused) = pin_during_tracking(effects, sample_frames) {
+        return Err(refused);
+    }
     // Each transform multiplies master, fine and axis percentages. Allow
     // for rounding on both sides, relative to the scales being compared.
     #[allow(clippy::cast_precision_loss)]

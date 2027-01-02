@@ -236,7 +236,7 @@ unsafe extern "C" fn kw_matte(key: u64, preview: u64, src: *const i64, len: u64)
     }
     with_player(|p| {
         if p.source.is_some() || p.job.is_some() {
-            return false;
+            return 0;
         }
         let at = p.playhead_frame();
         if preview == 0 {
@@ -250,10 +250,10 @@ unsafe extern "C" fn kw_matte(key: u64, preview: u64, src: *const i64, len: u64)
                 }
             });
             p.show_adjustment(p.timeline.document().clone());
-            return ok;
+            return u64::from(ok);
         }
         if !p.can_preview() {
-            return false;
+            return 0;
         }
         let Ok(doc) = (if let Some(quad) = pins {
             p.timeline.preview_pins(at, quad)
@@ -262,11 +262,11 @@ unsafe extern "C" fn kw_matte(key: u64, preview: u64, src: *const i64, len: u64)
         } else {
             p.timeline.preview_mask(at, *values, points)
         }) else {
-            return false;
+            return 2;
         };
         p.show_adjustment(doc);
-        true
-    }) as u64
+        1
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -295,12 +295,7 @@ unsafe extern "C" fn kw_mask_placement(page: u64, dst: *mut f32, len: u64) -> u6
         if local < TimeCode::ZERO || local >= doc.clip_duration(clip).ok()? {
             return None;
         }
-        if page != 2
-            && clip
-                .effects
-                .iter()
-                .any(|effect| effect.name == "corner_pin")
-        {
+        if page != 2 && p.timeline.pin_active_at(at) {
             return None;
         }
         let own = kinewright_core::Placement::of(&clip.effects, local, doc.resolution);

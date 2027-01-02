@@ -90,3 +90,16 @@ test "a rotated pin drag writes both layer coordinates and a miss leaves the lay
     let moved = slide_matte(matte_drag(grab, p, values), ui.canvas.Pt.new(230.0, 110.0), false, false)
     assert moved.target == MatteEdit { index: 0, value: 50000, second: .Some(-20000) }
 }
+
+test "a rejected pin waits for a different position before trying another preview" {
+    let p = ui.canvas.Pt.new(20.0, 20.0)
+    let values: [i64] = [0, 0, 200000, 0, 200000, 200000, 0, 200000]
+    let g = matte_drag(.Coordinate(0), p, values)
+    assert !needs_matte_preview(g)
+    g.target.value = 250000
+    assert needs_matte_preview(g)
+    g.rejected = .Some(g.target)
+    assert !needs_matte_preview(g)
+    g.target.value = 180000
+    assert needs_matte_preview(g)
+}

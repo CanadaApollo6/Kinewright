@@ -716,6 +716,21 @@ fn r6_generated_curves_survive_a_split() {
 
 // ----------------------------------------------------------- R8 / R18
 
+#[test]
+fn adjustments_do_not_accept_a_corner_pin() {
+    refuse(
+        &stack(),
+        Operation::AddEffect {
+            clip: ClipId(2),
+            effect: effect(1, "corner_pin"),
+        },
+        &OpError::EffectUnsupportedOnAdjustment {
+            clip: ClipId(2),
+            effect: "corner_pin".into(),
+        },
+    );
+}
+
 /// R8/R18: `chroma_key` is refused on an adjustment on every write path —
 /// append, insert, attribute copy and load — even when disabled.
 #[test]

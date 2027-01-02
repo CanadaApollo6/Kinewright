@@ -34,6 +34,34 @@ fn span(doc: &Document, clip: &Clip) -> Result<Range<TimeCode>, String> {
     Ok(clip.timeline_start..end)
 }
 
+fn plays_during(clip: &Clip, end: TimeCode, range: &Range<TimeCode>) -> bool {
+    let start = clip.timeline_start.max(range.start);
+    let stop = end.min(range.end);
+    start < stop
+        && !clip
+            .enabled_runs(
+                TimeCode(start.0 - clip.timeline_start.0),
+                TimeCode(stop.0 - clip.timeline_start.0),
+            )
+            .is_empty()
+}
+
+fn moving_transition(clip: &Clip, range: &Range<TimeCode>, include_slide: bool) -> bool {
+    let Some(transition) = &clip.transition_in else {
+        return false;
+    };
+    let Some(descriptor) = transition_descriptor(&transition.name) else {
+        return false;
+    };
+    let moves = match descriptor.shading {
+        TransitionShading::Push { .. } => true,
+        TransitionShading::Slide { .. } => include_slide,
+        _ => false,
+    };
+    let end = TimeCode(clip.timeline_start.0 + (transition.duration.0 - 1));
+    moves && plays_during(clip, end, range)
+}
+
 fn value(effect: &Effect, name: &str, neutral: i64, at: TimeCode) -> i64 {
     effect
         .keyframes
@@ -229,21 +257,27 @@ impl<'a> Pin<'a> {
             .iter()
             .position(|track| track.clips.iter().any(|clip| clip.id == self.clip.id))
             .ok_or("Missing clip")?;
-        let donor = self.doc.tracks[..own]
+        let (below, donor) = self.doc.tracks[..own]
             .iter()
+            .enumerate()
             .rev()
-            .filter(|track| {
+            .filter(|(_, track)| {
                 track.kind == TrackKind::Video
                     && !self.doc.timeline().matte_users(track.id).any(plays)
             })
-            .flat_map(|track| &track.clips)
-            .find(|clip| {
-                clip.content != ClipContent::Adjustment
-                    && plays(clip)
-                    && clip
-                        .effects
-                        .iter()
-                        .any(|effect| effect.name == "mask" && has_mask_motion(effect))
+            .find_map(|(index, track)| {
+                track
+                    .clips
+                    .iter()
+                    .find(|clip| {
+                        clip.content != ClipContent::Adjustment
+                            && plays(clip)
+                            && clip
+                                .effects
+                                .iter()
+                                .any(|effect| effect.name == "mask" && has_mask_motion(effect))
+                    })
+                    .map(|clip| (index, clip))
             })
             .ok_or("Track a rectangle mask on a clip below first")?;
         let mut masks = donor.effects.iter().filter(|effect| effect.name == "mask");
@@ -281,16 +315,28 @@ impl<'a> Pin<'a> {
         {
             return Err("The tracked mask must cover the whole selected clip".into());
         }
-        if donor.transition_in.as_ref().is_some_and(|transition| {
-            covered.start.0 + transition.duration.0 > self.span.start.0
-                && transition_descriptor(&transition.name).is_some_and(|descriptor| {
-                    matches!(
-                        descriptor.shading,
-                        TransitionShading::Push { .. } | TransitionShading::Slide { .. }
-                    )
-                })
-        }) {
+        let first = TimeCode(self.span.start.0 - covered.start.0);
+        let end = TimeCode(self.span.end.0 - covered.start.0);
+        if donor.enabled_runs(first, end) != [(first, end)] {
+            return Err("The tracked clip must play throughout the insert".into());
+        }
+        let matte_span = if mask.enabled { &covered } else { &self.span };
+        for user in self.doc.timeline().matte_users(self.doc.tracks[below].id) {
+            if plays_during(user, span(self.doc, user)?.end, matte_span) {
+                return Err("The tracked clip is used as a matte".into());
+            }
+        }
+        if moving_transition(donor, &self.span, true) {
             return Err("The tracked clip is still sliding in".into());
+        }
+        if moving_transition(self.clip, &self.span, true)
+            || self.doc.tracks[below + 1..own]
+                .iter()
+                .filter(|track| track.kind == TrackKind::Video)
+                .flat_map(|track| &track.clips)
+                .any(|clip| moving_transition(clip, &self.span, false))
+        {
+            return Err("A transition moves the insert or its background".into());
         }
         Ok((donor, mask))
     }
@@ -422,6 +468,18 @@ impl Timeline {
             self.apply(operations, NextSelection::Keep)?;
         }
         Ok(())
+    }
+
+    pub fn pin_active_at(&self, at: TimeCode) -> bool {
+        let Some(clip) = self.inspected().and_then(|id| self.document().clip(id)) else {
+            return false;
+        };
+        let Some(local) = at.checked_sub(clip.timeline_start) else {
+            return false;
+        };
+        clip.effects
+            .iter()
+            .any(|effect| effect.name == "corner_pin" && effect.is_enabled_at(local))
     }
 
     pub fn pins_at(&self, at: TimeCode) -> Option<(Points, bool, bool)> {

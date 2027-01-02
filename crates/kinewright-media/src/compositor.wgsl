@@ -205,7 +205,7 @@ fn vertex_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
     // A shape's quad is only as large as the shape.
     var corner = positions[vertex_index];
     var corner_uv = uvs[vertex_index];
-    if is_shape() {
+    if is_shape() && !pinned() {
         let extent = vec2<f32>(shape.row_x.w, shape.row_y.w);
         corner *= extent;
         corner_uv = (corner_uv - vec2<f32>(0.5)) * extent + vec2<f32>(0.5);

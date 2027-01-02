@@ -285,30 +285,39 @@ pub fn qa_document(document: &Document) -> QaReport {
                     continue;
                 };
                 if let Some(layout) = layout {
-                    let animated = carried_title_bounds(&parents, clip, layout.visual_bounds)
+                    let placement = carried_title_bounds(&parents, clip, layout.visual_bounds)
                         .unwrap_or_else(|| {
-                            transformed_title_bounds(
+                            Ok(transformed_title_bounds(
                                 layout.visual_bounds,
                                 &clip.effects,
                                 document.resolution,
-                            )
+                            ))
                         });
-                    if !layout.safe_bounds.contains(animated) {
+                    let safe = layout.safe_bounds;
+                    let problem = match placement {
+                        Err(at) => Some(format!(
+                            "Caption clip {} has an invalid corner pin at frame {}.",
+                            clip.id, at.0
+                        )),
+                        Ok(bounds) if !safe.contains(bounds) => Some(format!(
+                            "Caption clip {} reaches [{},{}..{},{}] outside delivery safe area [{},{}..{},{}].",
+                            clip.id,
+                            bounds.left,
+                            bounds.top,
+                            bounds.right,
+                            bounds.bottom,
+                            safe.left,
+                            safe.top,
+                            safe.right,
+                            safe.bottom,
+                        )),
+                        Ok(_) => None,
+                    };
+                    if let Some(message) = problem {
                         issues.push(issue(
                             QaSeverity::Error,
                             "caption_outside_safe_area",
-                            format!(
-                                "Caption clip {} reaches [{},{}..{},{}] outside delivery safe area [{},{}..{},{}].",
-                                clip.id,
-                                animated.left,
-                                animated.top,
-                                animated.right,
-                                animated.bottom,
-                                layout.safe_bounds.left,
-                                layout.safe_bounds.top,
-                                layout.safe_bounds.right,
-                                layout.safe_bounds.bottom,
-                            ),
+                            message,
                             Some(track.id),
                             Some(clip.id),
                             Some(clip.timeline_start..end),
@@ -446,13 +455,7 @@ fn carried_title_bounds(
     parents: &crate::Parents<'_>,
     clip: &Clip,
     bounds: TitlePixelBounds,
-) -> Option<TitlePixelBounds> {
-    const OUTSIDE: TitlePixelBounds = TitlePixelBounds {
-        left: -1,
-        top: -1,
-        right: 0,
-        bottom: 0,
-    };
+) -> Option<Result<TitlePixelBounds, TimeCode>> {
     const FRAMES: i64 = 240;
     let pins = clip
         .effects
@@ -493,7 +496,7 @@ fn carried_title_bounds(
             crate::pin_matrix(crate::corner_pin(&effect.evaluated_at(TimeCode(local))))
         });
         if pin.is_some() && projection.is_none() {
-            return Some(OUTSIDE);
+            return Some(Err(at));
         }
         for x in sides[0] {
             for y in sides[1] {
@@ -504,7 +507,7 @@ fn carried_title_bounds(
                         horizontal * point[0] + vertical * point[1] + offset
                     });
                     if depth <= 0.0 {
-                        return Some(OUTSIDE);
+                        return Some(Err(at));
                     }
                     point = [across / depth, down / depth];
                 }
@@ -527,12 +530,12 @@ fn carried_title_bounds(
         low.map(|side| (side - 0.05).floor() as i32),
         high.map(|side| (side + 0.05).ceil() as i32),
     ];
-    Some(TitlePixelBounds {
+    Some(Ok(TitlePixelBounds {
         left: low[0],
         top: low[1],
         right: high[0],
         bottom: high[1],
-    })
+    }))
 }
 
 /// The conservative axis-aligned bound of title bounds under every
@@ -1524,6 +1527,17 @@ mod tests {
                 .issues
                 .iter()
                 .any(|issue| issue.code == "caption_outside_safe_area")
+        );
+        document.tracks[0].clips[0].effects[0]
+            .parameters
+            .insert("tl_x".into(), ParamValue::Integer(400_000));
+        let report = qa_document(&document);
+        assert!(!report.export_ready());
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.message.contains("invalid corner pin at frame 0"))
         );
     }
 

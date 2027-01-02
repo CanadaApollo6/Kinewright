@@ -845,12 +845,7 @@ pub extern "C" fn kw_inspect(index: u64) -> i64 {
             return inspector::read(doc, id, field, p.playhead_frame());
         }
         if index == 15 {
-            return Some(i64::from(
-                doc.clip(id)?
-                    .effects
-                    .iter()
-                    .any(|effect| effect.name == "corner_pin"),
-            ));
+            return Some(i64::from(p.timeline.pin_active_at(p.playhead_frame())));
         }
         inspector::framing(doc, id)?
             .get(index as usize - INSPECTOR_FIELDS.len())

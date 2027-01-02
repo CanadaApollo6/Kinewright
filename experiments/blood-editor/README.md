@@ -214,7 +214,7 @@ To put an insert on a moving surface, track a rectangle on the background clip f
 
 This copies the motion and disables the background mask in one Undo step. Later changes to the background leave the copy alone. To edit the original track, select the background and choose **Mask → Enable tracked mask**. **Reset** removes the insert’s pins and leaves the background alone.
 
-Dragging an animated corner edits it at the playhead. A pin takes effect before the clip’s regular transform. Use the Inspector to adjust that transform or edit a mask on a pinned clip. The ordinary transform and mask handles are hidden while the clip has pins.
+Dragging an animated corner edits it at the playhead. A pin takes effect before the clip’s regular transform. Adjust the transform in the Inspector. To edit a mask on a pinned clip, use the numeric controls under **Finish → Matte → Mask**. The ordinary transform and mask handles are hidden while the pin is active.
 
 ## Adjust picture and sound
 

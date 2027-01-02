@@ -6285,7 +6285,7 @@ pub(crate) fn is_effect_insertable(name: &str) -> bool {
         && !is_audio_effect(name)
         && !is_legacy_display_effect(name)
         && !generated_section::owns(name)
-        && !matches!(name, "cube_lut" | "look_lut")
+        && !matches!(name, "cube_lut" | "look_lut" | "corner_pin")
 }
 
 /// Keep internal, high-precision reframe storage out of the generic inspector
@@ -9899,6 +9899,7 @@ mod tests {
         assert!(is_effect_insertable("creative_look"));
         assert!(is_effect_insertable("primary_correction"));
         assert!(is_effect_insertable("crop"));
+        assert!(!is_effect_insertable("corner_pin"));
     }
 
     #[test]

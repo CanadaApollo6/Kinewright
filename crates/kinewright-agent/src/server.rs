@@ -11063,6 +11063,46 @@ mod tests {
     }
 
     #[test]
+    fn tracking_refuses_a_pin_enabled_between_samples() {
+        let pin = Effect {
+            id: EffectId(9),
+            name: "corner_pin".into(),
+            parameters: BTreeMap::from([("tl_x".into(), ParamValue::Integer(20_000))]),
+            keyframes: BTreeMap::new(),
+            enabled: false,
+            enabled_curve: Some(AutomationCurve {
+                keyframes: [(0, 0), (4, 1), (7, 0)]
+                    .map(|(at, value)| Keyframe {
+                        at: TimeCode(at),
+                        value,
+                        interpolation: KeyframeInterpolation::Hold,
+                        tangent_in: 0,
+                        tangent_out: 0,
+                    })
+                    .to_vec(),
+                motion: None,
+            }),
+        };
+        let (mask, _a) = transform_track_service(
+            vec![pin.clone(), tracking_mask_effect([44, 50], [6, 11])],
+            BTreeMap::new(),
+        );
+        let (reframe, _b) = transform_track_service(
+            vec![pin, tracking_reframe_effect([44, 50])],
+            BTreeMap::new(),
+        );
+        for reply in [
+            mask.track_mask_region(&mask_tracking_args()).unwrap(),
+            reframe
+                .track_reframe_subject(&reframe_tracking_args([6, 11], [44, 50]))
+                .unwrap(),
+        ] {
+            assert_eq!(reply.is_error, Some(true), "{reply:?}");
+            assert!(format!("{reply:?}").contains("corner pin"), "{reply:?}");
+        }
+    }
+
+    #[test]
     fn track_mask_region_refuses_an_existing_motion_even_at_a_neutral_start() {
         let mut mask = tracking_mask_effect([44, 50], [6, 11]);
         mask.keyframes.insert(

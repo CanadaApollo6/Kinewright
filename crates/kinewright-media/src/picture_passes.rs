@@ -795,18 +795,24 @@ impl Stages<'_, '_, '_> {
         blur: &Blur,
         generated: Option<(ShapeKind, [u32; 4])>,
     ) -> Result<(Canvas, LayerParams), MediaError> {
-        let (source, overhang) = if let Some((kind, halo)) = generated {
-            let extra = crate::shape::overhang(kind, layer.effects, whole, self.raster, halo);
-            (self.raster, extra)
+        let source = if generated.is_some() {
+            self.raster
         } else {
-            ((layer.frame.width(), layer.frame.height()), None)
+            (layer.frame.width(), layer.frame.height())
         };
         let shape = if whole.reframe_aspect > 0.0 {
             f64::from(whole.reframe_aspect)
         } else {
             ratio(source)
         };
-        let canvas = self.picture_canvas(source, whole, blur, shape, overhang);
+        let canvas = if whole.pinned() && generated.is_some() {
+            self.canvas(Place::Picture, self.raster, [0; 4])
+        } else {
+            let overhang = generated.and_then(|(kind, halo)| {
+                crate::shape::overhang(kind, layer.effects, whole, self.raster, halo)
+            });
+            self.picture_canvas(source, whole, blur, shape, overhang)
+        };
         self.draw_source(layer, &canvas, &whole.picture_only(blur.fades), false)?;
         let part = canvas.part(whole.crop_insets());
         self.blur(&canvas, blur, shape, part);
@@ -869,6 +875,7 @@ impl Stages<'_, '_, '_> {
         };
         let (width, x) = side(self.raster.0, source.0, 0);
         let (height, y) = side(self.raster.1, source.1, 1);
+        let [x, y] = whole.projection_margins([width, height], [x, y]);
         self.canvas(Place::Picture, (width, height), [x, x, y, y])
     }
 

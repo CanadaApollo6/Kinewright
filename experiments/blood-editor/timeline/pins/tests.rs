@@ -171,6 +171,12 @@ fn every_supported_picture_takes_pins_and_the_rest_refuse_them() {
     let pin = effect(1, "corner_pin", &[("tl_x", 5)]);
     let mut off = pin.clone();
     off.enabled = false;
+    assert!(!show(SOLID, vec![off.clone()]).pin_active_at(f(20)));
+    let mut switched = pin.clone();
+    switched.enabled_curve = Some(curve(&[(0, 0), (15, 1)], KeyframeInterpolation::Hold));
+    let t = show(SOLID, vec![switched]);
+    assert!(!t.pin_active_at(f(24)));
+    assert!(t.pin_active_at(f(25)));
     let mut second = pin.clone();
     second.id = EffectId(2);
     for (content, effects) in [
@@ -488,9 +494,9 @@ fn missing_partial_and_unclear_sources_change_nothing() {
             });
         }
     };
-    assert_eq!(with(&slide(11)), "The tracked clip is still sliding in");
+    assert_eq!(with(&slide(12)), "The tracked clip is still sliding in");
     let mut doc = layered(moving());
-    slide(10)(&mut doc);
+    slide(11)(&mut doc);
     timeline(doc, 3).pin_to_track(f(20)).unwrap();
 
     let mut steep = moving();
@@ -510,6 +516,52 @@ fn missing_partial_and_unclear_sources_change_nothing() {
             assert_eq!(t.pin_to_track(f(20)).unwrap_err(), "Track is locked");
         });
     }
+}
+
+#[test]
+fn transfer_checks_the_entire_insert_before_disabling_the_lower_mask() {
+    let project = || layered(tracked(&[(0, 0), (59, 100_000)]));
+    let transition = |name: &str| {
+        Some(Transition {
+            name: name.into(),
+            duration: f(8),
+        })
+    };
+    let mut doc = project();
+    doc.tracks[0].clips[0].enabled_curve = Some(Box::new(curve(
+        &[(0, 1), (20, 0), (24, 1)],
+        KeyframeInterpolation::Hold,
+    )));
+    assert_eq!(
+        refused(timeline(doc, 3)),
+        "The tracked clip must play throughout the insert"
+    );
+    let mut doc = project();
+    doc.tracks[2].clips[0].transition_in = transition("slide_left");
+    let moved = "A transition moves the insert or its background";
+    assert_eq!(refused(timeline(doc, 3)), moved);
+    let mut doc = project();
+    let mut middle = doc.tracks[2].clone();
+    middle.id = TrackId(4);
+    middle.clips = vec![Clip::showing(ClipId(4), SOLID, f(0)..f(12), f(32))];
+    doc.tracks.insert(2, middle);
+    let insert_index = 4;
+    doc.tracks[2].clips[0].transition_in = transition("push_left");
+    assert_eq!(refused(timeline(doc.clone(), insert_index)), moved);
+    doc.tracks[2].clips[0].transition_in = transition("slide_left");
+    timeline(doc.clone(), insert_index)
+        .pin_to_track(f(20))
+        .unwrap();
+    doc.tracks[2].clips[0].transition_in = None;
+    doc.tracks[2].clips[0].track_matte = Some(TrackMatte {
+        track: TrackId(1),
+        channel: Default::default(),
+        invert: false,
+    });
+    assert_eq!(
+        refused(timeline(doc, insert_index)),
+        "The tracked clip is used as a matte"
+    );
 }
 
 #[test]

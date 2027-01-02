@@ -192,12 +192,6 @@ pub(crate) fn overhang(
     }
     let drawn = ShapeLook::of(effects).size_in(kind, frame);
     let size = [frame.0, frame.1].map(f64::from);
-    if layer.pinned() {
-        return Some([0, 1].map(|axis| ShapeExtent {
-            extra: drawn[axis] / size[axis] * 0.5 - 0.5,
-            border: drawn[axis] >= size[axis],
-        }));
-    }
     let [left, right, top, bottom] = halo.map(f64::from);
     let rows = Inverse::of(layer, size);
     let mut far = [0.0_f64; 2];

@@ -17,7 +17,7 @@ pub enum OverlayGeometry {
 
 /// Invert the compositor transform at a project frame. Both the input picture
 /// point and the returned layer point use normalised top-left coordinates.
-/// A zero raster or a non-invertible scale has no mapping.
+/// A corner pin, a zero raster or a non-invertible scale has no affine mapping.
 pub fn layer_coordinates_at(
     document: &Document,
     clip: &Clip,
@@ -30,6 +30,9 @@ pub fn layer_coordinates_at(
         placed_render_params(&Parents::of(document.timeline(), [clip]), clip, at),
         Some(local),
     );
+    if params.pinned() {
+        return None;
+    }
     let [width, height] = [raster.0, raster.1].map(f64::from);
     let [sx, sy] = [params.scale_x, params.scale_y].map(f64::from);
     if ![width, height, sx, sy]
@@ -635,6 +638,21 @@ mod tests {
         let down = f64::from(raster.0) / 4.0 / f64::from(raster.1);
         let [x, y] = on_layer([0.5, 0.5 + down]);
         assert!((x - 1.0).abs() < 1e-5 && (y - 0.5).abs() < 1e-5, "{x} {y}");
+    }
+
+    #[test]
+    fn a_corner_pin_has_no_affine_inverse() {
+        use crate::mo2_fixtures::{BLUE, document, effect, solid};
+        let pin = effect(1, "corner_pin", &[("tl_x", 20_000)]);
+        let mut clip = solid(1, BLUE, kinewright_core::BlendMode::Normal, vec![pin]);
+        for enabled in [true, false] {
+            clip.effects[0].enabled = enabled;
+            let doc = document(vec![clip.clone()]);
+            assert_eq!(
+                layer_coordinates_at(&doc, &clip, TimeCode(0), doc.resolution).is_none(),
+                enabled
+            );
+        }
     }
 
     #[test]
