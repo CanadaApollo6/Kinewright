@@ -287,6 +287,7 @@ fn slow_motion_never_borrows_sound_across_a_hold_jump() {
             ([(0, 30), (30, 34), (60, 34 + travel)], 0, 72_000),
             ([(0, 34), (30, 30), (60, 30 - travel)], 0, 72_000),
             ([(0, 30 - travel), (30, 30), (60, 34)], 1, 24_000),
+            ([(0, 34 + travel), (30, 34), (60, 30)], 1, 24_000),
         ] {
             let mut map = curve(&points, KeyframeInterpolation::Linear);
             let Speed::Curve { remap, .. } = &mut map.speed else {
@@ -368,7 +369,7 @@ fn a_block_stays_within_its_reservation() {
                 ..constant(percent, 40)
             };
             if percent == 10 {
-                map.length = (BLOCK_HOPS * 3 / 2 - 1) * map.hop();
+                map.length = (BLOCK_HOPS * 3 / 2 - 1) * map.hop() + (map.hop() - 1) / 2;
             }
             let search = Search::for_rate(rate);
             let width = 2 * search.radius.max(search.coarse) as usize + 1;

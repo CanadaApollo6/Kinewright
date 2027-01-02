@@ -643,9 +643,9 @@ impl Stretch {
         let grain = (at / map.hop()).min(map.hops() - 1);
         let index = (grain / BLOCK_HOPS).min(map.blocks() - 1);
         let width = usize::from(channels.max(1));
-        let block = match self.block.take() {
-            Some(block) if block.index == index => block,
-            _ => Block::plan(map, index, width, |wanted| {
+        let block = match self.block.take().filter(|block| block.index == index) {
+            Some(block) => block,
+            None => Block::plan(map, index, width, |wanted| {
                 self.reader
                     .read(path, options, wanted, &map.source, map.rate, channels)
             })?,
