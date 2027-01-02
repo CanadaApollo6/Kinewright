@@ -1,7 +1,8 @@
 use std::{fs, io::ErrorKind, path::PathBuf, sync::Arc};
 
 use crate::{
-    Player, import::Import, matching::Matching, movie::Movie, pick::KeySample, with_player,
+    Player, import::Import, matching::Matching, movie::Movie, pick::KeySample,
+    track_mask::MaskTrack, with_player,
 };
 use kinewright_core::{ClipId, Document, TimeCode};
 
@@ -9,12 +10,24 @@ pub(super) enum Job {
     Import(Import),
     Export(Movie),
     Match(Matching),
-    Sample {
-        job: KeySample,
-        document: Arc<Document>,
-        clip: ClipId,
-        at: TimeCode,
-    },
+    Sample { job: KeySample, target: FrameTarget },
+    Track { job: MaskTrack, target: FrameTarget },
+}
+
+pub(super) struct FrameTarget {
+    document: Arc<Document>,
+    clip: ClipId,
+    at: TimeCode,
+}
+
+impl FrameTarget {
+    fn current(&self, p: &Player) -> bool {
+        p.source.is_none()
+            && !p.playing
+            && Arc::ptr_eq(&self.document, p.timeline.document())
+            && p.timeline.inspected() == Some(self.clip)
+            && p.playhead_frame() == self.at
+    }
 }
 
 impl Job {
@@ -24,6 +37,7 @@ impl Job {
             Self::Export(job) => job.cancel(),
             Self::Match(job) => job.cancel(),
             Self::Sample { job, .. } => job.cancel(),
+            Self::Track { job, .. } => job.cancel(),
         }
     }
 
@@ -34,6 +48,7 @@ impl Job {
             Self::Export(job) => drop(job.finish()),
             Self::Match(job) => drop(job.finish()),
             Self::Sample { job, .. } => drop(job.finish()),
+            Self::Track { job, .. } => drop(job.finish()),
         }
     }
 
@@ -43,6 +58,7 @@ impl Job {
             Self::Export(job) => job.finished(),
             Self::Match(job) => job.finished(),
             Self::Sample { job, .. } => job.finished(),
+            Self::Track { job, .. } => job.finished(),
         }
     }
 }
@@ -119,6 +135,12 @@ impl Player {
         2
     }
 
+    fn track_error(&mut self, error: String) -> u64 {
+        self.notice = error;
+        eprintln!("Mask tracking failed: {}", self.notice);
+        2
+    }
+
     fn sample_error(&mut self, error: String) -> u64 {
         self.notice = error;
         eprintln!("Key sample failed: {}", self.notice);
@@ -128,19 +150,12 @@ impl Player {
     fn finish_sample(
         &mut self,
         job: KeySample,
-        document: &Arc<Document>,
-        clip: ClipId,
-        at: TimeCode,
+        target: FrameTarget,
     ) -> Result<Option<[u8; 3]>, String> {
         let Some(rgb) = job.finish()? else {
             return Ok(None);
         };
-        if self.source.is_some()
-            || self.playing
-            || !Arc::ptr_eq(document, self.timeline.document())
-            || self.timeline.inspected() != Some(clip)
-            || self.playhead_frame() != at
-        {
+        if !target.current(self) {
             return Err("Selection changed".into());
         }
         let mut values = self
@@ -165,13 +180,25 @@ impl Player {
         let movie = match job {
             Job::Import(import) => return self.finish_import(import),
             Job::Export(movie) => movie,
-            Job::Sample {
-                job,
-                document,
-                clip,
-                at,
-            } => {
-                let result = self.finish_sample(job, &document, clip, at);
+            Job::Track { job, target } => {
+                self.notice.clear();
+                return match job.finish() {
+                    Ok(None) => 3,
+                    Err(error) => self.track_error(error),
+                    Ok(Some(_)) if !target.current(self) => {
+                        self.track_error("Selection changed".into())
+                    }
+                    Ok(Some(samples)) => {
+                        if !self.change_at(Self::program_position, |t| t.track_mask(&samples)) {
+                            return 2;
+                        }
+                        eprintln!("Tracked mask across {} frames", samples.len());
+                        1
+                    }
+                };
+            }
+            Job::Sample { job, target } => {
+                let result = self.finish_sample(job, target);
                 self.notice.clear();
                 return match result {
                     Ok(Some(rgb)) => {
@@ -284,13 +311,38 @@ extern "C" fn kw_pick_key(x: f32, y: f32) -> u64 {
             Ok(job) => {
                 p.job = Some(Job::Sample {
                     job,
-                    document,
-                    clip,
-                    at,
+                    target: FrameTarget { document, clip, at },
                 });
                 1
             }
             Err(error) => p.sample_error(error),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn kw_track_mask() -> u64 {
+    with_player(|p| {
+        if p.playing || p.failed || !p.can_preview() {
+            return p.track_error("Pause on a ready frame".into());
+        }
+        let at = p.playhead_frame();
+        let Some(clip) = p.timeline.inspected() else {
+            return p.track_error("Select a video clip".into());
+        };
+        let Some(mask) = p.timeline.mask_at(at).filter(|m| m.values[0] != 0) else {
+            return p.track_error("Mask unavailable".into());
+        };
+        let document = p.timeline.document().clone();
+        match MaskTrack::begin(p.media.clone(), document.clone(), clip, at, mask.values) {
+            Ok(job) => {
+                p.job = Some(Job::Track {
+                    job,
+                    target: FrameTarget { document, clip, at },
+                });
+                1
+            }
+            Err(error) => p.track_error(error),
         }
     })
 }

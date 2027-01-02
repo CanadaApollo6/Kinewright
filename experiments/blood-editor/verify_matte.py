@@ -174,6 +174,10 @@ def prepare(path):
         "-pix_fmt", "yuv420p", "-threads:v", "2", "-preset", "veryfast",
         "-crf", "10", "-g", "25", "-an", str(source),
     ], check=True)
+    write_project(path, source)
+
+
+def write_project(path, source):
     data = source.read_bytes()
     fps = dict(numerator=RATE, denominator=1)
     monitor = dict(
@@ -340,10 +344,7 @@ def check_movie(path):
     print(f"PASS {FRAMES} frames, keyed green, retained blue, red exterior, feathered ellipse, worst RMSE {worst:.3f}")
 
 
-def matte(ui, key, expect, path):
-    from verify_finishing import make_pointer
-    pointer = make_pointer(ui, key)
-
+def sample_program(ui):
     def program(*checks):
         x = ui.x
         x.XGetImage.restype = c.c_void_p
@@ -363,6 +364,14 @@ def matte(ui, key, expect, path):
 
         ui.wait(matches, f"Expected Program samples {checks}")
 
+    return program
+
+
+def matte(ui, key, expect, path):
+    from verify_finishing import make_pointer
+    pointer = make_pointer(ui, key)
+
+    program = sample_program(ui)
     red, green, blue_pixel = (255, 0, 0), (0, 255, 0), (0, 0, 255)
 
     def saved():

@@ -61,6 +61,7 @@ extern service Editing {
     fn transition(part: u64) -> i64 = "kw_transition"
     fn set_transition(kind: u64, frames: u64) -> u64 = "kw_set_transition"
     fn mask_placement(mut dst: [f32]) -> u64 = "kw_mask_placement"
+    fn toggle_mask_key() -> u64 = "kw_toggle_mask_key"
     fn matte_values(key: u64, mut dst: [i64]) -> u64 = "kw_matte_values"
     fn matte(key: u64, preview: u64, values: [i64]) -> u64 = "kw_matte"
     fn grade_values(mut dst: [i64]) -> u64 = "kw_grade_values"
@@ -810,7 +811,7 @@ fn run() -> u8 needs { Media, Editing, Projects, Library, Jobs, ui.WindowHost } 
             }
             if ev.get(i).kind == ui.engine.EV_QUIT && s.job != .Idle {
                 if s.job is .Stopping(_) { continue }
-                if s.job == .Importing || s.job == .Matching || s.job == .Sampling { Jobs.cancel() }
+                if background_job(s.job) { Jobs.cancel() }
                 else {
                     s.closing = true
                     w.invalidate()

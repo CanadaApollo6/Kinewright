@@ -19,6 +19,7 @@ struct Finishing {
     grade: Vec<i64> = []
     placement: Option<MaskMap> = .None
     matte: Vec<i64> = []
+    mask_keys: MaskKeys = MaskKeys {}
     chroma: bool = false
     picking: bool = false
 }
@@ -47,14 +48,7 @@ fn read_finishing(mut s: Editor) needs { Editing } {
             s.finish.frames = if s.finish.transition > 0 { Editing.transition(1).to_u64() }
                 else { std.num.min(length, std.num.max<u64>(1, fps(s) / 2)) }
         }
-        .Matte => {
-            let raw = std.buf.filled<i64>(7, 0)
-            let dst = std.buf.slice_mut<i64>(mut raw, 0, 7)
-            if Editing.matte_values(matte_kind(s), mut dst) == 1 {
-                for i in 0u64..7u64 { s.finish.matte.push(dst[i]) }
-                read_mask_map(mut s)
-            }
-        }
+        .Matte => read_matte(mut s)
         .Color => {
             let raw = std.buf.filled<i64>(10, 0)
             let dst = std.buf.slice_mut<i64>(mut raw, 0, 10)

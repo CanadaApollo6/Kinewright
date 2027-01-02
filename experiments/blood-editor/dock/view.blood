@@ -82,8 +82,8 @@ fn tools(s: Editor, mut v: ui.View<Msg>, width: f32) {
     let style = v.style(ui.Style { bg: .Some(ink(0x15161B)), pad: ui.Insets.xy(18.0, 0.0) })
     v.row("tools", ui.Box { style, h: .Fixed(44.0), gap: 6.0, align: .Center }) { mut v =>
         let save = "Save"
-        if s.job == .Importing || s.job == .Matching || s.job == .Sampling {
-            words(mut v, "busy", if s.job == .Sampling { "Sampling…" } else if s.job == .Matching { "Matching sound…" } else { "Importing…" }, 13.0, ui.FACE_SEMIBOLD, MINT)
+        if background_job(s.job) {
+            words(mut v, "busy", job_title(s.job), 13.0, ui.FACE_SEMIBOLD, MINT)
             v.spacer("gap", .Fill, .Fixed(1.0))
             button(mut v, "cancel", "Cancel", false, false, .StopJob)
         } else if s.closing {

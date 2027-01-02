@@ -1,3 +1,5 @@
+mod mask;
+
 use std::{collections::BTreeMap, sync::Arc};
 
 use kinewright_core::{
@@ -66,6 +68,15 @@ impl Matte {
         doc: &'a Document,
         clip_id: ClipId,
     ) -> Result<(&'a Clip, Target<'a>), String> {
+        self.resolve_if(doc, clip_id, |effect| self.is_simple(effect))
+    }
+
+    fn resolve_if<'a>(
+        &self,
+        doc: &'a Document,
+        clip_id: ClipId,
+        supported: impl Fn(&Effect) -> bool,
+    ) -> Result<(&'a Clip, Target<'a>), String> {
         let clip = super::video_clip(doc, clip_id).ok_or(UNAVAILABLE)?;
         if !matches!(
             clip.content,
@@ -83,7 +94,7 @@ impl Matte {
         let target = match (found.next(), found.next()) {
             (None, _) => Target::Add(crate::inspector::next_effect_id(doc)?),
             (Some(effect), None)
-                if self.is_simple(effect) && !doc.has_linked_windows(clip.id, effect.id) =>
+                if supported(effect) && !doc.has_linked_windows(clip.id, effect.id) =>
             {
                 Target::Existing(effect)
             }
@@ -204,8 +215,8 @@ mod tests {
 
     const NO_MASK: [i64; 7] = [0, 50, 50, 60, 60, 0, 0];
     const NO_KEY: [i64; 7] = [0, 0, 255, 0, 15, 10, 50];
-    const MASK: [i64; 7] = [2, 30, 70, 120, 45, 25, 1];
-    const KEY: [i64; 7] = [1, 12, 200, 34, 20, 5, 80];
+    pub(super) const MASK: [i64; 7] = [2, 30, 70, 120, 45, 25, 1];
+    pub(super) const KEY: [i64; 7] = [1, 12, 200, 34, 20, 5, 80];
     const MASK_PARAMETERS: [&str; 7] = [
         "shape_token",
         "center_x_percent",
@@ -224,7 +235,7 @@ mod tests {
         "spill_percent",
     ];
 
-    fn effect(id: u64, name: &str, values: &[(&str, i64)]) -> Effect {
+    pub(super) fn effect(id: u64, name: &str, values: &[(&str, i64)]) -> Effect {
         Effect {
             id: EffectId(id),
             name: name.into(),
@@ -238,12 +249,12 @@ mod tests {
         }
     }
 
-    fn mask(id: u64, values: [i64; 7]) -> Effect {
+    pub(super) fn mask(id: u64, values: [i64; 7]) -> Effect {
         let pairs: Vec<_> = MASK_PARAMETERS.into_iter().zip(values).collect();
         effect(id, "mask", &pairs)
     }
 
-    fn chroma(id: u64, values: [i64; 7]) -> Effect {
+    pub(super) fn chroma(id: u64, values: [i64; 7]) -> Effect {
         let pairs: Vec<_> = KEY_PARAMETERS
             .into_iter()
             .zip(values.into_iter().skip(1))
@@ -251,20 +262,20 @@ mod tests {
         effect(id, "chroma_key", &pairs)
     }
 
-    fn timeline_for(doc: Document) -> Timeline {
+    pub(super) fn timeline_for(doc: Document) -> Timeline {
         doc.validate().unwrap();
         let mut timeline = Timeline::new(BundleWriteAdmission::new_document(), Arc::new(doc));
         timeline.select(1);
         timeline
     }
 
-    fn with_effects(effects: Vec<Effect>) -> Timeline {
+    pub(super) fn with_effects(effects: Vec<Effect>) -> Timeline {
         let mut doc = linked();
         doc.tracks[0].clips[0].effects = effects;
         timeline_for(doc)
     }
 
-    fn showing(content: ClipContent, effects: Vec<Effect>) -> Timeline {
+    pub(super) fn showing(content: ClipContent, effects: Vec<Effect>) -> Timeline {
         let mut doc = linked();
         doc.tracks[1].clips[0].link = None;
         let mut clip = Clip::showing(ClipId(1), content, TimeCode(0)..TimeCode(60), TimeCode(10));
@@ -273,11 +284,11 @@ mod tests {
         timeline_for(doc)
     }
 
-    fn effects(timeline: &Timeline) -> &[Effect] {
+    pub(super) fn effects(timeline: &Timeline) -> &[Effect] {
         &timeline.document().tracks[0].clips[0].effects
     }
 
-    fn curve(value: i64) -> AutomationCurve {
+    pub(super) fn curve(value: i64) -> AutomationCurve {
         AutomationCurve {
             keyframes: vec![Keyframe {
                 at: TimeCode(0),
@@ -359,6 +370,10 @@ mod tests {
 
     #[test]
     fn every_present_field_is_bounded_and_a_bad_one_changes_nothing() {
+        let shape = effect_descriptor("mask")
+            .unwrap()
+            .parameter("shape_token")
+            .unwrap();
         let bounds = |key: bool| -> [(i64, i64); 7] {
             if key {
                 [
@@ -372,7 +387,7 @@ mod tests {
                 ]
             } else {
                 [
-                    (0, 2),
+                    (0, shape.max),
                     (0, 100),
                     (0, 100),
                     (1, 200),

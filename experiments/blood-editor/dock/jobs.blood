@@ -2,14 +2,28 @@ namespace dock
 
 extern service Jobs {
     fn export_mp4() -> u64 = "kw_export"
-    fn percent() -> u64 = "kw_export_percent"
+    fn percent() -> u64 = "kw_job_percent"
     fn cancel() = "kw_cancel_job"
     fn poll(mut marks: [i64]) -> u64 = "kw_poll_job"
+    fn track_mask() -> u64 = "kw_track_mask"
     fn pick_key(x: f32, y: f32) -> u64 = "kw_pick_key"
     fn match_sound(marks: [i64]) -> u64 = "kw_match_sound"
 }
 
-@derive(Copy, Eq) enum Job { Idle, Importing, Matching, Sampling, Exporting(u64), Stopping(u64) }
+@derive(Copy, Eq) enum Job { Idle, Importing, Matching, Sampling, Tracking(u64), Exporting(u64), Stopping(u64) }
+
+fn background_job(job: Job) -> bool {
+    job == .Importing || job == .Matching || job == .Sampling || job is .Tracking(_)
+}
+
+fn job_title(job: Job) -> str {
+    match job {
+        .Tracking(p) => "Tracking mask   $p%"
+        .Sampling => "Sampling…"
+        .Matching => "Matching sound…"
+        _ => "Importing…"
+    }
+}
 
 fn can_export(s: Editor) -> bool {
     (s.duration > 0 || s.shot_depth > 0) && s.job == .Idle && s.gesture == .Idle && !s.closing && !s.recovery
@@ -21,10 +35,11 @@ fn poll_job(mut s: Editor) -> bool needs { Jobs, Media, Editing, Library } {
     let marks = std.buf.slice_mut<i64>(mut raw, 0, size)
     let result = Jobs.poll(mut marks)
     if result == 0 {
-        if s.job is .Exporting(last) {
+        if s.job is .Tracking(_) || s.job is .Exporting(_) {
             let percent = Jobs.percent()
-            if percent != last {
-                s.job = .Exporting(percent)
+            let next: Job = if s.job is .Tracking(_) { .Tracking(percent) } else { .Exporting(percent) }
+            if s.job != next {
+                s.job = next
                 return true
             }
         }
@@ -37,13 +52,13 @@ fn poll_job(mut s: Editor) -> bool needs { Jobs, Media, Editing, Library } {
             s.bin.takes.set(i, take) ?? ()
         }
     }
-    let sampled = s.job == .Sampling
+    let adjusted = s.job == .Sampling || s.job is .Tracking(_)
     let imported = s.job == .Importing
     if s.job is .Exporting(_) || s.job is .Stopping(_) { s.closing = false }
     s.job = .Idle
     s.refused = result == 2
     s.notice = if imported && result == 3 { "" } else { label(Media.clips() + 1) }
-    if sampled && result == 1 { finish_setting(mut s, true) }
+    if adjusted && result == 1 { finish_setting(mut s, true) }
     if imported && result == 1 {
         let first = s.bin.assets.len()
         refresh(mut s)

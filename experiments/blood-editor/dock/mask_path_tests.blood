@@ -1,0 +1,59 @@
+namespace dock
+
+fn round_path() -> Vec<i64> {
+    let values: Vec<i64> = [3, 50, 50, 60, 60, 0, 0]
+    for n in initial_path(false) { values.push(n) }
+    values
+}
+
+test "subdividing the closing cubic preserves both halves and refuses a thirteenth knot" {
+    let before = round_path()
+    let after = changed_path(before.view_of(), 3, .Some(0.25))
+    let a = shape_knots(before.view_of())
+    let b = shape_knots(after.view_of())
+    assert b.len() == 5 && b[0].outgoing == a[0].outgoing
+    for j in 0u64..17u64 {
+        let t = j.to_f32() / 16.0
+        let left = split_knot(b[3], b[4], t)
+        let right = split_knot(b[4], b[0], t)
+        assert ui.canvas.Pt.dist(left.point, split_knot(a[3], a[0], 0.25 * t).point) < 1.0
+        assert ui.canvas.Pt.dist(right.point, split_knot(a[3], a[0], 0.25 + 0.75 * t).point) < 1.0
+    }
+    let triangle = changed_path(before.view_of(), 1, .None)
+    assert triangle.len() == 25 && changed_path(triangle.view_of(), 0, .None).len() == 0
+    let many = after
+    for i in 0u64..7u64 { many = changed_path(many.view_of(), i, .Some(0.5)) }
+    assert many.len() == 79 && changed_path(many.view_of(), 0, .Some(0.5)).len() == 0
+}
+
+test "a rotated path anchor carries both handles while a tangent moves independently" {
+    let values = round_path()
+    let axes = MaskAxes { right: ui.canvas.Pt.new(0.0, 400.0), down: ui.canvas.Pt.new(-200.0, 0.0) }
+    let center = ui.canvas.Pt.new(310.0, 190.0)
+    let f = MaskFrame { axes, center, rx: 0.25, ry: 0.25, ellipse: false }
+    let nodes: Vec<MaskKnot> = []
+    for k in shape_knots(values.view_of()) {
+        nodes.push(MaskKnot { point: path_screen(f, k.point), incoming: path_screen(f, k.incoming), outgoing: path_screen(f, k.outgoing) })
+    }
+    let start = nodes[0].point
+    assert path_hit(f, nodes, start, true) == .Some(.Delete(0))
+    let half = split_knot(nodes[3], nodes[0], 0.5).point
+    assert path_hit(f, nodes, half, true) is .Some(.Split(3, _))
+    assert path_hit(f, nodes, center, false) == .Some(.Grab(.Box(1, axes), center))
+    assert path_hit(f, nodes, mask_corner(f, 0.9, 0.9), false) == .None
+    let hit = path_hit(f, nodes, start, false) ?? MatteAction.Pick
+    let .Grab(handle, _) = hit else { assert false; return }
+    let drag = matte_drag(handle, start, values.view_of())
+    let end = ui.canvas.Pt.new(start.x - 10.0, start.y + 10.0)
+    let edit = slide_matte(drag, end, false, false).target
+    assert edit == MatteEdit { index: 7, value: 1000, second: .Some(-8000) }
+    assert matte_edit_value(edit, 9, values.view_of()) == -4523
+    assert matte_edit_value(edit, 12, values.view_of()) == -8000
+    assert matte_edit_value(edit, 13, values.view_of()) == 10000
+    let tangent = path_hit(f, nodes, nodes[0].outgoing, false) ?? MatteAction.Pick
+    let .Grab(h, p) = tangent else { assert false; return }
+    let moved = slide_matte(matte_drag(h, p, values.view_of()), start, false, false).target
+    assert moved.index == 11 && moved.value == 0 && moved.second == .Some(-10000)
+    assert matte_edit_value(moved, 7, values.view_of()) == 0
+    assert matte_edit_value(moved, 9, values.view_of()) == -5523
+}

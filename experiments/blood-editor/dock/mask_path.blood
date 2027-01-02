@@ -1,0 +1,176 @@
+namespace dock
+
+@derive(Copy, Eq) struct MaskKnot {
+    point: ui.canvas.Pt
+    incoming: ui.canvas.Pt
+    outgoing: ui.canvas.Pt
+}
+
+fn initial_path(square: bool) -> Vec<i64> {
+    if square {
+        [-10000, -10000, -10000, -3333, -3333, -10000,
+          10000, -10000, 3333, -10000, 10000, -3333,
+          10000, 10000, 10000, 3333, 3333, 10000,
+         -10000, 10000, -3333, 10000, -10000, 3333]
+    } else {
+        [0, -10000, -5523, -10000, 5523, -10000,
+         10000, 0, 10000, -5523, 10000, 5523,
+         0, 10000, 5523, 10000, -5523, 10000,
+         -10000, 0, -10000, 5523, -10000, -5523]
+    }
+}
+
+fn shape_knots(values: [i64]) -> Vec<MaskKnot> {
+    let nodes: Vec<MaskKnot> = []
+    if values.len() < 25 || values[0] != 3 { return nodes }
+    for n in 0u64..((values.len() - 7) / 6) {
+        let i = 7 + n * 6
+        nodes.push(MaskKnot {
+            point: ui.canvas.Pt.new(values[i].to_f32(), values[i + 1].to_f32()),
+            incoming: ui.canvas.Pt.new(values[i + 2].to_f32(), values[i + 3].to_f32()),
+            outgoing: ui.canvas.Pt.new(values[i + 4].to_f32(), values[i + 5].to_f32())
+        })
+    }
+    nodes
+}
+
+fn path_mix(a: ui.canvas.Pt, b: ui.canvas.Pt, t: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+}
+
+fn split_knot(a: MaskKnot, b: MaskKnot, t: f32) -> MaskKnot {
+    let mid = path_mix(a.outgoing, b.incoming, t)
+    let incoming = path_mix(path_mix(a.point, a.outgoing, t), mid, t)
+    let outgoing = path_mix(mid, path_mix(b.incoming, b.point, t), t)
+    MaskKnot { point: path_mix(incoming, outgoing, t), incoming, outgoing }
+}
+
+fn changed_path(values: [i64], index: u64, split: Option<f32>) -> Vec<i64> {
+    let nodes = shape_knots(values)
+    let result: Vec<i64> = []
+    let count = nodes.len()
+    if index >= count { return result }
+    if split is .Some(t) && (count >= 12 || t <= 0.0 || t >= 1.0) { return result }
+    if split.is_none() && count <= 3 { return result }
+    for i in 0u64..7u64 { result.push(values[i]) }
+    let next = (index + 1) % count
+    for i in 0u64..count {
+        if i == index && split.is_none() { continue }
+        let node = nodes[i]
+        let add: Option<MaskKnot> = .None
+        if split is .Some(t) {
+            if i == index {
+                add = .Some(split_knot(node, nodes[next], t))
+                node.outgoing = path_mix(node.point, node.outgoing, t)
+            }
+            if i == next { node.incoming = path_mix(node.incoming, node.point, t) }
+        }
+        let pair: [Option<MaskKnot>] = [.Some(node), add]
+        for item in pair {
+            if item is .Some(k) {
+                for p in [k.point, k.incoming, k.outgoing] {
+                    result.push(p.x.round().to_i64())
+                    result.push(p.y.round().to_i64())
+                }
+            }
+        }
+    }
+    result
+}
+
+fn reshape_mask(mut s: Editor, index: u64, split: Option<f32>) needs { Editing, Media } {
+    let values = changed_path(s.finish.matte.view_of(), index, split)
+    if values.len() == 0 { return }
+    let ok = Editing.matte(0, 0, values.view_of()) == 1
+    finish_setting(mut s, ok)
+}
+
+fn path_screen(frame: MaskFrame, point: ui.canvas.Pt) -> ui.canvas.Pt {
+    mask_corner(frame, point.x / 10000.0, point.y / 10000.0)
+}
+
+fn screen_knots(s: Editor, frame: MaskFrame) -> Vec<MaskKnot> {
+    let coords: Vec<i64> = []
+    for i in 0u64..s.finish.matte.len() { coords.push(matte_value(s, i)) }
+    let nodes: Vec<MaskKnot> = []
+    for k in shape_knots(coords.view_of()) {
+        nodes.push(MaskKnot {
+            point: path_screen(frame, k.point),
+            incoming: path_screen(frame, k.incoming),
+            outgoing: path_screen(frame, k.outgoing)
+        })
+    }
+    nodes
+}
+
+const PATH_STEPS: u64 = 32
+
+fn draw_path(mut v: ui.View<Msg>, frame: MaskFrame, nodes: Vec<MaskKnot>) {
+    for i in 0u64..nodes.len() {
+        let a = nodes[i]
+        let b = nodes[(i + 1) % nodes.len()]
+        let last = a.point
+        for j in 1u64..(PATH_STEPS + 1) {
+            let next = split_knot(a, b, j.to_f32() / PATH_STEPS.to_f32()).point
+            outline(mut v, last, next)
+            last = next
+        }
+    }
+    for k in nodes {
+        for h in [k.incoming, k.outgoing] {
+            outline(mut v, k.point, h)
+            rect(mut v, h.x - 5.0, h.y - 5.0, 10.0, 10.0, WELL, 5.0)
+            rect(mut v, h.x - 3.5, h.y - 3.5, 7.0, 7.0, 0xFFB192, 3.5)
+        }
+        rect(mut v, k.point.x - 6.0, k.point.y - 6.0, 12.0, 12.0, WELL, 2.0)
+        rect(mut v, k.point.x - 4.5, k.point.y - 4.5, 9.0, 9.0, MINT, 1.5)
+    }
+    mask_cross(mut v, frame.center)
+}
+
+fn path_hit(frame: MaskFrame, nodes: Vec<MaskKnot>, p: ui.canvas.Pt, shift: bool) -> Option<MatteAction> {
+    let nearest = 10.0f32
+    let result: Option<MatteAction> = .None
+    let axes = MaskAxes {
+        right: ui.canvas.Pt.new(frame.axes.right.x * frame.rx, frame.axes.right.y * frame.rx),
+        down: ui.canvas.Pt.new(frame.axes.down.x * frame.ry, frame.axes.down.y * frame.ry)
+    }
+    let inside = false
+    for i in 0u64..nodes.len() {
+        let a = nodes[i]
+        let b = nodes[(i + 1) % nodes.len()]
+        if shift && ui.canvas.Pt.dist(a.point, p) <= 9.0 { return .Some(.Delete(i)) }
+        if !shift {
+            let spots = [a.point, a.incoming, a.outgoing]
+            for j in 0u64..3u64 {
+                let distance = ui.canvas.Pt.dist(spots[j], p)
+                if distance < nearest {
+                    nearest = distance
+                    result = .Some(.Grab(.Point(7 + i * 6 + j * 2, axes), p))
+                }
+            }
+        }
+        let start = a.point
+        for j in 1u64..(PATH_STEPS + 1) {
+            let end = split_knot(a, b, j.to_f32() / PATH_STEPS.to_f32()).point
+            let dx = end.x - start.x
+            let dy = end.y - start.y
+            if (start.y > p.y) != (end.y > p.y) && p.x < start.x + dx * (p.y - start.y) / dy { inside = !inside }
+            let square = dx * dx + dy * dy
+            if shift && square > 0.0 {
+                let dot = (p.x - start.x) * dx + (p.y - start.y) * dy
+                let along = std.num.clamp<f32>(dot / square, 0.0, 1.0)
+                let distance = ui.canvas.Pt.dist(path_mix(start, end, along), p)
+                if distance < nearest {
+                    nearest = distance
+                    result = .Some(.Split(i, ((j - 1).to_f32() + along) / PATH_STEPS.to_f32()))
+                }
+            }
+            start = end
+        }
+    }
+    if !shift && result.is_none() && (inside || ui.canvas.Pt.dist(p, frame.center) <= 8.0) {
+        return .Some(.Grab(.Box(1, frame.axes), p))
+    }
+    result
+}

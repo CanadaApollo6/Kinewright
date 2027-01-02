@@ -5,7 +5,7 @@ namespace dock
 
 fn read_mask_map(mut s: Editor) needs { Editing } {
     s.finish.placement = .None
-    if s.finish.chroma || s.finish.matte.len() != 7 || s.finish.matte[0] == 0 { return }
+    if s.finish.chroma || s.finish.matte.len() < 7 || s.finish.matte[0] == 0 { return }
     let raw = std.buf.filled<f32>(6, 0.0)
     let dst = std.buf.slice_mut<f32>(mut raw, 0, 6)
     if Editing.mask_placement(mut dst) == 1 {
@@ -60,8 +60,12 @@ fn mask_handles(mut v: ui.View<Msg>, frame: MaskFrame) {
             rect(mut v, p.x - 4.5, p.y - 4.5, 9.0, 9.0, MINT, 2.0)
         }
     }
-    rect(mut v, frame.center.x - 6.0, frame.center.y - 1.0, 12.0, 2.0, MINT, 1.0)
-    rect(mut v, frame.center.x - 1.0, frame.center.y - 6.0, 2.0, 12.0, MINT, 1.0)
+    mask_cross(mut v, frame.center)
+}
+
+fn mask_cross(mut v: ui.View<Msg>, center: ui.canvas.Pt) {
+    rect(mut v, center.x - 6.0, center.y - 1.0, 12.0, 2.0, MINT, 1.0)
+    rect(mut v, center.x - 1.0, center.y - 6.0, 2.0, 12.0, MINT, 1.0)
 }
 
 fn mask_hit(frame: MaskFrame, p: ui.canvas.Pt) -> Option<MatteHandle> {
@@ -118,22 +122,30 @@ fn program_point(origin: ui.canvas.Pt, image: ui.Size, p: ui.canvas.Pt) -> Optio
 fn matte_canvas(s: Editor, mut v: ui.View<Msg>, w: f32, h: f32) {
     let image = program_size(s.width, s.height, w, h)
     let origin = ui.canvas.Pt.new((w - image.w) / 2.0, (h - image.h) / 2.0)
-    let dragging = s.gesture is .Matting(g) && g.handle is .Box(_, _)
+    let dragging = s.gesture is .Matting(g) && !(g.handle is .Number(_))
     let picking = s.finish.picking && !s.playing && can_sample(s)
     let frame: Option<MaskFrame> = if can_drag_mask(s) {
         mask_frame(s, origin, image)
     } else { .None }
+    let nodes: Vec<MaskKnot> = if frame is .Some(f) && s.finish.matte[0] == 3 { screen_knots(s, f) } else { [] }
     let bounds = ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { clip_children: true }) }
     v.stack("matte-stage", bounds) { mut v =>
         monitor(s, mut v, w, h, image)
         if frame is .Some(_) || picking || dragging {
             v.stack("mask-outline", bounds) { mut v =>
-                if frame is .Some(b) { mask_handles(mut v, b) }
+                if frame is .Some(b) {
+                    if nodes.len() > 0 { draw_path(mut v, b, nodes) }
+                    else { mask_handles(mut v, b) }
+                }
             }
             v.on_input { move e => match e.kind {
                 .Down { button: .Left, .. } => {
                     let p = ui.canvas.Pt.new(e.x, e.y)
                     if picking && program_point(origin, image, p) is .Some(at) { .Send(.Matte(.Sample(at))) }
+                    else if frame is .Some(f) && nodes.len() > 0 {
+                        if path_hit(f, nodes, p, e.mods.shift) is .Some(action) { .Send(.Matte(action)) }
+                        else { .Pass }
+                    }
                     else if frame is .Some(b) && mask_hit(b, p) is .Some(handle) { .Send(.Matte(.Grab(handle, p))) }
                     else { .Pass }
                 }

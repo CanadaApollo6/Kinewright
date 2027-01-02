@@ -184,11 +184,17 @@ You can correct footage, freeze frames and solid colors. A clip with more than o
 
 Select a video clip, open **Finish → Matte** and pause on a frame in the clip. Choose **Rectangle** or **Ellipse** under **Mask**. Drag inside the outline to move it. Drag a corner to resize it around its center. **Feather** softens the edge inward. **Invert** swaps which side stays visible. The shape follows the clip when you move, scale or rotate it.
 
+Choose **Path** to turn a rectangle or ellipse into a closed Bézier curve. Drag a mint square to move a point and its two handles. Drag an orange handle to bend one side of the curve. **Shift-click** an edge to insert a point, or **Shift-click** a point to remove it. A path has 3 to 12 points. Set the number of points before animating the path.
+
+Press **Add key** to record the mask. Move to another frame and drag the mask, change its size or feather, or reshape the path. Use **Prev** and **Next** to visit keyed frames. **Remove key** clears the current frame’s keys.
+
+To follow a moving detail, fit the mask around it. Keep **Width** and **Height** at 75% or less. Pause on the first frame you want to track and press **Track →**. Tracking follows the detail inside the starting shape even when you invert the mask. Blood replaces position keys from that frame through the end of the clip. **Undo** reverses the whole track. If you cancel or tracking loses the subject, the keys stay as they were. Tracking follows translation only. It works best with a high-contrast subject that stays visible and moves less than 10% of the picture per frame.
+
 Under **Chroma key**, choose **Green** or **Blue**, or press **Pick** and click in Program. Pick samples the selected clip at that point, even where a mask or an existing key has revealed another layer. You can adjust the RGB values, **Threshold** and **Softness**. **Green spill** reduces green fringing at the edge.
 
 Drag a number horizontally or use **−** and **+**. Hold **Shift** while dragging a number for finer control. **Esc** cancels a drag. **Remove** clears only the effect on the active tab.
 
-Each clip can have one static mask and one static distance key here. Edit window-based masks (even a single window) and screen-method keys in the main editor. Blood also leaves animated, tracked and disabled effects alone.
+Blood edits one mask and one static distance key per clip. Window masks, linked motion tracks, animated chroma keys, screen-method keys and disabled effects are outside this panel.
 
 ## Adjust picture and sound
 
@@ -285,7 +291,9 @@ Run `./experiments/blood-editor/record --release --verify-refine` to match two c
 
 Run `./experiments/blood-editor/record --release --verify-tempo` to sync two cameras five frames apart, cut between them, replace a shot and edit linked speed points. The check switches cameras by keyboard and mouse during playback, samples both moving tiles and Program, then checks the exported frames and uninterrupted stereo against the sources. It also tests Undo, Redo and reopening the saved cut. Exports at half and double speed use two tones with changing levels to check pitch and timing. The ramp and reverse checks compare pictures with source frames, measure silence inside each hold and check both tones in sampled sections before and after it.
 
-Run `./experiments/blood-editor/record --release --verify-matte` for a two-layer composite. The check reads Program pixels, edits both mask shapes, samples the screen color behind a mask, exercises Undo and Redo, reopens the project and checks all 80 frames in the exported movie.
+Run `./experiments/blood-editor/record --release --verify-paths` to edit an animated Bézier mask, follow a moving subject and check the exported edges after reopening the project.
+
+Run `./experiments/blood-editor/record --release --verify-matte` for a two-layer composite. The check reads Program pixels, edits rectangle and ellipse masks, samples the screen color behind a mask, exercises Undo and Redo, reopens the project and checks all 80 frames in the exported movie.
 
 Run `./experiments/blood-editor/record --release --verify-finishing` to edit two overlapping solid colors. The check changes the transition and exposure, cancels a drag, undoes and redoes a grade, types a multiline title and restyles a caption. It reopens the saved project, exports from that session and checks the decoded colors and text placement.
 

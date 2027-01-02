@@ -19,7 +19,10 @@ mod shots;
 mod source;
 mod surface;
 mod tempo;
+#[cfg(test)]
+mod test_image;
 mod timeline;
+mod track_mask;
 mod waveforms;
 
 use cut::Edit;
@@ -1196,10 +1199,11 @@ query!(kw_import, p, p.import());
 query!(kw_importing, p, matches!(p.job, Some(Job::Import(_))));
 query!(kw_export, p, p.export());
 query!(
-    kw_export_percent,
+    kw_job_percent,
     p,
     match &p.job {
         Some(Job::Export(job)) => job.percent(),
+        Some(Job::Track { job, .. }) => job.progress(),
         _ => 0,
     }
 );

@@ -153,37 +153,103 @@ extern "C" fn kw_reset_grade() -> u64 {
     apply_setting(Timeline::reset_grade)
 }
 
+const MATTE_CONTROLS: usize = 7;
+const MASK_COORDS: usize = kinewright_core::MASK_PATH_KNOT_LIMIT * 6;
+const KEY_NAVIGATION: usize = 3;
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn kw_matte_values(key: u64, dst: *mut i64, len: u64) -> u64 {
-    if key > 1 || dst.is_null() || !dst.is_aligned() || len != 7 {
+    if key > 1
+        || dst.is_null()
+        || !dst.is_aligned()
+        || len as usize != KEY_NAVIGATION + MATTE_CONTROLS + MASK_COORDS
+    {
         return 0;
     }
-    let Some(values) = with_player(|p| p.timeline.matte_values(key == 1)) else {
-        return 0;
-    };
-    unsafe { dst.cast::<[i64; 7]>().write(values) };
-    1
+    let dst = unsafe { std::slice::from_raw_parts_mut(dst, len as usize) };
+    let (navigation, fields) = dst.split_at_mut(KEY_NAVIGATION);
+    navigation.copy_from_slice(&[-1, 0, -1]);
+    with_player(|p| {
+        if key == 1 {
+            let Some(values) = p.timeline.matte_values(true) else {
+                return 0;
+            };
+            fields[..MATTE_CONTROLS].copy_from_slice(&values);
+            return MATTE_CONTROLS as u64;
+        }
+        let at = p.playhead_frame();
+        let Some(state) = p.timeline.mask_at(at) else {
+            return 0;
+        };
+        let count = MATTE_CONTROLS + state.points.len();
+        if count > fields.len() {
+            return 0;
+        }
+        fields[..MATTE_CONTROLS].copy_from_slice(&state.values);
+        fields[MATTE_CONTROLS..count].copy_from_slice(&state.points);
+        let before = state.nearby.partition_point(|&frame| frame < at);
+        let here = state.nearby.get(before) == Some(&at);
+        if before > 0 {
+            navigation[0] = state.nearby[before - 1].0;
+        }
+        navigation[1] = i64::from(here);
+        if let Some(next) = state.nearby.get(before + usize::from(here)) {
+            navigation[2] = next.0;
+        }
+        count as u64
+    })
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn kw_matte(key: u64, preview: u64, src: *const i64, len: u64) -> u64 {
-    if key > 1 || preview > 1 || src.is_null() || !src.is_aligned() || len != 7 {
+    if key > 1
+        || preview > 1
+        || src.is_null()
+        || !src.is_aligned()
+        || !(MATTE_CONTROLS..=MATTE_CONTROLS + MASK_COORDS).contains(&(len as usize))
+    {
         return 0;
     }
-    let values = unsafe { src.cast::<[i64; 7]>().read() };
-    if preview == 0 {
-        return apply_setting(|t| t.set_matte(key == 1, values));
+    let src = unsafe { std::slice::from_raw_parts(src, len as usize) };
+    let (values, points) = src.split_first_chunk::<MATTE_CONTROLS>().unwrap();
+    if (key == 1 || values[0] != 3) && !points.is_empty() {
+        return 0;
     }
     with_player(|p| {
+        if p.source.is_some() || p.job.is_some() {
+            return false;
+        }
+        let at = p.playhead_frame();
+        if preview == 0 {
+            let ok = p.attempt(|t| {
+                if key == 1 {
+                    t.set_matte(true, *values)
+                } else {
+                    t.set_mask(at, *values, points)
+                }
+            });
+            p.show_adjustment(p.timeline.document().clone());
+            return ok;
+        }
         if !p.can_preview() {
             return false;
         }
-        let Ok(doc) = p.timeline.preview_matte(key == 1, values) else {
+        let Ok(doc) = (if key == 1 {
+            p.timeline.preview_matte(true, *values)
+        } else {
+            p.timeline.preview_mask(at, *values, points)
+        }) else {
             return false;
         };
         p.show_adjustment(doc);
         true
     }) as u64
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn kw_toggle_mask_key() -> u64 {
+    let at = with_player(|p| p.playhead_frame());
+    apply_setting(|t| t.toggle_mask_key(at))
 }
 
 #[unsafe(no_mangle)]
