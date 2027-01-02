@@ -168,8 +168,11 @@ fn movie_names_preserve_the_selected_folder_and_require_a_free_mp4() {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn kw_match_sound(ptr: *const i64, len: u64) -> u64 {
     crate::with_player(|p| {
-        if p.job.is_some()
-            || p.source.is_some()
+        if p.job.is_some() {
+            return 0;
+        }
+        p.notice.clear();
+        if p.source.is_some()
             || ptr.is_null()
             || !ptr.is_aligned()
             || len as usize != p.timeline.document().media_pool.len()
@@ -187,7 +190,6 @@ unsafe extern "C" fn kw_match_sound(ptr: *const i64, len: u64) -> u64 {
                     p.seek(p.position);
                 }
                 p.job = Some(Job::Match(job));
-                p.notice.clear();
                 1
             }
             Err(e) => p.match_error(e),

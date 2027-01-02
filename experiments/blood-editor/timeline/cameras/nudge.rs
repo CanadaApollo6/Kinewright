@@ -1,115 +1,75 @@
-use std::ops::Range;
-
 use kinewright_core::{
     AssetId, Clip, Document, MAIN_TIMELINE, Operation, SyncGroup, TimeCode, Track, TrackKind,
     map_frames, sync_offset_limit,
 };
 
 use super::context::{
-    clip_origin, clip_range, group_member, origin_matches, plays_own_sound, ranges_overlap,
-    slip_source_in, take_at,
+    clip_range, clip_referenced, group_member, has_clip_edits, origin_matches, plays_own_sound,
+    ranges_overlap, slip_source_in, sound_clip_is_whole, sound_range, take_at, take_span,
 };
 use crate::timeline::{NextSelection, Timeline, sync_rate};
 
-fn take_span(doc: &Document, group: &SyncGroup, take_origin: i64) -> Option<Range<TimeCode>> {
-    let mut start: Option<TimeCode> = None;
-    let mut end: Option<TimeCode> = None;
-    for track in &doc.tracks {
-        for clip in &track.clips {
-            if origin_matches(doc, group, clip, take_origin)
-                && let Ok(range) = clip_range(doc, clip)
-            {
-                start = Some(start.map_or(range.start, |cur| cur.min(range.start)));
-                end = Some(end.map_or(range.end, |cur| cur.max(range.end)));
-            }
-        }
-    }
-    Some(start?..end?)
+fn group_reused(doc: &Document, group: &SyncGroup, take_origin: i64) -> bool {
+    doc.timelines().any(|timeline| {
+        timeline
+            .tracks
+            .iter()
+            .flat_map(|track| &track.clips)
+            .any(|clip| {
+                clip.content.is_media()
+                    && group_member(group, clip.asset).is_some()
+                    && (timeline.id != doc.timeline_id()
+                        || (clip.link.is_none()
+                            && clip.plays_in_real_time()
+                            && !origin_matches(doc, group, clip, take_origin)))
+            })
+    })
 }
 
-fn clips_on_timeline_form_other_take(
+fn adjust_sound(
     doc: &Document,
-    tracks: &[Track],
-    group: &SyncGroup,
-    target_asset: AssetId,
-    exclude_origin: Option<i64>,
-) -> bool {
-    let mut candidates = Vec::new();
-    for track in tracks {
-        for clip in &track.clips {
-            if group_member(group, clip.asset).is_none() {
-                continue;
-            }
-            let Some((origin, tol)) = clip_origin(doc, group, clip) else {
-                continue;
-            };
-            if exclude_origin.is_some_and(|take_origin| origin.abs_diff(take_origin) <= tol) {
-                continue;
-            }
-            let Ok(range) = clip_range(doc, clip) else {
-                continue;
-            };
-            candidates.push((track.kind, clip, origin, tol, range));
-        }
+    track: &Track,
+    clip: &Clip,
+    media: &kinewright_core::MediaAsset,
+    delta: i64,
+) -> Result<Vec<Operation>, String> {
+    if !sound_clip_is_whole(clip, media) {
+        return Err("Sound clip was trimmed or split".into());
     }
-    for (i, &(kind, clip, origin, tol, ref range)) in candidates.iter().enumerate() {
-        if clip.asset != target_asset {
-            continue;
-        }
-        for (j, &(other_kind, other, other_origin, other_tol, ref other_range)) in
-            candidates.iter().enumerate()
-        {
-            if i == j || !ranges_overlap(range.clone(), other_range.clone()) {
-                continue;
-            }
-            let limit = tol.max(other_tol);
-            if origin.abs_diff(other_origin) > limit {
-                continue;
-            }
-            if other.asset != target_asset {
-                return true;
-            }
-            if kind != other_kind && clip.link.is_none() && other.link.is_none() {
-                let video = if kind == TrackKind::Video {
-                    clip
-                } else {
-                    other
-                };
-                if video.picture_only {
-                    return true;
-                }
-            }
-        }
+    let old_in = clip.source_range.start;
+    let skip = map_frames(old_in, media.fps, doc.fps).map_err(|e| e.to_string())?;
+    let start = clip
+        .timeline_start
+        .checked_sub(skip)
+        .and_then(|t| t.checked_add(TimeCode(delta)))
+        .ok_or("Invalid position")?;
+    let length = map_frames(media.duration, media.fps, doc.fps).map_err(|e| e.to_string())?;
+    let end = start.checked_add(length).ok_or("Invalid position")?;
+    let (new_in, range) = sound_range(doc, media, start.0..end.0)?;
+    let move_to = |to| Operation::MoveClip {
+        clip: clip.id,
+        to_track: track.id,
+        to,
+    };
+    if new_in == old_in {
+        return Ok(vec![move_to(range.start)]);
     }
-    false
-}
-
-fn asset_used_in_other_take(
-    doc: &Document,
-    group: &SyncGroup,
-    take_origin: i64,
-    asset: AssetId,
-) -> bool {
-    if clips_on_timeline_form_other_take(doc, &doc.tracks, group, asset, Some(take_origin)) {
-        return true;
+    if has_clip_edits(clip) || clip_referenced(doc, clip.id) {
+        return Err("Sound clip is modified".into());
     }
-    for timeline in doc.timelines() {
-        if timeline.id == doc.timeline_id()
-            || !timeline
-                .tracks
-                .iter()
-                .flat_map(|track| &track.clips)
-                .any(|c| c.asset == asset)
-        {
-            continue;
-        }
-        if let Some(opened) = doc.opened_at(timeline.id)
-            && clips_on_timeline_form_other_take(&opened, &opened.tracks, group, asset, None)
-        {
-            return true;
-        }
+    let trim = Operation::TrimClip {
+        clip: clip.id,
+        new_source: new_in..media.duration,
+    };
+    if new_in < old_in {
+        let later = clip
+            .timeline_start
+            .checked_add(TimeCode(delta))
+            .ok_or("Invalid position")?;
+        Ok(vec![move_to(later), trim])
+    } else {
+        Ok(vec![trim, move_to(range.start)])
     }
-    false
 }
 
 fn is_whole_media_clip(clip: &Clip, asset_duration: TimeCode) -> bool {
@@ -134,7 +94,8 @@ impl Timeline {
                 .flat_map(|track| &track.clips)
                 .find(|clip| {
                     clip.asset == asset
-                        && !is_whole_media_clip(clip, media.duration)
+                        && (!is_whole_media_clip(clip, media.duration)
+                            || (direction < 0 && clip.timeline_start == TimeCode::ZERO))
                         && origin_matches(doc, take.group, clip, take.origin)
                 })
             {
@@ -177,13 +138,13 @@ impl Timeline {
         if !(-limit..=limit).contains(&new_offset) {
             return Err("Sync offset is more than a day".into());
         }
-        if asset_used_in_other_take(doc, take.group, take.origin, asset) {
+        if group_reused(doc, take.group, take.origin) {
             return Err("Source is used in another take of this group".into());
         }
         let span = take_span(doc, take.group, take.origin).ok_or("No synced cameras here")?;
 
         let mut moves = Vec::new();
-        let mut slips = Vec::new();
+        let mut adjustments = Vec::new();
         for track in &doc.tracks {
             for clip in &track.clips {
                 if clip.asset != asset {
@@ -216,7 +177,9 @@ impl Timeline {
                 if track.kind == TrackKind::Video && plays_own_sound(doc, track.id, clip) {
                     return Err("Shot plays its own sound".into());
                 }
-                if is_whole_media_clip(clip, media.duration) {
+                if track.kind == TrackKind::Audio {
+                    adjustments.extend(adjust_sound(doc, track, clip, media, delta)?);
+                } else if is_whole_media_clip(clip, media.duration) {
                     let to = clip
                         .timeline_start
                         .checked_add(TimeCode(delta))
@@ -229,7 +192,7 @@ impl Timeline {
                     moves.push((track.id, clip.id, range.start, range.end, to));
                 } else {
                     let new_source_in = slip_source_in(doc, clip, media, delta)?;
-                    slips.push(Operation::SlipClip {
+                    adjustments.push(Operation::SlipClip {
                         clip: clip.id,
                         new_source_in,
                     });
@@ -247,11 +210,11 @@ impl Timeline {
 
         let mut updated = take.group.clone();
         updated.members[member_index].offset = TimeCode(new_offset);
-        let mut operations = Vec::with_capacity(moves.len() + slips.len() + 1);
+        let mut operations = Vec::with_capacity(moves.len() + adjustments.len() + 1);
         for (to_track, clip, _, _, to) in moves {
             operations.push(Operation::MoveClip { clip, to_track, to });
         }
-        operations.extend(slips);
+        operations.extend(adjustments);
         operations.push(Operation::UpsertSyncGroup {
             sync_group: updated,
         });
@@ -436,6 +399,29 @@ mod tests {
     }
 
     #[test]
+    fn a_sync_change_cannot_leave_recordings_in_a_parent_or_nested_shot_behind() {
+        let mut t = timeline(Document {
+            fps: Rational::new(60, 1).unwrap(),
+            media_pool: vec![
+                asset(1, "A", MediaKind::AudioVideo, (60, 1), 200),
+                asset(2, "B", MediaKind::AudioVideo, (60, 1), 200),
+            ],
+            ..Document::default()
+        });
+        t.append_cameras(&[(0, TimeCode::ZERO), (1, TimeCode::ZERO)], 0, 1)
+            .unwrap();
+        t.switch_camera(TimeCode(40), 2, false).unwrap();
+        t.switch_camera(TimeCode(80), 1, false).unwrap();
+        t.select(2);
+        t.make_shot().unwrap();
+        let root = t.root_document().clone();
+        assert!(t.step_camera(TimeCode(10), AssetId(2), 1).is_err());
+        t.enter_shot().unwrap();
+        assert!(t.step_camera(TimeCode(10), AssetId(2), 1).is_err());
+        assert_eq!(t.root_document(), &root);
+    }
+
+    #[test]
     fn nudge_moves_uncut_opening_camera_and_updates_both_video_and_sound() {
         let doc = Document {
             fps: Rational::new(60, 1).unwrap(),
@@ -549,6 +535,7 @@ mod tests {
             tt.nudge_camera(TimeCode(150), AssetId(2), 2).unwrap_err(),
             "Source is used in another take of this group"
         );
+        assert!(tt.nudge_camera(TimeCode(150), AssetId(1), 2).is_err());
         assert_eq!(tt.document(), &two_before);
 
         let mut fresh = timeline(Document {

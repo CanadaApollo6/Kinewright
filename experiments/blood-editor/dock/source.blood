@@ -100,8 +100,8 @@ fn cue(mut s: Editor, index: u64) needs { Media } {
     s.notice = ""
     let length = Media.view_length()
     let den = Media.view_den()
-    if take.end == 0 {
-        take.end = length
+    if take.end == 0 { take.end = length }
+    if take.video == 0 && take.audio == 0 {
         if can_route(s, false) { take.video = 1 }
         if can_route(s, true) { take.audio = 1 }
     }

@@ -1,4 +1,5 @@
 mod context;
+pub(crate) use context::member_offset;
 mod nudge;
 mod refine;
 mod sound;

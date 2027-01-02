@@ -137,7 +137,10 @@ fn common_marks(takes: &[Take], sync: Rational) -> Option<Vec<i64>> {
     let up = |frames, from, to| {
         map_frames_with_rounding(TimeCode(frames), from, to, FrameRounding::Ceil).ok()
     };
-    let limit = up(1, sync, clock)?.0;
+    let mut limit = up(1, sync, clock)?.0;
+    for take in takes {
+        limit = limit.max(up(1, take.fps, clock)?.0);
+    }
     takes
         .iter()
         .filter_map(|take| {
@@ -428,7 +431,7 @@ mod tests {
     }
 
     #[test]
-    fn marks_stay_inside_each_source_and_agree_within_one_timeline_frame() {
+    fn marks_stay_inside_each_source_and_agree_within_one_frame_of_the_slowest_clock() {
         let take = |start, fps, frames| Take { start, fps, frames };
         let spread = |takes: &[Take], sync: Rational| {
             let marks = common_marks(takes, sync).unwrap();
@@ -443,6 +446,8 @@ mod tests {
             });
             most - least
         };
+        let three = [0, 10_000, 20_000].map(|start| take(start, rate(30, 1), 300));
+        assert!(spread(&three, rate(60, 1)) <= 2.0);
         let takes = [
             take(0, rate(30, 1), 600),
             take(2_512_000, rate(24_000, 1_001), 240),

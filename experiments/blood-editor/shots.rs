@@ -33,7 +33,11 @@ extern "C" fn kw_shot_selected() -> u64 {
 #[unsafe(no_mangle)]
 extern "C" fn kw_shot(action: u64) -> u64 {
     with_player(|p| {
-        if p.job.is_some() || p.source.is_some() {
+        if p.job.is_some() {
+            return false;
+        }
+        p.notice.clear();
+        if p.source.is_some() {
             return false;
         }
         match action {

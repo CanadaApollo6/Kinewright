@@ -37,10 +37,10 @@ fn poll_job(mut s: Editor) -> bool needs { Jobs, Media, Editing, Library } {
         }
     }
     let imported = s.job == .Importing
+    if s.job is .Exporting(_) || s.job is .Stopping(_) { s.closing = false }
     s.job = .Idle
     s.refused = result == 2
     s.notice = if imported && result == 3 { "" } else { label(Media.clips() + 1) }
-    if !imported { s.closing = false }
     if imported && result == 1 {
         let first = s.bin.assets.len()
         refresh(mut s)

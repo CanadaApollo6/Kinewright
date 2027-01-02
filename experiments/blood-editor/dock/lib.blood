@@ -358,8 +358,9 @@ fn refresh(mut s: Editor) needs { Media, Editing, Library } {
     if depth != s.shot_depth {
         s.viewport = .Fit
         s.track_page = 0
-        s.rows = read_tracks()
-    } else { update_tracks(mut s) }
+        s.rows = []
+    }
+    update_tracks(mut s)
     s.shot_depth = depth
     s.shot_name = if depth > 0 { label(Media.clips() + 2) } else { "" }
     refresh_bin(mut s)

@@ -26,6 +26,7 @@ use crate::{
     inspector::{self, CopiedKeys, Field},
 };
 
+pub(super) use cameras::member_offset;
 pub(super) use recovery::{Pending, pending, recovery_directory};
 pub(super) use speed::SpeedEdit;
 

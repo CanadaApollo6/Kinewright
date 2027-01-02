@@ -40,7 +40,7 @@ pub(super) fn group_member(group: &SyncGroup, asset: AssetId) -> Option<&SyncGro
     group.members.iter().find(|member| member.asset == asset)
 }
 
-pub(super) fn member_offset(doc: &Document, member: &SyncGroupMember) -> Option<i64> {
+pub(crate) fn member_offset(doc: &Document, member: &SyncGroupMember) -> Option<i64> {
     if doc.timeline_id() == MAIN_TIMELINE {
         return Some(member.offset.0);
     }
@@ -60,6 +60,55 @@ pub(super) fn member_span(
     let length = map_frames(asset.duration, asset.fps, doc.fps).map_err(|e| e.to_string())?;
     let end = start.checked_add(length.0).ok_or("Invalid position")?;
     Ok(start..end)
+}
+
+pub(super) fn take_span(
+    doc: &Document,
+    group: &SyncGroup,
+    take_origin: i64,
+) -> Option<Range<TimeCode>> {
+    let mut start: Option<TimeCode> = None;
+    let mut end: Option<TimeCode> = None;
+    for track in &doc.tracks {
+        for clip in &track.clips {
+            if origin_matches(doc, group, clip, take_origin)
+                && let Ok(range) = clip_range(doc, clip)
+            {
+                start = Some(start.map_or(range.start, |cur| cur.min(range.start)));
+                end = Some(end.map_or(range.end, |cur| cur.max(range.end)));
+            }
+        }
+    }
+    Some(start?..end?)
+}
+
+pub(super) fn sound_range(
+    doc: &Document,
+    new_media: &MediaAsset,
+    raw_span: Range<i64>,
+) -> Result<(TimeCode, Range<TimeCode>), String> {
+    if raw_span.end <= 0 {
+        return Err("Outside source handles".into());
+    }
+    let (new_source_in, new_start) = if raw_span.start >= 0 {
+        (TimeCode::ZERO, TimeCode(raw_span.start))
+    } else {
+        let skip = raw_span.start.checked_neg().ok_or("Invalid position")?;
+        let source_in = exact_source_start_for_project(new_media, doc.fps, skip)
+            .ok_or("Source frame rate cannot start at timeline frame 0")?;
+        (source_in, TimeCode::ZERO)
+    };
+    let new_duration =
+        map_source_range_to_project(new_source_in..new_media.duration, new_media.fps, doc.fps)
+            .map_err(|e| e.to_string())?;
+    let new_end = new_start
+        .checked_add(new_duration)
+        .ok_or("Invalid position")?;
+    if new_end.0 != raw_span.end {
+        return Err("Source frame rate cannot start at timeline frame 0".into());
+    }
+
+    Ok((new_source_in, new_start..new_end))
 }
 
 pub(super) fn clip_end(doc: &Document, clip: &Clip) -> Result<TimeCode, String> {
@@ -125,6 +174,7 @@ pub(super) fn plays_own_sound(
 
 pub(super) fn has_clip_edits(clip: &Clip) -> bool {
     !clip.enabled
+        || !clip.blend_mode.is_normal()
         || !clip.effects.is_empty()
         || clip.transition_in.is_some()
         || clip.enabled_curve.is_some()

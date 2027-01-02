@@ -1,12 +1,15 @@
 use kinewright_core::{
-    OpError, Operation, TimeCode, TimeMappingError, map_frames, map_project_duration_to_source,
+    Operation, TimeCode, TimeMappingError, map_frames, map_project_duration_to_source,
+    map_source_range_to_project,
 };
 
 use super::context::{
-    clip_end, clip_referenced, group_member, has_clip_edits, origin_matches, plays_own_sound,
-    take_at, track_by_id,
+    clip_end, clip_referenced, group_member, has_clip_edits, mapped_source_run, origin_matches,
+    plays_own_sound, take_at, track_by_id,
 };
 use crate::timeline::{NextSelection, Timeline};
+
+const CUT_SEARCH_FRAMES: usize = 240;
 
 impl Timeline {
     pub fn refine_switch(&mut self, at: TimeCode, delta: i64) -> Result<TimeCode, String> {
@@ -58,6 +61,12 @@ impl Timeline {
 
         let left_asset = doc.asset(left.asset).ok_or("Missing source")?;
         let right_asset = doc.asset(right.asset).ok_or("Missing source")?;
+        let max_left = map_source_range_to_project(
+            left.source_range.start..left_asset.duration,
+            left_asset.fps,
+            doc.fps,
+        )
+        .map_err(|e| e.to_string())?;
         if delta == 0 {
             if has_clip_edits(right) {
                 return Err("Current shot is modified".into());
@@ -68,16 +77,7 @@ impl Timeline {
             let new_duration = right_end
                 .checked_sub(left.timeline_start)
                 .ok_or("Invalid position")?;
-            let max_left = map_frames(left_asset.duration, left_asset.fps, doc.fps)
-                .map_err(|e| e.to_string())?
-                .0
-                .checked_sub(
-                    map_frames(left.source_range.start, left_asset.fps, doc.fps)
-                        .map_err(|e| e.to_string())?
-                        .0,
-                )
-                .ok_or("Invalid position")?;
-            if new_duration.0 > max_left {
+            if new_duration > max_left {
                 return Err("Outside source handles".into());
             }
             let new_source_out =
@@ -112,65 +112,56 @@ impl Timeline {
             return Ok(boundary);
         }
 
-        let to = right
-            .timeline_start
-            .checked_add(TimeCode(delta))
-            .ok_or("Invalid position")?;
-        if to <= left.timeline_start || to >= right_end {
-            return Err("Switch cannot move past adjacent cut".into());
-        }
-        if let Some(transition) = &left.transition_in
-            && to.0
-                < left
-                    .timeline_start
-                    .0
-                    .checked_add(transition.duration.0)
-                    .ok_or("Invalid position")?
-        {
-            return Err("Cut is inside a transition".into());
-        }
-        let new_left_duration = to
-            .checked_sub(left.timeline_start)
-            .ok_or("Invalid position")?;
-        let new_right_duration = right_end.checked_sub(to).ok_or("Invalid position")?;
-        if delta > 0 {
-            let max_left = map_frames(left_asset.duration, left_asset.fps, doc.fps)
-                .map_err(|e| e.to_string())?
-                .0
-                .checked_sub(
-                    map_frames(left.source_range.start, left_asset.fps, doc.fps)
-                        .map_err(|e| e.to_string())?
-                        .0,
-                )
+        let max_right = map_frames(right.source_range.end, right_asset.fps, doc.fps)
+            .map_err(|e| e.to_string())?;
+        let mut to = right.timeline_start;
+        for _ in 0..CUT_SEARCH_FRAMES {
+            to = to
+                .checked_add(TimeCode(delta.signum()))
                 .ok_or("Invalid position")?;
-            if new_left_duration.0 > max_left {
+            if to <= left.timeline_start || to >= right_end {
+                return Err("Switch cannot move past adjacent cut".into());
+            }
+            if let Some(transition) = &left.transition_in
+                && to.0
+                    < left
+                        .timeline_start
+                        .0
+                        .checked_add(transition.duration.0)
+                        .ok_or("Invalid position")?
+            {
+                return Err("Cut is inside a transition".into());
+            }
+            let new_left_duration = to
+                .checked_sub(left.timeline_start)
+                .ok_or("Invalid position")?;
+            let new_right_duration = right_end.checked_sub(to).ok_or("Invalid position")?;
+            if new_left_duration > max_left || new_right_duration > max_right {
                 return Err("Outside source handles".into());
             }
-        } else {
-            let max_right = map_frames(right.source_range.end, right_asset.fps, doc.fps)
-                .map_err(|e| e.to_string())?
-                .0;
-            if new_right_duration.0 > max_right {
-                return Err("Outside source handles".into());
+            if mapped_source_run(right_asset, doc.fps, max_right.0 - new_right_duration.0).is_none()
+            {
+                continue;
             }
+            match map_project_duration_to_source(
+                left.source_range.start,
+                new_left_duration,
+                left_asset.fps,
+                doc.fps,
+            ) {
+                Err(TimeMappingError::InexactDuration { .. }) => continue,
+                Err(error) => return Err(error.to_string()),
+                Ok(_) => {}
+            }
+            let op = Operation::RollEdit {
+                left_clip: left.id,
+                right_clip: right.id,
+                to,
+            };
+            self.apply(vec![op], NextSelection::Single(right.id))?;
+            return Ok(to);
         }
-
-        let op = Operation::RollEdit {
-            left_clip: left.id,
-            right_clip: right.id,
-            to,
-        };
-        let mut preview = doc.clone();
-        if let Err(error) = op.apply(&mut preview) {
-            return Err(match error {
-                OpError::UnrepresentableEditBoundary { .. } => {
-                    "Frame rate cannot place cut here".into()
-                }
-                other => other.to_string(),
-            });
-        }
-        self.apply(vec![op], NextSelection::Single(right.id))?;
-        Ok(to)
+        Err("Frame rate cannot place cut here".into())
     }
 }
 
@@ -237,7 +228,7 @@ mod tests {
     }
 
     #[test]
-    fn refine_switch_refuses_handles_mixed_clocks_locks_transitions_and_modified_shots() {
+    fn mixed_rate_roll_steps_both_ways_and_respects_handles_locks_transitions_and_edits() {
         let mut t = timeline(rig());
         t.append_cameras(
             &[
@@ -274,24 +265,21 @@ mod tests {
             non_group_tl.refine_switch(TimeCode(110), 1).unwrap_err(),
             "Preceding clip is not in this sync group"
         );
-        assert_eq!(
-            t.refine_switch(TimeCode(130), 1).unwrap_err(),
-            "Frame rate cannot place cut here"
-        );
-        let moved = t.refine_switch(TimeCode(130), 2).unwrap();
+        let moved = t.refine_switch(TimeCode(130), 1).unwrap();
         assert_eq!(moved, TimeCode(132));
-        t.execute(Command::Undo).unwrap();
+        assert_eq!(t.refine_switch(moved, -1).unwrap(), TimeCode(130));
+        assert_eq!(t.document(), &before);
 
         t.toggle_lock(0).unwrap();
         assert_eq!(
-            t.refine_switch(TimeCode(130), 2).unwrap_err(),
+            t.refine_switch(TimeCode(130), 1).unwrap_err(),
             "Track is locked"
         );
         assert_eq!(t.document(), &before);
         t.toggle_lock(0).unwrap();
 
         t.toggle_lock(1).unwrap();
-        t.refine_switch(TimeCode(130), 2).unwrap();
+        t.refine_switch(TimeCode(130), 1).unwrap();
         assert_eq!(t.document().tracks[1], before.tracks[1]);
         t.execute(Command::Undo).unwrap();
 
@@ -308,7 +296,7 @@ mod tests {
         .unwrap();
         let mut trans_tl = timeline(with_transition);
         assert_eq!(
-            trans_tl.refine_switch(TimeCode(140), 2).unwrap_err(),
+            trans_tl.refine_switch(TimeCode(140), 1).unwrap_err(),
             "Switch has a transition"
         );
         assert_eq!(
@@ -329,7 +317,7 @@ mod tests {
         .unwrap();
         let mut left_trans_tl = timeline(left_trans);
         assert_eq!(
-            left_trans_tl.refine_switch(TimeCode(140), -2).unwrap_err(),
+            left_trans_tl.refine_switch(TimeCode(140), -1).unwrap_err(),
             "Cut is inside a transition"
         );
 
@@ -351,6 +339,15 @@ mod tests {
         assert_eq!(
             nh_tl.refine_switch(TimeCode(150), 0).unwrap_err(),
             "Outside source handles"
+        );
+
+        let mut blended = before.as_ref().clone();
+        blended.tracks[0].clips[2].blend_mode = kinewright_core::BlendMode::Multiply;
+        assert_eq!(
+            timeline(blended)
+                .refine_switch(TimeCode(140), 0)
+                .unwrap_err(),
+            "Current shot is modified"
         );
 
         let mut modified = before.as_ref().clone();

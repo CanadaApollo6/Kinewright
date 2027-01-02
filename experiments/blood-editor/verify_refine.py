@@ -39,6 +39,7 @@ def refine(ui, key, expect, choose, path):
             assert time.monotonic() < deadline, (x, y, line, delta[-600:])
             time.sleep(.04)
 
+    expect("Source 1", "Return")
     key("c")
     time.sleep(.2)
     pointer(1095, 63)
@@ -53,7 +54,7 @@ def refine(ui, key, expect, choose, path):
     assert [m["offset"] for m in cut["catalog"]["sync_groups"][0]["members"]] == [0, -5]
     assert video(cut) == [(1, 0, 0), (2, 20, 25)]
     pointer(1136, 109)
-    click(1138, 150, "Edited clips=")
+    click(1146, 150, "Edited clips=")
     moved = save()
     assert video(moved) == [(1, 0, 0), (2, 21, 26)], video(moved)
     click(1180, 153, "Edited clips=")
@@ -73,6 +74,18 @@ def refine(ui, key, expect, choose, path):
     audio, = clips(sound, "Audio")
     assert audio["asset"] == 2 and audio["source_range"] == {"start": 6, "end": 156}, audio
     assert video(sound) == video(nudged)
+    click(1218, 305, "Edited clips=")
+    later = save()
+    assert clips(later, "Audio")[0]["source_range"] == {"start": 5, "end": 156}
+    assert video(later) == video(moved)
+    click(1195, 191, "Edited clips=")
+    assert clips(save(), "Audio")[0]["asset"] == 1
+    click(1195, 267, "Edited clips=")
+    click(1158, 305, "Edited clips=")
+    restored = save()
+    assert clips(restored, "Audio")[0]["source_range"] == audio["source_range"]
+    assert video(restored) == video(nudged)
+    audio, = clips(restored, "Audio")
     print("PASS measured five frames, rolled and removed switch, Undo, offset nudge and continuous sound swap")
     pointer(960, 109)
     expect("Seek 40", "Home", steps=40)
@@ -83,6 +96,12 @@ def refine(ui, key, expect, choose, path):
     time.sleep(.1)
     expect("Edited clips=1 .*", "Control_L", "g")
     expect("Edited clips=1 .*", "Control_L", "Return")
+    key("b")
+    time.sleep(.2)
+    expect("Source 1", "Return")
+    expect("Edited clips=2 .*duration=260 .*", "a")
+    expect("Edited clips=1 .*duration=110 .*", "Control_L", "z")
+    print("PASS reused a marked camera source inside a video-only shot")
     expect("Seek 8", "Home", steps=8)
     key("Control_L", "a")
     time.sleep(.1)

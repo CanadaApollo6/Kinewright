@@ -270,11 +270,10 @@ unsafe extern "C" fn kw_camera_members(at: u64, dst: *mut i64, len: u64) -> u64 
             let Some(index) = doc.media_pool.iter().position(|a| a.id == member.asset) else {
                 return 0;
             };
-            members.extend([
-                index as i64,
-                member.offset.0,
-                i64::from(sound == Some(member.asset)),
-            ]);
+            let Some(offset) = crate::timeline::member_offset(doc, member) else {
+                return 0;
+            };
+            members.extend([index as i64, offset, i64::from(sound == Some(member.asset))]);
         }
         unsafe { write_values(dst, len, &members) }
     })
@@ -283,11 +282,11 @@ unsafe extern "C" fn kw_camera_members(at: u64, dst: *mut i64, len: u64) -> u64 
 #[unsafe(no_mangle)]
 extern "C" fn kw_adjust_camera(at: u64, index: u64, delta: i64) -> u64 {
     with_player(|p| {
-        if p.job.is_some()
-            || p.source.is_some()
-            || at >= p.program_end() as u64
-            || !(-1..=1).contains(&delta)
-        {
+        if p.job.is_some() {
+            return false;
+        }
+        p.notice.clear();
+        if p.source.is_some() || at >= p.program_end() as u64 || !(-1..=1).contains(&delta) {
             return false;
         }
         let Some(asset) = p
@@ -316,11 +315,11 @@ extern "C" fn kw_adjust_camera(at: u64, index: u64, delta: i64) -> u64 {
 #[unsafe(no_mangle)]
 extern "C" fn kw_refine_switch(at: u64, delta: i64) -> u64 {
     with_player(|p| {
-        if p.job.is_some()
-            || p.source.is_some()
-            || at >= p.program_end() as u64
-            || !(-1..=1).contains(&delta)
-        {
+        if p.job.is_some() {
+            return false;
+        }
+        p.notice.clear();
+        if p.source.is_some() || at >= p.program_end() as u64 || !(-1..=1).contains(&delta) {
             return false;
         }
         let target = std::cell::Cell::new(at as i64);

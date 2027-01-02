@@ -1,12 +1,11 @@
 use kinewright_core::{
-    AssetId, Clip, ClipId, Document, Operation, ThreePointMode, TimeCode, Track, TrackId,
-    TrackKind, map_source_range_to_project,
+    AssetId, Clip, ClipId, Document, Operation, ThreePointMode, TimeCode, Track, TrackId, TrackKind,
 };
 
 use super::context::{
-    clip_contains, clip_end, clip_referenced, exact_source_start_for_project, group_member,
-    has_clip_edits, member_span, origin_matches, plays_own_sound, ranges_overlap,
-    sound_clip_is_whole, take_at, track_by_id,
+    clip_contains, clip_end, clip_range, clip_referenced, group_member, has_clip_edits,
+    member_span, origin_matches, plays_own_sound, ranges_overlap, sound_clip_is_whole, sound_range,
+    take_at, take_span, track_by_id,
 };
 use crate::timeline::{NextSelection, Timeline};
 
@@ -14,8 +13,8 @@ fn find_take_sound<'a>(
     doc: &'a Document,
     group: &kinewright_core::SyncGroup,
     take_origin: i64,
-    at: TimeCode,
 ) -> Result<Option<(TrackId, &'a Clip)>, String> {
+    let span = take_span(doc, group, take_origin).ok_or("No synced cameras here")?;
     let mut found: Option<(TrackId, &'a Clip)> = None;
     for track in doc
         .tracks
@@ -26,16 +25,15 @@ fn find_take_sound<'a>(
             if group_member(group, clip.asset).is_none() {
                 continue;
             }
-            let covers_at = clip_contains(doc, clip, at);
+            if !ranges_overlap(clip_range(doc, clip)?, span.clone()) {
+                continue;
+            }
             let aligned = origin_matches(doc, group, clip, take_origin);
-            if covers_at && (!clip.content.is_media() || !clip.plays_in_real_time()) {
+            if !clip.content.is_media() || !clip.plays_in_real_time() {
                 return Err("Sound clip is retimed or modified".into());
             }
-            if covers_at && !aligned {
-                return Err("Sound clip is out of sync".into());
-            }
             if !aligned {
-                continue;
+                return Err("Sound clip is out of sync".into());
             }
             if found.is_some() {
                 return Err("Take has multiple sound clips".into());
@@ -123,7 +121,7 @@ impl Timeline {
             return Err(format!("{} has no sound here", member.angle_name));
         }
 
-        let current = find_take_sound(doc, take.group, take.origin, at)?;
+        let current = find_take_sound(doc, take.group, take.origin)?;
         if let Some((_, clip)) = current {
             if clip.link.is_some() {
                 return Err("Sound clip is linked".into());
@@ -143,27 +141,10 @@ impl Timeline {
             }
         }
 
-        let (new_source_in, new_start) = if raw_span.start >= 0 {
-            (TimeCode::ZERO, TimeCode(raw_span.start))
-        } else {
-            let skip = raw_span.start.checked_neg().ok_or("Invalid position")?;
-            let source_in = exact_source_start_for_project(new_media, doc.fps, skip)
-                .ok_or("Source frame rate cannot start at timeline frame 0")?;
-            (source_in, TimeCode::ZERO)
-        };
-        let new_duration =
-            map_source_range_to_project(new_source_in..new_media.duration, new_media.fps, doc.fps)
-                .map_err(|e| e.to_string())?;
-        let new_end = new_start
-            .checked_add(new_duration)
-            .ok_or("Invalid position")?;
-        if new_end.0 != raw_span.end {
-            return Err("Source frame rate cannot start at timeline frame 0".into());
-        }
-
+        let (new_source_in, range) = sound_range(doc, new_media, raw_span)?;
         let mut operations = Vec::with_capacity(2);
         let audio_track = if let Some((track_id, clip)) = current {
-            if !audio_track_free(doc, track_id, new_start..new_end, Some(clip.id)) {
+            if !audio_track_free(doc, track_id, range.clone(), Some(clip.id)) {
                 return Err("Audio track is occupied".into());
             }
             operations.push(Operation::DeleteClip { clip: clip.id });
@@ -173,7 +154,7 @@ impl Timeline {
             .iter()
             .find(|track| track.kind == TrackKind::Audio)
         {
-            if !audio_track_free(doc, track.id, new_start..new_end, None) {
+            if !audio_track_free(doc, track.id, range.clone(), None) {
                 return Err("Audio track is occupied".into());
             }
             track.id
@@ -194,7 +175,7 @@ impl Timeline {
             asset,
             source_in: Some(new_source_in),
             source_out: Some(new_media.duration),
-            timeline_in: Some(new_start),
+            timeline_in: Some(range.start),
             timeline_out: None,
             mode: ThreePointMode::Overwrite,
             video_track: None,
@@ -314,6 +295,33 @@ mod tests {
         );
         t.camera_sound(TimeCode(50), AssetId(1)).unwrap();
 
+        t.execute(Command::Undo).unwrap();
+        let before = t.document().clone();
+        t.step_camera(TimeCode(50), AssetId(2), 1).unwrap();
+        assert_eq!(
+            t.document().tracks[1].clips[0].source_range,
+            TimeCode(14)..TimeCode(150)
+        );
+        t.step_camera(TimeCode(50), AssetId(2), -1).unwrap();
+        assert_eq!(t.document(), &before);
+        t.camera_sound(TimeCode(50), AssetId(1)).unwrap();
+
+        t.camera_sound(TimeCode(50), AssetId(2)).unwrap();
+        for _ in 0..15 {
+            t.step_camera(TimeCode(50), AssetId(2), 1).unwrap();
+        }
+        let whole = t.document().clone();
+        assert_eq!(
+            whole.tracks[1].clips[0].source_range,
+            TimeCode::ZERO..TimeCode(150)
+        );
+        t.step_camera(TimeCode(50), AssetId(2), -1).unwrap();
+        assert_eq!(
+            t.document().tracks[1].clips[0].source_range,
+            TimeCode(1)..TimeCode(150)
+        );
+        t.step_camera(TimeCode(50), AssetId(2), 1).unwrap();
+        assert_eq!(t.document(), &whole);
         let mut odd = timeline(Document {
             fps: Rational::new(60, 1).unwrap(),
             duration: TimeCode::ZERO,
@@ -414,6 +422,15 @@ mod tests {
         extra_track.clips[0].timeline_start = TimeCode(90);
         extra_track.clips[0].source_range = TimeCode::ZERO..TimeCode(200);
         two_sounds.tracks.push(extra_track);
+        let mut retimed = two_sounds.clone();
+        retimed.tracks[2].clips[0].timeline_start = TimeCode(200);
+        retimed.tracks[2].clips[0].speed_percent = 200;
+        assert_eq!(
+            timeline(retimed)
+                .camera_sound(TimeCode(150), AssetId(1))
+                .unwrap_err(),
+            "Sound clip is retimed or modified"
+        );
         let mut two_tl = timeline(two_sounds);
         assert_eq!(two_tl.camera_sound_at(TimeCode(150)), None);
         assert_eq!(

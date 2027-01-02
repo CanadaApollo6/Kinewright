@@ -123,7 +123,7 @@ Changing the speed of a linked picture also changes its linked audio timing. A l
 ## Cut between cameras
 
 1. Press **C** and open **Sync**. Select at least two cameras with **+**. Choose an opening **Picture** and a **Sound** source. Sound can come from a camera or a separate recording.
-2. If all the recordings share audio, click **Match sound**. Check the resulting **In** frames before placement. If the match fails, the marks stay unchanged. For manual sync, open each recording in **Media** and press **I** on a common event, such as a clap.
+2. If all the recordings share audio, click **Match sound**. Check the resulting **In** frames before placement. Blood chooses the closest match it finds within one frame of the slowest recording or timeline clock. If the match fails, the marks stay unchanged. For manual sync, open each recording in **Media** and press **I** on a common event, such as a clap.
 3. Click **Add to end**. The marks align the recordings. The first video and audio tracks get the opening angle and continuous sound, including footage before the marks.
 4. In **Cameras**, choose **Cut here**. Press **Space** to play, then click a preview or press **1–9** to switch pictures. The sound keeps playing. The editor uses the playback clock for the cut, even if a preview is a few frames behind. At mixed frame rates, the cut can snap to the nearest shared frame boundary. Undo removes one cut at a time.
 5. For an exact frame, pause and step to it before switching. **Whole shot** pauses playback and replaces the entire shot, including frames before and after the playhead.
@@ -134,9 +134,11 @@ The highlighted tile shows the selected angle. Up to nine previews refresh at ab
 
 Place the playhead in the shot that starts at the cut. Open **Cameras → Refine**.
 
-- **Incoming cut** moves the boundary one frame at a time. **Remove** extends the preceding picture through this shot. Both edits leave the sound alone.
-- **Sync offset** moves a recording earlier or later. A complete recording moves on the timeline. Cut shots keep their boundaries and use different source frames. The camera needs enough footage on that side of the cut. A single offset step can span several timeline frames if the camera recorded at a lower frame rate.
+- **Incoming cut** moves to the next boundary both cameras can represent, searching up to 240 timeline frames. **Remove** extends the preceding picture through this shot. Both edits leave the sound alone.
+- **Sync offset** moves a recording earlier or later. A complete recording moves on the timeline. When sound starts before frame zero, Blood trims its beginning and keeps the rest. Cut shots keep their boundaries and use different source frames. The camera needs enough footage on that side of the cut. A single offset step can span several timeline frames if the camera recorded at a lower frame rate.
 - **Sound** replaces the continuous recording for the take. A longer or shorter recording can change the project length. Blood refuses to overwrite other clips or discard edits to the sound.
+
+Set offsets before reusing a group or nesting its clips. Offsets apply across the project, so Blood blocks changes when another take or timeline could also move.
 
 Use **Whole shot** to replace an angle. Each correction is one Undo step.
 
@@ -144,7 +146,7 @@ Use **Whole shot** to replace an angle. Each correction is one Undo step.
 
 Select clips on one or more tracks, then choose **Edit → Shots → Nest selection** or press **Ctrl+G**. Select the new shot and press **Ctrl+Enter** to work on its internal timeline. You can nest another selection there.
 
-Press **Alt+Up** to return one level. **Break apart** puts the contents back on the parent timeline when the shot can be expanded safely. Undo follows edits across timelines. Opening a shot and returning to its parent add no history entries.
+Press **Alt+Up** to return one level. **Break apart** puts the contents back on the parent timeline when the shot can be expanded safely. Undo follows edits across timelines. Opening a shot and returning to its parent add no history entries. Source marks follow you between timelines. Track destinations reset to the first available tracks.
 
 Save, recovery and MP4 export always use the whole project. A saved project opens on the main timeline.
 
