@@ -2,6 +2,7 @@ mod cameras;
 mod files;
 mod grade;
 mod lettering;
+mod matte;
 mod recovery;
 mod shots;
 mod speed;
