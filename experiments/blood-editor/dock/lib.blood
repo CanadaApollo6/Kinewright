@@ -841,6 +841,7 @@ fn run() -> u8 needs { Media, Editing, Projects, Library, Jobs, ui.WindowHost } 
                 if msg is .Save || msg is .SaveAs || msg is .Switch(_) || msg is .Discard || msg is .Recovery(_) || msg is .Files || msg is .Cancel { break }
                 if msg is .EditPanel || msg is .Camera(_) || msg is .Rate(_) || msg is .GrabSpeed(_) || msg is .DragSpeed(_, true) { break }
                 if s.at != at && editing_tab(s.finish.tab) { break }
+                if s.finish.tab == .Matte && (s.at != at || s.playing != playing) { break }
                 if msg is .Matte(_) || msg is .ChangeMatte(_, _, true) { break }
                 if msg is .Shot(_) || msg is .Finish || msg is .FinishPage(_) || msg is .Compose(_) || msg is .Write
                     || msg is .AddLine || msg is .RemoveLine(_) || msg is .TextLength(_) || msg is .StyleText(_, _) || msg is .Transition(_, _)

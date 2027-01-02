@@ -70,7 +70,8 @@ fn slide_matte(current: MatteDrag, p: ui.canvas.Pt, chroma: bool, fine: bool) ->
         .Number(_) => {
             g.pixels = dx.round().to_i64()
             g.tenths += (g.pixels - current.pixels) * if fine { 1i64 } else { 10i64 }
-            g.target.value = std.num.clamp<i64>(g.base.value + g.tenths / 10, low, high)
+            g.tenths = std.num.clamp<i64>(g.tenths, (low - g.base.value) * 10, (high - g.base.value) * 10)
+            g.target.value = g.base.value + g.tenths / 10
         }
         .Box(_, axes) => {
             let delta = unproject(axes, dx, p.y - g.origin.y)
@@ -95,7 +96,12 @@ fn can_sample(s: Editor) -> bool {
     if s.selected == 0 || s.duration == 0 || s.failed || s.image.is_none() { return false }
     let clip = s.segments[s.selected - 1]
     let at = std.num.min(s.at, s.duration - 1)
-    at >= clip.start && at < clip.start + clip.span
+    !s.rows[clip.lane].locked && at >= clip.start && at < clip.start + clip.span
+}
+
+fn can_drag_mask(s: Editor) -> bool {
+    !s.playing && !s.finish.chroma && s.finish.matte.len() == 7 && s.finish.matte[0] != 0
+        && s.finish.placement is .Some(_) && can_sample(s)
 }
 
 fn matte_input(mut s: Editor, action: MatteAction) needs { Editing, Media, Jobs } {
@@ -105,12 +111,14 @@ fn matte_input(mut s: Editor, action: MatteAction) needs { Editing, Media, Jobs 
         read_finishing(mut s)
         return
     }
+    if action is .Pick && s.finish.picking { s.finish.picking = false; return }
+    if action is .Grab(.Box(_, _), _) && !can_drag_mask(s) { return }
     if s.finish.matte.len() != 7 || s.rows[s.segments[s.selected - 1].lane].locked { return }
     if s.playing { Media.seek(s.at); s.playing = false }
     match action {
         .Page(_) => {}
-        .Pick => if s.finish.chroma && can_sample(s) { s.finish.picking = !s.finish.picking }
-        .Sample(p) => if s.finish.picking {
+        .Pick => if s.finish.chroma && can_sample(s) { s.finish.picking = true }
+        .Sample(p) => if s.finish.picking && can_sample(s) {
             s.finish.picking = false
             let ok = Jobs.pick_key(p.x, p.y) == 1
             s.refused = !ok
@@ -163,7 +171,13 @@ fn matte_controls(s: Editor, mut v: ui.View<Msg>) {
             button(mut v, "rect", "Rectangle", s.finish.matte[0] == 1, false, .Matte(.Set(0, 1)))
             button(mut v, "oval", "Ellipse", s.finish.matte[0] == 2, false, .Matte(.Set(0, 2)))
             if present { button(mut v, "invert", "Invert", s.finish.matte[6] == 1, false, .Matte(.Set(6, 1 - s.finish.matte[6]))) }
-        } else { words(mut v, "locked", "Track locked", 12.0, ui.FACE_MEDIUM, DIM) }
+        } else {
+            words(mut v, "locked", "Track locked", 12.0, ui.FACE_MEDIUM, DIM)
+            if present {
+                words(mut v, "shape", if s.finish.matte[0] == 1 { "Rectangle" } else { "Ellipse" }, 12.0, ui.FACE_MEDIUM, INK)
+                if s.finish.matte[6] == 1 { words(mut v, "invert", "Inverted", 12.0, ui.FACE_MEDIUM, INK) }
+            }
+        }
     }
     if !present { return }
     let names: [str] = if key { ["Red", "Green", "Blue", "Threshold", "Softness", "Green spill"] }

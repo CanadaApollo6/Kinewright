@@ -188,7 +188,7 @@ Under **Chroma key**, choose **Green** or **Blue**, or press **Pick** and click 
 
 Drag a number horizontally or use **−** and **+**. Hold **Shift** while dragging a number for finer control. **Esc** cancels a drag. **Remove** clears only the effect on the active tab.
 
-Each clip can have one static mask and one static distance key here. The panel leaves animated, tracked, disabled and multi-window effects alone.
+Each clip can have one static mask and one static distance key here. Edit window-based masks (even a single window) and screen-method keys in the main editor. Blood also leaves animated, tracked and disabled effects alone.
 
 ## Adjust picture and sound
 

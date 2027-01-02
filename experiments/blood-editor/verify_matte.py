@@ -34,6 +34,8 @@ KEY = dict(
     spill_percent=50,
 )
 CENTER_BLUE = (300, 160, 340, 200)
+EDGE_SWATCH = (270, 156, 294, 204)
+HALF_SPILL_RGB = (188, 91, 0)
 FAR_CORNERS = (
     (16, 16, 40, 40),
     (600, 16, 624, 40),
@@ -90,6 +92,9 @@ def smoothstep(edge0, edge1, x):
 
 
 def expected_rgb(x, y):
+    left, top, right, bottom = EDGE_SWATCH
+    if left <= x < right and top <= y < bottom:
+        return HALF_SPILL_RGB
     in_blue = BLUE_X0 <= x < BLUE_X1 and BLUE_Y0 <= y < BLUE_Y1
     if not in_blue:
         return (255, 0, 0)
@@ -150,10 +155,12 @@ def assert_close(label, got, want, index, tol=REGION_TOL):
 def prepare(path):
     path = Path(path)
     source = path.with_name(SOURCE_NAME)
+    left, top, right, bottom = EDGE_SWATCH
     vf = (
         "format=rgb24,"
         f"drawbox=x={BLUE_X0}:y={BLUE_Y0}:w={BLUE_X1 - BLUE_X0}:h={BLUE_Y1 - BLUE_Y0}"
         f":color=0x0000ff:t=fill,"
+        f"drawbox=x={left}:y={top}:w={right - left}:h={bottom - top}:color=0x00bf00:t=fill,"
         f"scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"
     )
     subprocess.run([
@@ -264,6 +271,7 @@ def check_streams(path):
 
 def check_frame(index, frame, expected, spans, wants):
     assert_close("center blue", box_mean(frame, CENTER_BLUE), (0.0, 0.0, 255.0), index)
+    assert_close("partial key with spill suppression", box_mean(frame, (276, 164, 288, 196)), HALF_SPILL_RGB, index)
     for i, box in enumerate(FAR_CORNERS):
         assert_close(f"far corner {i}", box_mean(frame, box), (255.0, 0.0, 0.0), index)
     for i, box in enumerate(OUT_OF_MASK_BLUE):
@@ -387,6 +395,7 @@ def matte(ui, key, expect, path):
     pointer(457, 330, -91, cancel=True)
     pointer(1130, 355, -35, cancel=True)
     pointer(1108, 175)
+    program((80, 330, green), (440, 320, red))
     assert saved() == {"mask": dict(MASK, invert=1)}
     key("Control_L", "z")
     pointer(1023, 134)
@@ -410,9 +419,19 @@ def matte(ui, key, expect, path):
     key("Control_L", "y")
     assert saved() == sampled
     pointer(1130, 319, -5)
+    program((403, 330, HALF_SPILL_RGB))
+    pointer(1130, 355, -10)
+    program((403, 330, red))
+    key("Control_L", "z")
+    pointer(1130, 391, -50)
+    program((403, 330, (188, 128, 0)))
+    pointer(1130, 391, 100)
+    program((403, 330, (188, 54, 0)))
+    key("Control_L", "z")
+    key("Control_L", "z")
     pointer(1194, 134)
     assert saved() == {"mask": MASK}
     key("Control_L", "z")
     final = saved()
     assert final == {"mask": MASK, "chroma_key": dict(values, threshold_percent=15)}, final
-    print("PASS Program preview, mask handles, feather, invert, cancel, sample, key removal, Undo and Redo")
+    print("PASS Program preview, mask handles, feather, invert, cancel, sample, softness, spill, key removal, Undo and Redo")

@@ -49,6 +49,25 @@ test "matte handles follow rotated scaled footage in both directions" {
     assert slide_matte(drag, ui.canvas.Pt.new(10.0, 350.0), false, false).target == MatteEdit { index: 3, value: 1, second: .Some(200) }
 }
 
+test "overlapping mask grips resize from the nearest corner and leave the center draggable" {
+    let axes = MaskAxes { right: ui.canvas.Pt.new(400.0, 0.0), down: ui.canvas.Pt.new(0.0, 200.0) }
+    let center = ui.canvas.Pt.new(200.0, 100.0)
+    for width in [1i64, 20i64] {
+        let f = MaskFrame { axes, center, rx: width.to_f32() / 200.0, ry: 0.005, ellipse: false }
+        let values: [i64] = [1, 50, 50, width, 1, 0, 0]
+        assert mask_hit(f, center) == .Some(.Box(1, axes))
+        for x in [-1.0f32, 1.0f32] {
+            for y in [-1.0f32, 1.0f32] {
+                let p = mask_corner(f, x, y)
+                let handle = mask_hit(f, p) ?? MatteHandle.Number(1)
+                let drag = matte_drag(handle, p, values)
+                let outward = ui.canvas.Pt.new(p.x + x * 20.0, p.y + y * 10.0)
+                assert slide_matte(drag, outward, false, false).target == MatteEdit { index: 3, value: width + 10, second: .Some(11) }
+            }
+        }
+    }
+}
+
 test "key sampling excludes letterbox bars and matte controls respect their units" {
     let image = ui.Size { w: 600.0, h: 300.0 }
     let origin = ui.canvas.Pt.new(20.0, 50.0)
@@ -59,6 +78,8 @@ test "key sampling excludes letterbox bars and matte controls respect their unit
     let drag = matte_drag(.Number(1), origin, values)
     let coarse = slide_matte(drag, ui.canvas.Pt.new(60.0, 50.0), true, false)
     assert slide_matte(coarse, ui.canvas.Pt.new(50.0, 50.0), true, true).target.value == 209
-    assert slide_matte(drag, ui.canvas.Pt.new(135.0, 50.0), true, false).target.value == 255
+    let limit = slide_matte(drag, ui.canvas.Pt.new(135.0, 50.0), true, false)
+    assert limit.target.value == 255
+    assert slide_matte(limit, ui.canvas.Pt.new(134.0, 50.0), true, false).target.value == 254
     assert slide_matte(matte_drag(.Number(5), origin, values), ui.canvas.Pt.new(135.0, 50.0), true, false).target.value == 100
 }
