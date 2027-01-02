@@ -1,7 +1,10 @@
 //! The parts of a layer's alpha that need more than its flat uniform words: a
-//! mask of several windows, and the view of a mask or a key on its own.
+//! mask of several windows or a path, and the view of a mask or a key on its own.
 
-use kinewright_core::{ClipId, Effect, EffectId, MatteProofError, mask_windows};
+use kinewright_core::{
+    ClipId, Effect, EffectId, MASK_PATH_VERTEX_LIMIT, MaskPathKnot, MatteProofError, mask_path,
+    mask_path_vertices, mask_windows,
+};
 
 use super::{
     COMPOSITOR_REQUIRED_STORAGE_BUFFER_BINDING_SIZE, GRADE_BUFFER_WORST_CASE_BYTES,
@@ -9,10 +12,13 @@ use super::{
     matte_debug_active_index, raster_aspect_of,
 };
 
-// A mask's windows follow the largest stack of colour nodes a layer may carry.
+const PATH_BLOCK_WORST_CASE_WORDS: usize = 5 + 2 * MASK_PATH_VERTEX_LIMIT;
+
+// A mask's windows or path follow the largest stack of colour nodes a layer may carry.
 const _: () = assert!(
-    (GRADE_BUFFER_WORST_CASE_BYTES + MATTE_BLOCK_WORDS * 4) as u64
-        <= COMPOSITOR_REQUIRED_STORAGE_BUFFER_BINDING_SIZE
+    MATTE_BLOCK_WORDS <= PATH_BLOCK_WORST_CASE_WORDS
+        && (GRADE_BUFFER_WORST_CASE_BYTES + PATH_BLOCK_WORST_CASE_WORDS * 4) as u64
+            <= COMPOSITOR_REQUIRED_STORAGE_BUFFER_BINDING_SIZE
 );
 
 /// `header.w` of the grade buffer when the layer shows its key alone, past any
@@ -71,8 +77,8 @@ pub(super) fn last<'a>(effects: &'a [Effect], name: &str) -> Option<&'a Effect> 
         .rfind(|effect| effect.enabled && effect.name == name)
 }
 
-/// Add a mask's windows to the layer's grade buffer and point the uniform at
-/// them, then select the view a matte render asked for.
+/// Add a mask's windows or path to the layer's grade buffer and point the
+/// uniform at them, then select the view a matte render asked for.
 #[allow(clippy::cast_precision_loss)]
 pub(super) fn finish_layer(
     mask: Option<(&Effect, (u32, u32))>,
@@ -84,17 +90,24 @@ pub(super) fn finish_layer(
     // the picture may cut it, before the shadow and glow are made.
     if params.mask_shape > 0.0
         && let Some((effect, resolution)) = mask
-        && let Some(windows) = mask_windows(effect)
     {
-        params.mask_shape = 0.0;
-        // Canvas::expanded fits this unit rectangle to a padded texture.
-        params.mask_center_x = 0.5;
-        params.mask_center_y = 0.5;
-        params.mask_width = 1.0;
-        params.mask_height = 1.0;
-        params.mask_block = ((grade.len() - GRADE_HEADER_BYTES) / 4) as f32;
-        for word in matte_block_words(&windows, raster_aspect_of(resolution)) {
-            grade.extend_from_slice(&word.to_le_bytes());
+        let block = ((grade.len() - GRADE_HEADER_BYTES) / 4) as f32;
+        if let Some(windows) = mask_windows(effect) {
+            params.mask_shape = 0.0;
+            // Canvas::expanded fits this unit rectangle to a padded texture.
+            params.mask_center_x = 0.5;
+            params.mask_center_y = 0.5;
+            params.mask_width = 1.0;
+            params.mask_height = 1.0;
+            params.mask_block = block;
+            for word in matte_block_words(&windows, raster_aspect_of(resolution)) {
+                grade.extend_from_slice(&word.to_le_bytes());
+            }
+        } else if let Some(knots) = mask_path(effect) {
+            params.mask_block = block;
+            for word in path_block_words(&knots) {
+                grade.extend_from_slice(&word.to_le_bytes());
+            }
         }
     }
     let word = match view {
@@ -103,4 +116,17 @@ pub(super) fn finish_layer(
         Some(CoverageView::Node(_)) | None => return,
     };
     grade[GRADE_HEADER_BYTES - 4..GRADE_HEADER_BYTES].copy_from_slice(&word.to_le_bytes());
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn path_block_words(knots: &[MaskPathKnot]) -> Vec<f32> {
+    let points = mask_path_vertices(knots);
+    let [mut low, mut high] = [[f32::MAX; 2], [f32::MIN; 2]];
+    for point in &points {
+        low = [low[0].min(point[0]), low[1].min(point[1])];
+        high = [high[0].max(point[0]), high[1].max(point[1])];
+    }
+    let mut words = vec![points.len() as f32, low[0], low[1], high[0], high[1]];
+    words.extend(points.into_iter().flatten());
+    words
 }

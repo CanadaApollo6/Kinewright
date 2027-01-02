@@ -192,6 +192,8 @@ mod bl1_fixtures;
 #[cfg(test)]
 mod built_in_graphics_fixtures;
 #[cfg(test)]
+mod mask_path_fixtures;
+#[cfg(test)]
 mod mask_window_fixtures;
 /// MO2 R28: the preview benchmark behind gate 10 (budgeted as production).
 #[cfg(test)]

@@ -1074,9 +1074,11 @@ fn shape_documentation() -> String {
         .join("; ")
 }
 
-/// How a mask holds windows, once rather than for each of its 34 parameters.
-const MASK_WINDOW_DOCUMENTATION: &str = "; window_count=0..=4, neutral 0. 0 draws the one shape above. \
-1 to 4 draws window{j}_* for j=0..=3 instead, with the suffixes, ranges and neutrals of matte_window{j}_*, \
+const MASK_WINDOW_DOCUMENTATION: &str = "; window_count=0..=4, neutral 0. 0 draws one shape. \
+shape_token 1 rectangle, 2 ellipse, 3 closed cubic path. For a path, path_count=3..=12 (default 4). \
+Each path{j}_x/y, path{j}_in_x/y and path{j}_out_x/y is a point or handle relative to the centre, \
+j=0..path_count-1, -40000..=40000 with 10000 per half width or height. \
+window_count 1 to 4 draws window{j}_* for j=0..=3 instead, with the suffixes, ranges and neutrals of matte_window{j}_*, \
 joined by combine_token=0..=1, 0 union 1 intersection. They are refused while a mask has no windows, so set \
 window_count first. invert turns the whole mask round. \
 Only a clip's last enabled mask is drawn";

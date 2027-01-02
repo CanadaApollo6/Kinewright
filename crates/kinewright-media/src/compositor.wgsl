@@ -66,7 +66,7 @@ struct LayerParams {
     coverage_edge: f32,
     coverage_axis: f32,
     coverage_on: f32,
-    // Word offset of the mask's window block in the grade buffer, 0 for none.
+    // Word offset of the mask's window or path block in the grade buffer, 0 for none.
     mask_block: f32,
     key_method: f32,
     key_screen_removal: f32,
@@ -771,6 +771,43 @@ fn matte_qualifier_weight(base: u32, rgb_in: vec3<f32>) -> f32 {
         );
 }
 
+fn path_point(base: u32, index: u32) -> vec2<f32> {
+    let word = base + 5u + index * 2u;
+    return vec2<f32>(grade_buffer.words[word], grade_buffer.words[word + 1u]);
+}
+
+fn path_coverage(base: u32, local: vec2<f32>, feather: f32) -> f32 {
+    let low = vec2<f32>(grade_buffer.words[base + 1u], grade_buffer.words[base + 2u]);
+    let high = vec2<f32>(grade_buffer.words[base + 3u], grade_buffer.words[base + 4u]);
+    if any(local < low) || any(local > high) {
+        return 0.0;
+    }
+    let count = u32(round(grade_buffer.words[base]));
+    var inside = false;
+    var nearest = 1e30;
+    var a = path_point(base, count - 1u);
+    for (var index = 0u; index < count; index++) {
+        let b = path_point(base, index);
+        if (a.y > local.y) != (b.y > local.y)
+            && local.x < a.x + (b.x - a.x) * (local.y - a.y) / (b.y - a.y) {
+            inside = !inside;
+        }
+        let edge = b - a;
+        let offset = local - a;
+        let along = clamp(dot(offset, edge) / max(dot(edge, edge), 1e-12), 0.0, 1.0);
+        let away = offset - edge * along;
+        nearest = min(nearest, dot(away, away));
+        a = b;
+    }
+    if !inside {
+        return 0.0;
+    }
+    if feather <= 0.00001 {
+        return 1.0;
+    }
+    return smoothstep(0.0, feather, sqrt(nearest));
+}
+
 // CC5 2.5: the resolved coverage of one node's matte block.
 //
 // `max` / `min` are exact at 0 and 1 and idempotent, so the affected set is
@@ -1428,6 +1465,11 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
         var mask_alpha = 1.0 - smoothstep(max(0.0, 1.0 - feather), 1.0, distance);
         if feather <= 0.00001 {
             mask_alpha = select(0.0, 1.0, distance <= 1.0);
+        }
+        if params.mask_shape > 2.5 {
+            let centre = vec2<f32>(params.mask_center_x, params.mask_center_y);
+            let local = (input.uv - centre) / half_size;
+            mask_alpha = path_coverage(u32(round(params.mask_block)), local, feather);
         }
         if params.mask_invert > 0.5 {
             mask_alpha = 1.0 - mask_alpha;

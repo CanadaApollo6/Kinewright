@@ -94,7 +94,7 @@ fn effect(document: &Document) -> &Effect {
 #[test]
 fn mask_windows_share_the_colour_windows_bounds_and_neutrals() {
     let descriptor = effect_descriptor("mask").unwrap();
-    assert_eq!(descriptor.parameters.len(), 41);
+    assert_eq!(descriptor.parameters.len(), 114);
     for window in 0..MATTE_WINDOW_LIMIT {
         let names = mask_window_parameter_names(window).unwrap();
         for (name, colour) in names.iter().zip(matte_window_parameters(window).unwrap()) {

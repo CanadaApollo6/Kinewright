@@ -5,9 +5,10 @@
 //! colour windows' own parameters without their `matte_` prefix: same units,
 //! bounds, neutrals and geometry.
 
+use crate::mask_path::{MASK_PATH_PARAMETER_COUNT, path_parameter};
 use crate::{
-    Effect, EffectParameterDescriptor, EffectUniform, MATTE_WINDOW_LIMIT,
-    MATTE_WINDOW_PARAMETER_COUNT, MatteParams, MatteWindowParams,
+    Effect, EffectParameterDescriptor, EffectUniform, MASK_PATH_COUNT_PARAMETER,
+    MATTE_WINDOW_LIMIT, MATTE_WINDOW_PARAMETER_COUNT, MatteParams, MatteWindowParams,
 };
 
 mod conversion;
@@ -22,9 +23,10 @@ pub const MASK_INVERT_PARAMETER: &str = "invert";
 
 /// The parameters a mask had before it could hold windows.
 const SINGLE_SHAPE_PARAMETER_COUNT: usize = 7;
-/// Every parameter of the `mask` descriptor.
-pub(crate) const MASK_PARAMETER_COUNT: usize =
+const WINDOWED_PARAMETER_COUNT: usize =
     SINGLE_SHAPE_PARAMETER_COUNT + 2 + MATTE_WINDOW_LIMIT * MATTE_WINDOW_PARAMETER_COUNT;
+/// Every parameter of the `mask` descriptor.
+pub(crate) const MASK_PARAMETER_COUNT: usize = WINDOWED_PARAMETER_COUNT + MASK_PATH_PARAMETER_COUNT;
 
 const fn mask_window(parameter: EffectParameterDescriptor) -> EffectParameterDescriptor {
     EffectParameterDescriptor {
@@ -72,7 +74,7 @@ const fn control(name: &'static str, max: i64) -> EffectParameterDescriptor {
     }
 }
 
-/// The original seven parameters, the two that join windows, then the windows.
+/// The original seven parameters, the two that join windows, the windows, then the path.
 pub(crate) const fn with_mask_windows(
     single: &[EffectParameterDescriptor; SINGLE_SHAPE_PARAMETER_COUNT],
 ) -> [EffectParameterDescriptor; MASK_PARAMETER_COUNT] {
@@ -84,10 +86,14 @@ pub(crate) const fn with_mask_windows(
     }
     parameters[index + 1] = control(MASK_COMBINE_PARAMETER, 1);
     index += 2;
-    while index < MASK_PARAMETER_COUNT {
+    while index < WINDOWED_PARAMETER_COUNT {
         let at = index - SINGLE_SHAPE_PARAMETER_COUNT - 2;
         parameters[index] =
             WINDOWS[at / MATTE_WINDOW_PARAMETER_COUNT][at % MATTE_WINDOW_PARAMETER_COUNT];
+        index += 1;
+    }
+    while index < MASK_PARAMETER_COUNT {
+        parameters[index] = path_parameter(index - WINDOWED_PARAMETER_COUNT);
         index += 1;
     }
     parameters
@@ -106,10 +112,12 @@ pub const fn mask_window_parameter_names(
 
 /// Whether a mask parameter is a switch, so its keys must hold.
 pub(crate) fn is_hold_only_mask_parameter(name: &str) -> bool {
-    matches!(name, MASK_WINDOW_COUNT_PARAMETER | MASK_COMBINE_PARAMETER)
-        || WINDOW_NAMES
-            .iter()
-            .any(|[shape, .., invert]| *shape == name || *invert == name)
+    matches!(
+        name,
+        MASK_WINDOW_COUNT_PARAMETER | MASK_COMBINE_PARAMETER | MASK_PATH_COUNT_PARAMETER
+    ) || WINDOW_NAMES
+        .iter()
+        .any(|[shape, .., invert]| *shape == name || *invert == name)
 }
 
 /// The windows a keyframe-evaluated mask draws, or `None` while it draws its
