@@ -55,7 +55,7 @@ fn set_frame(mut s: Editor, at: u64) needs { Editing } {
     if s.at == at { return }
     s.at = at
     if s.finish.tab == .Cameras { read_cameras(mut s) }
-    if s.finish.tab == .Matte && !s.finish.chroma { read_matte(mut s) }
+    if s.finish.tab == .Matte && s.finish.surface != .Chroma { read_matte(mut s) }
     if !s.inspector.shown || s.inspector.values.len() == 0 { return }
     for index in 0u64..LANES {
         s.inspector.values.set(index, Editing.inspect(index)) ?? ()

@@ -204,7 +204,17 @@ Under **Chroma key**, choose **Green** or **Blue**, or press **Pick** and click 
 
 Drag a number horizontally or use **−** and **+**. Hold **Shift** while dragging a number for finer control. **Esc** cancels a drag. **Remove** clears only the effect on the active tab.
 
-Blood edits one mask and one static distance key per clip. Window masks, linked motion tracks, animated chroma keys, screen-method keys and disabled effects are outside this panel.
+Blood edits one mask and one static distance key per clip. Window masks, linked motion tracks, animated chroma keys and screen-method keys are outside this panel.
+
+### Corner pins
+
+Select a clip and pause over it. In **Finish → Matte → Pin**, drag any corner in Program. Drag an X or Y value to move a corner outside the viewer. Hold Shift on a value for finer control. The four corners describe the whole layer, including transparent space around titles and shapes. Crossed and collapsed corners are refused.
+
+To put an insert on a moving surface, track a rectangle on the background clip first. Choose **Plane** for perspective. Place the insert above it within the tracked range, select the insert and click **Use track below**. Blood uses the nearest playing video layer below with a tracked mask. The track must cover the entire insert.
+
+This copies the motion and disables the background mask in one Undo step. Later changes to the background leave the copy alone. To edit the original track, select the background and choose **Mask → Enable tracked mask**. **Reset** removes the insert’s pins and leaves the background alone.
+
+Dragging an animated corner edits it at the playhead. A pin takes effect before the clip’s regular transform. Use the Inspector to adjust that transform or edit a mask on a pinned clip. The ordinary transform and mask handles are hidden while the clip has pins.
 
 ## Adjust picture and sound
 
@@ -304,6 +314,8 @@ Run `./experiments/blood-editor/record --release --verify-tempo` to sync two cam
 Run `./experiments/blood-editor/record --release --verify-paths` to edit an animated Bézier mask, follow a moving subject and check the exported edges after reopening the project.
 
 Run `./experiments/blood-editor/record --release --verify-motion` to track a rotating plane in both directions. It checks the saved corner positions, reopens the project and tests all four mask edges in every exported frame.
+
+Run `./experiments/blood-editor/record --release --verify-pins` to fit a four-color insert to a moving plane. It checks the manual drag, track transfer, Undo, Redo, the saved corners, Program and the reopened export.
 
 Run `./experiments/blood-editor/record --release --verify-matte` for a two-layer composite. The check reads Program pixels, edits rectangle and ellipse masks, samples the screen color behind a mask, exercises Undo and Redo, reopens the project and checks all 80 frames in the exported movie.
 

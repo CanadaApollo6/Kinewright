@@ -6856,7 +6856,9 @@ fn validate_timeline(
                 // MO2 R8/R18: a document invariant, so initial effects,
                 // Add/InsertEffect, CopyClipAttributes, load and replay all
                 // refuse it — disabled or not.
-                if clip.content == ClipContent::Adjustment && effect.name == "chroma_key" {
+                if clip.content == ClipContent::Adjustment
+                    && matches!(effect.name.as_str(), "chroma_key" | "corner_pin")
+                {
                     return Err(OpError::EffectUnsupportedOnAdjustment {
                         clip: clip.id,
                         effect: effect.name.clone(),

@@ -16,6 +16,11 @@ def prepare(path, render=None):
     rng = random.Random(72)
     tiles = [[rng.choice([b"\xff\xff\xff", b"\x12\x12\x12", b"\xff\xb0\x00"]) * 8
               for _ in range(14)] for _ in range(12)]
+    encode(source, tiles, render)
+    write_project(path, source)
+
+
+def encode(source, tiles, render):
     with subprocess.Popen([
         "ffmpeg", "-nostdin", "-v", "error", "-filter_threads", "1",
         "-f", "rawvideo", "-pixel_format", "rgb24", "-video_size", f"{WIDTH}x{HEIGHT}",
@@ -36,7 +41,6 @@ def prepare(path, render=None):
                 frame[start:start + 112 * 3] = b"".join(tiles[y // 8])
             encoder.stdin.write(frame)
     assert encoder.returncode == 0
-    write_project(path, source)
 
 
 def edit_paths(ui, key, expect, path):

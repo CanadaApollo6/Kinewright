@@ -1,0 +1,92 @@
+namespace dock
+
+const PIN_UNIT: f32 = 200000.0
+
+fn clamp_pin(value: i64) -> i64 { std.num.clamp<i64>(value, -800000, 1000000) }
+
+fn pin_points(s: Editor, frame: MaskFrame) -> Vec<ui.canvas.Pt> {
+    let corners: Vec<ui.canvas.Pt> = []
+    for n in 0u64..4u64 {
+        let x = matte_value(s, 2 * n).to_f32() / PIN_UNIT - 0.5
+        let y = matte_value(s, 2 * n + 1).to_f32() / PIN_UNIT - 0.5
+        corners.push(project_point(frame.center, frame.axes, x, y))
+    }
+    corners
+}
+
+fn draw_pins(mut v: ui.View<Msg>, frame: MaskFrame, points: Vec<ui.canvas.Pt>) {
+    for i in 0u64..4u64 {
+        let a = MaskVertex { numerator: points[i], depth: 1.0 }
+        let b = MaskVertex { numerator: points[(i + 1) % 4], depth: 1.0 }
+        mask_outline(mut v, frame, a, b)
+    }
+    for p in points {
+        rect(mut v, p.x - 7.0, p.y - 7.0, 14.0, 14.0, WELL, 4.0)
+        rect(mut v, p.x - 5.0, p.y - 5.0, 10.0, 10.0, MINT, 3.0)
+    }
+}
+
+fn pin_hit(frame: MaskFrame, points: Vec<ui.canvas.Pt>, p: ui.canvas.Pt) -> Option<MatteHandle> {
+    let hit: Option<MatteHandle> = .None
+    let nearest = 14.0f32
+    for i in 0u64..points.len() {
+        let distance = ui.canvas.Pt.dist(points[i], p)
+        if distance <= nearest {
+            hit = .Some(.Pin(2 * i, frame.axes))
+            nearest = distance
+        }
+    }
+    hit
+}
+
+fn coordinate(s: Editor, mut v: ui.View<Msg>, i: u64, editable: bool) {
+    let active = s.gesture is .Matting(g) && g.handle == .Coordinate(i)
+    let style = v.style(ui.Style {
+        bg: .Some(ink(if active { 0x24413C } else { WELL })), radius: 5.0,
+        hover_bg: if editable { .Some(ink(0x273136)) } else { .None }
+    })
+    let axis = if i % 2 == 0 { "X" } else { "Y" }
+    v.row("axis$i", ui.Box { w: .Fixed(94.0), h: .Fixed(28.0), gap: 5.0, style, align: .Center, justify: .Center }) { mut v =>
+        words(mut v, "axis", axis, 11.0, ui.FACE_MEDIUM, DIM)
+        words(mut v, "number", readout(.X, matte_value(s, i) / 20), 12.0, ui.FACE_MONO, INK)
+    }
+    if editable {
+        v.on_input { move e => match e.kind {
+            .Down { button: .Left, .. } => .Send(.Matte(.Grab(.Coordinate(i), ui.canvas.Pt.new(e.x, e.y))))
+            .Move if active => .Send(.ChangeMatte(ui.canvas.Pt.new(e.x, e.y), e.mods.shift, false))
+            .Up { button: .Left } => .Send(.ChangeMatte(ui.canvas.Pt.new(e.x, e.y), e.mods.shift, true))
+            .Cancel => .Send(.Abort)
+            _ => .Pass
+        } }
+    }
+}
+
+fn pin_controls(s: Editor, mut v: ui.View<Msg>, editable: bool) {
+    let state = s.finish.mask_keys
+    v.row("source", ui.Box { h: .Fixed(36.0), gap: 6.0, align: .Center }) { mut v =>
+        tool(mut v, "track", "Use track below", editable && !state.exact, .Matte(.UseTrack))
+        v.spacer("gap", .Fill, .Fixed(1.0))
+        if state.tracked { words(mut v, "status", "Animated", 12.0, ui.FACE_MEDIUM, MINT) }
+    }
+    let corners = ["Top left", "Top right", "Bottom right", "Bottom left"]
+    for n in 0u64..4u64 {
+        v.row("corner$n", ui.Box { h: .Fixed(34.0), gap: 6.0, align: .Center }) { mut v =>
+            words(mut v, "corner", corners[n], 12.0, ui.FACE_MEDIUM, DIM)
+            v.spacer("gap", .Fill, .Fixed(1.0))
+            coordinate(s, mut v, n * 2, editable)
+            coordinate(s, mut v, n * 2 + 1, editable)
+        }
+    }
+}
+
+test "a rotated pin drag writes both layer coordinates and a miss leaves the layer alone" {
+    let axes = MaskAxes { right: ui.canvas.Pt.new(0.0, 400.0), down: ui.canvas.Pt.new(-200.0, 0.0) }
+    let p = ui.canvas.Pt.new(210.0, 10.0)
+    let f = MaskFrame { center: ui.canvas.Pt.new(110.0, 210.0), axes, rx: 0.5, ry: 0.5, ellipse: false }
+    let corners: Vec<ui.canvas.Pt> = [p, ui.canvas.Pt.new(210.0, 410.0), ui.canvas.Pt.new(10.0, 410.0), ui.canvas.Pt.new(10.0, 10.0)]
+    assert pin_hit(f, corners, f.center).is_none()
+    let grab = pin_hit(f, corners, p) ?? MatteHandle.Number(0)
+    let values: [i64] = [0, 0, 200000, 0, 200000, 200000, 0, 200000]
+    let moved = slide_matte(matte_drag(grab, p, values), ui.canvas.Pt.new(230.0, 110.0), false, false)
+    assert moved.target == MatteEdit { index: 0, value: 50000, second: .Some(-20000) }
+}

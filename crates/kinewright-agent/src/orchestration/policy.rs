@@ -1711,6 +1711,7 @@ fn effect_domain(name: &str) -> Result<Domain, String> {
     match name {
         "opacity"
         | "transform"
+        | "corner_pin"
         | "crop"
         | "reframe"
         | "mask"

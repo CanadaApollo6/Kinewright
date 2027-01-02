@@ -844,6 +844,14 @@ pub extern "C" fn kw_inspect(index: u64) -> i64 {
         if let Some(field) = field(index) {
             return inspector::read(doc, id, field, p.playhead_frame());
         }
+        if index == 15 {
+            return Some(i64::from(
+                doc.clip(id)?
+                    .effects
+                    .iter()
+                    .any(|effect| effect.name == "corner_pin"),
+            ));
+        }
         inspector::framing(doc, id)?
             .get(index as usize - INSPECTOR_FIELDS.len())
             .copied()

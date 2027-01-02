@@ -355,8 +355,9 @@ pub(crate) fn effect_parameters_reshape(
                 | U::OffsetY
                 | U::OffsetXBasisPoints
                 | U::OffsetYBasisPoints
-                | U::Rotation => {
-                    include_transforms
+                | U::Rotation
+                | U::CornerPin => {
+                    (include_transforms || matches!(parameter.uniform, U::CornerPin))
                         && match local {
                             Some(at) => effect
                                 .integer_parameter_at(parameter.name, at)

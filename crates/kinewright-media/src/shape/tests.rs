@@ -599,6 +599,40 @@ fn room_for_faded_edges_preserves_the_shape_inside_the_picture() {
 }
 
 #[test]
+fn a_corner_pin_moves_both_sharp_and_blurred_shapes() {
+    let Some(mut r) = renderer() else { return };
+    let square = look(&[
+        (SHAPE_WIDTH, 5_000),
+        (SHAPE_HEIGHT, 5_000),
+        (SHAPE_OUTLINE_WIDTH, 0),
+    ]);
+    let pin = effect(
+        2,
+        "corner_pin",
+        &[
+            ("tl_x", 80_000),
+            ("tr_x", 220_000),
+            ("br_x", 240_000),
+            ("bl_x", 60_000),
+        ],
+    );
+    for blur in [None, Some(0), Some(1)] {
+        let mut effects = vec![pin.clone()];
+        effects.extend(blur.map(horizontal_blur));
+        let layer = shape(2, ShapeKind::Rectangle, square.clone(), effects);
+        let frame = document(vec![plate(), layer]);
+        let image = working(&mut r, &frame, 4);
+        assert_r27(
+            &px(&image, 120, 44),
+            &linear(ORANGE),
+            "inside pinned square",
+        );
+        assert_r27(&px(&image, 80, 44), &linear(GREY), "old square centre");
+        assert_r27(&px(&image, 120, 76), &linear(GREY), "below pinned square");
+    }
+}
+
+#[test]
 fn horizontal_blur_softens_only_the_vertical_sides_of_a_square() {
     let Some(mut r) = renderer() else {
         return;

@@ -18655,7 +18655,7 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (630_173, 5_660),
+            (632_453, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
@@ -18663,7 +18663,7 @@ mod tests {
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 163_389,
+            registry_metrics.description_bytes, 165_669,
             "registry={registry_metrics:?}"
         );
         assert_eq!(

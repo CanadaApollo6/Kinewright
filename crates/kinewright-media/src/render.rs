@@ -3037,7 +3037,8 @@ fn clip_track_order(document: &Document, clip_id: ClipId) -> usize {
 const fn is_spatial_uniform(uniform: EffectUniform) -> bool {
     matches!(
         uniform,
-        EffectUniform::Scale
+        EffectUniform::CornerPin
+            | EffectUniform::Scale
             | EffectUniform::ScaleX
             | EffectUniform::ScaleY
             | EffectUniform::ScaleFine

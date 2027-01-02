@@ -6759,7 +6759,7 @@ fn model_screen_and_floor_contracts_match_schema_descriptors_and_actor() {
         "SetModelScreen.screen keeps its explicit null branch"
     );
 
-    assert_eq!(EFFECT_DESCRIPTORS.len(), 35);
+    assert_eq!(EFFECT_DESCRIPTORS.len(), 36);
     assert!(!is_audio_effect(MODEL_FLOOR_EFFECT));
     let floor_descriptor =
         effect_descriptor(MODEL_FLOOR_EFFECT).expect("model_floor must be registered");
@@ -7077,7 +7077,7 @@ fn assert_model_camera_schema_and_shutter_descriptor() {
             .is_err()
     );
 
-    assert_eq!(EFFECT_DESCRIPTORS.len(), 35);
+    assert_eq!(EFFECT_DESCRIPTORS.len(), 36);
     assert!(!is_audio_effect(MODEL_SHUTTER_EFFECT));
     let shutter_descriptor =
         effect_descriptor(MODEL_SHUTTER_EFFECT).expect("model_shutter must be registered");

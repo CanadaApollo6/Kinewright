@@ -2059,6 +2059,17 @@ fn window_transform_at(
     frame: TimeCode,
     roundoff: f64,
 ) -> Result<LayerTransform, LayerTransformUnsupported> {
+    if effects
+        .iter()
+        .any(|effect| effect.name == "corner_pin" && effect.is_enabled_at(frame))
+    {
+        return Err(LayerTransformUnsupported {
+            field: "corner_pin",
+            observed: serde_json::json!({"at_frame":frame.0}),
+            allowed: "a layer without corner pins",
+            recovery: "Disable the corner pin before tracking.",
+        });
+    }
     let mut axis = [1.0_f64; 2];
     let mut rotation = 0_i64;
     let mut anchor = [0.5; 2];

@@ -34,6 +34,7 @@ mod color_domain;
 mod color_management;
 mod color_qc;
 mod composite;
+mod corner_pin;
 mod creator;
 mod delivery;
 pub mod dialogue;
@@ -181,6 +182,7 @@ pub use color_qc::{
 pub use command::{
     Command, CommandToken, CoreDisconnected, Event, Query, QueryResult, TimelineRevision,
 };
+pub use corner_pin::{PIN_IDENTITY, PIN_NAMES, PIN_UNIT, corner_pin, pin_matrix};
 pub use creator::{
     BeatMontageAnchorRepair, BeatMontageCadenceContract, BeatMontageCadenceSummary,
     BeatMontageCutAnchor, BeatMontagePlan, BeatMontageSelect, BeatMontageShot, BeatPacingPlan,

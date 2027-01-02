@@ -83,8 +83,7 @@ impl Matte {
         let Ok(path) = self.active_path(effect) else {
             return false;
         };
-        effect.enabled
-            && effect.enabled_curve.is_none()
+        effect.enabled_curve.is_none()
             && effect.parameters.iter().all(|(name, value)| {
                 let (Some(param), ParamValue::Integer(actual)) =
                     (self.descriptor.parameter(name), value)
@@ -118,7 +117,9 @@ impl<'a> Mask<'a> {
         at: TimeCode,
     ) -> Result<Self, String> {
         let matte = Matte::new(false).ok_or(UNAVAILABLE)?;
-        let (clip, target) = matte.resolve_if(doc, clip, |effect| matte.is_animatable(effect))?;
+        let (clip, target) = matte.resolve_if(doc, clip, |effect| {
+            effect.enabled && matte.is_animatable(effect)
+        })?;
         let length = doc.clip_duration(clip).map_err(|e| e.to_string())?;
         let mut mask = Self {
             matte,
@@ -555,6 +556,33 @@ impl Timeline {
             self.apply(operations, NextSelection::Keep)?;
         }
         Ok(())
+    }
+
+    pub fn enable_tracked_mask(&self, at: TimeCode) -> Option<Operation> {
+        let doc = self.editable().ok()?;
+        let matte = Matte::new(false)?;
+        let (clip, Target::Existing(mask)) = matte
+            .resolve_if(doc, self.selected?, |effect| {
+                !effect.enabled
+                    && kinewright_core::has_mask_motion(effect)
+                    && matte.is_animatable(effect)
+            })
+            .ok()?
+        else {
+            return None;
+        };
+        let local = at.checked_sub(clip.timeline_start)?;
+        (TimeCode::ZERO..doc.clip_duration(clip).ok()?)
+            .contains(&local)
+            .then_some(Operation::SetEffectEnabled {
+                clip: clip.id,
+                effect: mask.id,
+                enabled: true,
+            })
+    }
+
+    pub fn restore_tracked_mask(&mut self, at: TimeCode) -> Result<(), String> {
+        self.change_mask(vec![self.enable_tracked_mask(at).ok_or(UNAVAILABLE)?])
     }
 
     pub fn mask_at(&self, at: TimeCode) -> Option<MaskState> {

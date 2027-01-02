@@ -988,6 +988,11 @@ fn effect_documentation() -> String {
         if effect.name == "mask" {
             documentation.push_str(MASK_WINDOW_DOCUMENTATION);
         }
+        if effect.name == "corner_pin" {
+            documentation.push_str(
+                ". Coordinates start at the top left. 200000 spans the layer width or height. Keep the four corners convex. The pin precedes the layer transform.",
+            );
+        }
         if effect.name == "chroma_key" {
             documentation.push_str(SCREEN_KEY_DOCUMENTATION);
         }

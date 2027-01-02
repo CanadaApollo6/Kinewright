@@ -3,6 +3,7 @@ mod files;
 mod grade;
 mod lettering;
 mod matte;
+mod pins;
 mod recovery;
 mod shots;
 mod speed;

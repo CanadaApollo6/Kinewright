@@ -40,6 +40,7 @@ struct Inspector {
     curve: Option<TimingSegment> = .None
     plot: Vec<f32> = []
     plotted: u64 = 0
+    pinned: bool = false
     scale_x: i64 = 100
     scale_y: i64 = 100
     fit: i64 = 10000
@@ -89,6 +90,7 @@ fn read_inspector(mut s: Editor) needs { Editing } {
         s.inspector.scale_x = Editing.inspect(12)
         s.inspector.scale_y = Editing.inspect(13)
         s.inspector.fit = Editing.inspect(14)
+        s.inspector.pinned = Editing.inspect(15) == 1
     }
 }
 

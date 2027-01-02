@@ -10,7 +10,7 @@ namespace dock
 }
 
 fn placement_box(s: Editor, w: f32, h: f32, image: ui.Size) -> Option<PlacementBox> {
-    if s.playing || s.selected == 0 || s.duration == 0 || s.image.is_none() || s.failed { return .None }
+    if s.inspector.pinned || s.playing || s.selected == 0 || s.duration == 0 || s.image.is_none() || s.failed { return .None }
     let clip = s.segments[s.selected - 1]
     let at = std.num.min(s.at, s.duration - 1)
     if at < clip.start || at >= clip.start + clip.span || !available(s, .Crop) || stored(s, .X) == std.i64.MIN { return .None }

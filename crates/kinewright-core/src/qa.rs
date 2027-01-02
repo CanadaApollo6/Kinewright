@@ -442,16 +442,25 @@ fn effect_ever_enabled(effect: &Effect) -> bool {
     }
 }
 
-/// Where a title that follows another clip gets to, or `None` when it follows
-/// none. Its parents and it can turn at once, so its frames are looked at one
-/// by one, or as many of them as a check can afford.
 fn carried_title_bounds(
     parents: &crate::Parents<'_>,
     clip: &Clip,
     bounds: TitlePixelBounds,
 ) -> Option<TitlePixelBounds> {
+    const OUTSIDE: TitlePixelBounds = TitlePixelBounds {
+        left: -1,
+        top: -1,
+        right: 0,
+        bottom: 0,
+    };
     const FRAMES: i64 = 240;
-    clip.parent.as_ref()?;
+    let pins = clip
+        .effects
+        .iter()
+        .filter(|effect| effect.name == "corner_pin" && effect_ever_enabled(effect));
+    if clip.parent.is_none() && pins.clone().next().is_none() {
+        return None;
+    }
     let timeline = parents.timeline();
     let length = timeline.clip_duration(clip).ok()?.0.max(1);
     let keyed = std::iter::once(clip)
@@ -473,10 +482,33 @@ fn carried_title_bounds(
         };
         let at = TimeCode(clip.timeline_start.0.checked_add(local)?);
         let own = crate::Placement::of(&clip.effects, TimeCode(local), timeline.resolution);
-        let rows = (parents.carrier(clip, at)?.after(&own)).shares(timeline.resolution);
+        let rows = parents
+            .carrier(clip, at)
+            .map_or(own, |parent| parent.after(&own))
+            .shares(timeline.resolution);
+        let pin = pins
+            .clone()
+            .rfind(|effect| effect.is_enabled_at(TimeCode(local)));
+        let projection = pin.and_then(|effect| {
+            crate::pin_matrix(crate::corner_pin(&effect.evaluated_at(TimeCode(local))))
+        });
+        if pin.is_some() && projection.is_none() {
+            return Some(OUTSIDE);
+        }
         for x in sides[0] {
             for y in sides[1] {
-                let point = [x / size[0] - 0.5, y / size[1] - 0.5];
+                let mut point = [x / size[0], y / size[1]];
+                if let Some(matrix) = projection {
+                    let [across, down, depth] = matrix.map(|row| {
+                        let [horizontal, vertical, offset] = row.map(f64::from);
+                        horizontal * point[0] + vertical * point[1] + offset
+                    });
+                    if depth <= 0.0 {
+                        return Some(OUTSIDE);
+                    }
+                    point = [across / depth, down / depth];
+                }
+                let point = point.map(|v| v - 0.5);
                 for axis in 0..2 {
                     let row = &rows[axis * 3..];
                     let place = row[0] * point[0] + row[1] * point[1] + row[2] + 0.5;
@@ -1472,6 +1504,27 @@ mod tests {
                 .any(|issue| issue.code == "caption_outside_safe_area")
         );
         assert!(!report.export_ready());
+
+        let clip = &mut document.tracks[0].clips[0];
+        let mut pin = clip.effects.remove(0);
+        pin.name = "corner_pin".into();
+        pin.keyframes.clear();
+        pin.parameters = [
+            ("tl_x", 200_000),
+            ("tr_x", 400_000),
+            ("br_x", 400_000),
+            ("bl_x", 200_000),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.into(), ParamValue::Integer(value)))
+        .collect();
+        clip.effects = vec![pin];
+        assert!(
+            qa_document(&document)
+                .issues
+                .iter()
+                .any(|issue| issue.code == "caption_outside_safe_area")
+        );
     }
 
     /// A caption that follows another layer is judged where that carries it.

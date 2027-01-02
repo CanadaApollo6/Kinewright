@@ -28,7 +28,7 @@ struct Window { origin: vec2<f32>, step: vec2<f32> };
     return vec4<f32>(corner * 2.0 - 1.0, 0.0, 1.0);
 }
 @fragment fn paint(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
-    return shape_color(window.origin + floor(at.xy) * window.step + 0.5);
+    return shape_color(window.origin + floor(at.xy) * window.step + 0.5, false);
 }
 ";
 

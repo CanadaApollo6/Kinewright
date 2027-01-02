@@ -157,6 +157,7 @@ pub enum EffectUniform {
     /// Window, path and motion parameters of a `mask`. Read them by name with
     /// [`crate::mask_windows`], [`crate::mask_path`] and [`crate::mask_motion`].
     MaskWindow,
+    CornerPin,
     /// Which way a `chroma_key` keys.
     KeyMethod,
     /// How much of the screen's light a pixel holds before it is all screen.
@@ -1711,6 +1712,10 @@ pub const EFFECT_DESCRIPTORS: &[EffectDescriptor] = &[
                 uniform: EffectUniform::ScaleFine,
             },
         ],
+    },
+    EffectDescriptor {
+        name: "corner_pin",
+        parameters: crate::corner_pin::PARAMETERS,
     },
     EffectDescriptor {
         name: "crop",

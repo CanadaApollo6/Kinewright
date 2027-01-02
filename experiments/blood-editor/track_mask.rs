@@ -267,7 +267,7 @@ fn isolate_clip(document: &Document, clip: ClipId) -> Result<Document, String> {
     {
         target.parent = None;
         for effect in &mut target.effects {
-            if effect.name == "transform" {
+            if matches!(effect.name.as_str(), "transform" | "corner_pin") {
                 effect.enabled = false;
                 effect.enabled_curve = None;
             }

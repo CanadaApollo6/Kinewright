@@ -59,20 +59,23 @@ fn shape_local(position: vec2<f32>) -> vec2<f32> {
     );
 }
 
+var<private> local_x: vec2<f32>;
+var<private> local_y: vec2<f32>;
+
 // The step in the shape's space for a step on the screen.
 fn shape_step(step: vec2<f32>) -> vec2<f32> {
-    return vec2<f32>(dot(shape.row_x.xy, step), dot(shape.row_y.xy, step));
+    return vec2<f32>(dot(local_x, step), dot(local_y, step));
 }
 
 // How far from its middle a pixel reaches in the shape's space, at most.
 fn shape_reach() -> f32 {
-    return (length(vec2<f32>(shape.row_x.x, shape.row_y.x))
-        + length(vec2<f32>(shape.row_x.y, shape.row_y.y))) * 0.5;
+    return (length(vec2<f32>(local_x.x, local_y.x))
+        + length(vec2<f32>(local_x.y, local_y.y))) * 0.5;
 }
 
 // How fast a distance in this direction of the shape's space grows on screen.
 fn shape_slope(direction: vec2<f32>) -> vec2<f32> {
-    return shape.row_x.xy * direction.x + shape.row_y.xy * direction.y;
+    return local_x * direction.x + local_y * direction.y;
 }
 
 // How many of the shape's pixels one screen pixel covers in this direction.
@@ -472,11 +475,19 @@ fn drawn_share(p: vec2<f32>) -> f32 {
 }
 
 // Straight working-space colour and coverage at a pixel centre.
-fn shape_color(position: vec2<f32>) -> vec4<f32> {
+fn shape_color(position: vec2<f32>, projected: bool) -> vec4<f32> {
     if shape.kind.x > 2.5 {
         return vec4<f32>(0.0);
     }
     let p = shape_local(position);
+    local_x = shape.row_x.xy;
+    local_y = shape.row_y.xy;
+    if projected {
+        let dx = dpdx(p);
+        let dy = dpdy(p);
+        local_x = vec2<f32>(dx.x, dy.x);
+        local_y = vec2<f32>(dx.y, dy.y);
+    }
     if shape.kind.x > 1.5 {
         return vec4<f32>(shape.outline_color.rgb, line_coverage(p));
     }

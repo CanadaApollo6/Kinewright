@@ -169,6 +169,30 @@ impl Canvas {
             f64::from(params.offset_x) + anchor[0] - anchored[0],
             f64::from(params.offset_y) + anchor[1] - anchored[1],
         ]);
+        if params.pinned() {
+            let expand = |[x, y, z]: [f32; 3]| {
+                let (x, y) = (f64::from(x), f64::from(y));
+                single([
+                    x * across.0,
+                    y * down.0,
+                    f64::from(z)
+                        - x * f64::from(self.margin.0) / f64::from(self.picture.0)
+                        - y * f64::from(self.margin.1) / f64::from(self.picture.1),
+                ])
+            };
+            return LayerParams {
+                pin: params.pin.map(expand),
+                crop_left,
+                crop_right,
+                crop_top,
+                crop_bottom,
+                mask_center_x,
+                mask_center_y,
+                mask_width,
+                mask_height,
+                ..*params
+            };
+        }
         LayerParams {
             offset_x,
             offset_y,
@@ -234,6 +258,7 @@ impl LayerParams {
             && self.offset_x == 0.0
             && self.offset_y == 0.0
             && self.carrier_on == 0.0
+            && !self.pinned()
     }
 
     /// The stage that makes the layer's own picture. One whose edges fade is
@@ -249,6 +274,7 @@ impl LayerParams {
             scale_y: 1.0,
             rotation: 0.0,
             carrier_on: 0.0,
+            pin: [[0.; 3]; 3],
             mask_shape: 0.0,
             coverage_on: 0.0,
             ..*self
@@ -295,6 +321,7 @@ impl LayerParams {
             mask_invert: self.mask_invert,
             carrier: self.carrier,
             carrier_on: self.carrier_on,
+            pin: self.pin,
             scale: self.scale,
             offset_x: self.offset_x,
             offset_y: self.offset_y,
@@ -326,6 +353,19 @@ impl LayerParams {
         let anchor = self.anchor();
         let mut past = [f64::NEG_INFINITY; 4];
         for corner in [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0], [1.0, 1.0]] {
+            let corner = if self.pinned() {
+                let [horizontal, vertical] = corner.map(|v| f64::midpoint(v, 1.));
+                let [x, y, depth] = self.pin.map(|row| {
+                    let [across, down, shift] = row.map(f64::from);
+                    across * horizontal + down * vertical + shift
+                });
+                if depth <= 0.0 {
+                    return [f64::from(raster.0.max(raster.1)); 4];
+                }
+                [2. * x / depth - 1., 2. * y / depth - 1.]
+            } else {
+                corner
+            };
             let x = (corner[0] - anchor[0]) * f64::from(self.scale_x);
             let y = (corner[1] - anchor[1]) * f64::from(self.scale_y) * aspect;
             let x_there = x * cos - y * sin + anchor[0] + f64::from(self.offset_x);

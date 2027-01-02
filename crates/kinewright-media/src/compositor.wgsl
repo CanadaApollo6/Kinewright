@@ -84,6 +84,17 @@ struct LayerParams {
     carrier_on: f32,
     // Zero in legacy SDR, grade709(1 / s_white) in HDR.
     grade_max: f32,
+    pin_xx: f32,
+    pin_xy: f32,
+    pin_x: f32,
+    pin_yx: f32,
+    pin_yy: f32,
+    pin_y: f32,
+    pin_px: f32,
+    pin_py: f32,
+    pin_w: f32,
+    pin_width: f32,
+    pin_height: f32,
 };
 
 // `header.w` values past any colour node's index: show the layer's key or its
@@ -165,6 +176,10 @@ struct VertexOutput {
     @location(0) uv: vec2<f32>,
 };
 
+fn pinned() -> bool {
+    return params.pin_w != 0.0 || params.pin_px != 0.0 || params.pin_py != 0.0;
+}
+
 @vertex
 fn vertex_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
     let positions = array<vec2<f32>, 4>(
@@ -195,7 +210,15 @@ fn vertex_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
         corner *= extent;
         corner_uv = (corner_uv - vec2<f32>(0.5)) * extent + vec2<f32>(0.5);
     }
-    let centred = (corner - anchor)
+    var w = 1.0;
+    if pinned() {
+        let point = vec3<f32>(corner_uv, 1.0);
+        let x = dot(vec3<f32>(params.pin_xx, params.pin_xy, params.pin_x), point);
+        let y = dot(vec3<f32>(params.pin_yx, params.pin_yy, params.pin_y), point);
+        w = dot(vec3<f32>(params.pin_px, params.pin_py, params.pin_w), point);
+        corner = vec2<f32>(2.0 * x - w, w - 2.0 * y);
+    }
+    let centred = (corner - anchor * w)
         * vec2<f32>(params.scale_x, params.scale_y);
     var rotated = centred;
     if params.rotation != 0.0 {
@@ -210,14 +233,14 @@ fn vertex_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
         );
         rotated.y = rotated.y / aspect;
     }
-    let translated = rotated + anchor + vec2<f32>(params.offset_x, -params.offset_y);
-    output.position = vec4<f32>(translated, 0.0, 1.0);
+    let translated = rotated + anchor * w + vec2<f32>(params.offset_x, -params.offset_y) * w;
+    output.position = vec4<f32>(translated, 0.0, w);
     if params.carrier_on != 0.0 {
         output.position = vec4<f32>(
-            params.carrier_xx * translated.x + params.carrier_xy * translated.y + params.carrier_x,
-            params.carrier_yx * translated.x + params.carrier_yy * translated.y + params.carrier_y,
+            params.carrier_xx * translated.x + params.carrier_xy * translated.y + params.carrier_x * w,
+            params.carrier_yx * translated.x + params.carrier_yy * translated.y + params.carrier_y * w,
             0.0,
-            1.0,
+            w,
         );
     }
     output.uv = corner_uv;
@@ -1272,7 +1295,8 @@ fn fragment_main(input: VertexOutput) -> @location(0) vec4<f32> {
     }
     var sampled = textureSample(layer_texture, layer_sampler, sample_uv);
     if is_shape() {
-        sampled = shape_color(input.position.xy);
+        let pin_size = vec2<f32>(params.pin_width, params.pin_height);
+        sampled = shape_color(select(input.position.xy, input.uv * pin_size, pinned()), pinned());
     }
     // MO2 R10 (ME11): the sampled alpha's bits, before clamp, fade or mask
     // can erase a NaN/±inf.

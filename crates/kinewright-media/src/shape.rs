@@ -192,6 +192,12 @@ pub(crate) fn overhang(
     }
     let drawn = ShapeLook::of(effects).size_in(kind, frame);
     let size = [frame.0, frame.1].map(f64::from);
+    if layer.pinned() {
+        return Some([0, 1].map(|axis| ShapeExtent {
+            extra: drawn[axis] / size[axis] * 0.5 - 0.5,
+            border: drawn[axis] >= size[axis],
+        }));
+    }
     let [left, right, top, bottom] = halo.map(f64::from);
     let rows = Inverse::of(layer, size);
     let mut far = [0.0_f64; 2];
@@ -234,6 +240,18 @@ pub(crate) fn source_pixel(
         let [a, b, shift] = rows.0[axis];
         (a * x + b * y + shift) / size[axis] + 0.5
     });
+    if layer.pinned() {
+        let matrix =
+            glam::DMat3::from_cols_array_2d(&layer.pin.map(|row| row.map(f64::from))).transpose();
+        if matrix.determinant().abs() <= f64::EPSILON {
+            return None;
+        }
+        let point = matrix.inverse() * glam::dvec3(uv[0], uv[1], 1.);
+        if point.z <= 0. {
+            return None;
+        }
+        uv = [point.x / point.z, point.y / point.z];
+    }
     let [left, right, top, bottom] = layer.crop_insets().map(f64::from);
     if uv[0] < left || uv[0] > 1.0 - right || uv[1] < top || uv[1] > 1.0 - bottom {
         return None;

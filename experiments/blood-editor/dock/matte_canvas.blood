@@ -22,10 +22,10 @@ namespace dock
 
 fn read_mask_map(mut s: Editor, values: [i64]) needs { Editing } {
     s.finish.placement = .None
-    if s.finish.chroma || s.finish.matte.len() < 7 || s.finish.matte[0] == 0 { return }
+    if !has_outline(s) { return }
     let raw = std.buf.filled<f32>(6, 0.0)
     let dst = std.buf.slice_mut<f32>(mut raw, 0, 6)
-    if Editing.mask_placement(mut dst) == 1 {
+    if Editing.mask_placement(matte_kind(s), mut dst) == 1 {
         s.finish.placement = .Some(MaskMap {
             axes: MaskAxes { right: ui.canvas.Pt.new(dst[0], dst[3]), down: ui.canvas.Pt.new(dst[1], dst[4]) },
             shift: ui.canvas.Pt.new(dst[2], dst[5]),
@@ -197,12 +197,16 @@ fn mask_frame(s: Editor, origin: ui.canvas.Pt, image: ui.Size) -> Option<MaskFra
     let m = map.warp
     if determinant(axes).abs() < 0.01 || (m.xx * m.yy - m.xy * m.yx).abs() < 0.0001 { return .None }
     let pivot = ui.canvas.Pt.new(origin.x + image.w * (0.5 + map.shift.x), origin.y + image.h * (0.5 + map.shift.y))
+    let bounds: Option<ui.canvas.Pt> = .Some(ui.canvas.Pt.new(origin.x * 2.0 + image.w, origin.y * 2.0 + image.h))
+    if s.finish.surface == .Pins {
+        return .Some(MaskFrame { axes, bounds, center: pivot, rx: 0.5, ry: 0.5, ellipse: false })
+    }
     .Some(MaskFrame {
         axes,
         warp: m,
         center: project_point(pivot, axes, matte_value(s, 1).to_f32() / 100.0 - 0.5 + map.offset.x, matte_value(s, 2).to_f32() / 100.0 - 0.5 + map.offset.y),
         rx: matte_value(s, 3).to_f32() / 200.0, ry: matte_value(s, 4).to_f32() / 200.0,
-        bounds: .Some(ui.canvas.Pt.new(origin.x * 2.0 + image.w, origin.y * 2.0 + image.h)),
+        bounds,
         ellipse: s.finish.matte[0] == 2
     })
 }
@@ -216,19 +220,21 @@ fn program_point(origin: ui.canvas.Pt, image: ui.Size, p: ui.canvas.Pt) -> Optio
 fn matte_canvas(s: Editor, mut v: ui.View<Msg>, w: f32, h: f32) {
     let image = program_size(s.width, s.height, w, h)
     let origin = ui.canvas.Pt.new((w - image.w) / 2.0, (h - image.h) / 2.0)
-    let dragging = s.gesture is .Matting(g) && !(g.handle is .Number(_))
+    let dragging = s.gesture is .Matting(g) && !number_handle(g.handle)
     let picking = s.finish.picking && !s.playing && can_sample(s)
     let frame: Option<MaskFrame> = if can_drag_mask(s) {
         mask_frame(s, origin, image)
     } else { .None }
-    let nodes: Vec<MaskKnot> = if frame is .Some(_) && s.finish.matte[0] == 3 { current_knots(s) } else { [] }
+    let corners: Vec<ui.canvas.Pt> = if frame is .Some(f) && s.finish.surface == .Pins { pin_points(s, f) } else { [] }
+    let nodes: Vec<MaskKnot> = if frame is .Some(_) && s.finish.surface == .Mask && s.finish.matte[0] == 3 { current_knots(s) } else { [] }
     let bounds = ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { clip_children: true }) }
     v.stack("matte-stage", bounds) { mut v =>
         monitor(s, mut v, w, h, image)
         if frame is .Some(_) || picking || dragging {
             v.stack("mask-outline", bounds) { mut v =>
                 if frame is .Some(b) {
-                    if nodes.len() > 0 { draw_path(mut v, b, nodes) }
+                    if corners.len() == 4 { draw_pins(mut v, b, corners) }
+                    else if nodes.len() > 0 { draw_path(mut v, b, nodes) }
                     else { mask_handles(mut v, b) }
                 }
             }
@@ -236,6 +242,10 @@ fn matte_canvas(s: Editor, mut v: ui.View<Msg>, w: f32, h: f32) {
                 .Down { button: .Left, .. } => {
                     let p = ui.canvas.Pt.new(e.x, e.y)
                     if picking && program_point(origin, image, p) is .Some(at) { .Send(.Matte(.Sample(at))) }
+                    else if frame is .Some(f) && corners.len() == 4 {
+                        if pin_hit(f, corners, p) is .Some(handle) { .Send(.Matte(.Grab(handle, p))) }
+                        else { .Pass }
+                    }
                     else if frame is .Some(f) && nodes.len() > 0 {
                         if path_hit(f, nodes, p, e.mods) is .Some(action) { .Send(.Matte(action)) }
                         else { .Pass }

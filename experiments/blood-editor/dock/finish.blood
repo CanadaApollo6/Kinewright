@@ -21,7 +21,7 @@ struct Finishing {
     matte: Vec<i64> = []
     tracking: TrackingMode = .Position
     mask_keys: MaskKeys = MaskKeys {}
-    chroma: bool = false
+    surface: MattePage = .Mask
     picking: bool = false
 }
 

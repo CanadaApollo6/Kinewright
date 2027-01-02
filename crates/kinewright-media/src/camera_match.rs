@@ -227,6 +227,11 @@ impl Mapping {
         source: (u32, u32),
     ) -> Result<Self, MediaError> {
         let size = dimensions(frame);
+        if params.pinned() {
+            return Err(MediaError::Backend(
+                "Cannot match a camera through a corner pin.".into(),
+            ));
+        }
         let mut extent = dimensions(source);
         let mut start = DVec2::ZERO;
         if let Some(crop) = params.reframe(source) {

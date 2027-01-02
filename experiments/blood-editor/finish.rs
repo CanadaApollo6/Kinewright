@@ -159,7 +159,7 @@ const MASK_HEADER: usize = 12;
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn kw_matte_values(key: u64, dst: *mut i64, len: u64) -> u64 {
-    if key > 1
+    if key > 2
         || dst.is_null()
         || !dst.is_aligned()
         || len as usize != MASK_HEADER + MATTE_CONTROLS + MASK_COORDS
@@ -179,7 +179,21 @@ unsafe extern "C" fn kw_matte_values(key: u64, dst: *mut i64, len: u64) -> u64 {
             return MATTE_CONTROLS as u64;
         }
         let at = p.playhead_frame();
+        if key == 2 {
+            let Some((points, active, animated)) = p.timeline.pins_at(at) else {
+                return 0;
+            };
+            navigation[1] = i64::from(active);
+            navigation[3] = i64::from(animated);
+            fields[..8].copy_from_slice(&points);
+            return 8;
+        }
         let Some(state) = p.timeline.mask_at(at) else {
+            if p.timeline.enable_tracked_mask(at).is_some() {
+                navigation[3] = -1;
+                fields[..MATTE_CONTROLS].fill(0);
+                return MATTE_CONTROLS as u64;
+            }
             return 0;
         };
         let count = MATTE_CONTROLS + state.points.len();
@@ -205,7 +219,7 @@ unsafe extern "C" fn kw_matte_values(key: u64, dst: *mut i64, len: u64) -> u64 {
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn kw_matte(key: u64, preview: u64, src: *const i64, len: u64) -> u64 {
-    if key > 1
+    if key > 2
         || preview > 1
         || src.is_null()
         || !src.is_aligned()
@@ -215,7 +229,9 @@ unsafe extern "C" fn kw_matte(key: u64, preview: u64, src: *const i64, len: u64)
     }
     let src = unsafe { std::slice::from_raw_parts(src, len as usize) };
     let (values, points) = src.split_first_chunk::<MATTE_CONTROLS>().unwrap();
-    if (key == 1 || values[0] != 3) && !points.is_empty() {
+    let pins = <[i64; 8]>::try_from(src).ok().filter(|_| key == 2);
+    if key == 2 && pins.is_none() || key != 2 && (key == 1 || values[0] != 3) && !points.is_empty()
+    {
         return 0;
     }
     with_player(|p| {
@@ -225,7 +241,9 @@ unsafe extern "C" fn kw_matte(key: u64, preview: u64, src: *const i64, len: u64)
         let at = p.playhead_frame();
         if preview == 0 {
             let ok = p.attempt(|t| {
-                if key == 1 {
+                if let Some(quad) = pins {
+                    t.set_pins(at, quad)
+                } else if key == 1 {
                     t.set_chroma(*values)
                 } else {
                     t.set_mask(at, *values, points)
@@ -237,7 +255,9 @@ unsafe extern "C" fn kw_matte(key: u64, preview: u64, src: *const i64, len: u64)
         if !p.can_preview() {
             return false;
         }
-        let Ok(doc) = (if key == 1 {
+        let Ok(doc) = (if let Some(quad) = pins {
+            p.timeline.preview_pins(at, quad)
+        } else if key == 1 {
             p.timeline.preview_chroma(*values)
         } else {
             p.timeline.preview_mask(at, *values, points)
@@ -255,12 +275,15 @@ extern "C" fn kw_mask_key(action: u64) -> u64 {
     match action {
         0 => apply_setting(|t| t.toggle_mask_key(at)),
         1 => apply_setting(|t| t.clear_mask_track(at)),
+        2 => apply_setting(|t| t.pin_to_track(at)),
+        3 => apply_setting(|t| t.clear_pins(at)),
+        4 => apply_setting(|t| t.restore_tracked_mask(at)),
         _ => 0,
     }
 }
 
 #[unsafe(no_mangle)]
-unsafe extern "C" fn kw_mask_placement(dst: *mut f32, len: u64) -> u64 {
+unsafe extern "C" fn kw_mask_placement(page: u64, dst: *mut f32, len: u64) -> u64 {
     if dst.is_null() || !dst.is_aligned() || len != 6 {
         return 0;
     }
@@ -270,6 +293,14 @@ unsafe extern "C" fn kw_mask_placement(dst: *mut f32, len: u64) -> u64 {
         let at = p.playhead_frame();
         let local = at.checked_sub(clip.timeline_start)?;
         if local < TimeCode::ZERO || local >= doc.clip_duration(clip).ok()? {
+            return None;
+        }
+        if page != 2
+            && clip
+                .effects
+                .iter()
+                .any(|effect| effect.name == "corner_pin")
+        {
             return None;
         }
         let own = kinewright_core::Placement::of(&clip.effects, local, doc.resolution);

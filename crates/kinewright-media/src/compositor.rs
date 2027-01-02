@@ -51,7 +51,7 @@ const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 // pre-MO1 word keeps its offset. (The constant used to read 48 with only 46
 // words on either side — two trailing zero words from the CC4 reclaim era;
 // the `as_bytes` length assert below pins the constant to the layout now.)
-const UNIFORM_FLOATS: usize = 70;
+const UNIFORM_FLOATS: usize = 81;
 const UNIFORM_SIZE: u64 = UNIFORM_FLOATS as u64 * 4;
 const UNIFORM_BYTES: usize = UNIFORM_FLOATS * 4;
 /// `vec4<u32>` header of the CC3 grade buffer: active node count, curve
@@ -1670,6 +1670,8 @@ pub(crate) struct LayerParams {
     pub(crate) carrier: [f32; 6],
     pub(crate) carrier_on: f32,
     grade_max: f32,
+    pub(crate) pin: [[f32; 3]; 3],
+    pin_frame: [f32; 2],
 }
 
 impl Default for LayerParams {
@@ -1742,6 +1744,8 @@ impl Default for LayerParams {
             carrier: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
             carrier_on: 0.0,
             grade_max: 0.0,
+            pin: [[0.; 3]; 3],
+            pin_frame: [0.; 2],
         }
     }
 }
@@ -3093,6 +3097,7 @@ impl Compositor {
             && params.scale_y == 1.0
             && params.rotation == 0.0
             && params.carrier_on == 0.0
+            && !params.pinned()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3132,9 +3137,20 @@ impl Compositor {
         }
         let shape = (layer.frame.shape())
             .map(|kind| {
-                ShapeParams::new(kind, layer.effects, &params, (width, height))
-                    .on_canvas((width, height), target)
-                    .in_domain(bindings.domain)
+                let shape = if params.pinned() {
+                    params.pin_frame = picture_place::single([f64::from(width), f64::from(height)]);
+                    let unplaced = LayerParams {
+                        reframe_aspect: params.reframe_aspect,
+                        reframe_focus_x: params.reframe_focus_x,
+                        reframe_focus_y: params.reframe_focus_y,
+                        ..LayerParams::default()
+                    };
+                    ShapeParams::new(kind, layer.effects, &unplaced, (width, height))
+                } else {
+                    ShapeParams::new(kind, layer.effects, &params, (width, height))
+                        .on_canvas((width, height), target)
+                };
+                shape.in_domain(bindings.domain)
             })
             .transpose()?;
         let mut grade_bytes = grade_buffer_bytes_for(
@@ -4543,6 +4559,10 @@ impl LayerParams {
         ]
     }
 
+    pub(crate) fn pinned(&self) -> bool {
+        self.pin[2].iter().any(|&v| v != 0.0)
+    }
+
     fn as_bytes(self) -> [u8; UNIFORM_BYTES] {
         let values = [
             self.brightness,
@@ -4615,6 +4635,17 @@ impl LayerParams {
             self.carrier[5],
             self.carrier_on,
             self.grade_max,
+            self.pin[0][0],
+            self.pin[0][1],
+            self.pin[0][2],
+            self.pin[1][0],
+            self.pin[1][1],
+            self.pin[1][2],
+            self.pin[2][0],
+            self.pin[2][1],
+            self.pin[2][2],
+            self.pin_frame[0],
+            self.pin_frame[1],
         ];
         // Compile-forced: the word list and the uniform size agree, so a
         // field added to one side cannot silently desync the other.
@@ -5414,6 +5445,18 @@ pub(crate) fn params_for_at(
         let Some(descriptor) = effect_descriptor(&effect.name) else {
             continue;
         };
+        if effect.name == "corner_pin" {
+            let points = match local {
+                Some(at) => kinewright_core::corner_pin(&effect.evaluated_at(at)),
+                None => kinewright_core::corner_pin(effect),
+            };
+            params.pin = if points == kinewright_core::PIN_IDENTITY {
+                [[0.; 3]; 3]
+            } else {
+                kinewright_core::pin_matrix(points).unwrap_or([[0.; 3], [0.; 3], [0., 0., 1.]])
+            };
+            continue;
+        }
         for parameter in descriptor.parameters {
             let keyed = local.and_then(|at| effect.keyframes.get(parameter.name)?.value_at(at));
             let value = keyed.map_or_else(|| parameter_value(effect, parameter), |v| v as f32);
@@ -5541,6 +5584,7 @@ pub(crate) fn params_for_at(
                 | EffectUniform::Shape
                 | EffectUniform::Particles
                 | EffectUniform::Model
+                | EffectUniform::CornerPin
                 | EffectUniform::MaskWindow
                 | EffectUniform::PictureEffect => {}
                 EffectUniform::LutPreset => params.lut_preset = value,
@@ -6864,6 +6908,8 @@ mod tests {
         assert!(params.crop_right.abs() < f32::EPSILON);
     }
 
+    mod corner_pin;
+
     /// MO1 R4: `params_for` skips disabled effects — a disabled 200% scale
     /// folds exactly as no effect at all.
     #[test]
@@ -7067,8 +7113,6 @@ mod tests {
         }
     }
 
-    /// MO2 R14: exactly four words follow MO1's 52, then the mask's window
-    /// block (208 → 224 → 228 → 248 → 280 bytes), in this order on both sides of the ABI.
     #[test]
     fn mo2_uniform_appends_blend_and_coverage_words_exactly() {
         let params = LayerParams {
@@ -7085,12 +7129,14 @@ mod tests {
             carrier: [62.0, 63.0, 64.0, 65.0, 66.0, 67.0],
             carrier_on: 68.0,
             grade_max: 69.0,
+            pin: [[70., 71., 72.], [73., 74., 75.], [76., 77., 78.]],
+            pin_frame: [79., 80.],
             ..LayerParams::default()
         };
         let bytes = params.as_bytes();
-        assert_eq!((UNIFORM_BYTES, bytes.len()), (280, 280));
+        assert_eq!((UNIFORM_BYTES, bytes.len()), (324, 324));
         let words = bytes.as_chunks::<4>().0.iter().enumerate();
-        for (word, value) in words.skip(52).take(18) {
+        for (word, value) in words.skip(52) {
             assert_eq!(
                 f32::from_le_bytes(*value).to_bits(),
                 f32::from(u16::try_from(word).unwrap()).to_bits()
@@ -7102,7 +7148,7 @@ mod tests {
         let fields: Vec<_> = lines
             .filter_map(|line| line.trim().strip_suffix(": f32,"))
             .collect();
-        assert_eq!(fields.len(), 70);
+        assert_eq!(fields.len(), 81);
         let tail = [
             "blend_mode",
             "coverage_edge",
@@ -7122,6 +7168,17 @@ mod tests {
             "carrier_y",
             "carrier_on",
             "grade_max",
+            "pin_xx",
+            "pin_xy",
+            "pin_x",
+            "pin_yx",
+            "pin_yy",
+            "pin_y",
+            "pin_px",
+            "pin_py",
+            "pin_w",
+            "pin_width",
+            "pin_height",
         ];
         assert_eq!(fields[52..], tail);
     }
