@@ -160,14 +160,12 @@ impl Player {
         }
         let mut values = self
             .timeline
-            .matte_values(true)
+            .chroma_values()
             .ok_or("Chroma key unavailable")?;
         let before = values;
         values[0] = 1;
         values[1..4].copy_from_slice(&rgb.map(i64::from));
-        if before != values
-            && !self.change_at(Self::program_position, |t| t.set_matte(true, values))
-        {
+        if before != values && !self.change_at(Self::program_position, |t| t.set_chroma(values)) {
             return Err(self.notice.clone());
         }
         Ok(Some(rgb))
@@ -301,7 +299,7 @@ extern "C" fn kw_pick_key(x: f32, y: f32) -> u64 {
         let Some(clip) = p
             .timeline
             .inspected()
-            .filter(|_| p.timeline.matte_values(true).is_some())
+            .filter(|_| p.timeline.chroma_values().is_some())
         else {
             return p.sample_error("Chroma key unavailable".into());
         };

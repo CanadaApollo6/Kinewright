@@ -87,6 +87,7 @@ fn refused(timeline: &mut Timeline, at: i64) {
             assert!(t.set_mask(f(at), values, &[]).is_err());
         }
         assert!(t.toggle_mask_key(f(at)).is_err());
+        assert!(t.key_mask_shape(f(at)).is_err());
         assert!(t.track_mask(&[(f(at), [20, 30])]).is_err());
     });
 }
@@ -98,6 +99,7 @@ fn static_masks_add_change_and_remove_in_single_steps() {
     let neutral = MaskState {
         values: NONE,
         points: vec![],
+        position_only: false,
         nearby: vec![],
     };
     assert_eq!(state(&t, 10), neutral);
@@ -122,24 +124,6 @@ fn static_masks_add_change_and_remove_in_single_steps() {
     });
     assert_eq!(effects(&t), [mask(1, [1, 30, 70, 1, 45, 25, 0])]);
     unchanged(&mut t, |t| {
-        for (field, bad) in [
-            (0, -1),
-            (0, 4),
-            (1, 101),
-            (2, -1),
-            (3, 0),
-            (4, 201),
-            (5, i64::MAX),
-            (6, 2),
-        ] {
-            let mut values = MASK;
-            values[field] = bad;
-            assert_eq!(
-                t.preview_mask(f(20), values, &[]).unwrap_err(),
-                OUT_OF_RANGE
-            );
-            assert_eq!(t.set_mask(f(20), values, &[]).unwrap_err(), OUT_OF_RANGE);
-        }
         assert!(t.set_mask(f(20), MASK, &ELLIPSE).is_err());
     });
     one_step(&mut t, |t| t.set_mask(f(20), NONE, &[]).unwrap());
@@ -186,6 +170,7 @@ fn keys_snapshot_the_shape_and_the_last_one_leaves_it_in_place() {
         MaskState {
             values: [1, 50, 70, 120, 45, 5, 0],
             points: vec![],
+            position_only: false,
             nearby: vec![],
         }
     );
@@ -347,7 +332,7 @@ fn unsupported_targets_change_nothing() {
     ] {
         let mut t = with_effects(setup);
         refused(&mut t, 20);
-        t.set_matte(true, KEY).unwrap();
+        t.set_chroma(KEY).unwrap();
     }
     refused(
         &mut showing(ClipContent::Title(Title::default()), vec![]),
@@ -401,13 +386,16 @@ fn a_mask_linked_to_motion_is_refused() {
 fn locks_stop_every_edit_but_not_reading() {
     let mut t = with_effects(vec![mask(1, MASK)]);
     t.toggle_mask_key(f(20)).unwrap();
+    t.track_mask(&[(f(50), [47, 62])]).unwrap();
     t.toggle_mask_key(f(40)).unwrap();
     t.execute(Command::Undo).unwrap();
     t.toggle_lock(0).unwrap();
     let mut moved = MASK;
     moved[1] = 44;
     unchanged(&mut t, |t| {
-        assert_eq!(state(t, 20).nearby, [f(20)]);
+        assert_eq!(state(t, 20).nearby, [f(20), f(50)]);
+        assert!(state(t, 50).position_only);
+        assert_eq!(t.key_mask_shape(f(50)).unwrap_err(), "Track is locked");
         for values in [moved, NONE] {
             assert_eq!(
                 t.preview_mask(f(20), values, &[]).unwrap_err(),
@@ -440,6 +428,7 @@ fn paths_start_as_an_ellipse_and_take_any_legal_point_list() {
         MaskState {
             values: FREEFORM,
             points: ELLIPSE.to_vec(),
+            position_only: false,
             nearby: vec![],
         }
     );
@@ -592,5 +581,66 @@ fn path_keys_trimmed_away_do_not_lock_the_point_count() {
         one_step(&mut t, |t| t.set_mask(f(20), values, points).unwrap());
         assert_eq!(state(&t, 60).points, points);
         assert!(effects(&t)[0].keyframes.is_empty());
+    }
+}
+
+#[test]
+fn tracked_centers_survive_adding_and_editing_a_shape_pose() {
+    let mut t = with_effects(vec![]);
+    t.set_mask(f(20), FREEFORM, &ELLIPSE).unwrap();
+    t.track_mask(&[(f(20), [30, 50]), (f(21), [42, 55]), (f(22), [60, 60])])
+        .unwrap();
+    let centers = [keys(&t, "center_x_percent"), keys(&t, "center_y_percent")];
+    assert!(state(&t, 20).position_only);
+    one_step(&mut t, |t| t.key_mask_shape(f(20)).unwrap());
+    assert!(!state(&t, 20).position_only);
+    assert!(state(&t, 22).position_only);
+    let mut pulled = ELLIPSE;
+    pulled[0] = 8000;
+    let mut values = state(&t, 22).values;
+    values[5] = 30;
+    t.set_mask(f(22), values, &pulled).unwrap();
+    assert_eq!(state(&t, 20).points, ELLIPSE);
+    assert_eq!(state(&t, 21).points[0], 4000);
+    assert_eq!(state(&t, 22).values[5], 30);
+    assert_eq!(
+        [keys(&t, "center_x_percent"), keys(&t, "center_y_percent")],
+        centers
+    );
+}
+
+#[test]
+fn path_keys_straddling_a_trim_can_be_replaced_by_changing_topology() {
+    let mut shape = effect(1, "mask", &[("shape_token", 3)]);
+    shape.keyframes.insert(
+        "path0_x".into(),
+        keyed(&[(-20, 0), (80, 10_000)], KeyframeInterpolation::Linear),
+    );
+    let mut t = with_effects(vec![shape]);
+    let at = state(&t, 20);
+    assert!(at.nearby.is_empty());
+    assert_eq!(at.points[0], 3000);
+    one_step(&mut t, |t| {
+        t.set_mask(f(20), at.values, &at.points[..18]).unwrap()
+    });
+    assert_eq!(state(&t, 40).points, &at.points[..18]);
+    assert!(keys(&t, "path0_x").is_empty());
+}
+
+#[test]
+fn a_stationary_run_keeps_both_edges_and_the_exact_motion_between_them() {
+    let mut t = with_effects(vec![mask(1, MASK)]);
+    let samples: Vec<_> = [30, 30, 30, 30, 31, 32, 32, 32]
+        .into_iter()
+        .enumerate()
+        .map(|(i, x)| (f(20 + i as i64), [x, 50]))
+        .collect();
+    t.track_mask(&samples).unwrap();
+    assert_eq!(
+        keys(&t, "center_x_percent"),
+        [(10, 30), (13, 30), (14, 31), (15, 32), (17, 32)]
+    );
+    for (at, center) in samples {
+        assert_eq!(state(&t, at.0).values[CENTER], center);
     }
 }

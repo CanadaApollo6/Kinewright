@@ -25,7 +25,6 @@ enum Target<'a> {
 struct Matte {
     descriptor: EffectDescriptor,
     controls: &'static [EffectParameterDescriptor],
-    first: usize,
     absent: [i64; CONTROLS],
 }
 
@@ -40,7 +39,6 @@ impl Matte {
         Some(Self {
             descriptor,
             controls: descriptor.parameters.get(..CONTROLS - first)?,
-            first,
             absent,
         })
     }
@@ -108,7 +106,7 @@ impl Matte {
             return self.absent;
         };
         let mut values = [1; CONTROLS];
-        for (value, param) in values[self.first..].iter_mut().zip(self.controls) {
+        for (value, param) in values[1..].iter_mut().zip(self.controls) {
             *value = effect
                 .static_integer_parameter(param.name)
                 .unwrap_or(param.neutral);
@@ -133,15 +131,14 @@ impl Matte {
                 Target::Add(_) => Vec::new(),
             });
         }
-        let writes = || self.controls.iter().zip(&values[self.first..]);
-        if (self.first == 1 && values[0] != 1)
-            || writes().any(|(param, value)| !(param.min..=param.max).contains(value))
+        let writes = || self.controls.iter().zip(&values[1..]);
+        if values[0] != 1 || writes().any(|(param, value)| !(param.min..=param.max).contains(value))
         {
             return Err(OUT_OF_RANGE.into());
         }
         Ok(match target {
             Target::Existing(effect) => writes()
-                .zip(&self.current(target)[self.first..])
+                .zip(&self.current(target)[1..])
                 .filter(|((_, value), current)| value != current)
                 .map(|((param, value), _)| Operation::SetEffectParam {
                     clip,
@@ -168,32 +165,24 @@ impl Matte {
 }
 
 impl Timeline {
-    pub fn matte_values(&self, key: bool) -> Option<[i64; CONTROLS]> {
-        let matte = Matte::new(key)?;
+    pub fn chroma_values(&self) -> Option<[i64; CONTROLS]> {
+        let matte = Matte::new(true)?;
         let (_, target) = matte.resolve(self.editable().ok()?, self.selected?).ok()?;
         Some(matte.current(target))
     }
 
-    fn matte_operations(
-        &self,
-        key: bool,
-        values: [i64; CONTROLS],
-    ) -> Result<Vec<Operation>, String> {
+    fn chroma_operations(&self, values: [i64; CONTROLS]) -> Result<Vec<Operation>, String> {
         let clip = self.selected.ok_or("Select a clip")?;
-        let matte = Matte::new(key).ok_or(UNAVAILABLE)?;
+        let matte = Matte::new(true).ok_or(UNAVAILABLE)?;
         matte.plan(self.editable()?, clip, values)
     }
 
-    pub fn preview_matte(
-        &self,
-        key: bool,
-        values: [i64; CONTROLS],
-    ) -> Result<Arc<Document>, String> {
-        self.preview_ops(self.matte_operations(key, values)?)
+    pub fn preview_chroma(&self, values: [i64; CONTROLS]) -> Result<Arc<Document>, String> {
+        self.preview_ops(self.chroma_operations(values)?)
     }
 
-    pub fn set_matte(&mut self, key: bool, values: [i64; CONTROLS]) -> Result<(), String> {
-        let operations = self.matte_operations(key, values)?;
+    pub fn set_chroma(&mut self, values: [i64; CONTROLS]) -> Result<(), String> {
+        let operations = self.chroma_operations(values)?;
         if !operations.is_empty() {
             self.apply(operations, NextSelection::Keep)?;
         }
@@ -207,13 +196,11 @@ mod tests {
     use crate::cut::tests::linked;
     use kinewright_core::{
         AssetId, AutomationCurve, Command, FreezeFrame, Keyframe, KeyframeInterpolation, LutAsset,
-        LutAssetId, LutAssetKind, LutAssetSource, MediaAsset, MediaKind, MotionFollower,
-        MotionSample, MotionTarget, MotionTrack, ShapeKind, SolidColor, TimeCode, Title,
-        TrackMotion, WorkingSpace,
+        LutAssetId, LutAssetKind, LutAssetSource, MediaAsset, MediaKind, ShapeKind, SolidColor,
+        TimeCode, Title, WorkingSpace,
     };
     use kinewright_project::{bundle::BundleWriteAdmission, load_document};
 
-    const NO_MASK: [i64; 7] = [0, 50, 50, 60, 60, 0, 0];
     const NO_KEY: [i64; 7] = [0, 0, 255, 0, 15, 10, 50];
     pub(super) const MASK: [i64; 7] = [2, 30, 70, 120, 45, 25, 1];
     pub(super) const KEY: [i64; 7] = [1, 12, 200, 34, 20, 5, 80];
@@ -301,13 +288,13 @@ mod tests {
         }
     }
 
-    fn assert_refused(timeline: &mut Timeline, key: bool) {
+    fn assert_refused(timeline: &mut Timeline) {
         let before = timeline.document().clone();
         let (dirty, undo) = (timeline.dirty(), timeline.can_undo());
-        assert_eq!(timeline.matte_values(key), None);
-        for values in [if key { KEY } else { MASK }, [0; 7]] {
-            assert!(timeline.preview_matte(key, values).is_err());
-            assert!(timeline.set_matte(key, values).is_err());
+        assert_eq!(timeline.chroma_values(), None);
+        for values in [KEY, [0; 7]] {
+            assert!(timeline.preview_chroma(values).is_err());
+            assert!(timeline.set_chroma(values).is_err());
         }
         assert_eq!(timeline.document(), &before);
         assert_eq!((timeline.dirty(), timeline.can_undo()), (dirty, undo));
@@ -315,57 +302,46 @@ mod tests {
 
     #[test]
     fn whole_tuples_create_change_and_remove_in_one_undo_step_each() {
-        for (key, absent, first, second) in [
-            (false, NO_MASK, MASK, [1, 0, 100, 1, 200, 100, 0]),
-            (true, NO_KEY, KEY, [1, 255, 0, 255, 0, 100, 0]),
-        ] {
-            let doc = linked();
-            let mut t = timeline_for(doc.clone());
-            assert_eq!(t.matte_values(key), Some(absent));
-            assert_eq!(t.matte_values(!key).map(|v| v[0]), Some(0));
-            t.set_matte(key, absent).unwrap();
-            t.set_matte(key, [0, -9, 999, -9, 999, -9, 999]).unwrap();
-            assert!(!t.dirty() && !t.can_undo());
+        let (absent, first, second) = (NO_KEY, KEY, [1, 255, 0, 255, 0, 100, 0]);
+        let doc = linked();
+        let mut t = timeline_for(doc.clone());
+        assert_eq!(t.chroma_values(), Some(absent));
+        assert_eq!(t.mask_at(TimeCode(20)).map(|s| s.values[0]), Some(0));
+        t.set_chroma(absent).unwrap();
+        t.set_chroma([0, -9, 999, -9, 999, -9, 999]).unwrap();
+        assert!(!t.dirty() && !t.can_undo());
 
-            let mut steps = vec![t.document().clone()];
-            for values in [first, second, absent] {
-                let before = t.document().clone();
-                let preview = t.preview_matte(key, values).unwrap();
-                preview.validate().unwrap();
-                assert_eq!(t.document(), &before);
-                t.set_matte(key, values).unwrap();
-                assert_eq!(t.document(), &preview);
-                assert_eq!(t.matte_values(key), Some(values));
-                assert_eq!(t.matte_values(!key).map(|v| v[0]), Some(0));
-                assert_eq!(t.selected(), 1);
-                assert!(t.is_selected(2));
-                steps.push(preview);
-                let count = usize::from(values[0] != 0);
-                assert_eq!(effects(&t).len(), count);
-            }
-            assert_eq!(t.document().as_ref(), &doc);
-            assert_eq!(
-                steps[1].tracks[0].clips[0].effects,
-                [if key {
-                    chroma(1, first)
-                } else {
-                    mask(1, first)
-                }]
-            );
-            assert_eq!(steps[1].tracks[1], doc.tracks[1]);
-            assert_eq!(steps[2].tracks[0].clips[0].effects[0].id, EffectId(1));
-
-            for step in steps.iter().rev().skip(1) {
-                t.execute(Command::Undo).unwrap();
-                assert_eq!(t.document(), step);
-            }
-            assert!(!t.can_undo() && !t.dirty());
-            t.execute(Command::Redo).unwrap();
-            t.set_matte(key, first).unwrap();
-            assert!(t.can_redo());
-            t.execute(Command::Redo).unwrap();
-            assert_eq!(t.document(), &steps[2]);
+        let mut steps = vec![t.document().clone()];
+        for values in [first, second, absent] {
+            let before = t.document().clone();
+            let preview = t.preview_chroma(values).unwrap();
+            preview.validate().unwrap();
+            assert_eq!(t.document(), &before);
+            t.set_chroma(values).unwrap();
+            assert_eq!(t.document(), &preview);
+            assert_eq!(t.chroma_values(), Some(values));
+            assert_eq!(t.mask_at(TimeCode(20)).map(|s| s.values[0]), Some(0));
+            assert_eq!(t.selected(), 1);
+            assert!(t.is_selected(2));
+            steps.push(preview);
+            let count = usize::from(values[0] != 0);
+            assert_eq!(effects(&t).len(), count);
         }
+        assert_eq!(t.document().as_ref(), &doc);
+        assert_eq!(steps[1].tracks[0].clips[0].effects, [chroma(1, first)]);
+        assert_eq!(steps[1].tracks[1], doc.tracks[1]);
+        assert_eq!(steps[2].tracks[0].clips[0].effects[0].id, EffectId(1));
+
+        for step in steps.iter().rev().skip(1) {
+            t.execute(Command::Undo).unwrap();
+            assert_eq!(t.document(), step);
+        }
+        assert!(!t.can_undo() && !t.dirty());
+        t.execute(Command::Redo).unwrap();
+        t.set_chroma(first).unwrap();
+        assert!(t.can_redo());
+        t.execute(Command::Redo).unwrap();
+        assert_eq!(t.document(), &steps[2]);
     }
 
     #[test]
@@ -374,50 +350,56 @@ mod tests {
             .unwrap()
             .parameter("shape_token")
             .unwrap();
-        let bounds = |key: bool| -> [(i64, i64); 7] {
-            if key {
-                [
-                    (0, 1),
-                    (0, 255),
-                    (0, 255),
-                    (0, 255),
-                    (0, 100),
-                    (0, 100),
-                    (0, 100),
-                ]
-            } else {
-                [
-                    (0, shape.max),
-                    (0, 100),
-                    (0, 100),
-                    (1, 200),
-                    (1, 200),
-                    (0, 100),
-                    (0, 1),
-                ]
-            }
-        };
-        for (key, good) in [(false, MASK), (true, KEY)] {
+        let chroma_bounds = [
+            (0, 1),
+            (0, 255),
+            (0, 255),
+            (0, 255),
+            (0, 100),
+            (0, 100),
+            (0, 100),
+        ];
+        let mask_bounds = [
+            (0, shape.max),
+            (0, 100),
+            (0, 100),
+            (1, 200),
+            (1, 200),
+            (0, 100),
+            (0, 1),
+        ];
+        for (key, good, bounds) in [(false, MASK, mask_bounds), (true, KEY, chroma_bounds)] {
             for existing in [false, true] {
                 let mut t = timeline_for(linked());
+                let set = |t: &mut Timeline, values| {
+                    if key {
+                        t.set_chroma(values)
+                    } else {
+                        t.set_mask(TimeCode(20), values, &[])
+                    }
+                };
+                let preview = |t: &Timeline, values| {
+                    if key {
+                        t.preview_chroma(values)
+                    } else {
+                        t.preview_mask(TimeCode(20), values, &[])
+                    }
+                };
                 if existing {
-                    t.set_matte(key, good).unwrap();
+                    set(&mut t, good).unwrap();
                 }
                 let before = t.document().clone();
-                for (field, (min, max)) in bounds(key).into_iter().enumerate() {
+                for (field, (min, max)) in bounds.into_iter().enumerate() {
                     for bad in [i64::MIN, min - 1, max + 1, i64::MAX] {
                         let mut values = good;
                         values[field] = bad;
-                        assert_eq!(
-                            t.preview_matte(key, values).unwrap_err(),
-                            "Value out of range"
-                        );
-                        assert_eq!(t.set_matte(key, values).unwrap_err(), "Value out of range");
+                        assert_eq!(preview(&t, values).unwrap_err(), "Value out of range");
+                        assert_eq!(set(&mut t, values).unwrap_err(), "Value out of range");
                     }
                     for edge in [min, max] {
                         let mut values = good;
                         values[field] = edge;
-                        t.preview_matte(key, values).unwrap().validate().unwrap();
+                        preview(&t, values).unwrap().validate().unwrap();
                     }
                 }
                 assert_eq!(t.document(), &before);
@@ -435,15 +417,15 @@ mod tests {
         hidden.enabled = false;
         let around = vec![transform, grade, opacity, hidden];
         let mut t = with_effects(around.clone());
-        t.set_matte(true, KEY).unwrap();
-        t.set_matte(false, MASK).unwrap();
+        t.set_chroma(KEY).unwrap();
+        t.set_mask(TimeCode(20), MASK, &[]).unwrap();
         assert_eq!(effects(&t)[..4], around);
         assert_eq!(effects(&t)[4..], [chroma(10, KEY), mask(11, MASK)]);
         t.set_grade(0, 450).unwrap();
-        t.set_matte(true, [0; 7]).unwrap();
+        t.set_chroma([0; 7]).unwrap();
         assert_eq!(t.grade_values().unwrap()[0], 450);
         assert_eq!(effects(&t)[4..], [mask(11, MASK)]);
-        t.set_matte(false, [0; 7]).unwrap();
+        t.set_mask(TimeCode(20), [0; 7], &[]).unwrap();
         t.set_grade(0, 300).unwrap();
         assert_eq!(effects(&t), around);
 
@@ -452,12 +434,17 @@ mod tests {
             effect(2, "opacity", &[("percent", 40)]),
             effect(3, "chroma_key", &[("method_token", 0)]),
         ]);
-        assert_eq!(t.matte_values(false), Some([1, 50, 50, 100, 100, 0, 0]));
-        assert_eq!(t.matte_values(true), Some([1, 0, 255, 0, 15, 10, 50]));
-        t.set_matte(false, [1, 50, 50, 100, 100, 0, 0]).unwrap();
-        t.set_matte(true, [1, 0, 255, 0, 15, 10, 50]).unwrap();
+        assert_eq!(
+            t.mask_at(TimeCode(20)).map(|s| s.values),
+            Some([1, 50, 50, 100, 100, 0, 0])
+        );
+        assert_eq!(t.chroma_values(), Some([1, 0, 255, 0, 15, 10, 50]));
+        t.set_mask(TimeCode(20), [1, 50, 50, 100, 100, 0, 0], &[])
+            .unwrap();
+        t.set_chroma([1, 0, 255, 0, 15, 10, 50]).unwrap();
         assert!(!t.dirty() && !t.can_undo());
-        t.set_matte(false, [1, 50, 50, 100, 100, 12, 1]).unwrap();
+        t.set_mask(TimeCode(20), [1, 50, 50, 100, 100, 12, 1], &[])
+            .unwrap();
         assert_eq!(
             effects(&t)[0],
             effect(
@@ -471,7 +458,7 @@ mod tests {
                 ]
             )
         );
-        t.set_matte(false, NO_MASK).unwrap();
+        t.set_mask(TimeCode(20), NO_MASK, &[]).unwrap();
         assert_eq!(
             effects(&t).iter().map(|e| e.id.0).collect::<Vec<_>>(),
             [2, 3]
@@ -503,10 +490,10 @@ mod tests {
             b: 40,
         });
         for mut t in [timeline_for(doc), showing(solid, vec![])] {
-            t.set_matte(false, MASK).unwrap();
-            t.set_matte(true, KEY).unwrap();
-            assert_eq!(t.matte_values(false), Some(MASK));
-            assert_eq!(t.matte_values(true), Some(KEY));
+            t.set_mask(TimeCode(20), MASK, &[]).unwrap();
+            t.set_chroma(KEY).unwrap();
+            assert_eq!(t.mask_at(TimeCode(20)).map(|s| s.values), Some(MASK));
+            assert_eq!(t.chroma_values(), Some(KEY));
             t.document().validate().unwrap();
         }
 
@@ -514,19 +501,19 @@ mod tests {
         t.select(1);
         t.make_shot().unwrap();
         t.make_shot().unwrap();
-        t.set_matte(true, KEY).unwrap();
+        t.set_chroma(KEY).unwrap();
         t.enter_shot().unwrap();
-        assert_eq!(t.matte_values(true), None);
+        assert_eq!(t.chroma_values(), None);
         t.select(1);
-        assert_eq!(t.matte_values(true), Some(NO_KEY));
-        let preview = t.preview_matte(false, MASK).unwrap();
-        t.set_matte(false, MASK).unwrap();
+        assert_eq!(t.chroma_values(), Some(NO_KEY));
+        let preview = t.preview_mask(TimeCode(0), MASK, &[]).unwrap();
+        t.set_mask(TimeCode(0), MASK, &[]).unwrap();
         assert_eq!(t.document(), &preview);
         assert_eq!(t.shot_depth(), 1);
         assert_eq!(effects(&t), [mask(2, MASK)]);
         t.enter_shot().unwrap();
         t.select(1);
-        t.set_matte(false, MASK).unwrap();
+        t.set_mask(TimeCode(20), MASK, &[]).unwrap();
         assert_eq!(effects(&t), [mask(3, MASK)]);
         t.save().unwrap();
         let saved = load_document(t.path().unwrap()).unwrap().0;
@@ -534,183 +521,114 @@ mod tests {
         assert_eq!(saved.tracks[0].clips[0].effects, [chroma(1, KEY)]);
         t.execute(Command::Undo).unwrap();
         assert_eq!((t.shot_depth(), t.selected()), (2, 1));
-        assert_eq!(t.matte_values(false), Some(NO_MASK));
+        assert_eq!(t.mask_at(TimeCode(20)).map(|s| s.values), Some(NO_MASK));
         t.execute(Command::Undo).unwrap();
         t.leave_shot().unwrap();
-        assert_eq!(t.matte_values(false), Some(NO_MASK));
+        assert_eq!(t.mask_at(TimeCode(0)).map(|s| s.values), Some(NO_MASK));
         t.leave_shot().unwrap();
-        assert_eq!(t.matte_values(true), Some(KEY));
+        assert_eq!(t.chroma_values(), Some(KEY));
     }
 
     #[test]
     fn setups_this_panel_cannot_show_are_refused_without_blocking_the_other_effect() {
-        let refused = |key: bool, effects: Vec<Effect>| {
+        let refused = |effects: Vec<Effect>| {
             let mut t = with_effects(effects);
-            assert_refused(&mut t, key);
-            t.set_matte(!key, if key { MASK } else { KEY }).unwrap();
-            assert_refused(&mut t, key);
+            assert_refused(&mut t);
+            t.set_mask(TimeCode(20), MASK, &[]).unwrap();
+            assert_refused(&mut t);
         };
-        for (key, base) in [(false, mask(1, MASK)), (true, chroma(1, KEY))] {
-            let second = Effect {
-                id: EffectId(2),
-                ..base.clone()
-            };
-            let mut off = base.clone();
-            off.enabled = false;
-            refused(key, vec![base.clone(), second]);
-            refused(
-                key,
-                vec![
-                    base.clone(),
-                    Effect {
-                        id: EffectId(2),
-                        ..off.clone()
-                    },
-                ],
-            );
-            refused(key, vec![off]);
-            let mut timed = base.clone();
-            timed.enabled_curve = Some(curve(1));
-            refused(key, vec![timed]);
-            let moving = if key {
-                "threshold_percent"
-            } else {
-                "center_x_percent"
-            };
-            let mut animated = base.clone();
-            animated.keyframes.insert(moving.into(), curve(40));
-            refused(key, vec![animated]);
-        }
-        refused(false, vec![effect(1, "mask", &[("window_count", 2)])]);
-        refused(
-            false,
-            vec![effect(
-                1,
-                "mask",
-                &[("window_count", 1), ("window0_invert", 1)],
-            )],
-        );
-        refused(false, vec![effect(1, "mask", &[("combine_token", 1)])]);
-        refused(true, vec![effect(1, "chroma_key", &[("method_token", 1)])]);
-        refused(
-            true,
-            vec![effect(1, "chroma_key", &[("screen_removal_percent", 40)])],
-        );
-    }
-
-    #[test]
-    fn a_tracked_mask_is_refused() {
-        let mut doc = linked();
-        doc.tracks[0].clips[0].effects = vec![mask(7, MASK)];
-        let sample = |frame| MotionSample {
-            frame: TimeCode(frame),
-            center: [5_000, 5_000],
-            scale_basis_points: 10_000,
-            rotation_centidegrees: 0,
-            confidence: 10_000,
-            held: false,
-            pose_carried: false,
-            recovered: false,
-        };
-        doc.motion_tracks.insert(
-            "Window".into(),
-            MotionTrack {
-                timeline: doc.timeline_id(),
-                source_clip: None,
-                source_signature: "0".repeat(64),
-                center: [5_000, 5_000],
-                box_size: [1_000, 1_000],
-                step_frames: 1,
-                corrections: vec![],
-                motion: TrackMotion::Position,
-                samples: vec![sample(10), sample(11)],
-                followers: vec![MotionFollower {
-                    clip: ClipId(1),
-                    effect: EffectId(7),
-                    target: MotionTarget::Mask,
-                    signature: "0".repeat(64),
-                }],
-            },
-        );
-        let mut t = timeline_for(doc);
-        assert_refused(&mut t, false);
-        t.set_matte(true, KEY).unwrap();
-        assert_eq!(t.document().motion_tracks["Window"].followers.len(), 1);
+        let base = chroma(1, KEY);
+        let mut second = chroma(2, KEY);
+        refused(vec![base.clone(), second.clone()]);
+        second.enabled = false;
+        refused(vec![base.clone(), second.clone()]);
+        refused(vec![second]);
+        let mut timed = base.clone();
+        timed.enabled_curve = Some(curve(1));
+        refused(vec![timed]);
+        let mut animated = base;
+        animated
+            .keyframes
+            .insert("threshold_percent".into(), curve(40));
+        refused(vec![animated]);
+        refused(vec![effect(1, "chroma_key", &[("method_token", 1)])]);
+        refused(vec![effect(
+            1,
+            "chroma_key",
+            &[("screen_removal_percent", 40)],
+        )]);
     }
 
     #[test]
     fn other_clips_and_spent_ids_are_refused() {
-        for key in [false, true] {
-            let mut t = timeline_for(linked());
-            t.select(0);
-            assert_refused(&mut t, key);
-            t.select(2);
-            assert_refused(&mut t, key);
-            for (content, effects) in [
-                (ClipContent::Title(Title::default()), vec![]),
-                (ClipContent::Adjustment, vec![]),
-                (
-                    ClipContent::Shape(ShapeKind::Ellipse),
-                    vec![effect(1, "shape", &[])],
-                ),
-            ] {
-                assert_refused(&mut showing(content, effects), key);
-            }
-            let last = effect(u64::MAX, "opacity", &[("percent", 50)]);
-            assert_refused(&mut with_effects(vec![last]), key);
-
-            let mut doc = linked();
-            doc.lut_assets.push(LutAsset {
-                id: LutAssetId(1),
-                sha256: "a".repeat(64),
-                title: "Look".into(),
-                kind: LutAssetKind::Cube3d,
-                size: 33,
-                byte_len: 100,
-                domain_min_millionths: [0; 3],
-                domain_max_millionths: [1_000_000; 3],
-                source: LutAssetSource::Builtin {
-                    name: "look".into(),
-                },
-                authored_space: WorkingSpace::Sdr709,
-            });
-            assert_refused(&mut timeline_for(doc), key);
+        let mut t = timeline_for(linked());
+        t.select(0);
+        assert_refused(&mut t);
+        t.select(2);
+        assert_refused(&mut t);
+        for (content, effects) in [
+            (ClipContent::Title(Title::default()), vec![]),
+            (ClipContent::Adjustment, vec![]),
+            (
+                ClipContent::Shape(ShapeKind::Ellipse),
+                vec![effect(1, "shape", &[])],
+            ),
+        ] {
+            assert_refused(&mut showing(content, effects));
         }
+        let last = effect(u64::MAX, "opacity", &[("percent", 50)]);
+        assert_refused(&mut with_effects(vec![last]));
+
+        let mut doc = linked();
+        doc.lut_assets.push(LutAsset {
+            id: LutAssetId(1),
+            sha256: "a".repeat(64),
+            title: "Look".into(),
+            kind: LutAssetKind::Cube3d,
+            size: 33,
+            byte_len: 100,
+            domain_min_millionths: [0; 3],
+            domain_max_millionths: [1_000_000; 3],
+            source: LutAssetSource::Builtin {
+                name: "look".into(),
+            },
+            authored_space: WorkingSpace::Sdr709,
+        });
+        assert_refused(&mut timeline_for(doc));
         let held = effect(u64::MAX, "mask", &[]);
         let mut t = with_effects(vec![held]);
-        t.set_matte(false, MASK).unwrap();
-        assert_eq!(t.matte_values(false), Some(MASK));
-        assert_refused(&mut t, true);
+        t.set_mask(TimeCode(20), MASK, &[]).unwrap();
+        assert_eq!(t.mask_at(TimeCode(20)).map(|s| s.values), Some(MASK));
+        assert_refused(&mut t);
     }
 
     #[test]
     fn locks_stop_creation_changes_and_removal_but_not_reading() {
-        for (key, absent, values) in [(false, NO_MASK, MASK), (true, NO_KEY, KEY)] {
-            let mut t = timeline_for(linked());
-            let blocked = |t: &mut Timeline, values| {
-                let before = t.document().clone();
-                let redo = t.can_redo();
-                assert_eq!(t.preview_matte(key, values).unwrap_err(), "Track is locked");
-                assert_eq!(t.set_matte(key, values).unwrap_err(), "Track is locked");
-                assert_eq!((t.document(), t.can_redo()), (&before, redo));
-            };
-            t.set_matte(key, values).unwrap();
-            t.execute(Command::Undo).unwrap();
-            t.toggle_lock(0).unwrap();
-            assert_eq!(t.matte_values(key), Some(absent));
-            blocked(&mut t, values);
-            t.execute(Command::Redo).unwrap();
-            assert_eq!(t.matte_values(key), Some(values));
-            let mut changed = values;
-            changed[4] += 1;
-            changed[5] += 1;
-            blocked(&mut t, changed);
-            blocked(&mut t, absent);
-            t.toggle_lock(0).unwrap();
-            t.toggle_lock(1).unwrap();
-            t.set_matte(key, changed).unwrap();
-            t.set_matte(key, absent).unwrap();
-            assert!(effects(&t).is_empty());
-        }
+        let (absent, values) = (NO_KEY, KEY);
+        let mut t = timeline_for(linked());
+        let blocked = |t: &mut Timeline, values| {
+            let before = t.document().clone();
+            let redo = t.can_redo();
+            assert_eq!(t.preview_chroma(values).unwrap_err(), "Track is locked");
+            assert_eq!(t.set_chroma(values).unwrap_err(), "Track is locked");
+            assert_eq!((t.document(), t.can_redo()), (&before, redo));
+        };
+        t.set_chroma(values).unwrap();
+        t.execute(Command::Undo).unwrap();
+        t.toggle_lock(0).unwrap();
+        assert_eq!(t.chroma_values(), Some(absent));
+        blocked(&mut t, values);
+        t.execute(Command::Redo).unwrap();
+        assert_eq!(t.chroma_values(), Some(values));
+        let mut changed = values;
+        changed[4] += 1;
+        changed[5] += 1;
+        blocked(&mut t, changed);
+        blocked(&mut t, absent);
+        t.toggle_lock(0).unwrap();
+        t.toggle_lock(1).unwrap();
+        t.set_chroma(changed).unwrap();
+        t.set_chroma(absent).unwrap();
+        assert!(effects(&t).is_empty());
     }
 }

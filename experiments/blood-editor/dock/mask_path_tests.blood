@@ -36,12 +36,12 @@ test "a rotated path anchor carries both handles while a tangent moves independe
         nodes.push(MaskKnot { point: path_screen(f, k.point), incoming: path_screen(f, k.incoming), outgoing: path_screen(f, k.outgoing) })
     }
     let start = nodes[0].point
-    assert path_hit(f, nodes, start, true) == .Some(.Delete(0))
+    assert path_hit(f, nodes, start, ui.Mods { shift: true }) == .Some(.Delete(0))
     let half = split_knot(nodes[3], nodes[0], 0.5).point
-    assert path_hit(f, nodes, half, true) is .Some(.Split(3, _))
-    assert path_hit(f, nodes, center, false) == .Some(.Grab(.Box(1, axes), center))
-    assert path_hit(f, nodes, mask_corner(f, 0.9, 0.9), false) == .None
-    let hit = path_hit(f, nodes, start, false) ?? MatteAction.Pick
+    assert path_hit(f, nodes, half, ui.Mods { shift: true }) is .Some(.Split(3, _))
+    assert path_hit(f, nodes, center, ui.Mods {}) == .Some(.Grab(.Box(1, axes), center))
+    assert path_hit(f, nodes, mask_corner(f, 0.9, 0.9), ui.Mods {}) == .None
+    let hit = path_hit(f, nodes, start, ui.Mods {}) ?? MatteAction.Pick
     let .Grab(handle, _) = hit else { assert false; return }
     let drag = matte_drag(handle, start, values.view_of())
     let end = ui.canvas.Pt.new(start.x - 10.0, start.y + 10.0)
@@ -50,10 +50,13 @@ test "a rotated path anchor carries both handles while a tangent moves independe
     assert matte_edit_value(edit, 9, values.view_of()) == -4523
     assert matte_edit_value(edit, 12, values.view_of()) == -8000
     assert matte_edit_value(edit, 13, values.view_of()) == 10000
-    let tangent = path_hit(f, nodes, nodes[0].outgoing, false) ?? MatteAction.Pick
+    let tangent = path_hit(f, nodes, nodes[0].outgoing, ui.Mods {}) ?? MatteAction.Pick
     let .Grab(h, p) = tangent else { assert false; return }
     let moved = slide_matte(matte_drag(h, p, values.view_of()), start, false, false).target
     assert moved.index == 11 && moved.value == 0 && moved.second == .Some(-10000)
     assert matte_edit_value(moved, 7, values.view_of()) == 0
     assert matte_edit_value(moved, 9, values.view_of()) == -5523
+    let cusp: Vec<MaskKnot> = [MaskKnot { point: start, incoming: nodes[0].incoming, outgoing: start }, nodes[1], nodes[2], nodes[3]]
+    assert path_hit(f, cusp, start, ui.Mods {}) is .Some(.Grab(.Point(7, _), _))
+    assert path_hit(f, cusp, start, ui.Mods { cmd: true }) is .Some(.Grab(.Point(11, _), _))
 }

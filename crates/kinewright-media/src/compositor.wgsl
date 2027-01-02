@@ -792,11 +792,13 @@ fn path_coverage(base: u32, local: vec2<f32>, feather: f32) -> f32 {
             && local.x < a.x + (b.x - a.x) * (local.y - a.y) / (b.y - a.y) {
             inside = !inside;
         }
-        let edge = b - a;
-        let offset = local - a;
-        let along = clamp(dot(offset, edge) / max(dot(edge, edge), 1e-12), 0.0, 1.0);
-        let away = offset - edge * along;
-        nearest = min(nearest, dot(away, away));
+        if feather > 0.00001 {
+            let edge = b - a;
+            let offset = local - a;
+            let along = clamp(dot(offset, edge) / max(dot(edge, edge), 1e-12), 0.0, 1.0);
+            let away = offset - edge * along;
+            nearest = min(nearest, dot(away, away));
+        }
         a = b;
     }
     if !inside {

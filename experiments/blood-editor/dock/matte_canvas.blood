@@ -143,7 +143,7 @@ fn matte_canvas(s: Editor, mut v: ui.View<Msg>, w: f32, h: f32) {
                     let p = ui.canvas.Pt.new(e.x, e.y)
                     if picking && program_point(origin, image, p) is .Some(at) { .Send(.Matte(.Sample(at))) }
                     else if frame is .Some(f) && nodes.len() > 0 {
-                        if path_hit(f, nodes, p, e.mods.shift) is .Some(action) { .Send(.Matte(action)) }
+                        if path_hit(f, nodes, p, e.mods) is .Some(action) { .Send(.Matte(action)) }
                         else { .Pass }
                     }
                     else if frame is .Some(b) && mask_hit(b, p) is .Some(handle) { .Send(.Matte(.Grab(handle, p))) }

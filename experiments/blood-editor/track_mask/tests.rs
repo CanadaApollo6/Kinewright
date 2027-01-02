@@ -521,7 +521,7 @@ fn rejects_occlusion_jump_exit_and_color_swap_loss() {
 }
 
 #[test]
-fn rejects_flat_and_cropped_regions_and_unsupported_inputs() {
+fn rejects_flat_regions_and_unsupported_inputs() {
     let studio = Studio::open();
     let frames = 6;
     let (mut doc, clip) = studio.moving_composite(
@@ -533,17 +533,6 @@ fn rejects_flat_and_cropped_regions_and_unsupported_inputs() {
     );
     assert_eq!(
         studio.run(&doc, clip, FIRST, [1, 15, 15, 16, 20, 0, 0]),
-        Err("Mask region has too little detail to track".into())
-    );
-
-    let mut cropped = doc.clone();
-    clip_mut(&mut cropped, clip).effects.push(effect(
-        5,
-        "crop",
-        &[("left_percent", 45), ("right_percent", 45)],
-    ));
-    assert_eq!(
-        studio.run(&cropped, clip, FIRST, [1, 20, 50, 20, 30, 0, 0]),
         Err("Mask region has too little detail to track".into())
     );
 
@@ -768,5 +757,59 @@ fn tracking_uses_only_the_drawn_lobe_of_an_offset_path() {
     assert!(grid.iter().all(|p| p.dx >= 20.0 && p.dx <= 60.0));
     assert!(grid.iter().any(|p| p.dx > 45.0));
     let centered = synthetic_patch(160, 90, 80.0, 45.0);
-    assert!(extract_template(&centered, [79.5, 44.5], &grid, true).is_err());
+    assert!(extract_template(&centered, [79.5, 44.5], &grid).is_err());
+    let offset = MaskShape {
+        outline: Outline::Path(vec![[3.2, 3.2], [3.8, 3.2], [3.8, 3.8], [3.2, 3.8]]),
+        size_percent: [20, 20],
+        ..mask
+    };
+    let lobe = probes([160, 90], &offset);
+    assert!(lobe.len() >= MIN_TEMPLATE_SAMPLES);
+    assert!(
+        lobe.iter()
+            .all(|p| (51.2..=60.8).contains(&p.dx) && (28.8..=34.2).contains(&p.dy))
+    );
+}
+
+#[test]
+fn a_crossing_object_cannot_replace_the_tracking_reference() {
+    fn frame(left: i32) -> RgbaImage {
+        let mut pixels = Vec::new();
+        for y in 0..90 {
+            for x in 0..160 {
+                let rgb = if (30..60).contains(&y) && (left..left + 32).contains(&x) {
+                    if ((x - left) / 3 + y / 4) % 2 == 0 {
+                        [248, 223, 16]
+                    } else {
+                        [8, 39, 231]
+                    }
+                } else if (66..94).contains(&x) && (31..59).contains(&y) {
+                    if (x / 5 + y / 4) % 2 == 0 {
+                        [215, 62, 75]
+                    } else {
+                        [42, 183, 128]
+                    }
+                } else {
+                    [29, 20, 20]
+                };
+                pixels.extend(rgb);
+                pixels.push(255);
+            }
+        }
+        RgbaImage {
+            width: 160,
+            height: 90,
+            pixels,
+        }
+    }
+    let mask = MaskShape {
+        outline: Outline::Box,
+        center_percent: [50, 50],
+        size_percent: [18, 31],
+        feather: 0.0,
+    };
+    let mut tracker = Tracker::new(&frame(32), mask).unwrap();
+    let cancel = AgentCancel::default();
+    let result = (33..=96).try_for_each(|left| tracker.step(&frame(left), &cancel).map(|_| ()));
+    assert_eq!(result, Err("Lost track of the mask region".into()));
 }

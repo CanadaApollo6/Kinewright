@@ -22,6 +22,7 @@ pub(crate) struct MaskState {
     pub values: [i64; CONTROLS],
     pub points: Vec<i64>,
     pub nearby: Vec<TimeCode>,
+    pub position_only: bool,
 }
 
 struct Mask<'a> {
@@ -137,6 +138,7 @@ impl<'a> Mask<'a> {
                 values: self.matte.absent,
                 points: Vec::new(),
                 nearby: Vec::new(),
+                position_only: false,
             });
         }
         let active = self.effect()?;
@@ -147,10 +149,15 @@ impl<'a> Mask<'a> {
         let mut previous = None;
         let mut here = false;
         let mut next = None;
-        for keys in active.channels().filter_map(|channel| active.live(channel)) {
+        let mut shape_key = false;
+        for (index, channel) in active.channels().enumerate() {
+            let Some(keys) = active.live(channel) else {
+                continue;
+            };
             let i = keys.partition_point(|key| key.at < self.at);
             let exact = keys.get(i).is_some_and(|key| key.at == self.at);
             here |= exact;
+            shape_key |= exact && index >= CENTER.len();
             if i > 0 && self.visible(keys[i - 1].at) {
                 previous = previous.max(Some(keys[i - 1].at));
             }
@@ -167,6 +174,7 @@ impl<'a> Mask<'a> {
                 .iter()
                 .map(|channel| active.value(channel))
                 .collect(),
+            position_only: here && !shape_key,
             nearby: [previous, here.then_some(self.at), next]
                 .into_iter()
                 .flatten()
@@ -293,11 +301,10 @@ impl<'a> Active<'a, '_> {
         if let Some(keys) = self.live(channel) {
             return keys.to_vec();
         }
-        let centers = &self.mask.matte.controls[CENTER];
         let mut poses = BTreeMap::new();
         for pose in self
             .channels()
-            .filter(|pose| centers.iter().all(|center| center.name != pose.name))
+            .skip(CENTER.len())
             .filter_map(|pose| self.live(pose))
             .flatten()
         {
@@ -377,7 +384,16 @@ impl<'a> Active<'a, '_> {
             || path
                 .as_ref()
                 .is_some_and(|path| path[0].1 != self.mask.matte.path_count(self.effect));
-        if reshaped && self.path.iter().any(|channel| self.live(channel).is_some()) {
+        if reshaped
+            && self
+                .path
+                .iter()
+                .filter_map(|channel| self.live(channel))
+                .any(|keys| {
+                    let first = keys.partition_point(|key| key.at < TimeCode::ZERO);
+                    keys.get(first).is_some_and(|key| self.mask.visible(key.at))
+                })
+        {
             return Err("Remove the path keyframes first".into());
         }
         let mut operations = Vec::new();
@@ -406,6 +422,13 @@ impl<'a> Active<'a, '_> {
         Ok(operations)
     }
 
+    fn add_keys(&self, shape_only: bool) -> Vec<Operation> {
+        self.channels()
+            .skip(if shape_only { CENTER.len() } else { 0 })
+            .map(|channel| self.keyed(channel, self.keys(channel), self.value(channel)))
+            .collect()
+    }
+
     fn toggle(&self) -> Vec<Operation> {
         let at = self.mask.at;
         let here = |keys: &[Keyframe]| keys.binary_search_by_key(&at, |key| key.at).ok();
@@ -417,10 +440,7 @@ impl<'a> Active<'a, '_> {
             })
             .collect();
         if marked.is_empty() {
-            return self
-                .channels()
-                .map(|channel| self.keyed(channel, self.keys(channel), self.value(channel)))
-                .collect();
+            return self.add_keys(false);
         }
         marked
             .into_iter()
@@ -460,14 +480,17 @@ impl<'a> Active<'a, '_> {
             let old = stored.map_or_else(|| self.keys(channel), |curve| curve.keyframes.clone());
             let before = old.iter().filter(|key| key.at < first).copied();
             let after = old.iter().filter(|key| key.at > last).copied();
-            let tracked = samples.iter().map(|(at, center)| {
-                let interpolation = if *at == last {
-                    timing(&old, last)
-                } else {
-                    KeyframeInterpolation::Linear
-                };
-                key(*at, center[axis], interpolation)
-            });
+            let tracked = samples
+                .chunk_by(|a, b| a.1 == b.1)
+                .flat_map(|run| run.iter().take(1).chain(run.iter().skip(1).next_back()))
+                .map(|(at, center)| {
+                    let interpolation = if *at == last {
+                        timing(&old, last)
+                    } else {
+                        KeyframeInterpolation::Linear
+                    };
+                    key(*at, center[axis], interpolation)
+                });
             let keys: Vec<_> = before.chain(tracked).chain(after).collect();
             if stored.is_none_or(|curve| curve.keyframes != keys) {
                 operations.push(self.animate(channel, keys));
@@ -515,6 +538,11 @@ impl Timeline {
 
     pub fn toggle_mask_key(&mut self, at: TimeCode) -> Result<(), String> {
         let operations = self.mask(at)?.effect()?.toggle();
+        self.change_mask(operations)
+    }
+
+    pub fn key_mask_shape(&mut self, at: TimeCode) -> Result<(), String> {
+        let operations = self.mask(at)?.effect()?.add_keys(true);
         self.change_mask(operations)
     }
 

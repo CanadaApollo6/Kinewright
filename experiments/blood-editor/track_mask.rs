@@ -20,14 +20,9 @@ const MIN_TEMPLATE_WEIGHT: f64 = 6.0;
 const MIN_VISIBLE_SHAPE_SHARE: f64 = 0.25;
 const MIN_OVERLAP_SAMPLES: usize = 4;
 const MIN_OVERLAP_SHARE: f64 = 0.50;
-const MIN_REFRESH_SHARE: f64 = 0.85;
 const MIN_CONTRAST: f64 = 0.03;
 const MIN_ZNCC: f64 = 0.70;
 const MAX_MEAN_SAD: f64 = 0.20;
-const ANCHOR_STRONG_ZNCC: f64 = 0.82;
-const ANCHOR_STRONG_SAD: f64 = 0.14;
-const ANCHOR_REFRESH_ZNCC: f64 = 0.88;
-const ANCHOR_REFRESH_SAD: f64 = 0.12;
 const MIN_MASK_SIZE_PERCENT: i64 = 1;
 const MAX_MASK_SIZE_PERCENT: i64 = 75;
 const OPAQUE_ALPHA: f64 = 0.5;
@@ -58,7 +53,6 @@ struct Sample {
     rgb: [f64; 3],
 }
 
-#[derive(Clone)]
 struct Template {
     samples: Vec<Sample>,
     weight_sum: f64,
@@ -338,12 +332,9 @@ fn validate_image(image: &RgbaImage) -> Result<(), String> {
 }
 
 struct Tracker {
-    grid: Vec<Probe>,
     size: [u32; 2],
     center: [f64; 2],
     anchor: Template,
-    previous: Template,
-    initial_weight: f64,
     radius: [i32; 2],
 }
 
@@ -352,8 +343,7 @@ impl Tracker {
         let size = [first.width, first.height];
         let center = percent_to_center(mask.center_percent, size);
         let grid = probes(size, &mask);
-        let anchor = extract_template(first, center, &grid, true)?;
-        let initial_weight = anchor.weight_sum;
+        let anchor = extract_template(first, center, &grid)?;
         let radius = size.map(|extent| {
             i32::try_from(
                 extent
@@ -364,72 +354,25 @@ impl Tracker {
             .unwrap_or(i32::MAX)
         });
         Ok(Self {
-            grid,
             size,
             center,
-            previous: anchor.clone(),
             anchor,
-            initial_weight,
             radius,
         })
     }
 
     fn step(&mut self, current: &RgbaImage, cancel: &AgentCancel) -> Result<[f64; 2], String> {
-        let min_weight = self.initial_weight * MIN_OVERLAP_SHARE;
-        let anchor_match = search_template(
+        let hit = search_template(
             current,
             &self.anchor,
             self.center,
             self.radius,
-            min_weight,
+            self.anchor.weight_sum * MIN_OVERLAP_SHARE,
             cancel,
-        )?;
-        let chosen = if let Some(hit) = anchor_match
-            && hit.zncc >= ANCHOR_STRONG_ZNCC
-            && hit.mean_sad <= ANCHOR_STRONG_SAD
-        {
-            if let Ok(next_prev) = extract_template(current, hit.center, &self.grid, false)
-                && next_prev.weight_sum >= min_weight
-            {
-                self.previous = next_prev;
-            }
-            hit.center
-        } else {
-            let prev_match = search_template(
-                current,
-                &self.previous,
-                self.center,
-                self.radius,
-                min_weight,
-                cancel,
-            )?;
-            if let Some(hit) = prev_match {
-                if let Ok(updated) = extract_template(current, hit.center, &self.grid, false) {
-                    if updated.weight_sum >= min_weight {
-                        self.previous = updated.clone();
-                    }
-                    if hit.zncc >= ANCHOR_REFRESH_ZNCC
-                        && hit.mean_sad <= ANCHOR_REFRESH_SAD
-                        && updated.weight_sum >= self.initial_weight * MIN_REFRESH_SHARE
-                    {
-                        self.anchor = updated;
-                    }
-                }
-                hit.center
-            } else if let Some(hit) = anchor_match {
-                if let Ok(next_prev) = extract_template(current, hit.center, &self.grid, false)
-                    && next_prev.weight_sum >= min_weight
-                {
-                    self.previous = next_prev;
-                }
-                hit.center
-            } else {
-                return Err("Lost track of the mask region".into());
-            }
-        };
-        let clamped = clamp_center(chosen, self.size);
-        self.center = clamped;
-        Ok(clamped)
+        )?
+        .ok_or("Lost track of the mask region")?;
+        self.center = clamp_center(hit.center, self.size);
+        Ok(self.center)
     }
 }
 
@@ -507,23 +450,30 @@ struct Probe {
 
 fn probes(size: [u32; 2], mask: &MaskShape) -> Vec<Probe> {
     let [w, h] = [0, 1].map(|i| f64::from(size[i]) * mask.size_percent[i] as f64 / 200.0);
-    let [rx, ry] = match &mask.outline {
-        Outline::Path(points) => {
-            [0, 1].map(|axis| points.iter().map(|v| v[axis].abs()).fold(0.0, f64::max))
-        }
-        _ => [1.0, 1.0],
-    };
-    let span_x = (rx * w).ceil() as i32;
-    let span_y = (ry * h).ceil() as i32;
+    let [(x, span_x), (y, span_y)] = [0, 1].map(|axis| {
+        let half = [w, h][axis];
+        let Outline::Path(points) = &mask.outline else {
+            return (0.0, half.ceil() as i32);
+        };
+        let (lo, hi) = points
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+                (lo.min(p[axis]), hi.max(p[axis]))
+            });
+        (
+            (lo + hi) * half * 0.5,
+            ((hi - lo) * half * 0.5).ceil() as i32,
+        )
+    });
     let step_x = grid_step(span_x);
     let step_y = grid_step(span_y);
     let count_x = span_x / step_x;
     let count_y = span_y / step_y;
     let mut grid = Vec::new();
     for ky in -count_y..=count_y {
-        let dy = f64::from(ky * step_y);
+        let dy = y + f64::from(ky * step_y);
         for kx in -count_x..=count_x {
-            let dx = f64::from(kx * step_x);
+            let dx = x + f64::from(kx * step_x);
             let weight = shape_weight(dx / w, dy / h, &mask.outline, mask.feather);
             if weight > 1.0e-4 {
                 grid.push(Probe { dx, dy, weight });
@@ -537,7 +487,6 @@ fn extract_template(
     image: &RgbaImage,
     center: [f64; 2],
     grid: &[Probe],
-    enforce_visible_share: bool,
 ) -> Result<Template, String> {
     let mut samples = Vec::with_capacity(grid.len());
     let mut weight_sum = 0.0;
@@ -557,7 +506,7 @@ fn extract_template(
     if samples.len() < MIN_TEMPLATE_SAMPLES || weight_sum < MIN_TEMPLATE_WEIGHT {
         return Err("Mask region is too small to track".into());
     }
-    if enforce_visible_share && weight_sum < shape_weight_sum * MIN_VISIBLE_SHAPE_SHARE {
+    if weight_sum < shape_weight_sum * MIN_VISIBLE_SHAPE_SHARE {
         return Err("Mask region is mostly outside the visible picture".into());
     }
     if weighted_contrast(&samples, weight_sum) < MIN_CONTRAST {

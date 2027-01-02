@@ -106,13 +106,22 @@ def edit_paths(ui, key, expect, path):
     assert centers[0]["at"] == 0 and centers[0]["value"] == 50, centers
     assert centers[-1]["at"] == 79 and abs(centers[-1]["value"] - 75) <= 1, centers
     assert tracked["keyframes"]["path0_y"]["keyframes"] == keys
+    frame = centers[1]["at"]
+    pointer(1108, 392)
+    pointer(959, 430)
+    pose = saved()["keyframes"]
+    assert [k["at"] for k in pose["path0_y"]["keyframes"]] == [0, frame, 79]
+    for axis in ["center_x_percent", "center_y_percent"]:
+        assert pose[axis] == tracked["keyframes"][axis]
+    key("Control_L", "z")
+    assert saved() == tracked
     key("Control_L", "z")
     assert saved() == shaped
     key("Control_L", "y")
     assert saved() == tracked
     expect("Seek 79", "End")
     program((295, 330, red), (870, 330, blue), (650, 225, red))
-    print("PASS cubic handle, animated anchor, previous key, tracked translation, Undo and Redo")
+    print("PASS cubic handle, animated anchor, previous key, tracked translation, independent shape pose, Undo and Redo")
 
 
 def check_movie(path):

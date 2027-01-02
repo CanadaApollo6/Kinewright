@@ -80,7 +80,13 @@ fn changed_path(values: [i64], index: u64, split: Option<f32>) -> Vec<i64> {
 
 fn reshape_mask(mut s: Editor, index: u64, split: Option<f32>) needs { Editing, Media } {
     let values = changed_path(s.finish.matte.view_of(), index, split)
-    if values.len() == 0 { return }
+    if values.len() == 0 {
+        s.refused = true
+        s.notice = if split.is_none() { "Minimum 3 points" }
+            else if s.finish.matte.len() >= 79 { "Maximum 12 points" }
+            else { "Too close to a point" }
+        return
+    }
     let ok = Editing.matte(0, 0, values.view_of()) == 1
     finish_setting(mut s, ok)
 }
@@ -128,7 +134,8 @@ fn draw_path(mut v: ui.View<Msg>, frame: MaskFrame, nodes: Vec<MaskKnot>) {
     mask_cross(mut v, frame.center)
 }
 
-fn path_hit(frame: MaskFrame, nodes: Vec<MaskKnot>, p: ui.canvas.Pt, shift: bool) -> Option<MatteAction> {
+fn path_hit(frame: MaskFrame, nodes: Vec<MaskKnot>, p: ui.canvas.Pt, mods: ui.Mods) -> Option<MatteAction> {
+    let shift = mods.shift
     let nearest = 10.0f32
     let result: Option<MatteAction> = .None
     let axes = MaskAxes {
@@ -143,6 +150,7 @@ fn path_hit(frame: MaskFrame, nodes: Vec<MaskKnot>, p: ui.canvas.Pt, shift: bool
         if !shift {
             let spots = [a.point, a.incoming, a.outgoing]
             for j in 0u64..3u64 {
+                if mods.cmd && j == 0 { continue }
                 let distance = ui.canvas.Pt.dist(spots[j], p)
                 if distance < nearest {
                     nearest = distance
@@ -169,7 +177,7 @@ fn path_hit(frame: MaskFrame, nodes: Vec<MaskKnot>, p: ui.canvas.Pt, shift: bool
             start = end
         }
     }
-    if !shift && result.is_none() && (inside || ui.canvas.Pt.dist(p, frame.center) <= 8.0) {
+    if !shift && !mods.cmd && result.is_none() && (inside || ui.canvas.Pt.dist(p, frame.center) <= 8.0) {
         return .Some(.Grab(.Box(1, frame.axes), p))
     }
     result

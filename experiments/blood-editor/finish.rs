@@ -171,7 +171,7 @@ unsafe extern "C" fn kw_matte_values(key: u64, dst: *mut i64, len: u64) -> u64 {
     navigation.copy_from_slice(&[-1, 0, -1]);
     with_player(|p| {
         if key == 1 {
-            let Some(values) = p.timeline.matte_values(true) else {
+            let Some(values) = p.timeline.chroma_values() else {
                 return 0;
             };
             fields[..MATTE_CONTROLS].copy_from_slice(&values);
@@ -192,7 +192,11 @@ unsafe extern "C" fn kw_matte_values(key: u64, dst: *mut i64, len: u64) -> u64 {
         if before > 0 {
             navigation[0] = state.nearby[before - 1].0;
         }
-        navigation[1] = i64::from(here);
+        navigation[1] = if state.position_only {
+            2
+        } else {
+            i64::from(here)
+        };
         if let Some(next) = state.nearby.get(before + usize::from(here)) {
             navigation[2] = next.0;
         }
@@ -223,7 +227,7 @@ unsafe extern "C" fn kw_matte(key: u64, preview: u64, src: *const i64, len: u64)
         if preview == 0 {
             let ok = p.attempt(|t| {
                 if key == 1 {
-                    t.set_matte(true, *values)
+                    t.set_chroma(*values)
                 } else {
                     t.set_mask(at, *values, points)
                 }
@@ -235,7 +239,7 @@ unsafe extern "C" fn kw_matte(key: u64, preview: u64, src: *const i64, len: u64)
             return false;
         }
         let Ok(doc) = (if key == 1 {
-            p.timeline.preview_matte(true, *values)
+            p.timeline.preview_chroma(*values)
         } else {
             p.timeline.preview_mask(at, *values, points)
         }) else {
@@ -247,9 +251,13 @@ unsafe extern "C" fn kw_matte(key: u64, preview: u64, src: *const i64, len: u64)
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn kw_toggle_mask_key() -> u64 {
+extern "C" fn kw_mask_key(shape_only: u64) -> u64 {
     let at = with_player(|p| p.playhead_frame());
-    apply_setting(|t| t.toggle_mask_key(at))
+    match shape_only {
+        0 => apply_setting(|t| t.toggle_mask_key(at)),
+        1 => apply_setting(|t| t.key_mask_shape(at)),
+        _ => 0,
+    }
 }
 
 #[unsafe(no_mangle)]
