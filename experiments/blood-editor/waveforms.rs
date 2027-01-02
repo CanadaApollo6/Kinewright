@@ -282,20 +282,17 @@ fn remap_peak(wave: &WaveformData, remap: &TimeRemap, from: u64, to: u64, unit: 
     let position = |at| {
         let frame = (at / unit) as i64;
         let mix = i128::from(at % unit);
-        i128::from(remap.position(TimeCode(frame))) * (i128::from(unit) - mix)
-            + i128::from(remap.position(TimeCode(frame + 1))) * mix
+        i128::from(remap.audio_boundary(TimeCode(frame))) * (i128::from(unit) - mix)
+            + i128::from(remap.audio_boundary(TimeCode(frame + 1))) * mix
     };
     let (a, b) = (position(from), position(to));
     let (mut low, mut high) = (a.min(b), a.max(b));
-    let keys = &remap.curve.keyframes;
-    let first = keys.partition_point(|k| k.at.0 <= (from / unit) as i64);
-    for key in &keys[first..] {
-        if key.at.0 > (to / unit) as i64 {
-            break;
-        }
-        let point = i128::from(key.value) * i128::from(unit);
-        low = low.min(point);
-        high = high.max(point);
+    let first = from.div_ceil(unit);
+    let last = to / unit;
+    if first <= last {
+        let (start, end) = remap.audio_bounds(TimeCode(first as i64), TimeCode(last as i64));
+        low = low.min(i128::from(start) * i128::from(unit));
+        high = high.max(i128::from(end) * i128::from(unit));
     }
     let length = i128::from(wave.source_frames.0) * i128::from(MILLI_FRAMES) * i128::from(unit);
     if low == high || length <= 0 {
@@ -396,8 +393,8 @@ mod tests {
         assert!(line.freeze(TimeCode(5), 10));
         line.reverse().unwrap();
         doc.tracks[0].clips[0].time_remap = Some(Box::new(line.remap()));
-        assert_eq!(peaks(&doc, 28), 9000);
-        assert_eq!(peaks(&doc, 29), 7);
+        assert_eq!(peaks(&doc, 28), 7);
+        assert_eq!(peaks(&doc, 29), 9000);
         assert_eq!(peaks(&doc, 39), 0);
     }
 

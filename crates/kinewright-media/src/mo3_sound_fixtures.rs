@@ -571,6 +571,7 @@ fn mo3_cancelling_reaches_the_sound_inside_a_shot() {
             output_channels: 2,
             inputs: None,
             cancel: Some(&cancel),
+            processing_budget: crate::audio::ProcessingBudget::Prepaid,
             has_effects: false,
             live: None,
             depth: 0,

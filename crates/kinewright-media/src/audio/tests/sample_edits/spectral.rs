@@ -466,7 +466,8 @@ fn a_repair_needs_room_on_the_playback_cursor_only_when_audible() {
     doc.media_pool[0].source_fingerprint = crate::decode::probe_path(file.path(), AssetId(1))
         .unwrap()
         .source_fingerprint;
-    let play = |doc: &Document, cancel: Option<&Arc<AtomicBool>>| {
+    let cancel = ExportCancellation::default().shared_signal();
+    let play = |doc: &Document, processing_budget| {
         let source = packet_index::tests::certify(
             file.path(),
             Arc::new(|bytes| {
@@ -493,7 +494,8 @@ fn a_repair_needs_room_on_the_playback_cursor_only_when_audible() {
                 output_rate: 48_000,
                 output_channels: 2,
                 inputs: Some(&inputs),
-                cancel,
+                cancel: Some(&cancel),
+                processing_budget,
                 live: None,
                 has_effects: false,
                 depth: 0,
@@ -505,14 +507,18 @@ fn a_repair_needs_room_on_the_playback_cursor_only_when_audible() {
     let mut repair = correction(4001..20_003);
     repair.enabled = false;
     set(&mut doc, 1, repair.clone());
-    check_pcm(&play(&doc, None).unwrap(), &dry);
+    check_pcm(&play(&doc, ProcessingBudget::OnDemand).unwrap(), &dry);
     repair.enabled = true;
     set(&mut doc, 1, repair);
     wrap_audio(&mut doc, 1);
     wrap_audio(&mut doc, 2);
-    assert!(matches!(play(&doc, None), Err(ref error) if is_capacity_error(error)));
-    let cancel = ExportCancellation::default().shared_signal();
-    check_pcm(&play(&doc, Some(&cancel)).unwrap(), &delivered(&doc));
+    assert!(
+        matches!(play(&doc, ProcessingBudget::OnDemand), Err(ref error) if is_capacity_error(error))
+    );
+    check_pcm(
+        &play(&doc, ProcessingBudget::Prepaid).unwrap(),
+        &delivered(&doc),
+    );
 }
 
 #[test]
@@ -615,6 +621,7 @@ fn simultaneous_dry_recordings_hold_separate_cursor_reservations() {
                     output_channels: channels,
                     inputs: Some(&inputs),
                     cancel: None,
+                    processing_budget: ProcessingBudget::OnDemand,
                     live: None,
                     has_effects: false,
                     depth: 0,

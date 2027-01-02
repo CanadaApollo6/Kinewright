@@ -5,7 +5,7 @@ use kinewright_core::{
     TrackId, TrackKind,
 };
 
-use super::{audio_segment_samples, mixer_segments};
+use super::{audio_segment_samples, real_time_review_segments};
 use crate::{clock::frame_to_samples, timeline::SoundSource};
 
 pub const REVIEW_AUDIO_RATE: u32 = crate::export::AUDIO_RATE;
@@ -96,10 +96,8 @@ fn collect_spans(
 ) -> Result<(), MediaError> {
     let decode_from = input.start;
     let decode_until = input.end;
-    for segment in mixer_segments(timeline, shot, input, REVIEW_AUDIO_RATE)? {
-        // Both clocks of a span run at one rate, which a retimed clip has not.
-        if !segment.clip.plays_in_real_time()
-            || !timeline.audio_mix.audible(segment.track.id)
+    for segment in real_time_review_segments(timeline, shot, input, REVIEW_AUDIO_RATE)? {
+        if !timeline.audio_mix.audible(segment.track.id)
             || shot.is_some_and(|kind| segment.track.kind != kind)
         {
             continue;

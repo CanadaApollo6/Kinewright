@@ -423,6 +423,36 @@ impl TimeRemap {
         self.split_position(local).0
     }
 
+    /// The audio edge at a clip frame, in thousandths of a source frame.
+    /// Forward sound starts at the picture's leading edge. In reverse it
+    /// starts at the end of that picture, where the preceding one began.
+    #[must_use]
+    pub fn audio_boundary(&self, local: TimeCode) -> i64 {
+        self.position(local)
+            .max(self.position(TimeCode(local.0.saturating_sub(1))))
+    }
+
+    /// The lowest and highest audio edges from `first` through `last`,
+    /// inclusive, in thousandths of a source frame.
+    #[must_use]
+    pub fn audio_bounds(&self, first: TimeCode, last: TimeCode) -> (i64, i64) {
+        let a = self.audio_boundary(first);
+        let b = self.audio_boundary(last);
+        let (mut low, mut high) = (a.min(b), a.max(b));
+        let keys = &self.curve.keyframes;
+        let start = keys.partition_point(|k| k.at < first);
+        for key in keys[start..].iter().take_while(|k| k.at <= last) {
+            for at in [key.at.0 - 1, key.at.0, key.at.0 + 1] {
+                if first.0 < at && at < last.0 {
+                    let edge = self.audio_boundary(TimeCode(at));
+                    low = low.min(edge);
+                    high = high.max(edge);
+                }
+            }
+        }
+        (low, high)
+    }
+
     pub(super) fn split_position(&self, local: TimeCode) -> (i64, u64) {
         let (place, part, ..) = self.position_with_residue(local);
         (place, part)

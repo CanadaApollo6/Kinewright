@@ -1,12 +1,3 @@
-//! Pitch-preserving sound for retimed media clips.
-//!
-//! Short grains of the source play at their natural rate, centred on points a
-//! fixed number of samples apart from the clip's start. Each block of grains
-//! begins and ends exactly on the clip's time map. Between those anchors one
-//! shortest path through the possible offsets lines up every overlap, and all
-//! channels share it. A sample therefore depends only on its place in the clip,
-//! never on the chunk or seek that asked for it.
-
 #![allow(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
@@ -24,26 +15,19 @@ use kinewright_core::{
 use super::{AudioDecoder, ReadOptions, SoundSegment, frame_to_samples, packet_index};
 use crate::decode::backend;
 
-/// Silent below this speed, where a grain would repeat as a buzz.
 pub(crate) const SLOWEST: f64 = 0.05;
 pub(crate) const FASTEST: f64 = 10.0;
 
 const HOPS_PER_SECOND: u32 = 50;
-/// One side of the offset search reaches a whole period down to 40 Hz in all.
 const SEARCHES_PER_SECOND: u32 = 80;
 const COARSE_RATE: u32 = 6_000;
-/// Returning to the time map shifts a block by up to half a period. Spread over
-/// two seconds that is below 5 cents for a 100 Hz voice.
 const BLOCK_HOPS: i64 = 96;
-/// Favours the offset nearest the time map among equally smooth ones.
 const DRIFT_COST: f64 = 0.001;
 
-/// Whether `clip` is retimed and still plays its own sound.
 pub(crate) fn supported(clip: &Clip) -> bool {
     cfg!(feature = "blood-audio") && clip.content.is_media() && !clip.plays_in_real_time()
 }
 
-/// The most one cursor holds beside its decoder.
 pub(crate) const fn working_bytes(rate: u32, channels: u16) -> u64 {
     let hop = (rate / HOPS_PER_SECOND) as u64;
     let reach = (rate / SEARCHES_PER_SECOND + 2 * (rate / COARSE_RATE) + 2) as u64;
@@ -61,15 +45,12 @@ enum Speed {
     },
 }
 
-/// Where a clip's own samples come from, on the output's sample clock.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct TimeMap {
     speed: Speed,
     source: Range<i64>,
-    /// The mix sample the clip starts on.
     origin: u64,
     length: i64,
-    frame: f64,
     rate: u32,
 }
 
@@ -107,12 +88,10 @@ impl TimeMap {
             source: source(clip.source_range.start)..source(clip.source_range.end),
             origin: origin.saturating_add(offset),
             length: at(end).saturating_sub(origin) as i64,
-            frame: samples_per(timeline.fps),
             rate,
         }))
     }
 
-    /// The source sample reached `at` samples into the clip.
     fn position(&self, at: i64) -> f64 {
         match &self.speed {
             Speed::Constant(speed) => self.source.start as f64 + at as f64 * speed,
@@ -120,7 +99,11 @@ impl TimeMap {
                 remap,
                 project_frame,
                 source_frame,
-            } => curve_position(remap, at as f64 / project_frame) * source_frame,
+            } => {
+                let frame = at as f64 / project_frame;
+                let edge = curve_position(remap, frame).max(curve_position(remap, frame - 1.0));
+                edge * source_frame
+            }
         }
     }
 
@@ -160,14 +143,7 @@ impl TimeMap {
         let [from, to] = [-1, 1].map(|side| (centre + side * self.hop() / 2).clamp(0, self.length));
         let speed = (self.position(to) - self.position(from)) / (to - from).max(1) as f64;
         let reversed = speed < 0.0;
-        let mut at = self.position(centre);
-        if reversed {
-            // A mirrored picture shows frame `n` from its start. The sound of
-            // that frame, turned round, starts at its end.
-            at -= speed * self.frame;
-        }
-        // In the direction of play: everything heard without an offset lies
-        // inside the clip's own source, if the source is long enough.
+        let at = self.position(centre);
         let (first, last) = if reversed {
             (self.source.start + after, self.source.end - before)
         } else {
@@ -192,7 +168,6 @@ impl TimeMap {
     }
 }
 
-/// The source frame at `frame`, which may lie between two project frames.
 fn curve_position(remap: &TimeRemap, frame: f64) -> f64 {
     let keys = &remap.curve.keyframes;
     let whole = frame.floor() as i64;
@@ -216,18 +191,14 @@ fn curve_position(remap: &TimeRemap, frame: f64) -> f64 {
     (left + (right - left) * along) / MILLI_FRAMES as f64
 }
 
-/// One piece of the source, in the order it plays.
 struct Grain {
     centre: i64,
     before: i64,
     after: i64,
-    /// The source boundary under `centre` before any offset.
     at: i64,
     reversed: bool,
     audible: bool,
-    /// Offsets that stay inside the clip's own source.
     offsets: Range<i64>,
-    /// Frames of `samples` before the centre.
     reach: i64,
     samples: Vec<f32>,
 }
@@ -253,7 +224,6 @@ impl Grain {
         self.samples = samples;
     }
 
-    /// Keep only what plays at `offset`.
     fn settle(&mut self, offset: i64, channels: usize) {
         if self.samples.is_empty() {
             return;
@@ -264,7 +234,6 @@ impl Grain {
         self.reach = self.before;
     }
 
-    /// Averages of `step` frames from `from` frames after the centre.
     fn averages(&self, from: i64, step: i64, count: usize, channels: usize) -> Vec<[f32; 2]> {
         let first = (self.reach + from) as usize * channels;
         let scale = 1.0 / step as f32;
@@ -302,7 +271,6 @@ impl Block {
         let margin = radius * coarse + 2 * coarse;
         let range = map.block_grains(index);
         let mut grains: Vec<_> = (range.start..=range.end).map(|g| map.grain(g)).collect();
-        // One pass through the file, whichever way the clip plays it.
         let mut order: Vec<_> = (0..grains.len()).filter(|&g| grains[g].audible).collect();
         order.sort_by_key(|&g| grains[g].source(margin).start);
         for g in order {
@@ -324,7 +292,6 @@ impl Block {
         })
     }
 
-    /// What plays from `at` up to the next grain's centre.
     fn render(&self, overlap: usize, at: i64, channels: usize) -> Vec<f32> {
         let (left, right) = (&self.grains[overlap], &self.grains[overlap + 1]);
         let hop = right.centre - left.centre;
@@ -358,8 +325,6 @@ impl Block {
     }
 }
 
-/// The offsets that make the block's overlaps differ least in all, with both
-/// ends on the time map. Spreading a leftover phase costs less than one jump.
 fn align(
     grains: &[Grain],
     centres: &[i64],
@@ -411,8 +376,6 @@ fn align(
             (DRIFT_COST * energy + 1e-9) * part * part
         };
         let mut best = vec![(f64::INFINITY, 0_u16); width];
-        // `tail[a + i]` against `head[b + i]` for a fixed `b - a` is one run
-        // of differences under a sliding window.
         for shift in 1 - width as i64..width as i64 {
             let from = (-shift).max(0) as usize;
             let to = (width as i64 - shift.max(0)) as usize;
@@ -458,7 +421,6 @@ fn align(
     offsets
 }
 
-/// Reads forward and keeps only what the next grain can still use.
 #[derive(Default)]
 struct Reader {
     decoder: Option<Box<AudioDecoder>>,
@@ -468,7 +430,6 @@ struct Reader {
 }
 
 impl Reader {
-    /// Source frames `wanted`, silent outside `bounds` and past the recording.
     fn read(
         &mut self,
         path: &Path,
@@ -485,8 +446,7 @@ impl Reader {
             return Ok(output);
         }
         let held = |reader: &Self| reader.start + (reader.samples.len() / width) as i64;
-        // Reading on is cheaper than a seek, which decodes a second of lead-in.
-        let near = self.ended || from <= held(self) + i64::from(rate);
+        let near = self.ended || from <= held(self) + super::preroll_samples(rate) as i64;
         if self.decoder.is_none() || from < self.start || !near {
             *self = Self::default();
             self.decoder = Some(Box::new(AudioDecoder::open_with(
@@ -525,7 +485,6 @@ impl Reader {
     }
 }
 
-/// One retimed clip's sound, a bounded block at a time.
 pub(super) struct Stretch {
     map: TimeMap,
     reader: Reader,
@@ -547,7 +506,6 @@ impl Stretch {
         self.map == *map
     }
 
-    /// Drop the decoder after an interrupted read. A finished block stays.
     pub(super) fn reset(&mut self) {
         self.reader = Reader::default();
     }
@@ -558,8 +516,6 @@ impl Stretch {
         self.reservation = None;
     }
 
-    /// Interleaved samples from mix sample `at`, up to the next grain. Empty
-    /// outside the clip.
     pub(super) fn render(
         &mut self,
         path: &Path,
@@ -574,13 +530,7 @@ impl Stretch {
         if at >= map.length {
             return Ok(Vec::new());
         }
-        // Delivery reserves this before it starts.
-        if options.cancel.is_none()
-            && self.reservation.is_none()
-            && let Some(source) = options.source
-        {
-            self.reservation = Some(source.charge(working_bytes(map.rate, channels))?);
-        }
+        options.reserve_processing(&mut self.reservation, working_bytes(map.rate, channels))?;
         let grain = (at / map.hop()).min(map.hops() - 1);
         let index = (grain / BLOCK_HOPS).min(map.blocks() - 1);
         let width = usize::from(channels.max(1));

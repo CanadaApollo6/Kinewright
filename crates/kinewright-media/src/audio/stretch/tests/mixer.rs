@@ -1,5 +1,3 @@
-//! Retimed clips through the same mixer playback and export use.
-
 use std::{collections::BTreeMap, sync::Arc};
 
 use kinewright_core::{
@@ -21,7 +19,6 @@ use crate::{
 const LEFT: f64 = 440.0;
 const RIGHT: f64 = 1_250.0;
 
-/// Six seconds of two tones.
 fn recording() -> GeneratedMedia {
     crate::initialize_ffmpeg().unwrap();
     let frames = 48_000 * 6;
@@ -116,9 +113,7 @@ fn another_device_rate_and_a_shot_keep_the_pitch() {
     let media = recording();
     let mut document = at_speed(&media, 50);
     let heard = played(&document, 0, 44_100);
-    // `level` counts in 48 kHz samples.
-    let scale = f64::from(RATE) / 44_100.0;
-    assert!(level(&side(&heard, 0), LEFT * scale) > 0.47);
+    assert!(level_at_rate(&side(&heard, 0), LEFT, 44_100) > 0.47);
     let tail = played(&document, 7, 44_100);
     assert_eq!(tail, heard[samples(&document, 7, 44_100)..]);
 
@@ -158,7 +153,6 @@ fn trims_gain_and_mutes_apply_in_project_time() {
     muted.tracks[0].clips[0].picture_only = true;
     assert!(exported(&muted).iter().all(|sample| *sample == 0.0));
 
-    // A split joins without a seam: both sides meet the source there.
     let mut split = plain.clone();
     Operation::SplitClip {
         clip: ClipId(1),
@@ -215,7 +209,16 @@ fn a_segment_names_the_source_it_passes() {
     let whole = timeline_audio_segments(&document, TimeCode::ZERO..document.duration).unwrap();
     assert_eq!(whole[0].source, TimeCode::ZERO..asset);
     let part = timeline_audio_segments(&document, TimeCode(10)..TimeCode(20)).unwrap();
-    assert_eq!(part[0].source, TimeCode(20)..TimeCode(41));
+    assert_eq!(part[0].source, TimeCode(20)..TimeCode(40));
+    let slow = at_speed(&media, 50);
+    let part = timeline_audio_segments(&slow, TimeCode(11)..TimeCode(21)).unwrap();
+    assert_eq!(part[0].source, TimeCode(5)..TimeCode(11));
+    let reverse = curved(&media, |line| line.reverse().unwrap());
+    let part = timeline_audio_segments(&reverse, TimeCode(10)..TimeCode(20)).unwrap();
+    assert_eq!(
+        part[0].source,
+        TimeCode(asset.0 - 20)..TimeCode(asset.0 - 10)
+    );
 }
 
 #[test]
@@ -261,7 +264,6 @@ fn playback_goes_on_after_an_interrupted_read() {
     assert!(missed > 5, "{missed}");
 }
 
-/// The curve edits the speed panel makes.
 fn curved(media: &GeneratedMedia, edit: impl Fn(&mut SpeedLine)) -> Document {
     let mut document = at_speed(media, 100);
     let mut line = SpeedLine::of(&document, &document.tracks[0].clips[0]).unwrap();

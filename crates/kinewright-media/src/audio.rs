@@ -4077,9 +4077,17 @@ pub(crate) const fn recording_bytes(direct: bool, repair: bool) -> u64 {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) enum ProcessingBudget {
+    #[default]
+    OnDemand,
+    Prepaid,
+}
+
 pub(crate) struct AudioMixSource {
     recording: Option<Box<spectral_mix::Recording>>,
     stretch: Option<Box<stretch::Stretch>>,
+    processing_budget: ProcessingBudget,
     input: Input,
     exact: bool,
     legacy_media: Option<kinewright_core::LegacyMediaGrant>,
@@ -4136,6 +4144,7 @@ impl AudioMixSource {
                     live: live.as_deref(),
                     run_origin: (played == 0).then_some(*run_origin),
                     positioned: false,
+                    processing_budget: self.processing_budget,
                 };
                 (path, options, decoder)
             }
@@ -4170,30 +4179,7 @@ impl AudioMixSource {
     /// More samples: whatever the decoder has next, or from a shot no more
     /// than are wanted, so nothing mixed before a live edit is left waiting.
     fn fill_pending(&mut self, wanted: usize) -> Result<bool, MediaError> {
-        if let Some(stretch) = &mut self.stretch
-            && let SoundFeed::Media {
-                path,
-                certified,
-                cancel,
-                live,
-                ..
-            } = &self.feed
-        {
-            let options = ReadOptions {
-                source: certified.as_ref(),
-                cancel: cancel.clone(),
-                live: live.as_deref(),
-                ..ReadOptions::default()
-            };
-            self.pending = stretch.render(
-                path,
-                &options,
-                self.next_project_sample,
-                self.output_channels,
-            )?;
-            return Ok(!self.pending.is_empty());
-        }
-        if let Some(recording) = &mut self.recording
+        if (self.stretch.is_some() || self.recording.is_some())
             && let SoundFeed::Media {
                 path,
                 certified,
@@ -4207,15 +4193,26 @@ impl AudioMixSource {
                 source: certified.as_ref(),
                 cancel: cancel.clone(),
                 live: live.as_deref(),
+                processing_budget: self.processing_budget,
                 ..ReadOptions::default()
             };
-            if self.output_channels > 2
-                || recording.positioned(
+            if let Some(stretch) = &mut self.stretch {
+                self.pending = stretch.render(
                     path,
                     &options,
                     self.next_project_sample,
-                    self.output_rate,
-                )?
+                    self.output_channels,
+                )?;
+                return Ok(!self.pending.is_empty());
+            }
+            if let Some(recording) = &mut self.recording
+                && (self.output_channels > 2
+                    || recording.positioned(
+                        path,
+                        &options,
+                        self.next_project_sample,
+                        self.output_rate,
+                    )?)
             {
                 *decoder = None;
                 self.opened = false;
@@ -4535,6 +4532,7 @@ pub(crate) struct MixerSetup<'a> {
     pub(crate) output_rate: u32,
     pub(crate) output_channels: u16,
     pub(crate) inputs: Option<&'a crate::owned_io::PlaybackInputs>,
+    pub(crate) processing_budget: ProcessingBudget,
     pub(crate) cancel: Option<&'a Arc<AtomicBool>>,
     /// Whether a timeline above has effects that remember earlier sound. The
     /// decoders below them must then start where an export would.
@@ -4600,7 +4598,7 @@ fn shot_track_roles(timeline: Timeline<'_>, kind: TrackKind) -> [HashSet<TrackId
     [heard, keys]
 }
 
-fn mixer_segments(
+fn real_time_review_segments(
     timeline: Timeline<'_>,
     shot: Option<TrackKind>,
     input: std::ops::Range<u64>,
@@ -4609,7 +4607,8 @@ fn mixer_segments(
     Ok(
         mixer_runs(timeline, shot, input, output_rate, EditClock::default())?
             .into_iter()
-            .map(|run| run.segment),
+            .map(|run| run.segment)
+            .filter(|segment| segment.clip.plays_in_real_time()),
     )
 }
 
@@ -4682,6 +4681,7 @@ impl MixRun<'_> {
         Ok(AudioMixSource {
             input: self.input,
             stretch,
+            processing_budget: setup.processing_budget,
             recording: segment
                 .clip
                 .sample_audio()
@@ -4829,6 +4829,7 @@ impl AudioMixer {
                 output_rate,
                 output_channels,
                 inputs,
+                processing_budget: ProcessingBudget::OnDemand,
                 cancel: None,
                 has_effects: false,
                 live: Some(&live),
@@ -4855,6 +4856,7 @@ impl AudioMixer {
                 output_rate,
                 output_channels,
                 inputs,
+                processing_budget: ProcessingBudget::OnDemand,
                 cancel: None,
                 has_effects: false,
                 live: None,
@@ -5948,6 +5950,23 @@ struct ReadOptions<'a> {
     /// Where the clip this reads a part of begins, when that is not here.
     run_origin: Option<u64>,
     positioned: bool,
+    processing_budget: ProcessingBudget,
+}
+
+impl ReadOptions<'_> {
+    fn reserve_processing(
+        &self,
+        held: &mut Option<crate::owned_io::LifetimeGuard>,
+        bytes: u64,
+    ) -> Result<(), MediaError> {
+        if let ProcessingBudget::OnDemand = self.processing_budget
+            && held.is_none()
+            && let Some(source) = self.source
+        {
+            *held = Some(source.charge(bytes)?);
+        }
+        Ok(())
+    }
 }
 
 /// One audio stream of a file, open but still at its start.

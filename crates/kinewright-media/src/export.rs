@@ -1484,6 +1484,7 @@ fn open_segment(
                     output_channels: AUDIO_CHANNELS,
                     inputs: checks.inputs,
                     cancel: Some(&cancel),
+                    processing_budget: crate::audio::ProcessingBudget::Prepaid,
                     has_effects: !audio_mix.buses.is_empty()
                         || !audio_mix.master.effects.is_empty(),
                     live: None,

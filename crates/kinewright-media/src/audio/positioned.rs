@@ -264,6 +264,7 @@ impl Stream {
                 run_origin: Some(origin),
                 positioned: true,
                 live: input.live,
+                processing_budget: input.processing_budget,
             };
             let offset = |at| usize::try_from(2 * (at - frames.start)).expect("bounded read");
             let part = &mut output[offset(start)..offset(end)];

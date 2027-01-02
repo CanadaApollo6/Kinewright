@@ -1,10 +1,11 @@
 use std::ops::Range;
 
 use kinewright_core::{
-    AssetId, BlendMode, COMPOSITE_DEPTH_MAX, Clip, ClipContent, ClipId, CompositeId, Document,
-    Effect, FrameRounding, MediaError, Parents, ParticlePreset, Rational, ShapeKind, SolidColor,
-    SourceMoment, TimeCode, Timeline, Title, Track, TrackId, TrackKind, TransitionAxis,
-    TransitionShading, clip_time_map, map_frames_with_rounding, transition_descriptor,
+    AssetId, BlendMode, COMPOSITE_DEPTH_MAX, Clip, ClipContent, ClipId, ClipTimeMap, CompositeId,
+    Document, Effect, FrameRounding, MILLI_FRAMES, MediaError, Parents, ParticlePreset, Rational,
+    ShapeKind, SolidColor, SourceMoment, TimeCode, Timeline, Title, Track, TrackId, TrackKind,
+    TransitionAxis, TransitionShading, clip_time_map, map_frames_with_rounding,
+    transition_descriptor,
 };
 
 use crate::carrier::Carrier;
@@ -685,16 +686,43 @@ impl SoundSegment<'_> {
             && self.clip.source_range.end == next.clip.source_range.start
     }
 
+    fn source_bounds(&self, fps: Rational) -> Result<Range<TimeCode>, MediaError> {
+        match clip_time_map(self.source_fps, self.clip)
+            .map_err(|e| MediaError::Backend(e.to_string()))?
+        {
+            ClipTimeMap::Constant(rate) => {
+                Ok(
+                    self.source_at(self.project.start, fps, rate, FrameRounding::Floor)?
+                        ..self.source_at(self.project.end, fps, rate, FrameRounding::Ceil)?,
+                )
+            }
+            ClipTimeMap::Remap(curve) => {
+                let origin = self.clip.timeline_start.0;
+                let (low, high) = curve.audio_bounds(
+                    TimeCode(self.project.start.0 - origin),
+                    TimeCode(self.project.end.0 - origin),
+                );
+                let source = &self.clip.source_range;
+                let start = low
+                    .div_euclid(MILLI_FRAMES)
+                    .clamp(source.start.0, source.end.0 - 1);
+                let end = (-(-high).div_euclid(MILLI_FRAMES)).clamp(start + 1, source.end.0);
+                Ok(TimeCode(start)..TimeCode(end))
+            }
+        }
+    }
+
     fn source_at(
         &self,
         at: TimeCode,
         project_rate: Rational,
+        source_rate: Rational,
         rounding: FrameRounding,
     ) -> Result<TimeCode, MediaError> {
         let local = at
             .checked_sub(self.clip.timeline_start)
             .ok_or_else(|| MediaError::Backend("timeline position underflowed".to_owned()))?;
-        let offset = map_frames_with_rounding(local, project_rate, self.source_fps, rounding)
+        let offset = map_frames_with_rounding(local, project_rate, source_rate, rounding)
             .map_err(|error| MediaError::Backend(error.to_string()))?;
         let frame = self
             .source_range
@@ -702,31 +730,6 @@ impl SoundSegment<'_> {
             .checked_add(offset)
             .ok_or_else(|| MediaError::Backend("source position overflowed".to_owned()))?;
         Ok(frame.min(self.source_range.end))
-    }
-
-    /// The source frames a retimed clip passes, whichever way it plays them.
-    fn retimed_source(&self, project_rate: Rational) -> Result<Range<TimeCode>, MediaError> {
-        let error =
-            |error: kinewright_core::TimeMappingError| MediaError::Backend(error.to_string());
-        let clip = self.clip;
-        let map = clip_time_map(self.source_fps, clip).map_err(error)?;
-        let first = self.project.start.0 - clip.timeline_start.0;
-        let end = self.project.end.0 - clip.timeline_start.0;
-        // A curve only turns at a point, and a hold ends the frame before one.
-        let turns = (clip.time_remap.iter())
-            .flat_map(|remap| &remap.curve.keyframes)
-            .flat_map(|key| [key.at.0 - 1, key.at.0])
-            .filter(|at| (first..end).contains(at));
-        let mut source = clip.source_range.end..clip.source_range.start;
-        for local in turns.chain([first, end]) {
-            let frame = map
-                .moment(&clip.source_range, TimeCode(local), project_rate)
-                .map_err(error)?
-                .frame;
-            source.start = source.start.min(frame);
-            source.end = source.end.max(TimeCode(frame.0 + 1));
-        }
-        Ok(source)
     }
 
     pub(crate) fn samples(
@@ -852,8 +855,12 @@ pub(crate) fn sound_segments(
         // Each re-enable starts on a whole frame of the uncut recording.
         for run in segments[from..].chunk_by_mut(|a, b| a.project.end == b.project.start) {
             let start = run[0].project.start;
-            let source = recording.source_at(start, timeline.fps, FrameRounding::Floor)?
-                ..recording.source_range.end;
+            let source = recording.source_at(
+                start,
+                timeline.fps,
+                recording.source_fps,
+                FrameRounding::Floor,
+            )?..recording.source_range.end;
             for segment in run {
                 segment.recording_start = Some(start);
                 segment.frame_origin = (start == first.project.start).then_some(first.clip.id);
@@ -869,12 +876,8 @@ pub(crate) fn sound_segments(
         }
         segment.project.start = segment.project.start.max(project.start);
         segment.project.end = segment.project.end.min(requested_end);
-        if !segment.clip.plays_in_real_time() {
-            segment.source_range = segment.retimed_source(timeline.fps)?;
-        } else if segment.recording_start.is_none() && segment.clip.sample_audio().is_none() {
-            segment.source_range =
-                segment.source_at(segment.project.start, timeline.fps, FrameRounding::Floor)?
-                    ..segment.source_at(segment.project.end, timeline.fps, FrameRounding::Ceil)?;
+        if segment.recording_start.is_none() && segment.clip.sample_audio().is_none() {
+            segment.source_range = segment.source_bounds(timeline.fps)?;
         }
     }
     Ok(segments)

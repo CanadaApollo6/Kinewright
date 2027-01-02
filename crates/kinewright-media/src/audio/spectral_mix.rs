@@ -263,14 +263,7 @@ impl Input {
         until: u64,
         working_bytes: u64,
     ) -> Result<StereoExcerpt<'_>, MediaError> {
-        // Delivery carries its cancellation signal into every nested shot
-        // and reserves all runs up front. Playback and review pay as they go.
-        if options.cancel.is_none()
-            && self.reservation.is_none()
-            && let Some(source) = options.source
-        {
-            self.reservation = Some(source.charge(working_bytes)?);
-        }
+        options.reserve_processing(&mut self.reservation, working_bytes)?;
         let drop = usize::try_from(frames.start.saturating_sub(self.start)).unwrap_or(usize::MAX);
         let skip = self.samples.len().min(drop.saturating_mul(2));
         self.samples.drain(..skip);
@@ -414,6 +407,7 @@ impl super::AudioMixSource {
             output_channels: 2,
             inputs,
             cancel: Some(&cancel.shared_signal()),
+            processing_budget: crate::audio::ProcessingBudget::Prepaid,
             has_effects: false,
             live: None,
             depth: 0,

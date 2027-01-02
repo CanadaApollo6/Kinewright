@@ -12,12 +12,10 @@ fn constant(percent: u32, seconds: i64) -> TimeMap {
         source: RATE.into()..i64::from(RATE) * (1 + seconds),
         origin: 0,
         length: ((i64::from(RATE) * seconds) as f64 / speed) as i64,
-        frame: 1_600.0,
         rate: RATE,
     }
 }
 
-/// Points are project frames and source frames at 30 fps.
 fn curve(points: &[(i64, i64)], kind: KeyframeInterpolation) -> TimeMap {
     let duration = points.last().unwrap().0;
     let keyframes = (points.iter())
@@ -47,13 +45,10 @@ fn curve(points: &[(i64, i64)], kind: KeyframeInterpolation) -> TimeMap {
         source: places.clone().min().unwrap()..places.max().unwrap(),
         origin: 0,
         length: duration * 1_600,
-        frame: 1_600.0,
         rate: RATE,
     }
 }
 
-/// Stereo source of two mono signals. Outside the clip's range it is far too
-/// loud to miss.
 fn play(map: &TimeMap, range: Range<i64>, source: [&[f32]; 2]) -> Vec<f32> {
     let mut output = Vec::new();
     let mut at = range.start;
@@ -87,21 +82,23 @@ fn side(samples: &[f32], channel: usize) -> Vec<f32> {
     samples.iter().skip(channel).step_by(2).copied().collect()
 }
 
-/// The amplitude of `frequency` in a mono signal, in windows too short to
-/// notice the few cents a block may be off.
 fn level(samples: &[f32], frequency: f64) -> f64 {
+    level_at_rate(samples, frequency, RATE)
+}
+
+fn level_at_rate(samples: &[f32], frequency: f64, rate: u32) -> f64 {
     let windows: Vec<_> = (samples.as_chunks::<8_192>().0.iter())
-        .map(|window| amplitude(window, frequency))
+        .map(|window| amplitude(window, frequency, rate))
         .collect();
     assert!(!windows.is_empty());
     windows.iter().sum::<f64>() / windows.len() as f64
 }
 
-fn amplitude(samples: &[f32], frequency: f64) -> f64 {
+fn amplitude(samples: &[f32], frequency: f64, rate: u32) -> f64 {
     let (mut real, mut imaginary, mut weight) = (0.0, 0.0, 0.0);
     for (at, sample) in samples.iter().enumerate() {
         let (sin, cos) =
-            (std::f64::consts::TAU * at as f64 * frequency / f64::from(RATE)).sin_cos();
+            (std::f64::consts::TAU * at as f64 * frequency / f64::from(rate)).sin_cos();
         let window = 0.5 - 0.5 * (std::f64::consts::TAU * at as f64 / samples.len() as f64).cos();
         real += f64::from(*sample) * window * cos;
         imaginary += f64::from(*sample) * window * sin;
@@ -110,10 +107,9 @@ fn amplitude(samples: &[f32], frequency: f64) -> f64 {
     2.0 * real.hypot(imaginary) / weight
 }
 
-/// How far the loudest pitch near `frequency` is from it, in cents.
 fn detuned(samples: &[f32], frequency: f64) -> f64 {
     let window = &samples[..samples.len().min(48_000)];
-    let near = |cents: f64| amplitude(window, frequency * (cents / 1_200.0).exp2());
+    let near = |cents: f64| amplitude(window, frequency * (cents / 1_200.0).exp2(), RATE);
     (-10..=10)
         .map(|step| f64::from(2 * step))
         .map(|cents| (near(cents), cents))
@@ -142,7 +138,6 @@ fn tones_keep_their_pitch_level_and_side_at_every_constant_speed() {
                 let heard = side(&heard, channel);
                 let what = format!("{own} Hz at {percent}%");
                 let kept = level(&heard, own);
-                // Both sides share one offset, so neither tone is always exact.
                 let kept = kept / amplitude;
                 assert!((0.9..1.03).contains(&kept), "{what}: {kept}");
                 let resampled = own * f64::from(percent) / 100.0;
@@ -226,7 +221,6 @@ fn the_ends_meet_the_source_and_nothing_outside_the_trim_is_heard() {
             "{percent}%"
         );
     }
-    // Shorter than one grain.
     let mut tiny = constant(50, 1);
     tiny.source.end = tiny.source.start + 300;
     tiny.length = 600;
@@ -238,15 +232,15 @@ fn the_ends_meet_the_source_and_nothing_outside_the_trim_is_heard() {
 fn backwards_at_full_speed_is_the_source_turned_round() {
     let noise = pseudo_random_amplitude(48_000 * 6, 0.4);
     let hum = tone(173.0, 0.4, RATE, noise.len());
-    // As `TimeRemap::mirrored` leaves it: the source's end is one frame early.
-    let map = curve(
-        &[(-1, 90), (89, 0), (90, -1)],
-        KeyframeInterpolation::Linear,
-    );
-    let map = TimeMap {
-        source: 0..90 * 1_600,
-        ..map
+    let reverse = |frames| {
+        let mut map = curve(&[(0, 0), (frames, 90)], KeyframeInterpolation::Linear);
+        let Speed::Curve { remap, .. } = &mut map.speed else {
+            unreachable!()
+        };
+        **remap = remap.mirrored().unwrap();
+        map
     };
+    let map = reverse(90);
     let heard = play(&map, 0..map.length, [&noise, &hum]);
     for (channel, source) in [&noise, &hum].into_iter().enumerate() {
         let turned: Vec<_> = source[..90 * 1_600].iter().rev().copied().collect();
@@ -255,10 +249,7 @@ fn backwards_at_full_speed_is_the_source_turned_round() {
             .fold(0.0, f32::max);
         assert!(worst < 1e-5, "{worst}");
     }
-    let slow = curve(
-        &[(-1, 60), (119, 0), (120, 0)],
-        KeyframeInterpolation::Linear,
-    );
+    let slow = reverse(180);
     let heard = play(&slow, 9_600..96_000, [&hum, &hum]);
     assert!(level(&side(&heard, 0), 173.0) > 0.37);
 }
