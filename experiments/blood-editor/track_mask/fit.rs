@@ -107,7 +107,10 @@ impl Tracker {
             return Err("Mask region cannot be tracked".into());
         }
         let probes: Vec<[f64; 3]> = probes.iter().copied().filter(|p| p[2] > 0.0).collect();
-        let levels = blurred(first).map(|image| Level::new(&image, center, &probes));
+        let images = blurred(first);
+        let levels = images
+            .each_ref()
+            .map(|image| Level::new(image, center, &probes));
         let total: f64 = probes.iter().map(|p| p[2]).sum();
         let finest = &levels[FINEST];
         if probes.len() < MIN_SAMPLES || total < MIN_WEIGHT {
@@ -140,9 +143,8 @@ impl Tracker {
                 bias: [0.0; 3],
             },
         };
-        let image = blur(first, BLUR_PASSES[FINEST]);
         let normal = tracker.normal(
-            &image,
+            &images[FINEST],
             FINEST,
             &tracker.pose,
             f64::INFINITY,
@@ -273,7 +275,7 @@ impl Tracker {
                 as i32
         });
         let stride = level.points.len().div_ceil(MAX_SEARCH_POINTS) | 1;
-        let mut best: Option<(f64, [i32; 2], Pose)> = None;
+        let mut best: Option<(f64, Pose)> = None;
         for oy in -radius[1]..=radius[1] {
             check(cancel)?;
             for ox in -radius[0]..=radius[0] {
@@ -284,12 +286,12 @@ impl Tracker {
                     continue;
                 };
                 let score = score - 1.0e-3 * f64::from(ox.abs() + oy.abs());
-                if best.as_ref().is_none_or(|(top, _, _)| score > *top) {
-                    best = Some((score, [ox, oy], Pose { warp, gain, bias }));
+                if best.as_ref().is_none_or(|(top, _)| score > *top) {
+                    best = Some((score, Pose { warp, gain, bias }));
                 }
             }
         }
-        Ok(best.and_then(|(_, offset, pose)| (offset != [0, 0]).then_some(pose)))
+        Ok(best.map(|(_, pose)| pose))
     }
 
     fn correlate(
@@ -336,7 +338,7 @@ impl Tracker {
                 return Ok(None);
             };
             let mut next = pose;
-            let mut travel = 0.0_f64;
+            let mut travel = change[8..].iter().map(|v| v.abs()).fold(0.0, f64::max);
             for (direction, amount) in directions.iter().zip(change) {
                 travel = travel.max(amount.abs());
                 for (value, part) in next.warp.iter_mut().zip(direction) {

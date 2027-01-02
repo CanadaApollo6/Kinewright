@@ -22,12 +22,6 @@ use eframe::egui;
 
 const MATTE_PREFIX: &str = "matte_";
 
-/// Whether a card draws this mask parameter itself.
-pub(super) fn owns(name: &str) -> bool {
-    matches!(name, MASK_WINDOW_COUNT_PARAMETER | MASK_COMBINE_PARAMETER)
-        || window_control(name).is_some()
-}
-
 /// `window2_feather_basis_points` → `feather_basis_points`.
 fn window_control(name: &str) -> Option<&str> {
     let rest = name.strip_prefix("window")?;

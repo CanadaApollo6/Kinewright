@@ -117,7 +117,7 @@ def edit_paths(ui, key, expect, path):
     assert pose["mask_tx"] == tracked["keyframes"]["mask_tx"]
     key("Control_L", "z")
     assert saved() == tracked
-    pointer(1185, 392)
+    pointer(1185, 468)
     assert saved() == shaped
     key("Control_L", "z")
     assert saved() == tracked

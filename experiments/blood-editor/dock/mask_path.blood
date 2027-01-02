@@ -91,8 +91,8 @@ fn reshape_mask(mut s: Editor, index: u64, split: Option<f32>) needs { Editing, 
     finish_setting(mut s, ok)
 }
 
-fn path_screen(frame: MaskFrame, point: ui.canvas.Pt) -> ui.canvas.Pt {
-    mask_corner(frame, point.x / 10000.0, point.y / 10000.0)
+fn path_vertex(frame: MaskFrame, point: ui.canvas.Pt) -> MaskVertex {
+    mask_vertex(frame, point.x / 10000.0, point.y / 10000.0)
 }
 
 fn current_knots(s: Editor) -> Vec<MaskKnot> {
@@ -101,82 +101,87 @@ fn current_knots(s: Editor) -> Vec<MaskKnot> {
     shape_knots(coords.view_of())
 }
 
-fn screen_knot(frame: MaskFrame, k: MaskKnot) -> MaskKnot {
-    MaskKnot {
-        point: path_screen(frame, k.point),
-        incoming: path_screen(frame, k.incoming),
-        outgoing: path_screen(frame, k.outgoing)
-    }
-}
-
 const PATH_STEPS: u64 = 32
 
 fn draw_path(mut v: ui.View<Msg>, frame: MaskFrame, nodes: Vec<MaskKnot>) {
     for i in 0u64..nodes.len() {
         let a = nodes[i]
         let b = nodes[(i + 1) % nodes.len()]
-        let last = path_screen(frame, a.point)
+        let last = path_vertex(frame, a.point)
         for j in 1u64..(PATH_STEPS + 1) {
-            let next = path_screen(frame, split_knot(a, b, j.to_f32() / PATH_STEPS.to_f32()).point)
-            outline(mut v, last, next)
+            let next = path_vertex(frame, split_knot(a, b, j.to_f32() / PATH_STEPS.to_f32()).point)
+            mask_outline(mut v, frame, last, next)
             last = next
         }
     }
     for knot in nodes {
-        let k = screen_knot(frame, knot)
-        for h in [k.incoming, k.outgoing] {
-            outline(mut v, k.point, h)
+        let vertex = path_vertex(frame, knot.point)
+        for handle in [knot.incoming, knot.outgoing] {
+            let tip = path_vertex(frame, handle)
+            mask_outline(mut v, frame, vertex, tip)
+            let .Some(h) = mask_screen(tip) else { continue }
             rect(mut v, h.x - 5.0, h.y - 5.0, 10.0, 10.0, WELL, 5.0)
             rect(mut v, h.x - 3.5, h.y - 3.5, 7.0, 7.0, 0xFFB192, 3.5)
         }
-        rect(mut v, k.point.x - 6.0, k.point.y - 6.0, 12.0, 12.0, WELL, 2.0)
-        rect(mut v, k.point.x - 4.5, k.point.y - 4.5, 9.0, 9.0, MINT, 1.5)
+        let .Some(anchor) = mask_screen(vertex) else { continue }
+        rect(mut v, anchor.x - 6.0, anchor.y - 6.0, 12.0, 12.0, WELL, 2.0)
+        rect(mut v, anchor.x - 4.5, anchor.y - 4.5, 9.0, 9.0, MINT, 1.5)
     }
     mask_cross(mut v, frame.center)
 }
 
+fn closest_fraction(a: ui.canvas.Pt, b: ui.canvas.Pt, p: ui.canvas.Pt) -> f32 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let square = dx * dx + dy * dy
+    if square == 0.0 { return 0.0 }
+    std.num.clamp<f32>(((p.x - a.x) * dx + (p.y - a.y) * dy) / square, 0.0, 1.0)
+}
+
 fn path_hit(frame: MaskFrame, nodes: Vec<MaskKnot>, p: ui.canvas.Pt, mods: ui.Mods) -> Option<MatteAction> {
-    let shift = mods.shift
     let nearest = 10.0f32
     let result: Option<MatteAction> = .None
     let axes = shape_axes(frame, frame.rx, frame.ry)
+    let local = local_point(axes, p)
     let inside = false
     for i in 0u64..nodes.len() {
         let a = nodes[i]
         let b = nodes[(i + 1) % nodes.len()]
-        let k = screen_knot(frame, a)
-        if shift && ui.canvas.Pt.dist(k.point, p) <= 9.0 { return .Some(.Delete(i)) }
-        if !shift {
-            let spots = [k.point, k.incoming, k.outgoing]
-            for j in 0u64..3u64 {
-                if mods.cmd && j == 0 { continue }
-                let distance = ui.canvas.Pt.dist(spots[j], p)
-                if distance < nearest {
-                    nearest = distance
-                    result = .Some(.Grab(.Point(7 + i * 6 + j * 2, axes), p))
-                }
+        let spots = [a.point, a.incoming, a.outgoing]
+        for j in 0u64..3u64 {
+            if mods.shift && j != 0 { continue }
+            if !mods.shift && mods.cmd && j == 0 { continue }
+            let .Some(grip) = mask_screen(path_vertex(frame, spots[j])) else { continue }
+            let distance = ui.canvas.Pt.dist(grip, p)
+            if mods.shift && distance <= 9.0 { return .Some(.Delete(i)) }
+            if !mods.shift && distance < nearest {
+                nearest = distance
+                result = .Some(.Grab(.Point(7 + i * 6 + j * 2, axes), p))
             }
         }
-        let start = k.point
+        let start = a.point
         for j in 1u64..(PATH_STEPS + 1) {
-            let end = path_screen(frame, split_knot(a, b, j.to_f32() / PATH_STEPS.to_f32()).point)
-            let dx = end.x - start.x
-            let dy = end.y - start.y
-            if (start.y > p.y) != (end.y > p.y) && p.x < start.x + dx * (p.y - start.y) / dy { inside = !inside }
-            let square = dx * dx + dy * dy
-            if shift && square > 0.0 {
-                let dot = (p.x - start.x) * dx + (p.y - start.y) * dy
-                let along = std.num.clamp<f32>(dot / square, 0.0, 1.0)
-                let distance = ui.canvas.Pt.dist(path_mix(start, end, along), p)
-                if distance < nearest {
-                    nearest = distance
-                    result = .Some(.Split(i, ((j - 1).to_f32() + along) / PATH_STEPS.to_f32()))
+            let end = split_knot(a, b, j.to_f32() / PATH_STEPS.to_f32()).point
+            if mods.shift {
+                if mask_edge(frame, path_vertex(frame, start), path_vertex(frame, end)) is .Some(edge) {
+                    let on_edge = path_mix(edge.start, edge.end, closest_fraction(edge.start, edge.end, p))
+                    let distance = ui.canvas.Pt.dist(on_edge, p)
+                    if distance < nearest && local_point(axes, on_edge) is .Some(q) {
+                        nearest = distance
+                        let along = closest_fraction(start, end, ui.canvas.Pt.new(q.x * 10000.0, q.y * 10000.0))
+                        result = .Some(.Split(i, ((j - 1).to_f32() + along) / PATH_STEPS.to_f32()))
+                    }
+                }
+            } else if local is .Some(q) {
+                let y = q.y * 10000.0
+                if (start.y > y) != (end.y > y) && q.x * 10000.0 < start.x + (end.x - start.x) * (y - start.y) / (end.y - start.y) {
+                    inside = !inside
                 }
             }
             start = end
         }
     }
-    if !shift && !mods.cmd && result.is_none() && (inside || ui.canvas.Pt.dist(p, frame.center) <= 8.0) {
+    if !mods.shift && !mods.cmd && result.is_none() && (inside || ui.canvas.Pt.dist(p, frame.center) <= 8.0) {
         return .Some(.Grab(.Box(1, frame.axes), p))
     }
     result

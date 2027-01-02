@@ -30,7 +30,8 @@ pub fn mask_motion(effect: &Effect) -> [i64; 8] {
     })
 }
 
-pub(crate) fn may_move(effect: &Effect) -> bool {
+#[must_use]
+pub fn has_mask_motion(effect: &Effect) -> bool {
     mask_motion(effect) != MASK_MOTION_IDENTITY
         || MASK_MOTION_NAMES
             .iter()

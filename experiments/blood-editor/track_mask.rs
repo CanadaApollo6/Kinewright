@@ -415,12 +415,14 @@ impl Anchor {
             map,
             extent,
         };
-        anchor.check(map)?;
+        anchor
+            .check(map)
+            .map_err(|_| "Mask placement cannot be tracked")?;
         Ok(anchor)
     }
 
     fn check(&self, [tx, ty, a, b, c, d, p, q]: [f64; 8]) -> Result<(), String> {
-        if a * d - b * c < 0.0001
+        if (a * d - b * c).abs() < 0.0001
             || p.abs() * self.extent[0] + q.abs() * self.extent[1] > 0.95
             || tx.abs() > 1.
             || ty.abs() > 1.
@@ -468,7 +470,6 @@ impl Anchor {
 }
 
 struct Tracker {
-    size: [u32; 2],
     center: [f64; 2],
     anchor: Template,
     radius: [i32; 2],
@@ -488,7 +489,6 @@ impl Tracker {
             .unwrap_or(i32::MAX)
         });
         Ok(Self {
-            size,
             center,
             anchor,
             radius,
@@ -505,17 +505,13 @@ impl Tracker {
             cancel,
         )?
         .ok_or("Lost track of the mask region")?;
-        self.center = clamp_center(hit.center, self.size);
+        self.center = hit.center;
         Ok(self.center)
     }
 }
 
 fn percent_to_center(percent: [i64; 2], size: [u32; 2]) -> [f64; 2] {
     [0, 1].map(|axis| (percent[axis] as f64 / 100.0) * f64::from(size[axis]) - 0.5)
-}
-
-fn clamp_center(center: [f64; 2], size: [u32; 2]) -> [f64; 2] {
-    [0, 1].map(|axis| center[axis].clamp(-0.5, f64::from(size[axis]) - 0.5))
 }
 
 fn path_depth(vertices: &[[f64; 2]], x: f64, y: f64) -> f64 {
@@ -676,7 +672,6 @@ fn search_template(
     min_weight: f64,
     cancel: &AgentCancel,
 ) -> Result<Option<MatchScore>, String> {
-    let size = [image.width, image.height];
     let max_dist = f64::from(radius[0].saturating_add(radius[1])).max(1.0);
     let coarse_step =
         i32::try_from(radius[0].max(radius[1]).unsigned_abs().div_ceil(10).max(1)).unwrap_or(1);
@@ -688,9 +683,6 @@ fn search_template(
             prev_center[0] + f64::from(ox),
             prev_center[1] + f64::from(oy),
         ];
-        if !in_center_bounds(candidate, size) {
-            return;
-        }
         let dist_norm = f64::from(ox.unsigned_abs().saturating_add(oy.unsigned_abs())) / max_dist;
         let Some(hit) = evaluate_candidate(image, template, candidate, min_weight, dist_norm, true)
         else {
@@ -765,10 +757,7 @@ fn search_template(
         min_weight,
     );
     if shift_x != 0.0 || shift_y != 0.0 {
-        let refined_center = clamp_center(
-            [winner.center[0] + shift_x, winner.center[1] + shift_y],
-            size,
-        );
+        let refined_center = [winner.center[0] + shift_x, winner.center[1] + shift_y];
         if let Some(refined) =
             evaluate_candidate(image, template, refined_center, min_weight, 0.0, true)
             && refined.zncc >= winner.zncc
@@ -789,7 +778,6 @@ fn subpixel_shift(
     center_zncc: f64,
     min_weight: f64,
 ) -> f64 {
-    let size = [image.width, image.height];
     let neighbor = |delta: i32| -> Option<f64> {
         let mut next = offset;
         next[axis] = next[axis].checked_add(delta)?;
@@ -797,9 +785,6 @@ fn subpixel_shift(
             prev_center[0] + f64::from(next[0]),
             prev_center[1] + f64::from(next[1]),
         ];
-        if !in_center_bounds(candidate, size) {
-            return None;
-        }
         evaluate_candidate(image, template, candidate, min_weight, 0.0, false).map(|m| m.zncc)
     };
     let (Some(minus), Some(plus)) = (neighbor(-1), neighbor(1)) else {
@@ -824,13 +809,6 @@ fn axis_offsets(radius: i32, step: i32) -> Vec<i32> {
         offsets.push(0);
     }
     offsets
-}
-
-fn in_center_bounds(center: [f64; 2], size: [u32; 2]) -> bool {
-    center[0] >= -0.5
-        && center[0] <= f64::from(size[0]) - 0.5
-        && center[1] >= -0.5
-        && center[1] <= f64::from(size[1]) - 0.5
 }
 
 fn evaluate_candidate(

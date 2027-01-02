@@ -101,6 +101,11 @@ impl KinewrightMcp {
                 args.effect_id
             )));
         }
+        if kinewright_core::has_mask_motion(effect) {
+            return Ok(error_text(
+                "Clear mask tracking before tracking this region",
+            ));
+        }
         let step = args.step_frames.unwrap_or(DEFAULT_TRACKING_STEP_FRAMES);
         if !(1..=120).contains(&step) {
             return Ok(error_text("step_frames must be in 1..=120"));

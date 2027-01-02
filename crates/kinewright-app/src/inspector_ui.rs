@@ -6301,7 +6301,13 @@ fn should_render_effect_parameter(
     if matches!(descriptor.name, "color_wheels" | "color_curves") {
         return false;
     }
-    if descriptor.name == "mask" && mask_card::owns(parameter_name) {
+    if descriptor.name == "mask"
+        && descriptor
+            .parameter(parameter_name)
+            .is_some_and(|parameter| {
+                parameter.uniform == kinewright_core::EffectUniform::MaskWindow
+            })
+    {
         return false;
     }
     if is_lut_color_node(descriptor.name) {

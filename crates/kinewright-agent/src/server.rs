@@ -11066,6 +11066,30 @@ mod tests {
     /// where keys on the count say it and the stored count does not. What is
     /// advised is something `track_mask_region` or that mask can do.
     #[test]
+    fn track_mask_region_refuses_an_existing_motion_even_at_a_neutral_start() {
+        let mut mask = tracking_mask_effect([44, 50], [6, 11]);
+        mask.keyframes.insert(
+            "mask_tx".into(),
+            AutomationCurve {
+                keyframes: [0, 1]
+                    .map(|frame| Keyframe {
+                        at: TimeCode(frame),
+                        value: frame * 10000,
+                        interpolation: KeyframeInterpolation::Linear,
+                        tangent_in: 0,
+                        tangent_out: 0,
+                    })
+                    .to_vec(),
+                motion: None,
+            },
+        );
+        let (service, _core) = transform_track_service(vec![mask], BTreeMap::new());
+        let reply = service.track_mask_region(&mask_tracking_args()).unwrap();
+        assert_eq!(reply.is_error, Some(true), "{reply:?}");
+        assert!(format!("{reply:?}").contains("Clear mask tracking"));
+    }
+
+    #[test]
     fn track_mask_region_reads_a_keyed_window_count() {
         let mut mask = tracking_mask_effect([44, 50], [6, 11]);
         let key = |at, value| Keyframe {
@@ -18631,7 +18655,7 @@ mod tests {
                 registry_metrics.serialized_bytes,
                 served_metrics.serialized_bytes
             ),
-            (627_563, 5_660),
+            (630_173, 5_660),
             "registry={registry_metrics:?} served={served_metrics:?}"
         );
         assert_eq!(
@@ -18639,7 +18663,7 @@ mod tests {
             "registry={registry_metrics:?}"
         );
         assert_eq!(
-            registry_metrics.description_bytes, 160_779,
+            registry_metrics.description_bytes, 163_389,
             "registry={registry_metrics:?}"
         );
         assert_eq!(

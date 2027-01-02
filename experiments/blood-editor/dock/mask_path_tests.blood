@@ -77,3 +77,37 @@ test "perspective grips undo the projective divide before resizing or moving a k
     let end = mask_corner(f, -0.15, -0.78)
     assert slide_matte(g, end, false, false).target == MatteEdit { index: 7, value: -1500, second: .Some(-7800) }
 }
+
+fn mask_corner(frame: MaskFrame, x: f32, y: f32) -> ui.canvas.Pt {
+    let .Some(at) = mask_screen(mask_vertex(frame, x, y)) else { assert false; return frame.center }
+    at
+}
+
+fn path_screen(frame: MaskFrame, point: ui.canvas.Pt) -> ui.canvas.Pt {
+    mask_corner(frame, point.x / 10000.0, point.y / 10000.0)
+}
+
+test "a plane through the horizon clips its edges and keeps only front-facing hits" {
+    let axes = MaskAxes { right: ui.canvas.Pt.new(300.0, 0.0), down: ui.canvas.Pt.new(0.0, 160.0) }
+    let f = MaskFrame {
+        axes, center: ui.canvas.Pt.new(250.0, 200.0), rx: 0.5, ry: 0.5, ellipse: false,
+        warp: MaskWarp { px: 4.0 }, bounds: .Some(ui.canvas.Pt.new(500.0, 400.0))
+    }
+    let back = mask_vertex(f, -1.0, 0.0)
+    let front = mask_vertex(f, 1.0, 0.0)
+    assert mask_screen(back).is_none()
+    assert mask_edge(f, back, mask_vertex(f, -0.75, 1.0)).is_none()
+    let .Some(edge) = mask_edge(f, back, front) else { assert false; return }
+    assert ui.canvas.Pt.dist(edge.start, ui.canvas.Pt.new(0.0, 200.0)) < 0.001
+    assert ui.canvas.Pt.dist(edge.end, ui.canvas.Pt.new(300.0, 200.0)) < 0.001
+    let values: Vec<i64> = [3, 50, 50, 100, 100, 0, 0]
+    for n in initial_path(true) { values.push(n) }
+    let nodes = shape_knots(values.view_of())
+    let far = ui.canvas.Pt.new(400.0, 200.0)
+    assert path_hit(f, nodes, far, ui.Mods {}) == .None
+    assert mask_hit(f, far) == .None
+    assert path_hit(f, nodes, ui.canvas.Pt.new(10.0, 200.0), ui.Mods {}) is .Some(.Grab(.Box(1, _), _))
+    let on_top = mask_corner(f, -0.2, -1.0)
+    let .Some(.Split(0, t)) = path_hit(f, nodes, on_top, ui.Mods { shift: true }) else { assert false; return }
+    assert (t - 0.4).abs() < 0.0001
+}

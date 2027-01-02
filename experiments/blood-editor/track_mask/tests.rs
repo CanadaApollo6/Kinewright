@@ -862,3 +862,22 @@ fn restarting_on_a_turned_plane_composes_in_picture_space() {
     pole[7] = 0.03;
     assert!(anchor.compose(pole).is_err());
 }
+
+#[test]
+fn position_restarts_on_visible_detail_even_when_the_center_is_outside() {
+    let mask = MaskShape {
+        outline: Outline::Box,
+        center_percent: [0, 50],
+        size_percent: [25, 40],
+        feather: 0.0,
+    };
+    let mut motion = kinewright_core::MASK_MOTION_IDENTITY;
+    motion[0] = -25_000;
+    let start = Anchor::new([W, H], &mask, motion).unwrap();
+    let image = |x| synthetic_patch(W, H, x, start.center[1]);
+    let mut tracker = Tracker::new(&image(-4.5), start.center, &start.probes(&mask)).unwrap();
+    for x in [-4.5, -2.5, 0.5, 2.5] {
+        let found = tracker.step(&image(x), &AgentCancel::default()).unwrap();
+        assert!((found[0] - x).abs() < 0.5, "{x} {found:?}");
+    }
+}

@@ -326,6 +326,9 @@ extern "C" fn kw_pick_key(x: f32, y: f32) -> u64 {
 #[unsafe(no_mangle)]
 extern "C" fn kw_track_mask(mode: u64, backward: u64) -> u64 {
     with_player(|p| {
+        if p.job.is_some() {
+            return 0;
+        }
         if p.playing || p.failed || !p.can_preview() {
             return p.track_error("Pause on a ready frame".into());
         }

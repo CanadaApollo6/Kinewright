@@ -169,6 +169,7 @@ unsafe extern "C" fn kw_matte_values(key: u64, dst: *mut i64, len: u64) -> u64 {
     let dst = unsafe { std::slice::from_raw_parts_mut(dst, len as usize) };
     let (navigation, fields) = dst.split_at_mut(MASK_HEADER);
     navigation[..4].copy_from_slice(&[-1, 0, -1, 0]);
+    navigation[4..].copy_from_slice(&kinewright_core::MASK_MOTION_IDENTITY);
     with_player(|p| {
         if key == 1 {
             let Some(values) = p.timeline.chroma_values() else {

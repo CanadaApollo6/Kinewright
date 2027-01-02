@@ -167,11 +167,7 @@ impl<'a> Mask<'a> {
         for (value, channel) in motion.iter_mut().zip(active.motion) {
             *value = active.value(channel);
         }
-        let tracked = motion != MASK_MOTION_IDENTITY
-            || active
-                .motion
-                .iter()
-                .any(|channel| active.effect.keyframes.contains_key(channel.name));
+        let tracked = kinewright_core::has_mask_motion(active.effect);
         let mut previous = None;
         let mut here = false;
         let mut next = None;

@@ -272,8 +272,6 @@ fn matte_controls(s: Editor, mut v: ui.View<Msg>) {
             tool(mut v, "prev", "Prev", keys.previous >= 0, .JumpKey(std.num.max<i64>(0, keys.previous).to_u64()))
             tool(mut v, "key", if keys.exact { "Remove key" } else { "Add key" }, editable, .Matte(.ToggleKey))
             tool(mut v, "next", "Next", keys.next >= 0, .JumpKey(std.num.max<i64>(0, keys.next).to_u64()))
-            v.spacer("gap", .Fill, .Fixed(1.0))
-            tool(mut v, "clear", "Clear track", editable && keys.tracked, .Matte(.ClearTrack))
         }
         v.row("motion", ui.Box { h: .Fixed(34.0), gap: 5.0, align: .Center }) { mut v =>
             button(mut v, "position", "Position", s.finish.tracking == .Position, false, .Matte(.Mode(.Position)))
@@ -283,6 +281,8 @@ fn matte_controls(s: Editor, mut v: ui.View<Msg>) {
         v.row("tracking", ui.Box { h: .Fixed(34.0), gap: 5.0, align: .Center }) { mut v =>
             tool(mut v, "back", "← Track", trackable && s.at > clip.start, .Matte(.Track(true)))
             tool(mut v, "forward", "Track →", trackable && s.at + 1 < clip.start + clip.span, .Matte(.Track(false)))
+            v.spacer("gap", .Fill, .Fixed(1.0))
+            tool(mut v, "clear", "Clear track", editable && keys.tracked, .Matte(.ClearTrack))
         }
     }
 }

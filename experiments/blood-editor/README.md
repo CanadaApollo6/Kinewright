@@ -196,7 +196,7 @@ To track a mask, pause on a frame with a clear view of the subject. Fit the mask
 - **Turn + zoom** also follows rotation and uniform changes in size.
 - **Plane** follows a flat surface as its perspective changes. Include detail across the whole surface, especially near the corners.
 
-**← Track** follows the subject back to the start of the clip. **Track →** follows it to the end. You can run both from the same frame. Starting again from a tracked frame uses the current placement. Each pass replaces tracking keys in its range. **Undo** reverses one pass. **Clear track** removes all tracking from this mask. Both leave your hand-keyed poses intact.
+**← Track** follows the subject back to the start of the clip. **Track →** follows it to the end. You can run both from the same frame. Starting again from a tracked frame uses the current placement. Each pass replaces tracking keys in its range. **Undo** reverses one pass. **Clear track** removes all tracking from this mask. Blood applies tracking on top of your hand-keyed poses. Clearing the track leaves those poses intact.
 
 Blood compares each frame with the starting patch, including when you invert the mask. Fast movement, occlusion or changing light can break the match. If tracking fails or you cancel, Blood discards that pass. Long runs of continuous movement can exceed the size limit for a single Undo step.
 

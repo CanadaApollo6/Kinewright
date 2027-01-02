@@ -473,7 +473,24 @@ fn cancelling_returns_no_pose() {
 #[test]
 fn a_changed_or_torn_frame_is_refused() {
     let mut tracker = Tracker::new(&plain(IDENTITY), CENTER, &grid(15), false).unwrap();
-    let mut torn = plain(IDENTITY);
-    torn.pixels.pop();
-    assert!(tracker.step(&torn, &AgentCancel::default()).is_err());
+    let mut frame = plain(IDENTITY);
+    std::mem::swap(&mut frame.width, &mut frame.height);
+    assert!(tracker.step(&frame, &AgentCancel::default()).is_err());
+    std::mem::swap(&mut frame.width, &mut frame.height);
+    frame.pixels.pop();
+    assert!(tracker.step(&frame, &AgentCancel::default()).is_err());
+}
+
+#[test]
+fn a_stationary_patch_can_change_exposure_before_moving() {
+    let muted = |x: f64, y: f64| surface(x, y).map(|v| 0.3 + 0.4 * v);
+    follow(
+        "exposure step",
+        true,
+        &muted,
+        &[IDENTITY, turned(1.0, 0.0, 0.0, 1.0)],
+        |n| [1.0, if n == 0 { 0.0 } else { 0.22 }],
+        0.0,
+        0.35,
+    );
 }

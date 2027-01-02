@@ -56,15 +56,56 @@ fn unproject(a: MaskAxes, dx: f32, dy: f32) -> ui.canvas.Pt {
     rx: f32
     ry: f32
     ellipse: bool
+    bounds: Option<ui.canvas.Pt> = .None
     warp: MaskWarp = MaskWarp {}
 }
 
-fn mask_corner(frame: MaskFrame, x: f32, y: f32) -> ui.canvas.Pt {
+@derive(Copy, Eq) struct MaskVertex { numerator: ui.canvas.Pt, depth: f32 }
+@derive(Copy, Eq) struct MaskEdge { start: ui.canvas.Pt, end: ui.canvas.Pt }
+
+fn mask_vertex(frame: MaskFrame, x: f32, y: f32) -> MaskVertex {
     let u = x * frame.rx
     let v = y * frame.ry
     let m = frame.warp
-    let z = std.num.max<f32>(0.001, 1.0 + m.px * u + m.py * v)
-    project_point(frame.center, frame.axes, (m.xx * u + m.xy * v) / z, (m.yx * u + m.yy * v) / z)
+    let depth = 1.0 + m.px * u + m.py * v
+    let origin = ui.canvas.Pt.new(frame.center.x * depth, frame.center.y * depth)
+    MaskVertex { numerator: project_point(origin, frame.axes, m.xx * u + m.xy * v, m.yx * u + m.yy * v), depth }
+}
+
+fn mask_screen(v: MaskVertex) -> Option<ui.canvas.Pt> {
+    if v.depth <= 0.0 { return .None }
+    .Some(ui.canvas.Pt.new(v.numerator.x / v.depth, v.numerator.y / v.depth))
+}
+
+fn edge_point(a: MaskVertex, b: MaskVertex, t: f32) -> Option<ui.canvas.Pt> {
+    mask_screen(MaskVertex {
+        numerator: path_mix(a.numerator, b.numerator, t),
+        depth: a.depth + (b.depth - a.depth) * t
+    })
+}
+
+fn mask_edge(frame: MaskFrame, a: MaskVertex, b: MaskVertex) -> Option<MaskEdge> {
+    let lo = 0.0f32
+    let hi = 1.0f32
+    let limit = frame.bounds ?? ui.canvas.Pt.new(0.0, 0.0)
+    let p = a.numerator
+    let q = b.numerator
+    let start = [a.depth - 0.000001, p.x, p.y, limit.x * a.depth - p.x, limit.y * a.depth - p.y]
+    let end = [b.depth - 0.000001, q.x, q.y, limit.x * b.depth - q.x, limit.y * b.depth - q.y]
+    let count = if frame.bounds.is_none() { 1u64 } else { 5u64 }
+    for i in 0u64..count {
+        if start[i] < 0.0 && end[i] < 0.0 { return .None }
+        if start[i] < 0.0 { lo = std.num.max(lo, start[i] / (start[i] - end[i])) }
+        if end[i] < 0.0 { hi = std.num.min(hi, start[i] / (start[i] - end[i])) }
+    }
+    if hi <= lo { return .None }
+    let .Some(first) = edge_point(a, b, lo) else { return .None }
+    let .Some(last) = edge_point(a, b, hi) else { return .None }
+    .Some(MaskEdge { start: first, end: last })
+}
+
+fn mask_outline(mut v: ui.View<Msg>, frame: MaskFrame, a: MaskVertex, b: MaskVertex) {
+    if mask_edge(frame, a, b) is .Some(edge) { outline(mut v, edge.start, edge.end) }
 }
 
 fn shape_axes(frame: MaskFrame, sx: f32, sy: f32) -> MaskAxes {
@@ -93,21 +134,22 @@ fn mask_delta(a: MaskAxes, start: ui.canvas.Pt, end: ui.canvas.Pt) -> ui.canvas.
 
 fn mask_handles(mut v: ui.View<Msg>, frame: MaskFrame) {
     if frame.ellipse {
-        let last = mask_corner(frame, 1.0, 0.0)
+        let last = mask_vertex(frame, 1.0, 0.0)
         for i in 1u64..97u64 {
             let angle = std.f32.PI * i.to_f32() / 48.0
-            let next = mask_corner(frame, std.f32.cos(angle), std.f32.sin(angle))
-            outline(mut v, last, next)
+            let next = mask_vertex(frame, std.f32.cos(angle), std.f32.sin(angle))
+            mask_outline(mut v, frame, last, next)
             last = next
         }
     }
     for x in [-1.0f32, 1.0f32] {
         for y in [-1.0f32, 1.0f32] {
-            let p = mask_corner(frame, x, y)
+            let vertex = mask_vertex(frame, x, y)
             if !frame.ellipse {
-                if x == y { outline(mut v, p, mask_corner(frame, -x, y)) }
-                else { outline(mut v, p, mask_corner(frame, x, -y)) }
+                if x == y { mask_outline(mut v, frame, vertex, mask_vertex(frame, -x, y)) }
+                else { mask_outline(mut v, frame, vertex, mask_vertex(frame, x, -y)) }
             }
+            let .Some(p) = mask_screen(vertex) else { continue }
             rect(mut v, p.x - 6.0, p.y - 6.0, 12.0, 12.0, WELL, 3.0)
             rect(mut v, p.x - 4.5, p.y - 4.5, 9.0, 9.0, MINT, 2.0)
         }
@@ -128,7 +170,8 @@ fn mask_hit(frame: MaskFrame, p: ui.canvas.Pt) -> Option<MatteHandle> {
     let hit: Option<MatteHandle> = .None
     for x in [-1.0f32, 1.0f32] {
         for y in [-1.0f32, 1.0f32] {
-            let distance = ui.canvas.Pt.dist(p, mask_corner(frame, x, y))
+            let .Some(grip) = mask_screen(mask_vertex(frame, x, y)) else { continue }
+            let distance = ui.canvas.Pt.dist(p, grip)
             if distance <= nearest {
                 nearest = distance
                 hit = .Some(.Box(3, shape_axes(frame, x / 2.0, y / 2.0)))
@@ -152,13 +195,14 @@ fn mask_frame(s: Editor, origin: ui.canvas.Pt, image: ui.Size) -> Option<MaskFra
         down: ui.canvas.Pt.new(a.down.x * image.w, a.down.y * image.h)
     }
     let m = map.warp
-    if determinant(axes).abs() < 0.01 || m.xx * m.yy - m.xy * m.yx < 0.0001 { return .None }
+    if determinant(axes).abs() < 0.01 || (m.xx * m.yy - m.xy * m.yx).abs() < 0.0001 { return .None }
     let pivot = ui.canvas.Pt.new(origin.x + image.w * (0.5 + map.shift.x), origin.y + image.h * (0.5 + map.shift.y))
     .Some(MaskFrame {
         axes,
         warp: m,
         center: project_point(pivot, axes, matte_value(s, 1).to_f32() / 100.0 - 0.5 + map.offset.x, matte_value(s, 2).to_f32() / 100.0 - 0.5 + map.offset.y),
         rx: matte_value(s, 3).to_f32() / 200.0, ry: matte_value(s, 4).to_f32() / 200.0,
+        bounds: .Some(ui.canvas.Pt.new(origin.x * 2.0 + image.w, origin.y * 2.0 + image.h)),
         ellipse: s.finish.matte[0] == 2
     })
 }

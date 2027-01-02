@@ -7,7 +7,7 @@
 //! value to where the shape was, keys are added in between.
 
 use super::{MASK_WINDOW_COUNT_PARAMETER, WINDOW_NAMES, mask_window_reach};
-use crate::mask_motion::may_move;
+use crate::has_mask_motion;
 use crate::mask_path::may_draw_path;
 use crate::{
     AutomationCurve, ClipId, Effect, Keyframe, KeyframeInterpolation,
@@ -334,7 +334,7 @@ pub fn mask_window_conversion(clip: ClipId, effect: &Effect, duration: TimeCode)
     if effect.name != "mask"
         || mask_window_reach(effect) > 0
         || may_draw_path(effect)
-        || may_move(effect)
+        || has_mask_motion(effect)
     {
         return Vec::new();
     }
