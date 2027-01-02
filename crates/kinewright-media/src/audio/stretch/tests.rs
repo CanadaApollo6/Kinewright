@@ -278,6 +278,35 @@ fn jumping_between_held_frames_does_not_play_the_skipped_sound() {
 }
 
 #[test]
+fn slow_motion_never_borrows_sound_across_a_hold_jump() {
+    let mut skipped = vec![0.0; 96_000];
+    skipped[30 * 1_600..34 * 1_600].fill(0.75);
+    let signal = vec![0.5; skipped.len()];
+    for travel in [3, 15] {
+        for (points, hold, moving) in [
+            ([(0, 30), (30, 34), (60, 34 + travel)], 0, 72_000),
+            ([(0, 34), (30, 30), (60, 30 - travel)], 0, 72_000),
+            ([(0, 30 - travel), (30, 30), (60, 34)], 1, 24_000),
+        ] {
+            let mut map = curve(&points, KeyframeInterpolation::Linear);
+            let Speed::Curve { remap, .. } = &mut map.speed else {
+                unreachable!()
+            };
+            remap.curve.keyframes[hold].interpolation = KeyframeInterpolation::Hold;
+            let heard = play(&map, 0..map.length, [&skipped, &signal]);
+            let leak = heard
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .filter(|pair| pair[0] != 0.0)
+                .count();
+            assert_eq!(leak, 0, "{points:?}");
+            assert!(heard[moving * 2 + 1] > 0.49, "{points:?}");
+        }
+    }
+}
+
+#[test]
 fn a_downward_hold_step_resumes_forward_at_the_new_frame() {
     let mut map = curve(
         &[(0, 34), (30, 30), (60, 60)],
@@ -332,19 +361,40 @@ fn a_ramp_keeps_the_pitch_and_a_freeze_is_silent() {
 fn a_block_stays_within_its_reservation() {
     for rate in [8_000, 44_100, 47_999, 48_000, 192_000] {
         for percent in [10, 200, 1_000] {
-            let map = TimeMap {
+            let mut map = TimeMap {
                 rate,
+                source: i64::from(rate)..41 * i64::from(rate),
+                length: 40 * i64::from(rate) * 100 / i64::from(percent),
                 ..constant(percent, 40)
             };
-            for index in [0, map.blocks() / 2, map.blocks() - 1] {
-                let mut held = 0;
-                Block::plan(&map, index, 2, |wanted| {
-                    let samples = vec![0.0; (wanted.end - wanted.start) as usize * 2];
-                    held += samples.len() * size_of::<f32>();
-                    Ok(samples)
+            if percent == 10 {
+                map.length = (BLOCK_HOPS * 3 / 2 - 1) * map.hop();
+            }
+            let search = Search::for_rate(rate);
+            let width = 2 * search.radius.max(search.coarse) as usize + 1;
+            let mut indices = vec![0, map.blocks() / 2, map.blocks() - 1];
+            indices.dedup();
+            for index in indices {
+                let block = Block::plan(&map, index, 2, |wanted| {
+                    Ok(vec![0.0; (wanted.end - wanted.start) as usize * 2])
                 })
                 .unwrap();
-                assert!(held as u64 <= working_bytes(rate, 2), "{rate} {percent}");
+                let frames: usize = block
+                    .grains
+                    .iter()
+                    .map(|grain| {
+                        let window = grain.window(search.margin);
+                        (window.end - window.start) as usize
+                    })
+                    .sum();
+                let path = (block.grains.len() - 1) * width * size_of::<u16>();
+                for channels in [1, 2] {
+                    let held = frames * usize::from(channels) * size_of::<f32>() + path;
+                    assert!(
+                        held as u64 <= working_bytes(rate, channels),
+                        "{rate} {percent}"
+                    );
+                }
             }
         }
     }

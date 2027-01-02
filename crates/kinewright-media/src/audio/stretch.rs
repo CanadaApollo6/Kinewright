@@ -57,9 +57,11 @@ const fn hop_samples(rate: u32) -> u32 {
 
 pub(crate) const fn working_bytes(rate: u32, channels: u16) -> u64 {
     let hop = hop_samples(rate) as u64;
-    let reach = Search::for_rate(rate).margin as u64;
+    let search = Search::for_rate(rate);
     let grains = (BLOCK_HOPS as u64 * 3).div_ceil(2) + 1;
-    (grains + 1) * (3 * hop + 2 * reach) * channels as u64 * size_of::<f32>() as u64
+    let samples = (grains + 1) * (3 * hop + 2 * search.margin as u64) * channels as u64;
+    let width = 2 * (search.radius + search.coarse) as u64 + 1;
+    samples * size_of::<f32>() as u64 + grains * width * size_of::<u16>() as u64
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -168,32 +170,73 @@ impl TimeMap {
         block * BLOCK_HOPS..end
     }
 
-    fn grain(&self, index: i64) -> Grain {
+    fn grains(&self, block: i64) -> Vec<Grain> {
+        let range = self.block_grains(block);
+        let indices = range.start..=range.end;
+        let unbroken = || {
+            indices
+                .clone()
+                .map(|g| self.grain(g, self.source.clone()))
+                .collect()
+        };
+        let Speed::Curve {
+            remap,
+            project_frame,
+            source_frame,
+        } = &self.speed
+        else {
+            return unbroken();
+        };
+        let end = remap.duration;
+        let mut holds = remap.held_intervals(TimeCode::ZERO..end).peekable();
+        if holds.peek().is_none() {
+            return unbroken();
+        }
+        let mut start = TimeCode::ZERO;
+        let mut bounds = None;
+        let sample = |frame: TimeCode| (frame.0 as f64 * project_frame).round() as i64;
+        indices
+            .map(|g| {
+                let left = self.centre((g - 1).max(0));
+                let right = self.centre((g + 1).min(self.hops()));
+                while let Some(hold) = holds.next_if(|hold| sample(hold.end) <= left) {
+                    start = hold.end;
+                    bounds = None;
+                }
+                let stop = holds.peek().map_or(end, |hold| hold.start);
+                if stop < end && right > sample(stop) {
+                    return self.grain(g, 0..0);
+                }
+                let source = bounds.get_or_insert_with(|| {
+                    let (low, high) = remap.audio_bounds(start, stop);
+                    let at = |place: i64| {
+                        (place as f64 * source_frame / MILLI_FRAMES as f64).round() as i64
+                    };
+                    at(low).max(self.source.start)..at(high).min(self.source.end)
+                });
+                self.grain(g, source.clone())
+            })
+            .collect()
+    }
+
+    fn grain(&self, index: i64, source: Range<i64>) -> Grain {
         let centre = self.centre(index);
         let before = centre - self.centre((index - 1).max(0));
         let after = self.centre((index + 1).min(self.hops())) - centre;
         let [from, to] = [-1, 1].map(|side| (centre + side * self.hop() / 2).clamp(0, self.length));
         let speed = (self.position(to) - self.position(from)) / (to - from).max(1) as f64;
-        let held = match &self.speed {
-            Speed::Constant(_) => false,
-            Speed::Curve {
-                remap,
-                project_frame,
-                ..
-            } => {
-                let first = TimeCode(((centre - before) as f64 / project_frame).floor() as i64);
-                let end = TimeCode(((centre + after) as f64 / project_frame).ceil() as i64);
-                remap.held_intervals(first..end).next().is_some()
-            }
-        };
         let reversed = speed < 0.0;
-        let at = self.position(centre);
+        let at = self.position(centre).round() as i64;
         let (first, last) = if reversed {
-            (self.source.start + after, self.source.end - before)
+            (source.start + after, source.end - before)
         } else {
-            (self.source.start + before, self.source.end - after)
+            (source.start + before, source.end - after)
         };
-        let at = (at.round() as i64).min(last).max(first);
+        let at = if first <= last {
+            at.clamp(first, last)
+        } else {
+            at.max(source.start).min(source.end)
+        };
         let (mut back, mut ahead) = (first - at, last - at);
         if reversed {
             (back, ahead) = (-ahead, -back);
@@ -204,7 +247,8 @@ impl TimeMap {
             after,
             at,
             reversed,
-            audible: !held && (SLOWEST..=FASTEST + 1e-6).contains(&speed.abs()),
+            audible: !source.is_empty() && (SLOWEST..=FASTEST + 1e-6).contains(&speed.abs()),
+            bounds: source,
             offsets: back.min(0)..ahead.max(0) + 1,
             reach: 0,
             samples: Vec::new(),
@@ -245,13 +289,14 @@ struct Grain {
     at: i64,
     reversed: bool,
     audible: bool,
+    bounds: Range<i64>,
     offsets: Range<i64>,
     reach: i64,
     samples: Vec<f32>,
 }
 
 impl Grain {
-    fn source(&self, margin: i64) -> Range<i64> {
+    fn window(&self, margin: i64) -> Range<i64> {
         let (back, ahead) = (self.before + margin, self.after + margin);
         if self.reversed {
             self.at - ahead..self.at + back
@@ -260,7 +305,20 @@ impl Grain {
         }
     }
 
+    fn source(&self, margin: i64) -> Range<i64> {
+        let window = self.window(margin);
+        window.start.max(self.bounds.start)..window.end.min(self.bounds.end)
+    }
+
     fn fill(&mut self, margin: i64, mut samples: Vec<f32>, channels: usize) {
+        let window = self.window(margin);
+        let width = (window.end - window.start) as usize * channels;
+        if samples.len() < width {
+            let start = (self.source(margin).start - window.start) as usize * channels;
+            let mut padded = vec![0.0; width];
+            padded[start..start + samples.len()].copy_from_slice(&samples);
+            samples = padded;
+        }
         if self.reversed {
             samples.reverse();
             for frame in samples.chunks_exact_mut(channels) {
@@ -319,7 +377,7 @@ impl Block {
             margin,
         } = Search::for_rate(map.rate);
         let range = map.block_grains(index);
-        let mut grains: Vec<_> = (range.start..=range.end).map(|g| map.grain(g)).collect();
+        let mut grains = map.grains(index);
         let mut order: Vec<_> = (0..grains.len()).filter(|&g| grains[g].audible).collect();
         order.sort_by_key(|&g| grains[g].source(margin).start);
         for g in order {
@@ -404,6 +462,7 @@ fn align(
         .collect();
     let mut steps = Vec::with_capacity(last);
     let mut terms = Vec::new();
+    let mut best = vec![f64::INFINITY; width];
     for next in 1..=last {
         let (left, right) = (&grains[next - 1], &grains[next]);
         let hop = right.centre - left.centre;
@@ -424,7 +483,8 @@ fn align(
             let part = offset(next, place) as f64 / margin as f64;
             (DRIFT_COST * energy + 1e-9) * part * part
         };
-        let mut best = vec![(f64::INFINITY, 0_u16); width];
+        best.fill(f64::INFINITY);
+        let mut previous = vec![0_u16; width];
         for shift in 1 - width as i64..width as i64 {
             let from = (-shift).max(0) as usize;
             let to = (width as i64 - shift.max(0)) as usize;
@@ -442,22 +502,22 @@ fn align(
             for place in 0..to - from {
                 let (a, b) = (from + place, other + place);
                 let cost = costs[a] + sum.max(0.0);
-                if cost < best[b].0 {
-                    best[b] = (cost, a as u16);
+                if cost < best[b] {
+                    best[b] = cost;
+                    previous[b] = a as u16;
                 }
                 sum -= terms[place];
                 sum += terms.get(place + count).copied().unwrap_or(0.0);
             }
         }
-        for (place, (cost, _)) in best.iter_mut().enumerate() {
+        for (place, cost) in costs.iter_mut().enumerate() {
             *cost = if allowed(next, place) {
-                *cost + drift(place)
+                best[place] + drift(place)
             } else {
                 f64::INFINITY
             };
         }
-        costs = best.iter().map(|(cost, _)| *cost).collect();
-        steps.push(best);
+        steps.push(previous);
     }
     let mut place = (0..width)
         .min_by(|&a, &b| costs[a].total_cmp(&costs[b]))
@@ -465,7 +525,7 @@ fn align(
     let mut offsets = vec![0; grains.len()];
     for grain in (1..=last).rev() {
         offsets[grain] = offset(grain, place);
-        place = usize::from(steps[grain - 1][place].1);
+        place = usize::from(steps[grain - 1][place]);
     }
     offsets
 }

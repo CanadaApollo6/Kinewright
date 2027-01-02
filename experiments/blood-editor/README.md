@@ -112,7 +112,7 @@ Select a timeline clip and press **R** or choose **Edit → Speed**. Pick a cons
 
 To build a ramp, click the graph and choose **Add point** at the start and end of the speed change. Drag a diamond sideways to move it in time or vertically to change its speed. Release to commit one edit or press **Esc** to cancel. Click a diamond or use **Previous** and **Next** to step through the points, adjust one by a frame or a percentage point, or remove it. At a jump, the control changes the speed after the point. **Blend** mixes adjacent source frames between samples.
 
-Blood stretches recorded sound with the picture while keeping its pitch. **Reverse** plays the sound backwards. A freeze holds the picture and goes silent. The waveform follows the source, and gain keys and fades work on the retimed clip. Choose constant **100%** to return to normal speed.
+Blood stretches recorded sound with the picture while keeping its pitch. **Reverse** plays the sound backwards. A freeze holds the picture and goes silent. The waveform follows the source, so you may still see peaks in silent parts of a ramp. Gain keys and fades work on the retimed clip. Choose constant **100%** to return to normal speed.
 
 At very slow speeds, you may hear repeated sounds, especially on drum hits. Parts of a ramp below 5% or above 1000% play silently in either direction. Retiming a composite shot also silences it. Use Blood for playback and export when you want to hear retimed clips. The original editor mutes them.
 
@@ -249,7 +249,7 @@ The check generates two H.264 sources with sound. It imports them with `--new`, 
 
 ### Verify editing
 
-Run `./experiments/blood-editor/record --release --verify-tempo` to sync two cameras five frames apart, cut between them, replace a shot and edit linked speed points. The check switches cameras by keyboard and mouse during playback, samples both moving tiles and Program, then checks the exported frames and uninterrupted stereo against the sources. It also tests Undo, Redo and reopening the saved cut. Exports at half and double speed use two tones with changing levels to check pitch and timing. The ramp and reverse checks compare the pictures with source frames and check that only the holds go silent.
+Run `./experiments/blood-editor/record --release --verify-tempo` to sync two cameras five frames apart, cut between them, replace a shot and edit linked speed points. The check switches cameras by keyboard and mouse during playback, samples both moving tiles and Program, then checks the exported frames and uninterrupted stereo against the sources. It also tests Undo, Redo and reopening the saved cut. Exports at half and double speed use two tones with changing levels to check pitch and timing. The ramp and reverse checks compare pictures with source frames, measure silence inside each hold and check both tones in sampled sections before and after it.
 
 Run `./experiments/blood-editor/record --release --verify-finishing` to edit two overlapping solid colors. The check changes the transition and exposure, cancels a drag, undoes and redoes a grade, types a multiline title and restyles a caption. It reopens the saved project, exports from that session and checks the decoded colors and text placement.
 
