@@ -6,6 +6,7 @@ use kinewright_core::{
     PIN_UNIT, ParamValue, Parents, Placement, TimeCode, TrackKind, TransitionShading,
     has_mask_motion, mask_window_reach, pin_matrix, transition_descriptor, value_at_keys,
 };
+use kinewright_media::{review_layer_can_reshape_below, review_layer_reshapes_below_at};
 
 use super::{NextSelection, Timeline};
 
@@ -46,20 +47,25 @@ fn plays_during(clip: &Clip, end: TimeCode, range: &Range<TimeCode>) -> bool {
             .is_empty()
 }
 
-fn moving_transition(clip: &Clip, range: &Range<TimeCode>, include_slide: bool) -> bool {
+fn moving_transition(clip: &Clip, range: &Range<TimeCode>) -> bool {
     let Some(transition) = &clip.transition_in else {
         return false;
     };
     let Some(descriptor) = transition_descriptor(&transition.name) else {
         return false;
     };
-    let moves = match descriptor.shading {
-        TransitionShading::Push { .. } => true,
-        TransitionShading::Slide { .. } => include_slide,
-        _ => false,
-    };
+    let moves = matches!(
+        descriptor.shading,
+        TransitionShading::Push { .. } | TransitionShading::Slide { .. }
+    );
     let end = TimeCode(clip.timeline_start.0 + (transition.duration.0 - 1));
     moves && plays_during(clip, end, range)
+}
+
+fn corner_pins(clip: &Clip) -> impl Iterator<Item = &Effect> {
+    clip.effects
+        .iter()
+        .filter(|effect| effect.name == "corner_pin")
 }
 
 fn value(effect: &Effect, name: &str, neutral: i64, at: TimeCode) -> i64 {
@@ -245,7 +251,7 @@ impl<'a> Pin<'a> {
         Ok(operations)
     }
 
-    fn source(&self) -> Result<(&'a Clip, &'a Effect), String> {
+    fn source(&self, parents: &Parents<'_>) -> Result<(&'a Clip, &'a Effect), String> {
         let at = TimeCode(self.span.start.0 + self.at.0);
         let plays = |clip: &Clip| {
             span(self.doc, clip).is_ok_and(|span| span.contains(&at))
@@ -292,10 +298,7 @@ impl<'a> Pin<'a> {
         }
         if mask.enabled_curve.is_some()
             || self.doc.has_linked_windows(donor.id, mask.id)
-            || donor
-                .effects
-                .iter()
-                .any(|effect| effect.name == "corner_pin")
+            || corner_pins(donor).next().is_some()
         {
             return Err("The tracked clip below has an unsupported setup".into());
         }
@@ -326,17 +329,25 @@ impl<'a> Pin<'a> {
                 return Err("The tracked clip is used as a matte".into());
             }
         }
-        if moving_transition(donor, &self.span, true) {
+        if moving_transition(donor, &self.span) {
             return Err("The tracked clip is still sliding in".into());
         }
-        if moving_transition(self.clip, &self.span, true)
-            || self.doc.tracks[below + 1..own]
-                .iter()
-                .filter(|track| track.kind == TrackKind::Video)
-                .flat_map(|track| &track.clips)
-                .any(|clip| moving_transition(clip, &self.span, false))
+        if moving_transition(self.clip, &self.span) {
+            return Err("The insert is still sliding in".into());
+        }
+        for clip in self.doc.tracks[below + 1..own]
+            .iter()
+            .filter(|track| track.kind == TrackKind::Video)
+            .flat_map(|track| &track.clips)
+            .filter(|clip| review_layer_can_reshape_below(clip))
         {
-            return Err("A transition moves the insert or its background".into());
+            let start = self.span.start.max(clip.timeline_start);
+            let end = self.span.end.min(span(self.doc, clip)?.end);
+            if (start.0..end.0)
+                .any(|at| review_layer_reshapes_below_at(parents, clip, TimeCode(at)))
+            {
+                return Err("A layer between the clips changes the framing".into());
+            }
         }
         Ok((donor, mask))
     }
@@ -349,9 +360,10 @@ impl<'a> Pin<'a> {
         if length > MAX_FRAMES {
             return Err(TOO_LONG.into());
         }
-        let (donor, mask) = self.source()?;
+        let timeline = self.doc.timeline();
+        let parents = Parents::of(timeline, timeline.video_clips());
+        let (donor, mask) = self.source(&parents)?;
         let frame = self.doc.resolution;
-        let parents = Parents::of(self.doc.timeline(), [self.clip, donor]);
         let place = |clip: &Clip, at: TimeCode| {
             let local = TimeCode(at.0 - clip.timeline_start.0);
             let own = Placement::of(&clip.effects, local, frame);
@@ -418,7 +430,7 @@ impl<'a> Pin<'a> {
 }
 
 impl Timeline {
-    fn pin(&self, at: TimeCode) -> Result<Pin<'_>, String> {
+    fn pin_target(&self, at: TimeCode) -> Result<(&Clip, Range<TimeCode>), String> {
         let doc = self.editable()?;
         let clip = super::video_clip(doc, self.selected.ok_or("Select a clip")?)
             .filter(|clip| {
@@ -433,10 +445,16 @@ impl Timeline {
                 )
             })
             .ok_or(UNAVAILABLE)?;
-        let mut pins = clip
-            .effects
-            .iter()
-            .filter(|effect| effect.name == "corner_pin");
+        let span = span(doc, clip)?;
+        if !span.contains(&at) {
+            return Err("Move the playhead over the clip".into());
+        }
+        Ok((clip, span))
+    }
+
+    fn pin(&self, at: TimeCode) -> Result<Pin<'_>, String> {
+        let (clip, span) = self.pin_target(at)?;
+        let mut pins = corner_pins(clip);
         let effect = pins.next();
         if pins.next().is_some()
             || effect.is_some_and(|effect| {
@@ -450,12 +468,8 @@ impl Timeline {
         {
             return Err(UNAVAILABLE.into());
         }
-        let span = span(doc, clip)?;
-        if !span.contains(&at) {
-            return Err("Move the playhead over the clip".into());
-        }
         Ok(Pin {
-            doc,
+            doc: self.document(),
             clip,
             effect,
             at: TimeCode(at.0 - span.start.0),
@@ -477,9 +491,7 @@ impl Timeline {
         let Some(local) = at.checked_sub(clip.timeline_start) else {
             return false;
         };
-        clip.effects
-            .iter()
-            .any(|effect| effect.name == "corner_pin" && effect.is_enabled_at(local))
+        corner_pins(clip).any(|effect| effect.is_enabled_at(local))
     }
 
     pub fn pins_at(&self, at: TimeCode) -> Option<(Points, bool, bool)> {
@@ -501,14 +513,19 @@ impl Timeline {
         self.change_pins(operations)
     }
 
+    pub fn can_clear_pins(&self, at: TimeCode) -> bool {
+        self.pin_target(at)
+            .is_ok_and(|(clip, _)| corner_pins(clip).next().is_some())
+    }
+
     pub fn clear_pins(&mut self, at: TimeCode) -> Result<(), String> {
-        let pin = self.pin(at)?;
-        let clip = pin.clip.id;
-        let remove = |effect: &Effect| Operation::RemoveEffect {
-            clip,
-            effect: effect.id,
-        };
-        let operations = pin.effect.map(remove).into_iter().collect();
+        let (clip, _) = self.pin_target(at)?;
+        let operations = corner_pins(clip)
+            .map(|effect| Operation::RemoveEffect {
+                clip: clip.id,
+                effect: effect.id,
+            })
+            .collect();
         self.change_pins(operations)
     }
 

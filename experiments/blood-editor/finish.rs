@@ -181,6 +181,7 @@ unsafe extern "C" fn kw_matte_values(key: u64, dst: *mut i64, len: u64) -> u64 {
         let at = p.playhead_frame();
         if key == 2 {
             let Some((points, active, animated)) = p.timeline.pins_at(at) else {
+                navigation[1] = i64::from(p.timeline.can_clear_pins(at));
                 return 0;
             };
             navigation[1] = i64::from(active);

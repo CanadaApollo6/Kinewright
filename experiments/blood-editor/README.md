@@ -210,9 +210,9 @@ Blood edits one mask and one static distance key per clip. Window masks, linked 
 
 Select a clip and pause over it. In **Finish → Matte → Pin**, drag any corner in Program. Drag an X or Y value to move a corner outside the viewer. Hold Shift on a value for finer control. The four corners describe the whole layer, including transparent space around titles and shapes. Crossed and collapsed corners are refused.
 
-To put an insert on a moving surface, track a rectangle on the background clip first. Choose **Plane** for perspective. Place the insert above it within the tracked range, select the insert and click **Use track below**. Blood uses the nearest playing video layer below with a tracked mask. The track must cover the entire insert.
+To put an insert on a moving surface, track a rectangle on the background clip first. Choose **Plane** for perspective. Place the insert above it within the tracked range, select the insert and click **Use track below**. Blood uses the nearest playing video layer below with a tracked mask. The track must cover the entire insert. An intervening layer that reframes the background blocks the transfer.
 
-This copies the motion and disables the background mask in one Undo step. Later changes to the background leave the copy alone. To edit the original track, select the background and choose **Mask → Enable tracked mask**. **Reset** removes the insert’s pins and leaves the background alone.
+This copies the motion and disables the background mask in one Undo step. Later changes to the background leave the copy alone. To edit the original track, select the background and choose **Mask → Enable tracked mask**. **Reset** removes all pins from the insert, including disabled pins, in one Undo step. It leaves the background alone.
 
 Dragging an animated corner edits it at the playhead. A pin takes effect before the clip’s regular transform. Adjust the transform in the Inspector. To edit a mask on a pinned clip, use the numeric controls under **Finish → Matte → Mask**. The ordinary transform and mask handles are hidden while the pin is active.
 

@@ -139,6 +139,7 @@ def prepare(path):
     lower.pop("content")
     lower["asset"] = 1
     upper["asset"] = 2
+    upper["effects"] = [dict(id=2, name="corner_pin", enabled=False, parameters={"tl_x": 40000})]
     samples = [expected_motion(i) for i in range(FRAMES)]
     curves = {
         name: dict(keyframes=[
@@ -164,7 +165,15 @@ def edit_pins(ui, key, expect, path):
     pointer(1160, 64)
     pointer(1110, 134)
     program((80, 140, TL_RED), (760, 140, TR_GREEN))
+    disabled = saved()
+    assert disabled[1][0]["enabled"] is False
+    pointer(1195, 134)
     before = saved()
+    assert before == [disabled[0], []], "Reset left the disabled pin behind"
+    key("Control_L", "z")
+    assert saved() == disabled
+    key("Control_L", "y")
+    assert saved() == before
     pointer(5, 78, 650, dy=305)
     assert saved() == before, "crossed pin changed the clip"
     program((80, 140, TL_RED), (760, 140, TR_GREEN))

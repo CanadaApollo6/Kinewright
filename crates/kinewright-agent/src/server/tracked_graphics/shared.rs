@@ -165,7 +165,7 @@ fn signature(
         .effects
         .iter()
         .filter(|effect| {
-            effect.name == "transform"
+            matches!(effect.name.as_str(), "transform" | "corner_pin")
                 || (follower.is_none() && matches!(effect.name.as_str(), "reframe" | "crop"))
         })
         .collect();

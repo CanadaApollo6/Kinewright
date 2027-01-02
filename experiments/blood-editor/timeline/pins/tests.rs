@@ -174,23 +174,33 @@ fn every_supported_picture_takes_pins_and_the_rest_refuse_them() {
     assert!(!show(SOLID, vec![off.clone()]).pin_active_at(f(20)));
     let mut switched = pin.clone();
     switched.enabled_curve = Some(curve(&[(0, 0), (15, 1)], KeyframeInterpolation::Hold));
-    let t = show(SOLID, vec![switched]);
+    let t = show(SOLID, vec![switched.clone()]);
     assert!(!t.pin_active_at(f(24)));
     assert!(t.pin_active_at(f(25)));
     let mut second = pin.clone();
     second.id = EffectId(2);
-    for (content, effects) in [
-        (ClipContent::Adjustment, vec![]),
-        (SOLID, vec![off]),
-        (SOLID, vec![pin, second]),
-    ] {
-        let mut t = show(content, effects);
+    let mut adjustment = show(ClipContent::Adjustment, vec![]);
+    unchanged(&mut adjustment, |t| {
+        assert!(t.set_pins(f(20), QUAD).is_err());
+        assert!(t.clear_pins(f(20)).is_err());
+        assert!(t.pin_to_track(f(20)).is_err());
+    });
+    for mut effects in [vec![off], vec![switched], vec![pin, second]] {
+        let opacity = effect(3, "opacity", &[("percent", 75)]);
+        effects.insert(1, opacity.clone());
+        let mut t = show(SOLID, effects);
         assert_eq!(t.pins_at(f(20)), None);
+        assert!(t.can_clear_pins(f(20)));
+        assert!(!t.can_clear_pins(f(70)));
         unchanged(&mut t, |t| {
             assert!(t.set_pins(f(20), QUAD).is_err());
-            assert!(t.clear_pins(f(20)).is_err());
+            assert!(t.clear_pins(f(70)).is_err());
             assert!(t.pin_to_track(f(20)).is_err());
         });
+        one_step(&mut t, |t| t.clear_pins(f(25)).unwrap());
+        assert_eq!(t.document().tracks[0].clips[0].effects, [opacity]);
+        assert!(!t.can_clear_pins(f(25)));
+        assert_eq!(t.pins_at(f(25)), Some((PIN_IDENTITY, false, false)));
     }
 }
 
@@ -538,8 +548,8 @@ fn transfer_checks_the_entire_insert_before_disabling_the_lower_mask() {
     );
     let mut doc = project();
     doc.tracks[2].clips[0].transition_in = transition("slide_left");
-    let moved = "A transition moves the insert or its background";
-    assert_eq!(refused(timeline(doc, 3)), moved);
+    assert_eq!(refused(timeline(doc, 3)), "The insert is still sliding in");
+    let moved = "A layer between the clips changes the framing";
     let mut doc = project();
     let mut middle = doc.tracks[2].clone();
     middle.id = TrackId(4);
@@ -550,6 +560,17 @@ fn transfer_checks_the_entire_insert_before_disabling_the_lower_mask() {
     assert_eq!(refused(timeline(doc.clone(), insert_index)), moved);
     doc.tracks[2].clips[0].transition_in = transition("slide_left");
     timeline(doc.clone(), insert_index)
+        .pin_to_track(f(20))
+        .unwrap();
+    let mut adjusted = doc.clone();
+    adjusted.tracks[2].clips[0].content = ClipContent::Adjustment;
+    assert_eq!(refused(timeline(adjusted.clone(), insert_index)), moved);
+    let layer = &mut adjusted.tracks[2].clips[0];
+    layer.transition_in = None;
+    layer.effects = vec![effect(8, "transform", &[("scale_percent", 150)])];
+    assert_eq!(refused(timeline(adjusted.clone(), insert_index)), moved);
+    adjusted.tracks[2].clips[0].effects[0].enabled = false;
+    timeline(adjusted, insert_index)
         .pin_to_track(f(20))
         .unwrap();
     doc.tracks[2].clips[0].transition_in = None;

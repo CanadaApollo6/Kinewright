@@ -40,8 +40,8 @@ fn read_matte(mut s: Editor) needs { Editing } {
     let raw = std.buf.filled<i64>(91, 0)
     let dst = std.buf.slice_mut<i64>(mut raw, 0, 91)
     let count = Editing.matte_values(matte_kind(s), mut dst)
-    if count < 7 || count > 79 { return }
     s.finish.mask_keys = MaskKeys { previous: dst[0], exact: dst[1] != 0, tracked: dst[3] > 0, disabled: dst[3] < 0, next: dst[2] }
+    if count < 7 || count > 79 { return }
     for i in 0u64..count { s.finish.matte.push(dst[i + 12]) }
     read_mask_map(mut s, dst)
 }
@@ -176,11 +176,13 @@ fn can_drag_mask(s: Editor) -> bool {
 }
 
 fn accepts_matte_action(s: Editor, action: MatteAction) -> bool {
+    if action is .ClearPins { return s.finish.surface == .Pins && s.finish.mask_keys.exact }
     let count = s.finish.matte.len()
+    if count < 7 { return false }
     let pins = s.finish.surface == .Pins && count == 8
     let mask = s.finish.surface == .Mask
     match action {
-        .UseTrack | .ClearPins => pins
+        .UseTrack => pins
         .RestoreMask => mask && s.finish.mask_keys.disabled
         .ToggleKey | .ClearTrack | .Track(_) | .Split(_, _) | .Delete(_) => mask
         .Grab(handle, _) => match handle {
@@ -204,7 +206,7 @@ fn matte_input(mut s: Editor, action: MatteAction) needs { Editing, Media, Jobs 
     }
     if action is .Pick && s.finish.picking { s.finish.picking = false; return }
     if action is .Grab(handle, _) && !number_handle(handle) && !can_drag_mask(s) { return }
-    if s.selected == 0 || s.finish.matte.len() < 7 || !accepts_matte_action(s, action) { return }
+    if s.selected == 0 || !accepts_matte_action(s, action) { return }
     if s.rows[s.segments[s.selected - 1].lane].locked { return }
     if s.playing { Media.seek(s.at); s.playing = false }
     match action {
@@ -250,14 +252,15 @@ fn matte_controls(s: Editor, mut v: ui.View<Msg>) {
     let key = s.finish.surface == .Chroma
     let pins = s.finish.surface == .Pins
     let ready = s.finish.matte.len() >= 7
-    let editable = ready && !s.rows[s.segments[s.selected - 1].lane].locked
+    let unlocked = s.selected != 0 && !s.rows[s.segments[s.selected - 1].lane].locked
+    let editable = ready && unlocked
     let present = ready && s.finish.matte[0] != 0
     v.row("choose", ui.Box { gap: 6.0, h: .Fixed(36.0), align: .Center }) { mut v =>
         button(mut v, "mask", "Mask", !key && !pins, false, .Matte(.Page(.Mask)))
         button(mut v, "key", "Chroma key", key, false, .Matte(.Page(.Chroma)))
         button(mut v, "pins", "Pin", pins, false, .Matte(.Page(.Pins)))
         v.spacer("gap", .Fill, .Fixed(1.0))
-        if pins { tool(mut v, "reset", "Reset", editable && s.finish.mask_keys.exact, .Matte(.ClearPins)) }
+        if pins { tool(mut v, "reset", "Reset", unlocked && s.finish.mask_keys.exact, .Matte(.ClearPins)) }
         else { tool(mut v, "remove", "Remove", editable && present, .Matte(.Set(0, 0))) }
     }
     if !ready {

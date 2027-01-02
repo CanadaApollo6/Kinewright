@@ -1614,6 +1614,31 @@ mod tracked_graphic {
     }
 
     #[test]
+    fn a_pin_invalidates_only_the_motion_signature_of_the_changed_clip() {
+        use crate::tracked_graphics::shared;
+        use kinewright_core::{EffectId, effect_descriptor};
+        let (doc, media, args) = scene();
+        let doc = saved(doc, &media, &args);
+        let path = &doc.motion_tracks["Runner"];
+        let [follower] = path.followers.as_slice() else {
+            panic!("expected a single graphic follower")
+        };
+        let mut pin = crate::motion::new_motion_effect(
+            effect_descriptor("corner_pin").unwrap(),
+            EffectId(83),
+        );
+        pin.parameters
+            .insert("tl_x".into(), ParamValue::Integer(40_000));
+        for layer in [0, 1] {
+            let mut pinned = doc.clone();
+            pinned.tracks[layer].clips[0].effects.push(pin.clone());
+            pinned.validate().unwrap();
+            assert_eq!(shared::source_current(&pinned, path), layer != 0);
+            assert_eq!(shared::follower_current(&pinned, follower), layer != 1);
+        }
+    }
+
+    #[test]
     fn source_mask_and_colour_window_follow_together_without_masking_the_next_analysis() {
         use crate::tracked_graphics::{
             shared::{self, Target},
